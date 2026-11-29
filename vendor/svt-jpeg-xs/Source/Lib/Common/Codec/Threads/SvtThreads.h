@@ -35,13 +35,6 @@ extern Handle_t svt_jxs_create_named_thread(void *(*thread_function)(void *), vo
 #if defined(__linux__)
 /* The thread name a stage function's name maps to: "jxe-*" encoder, "jxd-*" decoder. */
 extern const char *svt_jxs_thread_short_name(const char *stage);
-#include <pthread.h>
-#include <stddef.h>
-/* camera-box local patch (vstack#35): record the threads the CALLING thread creates between
- * begin and end (thread-local, so an open on another thread never mixes in). end returns how many
- * were created; more than `cap` means the list in `buf` is incomplete. */
-extern void svt_jxs_thread_record_begin(pthread_t *buf, size_t cap);
-extern size_t svt_jxs_thread_record_end(void);
 #endif
 
 extern SvtJxsErrorType_t svt_jxs_destroy_thread(Handle_t thread_handle);
@@ -117,6 +110,12 @@ extern SvtJxsErrorType_t svt_jxs_destroy_mutex(Handle_t mutex_handle);
 #include <sched.h>
 #include <pthread.h>
 #if defined(__linux__)
+/* camera-box local patch (vstack#35): record the threads the CALLING thread creates between
+ * begin and end (thread-local, so an open on another thread never mixes in). end returns how many
+ * were created; more than `cap` means the list in `buf` is incomplete. Declared after the
+ * _GNU_SOURCE pthread.h above: an earlier pthread.h would hide pthread_setname_np. */
+extern void svt_jxs_thread_record_begin(pthread_t *buf, size_t cap);
+extern size_t svt_jxs_thread_record_end(void);
 #define SVT_CREATE_THREAD(pointer, thread_function, thread_context)   \
     do {                                                              \
         pointer = svt_jxs_create_named_thread(thread_function, thread_context, #thread_function); \
