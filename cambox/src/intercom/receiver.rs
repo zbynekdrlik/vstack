@@ -20,8 +20,16 @@ use crate::vban::{VbanCodec, VbanHeader, MAX_VBAN_PACKET_SIZE, VBAN_HEADER_SIZE}
 /// the join when a [`VbanReceiver`] is dropped.
 const READ_TIMEOUT: Duration = Duration::from_millis(100);
 
-/// The bound VBAN port of one intercom run, before its receiver thread starts. Dropping it frees
-/// the port.
+/// The most packets [`VbanSocket::start`] discards. It must be at least what the receive queue can
+/// hold: the queue is first in, first out, so after that many reads every packet from before the
+/// start is gone, and what is left is fresh. The camera boxes' queue is 1 MiB (`rmem_default` in
+/// scripts/setup-device.sh), and the kernel charges each packet more than 256 bytes for its own
+/// `sk_buff` structures, so it holds fewer than 4096 packets (1092 of the smallest size, measured
+/// on dev1). It also bounds the work: a sender that never pauses cannot keep the start here.
+const MAX_DISCARDED_PACKETS: usize = 4096;
+
+/// The bound VBAN port of one intercom run, before its receiver thread starts. It is bound before
+/// the headset card opens, so a taken port never touches the card. Dropping it frees the port.
 pub(super) struct VbanSocket {
     socket: UdpSocket,
     port: u16,
@@ -37,7 +45,9 @@ impl VbanSocket {
         Ok(Self { socket, port })
     }
 
-    /// Start receiving the packets of `stream_name` into `playback_buffer`.
+    /// Start receiving the packets of `stream_name` into `playback_buffer`. The packets that
+    /// queued up since the bind are discarded first: they are old audio, and playing them would
+    /// add to the playback delay.
     pub(super) fn start(
         self,
         stream_name: &str,
@@ -46,6 +56,14 @@ impl VbanSocket {
         frames_received: Arc<AtomicU64>,
     ) -> Result<VbanReceiver> {
         let Self { socket, port } = self;
+        let discarded = discard_queued(&socket, MAX_DISCARDED_PACKETS)
+            .map_err(|e| anyhow!("VBAN receiver cannot empty its queue: {}", e))?;
+        if discarded > 0 {
+            tracing::info!(
+                "VBAN receiver discarded {} packets queued before its start",
+                discarded
+            );
+        }
         // Without the timeout a silent port would block the thread, and the join, for ever.
         socket
             .set_read_timeout(Some(READ_TIMEOUT))
@@ -62,6 +80,23 @@ impl VbanSocket {
             );
         })
     }
+}
+
+/// Read and drop up to `limit` queued packets without waiting, then make `socket` blocking again.
+/// Returns how many were dropped.
+fn discard_queued(socket: &UdpSocket, limit: usize) -> std::io::Result<usize> {
+    let mut packet_buf = [0u8; MAX_VBAN_PACKET_SIZE];
+    let mut discarded = 0;
+    socket.set_nonblocking(true)?;
+    for _ in 0..limit {
+        match socket.recv_from(&mut packet_buf) {
+            Ok(_) => discarded += 1,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(_) => {} // e.g. interrupted: the next read goes on, within the limit
+        }
+    }
+    socket.set_nonblocking(false)?;
+    Ok(discarded)
 }
 
 /// The VBAN receiver of one intercom run: it owns the thread, and the thread owns the socket.
@@ -204,6 +239,9 @@ mod tests {
     const RESTART_IP: [u8; 4] = [127, 15, 39, 1];
     const SILENT_DROP_IP: [u8; 4] = [127, 15, 39, 2];
     const FLOOD_DROP_IP: [u8; 4] = [127, 15, 39, 3];
+    const DISCARD_DROP_IP: [u8; 4] = [127, 15, 39, 4];
+    const FLOOD_START_IP: [u8; 4] = [127, 15, 39, 5];
+    const BIND_DROP_IP: [u8; 4] = [127, 15, 39, 6];
 
     /// One intercom run's receive state: its address, stream, buffer and counter.
     struct Run {
@@ -411,12 +449,108 @@ mod tests {
     }
 
     #[test]
+    fn the_discard_stops_at_its_limit_and_keeps_the_newest_1539() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        for n in 0u8..6 {
+            sender.send_to(&[n], socket.local_addr().unwrap()).unwrap();
+        }
+        assert_eq!(discard_queued(&socket, 4).unwrap(), 4);
+        socket.set_read_timeout(Some(DEADLINE)).unwrap();
+        let mut left = [0u8; 1];
+        socket.recv_from(&mut left).unwrap();
+        assert_eq!(left, [4], "the oldest four are gone, in order");
+
+        assert_eq!(discard_queued(&socket, 4).unwrap(), 1, "stops when empty");
+        assert_eq!(discard_queued(&socket, 4).unwrap(), 0, "never waits");
+    }
+
+    /// A bigger queue on the boxes needs a bigger limit: 256 bytes per packet is the least.
+    #[test]
+    fn the_discard_limit_covers_the_boxes_receive_queue_1539() {
+        let queue_bytes: usize = include_str!("../../scripts/setup-device.sh")
+            .lines()
+            .find_map(|line| line.strip_prefix("net.core.rmem_default = "))
+            .expect("setup-device.sh sets the queue size")
+            .parse()
+            .unwrap();
+        assert!(MAX_DISCARDED_PACKETS * 256 >= queue_bytes);
+    }
+
+    /// Left non-blocking, the receive loop would spin on a silent port. A drop would still be
+    /// fast, so only the wait of a read can show it.
+    #[test]
+    fn a_read_waits_for_the_timeout_again_after_the_discard_1539() {
+        let running = Arc::new(AtomicBool::new(true));
+        let run = Run::new();
+        let socket = VbanSocket::bind(run.addr(0)).unwrap();
+        // The same socket, so the same blocking mode and the same read timeout.
+        let same = socket.socket.try_clone().unwrap();
+        let receiver = run.start_on(socket, &running).unwrap();
+        assert_eq!(same.read_timeout().unwrap(), Some(READ_TIMEOUT));
+        drop_time(receiver);
+
+        let start = Instant::now();
+        let error = same.recv_from(&mut [0u8; 1]).unwrap_err();
+        let waited = start.elapsed();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(waited >= READ_TIMEOUT / 2, "the read waited {waited:?}");
+        assert!(
+            waited < Duration::from_secs(1),
+            "the read waited {waited:?}"
+        );
+    }
+
+    #[test]
+    fn a_drop_is_bounded_and_frees_the_port_after_a_discard_1539() {
+        let running = Arc::new(AtomicBool::new(true));
+        let run = Run::at(DISCARD_DROP_IP, "cam5");
+        let socket = VbanSocket::bind(run.addr(0)).unwrap();
+        let to = run.addr(socket.port);
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let old = packet("cam5", VbanCodec::Pcm16, &[9, 0]);
+        sender.send_to(&old, to).unwrap();
+        let receiver = run.start_on(socket, &running).unwrap();
+
+        let took = drop_time(receiver);
+        assert!(took < Duration::from_secs(1), "the drop took {took:?}");
+        assert_eq!(run.packets(), 0, "the old packet was not received");
+        UdpSocket::bind(to).expect("the port is free after the drop");
+    }
+
+    #[test]
+    fn a_start_under_a_flood_is_bounded_1539() {
+        let running = Arc::new(AtomicBool::new(true));
+        let run = Run::at(FLOOD_START_IP, "flood");
+        let socket = VbanSocket::bind(run.addr(0)).unwrap();
+        let to = run.addr(socket.port);
+        let flood = Flood::start(to, packet("flood", VbanCodec::Pcm16, &[1, 0]));
+        let start = Instant::now();
+        let receiver = run.start_on(socket, &running).unwrap();
+        let took = start.elapsed();
+        let arrived = wait_until(|| run.packets() > 0);
+        drop_time(receiver);
+        drop(flood);
+        assert!(took < Duration::from_secs(1), "the start took {took:?}");
+        assert!(arrived, "fresh packets must arrive");
+    }
+
+    #[test]
+    fn a_bound_socket_holds_its_port_until_it_is_dropped_1539() {
+        let run = Run::at(BIND_DROP_IP, "cam5");
+        let socket = VbanSocket::bind(run.addr(0)).unwrap();
+        let addr = run.addr(socket.port);
+        assert!(VbanSocket::bind(addr).is_err(), "the port is taken");
+        drop(socket); // as a run that ends while it waits for the card
+        VbanSocket::bind(addr).expect("the port is free after the drop");
+    }
+
+    #[test]
     fn a_taken_port_is_an_error_that_names_the_cause_1539() {
         let holder = UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = holder.local_addr().unwrap().port();
-        let running = Arc::new(AtomicBool::new(true));
-        let error = match Run::new().start(port, &running) {
-            Ok(_) => panic!("the port is taken, so start must fail"),
+        let error = match VbanSocket::bind(Run::new().addr(port)) {
+            Ok(_) => panic!("the port is taken, so bind must fail"),
             Err(e) => e.to_string(),
         };
         assert!(error.contains(&format!("127.0.0.1:{port}")), "{error}");

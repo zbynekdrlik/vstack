@@ -403,6 +403,10 @@ fn run_intercom_inner(
     playback_heal: &mut PlaybackHeal,
     receive_watch: &mut ReceiveWatch,
 ) -> Result<()> {
+    // Take the VBAN port first (issue 1539): a taken port ends this run before any ALSA call.
+    // Every return drops it, so the port is free for the next run.
+    let receive_socket = VbanSocket::bind(SocketAddr::from(([0, 0, 0, 0], VBAN_PORT)))?;
+
     // Open ALSA devices with retry
     let capture = loop {
         match open_alsa_capture() {
@@ -449,8 +453,8 @@ fn run_intercom_inner(
     let samples_captured = Arc::new(AtomicU64::new(0));
 
     // Start the VBAN receiver thread. It belongs to THIS run (issue 1539): every return below drops
-    // it, which stops the thread and frees the port before the next run.
-    let receive_socket = VbanSocket::bind(SocketAddr::from(([0, 0, 0, 0], VBAN_PORT)))?;
+    // it, which stops the thread and frees the port before the next run. The start discards
+    // what arrived while the card opened.
     let mut receiver = receive_socket.start(
         &config.stream_name,
         Arc::clone(&playback_buffer),
