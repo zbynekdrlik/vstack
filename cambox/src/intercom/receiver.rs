@@ -228,7 +228,11 @@ mod tests {
         }
 
         fn start(&self, port: u16, running: &Arc<AtomicBool>) -> Result<VbanReceiver> {
-            VbanSocket::bind(self.addr(port))?.start(
+            self.start_on(VbanSocket::bind(self.addr(port))?, running)
+        }
+
+        fn start_on(&self, socket: VbanSocket, running: &Arc<AtomicBool>) -> Result<VbanReceiver> {
+            socket.start(
                 self.stream,
                 Arc::clone(&self.buffer),
                 Arc::clone(running),
@@ -380,6 +384,30 @@ mod tests {
             second.packets()
         );
         assert!(second.samples().iter().all(|&s| s == 2));
+    }
+
+    /// The port is bound while the headset card still opens. What arrives in that time is old
+    /// audio: playing it would add its length to the playback delay for the rest of the run.
+    #[test]
+    fn packets_queued_before_the_start_never_play_1539() {
+        let running = Arc::new(AtomicBool::new(true));
+        let run = Run::new();
+        let socket = VbanSocket::bind(run.addr(0)).unwrap();
+        let to = run.addr(socket.port);
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // On loopback a packet is in the receive queue when send_to returns.
+        for _ in 0..20 {
+            let old = packet("cam5", VbanCodec::Pcm16, &[9, 0]);
+            sender.send_to(&old, to).unwrap();
+        }
+        let _receiver = run.start_on(socket, &running).unwrap();
+        let new = packet("cam5", VbanCodec::Pcm16, &[7, 0]);
+        let arrived = send_until(to, &new, || run.samples().contains(&7));
+        running.store(false, Ordering::Relaxed);
+
+        assert!(arrived, "packets sent after the start must arrive");
+        let old_played = run.samples().iter().filter(|&&s| s == 9).count();
+        assert_eq!(old_played, 0, "old packets in the playback buffer");
     }
 
     #[test]

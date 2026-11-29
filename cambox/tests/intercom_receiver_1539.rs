@@ -119,6 +119,28 @@ fn one_run_owns_its_receiver_and_returns_its_errors_1539() {
     );
 }
 
+/// cam5's headset card shares a USB controller with the video grabber, so a taken port must never
+/// open, close or re-open the card, however often the run is retried.
+#[test]
+fn a_taken_port_never_touches_the_headset_card_1539() {
+    let code = code();
+    let run = one_run(&code);
+    let body = &run[only(run, ") -> Result<()> {\n") + ") -> Result<()> {\n".len()..];
+    let bind = only(body, BIND);
+    for open in [
+        "match open_alsa_capture() {",
+        "match open_alsa_playback() {",
+    ] {
+        assert!(bind < only(body, open), "bound before: {open}");
+    }
+    assert_eq!(body[..bind].trim(), "", "the bind is the first statement");
+
+    let retry_loop = between(&code, "pub fn run_intercom(", "fn run_intercom_inner(");
+    for alsa in ["open_alsa", "PCM"] {
+        assert!(!retry_loop.contains(alsa), "no card outside a run: {alsa}");
+    }
+}
+
 #[test]
 fn the_watch_outlives_a_run_and_sees_every_status_window_1539() {
     let code = code();
