@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use crate::playback_stall::{PlaybackObservation, PlaybackStallDetector, PlaybackVerdict};
+use crate::receive_watch::{ReceiveEvent, ReceiveWatch};
 
 mod playback_heal;
 mod power_button;
@@ -315,6 +316,8 @@ pub fn run_intercom(
     tracing::info!("🎤 Microphone starts MUTED - press power button to unmute");
     // Issue 1539: the playback self-heal state (reopen count + budget) survives inner restarts.
     let mut playback_heal = PlaybackHeal::new();
+    // So does the packets-stopped watch, so a restart that never receives again is reported.
+    let mut receive_watch = ReceiveWatch::new();
 
     while running.load(Ordering::Relaxed) {
         tracing::info!(
@@ -328,6 +331,7 @@ pub fn run_intercom(
             Arc::clone(&running),
             Arc::clone(&muted),
             &mut playback_heal,
+            &mut receive_watch,
         ) {
             Ok(()) => {
                 tracing::info!("Intercom stopped normally");
@@ -397,6 +401,7 @@ fn run_intercom_inner(
     running: Arc<AtomicBool>,
     muted: Arc<AtomicBool>,
     playback_heal: &mut PlaybackHeal,
+    receive_watch: &mut ReceiveWatch,
 ) -> Result<()> {
     // Open ALSA devices with retry
     let capture = loop {
@@ -737,6 +742,21 @@ fn run_intercom_inner(
             );
             report_consumed = 0;
             report_measured_ns = 0;
+
+            match receive_watch.observe(received - last_received) {
+                Some(ReceiveEvent::Stopped) => tracing::warn!(
+                    "Intercom packets stopped: none for stream {} on port {} in the last {} s",
+                    config.stream_name,
+                    receiver.port(),
+                    last_report.elapsed().as_secs()
+                ),
+                Some(ReceiveEvent::Returned) => tracing::info!(
+                    "Intercom packets are back: stream {} on port {}",
+                    config.stream_name,
+                    receiver.port()
+                ),
+                None => {}
+            }
 
             // Watchdog: if no samples captured in this period, something is wrong
             if captured == last_capture_samples && capture_rate < 1000.0 {

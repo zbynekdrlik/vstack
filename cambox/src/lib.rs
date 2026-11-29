@@ -60,6 +60,10 @@ pub mod intercom_target;
 // on default features; `intercom` feeds it and re-opens the playback PCM on its verdict.
 pub mod playback_stall;
 
+// Issue 1539 — the pure watch that reports once when the intercom's VBAN packets stop and once when
+// they return. No I/O, so it unit-tests on default features; `intercom` feeds it per status window.
+pub mod receive_watch;
+
 // #464 — the pure Auto-fallback PRESENTER decision (`resolve_presenter_kind`), extracted out of
 // `probe::presenter::open_presenter`'s hardware I/O. No probe deps, so it unit-tests Tier-0;
 // `probe::presenter` re-exports `PresenterKind` from here so every existing
