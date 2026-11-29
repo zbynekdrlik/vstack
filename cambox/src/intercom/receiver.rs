@@ -1,26 +1,41 @@
 //! The intercom's VBAN receiver (split out of `intercom.rs`, issue 1539): one blocking UDP socket
 //! in one thread, which decodes the packets of this box's stream into the playback buffer. No ALSA
 //! here, so the tests drive it over real sockets on 127.0.0.1.
+//!
+//! [`VbanReceiver`] belongs to ONE intercom run. Before, the thread was detached and stopped only
+//! on the process-wide flag. After a restart inside the process it kept the port and filled the old
+//! run's buffer, the new receiver could not bind, and the headset stayed silent (cam5, 29.11.2026).
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use super::AudioBuffer;
 use crate::vban::{VbanCodec, VbanHeader, MAX_VBAN_PACKET_SIZE, VBAN_HEADER_SIZE};
 
-/// How long one receive waits before the loop looks at its stop condition again.
+/// How long one receive waits before the loop looks at its stop condition again. It also bounds
+/// the join when a [`VbanReceiver`] is dropped.
 const READ_TIMEOUT: Duration = Duration::from_millis(100);
 
-/// The VBAN receiver of one intercom run.
+/// The VBAN receiver of one intercom run: it owns the thread, and the thread owns the socket.
+/// Dropping it stops and joins the thread, so the port is free for the next run. Never drop it
+/// while holding the playback buffer's lock: the thread may be waiting for that lock.
 pub(super) struct VbanReceiver {
     port: u16,
+    /// The process-wide flag. It also stops the thread.
+    running: Arc<AtomicBool>,
+    /// This run's own stop flag, set on drop.
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl VbanReceiver {
-    /// Bind `bind` and start receiving the packets of `stream_name` into `playback_buffer`.
+    /// Bind `bind` and start receiving the packets of `stream_name` into `playback_buffer`. The
+    /// bind happens before the thread starts, so a taken port is an `Err` here. The error text
+    /// holds the cause, because the retry loop prints only the outermost message.
     pub(super) fn start(
         bind: SocketAddr,
         stream_name: &str,
@@ -28,25 +43,77 @@ impl VbanReceiver {
         running: Arc<AtomicBool>,
         frames_received: Arc<AtomicU64>,
     ) -> Result<Self> {
-        let socket = UdpSocket::bind(bind)?;
-        socket.set_read_timeout(Some(READ_TIMEOUT)).ok();
+        let socket = UdpSocket::bind(bind)
+            .map_err(|e| anyhow!("VBAN receiver cannot bind UDP {}: {}", bind, e))?;
+        // Without the timeout a silent port would block the thread, and the join, for ever.
+        socket
+            .set_read_timeout(Some(READ_TIMEOUT))
+            .map_err(|e| anyhow!("VBAN receiver cannot set its read timeout: {}", e))?;
         let port = socket.local_addr()?.port();
         let stream_name = stream_name.to_string();
-        std::thread::spawn(move || {
+        let process_running = Arc::clone(&running);
+        Self::spawn(port, running, move |stop| {
             receive_loop(
                 &socket,
                 &stream_name,
                 &playback_buffer,
                 &frames_received,
-                || running.load(Ordering::Relaxed),
+                || process_running.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed),
             );
-        });
-        Ok(Self { port })
+        })
+    }
+
+    /// Run `body` in the thread this guard owns. It must return soon after its flag is set.
+    fn spawn(
+        port: u16,
+        running: Arc<AtomicBool>,
+        body: impl FnOnce(&AtomicBool) + Send + 'static,
+    ) -> Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .spawn(move || body(&thread_stop))
+            .map_err(|e| anyhow!("VBAN receiver thread cannot start: {}", e))?;
+        Ok(Self {
+            port,
+            running,
+            stop,
+            thread: Some(thread),
+        })
     }
 
     /// The bound UDP port.
     pub(super) fn port(&self) -> u16 {
         self.port
+    }
+
+    /// `Err` (and one WARN) when the thread ended although nobody stopped it. Never blocks: it
+    /// joins only a finished thread.
+    pub(super) fn check(&mut self) -> Result<()> {
+        let Some(thread) = self.thread.take_if(|t| t.is_finished()) else {
+            return Ok(());
+        };
+        // The join comes first: it makes the flag value the thread saw visible here.
+        let how = match thread.join() {
+            Ok(()) => "ended without a stop request",
+            Err(_) => "panicked",
+        };
+        if !self.running.load(Ordering::Relaxed) {
+            return Ok(()); // the normal process stop
+        }
+        tracing::warn!("VBAN receiver thread on port {} {}", self.port, how);
+        Err(anyhow!("VBAN receiver thread {}", how))
+    }
+}
+
+impl Drop for VbanReceiver {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            if thread.join().is_err() {
+                tracing::warn!("VBAN receiver thread on port {} panicked", self.port);
+            }
+        }
     }
 }
 
@@ -285,5 +352,102 @@ mod tests {
             second.packets()
         );
         assert!(second.samples().iter().all(|&s| s == 2));
+    }
+
+    #[test]
+    fn a_taken_port_is_an_error_that_names_the_cause_1539() {
+        let holder = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let running = Arc::new(AtomicBool::new(true));
+        let error = match Run::new().start(port, &running) {
+            Ok(_) => panic!("the port is taken, so start must fail"),
+            Err(e) => e.to_string(),
+        };
+        assert!(error.contains(&format!("127.0.0.1:{port}")), "{error}");
+        assert!(error.contains("os error"), "{error}");
+    }
+
+    /// Drop `receiver` in its own thread, so a join that hangs fails the test at the deadline.
+    fn drop_time(receiver: VbanReceiver) -> Duration {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            drop(receiver);
+            let _ = tx.send(start.elapsed());
+        });
+        rx.recv_timeout(DEADLINE).expect("the drop must return")
+    }
+
+    #[test]
+    fn a_drop_on_a_silent_port_is_bounded_and_frees_the_port_1539() {
+        let running = Arc::new(AtomicBool::new(true));
+        let run = Run::new();
+        let receiver = run.start(0, &running).unwrap();
+        let port = receiver.port();
+        let took = drop_time(receiver);
+        assert!(took < Duration::from_secs(1), "the drop took {took:?}");
+        assert!(running.load(Ordering::Relaxed), "only this run stops");
+        UdpSocket::bind(("127.0.0.1", port)).expect("the port is free after the drop");
+        assert_eq!(
+            Arc::strong_count(&run.buffer),
+            1,
+            "the thread let the old buffer go"
+        );
+    }
+
+    #[test]
+    fn a_drop_while_packets_arrive_is_bounded_1539() {
+        let running = Arc::new(AtomicBool::new(true));
+        let run = Run::new();
+        let receiver = run.start(0, &running).unwrap();
+        let port = receiver.port();
+        let sending = Arc::new(AtomicBool::new(true));
+        let keep_sending = Arc::clone(&sending);
+        let flood = std::thread::spawn(move || {
+            let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let p = packet("cam5", VbanCodec::Pcm16, &[1, 0]);
+            while keep_sending.load(Ordering::Relaxed) {
+                // A closed port may answer with an error, which does not matter here.
+                let _ = sender.send_to(&p, ("127.0.0.1", port));
+            }
+        });
+        let arrived = wait_until(|| run.packets() > 0);
+        let took = drop_time(receiver);
+        sending.store(false, Ordering::Relaxed);
+        flood.join().unwrap();
+        assert!(arrived);
+        assert!(took < Duration::from_secs(1), "the drop took {took:?}");
+    }
+
+    #[test]
+    fn the_process_wide_flag_stops_the_thread_without_an_error_1539() {
+        let running = Arc::new(AtomicBool::new(true));
+        let mut receiver = Run::new().start(0, &running).unwrap();
+        assert!(receiver.check().is_ok(), "a live thread is no error");
+        assert!(receiver.thread.is_some(), "a live thread stays owned");
+
+        running.store(false, Ordering::Relaxed);
+        let thread = receiver.thread.as_ref().unwrap();
+        assert!(wait_until(|| thread.is_finished()));
+        assert!(receiver.check().is_ok(), "a process stop is no error");
+    }
+
+    #[test]
+    fn a_thread_that_ends_early_is_an_error_1539() {
+        let running = Arc::new(AtomicBool::new(true));
+        let early_end = |body: fn(&AtomicBool)| {
+            let mut receiver = VbanReceiver::spawn(0, Arc::clone(&running), body).unwrap();
+            let thread = receiver.thread.as_ref().unwrap();
+            assert!(wait_until(|| thread.is_finished()));
+            receiver.check().unwrap_err().to_string()
+        };
+        assert_eq!(
+            early_end(|_| {}),
+            "VBAN receiver thread ended without a stop request"
+        );
+        assert_eq!(
+            early_end(|_| panic!("the panic this test wants")),
+            "VBAN receiver thread panicked"
+        );
     }
 }

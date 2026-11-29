@@ -443,21 +443,20 @@ fn run_intercom_inner(
     let frames_sent = Arc::new(AtomicU64::new(0));
     let samples_captured = Arc::new(AtomicU64::new(0));
 
-    // Start VBAN receiver thread
-    match VbanReceiver::start(
+    // Start the VBAN receiver thread. It belongs to THIS run (issue 1539): every return below drops
+    // it, which stops the thread and frees the port before the next run.
+    let mut receiver = VbanReceiver::start(
         SocketAddr::from(([0, 0, 0, 0], VBAN_PORT)),
         &config.stream_name,
         Arc::clone(&playback_buffer),
         Arc::clone(&running),
         Arc::clone(&frames_received),
-    ) {
-        Ok(receiver) => tracing::info!(
-            "VBAN receiver listening on port {}, stream: {}",
-            receiver.port(),
-            config.stream_name
-        ),
-        Err(e) => tracing::error!("VBAN receiver error: {}", e),
-    }
+    )?;
+    tracing::info!(
+        "VBAN receiver listening on port {}, stream: {}",
+        receiver.port(),
+        config.stream_name
+    );
 
     // Audio gains
     let sidetone_gain = config.sidetone_gain;
@@ -528,6 +527,9 @@ fn run_intercom_inner(
 
     while running.load(Ordering::Relaxed) {
         let is_muted = muted.load(Ordering::Relaxed);
+
+        // Issue 1539: a receiver thread that ended early restarts the whole intercom.
+        receiver.check()?;
 
         // === CAPTURE ===
         let io_cap = capture.io_i16()?;
