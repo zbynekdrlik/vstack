@@ -158,6 +158,20 @@ mod tests {
         packet
     }
 
+    /// Send `packet` again and again until `done` holds. False when the deadline passed first.
+    fn send_until(port: u16, packet: &[u8], done: impl Fn() -> bool) -> bool {
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let deadline = Instant::now() + DEADLINE;
+        while !done() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            sender.send_to(packet, ("127.0.0.1", port)).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
     /// Wait until `done` holds. False when the deadline passed first.
     fn wait_until(done: impl Fn() -> bool) -> bool {
         let deadline = Instant::now() + DEADLINE;
@@ -235,5 +249,41 @@ mod tests {
             1,
         );
         assert_eq!(samples, [7]);
+    }
+
+    /// The cam5 bug of 29.11.2026: an intercom run ends with an error, the process keeps running,
+    /// and the next run must receive on the same port into its own, new buffer.
+    #[test]
+    fn the_next_run_receives_on_the_same_port_after_an_inner_restart_1539() {
+        let running = Arc::new(AtomicBool::new(true));
+        let first_packet = packet("cam5", VbanCodec::Pcm16, &[1, 0]);
+        let second_packet = packet("cam5", VbanCodec::Pcm16, &[2, 0]);
+
+        let first = Run::new();
+        let port = {
+            let receiver = first.start(0, &running).unwrap();
+            let port = receiver.port();
+            assert!(
+                send_until(port, &first_packet, || first.packets() > 0),
+                "the first run must receive"
+            );
+            port
+        };
+        assert!(running.load(Ordering::Relaxed), "the process still runs");
+
+        let second = Run::new();
+        let started = second.start(port, &running);
+        let start_error = started.as_ref().err().map(|e| e.to_string());
+        let arrived = send_until(port, &second_packet, || second.packets() > 0);
+        let into_old_buffer = first.samples().contains(&2);
+        running.store(false, Ordering::Relaxed);
+
+        assert!(
+            arrived && !into_old_buffer,
+            "the second run got {} packets (start error: {start_error:?}), \
+             its packets went into the old buffer: {into_old_buffer}",
+            second.packets()
+        );
+        assert!(second.samples().iter().all(|&s| s == 2));
     }
 }
