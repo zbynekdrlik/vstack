@@ -1,0 +1,239 @@
+//! The intercom's VBAN receiver (split out of `intercom.rs`, issue 1539): one blocking UDP socket
+//! in one thread, which decodes the packets of this box's stream into the playback buffer. No ALSA
+//! here, so the tests drive it over real sockets on 127.0.0.1.
+
+use anyhow::Result;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use super::AudioBuffer;
+use crate::vban::{VbanCodec, VbanHeader, MAX_VBAN_PACKET_SIZE, VBAN_HEADER_SIZE};
+
+/// How long one receive waits before the loop looks at its stop condition again.
+const READ_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// The VBAN receiver of one intercom run.
+pub(super) struct VbanReceiver {
+    port: u16,
+}
+
+impl VbanReceiver {
+    /// Bind `bind` and start receiving the packets of `stream_name` into `playback_buffer`.
+    pub(super) fn start(
+        bind: SocketAddr,
+        stream_name: &str,
+        playback_buffer: Arc<Mutex<AudioBuffer>>,
+        running: Arc<AtomicBool>,
+        frames_received: Arc<AtomicU64>,
+    ) -> Result<Self> {
+        let socket = UdpSocket::bind(bind)?;
+        socket.set_read_timeout(Some(READ_TIMEOUT)).ok();
+        let port = socket.local_addr()?.port();
+        let stream_name = stream_name.to_string();
+        std::thread::spawn(move || {
+            receive_loop(
+                &socket,
+                &stream_name,
+                &playback_buffer,
+                &frames_received,
+                || running.load(Ordering::Relaxed),
+            );
+        });
+        Ok(Self { port })
+    }
+
+    /// The bound UDP port.
+    pub(super) fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+fn receive_loop(
+    socket: &UdpSocket,
+    stream_name: &str,
+    playback_buffer: &Mutex<AudioBuffer>,
+    frames_received: &AtomicU64,
+    keep_running: impl Fn() -> bool,
+) {
+    let mut packet_buf = [0u8; MAX_VBAN_PACKET_SIZE];
+
+    while keep_running() {
+        match socket.recv_from(&mut packet_buf) {
+            Ok((len, _addr)) => {
+                if len < VBAN_HEADER_SIZE {
+                    continue;
+                }
+                let header = match VbanHeader::decode(&packet_buf[..len]) {
+                    Ok(h) => h,
+                    Err(_) => continue,
+                };
+                if header.stream_name_str() != stream_name {
+                    continue;
+                }
+
+                let audio_data = &packet_buf[VBAN_HEADER_SIZE..len];
+                let samples: Vec<i16> = match header.codec {
+                    c if c == VbanCodec::Pcm16 as u8 => audio_data
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|chunk| i16::from_le_bytes(*chunk))
+                        .collect(),
+                    c if c == VbanCodec::Float32 as u8 => audio_data
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|chunk| {
+                            let f = f32::from_le_bytes(*chunk);
+                            (f * 32767.0).clamp(-32768.0, 32767.0) as i16
+                        })
+                        .collect(),
+                    _ => audio_data
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|chunk| i16::from_le_bytes(*chunk))
+                        .collect(),
+                };
+
+                if let Ok(mut buf) = playback_buffer.lock() {
+                    buf.push_samples(&samples);
+                }
+                frames_received.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => tracing::warn!("VBAN receive error: {}", e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// The bound on every wait below; a wait ends as soon as its condition holds.
+    const DEADLINE: Duration = Duration::from_secs(5);
+
+    /// One intercom run's receive state: its own buffer and counter.
+    struct Run {
+        buffer: Arc<Mutex<AudioBuffer>>,
+        received: Arc<AtomicU64>,
+    }
+
+    impl Run {
+        fn new() -> Self {
+            Self {
+                buffer: Arc::new(Mutex::new(AudioBuffer::new(48_000))),
+                received: Arc::new(AtomicU64::new(0)),
+            }
+        }
+
+        fn start(&self, port: u16, running: &Arc<AtomicBool>) -> Result<VbanReceiver> {
+            VbanReceiver::start(
+                SocketAddr::from(([127, 0, 0, 1], port)),
+                "cam5",
+                Arc::clone(&self.buffer),
+                Arc::clone(running),
+                Arc::clone(&self.received),
+            )
+        }
+
+        fn packets(&self) -> u64 {
+            self.received.load(Ordering::Relaxed)
+        }
+
+        fn samples(&self) -> Vec<i16> {
+            let buf = self.buffer.lock().unwrap();
+            buf.samples.iter().copied().collect()
+        }
+    }
+
+    fn packet(stream: &str, codec: VbanCodec, payload: &[u8]) -> Vec<u8> {
+        let header = VbanHeader::new(stream, 48_000, 2, codec).unwrap();
+        let mut packet = header.encode(1).to_vec();
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    /// Wait until `done` holds. False when the deadline passed first.
+    fn wait_until(done: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + DEADLINE;
+        while !done() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    /// The samples one run reads out of `packets`, sent once and in this order.
+    fn decode(packets: &[Vec<u8>], expected_packets: u64) -> Vec<i16> {
+        let running = Arc::new(AtomicBool::new(true));
+        let run = Run::new();
+        let receiver = run.start(0, &running).unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        for p in packets {
+            sender.send_to(p, ("127.0.0.1", receiver.port())).unwrap();
+        }
+        let arrived = wait_until(|| run.packets() >= expected_packets);
+        running.store(false, Ordering::Relaxed);
+        assert!(arrived, "got {} packets", run.packets());
+        assert_eq!(run.packets(), expected_packets);
+        run.samples()
+    }
+
+    #[test]
+    fn pcm16_and_float32_decode_as_before_1539() {
+        let pcm: Vec<u8> = [1i16, -2, 32_767, -32_768]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .chain([0x7f]) // an odd trailing byte is dropped
+            .collect();
+        assert_eq!(
+            decode(&[packet("cam5", VbanCodec::Pcm16, &pcm)], 1),
+            [1, -2, 32_767, -32_768]
+        );
+
+        let float: Vec<u8> = [0.0f32, 0.5, -0.5, 1.0, -1.0, 2.0, -2.0, f32::NAN]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .chain([1, 2, 3]) // a partial trailing sample is dropped
+            .collect();
+        assert_eq!(
+            decode(&[packet("cam5", VbanCodec::Float32, &float)], 1),
+            [0, 16_383, -16_383, 32_767, -32_767, 32_767, -32_768, 0]
+        );
+
+        // Every other codec reads as 16-bit samples.
+        assert_eq!(
+            decode(
+                &[packet("cam5", VbanCodec::Pcm24, &[0x34, 0x12, 0x78, 0x56])],
+                1
+            ),
+            [0x1234, 0x5678]
+        );
+    }
+
+    #[test]
+    fn another_stream_and_broken_packets_are_ignored_1539() {
+        // One sender on loopback keeps its order, so the last packet proves that the loop has
+        // read every one before it.
+        let mut wrong_magic = packet("cam5", VbanCodec::Pcm16, &[9, 0]);
+        wrong_magic[0] = b'X';
+        let samples = decode(
+            &[
+                packet("cam6", VbanCodec::Pcm16, &[9, 0]),
+                packet("cam55", VbanCodec::Pcm16, &[9, 0]),
+                wrong_magic,
+                b"VBAN".to_vec(),
+                packet("cam5", VbanCodec::Pcm16, &[7, 0]),
+            ],
+            1,
+        );
+        assert_eq!(samples, [7]);
+    }
+}

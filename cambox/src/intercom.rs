@@ -9,7 +9,7 @@ use alsa::pcm::{Access, Format, HwParams, PCM};
 use alsa::{Direction, ValueOr};
 use anyhow::{anyhow, Context, Result};
 use std::collections::VecDeque;
-use std::net::UdpSocket;
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -18,11 +18,13 @@ use crate::playback_stall::{PlaybackObservation, PlaybackStallDetector, Playback
 
 mod playback_heal;
 mod power_button;
-use crate::vban::{VbanCodec, VbanHeader, MAX_VBAN_PACKET_SIZE, VBAN_HEADER_SIZE, VBAN_PORT};
+mod receiver;
+use crate::vban::{VBAN_HEADER_SIZE, VBAN_PORT};
 use playback_heal::{
     current_hid_identity, opened_card_identity, stall_reason_text, PlaybackHeal, Reopen,
 };
 pub use power_button::{run_power_button_loop, run_power_button_monitor};
+use receiver::VbanReceiver;
 
 // ALSA configuration - optimized for low latency
 const ALSA_DEVICE: &str = "hw:CARD=HID,DEV=0";
@@ -289,79 +291,6 @@ fn recover_alsa(pcm: &PCM, err: i32) -> bool {
 const PLAYBACK_CHECK_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 
 // =============================================================================
-// VBAN Receiver
-// =============================================================================
-
-fn run_receiver(
-    config: &IntercomConfig,
-    playback_buffer: Arc<Mutex<AudioBuffer>>,
-    running: Arc<AtomicBool>,
-    frames_received: Arc<AtomicU64>,
-) -> Result<()> {
-    let socket = UdpSocket::bind(format!("0.0.0.0:{}", VBAN_PORT))?;
-    socket
-        .set_read_timeout(Some(std::time::Duration::from_millis(100)))
-        .ok();
-
-    tracing::info!(
-        "VBAN receiver listening on port {}, stream: {}",
-        VBAN_PORT,
-        config.stream_name
-    );
-    let mut packet_buf = [0u8; MAX_VBAN_PACKET_SIZE];
-
-    while running.load(Ordering::Relaxed) {
-        match socket.recv_from(&mut packet_buf) {
-            Ok((len, _addr)) => {
-                if len < VBAN_HEADER_SIZE {
-                    continue;
-                }
-                let header = match VbanHeader::decode(&packet_buf[..len]) {
-                    Ok(h) => h,
-                    Err(_) => continue,
-                };
-                if header.stream_name_str() != config.stream_name {
-                    continue;
-                }
-
-                let audio_data = &packet_buf[VBAN_HEADER_SIZE..len];
-                let samples: Vec<i16> = match header.codec {
-                    c if c == VbanCodec::Pcm16 as u8 => audio_data
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|chunk| i16::from_le_bytes(*chunk))
-                        .collect(),
-                    c if c == VbanCodec::Float32 as u8 => audio_data
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|chunk| {
-                            let f = f32::from_le_bytes(*chunk);
-                            (f * 32767.0).clamp(-32768.0, 32767.0) as i16
-                        })
-                        .collect(),
-                    _ => audio_data
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|chunk| i16::from_le_bytes(*chunk))
-                        .collect(),
-                };
-
-                if let Ok(mut buf) = playback_buffer.lock() {
-                    buf.push_samples(&samples);
-                }
-                frames_received.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(e) => tracing::warn!("VBAN receive error: {}", e),
-        }
-    }
-    Ok(())
-}
-
-// =============================================================================
 // Main Intercom Loop
 // =============================================================================
 
@@ -515,15 +444,20 @@ fn run_intercom_inner(
     let samples_captured = Arc::new(AtomicU64::new(0));
 
     // Start VBAN receiver thread
-    let recv_config = config.clone();
-    let recv_buf = Arc::clone(&playback_buffer);
-    let recv_running = Arc::clone(&running);
-    let recv_frames = Arc::clone(&frames_received);
-    std::thread::spawn(move || {
-        if let Err(e) = run_receiver(&recv_config, recv_buf, recv_running, recv_frames) {
-            tracing::error!("VBAN receiver error: {}", e);
-        }
-    });
+    match VbanReceiver::start(
+        SocketAddr::from(([0, 0, 0, 0], VBAN_PORT)),
+        &config.stream_name,
+        Arc::clone(&playback_buffer),
+        Arc::clone(&running),
+        Arc::clone(&frames_received),
+    ) {
+        Ok(receiver) => tracing::info!(
+            "VBAN receiver listening on port {}, stream: {}",
+            receiver.port(),
+            config.stream_name
+        ),
+        Err(e) => tracing::error!("VBAN receiver error: {}", e),
+    }
 
     // Audio gains
     let sidetone_gain = config.sidetone_gain;
