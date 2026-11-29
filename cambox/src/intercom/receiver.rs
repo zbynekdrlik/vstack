@@ -235,7 +235,10 @@ mod tests {
 
     const LOCALHOST: [u8; 4] = [127, 0, 0, 1];
     // A test that frees a port and uses it again, or sends to a freed port, has its own loopback
-    // address. A test running beside it, which binds another address, cannot take that port.
+    // address, so a socket bound to another specific address cannot take that port. A socket on
+    // 0.0.0.0 still can, and the sender tests in intercom.rs bind 0.0.0.0:0, as may any other
+    // program. One race is left: such a socket gets exactly this port, out of the thousands the
+    // kernel picks from, while it is free. A test that binds the port again would then fail.
     const RESTART_IP: [u8; 4] = [127, 15, 39, 1];
     const SILENT_DROP_IP: [u8; 4] = [127, 15, 39, 2];
     const FLOOD_DROP_IP: [u8; 4] = [127, 15, 39, 3];
@@ -269,14 +272,18 @@ mod tests {
             self.start_on(VbanSocket::bind(self.addr(port))?, running)
         }
 
+        /// Start in its own thread, so a start that hangs fails the test at the deadline.
         fn start_on(&self, socket: VbanSocket, running: &Arc<AtomicBool>) -> Result<TestReceiver> {
-            let receiver = socket.start(
-                self.stream,
-                Arc::clone(&self.buffer),
-                Arc::clone(running),
-                Arc::clone(&self.received),
-            )?;
-            Ok(TestReceiver(Some(receiver)))
+            let stream = self.stream;
+            let buffer = Arc::clone(&self.buffer);
+            let running = Arc::clone(running);
+            let received = Arc::clone(&self.received);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(socket.start(stream, buffer, running, received));
+            });
+            let started = rx.recv_timeout(DEADLINE).expect("the start must return");
+            Ok(TestReceiver(Some(started?)))
         }
 
         fn addr(&self, port: u16) -> SocketAddr {
@@ -344,6 +351,60 @@ mod tests {
         let mut packet = header.encode(1).to_vec();
         packet.extend_from_slice(payload);
         packet
+    }
+
+    /// What the kernel counts for a socket's receive queue. Reading it takes no packet out.
+    struct Queue {
+        /// The bytes charged for the queued packets.
+        bytes: u32,
+        /// The packets dropped since the socket was made, for example because it was full.
+        drops: u32,
+    }
+
+    fn queue(socket: &UdpSocket) -> Queue {
+        let mut info = [0u32; libc::SK_MEMINFO_DROPS as usize + 1];
+        let mut len = std::mem::size_of_val(&info) as libc::socklen_t;
+        // SAFETY: the fd is open, and the kernel writes at most `len` bytes into `info`.
+        let result = unsafe {
+            libc::getsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(socket),
+                libc::SOL_SOCKET,
+                libc::SO_MEMINFO,
+                info.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+        assert_eq!(len as usize, std::mem::size_of_val(&info));
+        Queue {
+            bytes: info[libc::SK_MEMINFO_RMEM_ALLOC as usize],
+            drops: info[libc::SK_MEMINFO_DROPS as usize],
+        }
+    }
+
+    /// Send `packet` to `socket` until its queue is full, at most `most` times, and return how many
+    /// are queued. Each packet is counted by the kernel before the next one is sent, so none is
+    /// still on its way when this returns: a busy kernel may deliver it after send_to returned.
+    fn fill_queue(socket: &UdpSocket, packet: &[u8], most: usize) -> usize {
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = socket.local_addr().unwrap();
+        let deadline = Instant::now() + DEADLINE;
+        for queued in 0..most {
+            let before = queue(socket);
+            sender.send_to(packet, to).unwrap();
+            loop {
+                let now = queue(socket);
+                if now.drops > before.drops {
+                    return queued; // full: this packet was dropped
+                }
+                if now.bytes > before.bytes {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "packet {queued} did not arrive");
+                std::thread::yield_now();
+            }
+        }
+        most
     }
 
     /// Send `packet` again and again until `done` holds. False when the deadline passed first.
@@ -479,12 +540,10 @@ mod tests {
         let run = Run::new();
         let socket = VbanSocket::bind(run.addr(0)).unwrap();
         let to = run.addr(socket.port);
-        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
-        // On loopback a packet is in the receive queue when send_to returns.
-        for _ in 0..20 {
-            let old = packet("cam5", VbanCodec::Pcm16, &[9, 0]);
-            sender.send_to(&old, to).unwrap();
-        }
+        // As many as `start` must be able to discard, or fewer when they fill the queue.
+        let old = packet("cam5", VbanCodec::Pcm16, &[9, 0]);
+        let queued = fill_queue(&socket.socket, &old, MAX_DISCARDED_PACKETS);
+        assert!(queued > 100, "only {queued} packets were queued");
         let _receiver = run.start_on(socket, &running).unwrap();
         let new = packet("cam5", VbanCodec::Pcm16, &[7, 0]);
         let arrived = send_until(to, &new, || run.samples().contains(&7));
@@ -492,15 +551,14 @@ mod tests {
 
         assert!(arrived, "packets sent after the start must arrive");
         let old_played = run.samples().iter().filter(|&&s| s == 9).count();
-        assert_eq!(old_played, 0, "old packets in the playback buffer");
+        assert_eq!(old_played, 0, "of {queued} old packets, played");
     }
 
     #[test]
     fn the_discard_stops_at_its_limit_and_keeps_the_newest_1539() {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
         for n in 0u8..6 {
-            sender.send_to(&[n], socket.local_addr().unwrap()).unwrap();
+            assert_eq!(fill_queue(&socket, &[n], 1), 1);
         }
         assert_eq!(discard_queued(&socket, 4).unwrap(), 4);
         socket.set_read_timeout(Some(DEADLINE)).unwrap();
@@ -554,9 +612,8 @@ mod tests {
         let run = Run::at(DISCARD_DROP_IP, "cam5");
         let socket = VbanSocket::bind(run.addr(0)).unwrap();
         let to = run.addr(socket.port);
-        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
         let old = packet("cam5", VbanCodec::Pcm16, &[9, 0]);
-        sender.send_to(&old, to).unwrap();
+        assert_eq!(fill_queue(&socket.socket, &old, 1), 1);
         let receiver = run.start_on(socket, &running).unwrap();
 
         let took = drop_time(receiver);
@@ -565,13 +622,21 @@ mod tests {
         UdpSocket::bind(to).expect("the port is free after the drop");
     }
 
+    /// The queue is already full and a sender keeps sending: the start still returns, and the
+    /// receiver still gets packets. This does not prove the discard limit. Without a limit it
+    /// passed too, on dev1 with one sender and with four, because `start` finds the queue empty
+    /// sooner than that. tests/intercom_receiver_1539.rs pins the limit.
     #[test]
-    fn a_start_under_a_flood_is_bounded_1539() {
+    fn a_start_returns_and_receives_while_packets_keep_arriving_1539() {
         let running = Arc::new(AtomicBool::new(true));
         let run = Run::at(FLOOD_START_IP, "flood");
         let socket = VbanSocket::bind(run.addr(0)).unwrap();
         let to = run.addr(socket.port);
         let flood = Flood::start(to, packet("flood", VbanCodec::Pcm16, &[1, 0]));
+        assert!(
+            wait_until(|| queue(&socket.socket).drops > 0),
+            "the flood must fill the queue before the start"
+        );
         let start = Instant::now();
         let receiver = run.start_on(socket, &running).unwrap();
         let took = start.elapsed();
