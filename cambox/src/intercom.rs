@@ -434,9 +434,18 @@ fn connect_vban_sender(target_host: &str, stream_name: &str) -> Result<UdpSocket
     Ok(socket)
 }
 
-/// The sender to use after a wait for the headset card.
-fn renew_vban_sender(current: UdpSocket, _target_host: &str, _stream_name: &str) -> UdpSocket {
-    current
+/// The sender to use after a wait for the headset card, which can last for hours: a new one, so a
+/// DNS change during the wait counts. When that fails, `current` stays in use. It is never an
+/// error, because ending the run would close the card that just opened.
+fn renew_vban_sender(current: UdpSocket, target_host: &str, stream_name: &str) -> UdpSocket {
+    connect_vban_sender(target_host, stream_name).unwrap_or_else(|e| {
+        tracing::warn!(
+            "VBAN sender keeps its address from before the wait for the audio card, {} failed: {}",
+            target_host,
+            e
+        );
+        current
+    })
 }
 
 fn run_intercom_inner(
@@ -451,7 +460,8 @@ fn run_intercom_inner(
     // Every return drops it, so the port is free for the next run.
     let receive_socket = VbanSocket::bind(SocketAddr::from(([0, 0, 0, 0], VBAN_PORT)))?;
     // The sender too: a target that does not resolve ends this run before any ALSA call.
-    let vban_socket = connect_vban_sender(&config.target_host, &config.stream_name)?;
+    let mut vban_socket = connect_vban_sender(&config.target_host, &config.stream_name)?;
+    let mut waited_for_card = false;
 
     // Open ALSA devices with retry
     let capture = loop {
@@ -462,6 +472,7 @@ fn run_intercom_inner(
                     return Ok(());
                 }
                 tracing::warn!("Waiting for audio capture device: {} - retrying...", e);
+                waited_for_card = true;
                 std::thread::sleep(std::time::Duration::from_secs(2));
             }
         }
@@ -475,10 +486,15 @@ fn run_intercom_inner(
                     return Ok(());
                 }
                 tracing::warn!("Waiting for audio playback device: {} - retrying...", e);
+                waited_for_card = true;
                 std::thread::sleep(std::time::Duration::from_secs(2));
             }
         }
     };
+
+    if waited_for_card {
+        vban_socket = renew_vban_sender(vban_socket, &config.target_host, &config.stream_name);
+    }
 
     // Playback buffer for VBAN receive
     let playback_buffer = Arc::new(Mutex::new(AudioBuffer::new(SAMPLE_RATE as usize)));
