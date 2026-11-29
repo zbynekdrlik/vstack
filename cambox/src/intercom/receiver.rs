@@ -20,6 +20,50 @@ use crate::vban::{VbanCodec, VbanHeader, MAX_VBAN_PACKET_SIZE, VBAN_HEADER_SIZE}
 /// the join when a [`VbanReceiver`] is dropped.
 const READ_TIMEOUT: Duration = Duration::from_millis(100);
 
+/// The bound VBAN port of one intercom run, before its receiver thread starts. Dropping it frees
+/// the port.
+pub(super) struct VbanSocket {
+    socket: UdpSocket,
+    port: u16,
+}
+
+impl VbanSocket {
+    /// Bind `addr`. A taken port is an `Err`. The error text holds the cause, because the retry
+    /// loop prints only the outermost message.
+    pub(super) fn bind(addr: SocketAddr) -> Result<Self> {
+        let socket = UdpSocket::bind(addr)
+            .map_err(|e| anyhow!("VBAN receiver cannot bind UDP {}: {}", addr, e))?;
+        let port = socket.local_addr()?.port();
+        Ok(Self { socket, port })
+    }
+
+    /// Start receiving the packets of `stream_name` into `playback_buffer`.
+    pub(super) fn start(
+        self,
+        stream_name: &str,
+        playback_buffer: Arc<Mutex<AudioBuffer>>,
+        running: Arc<AtomicBool>,
+        frames_received: Arc<AtomicU64>,
+    ) -> Result<VbanReceiver> {
+        let Self { socket, port } = self;
+        // Without the timeout a silent port would block the thread, and the join, for ever.
+        socket
+            .set_read_timeout(Some(READ_TIMEOUT))
+            .map_err(|e| anyhow!("VBAN receiver cannot set its read timeout: {}", e))?;
+        let stream_name = stream_name.to_string();
+        let process_running = Arc::clone(&running);
+        VbanReceiver::spawn(port, running, move |stop| {
+            receive_loop(
+                &socket,
+                &stream_name,
+                &playback_buffer,
+                &frames_received,
+                || process_running.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed),
+            );
+        })
+    }
+}
+
 /// The VBAN receiver of one intercom run: it owns the thread, and the thread owns the socket.
 /// Dropping it stops and joins the thread, so the port is free for the next run. Never drop it
 /// while holding the playback buffer's lock: the thread may be waiting for that lock.
@@ -33,36 +77,6 @@ pub(super) struct VbanReceiver {
 }
 
 impl VbanReceiver {
-    /// Bind `bind` and start receiving the packets of `stream_name` into `playback_buffer`. The
-    /// bind happens before the thread starts, so a taken port is an `Err` here. The error text
-    /// holds the cause, because the retry loop prints only the outermost message.
-    pub(super) fn start(
-        bind: SocketAddr,
-        stream_name: &str,
-        playback_buffer: Arc<Mutex<AudioBuffer>>,
-        running: Arc<AtomicBool>,
-        frames_received: Arc<AtomicU64>,
-    ) -> Result<Self> {
-        let socket = UdpSocket::bind(bind)
-            .map_err(|e| anyhow!("VBAN receiver cannot bind UDP {}: {}", bind, e))?;
-        // Without the timeout a silent port would block the thread, and the join, for ever.
-        socket
-            .set_read_timeout(Some(READ_TIMEOUT))
-            .map_err(|e| anyhow!("VBAN receiver cannot set its read timeout: {}", e))?;
-        let port = socket.local_addr()?.port();
-        let stream_name = stream_name.to_string();
-        let process_running = Arc::clone(&running);
-        Self::spawn(port, running, move |stop| {
-            receive_loop(
-                &socket,
-                &stream_name,
-                &playback_buffer,
-                &frames_received,
-                || process_running.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed),
-            );
-        })
-    }
-
     /// Run `body` in the thread this guard owns. It must return soon after its flag is set.
     fn spawn(
         port: u16,
@@ -214,8 +228,7 @@ mod tests {
         }
 
         fn start(&self, port: u16, running: &Arc<AtomicBool>) -> Result<VbanReceiver> {
-            VbanReceiver::start(
-                self.addr(port),
+            VbanSocket::bind(self.addr(port))?.start(
                 self.stream,
                 Arc::clone(&self.buffer),
                 Arc::clone(running),

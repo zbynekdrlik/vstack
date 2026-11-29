@@ -25,7 +25,7 @@ use playback_heal::{
     current_hid_identity, opened_card_identity, stall_reason_text, PlaybackHeal, Reopen,
 };
 pub use power_button::{run_power_button_loop, run_power_button_monitor};
-use receiver::VbanReceiver;
+use receiver::VbanSocket;
 
 // ALSA configuration - optimized for low latency
 const ALSA_DEVICE: &str = "hw:CARD=HID,DEV=0";
@@ -450,8 +450,8 @@ fn run_intercom_inner(
 
     // Start the VBAN receiver thread. It belongs to THIS run (issue 1539): every return below drops
     // it, which stops the thread and frees the port before the next run.
-    let mut receiver = VbanReceiver::start(
-        SocketAddr::from(([0, 0, 0, 0], VBAN_PORT)),
+    let receive_socket = VbanSocket::bind(SocketAddr::from(([0, 0, 0, 0], VBAN_PORT)))?;
+    let mut receiver = receive_socket.start(
         &config.stream_name,
         Arc::clone(&playback_buffer),
         Arc::clone(&running),

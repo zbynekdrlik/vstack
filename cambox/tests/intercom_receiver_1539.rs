@@ -58,6 +58,10 @@ fn code() -> String {
     code[..tests].to_string()
 }
 
+/// The bind of the VBAN port, whose error ends the run.
+const BIND: &str =
+    "let receive_socket = VbanSocket::bind(SocketAddr::from(([0, 0, 0, 0], VBAN_PORT)))?;\n";
+
 /// Where `text` holds `needle`, which must be there exactly once.
 fn only(text: &str, needle: &str) -> usize {
     assert_eq!(text.matches(needle).count(), 1, "wanted once: {needle}");
@@ -98,9 +102,9 @@ fn the_stripper_can_read_intercom_rs_1539() {
 fn one_run_owns_its_receiver_and_returns_its_errors_1539() {
     let code = code();
     let run = one_run(&code);
-    let start = between(run, "let mut receiver = VbanReceiver::start(", ";");
+    let start = between(run, "let mut receiver = receive_socket.start(", ";");
     assert!(start.ends_with(")?"), "a start error ends the run: {start}");
-    assert!(start.contains("SocketAddr::from(([0, 0, 0, 0], VBAN_PORT))"));
+    only(run, BIND);
 
     let pass = between(
         run,
