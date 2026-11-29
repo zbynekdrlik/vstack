@@ -89,7 +89,7 @@ fn the_stripper_removes_comments_and_keeps_strings_1539() {
 
 #[test]
 fn the_stripper_can_read_intercom_rs_1539() {
-    for unsupported in [" r\"", "(r\"", "r#\"","'\"'", "'\\\"'"] {
+    for unsupported in [" r\"", "(r\"", "r#\"", "'\"'", "'\\\"'"] {
         assert!(!SOURCE.contains(unsupported), "{unsupported}");
     }
 }
