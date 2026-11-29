@@ -305,6 +305,23 @@ fn apply_intercom_priority() {
     crate::affinity::pin_off_capture_core("intercom");
 }
 
+/// Log one change the packets-stopped watch reports (issue 1539).
+fn log_receive_event(event: Option<ReceiveEvent>, stream_name: &str) {
+    match event {
+        Some(ReceiveEvent::Stopped) => tracing::warn!(
+            "Intercom packets stopped: none for stream {} on port {} in a whole status window",
+            stream_name,
+            VBAN_PORT
+        ),
+        Some(ReceiveEvent::Returned) => tracing::info!(
+            "Intercom packets are back: stream {} on port {}",
+            stream_name,
+            VBAN_PORT
+        ),
+        None => {}
+    }
+}
+
 /// `muted` is created ONCE by main.rs (starts MUTED) and shared with the power-button thread
 /// (issue 1501), so it survives the retries below.
 pub fn run_intercom(
@@ -326,13 +343,20 @@ pub fn run_intercom(
             config.target_host
         );
 
-        match run_intercom_inner(
+        let frames_received = Arc::new(AtomicU64::new(0));
+        let result = run_intercom_inner(
             &config,
             Arc::clone(&running),
             Arc::clone(&muted),
             &mut playback_heal,
             &mut receive_watch,
-        ) {
+            Arc::clone(&frames_received),
+        );
+        // However the run returned, its receiver thread is joined, so the count is final.
+        let run_total = frames_received.load(Ordering::Relaxed);
+        log_receive_event(receive_watch.end_run(run_total), &config.stream_name);
+
+        match result {
             Ok(()) => {
                 tracing::info!("Intercom stopped normally");
                 break;
@@ -402,6 +426,7 @@ fn run_intercom_inner(
     muted: Arc<AtomicBool>,
     playback_heal: &mut PlaybackHeal,
     receive_watch: &mut ReceiveWatch,
+    frames_received: Arc<AtomicU64>,
 ) -> Result<()> {
     // Take the VBAN port first (issue 1539): a taken port ends this run before any ALSA call.
     // Every return drops it, so the port is free for the next run.
@@ -448,7 +473,6 @@ fn run_intercom_inner(
     let playback_buffer = Arc::new(Mutex::new(AudioBuffer::new(SAMPLE_RATE as usize)));
 
     // Stats
-    let frames_received = Arc::new(AtomicU64::new(0));
     let frames_sent = Arc::new(AtomicU64::new(0));
     let samples_captured = Arc::new(AtomicU64::new(0));
 
@@ -747,20 +771,10 @@ fn run_intercom_inner(
             report_consumed = 0;
             report_measured_ns = 0;
 
-            match receive_watch.observe(received - last_received) {
-                Some(ReceiveEvent::Stopped) => tracing::warn!(
-                    "Intercom packets stopped: none for stream {} on port {} in the last {} s",
-                    config.stream_name,
-                    receiver.port(),
-                    last_report.elapsed().as_secs()
-                ),
-                Some(ReceiveEvent::Returned) => tracing::info!(
-                    "Intercom packets are back: stream {} on port {}",
-                    config.stream_name,
-                    receiver.port()
-                ),
-                None => {}
-            }
+            log_receive_event(
+                receive_watch.observe(received - last_received),
+                &config.stream_name,
+            );
 
             // Watchdog: if no samples captured in this period, something is wrong
             if captured == last_capture_samples && capture_rate < 1000.0 {

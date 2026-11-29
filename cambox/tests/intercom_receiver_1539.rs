@@ -157,6 +157,22 @@ fn the_watch_outlives_a_run_and_sees_every_status_window_1539() {
     let watchdog = only(run, "\"Capture stalled!");
     assert!(status_line < observed && observed < watchdog);
 
+    let logged = between(&run[status_line..], "log_receive_event(", ";");
+    only(logged, "receive_watch.observe(received - last_received)");
+
+    // After every return of a run, with that run's own count.
+    let each_run = &retry_loop[looped..];
+    let steps = [
+        "let frames_received = Arc::new(AtomicU64::new(0));\n",
+        "let result = run_intercom_inner(",
+        "Arc::clone(&frames_received),\n",
+        "let run_total = frames_received.load(Ordering::Relaxed);\n",
+        "log_receive_event(receive_watch.end_run(run_total), &config.stream_name);\n",
+        "match result {\n",
+    ]
+    .map(|step| only(each_run, step));
+    assert!(steps.is_sorted(), "in this order: {steps:?}");
+
     let stopped = between(&code, "Some(ReceiveEvent::Stopped) =>", "),");
     assert!(stopped.contains("tracing::warn!("));
     let returned = between(&code, "Some(ReceiveEvent::Returned) =>", "),");

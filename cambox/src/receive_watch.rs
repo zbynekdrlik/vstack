@@ -2,8 +2,9 @@
 //!
 //! Once per status window the intercom loop hands in the number of VBAN packets that arrived. One
 //! whole window without a packet, after packets had been arriving, is one [`ReceiveEvent::Stopped`];
-//! the first window with packets after that is one [`ReceiveEvent::Returned`]. A box that never
-//! received a packet stays quiet (no hub yet), and so does every further empty window.
+//! the first packets after that, in a whole window or in a run's unfinished last one, are one
+//! [`ReceiveEvent::Returned`]. A box that never received a packet stays quiet (no hub yet), and so
+//! does every further empty window.
 //!
 //! No I/O here, so the tests run on default features.
 
@@ -22,11 +23,14 @@ enum State {
     Stopped,
 }
 
-/// Keep ONE watch for the life of the process: after an intercom restart the packets that arrived
-/// before it still count, so a restart that never receives again is reported too.
+/// Keep ONE watch for the life of the process and call [`ReceiveWatch::end_run`] after every run.
+/// Then every packet a run received counts, also those after its last report, and a following run
+/// that stays empty for a whole window is reported as a stop.
 #[derive(Debug, Default)]
 pub struct ReceiveWatch {
     state: State,
+    /// The packets of the current run that [`ReceiveWatch::observe`] has seen.
+    reported: u64,
 }
 
 impl ReceiveWatch {
@@ -36,6 +40,21 @@ impl ReceiveWatch {
 
     /// Feed one whole status window: the packets that arrived in it.
     pub fn observe(&mut self, packets: u64) -> Option<ReceiveEvent> {
+        self.reported += packets;
+        self.advance(packets)
+    }
+
+    /// A run ended after it received `run_total` packets in all. Those that no window reported
+    /// yet count now. Without any, nothing changes: an unfinished window is never a stop.
+    pub fn end_run(&mut self, run_total: u64) -> Option<ReceiveEvent> {
+        let unreported = run_total.saturating_sub(std::mem::take(&mut self.reported));
+        if unreported == 0 {
+            return None;
+        }
+        self.advance(unreported)
+    }
+
+    fn advance(&mut self, packets: u64) -> Option<ReceiveEvent> {
         let (next, event) = match (self.state, packets > 0) {
             (State::NeverReceived | State::Receiving, true) => (State::Receiving, None),
             (State::Stopped, true) => (State::Receiving, Some(ReceiveEvent::Returned)),
@@ -44,11 +63,6 @@ impl ReceiveWatch {
         };
         self.state = next;
         event
-    }
-
-    /// A run ended after it received `run_total` packets in all.
-    pub fn end_run(&mut self, _run_total: u64) -> Option<ReceiveEvent> {
-        None
     }
 }
 
