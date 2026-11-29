@@ -420,6 +420,20 @@ impl TestableAudioBuffer {
     }
 }
 
+/// The outgoing VBAN socket. The connect resolves `target_host` once. A name that does not resolve
+/// is an `Err`.
+fn connect_vban_sender(target_host: &str, stream_name: &str) -> Result<UdpSocket> {
+    let socket = UdpSocket::bind("0.0.0.0:0")?;
+    let target_addr = format!("{}:{}", target_host, VBAN_PORT);
+    socket.connect(&target_addr)?;
+    tracing::info!(
+        "VBAN sender targeting {}, stream: {}",
+        target_addr,
+        stream_name
+    );
+    Ok(socket)
+}
+
 fn run_intercom_inner(
     config: &IntercomConfig,
     running: Arc<AtomicBool>,
@@ -460,14 +474,7 @@ fn run_intercom_inner(
     };
 
     // VBAN sender
-    let vban_socket = UdpSocket::bind("0.0.0.0:0")?;
-    let target_addr = format!("{}:{}", config.target_host, VBAN_PORT);
-    vban_socket.connect(&target_addr)?;
-    tracing::info!(
-        "VBAN sender targeting {}, stream: {}",
-        target_addr,
-        config.stream_name
-    );
+    let vban_socket = connect_vban_sender(&config.target_host, &config.stream_name)?;
 
     // Playback buffer for VBAN receive
     let playback_buffer = Arc::new(Mutex::new(AudioBuffer::new(SAMPLE_RATE as usize)));
@@ -812,6 +819,28 @@ mod tests {
         assert!((config.headphone_gain - 15.0).abs() < 0.001);
         assert!(config.limiter_enabled);
         assert!((config.limiter_threshold - 0.5).abs() < 0.001);
+    }
+
+    /// A name that can never resolve, and never reaches a DNS server: a label may have 63
+    /// characters at most, so the resolver library refuses this one itself.
+    fn unresolvable_host() -> String {
+        format!("{}.invalid", "x".repeat(64))
+    }
+
+    #[test]
+    fn a_target_that_does_not_resolve_is_an_error_1539() {
+        let error = connect_vban_sender(&unresolvable_host(), "cam5").unwrap_err();
+        // Only a failed lookup: a failed bind or connect has an OS error number.
+        let error = error.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(error.raw_os_error(), None, "{error}");
+        assert!(error.to_string().contains("lookup"), "{error}");
+    }
+
+    #[test]
+    fn the_sender_is_connected_to_the_vban_port_of_its_target_1539() {
+        let socket = connect_vban_sender("127.15.39.10", "cam5").unwrap();
+        let target = SocketAddr::from(([127, 15, 39, 10], VBAN_PORT));
+        assert_eq!(socket.peer_addr().unwrap(), target);
     }
 
     #[test]
