@@ -1,66 +1,153 @@
 //! Issue 1539: pins how `src/intercom.rs` uses the VBAN receiver and the packets-stopped watch.
 //! Their behaviour is unit-tested in `src/intercom/receiver.rs` (real UDP sockets) and
 //! `src/receive_watch.rs`; the loop that joins them cannot run without the headset card.
+//!
+//! Every check reads the code WITHOUT its comments, so a call that is commented out fails it.
 
-const INTERCOM: &str = include_str!("../src/intercom.rs");
+/// `source` without its `//` and `/* */` comments. Text inside `"..."` stays. It does not know raw
+/// strings or a `'"'` literal; `the_stripper_can_read_intercom_rs_1539` checks there are none.
+fn strip_comments(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(c) = rest.chars().next() {
+        if rest.starts_with("//") {
+            rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
+        } else if rest.starts_with("/*") {
+            let mut depth = 0usize;
+            loop {
+                if rest.starts_with("/*") {
+                    depth += 1;
+                    rest = &rest[2..];
+                } else if rest.starts_with("*/") {
+                    depth -= 1;
+                    rest = &rest[2..];
+                } else {
+                    let c = rest.chars().next().expect("an unclosed block comment");
+                    rest = &rest[c.len_utf8()..];
+                }
+                if depth == 0 {
+                    break;
+                }
+            }
+        } else if c == '"' {
+            let mut escaped = false;
+            let end = rest[1..]
+                .find(|c| {
+                    let closes = c == '"' && !escaped;
+                    escaped = c == '\\' && !escaped;
+                    closes
+                })
+                .expect("an unclosed string")
+                + 2;
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
+}
+
+const SOURCE: &str = include_str!("../src/intercom.rs");
+
+/// The code of `src/intercom.rs` without its comments and its unit tests.
+fn code() -> String {
+    let code = strip_comments(SOURCE);
+    let tests = only(&code, "#[cfg(test)]\nmod tests {");
+    code[..tests].to_string()
+}
+
+/// Where `text` holds `needle`, which must be there exactly once.
+fn only(text: &str, needle: &str) -> usize {
+    assert_eq!(text.matches(needle).count(), 1, "wanted once: {needle}");
+    text.find(needle).unwrap()
+}
 
 /// The text from the only `start` to the first `end` after it.
 fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
-    assert_eq!(text.matches(start).count(), 1, "anchor: {start}");
-    let from = &text[text.find(start).unwrap()..];
+    let from = &text[only(text, start)..];
     &from[..from
         .find(end)
         .unwrap_or_else(|| panic!("no end anchor: {end}"))]
 }
 
-/// One intercom run, from its signature to the unit tests.
-fn one_run() -> &'static str {
-    between(INTERCOM, "fn run_intercom_inner(", "#[cfg(test)]")
+/// One intercom run: from its signature to the end of the file's code.
+fn one_run(code: &str) -> &str {
+    &code[only(code, "fn run_intercom_inner(")..]
+}
+
+#[test]
+fn the_stripper_removes_comments_and_keeps_strings_1539() {
+    assert_eq!(
+        strip_comments(
+            "a(); // b();\n// c();\nd(\"// \\\" /* e */\"); /* f();\n/* g(); */ */ h();"
+        ),
+        "a(); \n\nd(\"// \\\" /* e */\");  h();"
+    );
+}
+
+#[test]
+fn the_stripper_can_read_intercom_rs_1539() {
+    for unsupported in [" r\"", "(r\"", "r#\"","'\"'", "'\\\"'"] {
+        assert!(!SOURCE.contains(unsupported), "{unsupported}");
+    }
 }
 
 #[test]
 fn one_run_owns_its_receiver_and_returns_its_errors_1539() {
-    let start = between(one_run(), "let mut receiver = VbanReceiver::start(", ";");
+    let code = code();
+    let run = one_run(&code);
+    let start = between(run, "let mut receiver = VbanReceiver::start(", ";");
     assert!(start.ends_with(")?"), "a start error ends the run: {start}");
     assert!(start.contains("SocketAddr::from(([0, 0, 0, 0], VBAN_PORT))"));
 
-    let main_loop = between(
-        one_run(),
+    let pass = between(
+        run,
         "let is_muted = muted.load(Ordering::Relaxed);",
-        "// === CAPTURE ===",
+        "let io_cap = capture.io_i16()?;",
     );
-    assert!(main_loop.contains("receiver.check()?;"));
+    let checks = pass.lines().filter(|l| l.trim() == "receiver.check()?;");
+    assert_eq!(checks.count(), 1, "checked on every pass: {pass}");
     assert!(
-        !INTERCOM.contains("thread::spawn"),
+        !code.contains("thread::spawn"),
         "no detached thread in the intercom loop"
     );
 }
 
 #[test]
 fn the_watch_outlives_a_run_and_sees_every_status_window_1539() {
-    let retry_loop = between(INTERCOM, "pub fn run_intercom(", "fn run_intercom_inner(");
-    let created = retry_loop.find("ReceiveWatch::new()").expect("created");
-    let looped = retry_loop.find("while running.load").expect("retry loop");
+    let code = code();
+    let run = one_run(&code);
+    let retry_loop = between(&code, "pub fn run_intercom(", "fn run_intercom_inner(");
+    let created = only(retry_loop, "let mut receive_watch = ReceiveWatch::new();\n");
+    let looped = only(retry_loop, "while running.load(Ordering::Relaxed) {\n");
     assert!(created < looped, "one watch for all runs");
-    assert!(!one_run().contains("ReceiveWatch::new()"));
+    only(&code, "ReceiveWatch::new()");
 
     // Before the capture watchdog, which can end the run in the same window.
-    let observed = one_run()
-        .find("receive_watch.observe(received - last_received)")
-        .expect("fed per status window");
-    let status_line = one_run().find("\"Intercom: recv {:.1} pkt/s").unwrap();
-    let watchdog = one_run().find("Capture stalled!").unwrap();
+    let observed = only(run, "receive_watch.observe(received - last_received)");
+    let status_line = only(run, "\"Intercom: recv {:.1} pkt/s");
+    let watchdog = only(run, "\"Capture stalled!");
     assert!(status_line < observed && observed < watchdog);
 
-    let stopped = between(one_run(), "Some(ReceiveEvent::Stopped) =>", "),");
+    let stopped = between(&code, "Some(ReceiveEvent::Stopped) =>", "),");
     assert!(stopped.contains("tracing::warn!("));
-    let returned = between(one_run(), "Some(ReceiveEvent::Returned) =>", "),");
+    let returned = between(&code, "Some(ReceiveEvent::Returned) =>", "),");
     assert!(returned.contains("tracing::info!("));
 }
 
 #[test]
 fn the_status_line_is_unchanged_1539() {
-    assert!(INTERCOM.contains(
-        "\"Intercom: recv {:.1} pkt/s, send {:.1} pkt/s, capture {:.0} samp/s, playback {} samp/s, playback_reopens {}, playback_refused {}\""
-    ));
+    let code = code();
+    let report = between(
+        one_run(&code),
+        "if last_report.elapsed() >= report_interval {",
+        "report_consumed = 0;",
+    );
+    let line = &report[only(report, "tracing::info!(")..];
+    only(
+        line,
+        "\"Intercom: recv {:.1} pkt/s, send {:.1} pkt/s, capture {:.0} samp/s, playback {} samp/s, playback_reopens {}, playback_refused {}\"",
+    );
 }
