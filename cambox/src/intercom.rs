@@ -434,6 +434,11 @@ fn connect_vban_sender(target_host: &str, stream_name: &str) -> Result<UdpSocket
     Ok(socket)
 }
 
+/// The sender to use after a wait for the headset card.
+fn renew_vban_sender(current: UdpSocket, _target_host: &str, _stream_name: &str) -> UdpSocket {
+    current
+}
+
 fn run_intercom_inner(
     config: &IntercomConfig,
     running: Arc<AtomicBool>,
@@ -840,6 +845,25 @@ mod tests {
         let socket = connect_vban_sender("127.15.39.10", "cam5").unwrap();
         let target = SocketAddr::from(([127, 15, 39, 10], VBAN_PORT));
         assert_eq!(socket.peer_addr().unwrap(), target);
+    }
+
+    #[test]
+    fn a_renewed_sender_goes_to_the_new_address_of_its_target_1539() {
+        let before = connect_vban_sender("127.15.39.10", "cam5").unwrap();
+        // The target's name now gives another address, as after a DNS change.
+        let after = renew_vban_sender(before, "127.15.39.11", "cam5");
+        let target = SocketAddr::from(([127, 15, 39, 11], VBAN_PORT));
+        assert_eq!(after.peer_addr().unwrap(), target);
+    }
+
+    #[test]
+    fn a_sender_that_cannot_be_renewed_keeps_its_address_1539() {
+        let before = connect_vban_sender("127.15.39.10", "cam5").unwrap();
+        let local = before.local_addr().unwrap();
+        let after = renew_vban_sender(before, &unresolvable_host(), "cam5");
+        let target = SocketAddr::from(([127, 15, 39, 10], VBAN_PORT));
+        assert_eq!(after.peer_addr().unwrap(), target);
+        assert_eq!(after.local_addr().unwrap(), local, "the same socket");
     }
 
     #[test]

@@ -167,6 +167,31 @@ fn a_failed_sender_never_touches_the_headset_card_1539() {
     only(setup, "socket.connect(&target_addr)?;\n");
 }
 
+/// A run can wait for a missing card for hours. The target is looked up again after such a wait,
+/// and that must not be able to end the run, which would close the card it just opened.
+#[test]
+fn the_sender_is_renewed_after_a_wait_for_the_card_1539() {
+    let code = code();
+    let run = one_run(&code);
+    let opened = only(run, "let mut playback = loop {\n");
+    let renewal = between(run, "if waited_for_card {\n", "}\n");
+    let renewed = only(run, "if waited_for_card {\n");
+    let started = only(run, "let mut receiver = receive_socket.start(");
+    assert!(opened < renewed && renewed < started);
+    let flat: String = renewal.split_whitespace().collect();
+    assert_eq!(
+        flat,
+        "ifwaited_for_card{vban_socket=\
+         renew_vban_sender(vban_socket,&config.target_host,&config.stream_name);"
+    );
+
+    only(run, "let mut waited_for_card = false;\n");
+    for card in ["let capture = loop {\n", "let mut playback = loop {\n"] {
+        let wait = between(run, card, "std::thread::sleep(");
+        only(wait, "waited_for_card = true;\n");
+    }
+}
+
 #[test]
 fn the_watch_outlives_a_run_and_sees_every_status_window_1539() {
     let code = code();
