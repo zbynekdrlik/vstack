@@ -45,6 +45,11 @@ impl ReceiveWatch {
         self.state = next;
         event
     }
+
+    /// A run ended after it received `run_total` packets in all.
+    pub fn end_run(&mut self, _run_total: u64) -> Option<ReceiveEvent> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -84,5 +89,45 @@ mod tests {
             events(&[1875, 0, 0, 1, 1875, 0, 0, 1875]),
             [None, STOPPED, None, RETURNED, None, STOPPED, None, RETURNED]
         );
+    }
+
+    #[test]
+    fn packets_of_a_run_that_ended_before_its_first_report_count() {
+        let mut watch = ReceiveWatch::new();
+        assert_eq!(watch.end_run(900), None);
+        assert_eq!(watch.observe(0), STOPPED, "the next run never receives");
+    }
+
+    #[test]
+    fn packets_after_the_last_report_of_a_run_are_the_return() {
+        let mut watch = ReceiveWatch::new();
+        assert_eq!(watch.observe(1875), None);
+        assert_eq!(watch.observe(0), STOPPED);
+        assert_eq!(watch.end_run(1876), RETURNED, "one unreported packet");
+        assert_eq!(watch.observe(0), STOPPED, "the next run never receives");
+    }
+
+    #[test]
+    fn an_unfinished_window_without_packets_is_never_a_stop() {
+        let mut watch = ReceiveWatch::new();
+        assert_eq!(watch.end_run(0), None);
+        assert_eq!(watch.observe(1875), None);
+        assert_eq!(watch.end_run(1875), None, "all of them were reported");
+        assert_eq!(watch.end_run(0), None, "a run that received nothing");
+        assert_eq!(
+            watch.observe(1875),
+            None,
+            "there was no stop to return from"
+        );
+    }
+
+    #[test]
+    fn reported_packets_are_not_a_return_and_each_run_counts_from_zero() {
+        let mut watch = ReceiveWatch::new();
+        assert_eq!(watch.observe(1000), None);
+        assert_eq!(watch.observe(0), STOPPED);
+        assert_eq!(watch.end_run(1000), None, "reported before the stop");
+        assert_eq!(watch.observe(0), None, "still the same stop");
+        assert_eq!(watch.end_run(5), RETURNED, "this run received 5");
     }
 }
