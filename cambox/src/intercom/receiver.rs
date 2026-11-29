@@ -327,15 +327,11 @@ mod tests {
         let second_packet = packet("cam5", VbanCodec::Pcm16, &[2, 0]);
 
         let first = Run::new();
-        let port = {
-            let receiver = first.start(0, &running).unwrap();
-            let port = receiver.port();
-            assert!(
-                send_until(port, &first_packet, || first.packets() > 0),
-                "the first run must receive"
-            );
-            port
-        };
+        let receiver = first.start(0, &running).unwrap();
+        let port = receiver.port();
+        let first_arrived = send_until(port, &first_packet, || first.packets() > 0);
+        drop_time(receiver);
+        assert!(first_arrived, "the first run must receive");
         assert!(running.load(Ordering::Relaxed), "the process still runs");
 
         let second = Run::new();
@@ -395,26 +391,52 @@ mod tests {
         );
     }
 
+    /// Sends one packet as fast as it can. Dropping it, also in a panic, stops and joins it.
+    struct Flood {
+        sending: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl Flood {
+        fn start(port: u16, packet: Vec<u8>) -> Self {
+            let sending = Arc::new(AtomicBool::new(true));
+            let keep_sending = Arc::clone(&sending);
+            let thread = std::thread::spawn(move || {
+                let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+                while keep_sending.load(Ordering::Relaxed) {
+                    // A closed port may answer with an error, which does not matter here.
+                    let _ = sender.send_to(&packet, ("127.0.0.1", port));
+                }
+            });
+            Self {
+                sending,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for Flood {
+        fn drop(&mut self) {
+            self.sending.store(false, Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let joined = thread.join();
+                if !std::thread::panicking() {
+                    joined.expect("the flood thread must not panic");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_drop_while_packets_arrive_is_bounded_1539() {
         let running = Arc::new(AtomicBool::new(true));
         let run = Run::new();
         let receiver = run.start(0, &running).unwrap();
         let port = receiver.port();
-        let sending = Arc::new(AtomicBool::new(true));
-        let keep_sending = Arc::clone(&sending);
-        let flood = std::thread::spawn(move || {
-            let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
-            let p = packet("cam5", VbanCodec::Pcm16, &[1, 0]);
-            while keep_sending.load(Ordering::Relaxed) {
-                // A closed port may answer with an error, which does not matter here.
-                let _ = sender.send_to(&p, ("127.0.0.1", port));
-            }
-        });
+        let flood = Flood::start(port, packet("cam5", VbanCodec::Pcm16, &[1, 0]));
         let arrived = wait_until(|| run.packets() > 0);
         let took = drop_time(receiver);
-        sending.store(false, Ordering::Relaxed);
-        flood.join().unwrap();
+        drop(flood);
         assert!(arrived);
         assert!(took < Duration::from_secs(1), "the drop took {took:?}");
     }
