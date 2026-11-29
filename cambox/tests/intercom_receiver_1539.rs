@@ -141,6 +141,32 @@ fn a_taken_port_never_touches_the_headset_card_1539() {
     }
 }
 
+/// A target name that does not resolve ends the run and is retried every 2 s, so it must not touch
+/// the headset card either.
+#[test]
+fn a_failed_sender_never_touches_the_headset_card_1539() {
+    let code = code();
+    let run = one_run(&code);
+    let connect = "vban_socket = connect_vban_sender(&config.target_host, &config.stream_name)?;\n";
+    let connected = only(run, connect);
+    for open in [
+        "match open_alsa_capture() {",
+        "match open_alsa_playback() {",
+    ] {
+        assert!(connected < only(run, open), "connected before: {open}");
+    }
+    let between_both = run[only(run, BIND) + BIND.len()..connected].trim();
+    assert!(
+        ["let", "let mut"].contains(&between_both),
+        "right after the bind, not: {between_both}"
+    );
+
+    // The lookup and the connect themselves, and their errors.
+    let setup = between(&code, "fn connect_vban_sender(", "\n}\n");
+    assert!(!setup.contains("alsa") && !setup.contains("PCM"), "{setup}");
+    only(setup, "socket.connect(&target_addr)?;\n");
+}
+
 #[test]
 fn the_watch_outlives_a_run_and_sees_every_status_window_1539() {
     let code = code();
