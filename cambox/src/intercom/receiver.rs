@@ -184,15 +184,30 @@ mod tests {
     /// The bound on every wait below; a wait ends as soon as its condition holds.
     const DEADLINE: Duration = Duration::from_secs(5);
 
-    /// One intercom run's receive state: its own buffer and counter.
+    const LOCALHOST: [u8; 4] = [127, 0, 0, 1];
+    // A test that frees a port and uses it again, or sends to a freed port, has its own loopback
+    // address. A test running beside it, which binds another address, cannot take that port.
+    const RESTART_IP: [u8; 4] = [127, 15, 39, 1];
+    const SILENT_DROP_IP: [u8; 4] = [127, 15, 39, 2];
+    const FLOOD_DROP_IP: [u8; 4] = [127, 15, 39, 3];
+
+    /// One intercom run's receive state: its address, stream, buffer and counter.
     struct Run {
+        ip: [u8; 4],
+        stream: &'static str,
         buffer: Arc<Mutex<AudioBuffer>>,
         received: Arc<AtomicU64>,
     }
 
     impl Run {
         fn new() -> Self {
+            Self::at(LOCALHOST, "cam5")
+        }
+
+        fn at(ip: [u8; 4], stream: &'static str) -> Self {
             Self {
+                ip,
+                stream,
                 buffer: Arc::new(Mutex::new(AudioBuffer::new(48_000))),
                 received: Arc::new(AtomicU64::new(0)),
             }
@@ -200,12 +215,16 @@ mod tests {
 
         fn start(&self, port: u16, running: &Arc<AtomicBool>) -> Result<VbanReceiver> {
             VbanReceiver::start(
-                SocketAddr::from(([127, 0, 0, 1], port)),
-                "cam5",
+                self.addr(port),
+                self.stream,
                 Arc::clone(&self.buffer),
                 Arc::clone(running),
                 Arc::clone(&self.received),
             )
+        }
+
+        fn addr(&self, port: u16) -> SocketAddr {
+            SocketAddr::from((self.ip, port))
         }
 
         fn packets(&self) -> u64 {
@@ -226,14 +245,14 @@ mod tests {
     }
 
     /// Send `packet` again and again until `done` holds. False when the deadline passed first.
-    fn send_until(port: u16, packet: &[u8], done: impl Fn() -> bool) -> bool {
+    fn send_until(to: SocketAddr, packet: &[u8], done: impl Fn() -> bool) -> bool {
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
         let deadline = Instant::now() + DEADLINE;
         while !done() {
             if Instant::now() >= deadline {
                 return false;
             }
-            sender.send_to(packet, ("127.0.0.1", port)).unwrap();
+            sender.send_to(packet, to).unwrap();
             std::thread::sleep(Duration::from_millis(5));
         }
         true
@@ -258,7 +277,7 @@ mod tests {
         let receiver = run.start(0, &running).unwrap();
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
         for p in packets {
-            sender.send_to(p, ("127.0.0.1", receiver.port())).unwrap();
+            sender.send_to(p, run.addr(receiver.port())).unwrap();
         }
         let arrived = wait_until(|| run.packets() >= expected_packets);
         running.store(false, Ordering::Relaxed);
@@ -326,18 +345,18 @@ mod tests {
         let first_packet = packet("cam5", VbanCodec::Pcm16, &[1, 0]);
         let second_packet = packet("cam5", VbanCodec::Pcm16, &[2, 0]);
 
-        let first = Run::new();
+        let first = Run::at(RESTART_IP, "cam5");
         let receiver = first.start(0, &running).unwrap();
         let port = receiver.port();
-        let first_arrived = send_until(port, &first_packet, || first.packets() > 0);
+        let first_arrived = send_until(first.addr(port), &first_packet, || first.packets() > 0);
         drop_time(receiver);
         assert!(first_arrived, "the first run must receive");
         assert!(running.load(Ordering::Relaxed), "the process still runs");
 
-        let second = Run::new();
+        let second = Run::at(RESTART_IP, "cam5");
         let started = second.start(port, &running);
         let start_error = started.as_ref().err().map(|e| e.to_string());
-        let arrived = send_until(port, &second_packet, || second.packets() > 0);
+        let arrived = send_until(second.addr(port), &second_packet, || second.packets() > 0);
         let into_old_buffer = first.samples().contains(&2);
         running.store(false, Ordering::Relaxed);
 
@@ -377,13 +396,13 @@ mod tests {
     #[test]
     fn a_drop_on_a_silent_port_is_bounded_and_frees_the_port_1539() {
         let running = Arc::new(AtomicBool::new(true));
-        let run = Run::new();
+        let run = Run::at(SILENT_DROP_IP, "cam5");
         let receiver = run.start(0, &running).unwrap();
         let port = receiver.port();
         let took = drop_time(receiver);
         assert!(took < Duration::from_secs(1), "the drop took {took:?}");
         assert!(running.load(Ordering::Relaxed), "only this run stops");
-        UdpSocket::bind(("127.0.0.1", port)).expect("the port is free after the drop");
+        UdpSocket::bind(run.addr(port)).expect("the port is free after the drop");
         assert_eq!(
             Arc::strong_count(&run.buffer),
             1,
@@ -398,14 +417,14 @@ mod tests {
     }
 
     impl Flood {
-        fn start(port: u16, packet: Vec<u8>) -> Self {
+        fn start(to: SocketAddr, packet: Vec<u8>) -> Self {
             let sending = Arc::new(AtomicBool::new(true));
             let keep_sending = Arc::clone(&sending);
             let thread = std::thread::spawn(move || {
                 let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
                 while keep_sending.load(Ordering::Relaxed) {
                     // A closed port may answer with an error, which does not matter here.
-                    let _ = sender.send_to(&packet, ("127.0.0.1", port));
+                    let _ = sender.send_to(&packet, to);
                 }
             });
             Self {
@@ -430,10 +449,10 @@ mod tests {
     #[test]
     fn a_drop_while_packets_arrive_is_bounded_1539() {
         let running = Arc::new(AtomicBool::new(true));
-        let run = Run::new();
+        let run = Run::at(FLOOD_DROP_IP, "flood");
         let receiver = run.start(0, &running).unwrap();
         let port = receiver.port();
-        let flood = Flood::start(port, packet("cam5", VbanCodec::Pcm16, &[1, 0]));
+        let flood = Flood::start(run.addr(port), packet("flood", VbanCodec::Pcm16, &[1, 0]));
         let arrived = wait_until(|| run.packets() > 0);
         let took = drop_time(receiver);
         drop(flood);
