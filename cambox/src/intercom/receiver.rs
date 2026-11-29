@@ -265,17 +265,18 @@ mod tests {
             }
         }
 
-        fn start(&self, port: u16, running: &Arc<AtomicBool>) -> Result<VbanReceiver> {
+        fn start(&self, port: u16, running: &Arc<AtomicBool>) -> Result<TestReceiver> {
             self.start_on(VbanSocket::bind(self.addr(port))?, running)
         }
 
-        fn start_on(&self, socket: VbanSocket, running: &Arc<AtomicBool>) -> Result<VbanReceiver> {
-            socket.start(
+        fn start_on(&self, socket: VbanSocket, running: &Arc<AtomicBool>) -> Result<TestReceiver> {
+            let receiver = socket.start(
                 self.stream,
                 Arc::clone(&self.buffer),
                 Arc::clone(running),
                 Arc::clone(&self.received),
-            )
+            )?;
+            Ok(TestReceiver(Some(receiver)))
         }
 
         fn addr(&self, port: u16) -> SocketAddr {
@@ -290,6 +291,52 @@ mod tests {
             let buf = self.buffer.lock().unwrap();
             buf.samples.iter().copied().collect()
         }
+    }
+
+    /// A receiver whose drop fails the test at the deadline when the join hangs, also when the
+    /// test only lets it go out of scope.
+    struct TestReceiver(Option<VbanReceiver>);
+
+    impl TestReceiver {
+        /// Drop the receiver in its own thread. `None` when that did not return in time.
+        fn timed_drop(&mut self) -> Option<Duration> {
+            let receiver = self.0.take()?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let start = Instant::now();
+                drop(receiver);
+                let _ = tx.send(start.elapsed());
+            });
+            rx.recv_timeout(DEADLINE).ok()
+        }
+    }
+
+    impl std::ops::Deref for TestReceiver {
+        type Target = VbanReceiver;
+        fn deref(&self) -> &VbanReceiver {
+            self.0.as_ref().unwrap()
+        }
+    }
+
+    impl std::ops::DerefMut for TestReceiver {
+        fn deref_mut(&mut self) -> &mut VbanReceiver {
+            self.0.as_mut().unwrap()
+        }
+    }
+
+    impl Drop for TestReceiver {
+        fn drop(&mut self) {
+            if self.0.is_some() {
+                let returned = self.timed_drop().is_some();
+                // A second panic while a failed test unwinds would abort the test binary.
+                assert!(returned || std::thread::panicking(), "the drop must return");
+            }
+        }
+    }
+
+    /// How long the drop of `receiver` took.
+    fn drop_time(mut receiver: TestReceiver) -> Duration {
+        receiver.timed_drop().expect("the drop must return")
     }
 
     fn packet(stream: &str, codec: VbanCodec, payload: &[u8]) -> Vec<u8> {
@@ -555,17 +602,6 @@ mod tests {
         };
         assert!(error.contains(&format!("127.0.0.1:{port}")), "{error}");
         assert!(error.contains("os error"), "{error}");
-    }
-
-    /// Drop `receiver` in its own thread, so a join that hangs fails the test at the deadline.
-    fn drop_time(receiver: VbanReceiver) -> Duration {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let start = Instant::now();
-            drop(receiver);
-            let _ = tx.send(start.elapsed());
-        });
-        rx.recv_timeout(DEADLINE).expect("the drop must return")
     }
 
     #[test]
