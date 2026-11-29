@@ -11,5 +11,9 @@ links = "SvtJpegxs"
 [lib]
 path = "src/lib.rs"
 
+[dependencies]
+# vstack#35: the encoder threads' CPU clocks (clock_gettime).
+libc = "0.2"
+
 [build-dependencies]
 cmake = "0.1"

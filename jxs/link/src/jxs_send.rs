@@ -608,6 +608,8 @@ mod control;
 #[cfg(feature = "jxs")]
 mod handoff;
 #[cfg(feature = "jxs")]
+mod probe;
+#[cfg(feature = "jxs")]
 mod raw_intake;
 
 mod options;
@@ -1119,6 +1121,51 @@ mod tests {
         assert!(win.fec_sent > 0, "{line}");
         assert!(win.wire_ms_max > 100.0, "{line}");
         assert_eq!(win.send_errors, 0, "{line}");
+    }
+
+    /// vstack#35: a real 1080p stream fills the slowest frame's split: the encoder pool's
+    /// threads, its CPU while that frame was in flight, the packet thread's and the whole
+    /// process's counters, and what reading them cost per frame (printed: the measured cost).
+    #[cfg(feature = "jxs")]
+    #[test]
+    fn a_1080p_stream_splits_its_slowest_frame_and_prices_the_readings() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        set_int_opt(rx.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, 8 << 20);
+        let port = rx.local_addr().unwrap().port();
+        let (mut h, ready_rx) = JxsHandoff::unstarted();
+        let (w, ht) = (1920u32, 1080u32);
+        let frame: Vec<u8> = (0..w * ht * 2).map(|i| (i % 249) as u8).collect();
+        let socket = JxsSocket::connect(&format!("127.0.0.1:{port}")).unwrap();
+        let opts = SenderOptions::new(BppMode::Fixed(6), None);
+        assert!(h.start_threads(ready_rx, socket, 5, vec![], opts));
+        let deadline = std::time::Instant::now() + 3 * STATUS_PERIOD;
+        let mut k = 0;
+        let win = loop {
+            assert!(std::time::Instant::now() < deadline, "no status window");
+            h.offer(&jf(&frame, w, ht, tc(k), true));
+            k += 2;
+            std::thread::sleep(std::time::Duration::from_millis(33));
+            let (seq, win) = *h.published.lock().unwrap();
+            if seq > 0 && win.frames > 0 {
+                break win;
+            }
+        };
+        let line = win.status_line();
+        eprintln!("{line}");
+        let pool = win.enc_threads.expect("the pool's threads were recorded");
+        assert!(pool >= 3, "{line}");
+        let s = win.slowest.expect("a slowest frame");
+        assert_eq!(s.encode_ms, win.encode_ms_max, "{line}");
+        assert!(s.coded_ms <= s.encode_ms && s.wait_ms >= 0.0, "{line}");
+        // ms, not s or 1000 + s: a 1080p frame codes in a few ms, never seconds
+        assert!(s.encode_ms < 500.0 && s.coded_ms > 1.0, "{line}");
+        let cpu = s.enc_cpu_ms.expect("the pool's CPU was read");
+        assert!(cpu > 0.0, "a 1080p frame costs the pool CPU: {line}");
+        // the pool's threads cannot use more CPU than wall time each
+        assert!(cpu <= s.coded_ms * pool as f64 + 1.0, "{line}");
+        assert!(s.send.is_some() && s.whole_process.is_some(), "{line}");
+        assert_eq!(win.probe_frames, win.frames, "every frame priced: {line}");
+        assert!(win.probe_ns_max < 5_000_000, "{line}");
     }
 
     /// Issue 1387, 1.11.2026 SNV event: the camboxes booted before their network, the link

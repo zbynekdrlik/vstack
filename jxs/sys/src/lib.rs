@@ -109,6 +109,7 @@ extern "C" {
         len: *mut u32,
         last: *mut u8,
     ) -> i32;
+    fn cbjxs_enc_pool_clocks(e: *const CEnc, out: *mut i32, cap: u32) -> i32;
     fn cbjxs_enc_close(e: *mut CEnc);
     fn cbjxs_dec_open(
         codestream: *const u8,

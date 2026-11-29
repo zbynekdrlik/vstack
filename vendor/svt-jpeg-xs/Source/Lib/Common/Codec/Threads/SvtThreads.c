@@ -239,6 +239,27 @@ const char *svt_jxs_thread_short_name(const char *stage) {
     return "jxs-worker";
 }
 
+/* camera-box local patch (vstack#35, CAMERA-BOX-VENDOR.md): the threads an encoder open creates,
+ * so the host can read each one's CPU clock. Thread-local: only the opening thread's own creations
+ * are recorded. */
+static __thread pthread_t *svt_jxs_rec_buf = NULL;
+static __thread size_t     svt_jxs_rec_cap = 0;
+static __thread size_t     svt_jxs_rec_n   = 0;
+
+void svt_jxs_thread_record_begin(pthread_t *buf, size_t cap) {
+    svt_jxs_rec_buf = buf;
+    svt_jxs_rec_cap = buf != NULL ? cap : 0;
+    svt_jxs_rec_n   = 0;
+}
+
+size_t svt_jxs_thread_record_end(void) {
+    const size_t n  = svt_jxs_rec_n;
+    svt_jxs_rec_buf = NULL;
+    svt_jxs_rec_cap = 0;
+    svt_jxs_rec_n   = 0;
+    return n;
+}
+
 static void *svt_jxs_thread_start(void *arg) {
     SvtJxsThreadStart start = *(SvtJxsThreadStart *)arg;
     free(arg);
@@ -329,6 +350,12 @@ Handle_t svt_jxs_create_named_thread(void *(*thread_function)(void *), void *thr
 #if defined(__linux__)
     /* a name is a label only: a failure changes nothing */
     (void)pthread_setname_np(*th, svt_jxs_thread_short_name(name));
+    if (svt_jxs_rec_buf != NULL) {
+        if (svt_jxs_rec_n < svt_jxs_rec_cap) {
+            svt_jxs_rec_buf[svt_jxs_rec_n] = *th;
+        }
+        svt_jxs_rec_n++;
+    }
 #endif
 
     /* camera-box local patch (issue 1387, CAMERA-BOX-VENDOR.md): upstream raised every worker to

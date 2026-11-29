@@ -445,6 +445,7 @@ name = "svt-jpegxs-sys"
 version = "0.1.22"
 dependencies = [
  "cmake",
+ "libc",
 ]
 
 [[package]]
