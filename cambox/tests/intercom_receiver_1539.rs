@@ -5,7 +5,7 @@
 //! Every check reads the code WITHOUT its comments, so a call that is commented out fails it.
 
 /// `source` without its `//` and `/* */` comments. Text inside `"..."` stays. It does not know raw
-/// strings or a `'"'` literal; `the_stripper_can_read_intercom_rs_1539` checks there are none.
+/// strings or a `'"'` literal; `the_stripper_can_read_the_sources_1539` checks there are none.
 fn strip_comments(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let mut rest = source;
@@ -50,12 +50,23 @@ fn strip_comments(source: &str) -> String {
 }
 
 const SOURCE: &str = include_str!("../src/intercom.rs");
+const RECEIVER: &str = include_str!("../src/intercom/receiver.rs");
 
 /// The code of `src/intercom.rs` without its comments and its unit tests.
 fn code() -> String {
-    let code = strip_comments(SOURCE);
+    code_of(SOURCE)
+}
+
+/// `source` without its comments and its unit tests.
+fn code_of(source: &str) -> String {
+    let code = strip_comments(source);
     let tests = only(&code, "#[cfg(test)]\nmod tests {");
     code[..tests].to_string()
+}
+
+/// `text` without any whitespace.
+fn flat(text: &str) -> String {
+    text.split_whitespace().collect()
 }
 
 /// The bind of the VBAN port, whose error ends the run.
@@ -92,9 +103,10 @@ fn the_stripper_removes_comments_and_keeps_strings_1539() {
 }
 
 #[test]
-fn the_stripper_can_read_intercom_rs_1539() {
+fn the_stripper_can_read_the_sources_1539() {
     for unsupported in [" r\"", "(r\"", "r#\"", "'\"'", "'\\\"'"] {
         assert!(!SOURCE.contains(unsupported), "{unsupported}");
+        assert!(!RECEIVER.contains(unsupported), "{unsupported}");
     }
 }
 
@@ -106,17 +118,45 @@ fn one_run_owns_its_receiver_and_returns_its_errors_1539() {
     assert!(start.ends_with(")?"), "a start error ends the run: {start}");
     only(run, BIND);
 
+    // The whole start of a pass, so the check cannot sit inside a condition.
     let pass = between(
         run,
-        "let is_muted = muted.load(Ordering::Relaxed);",
+        "while running.load(Ordering::Relaxed) {\n",
         "let io_cap = capture.io_i16()?;",
     );
-    let checks = pass.lines().filter(|l| l.trim() == "receiver.check()?;");
-    assert_eq!(checks.count(), 1, "checked on every pass: {pass}");
+    assert_eq!(
+        flat(pass),
+        "whilerunning.load(Ordering::Relaxed){\
+         letis_muted=muted.load(Ordering::Relaxed);\
+         receiver.check()?;",
+        "checked on every pass"
+    );
     assert!(
         !code.contains("thread::spawn"),
         "no detached thread in the intercom loop"
     );
+}
+
+/// What the limit does is tested in `src/intercom/receiver.rs`. But a limit that is too big only
+/// matters when packets arrive faster than `start` reads them, which no test can force on every
+/// machine. So this pins the exact limit that `start` passes.
+#[test]
+fn the_start_discards_up_to_the_declared_limit_1539() {
+    let code = flat(&code_of(RECEIVER));
+    only(&code, "constMAX_DISCARDED_PACKETS:usize=4096;");
+    only(
+        &code,
+        "letSelf{socket,port}=self;\
+         letdiscarded=discard_queued(&socket,MAX_DISCARDED_PACKETS).map_err(",
+    );
+    // The declaration and the one call: nothing else can shadow or change the limit.
+    assert_eq!(code.matches("MAX_DISCARDED_PACKETS").count(), 2);
+    assert_eq!(code.matches("discard_queued(").count(), 2);
+    only(
+        &code,
+        "fndiscard_queued(socket:&UdpSocket,limit:usize)->std::io::Result<usize>{",
+    );
+    only(&code, "for_in0..limit{matchsocket.recv_from(");
 }
 
 /// cam5's headset card shares a USB controller with the video grabber, so a taken port must never
@@ -178,9 +218,8 @@ fn the_sender_is_renewed_after_a_wait_for_the_card_1539() {
     let renewed = only(run, "if waited_for_card {\n");
     let started = only(run, "let mut receiver = receive_socket.start(");
     assert!(opened < renewed && renewed < started);
-    let flat: String = renewal.split_whitespace().collect();
     assert_eq!(
-        flat,
+        flat(renewal),
         "ifwaited_for_card{vban_socket=\
          renew_vban_sender(vban_socket,&config.target_host,&config.stream_name);"
     );
