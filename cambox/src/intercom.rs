@@ -445,6 +445,8 @@ fn run_intercom_inner(
     // Take the VBAN port first (issue 1539): a taken port ends this run before any ALSA call.
     // Every return drops it, so the port is free for the next run.
     let receive_socket = VbanSocket::bind(SocketAddr::from(([0, 0, 0, 0], VBAN_PORT)))?;
+    // The sender too: a target that does not resolve ends this run before any ALSA call.
+    let vban_socket = connect_vban_sender(&config.target_host, &config.stream_name)?;
 
     // Open ALSA devices with retry
     let capture = loop {
@@ -472,9 +474,6 @@ fn run_intercom_inner(
             }
         }
     };
-
-    // VBAN sender
-    let vban_socket = connect_vban_sender(&config.target_host, &config.stream_name)?;
 
     // Playback buffer for VBAN receive
     let playback_buffer = Arc::new(Mutex::new(AudioBuffer::new(SAMPLE_RATE as usize)));
