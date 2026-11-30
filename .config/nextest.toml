@@ -3,3 +3,20 @@
 # so a hung test fails the job instead of running to the job's `timeout-minutes` cap.
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 8 }
+
+# vstack#38: the resend bench encodes and decodes 1080p live and judges timing; it takes every
+# test thread, so no other test shares the CPU with it.
+[[profile.default.overrides]]
+filter = 'test(/jxs_resend_bench::/)'
+threads-required = "num-cpus"
+
+# cargo-mutants runs each mutant under this profile (NEXTEST_PROFILE=mutants, set in CI and in
+# .claude/rules/ci-mutants.md): the live 1080p resend bench (10 s, the whole CPU) stays out of the
+# per-mutant suite; the code it drives is covered by the unit tests of each part.
+[profile.mutants]
+slow-timeout = { period = "60s", terminate-after = 8 }
+# A live-codec test process holds 1.5-3 GB (1080p pictures, encoder and decoder): with one per CPU
+# and two mutants at once a local run filled dev1's 32 GB and the OOM killer took other accounts'
+# processes (airuleset, 30.11.2026). Two tests at a time per mutant.
+test-threads = 2
+default-filter = 'not test(/jxs_resend_bench::/)'

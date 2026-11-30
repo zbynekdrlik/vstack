@@ -139,7 +139,17 @@ impl JxsSocket {
     /// (issue 1387 auto bpp); anything else (a garbled datagram, a pending ICMP error) is
     /// skipped. Bounded: at most 64 datagrams per call.
     pub fn take_report(&self, camera_id: u8) -> Option<jxs_link::ReceiverReport> {
-        let mut buf = [0u8; 64];
+        self.take_report_and_requests(camera_id, None)
+    }
+
+    /// [`Self::take_report`] that also keeps the receiver's resend requests about `camera_id`
+    /// (vstack#38) in `requests`; with `None` a request is skipped like any other datagram.
+    pub fn take_report_and_requests(
+        &self,
+        camera_id: u8,
+        mut requests: Option<&mut Vec<jxs_link::resend::ResendRequest>>,
+    ) -> Option<jxs_link::ReceiverReport> {
+        let mut buf = [0u8; jxs_link::resend::MAX_RESEND_LEN];
         let mut newest: Option<jxs_link::ReceiverReport> = None;
         for _ in 0..64 {
             // SAFETY: `buf` is valid for its length; MSG_DONTWAIT never blocks.
@@ -161,9 +171,16 @@ impl JxsSocket {
                 self.read_errors.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            if let Ok(r) = jxs_link::ReceiverReport::decode(&buf[..n as usize]) {
+            let d = &buf[..n as usize];
+            if let Ok(r) = jxs_link::ReceiverReport::decode(d) {
                 if r.camera_id == camera_id {
                     newest = Some(r);
+                }
+            } else if let Some(q) = requests.as_deref_mut() {
+                if let Ok(r) = jxs_link::resend::ResendRequest::decode(d) {
+                    if r.camera_id == camera_id {
+                        q.push(r);
+                    }
                 }
             }
         }
@@ -184,10 +201,29 @@ impl JxsSocket {
     pub fn send_slice_paced(
         &self,
         datagrams: &[u8],
+        pace: Option<&mut jxs_link::pace::PaceSchedule>,
+    ) -> SliceSent {
+        let segments = jxs_link::pace::segments_per_send(pace.is_some());
+        self.send_in_groups(datagrams, pace, segments)
+    }
+
+    /// Resent datagrams (vstack#38): groups of at most [`RESEND_BURST_SEGMENTS`], each on `pace`
+    /// when there is one, so a resend never adds a long line-rate train at the receiver.
+    pub fn send_resend(
+        &self,
+        datagrams: &[u8],
+        pace: Option<&mut jxs_link::pace::PaceSchedule>,
+    ) -> SliceSent {
+        self.send_in_groups(datagrams, pace, RESEND_BURST_SEGMENTS)
+    }
+
+    fn send_in_groups(
+        &self,
+        datagrams: &[u8],
         mut pace: Option<&mut jxs_link::pace::PaceSchedule>,
+        segments: usize,
     ) -> SliceSent {
         let mut out = SliceSent::default();
-        let segments = jxs_link::pace::segments_per_send(pace.is_some());
         for r in jxs_link::pace::send_ranges(datagrams.len(), segments) {
             if let Some(p) = pace.as_deref_mut() {
                 let now = monotonic_ns();
@@ -256,8 +292,23 @@ impl JxsSocket {
         queue: &mut PacedQueue,
         pace: &mut jxs_link::pace::PaceSchedule,
     ) -> SliceSent {
+        self.send_queued_paced_with(queue, pace, |_| SliceSent::default())
+    }
+
+    /// [`Self::send_queued_paced`] that calls `between` before each send (vstack#38: resends go
+    /// ahead of the live sends still queued); what it sent is added to the result.
+    pub fn send_queued_paced_with(
+        &self,
+        queue: &mut PacedQueue,
+        pace: &mut jxs_link::pace::PaceSchedule,
+        mut between: impl FnMut(&mut jxs_link::pace::PaceSchedule) -> SliceSent,
+    ) -> SliceSent {
         let mut out = SliceSent::default();
-        while let Some(r) = queue.sends.pop_front() {
+        while queue.front().is_some() {
+            out.add(between(pace));
+            let Some(r) = queue.sends.pop_front() else {
+                break;
+            };
             let now = monotonic_ns();
             let at = pace.depart(now, jxs_link::pace::wire_bytes(r.len()));
             out.paced_ns += at.saturating_sub(now);
@@ -267,6 +318,9 @@ impl JxsSocket {
         out
     }
 }
+
+/// Datagrams per resend group (vstack#38): a quarter of a live burst.
+pub const RESEND_BURST_SEGMENTS: usize = 4;
 
 /// The longest a paced sender waits between two looks at the encoder (vstack#27): far under
 /// one burst's wire time at the spread (16 datagrams, ~270 us at 721 Mb/s).

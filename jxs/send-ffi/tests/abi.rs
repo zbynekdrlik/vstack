@@ -98,7 +98,8 @@ fn pins() -> Vec<(String, usize)> {
         bpp_max,
         reserved,
         pace_mbps,
-        reserved2
+        resend_hold_ms,
+        resend_cap
     );
     off!(
         "cbjxs_send_picture",
@@ -146,8 +147,8 @@ fn pins() -> Vec<(String, usize)> {
         fec_repaired
     );
     assert_eq!(
-        CBJXS_SEND_ABI_VERSION, 3,
-        "ABI 3: the automatic pace, its source and both links"
+        CBJXS_SEND_ABI_VERSION, 4,
+        "ABI 4: the resend reserve and cap (vstack#38) in what was reserved2"
     );
     v
 }

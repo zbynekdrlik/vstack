@@ -47,6 +47,9 @@ pub struct ReceiverConfig {
     pub send_reports: bool,
     /// The statistics window ([`JxsReceiver::take_window_line`]).
     pub window: Duration,
+    /// vstack#38: the reserve in ms a frame is held for resends before it is decoded (0 = off,
+    /// the default: today's path). Fixed for the receiver's life.
+    pub hold_ms: u32,
 }
 
 impl ReceiverConfig {
@@ -60,6 +63,7 @@ impl ReceiverConfig {
             late_ms: 100.0,
             send_reports: true,
             window: Duration::from_secs(5),
+            hold_ms: 0,
         }
     }
 }
@@ -231,6 +235,35 @@ pub struct JxsReceiver {
     /// The FEC repair state and its rebuilt-datagram buffer (issue 1387 item 3).
     fec: FecRepair,
     rebuilt: Vec<u8>,
+    /// vstack#38 hold: the monotonic origin of the assembler's clock, the requests due, their
+    /// bytes, the counts at the window's start and the requests sent in it.
+    origin: Instant,
+    requests: Vec<jxs_link::resend::ResendRequest>,
+    request_bytes: Vec<u8>,
+    hold_start: jxs_link::HoldCounts,
+    requests_sent: u64,
+    /// Requests sent and the most datagrams one frame missed since the last
+    /// [`Self::take_hold_stats`] (vstack#38).
+    requests_total: u64,
+    max_missing_take: u32,
+    /// The assembler's skipped frames at the window's start.
+    skipped_start: u64,
+    /// A datagram was received: the hold can no longer change ([`Self::set_hold_ms`]).
+    started: bool,
+}
+
+/// What a receiver's hold did (vstack#38), for a caller without a log of its own.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HoldStats {
+    /// The reserve in ms (0 = no hold).
+    pub hold_ms: u32,
+    /// Since the receiver opened.
+    pub counts: jxs_link::HoldCounts,
+    pub requests_sent: u64,
+    /// The most datagrams one frame missed since the last take (also without a hold).
+    pub max_missing_dgrams: u32,
+    /// Frames of which no datagram came, since the receiver opened.
+    pub frames_skipped: u64,
 }
 
 // The strih OBS source opens the receiver on one thread and polls it on another (jxs/recv-ffi's
@@ -253,8 +286,9 @@ fn push_one(
     h: &PacketHeader,
     datagram: &[u8],
     arrival: i64,
+    now_ns: u64,
 ) {
-    match assembler.push(h, &datagram[jxs_link::HEADER_LEN..], arrival, sink) {
+    match assembler.push_at(h, &datagram[jxs_link::HEADER_LEN..], arrival, now_ns, sink) {
         PushOutcome::Accepted => {}
         PushOutcome::Duplicate => window.duplicate += 1,
         PushOutcome::Stale => window.stale += 1,
@@ -265,7 +299,8 @@ fn push_one(
 
 impl JxsReceiver {
     /// Bind the listening socket. Nothing is received until the first [`Self::poll`].
-    pub fn bind(cfg: ReceiverConfig) -> std::io::Result<Self> {
+    pub fn bind(mut cfg: ReceiverConfig) -> std::io::Result<Self> {
+        cfg.hold_ms = cfg.hold_ms.min(jxs_link::assembler::MAX_HOLD_MS);
         let sock = JxsRecvSocket::bind(cfg.listen)?;
         let out = Arc::new(Mutex::new(Outbox::default()));
         let sink_out = Arc::clone(&out);
@@ -281,7 +316,10 @@ impl JxsReceiver {
         Ok(Self {
             cfg,
             sock,
-            assembler: FrameAssembler::new(),
+            assembler: FrameAssembler::with_hold(jxs_link::HoldConfig::new(
+                cfg.hold_ms,
+                jxs_link::JXS_FPS as u32,
+            )),
             sink: DecodeSink::new(callback),
             out,
             camera: cfg.camera,
@@ -301,7 +339,47 @@ impl JxsReceiver {
             wall_steps: WallSteps::default(),
             fec: FecRepair::default(),
             rebuilt: Vec::with_capacity(jxs_link::DATAGRAM_LEN),
+            origin: now,
+            requests: Vec::new(),
+            request_bytes: Vec::with_capacity(jxs_link::resend::MAX_RESEND_LEN),
+            hold_start: jxs_link::HoldCounts::default(),
+            requests_sent: 0,
+            requests_total: 0,
+            max_missing_take: 0,
+            skipped_start: 0,
+            started: false,
         })
+    }
+
+    /// vstack#38: set the reserve (ms, 0 = off, clamped to `MAX_HOLD_MS`). Only before the first
+    /// datagram: the reserve never changes while frames flow (`Err` then, nothing changed).
+    pub fn set_hold_ms(&mut self, hold_ms: u32) -> Result<(), &'static str> {
+        if self.started {
+            return Err("the reserve is fixed once the first datagram has come");
+        }
+        self.cfg.hold_ms = hold_ms.min(jxs_link::assembler::MAX_HOLD_MS);
+        self.assembler = FrameAssembler::with_hold(jxs_link::HoldConfig::new(
+            self.cfg.hold_ms,
+            jxs_link::JXS_FPS as u32,
+        ));
+        Ok(())
+    }
+
+    /// vstack#38: the hold's counters, and the most datagrams one frame missed since the last
+    /// take (taking restarts that maximum).
+    pub fn take_hold_stats(&mut self) -> HoldStats {
+        HoldStats {
+            hold_ms: self.assembler.hold().map_or(0, |_| self.cfg.hold_ms),
+            counts: self.assembler.hold_counts(),
+            requests_sent: self.requests_total,
+            max_missing_dgrams: std::mem::take(&mut self.max_missing_take),
+            frames_skipped: self.assembler.frames_skipped(),
+        }
+    }
+
+    /// vstack#38: what the hold did since the receiver opened (`None` = no hold).
+    pub fn hold_counts(&self) -> Option<jxs_link::HoldCounts> {
+        self.assembler.hold().map(|_| self.assembler.hold_counts())
     }
 
     /// The report the receiver has gathered since its last one, taken now (tests).
@@ -429,9 +507,16 @@ impl JxsReceiver {
             if now >= deadline && received {
                 return Ok(None);
             }
+            // a held frame's deadline, quiet timer or retry wakes the receiver on time (whole ms
+            // up, so the socket timeout is not set anew for every nanosecond of drift)
+            let hold_wake = self.assembler.next_wake_ns().map(|w| {
+                let ns = w.saturating_sub(self.origin.elapsed().as_nanos() as u64);
+                Duration::from_millis(ns.div_ceil(1_000_000))
+            });
             let slice = deadline
                 .saturating_duration_since(now)
                 .min(RECV_SLICE)
+                .min(hold_wake.unwrap_or(RECV_SLICE))
                 .max(Duration::from_millis(1));
             if self.timeout != Some(slice) {
                 self.sock.set_timeout(Some(slice))?;
@@ -454,9 +539,14 @@ impl JxsReceiver {
             fec,
             rebuilt,
             report,
+            origin,
             ..
         } = self;
+        let origin = *origin;
+        let started = &mut self.started;
         sock.recv_batch_from(|d, arrival, from| {
+            *started = true;
+            let now_ns = origin.elapsed().as_nanos() as u64;
             window.datagrams += 1;
             if d.first() == Some(&FEC_MAGIC) {
                 // a parity datagram of the taken camera: it may rebuild one lost datagram
@@ -471,7 +561,7 @@ impl JxsReceiver {
                         if let Ok(h) = PacketHeader::decode(rebuilt) {
                             window.fec_repaired += 1;
                             report.note_fec_repaired();
-                            push_one(assembler, sink, window, &h, rebuilt, arrival);
+                            push_one(assembler, sink, window, &h, rebuilt, arrival, now_ns);
                         }
                     }
                 }
@@ -493,20 +583,55 @@ impl JxsReceiver {
                 *sender = from;
             }
             window.bytes += (d.len() - jxs_link::HEADER_LEN) as u64;
-            push_one(assembler, sink, window, &h, d, arrival);
+            push_one(assembler, sink, window, &h, d, arrival, now_ns);
             // the parity may already be in: this datagram may complete a repair
             if fec.on_data(&h, &d[jxs_link::HEADER_LEN..], rebuilt) {
                 if let Ok(rh) = PacketHeader::decode(rebuilt) {
                     window.fec_repaired += 1;
                     report.note_fec_repaired();
-                    push_one(assembler, sink, window, &rh, rebuilt, arrival);
+                    push_one(assembler, sink, window, &rh, rebuilt, arrival, now_ns);
                 }
             }
         })?;
+        self.hold_step();
         self.note_frames();
         self.maybe_report();
         self.maybe_roll_window();
         Ok(())
+    }
+
+    /// The late bound of the report: the configured one plus what a hold may add (a held frame
+    /// is late only past the pin camera-box sets to include the reserve, vstack#38).
+    fn late_bound_ms(&self) -> f64 {
+        self.cfg.late_ms
+            + self
+                .assembler
+                .hold()
+                .map_or(0.0, |h| (h.span_ns + h.reserve_ns) as f64 / 1e6)
+    }
+
+    /// vstack#38: finish the held frames past their deadline and send the requests due.
+    fn hold_step(&mut self) {
+        if self.assembler.hold().is_none() {
+            return;
+        }
+        let now_ns = self.origin.elapsed().as_nanos() as u64;
+        self.assembler.tick(now_ns, &mut self.sink);
+        self.assembler.requests(now_ns, &mut self.requests);
+        for r in self.requests.drain(..) {
+            let Some(to) = self.sender else { continue };
+            r.encode(&mut self.request_bytes);
+            match self.sock.send_datagram(to, &self.request_bytes) {
+                Ok(()) => {
+                    self.requests_sent += 1;
+                    self.requests_total += 1;
+                }
+                Err(e) => {
+                    self.totals.report_errors += 1;
+                    self.report_error = Some(format!("resend request to {to}: {e}"));
+                }
+            }
+        }
     }
 
     fn note_frames(&mut self) {
@@ -515,6 +640,12 @@ impl JxsReceiver {
         let steps = self.wall_steps.steps_100ns();
         for (r, decoded_at, ok, opened) in &events {
             let tc = r.timecode as i64;
+            // a frame joined mid-way (the first after open or a resync) says nothing of the path
+            if !r.joined {
+                self.window.max_missing_dgrams =
+                    self.window.max_missing_dgrams.max(r.missing_dgrams);
+                self.max_missing_take = self.max_missing_take.max(r.missing_dgrams);
+            }
             self.meter.note_frame(
                 r.timecode,
                 r.first_arrival - steps,
@@ -529,11 +660,13 @@ impl JxsReceiver {
                     ms(r.last_arrival - r.first_arrival),
                     r.lost_slices,
                 );
-                let decode_us = report_decode_us(*decoded_at, r.last_arrival, *opened);
+                // a held frame's decode time includes its wait for a resend: no codec sample
+                let decode_us =
+                    report_decode_us(*decoded_at, r.last_arrival, *opened).filter(|_| !r.held);
                 self.report.note_frame(
                     r.lost_slices,
                     r.timecode,
-                    reports_late(latency_ms, self.cfg.late_ms, *opened),
+                    reports_late(latency_ms, self.late_bound_ms(), *opened),
                     decode_us,
                 );
             } else {
@@ -582,6 +715,17 @@ impl JxsReceiver {
         let el = self.window_start.elapsed();
         if el < self.cfg.window {
             return;
+        }
+        let skipped = self.assembler.frames_skipped();
+        self.window.frames_skipped = skipped - std::mem::replace(&mut self.skipped_start, skipped);
+        if self.assembler.hold().is_some() {
+            let now = self.assembler.hold_counts();
+            self.window.hold = Some(jxs_link::recv_stats::HoldWindow::between(
+                self.hold_start,
+                now,
+                std::mem::take(&mut self.requests_sent),
+            ));
+            self.hold_start = now;
         }
         self.window_line = Some(self.window.status_line(el.as_secs_f64()));
         self.totals.add_window(&self.window);
@@ -649,6 +793,9 @@ mod tests {
             lost_slices: 0,
             first_arrival: 0,
             last_arrival: 0,
+            held: false,
+            missing_dgrams: 0,
+            joined: false,
         }
     }
 
@@ -695,5 +842,194 @@ mod tests {
         assert_eq!(p.chroma(), ChromaFormat::Yuv420);
         assert_eq!(p.u().len(), 32 * 8);
         assert!(o.pool.is_empty());
+    }
+
+    #[test]
+    fn a_hold_is_set_before_the_first_datagram_only() {
+        let mut rx =
+            JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        assert_eq!(rx.set_hold_ms(5000), Ok(()), "clamped");
+        assert_eq!(rx.take_hold_stats().hold_ms, 1000);
+        assert_eq!(rx.set_hold_ms(0), Ok(()));
+        assert_eq!(rx.hold_counts(), None, "0 = off");
+        assert_eq!(rx.take_hold_stats().hold_ms, 0);
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.send_to(b"x", rx.local_addr().unwrap()).unwrap();
+        let _ = rx.poll(Duration::from_millis(50));
+        assert!(rx.set_hold_ms(20).is_err());
+    }
+
+    #[test]
+    fn a_hold_widens_the_late_bound_by_its_span_and_reserve() {
+        let mut cfg = ReceiverConfig::new("127.0.0.1:0".parse().unwrap());
+        let rx = JxsReceiver::bind(cfg).unwrap();
+        assert_eq!(rx.late_bound_ms(), 100.0);
+        assert_eq!(rx.hold_counts(), None);
+        cfg.hold_ms = 33;
+        let rx = JxsReceiver::bind(cfg).unwrap();
+        assert!((rx.late_bound_ms() - (100.0 + 33.333_334 + 33.0)).abs() < 1e-6);
+        assert_eq!(rx.hold_counts(), Some(jxs_link::HoldCounts::default()));
+    }
+
+    /// vstack#38 over a real socket: a held receiver asks the sender's address for a slice
+    /// missing behind a later one, counts the request in its window, and the bytes it took.
+    #[test]
+    fn a_held_receiver_asks_for_a_gap_and_counts_it() {
+        let mut cfg = ReceiverConfig::new("127.0.0.1:0".parse().unwrap());
+        cfg.hold_ms = 33;
+        cfg.window = Duration::from_millis(100);
+        let mut rx = JxsReceiver::bind(cfg).unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.connect(rx.local_addr().unwrap()).unwrap();
+        tx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let send_at = |tc: u64, index: u8| {
+            let mut buf = Vec::new();
+            jxs_link::build_slice_datagrams(
+                PacketHeader {
+                    camera_id: 5,
+                    timecode_100ns: tc,
+                    slice_index: index,
+                    slice_count: 3,
+                    offset: 0,
+                    slice_len: 0,
+                },
+                &[7u8; 100],
+                &mut buf,
+            )
+            .unwrap();
+            tx.send(&buf).unwrap();
+        };
+        // a whole frame first: the first frame after the open counts no missing datagrams
+        for i in 0..3 {
+            send_at(500, i);
+        }
+        send_at(1_000, 0);
+        send_at(1_000, 2);
+        let start = Instant::now();
+        let mut lines = Vec::new();
+        while start.elapsed() < Duration::from_millis(300) {
+            let _ = rx.poll(Duration::from_millis(5));
+            lines.extend(rx.take_window_line());
+        }
+        let mut b = [0u8; 2048];
+        let n = tx.recv(&mut b).unwrap();
+        let req = jxs_link::resend::ResendRequest::decode(&b[..n]).unwrap();
+        assert_eq!(req.timecode_100ns, 1_000);
+        assert_eq!(
+            req.wants,
+            vec![jxs_link::resend::Want {
+                slice_index: 1,
+                whole: true,
+                mask: 0
+            }]
+        );
+        // round 2, then the deadline conceals it: two requests in all
+        let n = tx.recv(&mut b).unwrap();
+        assert_eq!(
+            jxs_link::resend::ResendRequest::decode(&b[..n]).unwrap(),
+            req
+        );
+        assert_eq!(rx.hold_counts().unwrap().asked_slices, 1);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains(" lost_slices=1 ") && l.contains(
+                    " asked_dgrams=0 asked_slices=1 asked_again=1 recovered=0 too_late=1 requests_sent=2 "
+                )),
+            "{lines:?}"
+        );
+        assert_eq!(rx.totals().bytes, 500, "five 100-byte slices");
+        // slice 1 (one datagram, the frame's mean) never came; the maximum restarts per take
+        let h = rx.take_hold_stats();
+        assert_eq!(
+            (h.hold_ms, h.max_missing_dgrams, h.requests_sent),
+            (33, 1, 2)
+        );
+        assert_eq!(h.counts.asked_slices, 1);
+        assert_eq!(rx.take_hold_stats().max_missing_dgrams, 0);
+        assert!(
+            lines.iter().any(|l| l.contains(" max_missing_dgrams=1 ")),
+            "{lines:?}"
+        );
+    }
+
+    /// vstack#38: a request the socket refuses is counted and named, never lost silently.
+    #[test]
+    fn a_refused_request_is_counted_and_named() {
+        let mut cfg = ReceiverConfig::new("127.0.0.1:0".parse().unwrap());
+        cfg.hold_ms = 20;
+        let mut rx = JxsReceiver::bind(cfg).unwrap();
+        // port 0 is no destination: the kernel refuses the send at once
+        rx.sender = Some("127.0.0.1:0".parse().unwrap());
+        rx.requests.push(jxs_link::resend::ResendRequest {
+            camera_id: 5,
+            timecode_100ns: 1,
+            wants: vec![jxs_link::resend::Want {
+                slice_index: 0,
+                whole: true,
+                mask: 0,
+            }],
+        });
+        rx.hold_step();
+        assert_eq!(rx.totals().report_errors, 1);
+        assert_eq!(rx.take_hold_stats().requests_sent, 0);
+        assert!(rx
+            .take_last_error()
+            .is_some_and(|e| e.contains("resend request")));
+    }
+
+    /// vstack#38: each window counts its own frames of which nothing came.
+    #[test]
+    fn each_window_counts_its_own_skipped_frames() {
+        let mut cfg = ReceiverConfig::new("127.0.0.1:0".parse().unwrap());
+        cfg.window = Duration::from_millis(60);
+        let mut rx = JxsReceiver::bind(cfg).unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.connect(rx.local_addr().unwrap()).unwrap();
+        let step = 10_000_000 / jxs_link::JXS_FPS;
+        let send = |k: u64| {
+            let mut buf = Vec::new();
+            jxs_link::build_slice_datagrams(
+                PacketHeader {
+                    camera_id: 5,
+                    timecode_100ns: 1_000_000_000 + k * step,
+                    slice_index: 0,
+                    slice_count: 1,
+                    offset: 0,
+                    slice_len: 0,
+                },
+                &[7u8; 50],
+                &mut buf,
+            )
+            .unwrap();
+            tx.send(&buf).unwrap();
+        };
+        let window = |rx: &mut JxsReceiver| {
+            let start = Instant::now();
+            let mut lines = Vec::new();
+            while start.elapsed() < Duration::from_millis(150) {
+                let _ = rx.poll(Duration::from_millis(5));
+                lines.extend(rx.take_window_line());
+            }
+            lines
+        };
+        send(0);
+        send(3);
+        let first = window(&mut rx);
+        send(4);
+        send(7);
+        let second = window(&mut rx);
+        let skipped = |lines: &[String]| -> u64 {
+            lines
+                .iter()
+                .map(|l| {
+                    let v = l.split(" frames_skipped=").nth(1).unwrap();
+                    v.split(' ').next().unwrap().parse::<u64>().unwrap()
+                })
+                .sum()
+        };
+        assert_eq!(skipped(&first), 2, "{first:?}");
+        assert_eq!(skipped(&second), 2, "{second:?}");
+        assert_eq!(rx.take_hold_stats().frames_skipped, 4);
     }
 }

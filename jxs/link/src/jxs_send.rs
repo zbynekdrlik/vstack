@@ -610,6 +610,10 @@ mod handoff;
 #[cfg(feature = "jxs")]
 mod probe;
 #[cfg(feature = "jxs")]
+mod resend;
+#[cfg(feature = "jxs")]
+pub use resend::{ResendCounts, MAX_RESEND_PER_FRAME, RESEND_SHARE_PCT};
+#[cfg(feature = "jxs")]
 mod raw_intake;
 
 mod options;
@@ -1079,6 +1083,8 @@ mod tests {
         let socket = JxsSocket::connect(&format!("127.0.0.1:{port}")).unwrap();
         let mut opts = SenderOptions::new(BppMode::Fixed(8), None);
         opts.pace_mbps = 100;
+        // vstack#38: resends on, and no request comes: the frame goes out exactly as without
+        opts.resend_frames = 3;
         assert!(h.start_threads(ready_rx, socket, 5, vec![0, 1], opts));
         // the first frame's picture comes back (its frame leaves `in_flight` with it)
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1121,6 +1127,11 @@ mod tests {
         assert!(win.fec_sent > 0, "{line}");
         assert!(win.wire_ms_max > 100.0, "{line}");
         assert_eq!(win.send_errors, 0, "{line}");
+        assert_eq!(
+            win.resend,
+            Some(jxs_link::ResendWindow::default()),
+            "resends on, nothing asked: {line}"
+        );
     }
 
     /// vstack#35: a real 1080p stream fills the slowest frame's split: the encoder pool's
@@ -1166,6 +1177,7 @@ mod tests {
         assert!(s.send.is_some() && s.whole_process.is_some(), "{line}");
         assert_eq!(win.probe_frames, win.frames, "every frame priced: {line}");
         assert!(win.probe_ns_max < 5_000_000, "{line}");
+        assert_eq!(win.resend, None, "resends are off by default: {line}");
     }
 
     /// Issue 1387, 1.11.2026 SNV event: the camboxes booted before their network, the link

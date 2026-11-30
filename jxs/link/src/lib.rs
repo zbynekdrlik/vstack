@@ -23,3 +23,6 @@ pub mod jxs_bench;
 pub mod jxs_recv;
 #[cfg(target_os = "linux")]
 pub mod jxs_send;
+// vstack#38: the resend bench (the real sender and receiver through a lossy loopback relay).
+#[cfg(all(target_os = "linux", feature = "jxs"))]
+pub mod jxs_resend_bench;

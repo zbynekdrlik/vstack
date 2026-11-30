@@ -41,6 +41,8 @@ jobs:
       # Exit 2 = mutants missed; 3 = a mutant timed out (also when others were missed). Both are
       # findings, filed below. Any other non-zero exit is a tooling failure and fails the shard.
       - name: Mutate shard ${{ matrix.shard }} of 0-7
+        env:
+          NEXTEST_PROFILE: mutants
         run: |
           set -uo pipefail
           cargo mutants --shard ${{ matrix.shard }}/8 --timeout 120 --jobs 2 --all-features -- --all-targets

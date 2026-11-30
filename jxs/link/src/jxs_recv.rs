@@ -182,6 +182,11 @@ impl JxsRecvSocket {
         Ok(count)
     }
 
+    /// Send one raw datagram (vstack#38: a resend request) to `to`, like a report.
+    pub fn send_datagram(&self, to: SocketAddr, bytes: &[u8]) -> std::io::Result<()> {
+        self.sock.send_to(bytes, to).map(|_| ())
+    }
+
     /// Send one receiver report (issue 1387) from the listening socket to `to`, the address the
     /// slices came from: the sender's connected socket takes datagrams only from its peer, which
     /// is this socket.
@@ -273,7 +278,7 @@ pub use decode::{DecodeSink, FINISH_TIMEOUT};
 mod receiver;
 #[cfg(feature = "jxs")]
 pub use receiver::{
-    late_ms_for_latency, DecodedFrame, JxsReceiver, ReceiverConfig, ReceiverTotals,
+    late_ms_for_latency, DecodedFrame, HoldStats, JxsReceiver, ReceiverConfig, ReceiverTotals,
     MAX_READY_FRAMES,
 };
 
@@ -598,6 +603,9 @@ mod tests {
                 lost_slices: f.iter().filter(|p| p.is_none()).count() as u32,
                 first_arrival: 0,
                 last_arrival: 0,
+                held: false,
+                missing_dgrams: 0,
+                joined: false,
             });
         }
         let (errors, opens) = (sink.errors, sink.opens);
@@ -725,6 +733,9 @@ mod tests {
                 lost_slices: f.iter().filter(|p| p.is_none()).count() as u32,
                 first_arrival: 0,
                 last_arrival: 0,
+                held: false,
+                missing_dgrams: 0,
+                joined: false,
             });
         }
         drop(sink);
@@ -857,6 +868,9 @@ mod tests {
                 lost_slices: 0,
                 first_arrival: 0,
                 last_arrival: 0,
+                held: false,
+                missing_dgrams: 0,
+                joined: false,
             });
         }
         assert_eq!(sink.header_changes, 8);
@@ -903,6 +917,9 @@ mod tests {
                 lost_slices: 0,
                 first_arrival: 0,
                 last_arrival: 0,
+                held: false,
+                missing_dgrams: 0,
+                joined: false,
             });
         }
         assert_eq!(sink.header_changes, 2, "4 -> 5 -> 4");

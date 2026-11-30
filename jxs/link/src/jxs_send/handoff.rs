@@ -671,11 +671,19 @@ fn send(
     let mut slack_tightened = false;
     // a paced frame's sends not yet on the wire (vstack#27), reused frame after frame
     let mut queue = PacedQueue::default();
+    // vstack#38: the resends of a link that opted in (off: nothing of it runs)
+    let mut resender = (opts.resend_frames > 0)
+        .then(|| super::resend::Resender::with_cap(opts.resend_frames as usize, opts.resend_cap));
+    // off: today's 100 ms wait for a job; on: a request is served within ~1 ms between frames
+    let job_wait = Duration::from_millis(if resender.is_some() { 1 } else { 100 });
     loop {
         if last_status.elapsed() >= STATUS_PERIOD {
             stats.drain_into(&mut window);
             window.window_s = last_status.elapsed().as_secs_f64();
             bpp.fill(&mut window);
+            if let Some(r) = resender.as_mut() {
+                window.resend = Some(std::mem::take(&mut r.counts).into());
+            }
             if stats.not_yuyv.load(Ordering::Relaxed) && !warned_format {
                 tracing::warn!(
                     "jxs send: the capture is not YUYV -- frames are not sent (issue 1387)"
@@ -691,8 +699,15 @@ fn send(
             last_status = Instant::now();
         }
         stats.progress_ms.store(monotonic_ms(), Ordering::Relaxed);
-        bpp.poll(&socket, camera_id, &stats);
-        let job = match job_rx.recv_timeout(Duration::from_millis(100)) {
+        match resender.as_mut() {
+            Some(r) => {
+                // the loop's turn already counts as progress (the wedge alarm)
+                r.service(&socket, camera_id, pace.as_mut(), true);
+                bpp.poll_report(r.take_report(), &stats);
+            }
+            None => bpp.poll(&socket, camera_id, &stats),
+        }
+        let job = match job_rx.recv_timeout(job_wait) {
             Ok(j) => j,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
@@ -751,6 +766,11 @@ fn send(
                 // no packet out yet: the encoder's time ends here at the latest, the sends and the
                 // sleep after this look are this thread's own
                 codec.empty_poll(since_submit(Instant::now()));
+                if let Some(r) = resender.as_mut() {
+                    // a resend is no send of this frame: its first send and wire time stay the
+                    // frame's own (the delay signal reads them)
+                    r.service(&socket, camera_id, pace.as_mut(), false);
+                }
                 if let Some(p) = pace.as_mut() {
                     frame.add(socket.send_due(&mut queue, p, monotonic_ns()));
                 }
@@ -759,6 +779,11 @@ fn send(
             };
             codec.enter(since_submit(Instant::now()));
             stats.progress_ms.store(monotonic_ms(), Ordering::Relaxed);
+            if let Some(r) = resender.as_mut() {
+                // a resend is no send of this frame: its first send and wire time stay the
+                // frame's own (the delay signal reads them)
+                r.service(&socket, camera_id, pace.as_mut(), false);
+            }
             if index >= count || count > 255 {
                 packet_errors += 1;
                 codec.exit(since_submit(Instant::now()));
@@ -774,6 +799,14 @@ fn send(
             };
             match jxs_link::build_slice_datagrams(base, packet, &mut datagrams) {
                 Ok(_) => {
+                    if let Some(r) = resender.as_mut() {
+                        r.record(
+                            base.timecode_100ns,
+                            index as usize,
+                            count as usize,
+                            &datagrams,
+                        );
+                    }
                     frame.add(send_now(&socket, &mut queue, &mut pace, &datagrams));
                     let groups = jxs_link::fec::build_parity(&datagrams, &mut parity);
                     frame.add(send_now(&socket, &mut queue, &mut pace, &parity));
@@ -803,7 +836,13 @@ fn send(
                 let (send_end, send_end_ns) = probe::thread_mark();
                 // the paced rest of the frame, its picture already back in the pool (vstack#27)
                 if let Some(p) = pace.as_mut() {
-                    let rest = socket.send_queued_paced(&mut queue, p);
+                    let rest = match resender.as_mut() {
+                        Some(r) => socket.send_queued_paced_with(&mut queue, p, |p| {
+                            r.service(&socket, camera_id, Some(p), false);
+                            SliceSent::default()
+                        }),
+                        None => socket.send_queued_paced(&mut queue, p),
+                    };
                     if rest.first.is_some() {
                         last_sent = Some(Instant::now());
                     }

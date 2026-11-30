@@ -25,9 +25,11 @@ extern "C" {
 #endif
 
 /* Bumped on any change of a struct or a signature below. */
-#define CBJXS_SEND_ABI_VERSION 3u /* 2: cbjxs_send_config.pace_mbps, the stats' pace + wire time;
+#define CBJXS_SEND_ABI_VERSION 4u /* 2: cbjxs_send_config.pace_mbps, the stats' pace + wire time;
                                    * 3: pace_mbps 0 = AUTOMATIC from the receiver's link, the stats'
-                                   * pace_source + both links */
+                                   * pace_source + both links;
+                                   * 4: cbjxs_send_config.resend_hold_ms + resend_cap (vstack#38,
+                                   * were reserved2; 0 = off, the size is unchanged) */
 
 /* cbjxs_send_stats.pace_source: where the window's pace came from (issue 1387). */
 #define CBJXS_SEND_PACE_LINE_RATE 0u     /* the receiver's link is as fast as the sender's */
@@ -74,7 +76,17 @@ typedef struct cbjxs_send_config {
 	 * rate; half the interval until the first report names a link. 100..100000 =
 	 * that rate, fixed (an override). Paced slices go at most 16 datagrams per send. */
 	uint32_t pace_mbps;
-	uint32_t reserved2;
+	/* ABI 4 (vstack#38): resend lost datagrams to a receiver that holds its frames for a reserve.
+	 * resend_hold_ms = that receiver's reserve (cbjxs_set_hold_ms on the receiver, the same
+	 * value), 0 = OFF (the default: no history is kept and every request is ignored), at most
+	 * 1000 (more fails the open). The sender then keeps the last frames that reserve needs and
+	 * answers the receiver's requests: the original datagrams, at most 4 per send, on the same pace
+	 * as the live sends, ahead of the live sends still queued. resend_cap = the most datagrams
+	 * resent for one frame, 0 = 64, at most 4096 (more fails the open); resends also take at most 10 % of the pace per second (of
+	 * 1 Gb/s while unpaced). The status line counts resend_requests, resent, resend_missed,
+	 * resend_capped and resend_fails. */
+	uint16_t resend_hold_ms;
+	uint16_t resend_cap;
 } cbjxs_send_config;
 
 typedef struct cbjxs_send_picture {
