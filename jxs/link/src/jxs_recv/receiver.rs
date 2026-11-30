@@ -454,9 +454,11 @@ impl JxsReceiver {
             if now >= deadline && received {
                 return Ok(None);
             }
-            // a held frame's deadline, quiet timer or retry wakes the receiver on time
+            // a held frame's deadline, quiet timer or retry wakes the receiver on time (whole ms
+            // up, so the socket timeout is not set anew for every nanosecond of drift)
             let hold_wake = self.assembler.next_wake_ns().map(|w| {
-                Duration::from_nanos(w.saturating_sub(self.origin.elapsed().as_nanos() as u64))
+                let ns = w.saturating_sub(self.origin.elapsed().as_nanos() as u64);
+                Duration::from_millis(ns.div_ceil(1_000_000))
             });
             let slice = deadline
                 .saturating_duration_since(now)
@@ -543,6 +545,16 @@ impl JxsReceiver {
         Ok(())
     }
 
+    /// The late bound of the report: the configured one plus what a hold may add (a held frame
+    /// is late only past the pin camera-box sets to include the reserve, vstack#38).
+    fn late_bound_ms(&self) -> f64 {
+        self.cfg.late_ms
+            + self
+                .assembler
+                .hold()
+                .map_or(0.0, |h| (h.span_ns + h.reserve_ns) as f64 / 1e6)
+    }
+
     /// vstack#38: finish the held frames past their deadline and send the requests due.
     fn hold_step(&mut self) {
         if self.assembler.hold().is_none() {
@@ -584,11 +596,13 @@ impl JxsReceiver {
                     ms(r.last_arrival - r.first_arrival),
                     r.lost_slices,
                 );
-                let decode_us = report_decode_us(*decoded_at, r.last_arrival, *opened);
+                // a held frame's decode time includes its wait for a resend: no codec sample
+                let decode_us =
+                    report_decode_us(*decoded_at, r.last_arrival, *opened).filter(|_| !r.held);
                 self.report.note_frame(
                     r.lost_slices,
                     r.timecode,
-                    reports_late(latency_ms, self.cfg.late_ms, *opened),
+                    reports_late(latency_ms, self.late_bound_ms(), *opened),
                     decode_us,
                 );
             } else {
@@ -713,6 +727,7 @@ mod tests {
             lost_slices: 0,
             first_arrival: 0,
             last_arrival: 0,
+            held: false,
         }
     }
 
@@ -759,5 +774,17 @@ mod tests {
         assert_eq!(p.chroma(), ChromaFormat::Yuv420);
         assert_eq!(p.u().len(), 32 * 8);
         assert!(o.pool.is_empty());
+    }
+
+    #[test]
+    fn a_hold_widens_the_late_bound_by_its_span_and_reserve() {
+        let mut cfg = ReceiverConfig::new("127.0.0.1:0".parse().unwrap());
+        let rx = JxsReceiver::bind(cfg).unwrap();
+        assert_eq!(rx.late_bound_ms(), 100.0);
+        assert_eq!(rx.hold_counts(), None);
+        cfg.hold_ms = 33;
+        let rx = JxsReceiver::bind(cfg).unwrap();
+        assert!((rx.late_bound_ms() - (100.0 + 33.333_334 + 33.0)).abs() < 1e-6);
+        assert_eq!(rx.hold_counts(), Some(jxs_link::HoldCounts::default()));
     }
 }

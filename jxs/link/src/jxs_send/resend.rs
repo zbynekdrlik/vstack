@@ -20,6 +20,8 @@ use crate::jxs_link::{ReceiverReport, DATAGRAM_LEN};
 pub(super) const SERVICE_PERIOD_NS: u64 = 500_000;
 /// Datagrams resent for one frame at most.
 pub const MAX_RESEND_PER_FRAME: u32 = 64;
+/// The pace the per-second budget assumes while there is none (line rate).
+pub const UNPACED_MBPS: u32 = 1000;
 /// Resends take at most this share of the pace per second.
 pub const RESEND_SHARE_PCT: u64 = 10;
 
@@ -54,6 +56,7 @@ impl From<ResendCounts> for crate::jxs_link::ResendWindow {
             resent: c.resent,
             missed: c.missed,
             capped: c.capped,
+            send_errors: c.send_errors,
         }
     }
 }
@@ -138,7 +141,10 @@ impl Resender {
         if let Some(r) = socket.take_report_and_requests(camera_id, Some(&mut reqs)) {
             self.pending_report = Some(r);
         }
-        let budget = pace.as_ref().map(|p| per_second_budget(p.mbps()));
+        // unpaced (line rate, or before the first pace) the budget is a 1 Gb/s link's
+        let budget = Some(per_second_budget(
+            pace.as_ref().map_or(UNPACED_MBPS, |p| p.mbps()),
+        ));
         let mut out = std::mem::take(&mut self.out);
         out.clear();
         self.ends.clear();
@@ -451,5 +457,58 @@ mod tests {
         let k = r.ring.iter().find(|k| k.timecode == 300).unwrap();
         assert!(k.slices[2].is_empty() && !k.slices[0].is_empty());
         assert!(r.ring.iter().all(|k| k.timecode != 100));
+    }
+
+    /// Over a real socket, unpaced: a request read from the socket is answered with the kept
+    /// datagrams, a report read on the way is kept for the bpp control, and the budget is a
+    /// 1 Gb/s link's.
+    #[test]
+    fn service_answers_a_request_from_the_socket_and_keeps_the_report() {
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let tx = JxsSocket::connect(&rx.local_addr().unwrap().to_string()).unwrap();
+        // the receiver's socket talks back to the sender's
+        rx.connect(tx.sock.local_addr().unwrap()).unwrap();
+        let mut r = Resender::new(2);
+        let s0 = slice(100, 0, 6 * SEG);
+        r.record(100, 0, 3, &s0);
+        let mut b = Vec::new();
+        req(
+            100,
+            vec![Want {
+                slice_index: 0,
+                whole: false,
+                mask: 0b10_0001,
+            }],
+        )
+        .encode(&mut b);
+        rx.send(&b).unwrap();
+        let report = ReceiverReport {
+            camera_id: 5,
+            seq: 7,
+            ..ReceiverReport::default()
+        };
+        rx.send(&report.encode().unwrap()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let sent = r.service(&tx, 5, None, true);
+        assert_eq!(sent.errors, 0);
+        assert_eq!(r.counts.requests, 1);
+        assert_eq!(r.counts.resent, 2);
+        assert_eq!(r.take_report().map(|x| x.seq), Some(7));
+        let mut got = vec![0u8; 2048];
+        let n = rx.recv(&mut got).unwrap();
+        assert_eq!(&got[..n], &s0[..DATAGRAM_LEN]);
+        let n = rx.recv(&mut got).unwrap();
+        assert_eq!(&got[..n], &s0[5 * DATAGRAM_LEN..6 * DATAGRAM_LEN]);
+        // within half a millisecond nothing is read again unless forced
+        rx.send(&b).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        r.last_service = Some(Instant::now());
+        r.service(&tx, 5, None, false);
+        assert_eq!(r.counts.requests, 1);
+        r.service(&tx, 5, None, true);
+        assert_eq!(r.counts.requests, 2);
+        assert_eq!(per_second_budget(UNPACED_MBPS), 12_500_000);
     }
 }

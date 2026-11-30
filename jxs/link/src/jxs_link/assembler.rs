@@ -60,6 +60,9 @@ pub struct FrameReport {
     /// Receive time of the frame's first and last datagram (the caller's clock).
     pub first_arrival: i64,
     pub last_arrival: i64,
+    /// vstack#38: the frame waited in the hold for a datagram it asked for (recovered or not):
+    /// its decode time includes that wait, so it is no codec sample.
+    pub held: bool,
 }
 
 /// What became of one datagram.
@@ -147,6 +150,9 @@ impl Slot {
     }
 }
 
+/// The longest reserve a hold takes (a larger setting is clamped to it).
+pub const MAX_HOLD_MS: u32 = 1000;
+
 /// The hold of vstack#38 (module doc), fixed when the assembler is made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HoldConfig {
@@ -169,7 +175,7 @@ impl HoldConfig {
     /// a one-interval quiet timer, 3 ms between rounds, 2 rounds, `ceil(R / interval) + 3`
     /// frames held.
     pub fn new(reserve_ms: u32, fps: u32) -> Self {
-        let reserve_ns = reserve_ms as u64 * 1_000_000;
+        let reserve_ns = reserve_ms.min(MAX_HOLD_MS) as u64 * 1_000_000;
         let fps = fps.max(1) as u64;
         let interval_ns = 1_000_000_000_u64.div_ceil(fps);
         Self {
@@ -283,11 +289,16 @@ impl FrameAssembler {
                     .filter(|c| c.asks > 0 && c.asks < hold.rounds && !c.complete())
                     .map(|c| c.asked_at_ns + hold.retry_ns)
                     .min();
-                // a quiet timer already passed was acted on by `requests`
-                let quiet = Some(s.last_ns + hold.quiet_ns).filter(|&q| q > now);
-                [Some(hold.deadline_ns(s.first_ns)), quiet, retry]
+                [
+                    Some(hold.deadline_ns(s.first_ns)),
+                    Some(s.last_ns + hold.quiet_ns),
+                    retry,
+                ]
             })
             .flatten()
+            // a time already passed was acted on (`requests`), or waits behind the oldest frame
+            // (`deliver` finishes in order): never a reason to wake again at once
+            .filter(|&w| w > now)
             .min()
     }
 
@@ -314,11 +325,13 @@ impl FrameAssembler {
                 if c.complete() || c.asks >= hold.rounds {
                     continue;
                 }
-                let behind = newest.is_some_and(|n| i < n);
-                if !(behind || quiet) {
-                    continue;
-                }
-                if c.asks > 0 && now < c.asked_at_ns + hold.retry_ns {
+                if c.asks > 0 {
+                    // asked before: due again on its retry time alone (a resend that arrived
+                    // since must not hide the rest of the slice behind the quiet timer)
+                    if now < c.asked_at_ns + hold.retry_ns {
+                        continue;
+                    }
+                } else if !(newest.is_some_and(|n| i < n) || quiet) {
                     continue;
                 }
                 let missing = if c.seen { c.need & !c.mask } else { 0 };
@@ -451,7 +464,8 @@ impl FrameAssembler {
         if s.mask & bit != 0 {
             return PushOutcome::Duplicate;
         }
-        if s.asked_whole || s.asked & bit != 0 {
+        let asked = s.asked_whole || s.asked & bit != 0;
+        if asked {
             self.counts.recovered += 1;
         }
         s.data[offset..offset + payload.len()].copy_from_slice(payload);
@@ -459,7 +473,11 @@ impl FrameAssembler {
         if s.mask == s.need {
             slot.complete += 1;
         }
-        slot.last_arrival = arrival;
+        // a recovered datagram is no arrival of the frame's own sending: its first -> last
+        // span stays the path's (the congestion signal reads it)
+        if !asked {
+            slot.last_arrival = arrival;
+        }
         slot.last_ns = self.now_ns;
         self.deliver(sink);
         outcome
@@ -559,6 +577,7 @@ impl FrameAssembler {
                 lost_slices: slot.lost,
                 first_arrival: slot.first_arrival,
                 last_arrival: slot.last_arrival,
+                held: slot.slices[..slot.count].iter().any(|c| c.asks > 0),
             };
             slot.active = false;
             self.last_done = Some(report.timecode);
@@ -642,6 +661,7 @@ mod tests {
                 lost_slices: 0,
                 first_arrival: 1,
                 last_arrival: 5,
+                held: false,
             }]
         );
     }
@@ -1038,5 +1058,76 @@ mod tests {
         assert_eq!(r.done.len(), 1);
         assert_eq!(r.done[0].timecode, 100);
         assert_eq!(r.done[0].lost_slices, 3);
+    }
+
+    #[test]
+    fn an_asked_slice_is_asked_again_on_its_retry_alone_and_no_wake_lies_in_the_past() {
+        let mut a = held();
+        let mut r = Rec::default();
+        let f = frame(100, &three());
+        for d in &f[0] {
+            push_at(&mut a, d, 5 * MS, &mut r);
+        }
+        let quiet = 5 * MS + cfg().quiet_ns;
+        let mut out = Vec::new();
+        a.requests(quiet, &mut out);
+        assert_eq!(out[0].wants.len(), 2, "slices 1 and 2, whole");
+        // nothing due now: every wake lies ahead
+        assert!(a.next_wake_ns().is_some_and(|w| w > quiet));
+        // slice 1 comes back, which makes the frame active again (not quiet)
+        for d in &f[1] {
+            push_at(&mut a, d, quiet + MS, &mut r);
+        }
+        out.clear();
+        a.requests(quiet + 3 * MS, &mut out);
+        assert_eq!(
+            out[0].wants,
+            vec![Want {
+                slice_index: 2,
+                whole: true,
+                mask: 0
+            }],
+            "round 2 on its retry time, quiet or not"
+        );
+        assert!(a.next_wake_ns().is_some_and(|w| w > quiet + 3 * MS));
+    }
+
+    #[test]
+    fn a_recovered_datagram_leaves_the_frames_span_and_marks_it_held() {
+        let mut a = held();
+        let mut r = Rec::default();
+        let f = frame(100, &three());
+        let h = |d: &[u8]| PacketHeader::decode(d).unwrap();
+        a.push_at(&h(&f[0][0]), &f[0][0][HEADER_LEN..], 1_000, MS, &mut r);
+        for d in f[0][2..].iter().chain(&f[1]).chain(&f[2]) {
+            a.push_at(&h(d), &d[HEADER_LEN..], 2_000, MS, &mut r);
+        }
+        let mut out = Vec::new();
+        a.requests(2 * MS, &mut out);
+        assert_eq!(out[0].wants[0].mask, 0b010);
+        // the resend arrives much later: the frame's own span stays 1_000 -> 2_000
+        a.push_at(&h(&f[0][1]), &f[0][1][HEADER_LEN..], 90_000, 9 * MS, &mut r);
+        assert_eq!(r.done.len(), 1);
+        assert_eq!(
+            (r.done[0].first_arrival, r.done[0].last_arrival),
+            (1_000, 2_000)
+        );
+        assert!(r.done[0].held);
+        // a frame nothing was asked for is not held
+        let g = frame(200, &three());
+        for d in g.iter().flatten() {
+            push_at(&mut a, d, 40 * MS, &mut r);
+        }
+        assert!(!r.done[1].held);
+    }
+
+    #[test]
+    fn a_reserve_past_a_second_is_clamped() {
+        assert_eq!(
+            HoldConfig::new(u32::MAX, 30),
+            HoldConfig::new(MAX_HOLD_MS, 30)
+        );
+        assert_eq!(HoldConfig::new(MAX_HOLD_MS, 30).reserve_ns, 1_000_000_000);
+        assert_eq!(HoldConfig::new(MAX_HOLD_MS + 1, 30).slots, 33);
     }
 }

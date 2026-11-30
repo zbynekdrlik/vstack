@@ -603,6 +603,7 @@ mod tests {
                 lost_slices: f.iter().filter(|p| p.is_none()).count() as u32,
                 first_arrival: 0,
                 last_arrival: 0,
+                held: false,
             });
         }
         let (errors, opens) = (sink.errors, sink.opens);
@@ -730,6 +731,7 @@ mod tests {
                 lost_slices: f.iter().filter(|p| p.is_none()).count() as u32,
                 first_arrival: 0,
                 last_arrival: 0,
+                held: false,
             });
         }
         drop(sink);
@@ -862,6 +864,7 @@ mod tests {
                 lost_slices: 0,
                 first_arrival: 0,
                 last_arrival: 0,
+                held: false,
             });
         }
         assert_eq!(sink.header_changes, 8);
@@ -908,6 +911,7 @@ mod tests {
                 lost_slices: 0,
                 first_arrival: 0,
                 last_arrival: 0,
+                held: false,
             });
         }
         assert_eq!(sink.header_changes, 2, "4 -> 5 -> 4");

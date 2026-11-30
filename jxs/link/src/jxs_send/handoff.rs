@@ -935,8 +935,6 @@ fn send(
     }
 }
 
-/// One slice buffer's sends: paced, queued and only the due ones sent now (vstack#27); line
-/// rate, all at once.
 /// Resends between frames count as this thread's progress (the wedge alarm), nothing else.
 fn frame_resent(sent: SliceSent, stats: &Stats) {
     if sent.first.is_some() {
@@ -944,6 +942,8 @@ fn frame_resent(sent: SliceSent, stats: &Stats) {
     }
 }
 
+/// One slice buffer's sends: paced, queued and only the due ones sent now (vstack#27); line
+/// rate, all at once.
 fn send_now(
     socket: &JxsSocket,
     queue: &mut PacedQueue,

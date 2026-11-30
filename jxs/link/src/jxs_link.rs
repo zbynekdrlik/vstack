@@ -434,6 +434,8 @@ pub struct ResendWindow {
     pub missed: u64,
     /// Refused by the per-frame or per-second cap.
     pub capped: u64,
+    /// Resend calls that failed.
+    pub send_errors: u64,
 }
 
 /// `getrusage` counters of a thread or of the process, or their change over a frame.
@@ -587,10 +589,11 @@ impl SendWindow {
     fn resend_text(&self) -> String {
         match self.resend {
             Some(r) => format!(
-                "resend_requests={} resent={} resend_missed={} resend_capped={}",
-                r.requests, r.resent, r.missed, r.capped
+                "resend_requests={} resent={} resend_missed={} resend_capped={} resend_fails={}",
+                r.requests, r.resent, r.missed, r.capped, r.send_errors
             ),
-            None => "resend_requests=- resent=- resend_missed=- resend_capped=-".to_string(),
+            None => "resend_requests=- resent=- resend_missed=- resend_capped=- resend_fails=-"
+                .to_string(),
         }
     }
 
@@ -984,7 +987,7 @@ mod tests {
         w.note_wire(20.1);
         assert_eq!(
             w.status_line(),
-            "jxs send: fps=4.0 bpp=6 auto=on bpp_reason=clean-10s frames=2 slices=138 bytes=2000000 dropped_busy=3 in_flight=2/2 convert_ms_avg/max=0.50/0.75 handoff_age_ms_avg/min/max=25.00/21.00/29.00 capture_age_ms_avg/min/max=-/-/- first_slice_ms_avg/max=0.50/0.60 encode_ms_avg/max=15.00/16.00 send_errors=0 encode_errors=0 report_age_s=0.4 reports=5 pace_mbps=900 wire_ms_avg/max=19.80/20.10 pace_src=receiver-link rx_link_mbps=1000 tx_link_mbps=10000 path=clean cong_pct=100 queue_ms=0.5 fec_sent=300 fec_repaired=2 slot_fills=1 enc_threads=- slow_wait_ms=- slow_coded_ms=- slow_enc_cpu_ms=- slow_send_minflt/majflt/nivcsw=-/-/- slow_wholeproc_minflt/majflt/nivcsw=-/-/- probe_us_avg/max=-/- resend_requests=- resent=- resend_missed=- resend_capped=- (issue 1387)"
+            "jxs send: fps=4.0 bpp=6 auto=on bpp_reason=clean-10s frames=2 slices=138 bytes=2000000 dropped_busy=3 in_flight=2/2 convert_ms_avg/max=0.50/0.75 handoff_age_ms_avg/min/max=25.00/21.00/29.00 capture_age_ms_avg/min/max=-/-/- first_slice_ms_avg/max=0.50/0.60 encode_ms_avg/max=15.00/16.00 send_errors=0 encode_errors=0 report_age_s=0.4 reports=5 pace_mbps=900 wire_ms_avg/max=19.80/20.10 pace_src=receiver-link rx_link_mbps=1000 tx_link_mbps=10000 path=clean cong_pct=100 queue_ms=0.5 fec_sent=300 fec_repaired=2 slot_fills=1 enc_threads=- slow_wait_ms=- slow_coded_ms=- slow_enc_cpu_ms=- slow_send_minflt/majflt/nivcsw=-/-/- slow_wholeproc_minflt/majflt/nivcsw=-/-/- probe_us_avg/max=-/- resend_requests=- resent=- resend_missed=- resend_capped=- resend_fails=- (issue 1387)"
         );
         let empty = SendWindow::default().status_line();
         assert!(empty.contains("convert_ms_avg/max=0.00/0.00"), "{empty}");
@@ -1035,6 +1038,7 @@ mod tests {
             "resent=",
             "resend_missed=",
             "resend_capped=",
+            "resend_fails=",
         ];
         assert!(
             empty.contains(
@@ -1112,7 +1116,7 @@ mod tests {
         let line = w.status_line();
         assert!(
             line.ends_with(
-                " slot_fills=0 enc_threads=7 slow_wait_ms=10.30 slow_coded_ms=102.00 slow_enc_cpu_ms=12.25 slow_send_minflt/majflt/nivcsw=1/0/2 slow_wholeproc_minflt/majflt/nivcsw=-/-/- probe_us_avg/max=4.0/5.0 resend_requests=- resent=- resend_missed=- resend_capped=- (issue 1387)"
+                " slot_fills=0 enc_threads=7 slow_wait_ms=10.30 slow_coded_ms=102.00 slow_enc_cpu_ms=12.25 slow_send_minflt/majflt/nivcsw=1/0/2 slow_wholeproc_minflt/majflt/nivcsw=-/-/- probe_us_avg/max=4.0/5.0 resend_requests=- resent=- resend_missed=- resend_capped=- resend_fails=- (issue 1387)"
             ),
             "the first frame at the max is kept: {line}"
         );
@@ -1128,10 +1132,11 @@ mod tests {
             resent: 17,
             missed: 1,
             capped: 2,
+            send_errors: 4,
         });
         assert!(
             w.status_line().ends_with(
-                " resend_requests=3 resent=17 resend_missed=1 resend_capped=2 (issue 1387)"
+                " resend_requests=3 resent=17 resend_missed=1 resend_capped=2 resend_fails=4 (issue 1387)"
             ),
             "{}",
             w.status_line()
