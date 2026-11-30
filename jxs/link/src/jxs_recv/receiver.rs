@@ -934,4 +934,29 @@ mod tests {
             "{lines:?}"
         );
     }
+
+    /// vstack#38: a request the socket refuses is counted and named, never lost silently.
+    #[test]
+    fn a_refused_request_is_counted_and_named() {
+        let mut cfg = ReceiverConfig::new("127.0.0.1:0".parse().unwrap());
+        cfg.hold_ms = 20;
+        let mut rx = JxsReceiver::bind(cfg).unwrap();
+        // port 0 is no destination: the kernel refuses the send at once
+        rx.sender = Some("127.0.0.1:0".parse().unwrap());
+        rx.requests.push(jxs_link::resend::ResendRequest {
+            camera_id: 5,
+            timecode_100ns: 1,
+            wants: vec![jxs_link::resend::Want {
+                slice_index: 0,
+                whole: true,
+                mask: 0,
+            }],
+        });
+        rx.hold_step();
+        assert_eq!(rx.totals().report_errors, 1);
+        assert_eq!(rx.take_hold_stats().requests_sent, 0);
+        assert!(rx
+            .take_last_error()
+            .is_some_and(|e| e.contains("resend request")));
+    }
 }

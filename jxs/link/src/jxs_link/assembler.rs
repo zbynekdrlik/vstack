@@ -1230,4 +1230,18 @@ mod tests {
         a.flush(&mut r);
         assert_eq!(r.done[0].missing_dgrams, 2 + 3 + 3);
     }
+
+    #[test]
+    fn a_delivered_frames_timers_never_wake_the_receiver() {
+        let mut a = held();
+        let mut r = Rec::default();
+        for d in frame(100, &three()).iter().flatten() {
+            push_at(&mut a, d, MS, &mut r);
+        }
+        assert_eq!(r.done.len(), 1, "frame 100 is out, its slot free");
+        let g = frame(200, &three());
+        push_at(&mut a, &g[0][0], 5 * MS, &mut r);
+        // frame 100's quiet time (1 ms + 33.3) would come first: it is no frame any more
+        assert_eq!(a.next_wake_ns(), Some(5 * MS + cfg().quiet_ns));
+    }
 }
