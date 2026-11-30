@@ -36,7 +36,7 @@ pub struct Scenario {
     pub drop_requests: usize,
     /// The first resent datagrams of each hit frame that the relay drops.
     pub drop_resends: usize,
-    /// The picture (the sweep: 1920x1080; the CI test: 1920x544, a GitHub runner cannot encode
+    /// The picture (the sweep: 1920x1080; the CI test is smaller, a GitHub runner cannot encode
     /// and decode 1080p live with the relay beside it).
     pub width: u32,
     pub height: u32,
@@ -397,11 +397,16 @@ mod tests {
     /// One test, so the two runs never share the CPU (each encodes and decodes 1080p live).
     /// R = 0 is today's path: the burst is concealed, nothing is asked or resent. A 33 ms
     /// reserve recovers the same bursts whole, and no later picture pays for it.
+    /// A GitHub runner, instrumented for coverage on two cores, loses datagrams on loopback
+    /// itself at 1920x544 (real losses beside the relay's); 640x352 at 8 bpp (~200 datagrams a
+    /// frame) keeps up. The burst starts at datagram 40.
+    const CI_PICTURE: (u32, u32, usize) = (640, 352, 40);
+
     #[test]
     fn a_33_ms_reserve_recovers_bursts_that_today_conceals() {
         let mut s = Scenario::new(0, 20);
         s.events = 3;
-        s.height = 544;
+        (s.width, s.height, s.at) = CI_PICTURE;
         let o = run(s, 80).expect("run");
         assert!(o.relay_rcvbuf >= 1 << 20, "{o:?}");
         assert_eq!(o.hold, None);
@@ -415,18 +420,15 @@ mod tests {
 
         let mut s = Scenario::new(33, 20);
         s.events = 3;
-        s.height = 544;
+        (s.width, s.height, s.at) = CI_PICTURE;
         let o = run(s, 80).expect("run");
         let h = o.hold.expect("held");
         assert_eq!(o.hit_frames, 3, "{o:?}");
         assert_eq!(o.hit_whole, 3, "{o:?}");
         assert_eq!(h.too_late, 0, "{o:?}");
-        assert_eq!(
-            h.asked_datagrams,
-            3 * 18,
-            "only what the relay dropped: {o:?}"
-        );
+        // the relay dropped 18 data datagrams (and 2 parity) per frame: exactly those came back
+        assert_eq!(h.recovered, 3 * 18, "only what the relay dropped: {o:?}");
         assert_eq!((o.clean_damaged, o.dropped_busy), (0, 0), "{o:?}");
-        assert!(o.resent >= 3 * 18 && o.resend_capped == 0, "{o:?}");
+        assert_eq!((o.resent, o.resend_capped), (3 * 18, 0), "{o:?}");
     }
 }
