@@ -644,4 +644,22 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn a_send_exactly_idle_late_is_no_restart_and_a_first_send_starts_its_train() {
+        let burst = 16 * 1538u64;
+        let mut p = PaceSchedule::new(1000).unwrap();
+        let t = p.tolerance_ns();
+        p.depart(0, burst);
+        let due = p.due_ns().unwrap();
+        p.depart(due + IDLE_NS, burst);
+        let s = p.take_stats();
+        assert_eq!((s.restarts, s.late_ns_max), (0, 0), "idle, not late");
+        // the first send (at t/2, half a burst) starts a train; the next leaves at t, within one
+        // burst's wire time of it
+        let mut q = PaceSchedule::new(1000).unwrap();
+        assert_eq!(q.depart(t / 2, burst / 2), t / 2);
+        assert_eq!(q.depart(t, burst), t);
+        assert_eq!(q.take_stats().train_bytes_max, burst / 2 + burst);
+    }
 }
