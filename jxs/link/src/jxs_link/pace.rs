@@ -149,6 +149,36 @@ impl CodecClock {
     }
 }
 
+/// A send this late or later found the link idle (the gap between frames), not a late wake.
+pub const IDLE_NS: u64 = 2_000_000;
+
+/// What a schedule did with its sends (vstack#37, camera-box#1553: does a burst overflow a USB
+/// receiver's FIFO?). Counted in `depart` with no syscall, lock or allocation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PaceStats {
+    /// Sends that departed late but kept the schedule (on credit: up to half a burst caught up).
+    pub credit_sends: u64,
+    /// Sends later than one burst's wire time but under [`IDLE_NS`]: a late wake that restarted
+    /// the schedule (the time is lost). Later than that the link was idle (the gap between two
+    /// frames), which is no lateness.
+    pub restarts: u64,
+    /// The latest a send departed after its due time, idle gaps left out (ns).
+    pub late_ns_max: u64,
+    /// The most wire bytes that departed within one burst's wire time of a train's first send
+    /// (a paced send alone is one burst, ~24.6 kB; credit adds up to half a burst).
+    pub train_bytes_max: u64,
+}
+
+impl PaceStats {
+    /// Fold `other` (an earlier schedule's) into this one.
+    pub fn merge(&mut self, other: PaceStats) {
+        self.credit_sends += other.credit_sends;
+        self.restarts += other.restarts;
+        self.late_ns_max = self.late_ns_max.max(other.late_ns_max);
+        self.train_bytes_max = self.train_bytes_max.max(other.train_bytes_max);
+    }
+}
+
 /// The running send schedule of one paced link (module doc).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PaceSchedule {
@@ -158,6 +188,10 @@ pub struct PaceSchedule {
     /// Bits scheduled since the anchor.
     bits: u128,
     started: bool,
+    /// The current train: its first send's departure and its wire bytes so far.
+    train_start_ns: u64,
+    train_bytes: u64,
+    stats: PaceStats,
 }
 
 impl PaceSchedule {
@@ -168,6 +202,9 @@ impl PaceSchedule {
             anchor_ns: 0,
             bits: 0,
             started: false,
+            train_start_ns: 0,
+            train_bytes: 0,
+            stats: PaceStats::default(),
         })
     }
 
@@ -200,10 +237,19 @@ impl PaceSchedule {
                 // follow catch up by no more than half a burst back to back
                 let lag = ready_ns - due;
                 self.anchor_ns += lag.saturating_sub(tolerance / 2);
+                self.stats.credit_sends += 1;
+                self.stats.late_ns_max = self.stats.late_ns_max.max(lag);
                 ready_ns
             }
-            _ => {
+            due => {
                 // the first send, or the link was idle: a new run starts now
+                if let Some(due) = due {
+                    let late = ready_ns - due;
+                    if late < IDLE_NS {
+                        self.stats.restarts += 1;
+                        self.stats.late_ns_max = self.stats.late_ns_max.max(late);
+                    }
+                }
                 self.anchor_ns = ready_ns;
                 self.bits = 0;
                 self.started = true;
@@ -211,7 +257,19 @@ impl PaceSchedule {
             }
         };
         self.bits += wire_bytes as u128 * 8;
+        if self.train_bytes > 0 && depart < self.train_start_ns + tolerance {
+            self.train_bytes += wire_bytes;
+        } else {
+            self.train_start_ns = depart;
+            self.train_bytes = wire_bytes;
+        }
+        self.stats.train_bytes_max = self.stats.train_bytes_max.max(self.train_bytes);
         depart
+    }
+
+    /// What the schedule did since the last take (vstack#37).
+    pub fn take_stats(&mut self) -> PaceStats {
+        std::mem::take(&mut self.stats)
     }
 }
 
@@ -529,6 +587,61 @@ mod tests {
         assert!(
             first2 + 1 >= end1 && first2 <= end1,
             "the second frame starts where the first one's last send ends: {first2} vs {end1}"
+        );
+    }
+
+    /// vstack#37: the schedule counts its credit sends, its late restarts (never an idle gap),
+    /// the latest send and the longest train, and a take starts over.
+    #[test]
+    fn the_schedule_counts_credit_restarts_lateness_and_trains() {
+        let burst = 16 * 1538u64;
+        let mut p = PaceSchedule::new(1000).unwrap();
+        let t = p.tolerance_ns(); // one burst at 1 Gb/s: 196_864 ns
+        assert_eq!(t, 196_864);
+        p.depart(0, burst);
+        // on time: no credit, its own train
+        assert_eq!(p.depart(t, burst), t);
+        // 50 us late: credit
+        p.depart(2 * t + 50_000, burst);
+        // late past a burst but under 2 ms: a restart
+        let due = p.due_ns().unwrap();
+        p.depart(due + t + 1, burst);
+        // an idle gap (5 ms): no restart, no lateness
+        let due = p.due_ns().unwrap();
+        p.depart(due + 5_000_000, burst);
+        let s = p.take_stats();
+        assert_eq!((s.credit_sends, s.restarts), (1, 1));
+        assert_eq!(s.late_ns_max, t + 1);
+        assert_eq!(s.train_bytes_max, burst, "paced sends: one burst per train");
+        assert_eq!(p.take_stats(), PaceStats::default(), "a take starts over");
+        // a send late by half a burst keeps that as credit: the next one, ready, follows it half
+        // a burst later, so two bursts leave within one burst's wire time: one train
+        let mut q = PaceSchedule::new(1000).unwrap();
+        q.depart(0, burst);
+        assert_eq!(q.depart(t + t / 2, burst), t + t / 2);
+        assert_eq!(q.depart(0, burst), 2 * t);
+        assert_eq!(q.take_stats().train_bytes_max, 2 * burst);
+        // merging keeps the counts and the maxima
+        let mut a = PaceStats {
+            credit_sends: 1,
+            restarts: 2,
+            late_ns_max: 10,
+            train_bytes_max: 100,
+        };
+        a.merge(PaceStats {
+            credit_sends: 3,
+            restarts: 4,
+            late_ns_max: 5,
+            train_bytes_max: 200,
+        });
+        assert_eq!(
+            a,
+            PaceStats {
+                credit_sends: 4,
+                restarts: 6,
+                late_ns_max: 10,
+                train_bytes_max: 200,
+            }
         );
     }
 }
