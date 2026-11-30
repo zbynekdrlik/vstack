@@ -36,6 +36,10 @@ pub struct Scenario {
     pub drop_requests: usize,
     /// The first resent datagrams of each hit frame that the relay drops.
     pub drop_resends: usize,
+    /// The picture (the sweep: 1920x1080; the CI test: 1920x544, a GitHub runner cannot encode
+    /// and decode 1080p live with the relay beside it).
+    pub width: u32,
+    pub height: u32,
 }
 
 impl Scenario {
@@ -49,6 +53,8 @@ impl Scenario {
             events: 8,
             drop_requests: 0,
             drop_resends: 0,
+            width: 1920,
+            height: 1080,
         }
     }
 }
@@ -297,7 +303,7 @@ pub fn run(s: Scenario, frames: usize) -> Result<Outcome, String> {
         opts,
         egress_mark: false,
     })?;
-    let (w, h) = (1920u32, 1080u32);
+    let (w, h) = (s.width, s.height);
     let picture: Vec<u8> = (0..w * h * 2).map(|i| (i % 251) as u8).collect();
     let t0 = Instant::now();
     let tc0 = 1_764_460_800 * 10_000_000;
@@ -395,6 +401,7 @@ mod tests {
     fn a_33_ms_reserve_recovers_bursts_that_today_conceals() {
         let mut s = Scenario::new(0, 20);
         s.events = 3;
+        s.height = 544;
         let o = run(s, 80).expect("run");
         assert!(o.relay_rcvbuf >= 1 << 20, "{o:?}");
         assert_eq!(o.hold, None);
@@ -408,6 +415,7 @@ mod tests {
 
         let mut s = Scenario::new(33, 20);
         s.events = 3;
+        s.height = 544;
         let o = run(s, 80).expect("run");
         let h = o.hold.expect("held");
         assert_eq!(o.hit_frames, 3, "{o:?}");
