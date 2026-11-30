@@ -174,11 +174,8 @@ impl Slot {
                 unseen += 1;
             }
         }
-        let per_slice = if seen > 0 {
-            seen_dgrams.div_ceil(seen).max(1)
-        } else {
-            1
-        };
+        // a claimed frame has at least the slice its first datagram belongs to
+        let per_slice = seen_dgrams.div_ceil(seen.max(1)).max(1);
         missing + unseen * per_slice + self.recovered
     }
 }
@@ -1301,5 +1298,20 @@ mod tests {
         }
         assert!(r.done.last().unwrap().joined);
         assert_eq!(a.frames_skipped(), 2);
+    }
+
+    #[test]
+    fn a_frame_given_up_by_a_resync_never_wakes_the_receiver() {
+        let mut a = held();
+        let mut r = Rec::default();
+        push_at(&mut a, &frame(100, &three())[0][0], MS, &mut r);
+        assert!(a.next_wake_ns().is_some());
+        a.flush(&mut r);
+        assert_eq!(
+            r.done.len(),
+            1,
+            "given up, its slot free but its slices incomplete"
+        );
+        assert_eq!(a.next_wake_ns(), None);
     }
 }
