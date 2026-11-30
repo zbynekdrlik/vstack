@@ -9,6 +9,33 @@ pub fn percentile(sorted: &[f64], p: f64) -> Option<f64> {
     Some(sorted[rank.clamp(1, sorted.len()) - 1])
 }
 
+/// One window of a receiver's hold (vstack#38): the change of its [`super::HoldCounts`] and the
+/// requests it sent.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HoldWindow {
+    /// Datagrams and whole slices asked for the first time: the raw loss FEC did not repair.
+    pub asked_datagrams: u64,
+    pub asked_slices: u64,
+    pub repeated: u64,
+    pub recovered: u64,
+    pub too_late: u64,
+    pub requests_sent: u64,
+}
+
+impl HoldWindow {
+    /// The window from the counts at its start to those at its end.
+    pub fn between(start: super::HoldCounts, end: super::HoldCounts, requests_sent: u64) -> Self {
+        Self {
+            asked_datagrams: end.asked_datagrams - start.asked_datagrams,
+            asked_slices: end.asked_slices - start.asked_slices,
+            repeated: end.repeated - start.repeated,
+            recovered: end.recovered - start.recovered,
+            too_late: end.too_late - start.too_late,
+            requests_sent,
+        }
+    }
+}
+
 /// One receive window (the probe prints one line per window and resets it).
 #[derive(Debug, Default)]
 pub struct RecvWindow {
@@ -29,6 +56,8 @@ pub struct RecvWindow {
     /// Datagrams the FEC rebuilt (issue 1387 item 3), FEC datagrams that were not valid.
     pub fec_repaired: u64,
     pub fec_malformed: u64,
+    /// vstack#38: what the hold did in the window (`None` = no hold on this receiver).
+    pub hold: Option<HoldWindow>,
     /// Sender timecode -> frame decoded here, ms (both on the dantesync wall clock).
     latency_ms: Vec<f64>,
     /// Sender timecode -> first datagram on the wire here, ms.
@@ -95,7 +124,7 @@ impl RecvWindow {
             "jxs recv: fps={fps:.2} frames={} concealed={} lost_slices={} undecodable={} datagrams={} mbps={mbps:.1} \
              latency_ms_p50/p99/max={}/{}/{} first_arrival_ms_p50/max={}/{} spread_ms_p50/max={}/{} \
              dup={} stale={} malformed={} resyncs={} foreign={} reports={} fec_repaired={} fec_malformed={} \
-             (issue 1387)",
+             {} (issue 1387)",
             self.frames,
             self.concealed_frames,
             self.lost_slices,
@@ -116,6 +145,19 @@ impl RecvWindow {
             self.reports_sent,
             self.fec_repaired,
             self.fec_malformed,
+            match self.hold {
+                Some(h) => format!(
+                    "asked_dgrams={} asked_slices={} asked_again={} recovered={} too_late={} requests_sent={}",
+                    h.asked_datagrams,
+                    h.asked_slices,
+                    h.repeated,
+                    h.recovered,
+                    h.too_late,
+                    h.requests_sent
+                ),
+                None => "asked_dgrams=- asked_slices=- asked_again=- recovered=- too_late=- requests_sent=-"
+                    .to_string(),
+            },
         )
     }
 }
@@ -153,7 +195,9 @@ mod tests {
             "{line}"
         );
         assert!(
-            line.ends_with(" reports=0 fec_repaired=0 fec_malformed=0 (issue 1387)"),
+            line.ends_with(
+                " reports=0 fec_repaired=0 fec_malformed=0 asked_dgrams=- asked_slices=- asked_again=- recovered=- too_late=- requests_sent=- (issue 1387)"
+            ),
             "{line}"
         );
         let cap = w.latency_ms.capacity();

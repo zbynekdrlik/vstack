@@ -182,6 +182,11 @@ impl JxsRecvSocket {
         Ok(count)
     }
 
+    /// Send one raw datagram (vstack#38: a resend request) to `to`, like a report.
+    pub fn send_datagram(&self, to: SocketAddr, bytes: &[u8]) -> std::io::Result<()> {
+        self.sock.send_to(bytes, to).map(|_| ())
+    }
+
     /// Send one receiver report (issue 1387) from the listening socket to `to`, the address the
     /// slices came from: the sender's connected socket takes datagrams only from its peer, which
     /// is this socket.

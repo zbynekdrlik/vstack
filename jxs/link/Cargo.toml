@@ -25,3 +25,9 @@ svt-jpegxs-sys = { path = "../sys", optional = true }
 
 [dev-dependencies]
 tempfile = "3.9"
+
+# vstack#38: the resend sweep (`cargo run --release -p camera-box-jxs --features jxs --example
+# jxs_resend_bench`): the real sender and receiver through a lossy loopback relay.
+[[example]]
+name = "jxs_resend_bench"
+required-features = ["jxs"]

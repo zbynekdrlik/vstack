@@ -18,11 +18,16 @@
 //! # Hold mode (vstack#38, opt-in per link)
 //!
 //! [`FrameAssembler::with_hold`] trades a FIXED reserve `R` for resends: a gap is waited for
-//! until the frame's first datagram arrival + `R` on the receiver's monotonic clock (never the
-//! timecode, so a wall-clock step moves nothing), and the frame keeps `ceil(R / interval) + 2`
+//! until the frame's first datagram arrival + one frame interval (the frame's own arrival span:
+//! the sender spreads a frame over up to 80 % of the interval, and a slow encode stretches it;
+//! the vstack#38 bench saw 40 ms) + `R`, on the receiver's monotonic clock (never the timecode,
+//! so a wall-clock step moves nothing), and the assembler keeps `ceil(R / interval) + 3` frame
 //! slots. Meanwhile [`FrameAssembler::requests`] names what to ask the sender for again: a gap
-//! behind a later slice (the slice's FEC parity had its chance), and once the frame has been
-//! quiet for `quiet_ns` every slice still missing (a lost tail). A slice is asked at most
+//! behind a later slice (the slice's FEC parity had its chance), and every slice still missing
+//! once a NEWER frame has started arriving (the sender sends frames in order: the older one's
+//! tail is lost) or the frame has been quiet for `quiet_ns` (the stream's last frame). A pause
+//! of the encoder is never a reason to ask: the bench showed a 2 ms quiet timer asking for
+//! whole slices that were only not coded yet. A slice is asked at most
 //! `rounds` times, `retry_ns` apart. At the deadline what is still missing is handed on as lost
 //! and concealed exactly as without a hold. The "newer frame complete" give-up rule is off in
 //! hold mode; the slot count bounds the frames held. `R` never changes while running.
@@ -145,9 +150,11 @@ impl Slot {
 /// The hold of vstack#38 (module doc), fixed when the assembler is made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HoldConfig {
-    /// The reserve: a frame is finished at the latest this long after its first datagram.
+    /// The reserve: a frame is finished at the latest `span_ns` + this after its first datagram.
     pub reserve_ns: u64,
-    /// A frame missing data and quiet this long has lost its tail: ask for it.
+    /// A frame's own arrival span (one frame interval).
+    pub span_ns: u64,
+    /// A frame missing data and quiet this long (with no newer frame) has lost its tail.
     pub quiet_ns: u64,
     /// The wait before a slice is asked for again.
     pub retry_ns: u64,
@@ -158,18 +165,27 @@ pub struct HoldConfig {
 }
 
 impl HoldConfig {
-    /// The setting for a reserve of `reserve_ms` at `fps` frames a second: 2 ms quiet, 3 ms
-    /// between rounds, 2 rounds, `ceil(R / interval) + 2` frames held.
+    /// The setting for a reserve of `reserve_ms` at `fps` frames a second: a one-interval span,
+    /// a one-interval quiet timer, 3 ms between rounds, 2 rounds, `ceil(R / interval) + 3`
+    /// frames held.
     pub fn new(reserve_ms: u32, fps: u32) -> Self {
         let reserve_ns = reserve_ms as u64 * 1_000_000;
+        let fps = fps.max(1) as u64;
+        let interval_ns = 1_000_000_000_u64.div_ceil(fps);
         Self {
             reserve_ns,
-            quiet_ns: 2_000_000,
+            span_ns: interval_ns,
+            quiet_ns: interval_ns,
             retry_ns: 3_000_000,
             rounds: 2,
             // ceil(R / interval) on whole numbers: R x fps / 1 s
-            slots: (reserve_ns * fps.max(1) as u64).div_ceil(1_000_000_000) as usize + 2,
+            slots: (reserve_ns * fps).div_ceil(1_000_000_000) as usize + 3,
         }
+    }
+
+    /// When a frame whose first datagram came at `first_ns` is finished at the latest.
+    pub fn deadline_ns(&self, first_ns: u64) -> u64 {
+        first_ns + self.span_ns + self.reserve_ns
     }
 }
 
@@ -269,7 +285,7 @@ impl FrameAssembler {
                     .min();
                 // a quiet timer already passed was acted on by `requests`
                 let quiet = Some(s.last_ns + hold.quiet_ns).filter(|&q| q > now);
-                [Some(s.first_ns + hold.reserve_ns), quiet, retry]
+                [Some(hold.deadline_ns(s.first_ns)), quiet, retry]
             })
             .flatten()
             .min()
@@ -281,8 +297,16 @@ impl FrameAssembler {
         let Some(hold) = self.hold else { return };
         self.now_ns = self.now_ns.max(now_ns);
         let now = self.now_ns;
+        let newest_tc = self
+            .slots
+            .iter()
+            .filter(|s| s.active)
+            .map(|s| s.timecode)
+            .max();
         for slot in self.slots.iter_mut().filter(|s| s.active) {
-            let quiet = now >= slot.last_ns + hold.quiet_ns;
+            // a newer frame arriving ends this one's sending; quiet is the last frame's fallback
+            let quiet =
+                newest_tc.is_some_and(|t| t > slot.timecode) || now >= slot.last_ns + hold.quiet_ns;
             // the newest slice anything arrived for; a gap before it is no reordering on a LAN
             let newest = slot.slices[..slot.count].iter().rposition(|c| c.seen);
             let mut wants = Vec::new();
@@ -498,7 +522,7 @@ impl FrameAssembler {
                 }
                 Some(h) => {
                     // held until its deadline, never given up for a newer frame
-                    if self.now_ns >= self.slots[old].first_ns + h.reserve_ns {
+                    if self.now_ns >= h.deadline_ns(self.slots[old].first_ns) {
                         self.slots[old].finalized = true;
                     }
                 }
@@ -800,8 +824,12 @@ mod tests {
 
     const MS: u64 = 1_000_000;
 
+    fn cfg() -> HoldConfig {
+        HoldConfig::new(33, 30)
+    }
+
     fn held() -> FrameAssembler {
-        FrameAssembler::with_hold(HoldConfig::new(33, 30))
+        FrameAssembler::with_hold(cfg())
     }
 
     fn push_at(a: &mut FrameAssembler, d: &[u8], now: u64, r: &mut Rec) -> PushOutcome {
@@ -835,15 +863,23 @@ mod tests {
     }
 
     #[test]
-    fn the_hold_keeps_its_reserve_in_frame_slots() {
-        let h = HoldConfig::new(33, 30);
+    fn the_hold_spans_a_frame_interval_plus_its_reserve_in_frame_slots() {
+        let h = cfg();
         assert_eq!(
-            (h.reserve_ns, h.quiet_ns, h.retry_ns, h.rounds, h.slots),
-            (33 * MS, 2 * MS, 3 * MS, 2, 3)
+            (
+                h.reserve_ns,
+                h.span_ns,
+                h.quiet_ns,
+                h.retry_ns,
+                h.rounds,
+                h.slots
+            ),
+            (33 * MS, 33_333_334, 33_333_334, 3 * MS, 2, 4)
         );
-        assert_eq!(HoldConfig::new(34, 30).slots, 4, "past one interval");
-        assert_eq!(HoldConfig::new(100, 60).slots, 8);
-        assert_eq!(held().slots.len(), 3);
+        assert_eq!(h.deadline_ns(MS), MS + 33_333_334 + 33 * MS);
+        assert_eq!(HoldConfig::new(34, 30).slots, 5, "past one interval");
+        assert_eq!(HoldConfig::new(100, 60).slots, 9, "exactly six intervals");
+        assert_eq!(held().slots.len(), 4);
     }
 
     #[test]
@@ -886,13 +922,13 @@ mod tests {
         // the next frame arrives whole: today's rule would conceal the gap now, the hold waits
         for s in &g {
             for d in s {
-                push_at(&mut a, d, 34 * MS - 1, &mut r);
+                push_at(&mut a, d, 40 * MS, &mut r);
             }
         }
         assert_eq!(r.events.len(), 1, "only slice 0 of the held frame is out");
         assert!(r.done.is_empty());
         // the resend arrives in time
-        push_at(&mut a, &f[1][0], 34 * MS - 1, &mut r);
+        push_at(&mut a, &f[1][0], 40 * MS, &mut r);
         assert_eq!(r.done.len(), 2, "the held frame and the one behind it");
         assert_eq!(r.done[0].lost_slices, 0);
         assert!(r.events.iter().all(|e| e.2.is_some()));
@@ -913,14 +949,11 @@ mod tests {
         let mut out = Vec::new();
         a.requests(11 * MS, &mut out);
         assert_eq!(out[0].wants[0].mask, 0b010);
-        assert_eq!(
-            a.next_wake_ns(),
-            Some(13 * MS),
-            "the quiet timer comes first"
-        );
-        a.tick(43 * MS - 1, &mut r);
-        assert!(r.done.is_empty(), "held until first arrival + R");
-        a.tick(43 * MS, &mut r);
+        let deadline = cfg().deadline_ns(10 * MS);
+        assert_eq!(a.next_wake_ns(), Some(14 * MS), "the retry comes first");
+        a.tick(deadline - 1, &mut r);
+        assert!(r.done.is_empty(), "held until first arrival + span + R");
+        a.tick(deadline, &mut r);
         assert_eq!(r.done.len(), 1);
         assert_eq!(r.done[0].lost_slices, 1);
         assert_eq!(r.events[0], (100, 0, None));
@@ -929,7 +962,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_tail_is_asked_whole_once_the_frame_is_quiet_and_asked_twice_at_most() {
+    fn an_encoder_pause_asks_nothing_and_a_newer_frame_asks_for_the_lost_tail() {
         let mut a = held();
         let mut r = Rec::default();
         let f = frame(100, &three());
@@ -937,10 +970,13 @@ mod tests {
             push_at(&mut a, d, 5 * MS, &mut r);
         }
         let mut out = Vec::new();
-        a.requests(7 * MS - 1, &mut out);
-        assert!(out.is_empty(), "not quiet yet");
-        assert_eq!(a.next_wake_ns(), Some(7 * MS));
-        a.requests(7 * MS, &mut out);
+        // a 20 ms pause of the encoder: slice 2 is only not coded yet
+        a.requests(25 * MS, &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        // the next frame starts: frame 100's slice 2 is lost
+        let g = frame(200, &three());
+        push_at(&mut a, &g[0][0], 34 * MS, &mut r);
+        a.requests(34 * MS, &mut out);
         assert_eq!(
             out[0].wants,
             vec![Want {
@@ -949,25 +985,24 @@ mod tests {
                 mask: 0
             }]
         );
-        assert_eq!(a.next_wake_ns(), Some(10 * MS), "the retry");
+        assert_eq!(
+            out.len(),
+            1,
+            "the newer frame is not asked: nothing newer than it"
+        );
         out.clear();
-        a.requests(10 * MS - 1, &mut out);
+        a.requests(37 * MS - 1, &mut out);
         assert!(out.is_empty());
-        a.requests(10 * MS, &mut out);
+        a.requests(37 * MS, &mut out);
         assert_eq!(out.len(), 1, "round 2");
         out.clear();
-        a.requests(30 * MS, &mut out);
+        a.requests(60 * MS, &mut out);
         assert!(out.is_empty(), "never a third round");
-        assert_eq!(
-            a.next_wake_ns(),
-            Some(38 * MS),
-            "only the deadline (5 + 33 ms) is left"
-        );
         let c = a.hold_counts();
         assert_eq!((c.asked_slices, c.repeated), (1, 1));
         // the whole slice comes back: every datagram of it is recovered
         for d in &f[2] {
-            push_at(&mut a, d, 31 * MS, &mut r);
+            push_at(&mut a, d, 61 * MS, &mut r);
         }
         assert_eq!(r.done.len(), 1);
         assert_eq!(r.done[0].lost_slices, 0);
@@ -975,11 +1010,28 @@ mod tests {
     }
 
     #[test]
+    fn the_last_frame_asks_for_its_tail_once_quiet() {
+        let mut a = held();
+        let mut r = Rec::default();
+        let f = frame(100, &three());
+        for d in &f[0] {
+            push_at(&mut a, d, 5 * MS, &mut r);
+        }
+        let quiet = 5 * MS + cfg().quiet_ns;
+        let mut out = Vec::new();
+        a.requests(quiet - 1, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(a.next_wake_ns(), Some(quiet));
+        a.requests(quiet, &mut out);
+        assert_eq!(out[0].wants.len(), 2, "slices 1 and 2, whole");
+    }
+
+    #[test]
     fn frames_past_the_held_slots_give_the_oldest_up() {
         let mut a = held();
         let mut r = Rec::default();
-        // four frames with a gap each: the fourth needs a slot, the first is given up
-        for k in 0..4u64 {
+        // five frames with a gap each: the fifth needs a slot, the first is given up
+        for k in 0..5u64 {
             let f = frame(100 * (k + 1), &three());
             push_at(&mut a, &f[0][0], k * MS, &mut r);
         }

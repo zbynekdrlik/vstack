@@ -86,7 +86,7 @@ pub mod recv_stats;
 pub mod report;
 pub mod resend;
 
-pub use assembler::{FrameAssembler, FrameReport, PushOutcome, SliceSink};
+pub use assembler::{FrameAssembler, FrameReport, HoldConfig, HoldCounts, PushOutcome, SliceSink};
 pub use planar::{copy_plane, planar422_to_rgb, psnr, split_interleaved, yuyv_to_planar422};
 pub use recv_stats::RecvWindow;
 pub use report::{

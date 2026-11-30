@@ -63,6 +63,10 @@ pub(super) struct Resender {
     head: usize,
     requests: Vec<ResendRequest>,
     out: Vec<u8>,
+    /// Where each datagram of `out` ends: a GSO send cuts at the segment size, so a short
+    /// datagram (a slice's last) must end its send (vstack#38 bench: one in the middle merged
+    /// with the next and lost both).
+    ends: Vec<usize>,
     last_service: Option<Instant>,
     /// The per-second budget: its second's start and the wire bytes spent in it.
     second: Option<Instant>,
@@ -79,6 +83,7 @@ impl Resender {
             head: 0,
             requests: Vec::new(),
             out: Vec::with_capacity(MAX_RESEND_PER_FRAME as usize * DATAGRAM_LEN),
+            ends: Vec::with_capacity(MAX_RESEND_PER_FRAME as usize),
             last_service: None,
             second: None,
             spent: 0,
@@ -136,16 +141,17 @@ impl Resender {
         let budget = pace.as_ref().map(|p| per_second_budget(p.mbps()));
         let mut out = std::mem::take(&mut self.out);
         out.clear();
+        self.ends.clear();
         for r in reqs.drain(..) {
             self.counts.requests += 1;
             self.gather(&r, now, budget, &mut out);
         }
         self.requests = reqs;
-        let sent = if out.is_empty() {
-            SliceSent::default()
-        } else {
-            socket.send_resend(&out, pace)
-        };
+        let mut pace = pace;
+        let mut sent = SliceSent::default();
+        for g in groups(&self.ends) {
+            sent.add(socket.send_resend(&out[g], pace.as_deref_mut()));
+        }
         self.counts.send_errors += sent.errors;
         self.out = out;
         sent
@@ -193,6 +199,7 @@ impl Resender {
                 self.spent += wire;
                 self.counts.resent += 1;
                 out.extend_from_slice(bytes);
+                self.ends.push(out.len());
             }
             // asked datagrams past the slice's end are no datagram of it
             if !w.whole && n < 64 {
@@ -200,6 +207,27 @@ impl Resender {
             }
         }
     }
+}
+
+/// The sends of the datagrams ending at `ends`: at most `RESEND_BURST_SEGMENTS` each, and a
+/// datagram shorter than a full one ends its send (GSO cuts every send at the full size).
+fn groups(ends: &[usize]) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let (mut start, mut n, mut prev) = (0, 0, 0);
+    for &e in ends {
+        n += 1;
+        let short = e - prev < DATAGRAM_LEN;
+        prev = e;
+        if n == super::socket::RESEND_BURST_SEGMENTS || short {
+            out.push(start..e);
+            start = e;
+            n = 0;
+        }
+    }
+    if n > 0 {
+        out.push(start..prev);
+    }
+    out
 }
 
 /// The wire bytes a second's resends may take at a pace of `mbps`.
@@ -382,6 +410,34 @@ mod tests {
             &mut out,
         );
         assert_eq!(out.len(), 2 * DATAGRAM_LEN);
+    }
+
+    #[test]
+    fn a_short_datagram_ends_its_send_and_a_send_holds_four_at_most() {
+        let full = DATAGRAM_LEN;
+        // 5 full, 1 short, 2 full, 1 short
+        let mut ends = Vec::new();
+        let mut at = 0;
+        for len in [full, full, full, full, full, 100, full, full, 50] {
+            at += len;
+            ends.push(at);
+        }
+        let g = groups(&ends);
+        assert_eq!(
+            g,
+            vec![
+                0..4 * full,
+                4 * full..5 * full + 100,
+                5 * full + 100..7 * full + 150,
+            ]
+        );
+        // every datagram once, in order
+        assert_eq!(g.first().unwrap().start, 0);
+        assert_eq!(g.last().unwrap().end, at);
+        assert!(g.windows(2).all(|w| w[0].end == w[1].start));
+        // a full run ends on its own
+        assert_eq!(groups(&[full, 2 * full]), vec![0..2 * full]);
+        assert!(groups(&[]).is_empty());
     }
 
     #[test]
