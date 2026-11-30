@@ -610,6 +610,10 @@ mod handoff;
 #[cfg(feature = "jxs")]
 mod probe;
 #[cfg(feature = "jxs")]
+mod resend;
+#[cfg(feature = "jxs")]
+pub use resend::{ResendCounts, MAX_RESEND_PER_FRAME, RESEND_SHARE_PCT};
+#[cfg(feature = "jxs")]
 mod raw_intake;
 
 mod options;

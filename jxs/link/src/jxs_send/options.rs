@@ -177,6 +177,9 @@ pub struct SenderOptions {
     /// The automatic bpp's tuning (`None` = `AutoBppConfig::new(min, max)`, the sender's
     /// setting; tests shorten the clean run).
     pub auto_config: Option<crate::jxs_auto_bpp::AutoBppConfig>,
+    /// vstack#38: frames kept for resends (0 = off, the default: no history, requests ignored).
+    /// Only a link whose receiver holds a reserve sets it.
+    pub resend_frames: u32,
 }
 
 impl SenderOptions {
@@ -186,6 +189,7 @@ impl SenderOptions {
             fifo,
             pace_mbps: 0,
             auto_config: None,
+            resend_frames: 0,
         }
     }
 

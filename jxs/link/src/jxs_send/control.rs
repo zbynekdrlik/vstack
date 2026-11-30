@@ -110,7 +110,12 @@ impl BppControl {
 
     /// Every loop turn: read the receiver's reports; once a second, tick the controller.
     pub(super) fn poll(&mut self, socket: &JxsSocket, camera_id: u8, stats: &Stats) {
-        if let Some(r) = socket.take_report(camera_id) {
+        self.poll_report(socket.take_report(camera_id), stats);
+    }
+
+    /// [`Self::poll`] with the report already read (vstack#38: the resends read the socket).
+    pub(super) fn poll_report(&mut self, report: Option<jxs_link::ReceiverReport>, stats: &Stats) {
+        if let Some(r) = report {
             let now = Instant::now();
             self.last_report_at = Some(now);
             self.reports += 1;
