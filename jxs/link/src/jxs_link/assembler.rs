@@ -581,7 +581,13 @@ impl FrameAssembler {
     }
 
     fn deliver(&mut self, sink: &mut impl SliceSink) {
-        while let Some(old) = self.oldest() {
+        // every turn returns or finishes one frame (frees its slot): at most one turn per slot
+        // (bounded so a wrong `oldest` can never spin, vstack#38 CI: an endless turn grew the
+        // sink's frame list until the runner ran out of memory)
+        for _ in 0..self.slots.len() {
+            let Some(old) = self.oldest() else {
+                return;
+            };
             match self.hold {
                 None => {
                     if self
