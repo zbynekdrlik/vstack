@@ -84,6 +84,7 @@ pub mod planar;
 pub mod png;
 pub mod recv_stats;
 pub mod report;
+pub mod resend;
 
 pub use assembler::{FrameAssembler, FrameReport, PushOutcome, SliceSink};
 pub use planar::{copy_plane, planar422_to_rgb, psnr, split_interleaved, yuyv_to_planar422};
