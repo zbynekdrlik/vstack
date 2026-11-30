@@ -217,9 +217,17 @@ mod tests {
             Err(ResendError::Length),
             "too many"
         );
-        let mut x = b;
+        let mut x = b.clone();
         x[0] = 0x52;
         assert_eq!(ResendRequest::decode(&x), Err(ResendError::NotARequest));
         assert_eq!(ResendRequest::decode(&[]), Err(ResendError::NotARequest));
+        // shorter than the head: refused, never read past its end
+        for n in 1..12 {
+            assert_eq!(
+                ResendRequest::decode(&b[..n]),
+                Err(ResendError::Length),
+                "{n} bytes"
+            );
+        }
     }
 }

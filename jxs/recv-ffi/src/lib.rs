@@ -25,7 +25,7 @@ use svt_jpegxs_sys::ChromaFormat;
 pub use jxs_send_ffi;
 
 /// `CBJXS_ABI_VERSION` of `include/camera_box_jxs.h`.
-pub const CBJXS_ABI_VERSION: u32 = 6;
+pub const CBJXS_ABI_VERSION: u32 = 7;
 
 /// `cbjxs_frame.chroma` (`CBJXS_CHROMA_*`; the same numbers as the sender's `CBJXS_SEND_I420` /
 /// `_I422` / `_I444`).
@@ -85,6 +85,23 @@ impl Default for CbjxsFrame {
             reserved: [0; 2],
         }
     }
+}
+
+/// `cbjxs_hold_stats` (ABI 7, vstack#38): what the receiver's hold did.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CbjxsHoldStats {
+    /// The reserve in ms (0 = no hold).
+    pub hold_ms: u32,
+    /// The most datagrams one frame missed since the last call (held or not).
+    pub max_missing_dgrams: u32,
+    /// Since the receiver opened.
+    pub asked_datagrams: u64,
+    pub asked_slices: u64,
+    pub asked_again: u64,
+    pub recovered: u64,
+    pub too_late: u64,
+    pub requests_sent: u64,
 }
 
 /// `cbjxs_stats`: the counters since the receiver opened.
@@ -262,6 +279,53 @@ pub unsafe extern "C" fn cbjxs_set_max_bpp(rx: *mut CbjxsReceiver, max_bpp: u8) 
         }
         None => -1,
     }
+}
+
+/// # Safety
+/// `rx` is NULL or a live receiver from `cbjxs_open`.
+#[no_mangle]
+pub unsafe extern "C" fn cbjxs_set_hold_ms(rx: *mut CbjxsReceiver, hold_ms: u32) -> i32 {
+    let Some(r) = rx.as_mut() else {
+        return -1;
+    };
+    if hold_ms > camera_box_jxs::jxs_link::assembler::MAX_HOLD_MS {
+        r.error = Some(format!(
+            "hold_ms {hold_ms} is over {} ms",
+            camera_box_jxs::jxs_link::assembler::MAX_HOLD_MS
+        ));
+        return -2;
+    }
+    match r.rx.set_hold_ms(hold_ms) {
+        Ok(()) => 0,
+        Err(e) => {
+            r.error = Some(e.to_string());
+            -2
+        }
+    }
+}
+
+/// # Safety
+/// `rx` is NULL or a live receiver; `out` is NULL or valid for one `CbjxsHoldStats`.
+#[no_mangle]
+pub unsafe extern "C" fn cbjxs_take_hold_stats(
+    rx: *mut CbjxsReceiver,
+    out: *mut CbjxsHoldStats,
+) -> i32 {
+    let (Some(r), Some(out)) = (rx.as_mut(), out.as_mut()) else {
+        return -1;
+    };
+    let h = r.rx.take_hold_stats();
+    *out = CbjxsHoldStats {
+        hold_ms: h.hold_ms,
+        max_missing_dgrams: h.max_missing_dgrams,
+        asked_datagrams: h.counts.asked_datagrams,
+        asked_slices: h.counts.asked_slices,
+        asked_again: h.counts.repeated,
+        recovered: h.counts.recovered,
+        too_late: h.counts.too_late,
+        requests_sent: h.requests_sent,
+    };
+    0
 }
 
 /// # Safety
@@ -474,6 +538,45 @@ mod tests {
         unsafe { (*rx).poisoned = true };
         let mut f = CbjxsFrame::default();
         assert_eq!(unsafe { cbjxs_next_frame(rx, 0, &mut f) }, -2);
+        unsafe { cbjxs_close(rx) };
+    }
+
+    /// vstack#38: the reserve is set before the first datagram, never past 1000 ms or after one
+    /// came; the hold's counters come out and the frame maximum restarts per call.
+    #[test]
+    fn the_hold_is_set_before_the_first_datagram_and_its_counters_come_out() {
+        let mut err = [0 as c_char; 64];
+        let rx = unsafe { cbjxs_open(0, 0, 0, err.as_mut_ptr(), err.len()) };
+        assert!(!rx.is_null());
+        let mut h = CbjxsHoldStats::default();
+        assert_eq!(unsafe { cbjxs_take_hold_stats(rx, &mut h) }, 0);
+        assert_eq!(h, CbjxsHoldStats::default(), "no hold by default");
+        assert_eq!(unsafe { cbjxs_set_hold_ms(rx, 1001) }, -2);
+        let mut e = [0 as c_char; 128];
+        let n = unsafe { cbjxs_take_error(rx, e.as_mut_ptr(), e.len()) };
+        assert!(n > 0, "the refusal is named");
+        assert_eq!(unsafe { cbjxs_set_hold_ms(rx, 20) }, 0);
+        assert_eq!(unsafe { cbjxs_take_hold_stats(rx, &mut h) }, 0);
+        assert_eq!(h.hold_ms, 20);
+        // a datagram arrives: the reserve is fixed from now on
+        let port = unsafe { cbjxs_local_port(rx) };
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.send_to(b"not a slice", ("127.0.0.1", port)).unwrap();
+        let mut f = std::mem::MaybeUninit::<CbjxsFrame>::zeroed();
+        assert_eq!(unsafe { cbjxs_next_frame(rx, 50, f.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { cbjxs_set_hold_ms(rx, 33) }, -2);
+        assert_eq!(unsafe { cbjxs_set_hold_ms(rx, 0) }, -2, "nor turned off");
+        assert_eq!(unsafe { cbjxs_take_hold_stats(rx, &mut h) }, 0);
+        assert_eq!(h.hold_ms, 20);
+        assert_eq!(unsafe { cbjxs_set_hold_ms(std::ptr::null_mut(), 0) }, -1);
+        assert_eq!(
+            unsafe { cbjxs_take_hold_stats(rx, std::ptr::null_mut()) },
+            -1
+        );
+        assert_eq!(
+            unsafe { cbjxs_take_hold_stats(std::ptr::null_mut(), &mut h) },
+            -1
+        );
         unsafe { cbjxs_close(rx) };
     }
 }

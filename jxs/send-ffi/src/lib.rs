@@ -27,7 +27,7 @@ use camera_box_jxs::jxs_send::{
 };
 
 /// `CBJXS_SEND_ABI_VERSION` of `include/camera_box_jxs_send.h`.
-pub const CBJXS_SEND_ABI_VERSION: u32 = 3;
+pub const CBJXS_SEND_ABI_VERSION: u32 = 4;
 
 /// `cbjxs_send_stats.pace_source` (`CBJXS_SEND_PACE_*`).
 pub const CBJXS_SEND_PACE_LINE_RATE: u32 = 0;
@@ -86,7 +86,10 @@ pub struct CbjxsSendConfig {
     pub reserved: u8,
     /// ABI 2: the send pacing in Mb/s of wire; ABI 3: 0 = automatic (from the receiver's link).
     pub pace_mbps: u32,
-    pub reserved2: u32,
+    /// ABI 4 (vstack#38, was `reserved2`): resends for a receiver that holds `resend_hold_ms`
+    /// (0 = off, at most 1000) and at most `resend_cap` datagrams per frame (0 = 64).
+    pub resend_hold_ms: u16,
+    pub resend_cap: u16,
 }
 
 /// `cbjxs_send_picture`.
@@ -217,6 +220,18 @@ unsafe fn write_c(buf: *mut c_char, len: usize, msg: &str) -> usize {
 }
 
 /// The bpp mode of a config: `0` keeps a default, `min == max` pins that bpp (auto off).
+/// vstack#38: a resend reserve is 0 (off) or 1..=1000 ms.
+fn check_resend_hold_ms(ms: u16) -> Result<u32, String> {
+    if ms as u32 <= camera_box_jxs::jxs_link::assembler::MAX_HOLD_MS {
+        Ok(ms as u32)
+    } else {
+        Err(format!(
+            "resend_hold_ms {ms} is over {} ms",
+            camera_box_jxs::jxs_link::assembler::MAX_HOLD_MS
+        ))
+    }
+}
+
 pub fn bpp_mode(min: u8, max: u8) -> Result<BppMode, String> {
     let lo = if min == 0 {
         DEFAULT_AUTO_MIN_BPP
@@ -267,9 +282,11 @@ unsafe fn link_config(c: &CbjxsSendConfig) -> Result<LinkConfig, String> {
         target: target.trim().to_string(),
         camera_id: c.stream_id,
         cores,
-        opts: SenderOptions::new(bpp_mode(c.bpp_min, c.bpp_max)?, None).with_pace(
-            camera_box_jxs::jxs_link::pace::check_pace_mbps(c.pace_mbps)?,
-        ),
+        opts: SenderOptions::new(bpp_mode(c.bpp_min, c.bpp_max)?, None)
+            .with_pace(camera_box_jxs::jxs_link::pace::check_pace_mbps(
+                c.pace_mbps,
+            )?)
+            .with_resend(check_resend_hold_ms(c.resend_hold_ms)?, c.resend_cap as u32),
         egress_mark: false,
     })
 }
@@ -634,7 +651,8 @@ mod tests {
                 bpp_max: max,
                 reserved: 0,
                 pace_mbps,
-                reserved2: 0,
+                resend_hold_ms: 0,
+                resend_cap: 0,
             };
             let mut err = [0 as c_char; 128];
             let tx = unsafe { cbjxs_send_open(&c, err.as_mut_ptr(), err.len()) };
@@ -661,7 +679,8 @@ mod tests {
             bpp_max: 0,
             reserved: 0,
             pace_mbps,
-            reserved2: 0,
+            resend_hold_ms: 0,
+            resend_cap: 0,
         }
     }
 
@@ -673,6 +692,24 @@ mod tests {
         assert_eq!(l.opts.pace_mbps, 0, "0 = automatic");
         let e = unsafe { link_config(&cfg_with_pace(100_001)) }.unwrap_err();
         assert!(e.contains("pace 100001"), "{e}");
+    }
+
+    /// vstack#38: the resend reserve and cap reach the sender options; 0 is off, past 1000 ms the
+    /// open fails.
+    #[test]
+    fn the_config_resend_reaches_the_sender_options() {
+        let l = unsafe { link_config(&cfg_with_pace(0)) }.unwrap();
+        assert_eq!((l.opts.resend_frames, l.opts.resend_cap), (0, 0), "off");
+        let mut c = cfg_with_pace(0);
+        c.resend_hold_ms = 33;
+        c.resend_cap = 200;
+        let l = unsafe { link_config(&c) }.unwrap();
+        assert_eq!((l.opts.resend_frames, l.opts.resend_cap), (5, 200));
+        c.resend_hold_ms = 1000;
+        assert!(unsafe { link_config(&c) }.is_ok());
+        c.resend_hold_ms = 1001;
+        let e = unsafe { link_config(&c) }.unwrap_err();
+        assert!(e.contains("resend_hold_ms 1001"), "{e}");
     }
 
     #[test]

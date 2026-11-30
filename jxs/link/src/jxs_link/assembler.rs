@@ -63,6 +63,10 @@ pub struct FrameReport {
     /// vstack#38: the frame waited in the hold for a datagram it asked for (recovered or not):
     /// its decode time includes that wait, so it is no codec sample.
     pub held: bool,
+    /// vstack#38: the frame's datagrams that did not come with its own sending (after FEC):
+    /// those still missing at its end plus those a resend brought. A slice of which nothing came
+    /// counts the frame's mean datagrams per slice (at least 1): its size is unknown here.
+    pub missing_dgrams: u32,
 }
 
 /// What became of one datagram.
@@ -114,6 +118,8 @@ struct Slot {
     /// Hold mode: the monotonic times of the frame's first and newest datagram.
     first_ns: u64,
     last_ns: u64,
+    /// Datagrams a resend brought (vstack#38).
+    recovered: u32,
     slices: Vec<Slice>,
 }
 
@@ -131,6 +137,7 @@ impl Slot {
         self.last_arrival = arrival;
         self.first_ns = now_ns;
         self.last_ns = now_ns;
+        self.recovered = 0;
         if self.slices.len() < self.count {
             self.slices.resize_with(self.count, Slice::default);
         }
@@ -147,6 +154,27 @@ impl Slot {
 
     fn all_complete(&self) -> bool {
         self.complete == self.count
+    }
+
+    /// [`FrameReport::missing_dgrams`].
+    fn missing_dgrams(&self) -> u32 {
+        let slices = &self.slices[..self.count];
+        let (mut seen, mut seen_dgrams, mut missing, mut unseen) = (0u32, 0u32, 0u32, 0u32);
+        for c in slices {
+            if c.seen {
+                seen += 1;
+                seen_dgrams += c.need.count_ones();
+                missing += (c.need & !c.mask).count_ones();
+            } else {
+                unseen += 1;
+            }
+        }
+        let per_slice = if seen > 0 {
+            seen_dgrams.div_ceil(seen).max(1)
+        } else {
+            1
+        };
+        missing + unseen * per_slice + self.recovered
     }
 }
 
@@ -467,6 +495,7 @@ impl FrameAssembler {
         let asked = s.asked_whole || s.asked & bit != 0;
         if asked {
             self.counts.recovered += 1;
+            slot.recovered += 1;
         }
         s.data[offset..offset + payload.len()].copy_from_slice(payload);
         s.mask |= bit;
@@ -578,6 +607,7 @@ impl FrameAssembler {
                 first_arrival: slot.first_arrival,
                 last_arrival: slot.last_arrival,
                 held: slot.slices[..slot.count].iter().any(|c| c.asks > 0),
+                missing_dgrams: slot.missing_dgrams(),
             };
             slot.active = false;
             self.last_done = Some(report.timecode);
@@ -662,6 +692,7 @@ mod tests {
                 first_arrival: 1,
                 last_arrival: 5,
                 held: false,
+                missing_dgrams: 0,
             }]
         );
     }
@@ -1058,6 +1089,37 @@ mod tests {
         assert_eq!(r.done.len(), 1);
         assert_eq!(r.done[0].timecode, 100);
         assert_eq!(r.done[0].lost_slices, 3);
+        assert_eq!(
+            a.hold_counts().too_late,
+            0,
+            "never asked: no resend came too late"
+        );
+        // the given-up frame's timers are gone: the next wake is frame 200's quiet time
+        assert_eq!(a.next_wake_ns(), Some(MS + cfg().quiet_ns));
+    }
+
+    #[test]
+    fn a_recovered_slice_and_a_slice_out_of_rounds_set_no_retry_wake() {
+        let mut a = held();
+        let mut r = Rec::default();
+        let f = frame(100, &three());
+        // slice 0 lacks its last datagram, slice 1 lacks its first; slice 2 arrives
+        push_at(&mut a, &f[0][0], MS, &mut r);
+        push_at(&mut a, &f[0][1], MS, &mut r);
+        push_at(&mut a, &f[1][1], MS, &mut r);
+        push_at(&mut a, &f[1][2], MS, &mut r);
+        push_at(&mut a, &f[2][0], MS, &mut r);
+        let mut out = Vec::new();
+        a.requests(MS, &mut out);
+        assert_eq!(out[0].wants.len(), 2);
+        // slice 0 recovers: only slice 1's retry is left
+        push_at(&mut a, &f[0][2], 2 * MS, &mut r);
+        assert_eq!(a.next_wake_ns(), Some(4 * MS), "slice 1's retry");
+        out.clear();
+        a.requests(4 * MS, &mut out);
+        assert_eq!(out[0].wants[0].slice_index, 1);
+        // out of rounds: the next wake is the quiet timer, never a retry
+        assert_eq!(a.next_wake_ns(), Some(2 * MS + cfg().quiet_ns));
     }
 
     #[test]
@@ -1129,5 +1191,43 @@ mod tests {
         );
         assert_eq!(HoldConfig::new(MAX_HOLD_MS, 30).reserve_ns, 1_000_000_000);
         assert_eq!(HoldConfig::new(MAX_HOLD_MS + 1, 30).slots, 33);
+    }
+
+    #[test]
+    fn a_frame_counts_what_did_not_come_with_its_own_sending() {
+        // no hold: slice 0 lacks one datagram, slice 1 never came (the frame's mean: 3)
+        let mut a = FrameAssembler::new();
+        let mut r = Rec::default();
+        let f = frame(100, &three());
+        let g = frame(200, &three());
+        push(&mut a, &f[0][0], 1, &mut r);
+        push(&mut a, &f[0][2], 1, &mut r);
+        for d in &f[2] {
+            push(&mut a, d, 1, &mut r);
+        }
+        for d in g.iter().flatten() {
+            push(&mut a, d, 2, &mut r);
+        }
+        assert_eq!(r.done[0].missing_dgrams, 1 + 3);
+        assert_eq!(r.done[1].missing_dgrams, 0);
+        // held: what a resend brought still counts as missed by the frame's own sending
+        let mut a = held();
+        let mut r = Rec::default();
+        push_at(&mut a, &f[0][0], MS, &mut r);
+        push_at(&mut a, &f[0][2], MS, &mut r);
+        for d in f[1].iter().chain(&f[2]) {
+            push_at(&mut a, d, MS, &mut r);
+        }
+        let mut out = Vec::new();
+        a.requests(MS, &mut out);
+        push_at(&mut a, &f[0][1], 2 * MS, &mut r);
+        assert_eq!(r.done[0].lost_slices, 0);
+        assert_eq!(r.done[0].missing_dgrams, 1);
+        // a frame of which only one slice came counts one per missing slice
+        let mut a = FrameAssembler::new();
+        let mut r = Rec::default();
+        push(&mut a, &f[1][0], 1, &mut r);
+        a.flush(&mut r);
+        assert_eq!(r.done[0].missing_dgrams, 2 + 3 + 3);
     }
 }

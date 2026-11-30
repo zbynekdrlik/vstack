@@ -9,7 +9,8 @@
 #![cfg(target_os = "linux")]
 
 use jxs_recv_ffi::{
-    CbjxsFrame, CbjxsStats, CBJXS_ABI_VERSION, CBJXS_CHROMA_420, CBJXS_CHROMA_422, CBJXS_CHROMA_444,
+    CbjxsFrame, CbjxsHoldStats, CbjxsStats, CBJXS_ABI_VERSION, CBJXS_CHROMA_420, CBJXS_CHROMA_422,
+    CBJXS_CHROMA_444,
 };
 use std::mem::{offset_of, size_of};
 use std::path::{Path, PathBuf};
@@ -72,6 +73,31 @@ const STATS_FIELDS: [&str; 20] = [
     "decoder_opens",
     "fec_repaired",
 ];
+
+const HOLD_FIELDS: &[&str] = &[
+    "hold_ms",
+    "max_missing_dgrams",
+    "asked_datagrams",
+    "asked_slices",
+    "asked_again",
+    "recovered",
+    "too_late",
+    "requests_sent",
+];
+
+fn rust_hold_offset(f: &str) -> usize {
+    match f {
+        "hold_ms" => offset_of!(CbjxsHoldStats, hold_ms),
+        "max_missing_dgrams" => offset_of!(CbjxsHoldStats, max_missing_dgrams),
+        "asked_datagrams" => offset_of!(CbjxsHoldStats, asked_datagrams),
+        "asked_slices" => offset_of!(CbjxsHoldStats, asked_slices),
+        "asked_again" => offset_of!(CbjxsHoldStats, asked_again),
+        "recovered" => offset_of!(CbjxsHoldStats, recovered),
+        "too_late" => offset_of!(CbjxsHoldStats, too_late),
+        "requests_sent" => offset_of!(CbjxsHoldStats, requests_sent),
+        other => panic!("unknown hold field {other}"),
+    }
+}
 
 fn rust_frame_offset(f: &str) -> usize {
     match f {
@@ -140,6 +166,12 @@ fn every_size_and_offset_of_the_header_matches_the_rust_structs() {
             "printf(\"stats.{f} %zu\\n\", offsetof(cbjxs_stats, {f}));\n"
         ));
     }
+    c.push_str("printf(\"hold.size %zu\\n\", sizeof(cbjxs_hold_stats));\n");
+    for f in HOLD_FIELDS {
+        c.push_str(&format!(
+            "printf(\"hold.{f} %zu\\n\", offsetof(cbjxs_hold_stats, {f}));\n"
+        ));
+    }
     c.push_str("return 0;\n}\n");
     let src = dir.path().join("layout.c");
     let bin = dir.path().join("layout");
@@ -179,6 +211,14 @@ fn every_size_and_offset_of_the_header_matches_the_rust_structs() {
             got(&format!("frame.{f}")),
             rust_frame_offset(f),
             "cbjxs_frame.{f}"
+        );
+    }
+    assert_eq!(got("hold.size"), size_of::<CbjxsHoldStats>());
+    for f in HOLD_FIELDS {
+        assert_eq!(
+            got(&format!("hold.{f}")),
+            rust_hold_offset(f),
+            "cbjxs_hold_stats.{f}"
         );
     }
     assert_eq!(got("stats.size"), size_of::<CbjxsStats>());
@@ -235,9 +275,11 @@ fn the_header_declares_exactly_the_functions_the_library_exports() {
             "cbjxs_open",
             "cbjxs_recv_buffer_bytes",
             "cbjxs_set_decoder_cores",
+            "cbjxs_set_hold_ms",
             "cbjxs_set_late_ms",
             "cbjxs_set_max_bpp",
             "cbjxs_take_error",
+            "cbjxs_take_hold_stats",
         ]
     );
     for name in &declared {
@@ -356,7 +398,8 @@ fn link_into_shared_object(dir: &Path, flags: &[&str]) -> PathBuf {
            int r = cbjxs_next_frame(rx, 0, &f) + cbjxs_get_stats(rx, &s) + (int)cbjxs_take_error(rx, e, sizeof e)\n\
                    + (int)cbjxs_local_port(rx) + (int)cbjxs_abi_version()\n\
                    + cbjxs_set_max_bpp(rx, 6) + cbjxs_set_late_ms(rx, 1087) + (int)cbjxs_recv_buffer_bytes(rx)\n\
-                   + cbjxs_set_decoder_cores(rx, \"8-11\");\n\
+                   + cbjxs_set_decoder_cores(rx, \"8-11\") + cbjxs_set_hold_ms(rx, 20);\n\
+           cbjxs_hold_stats h; r += cbjxs_take_hold_stats(rx, &h);\n\
            cbjxs_close(rx);\n\
            /* issue 1387 slice 3: the sender's ABI rides in the same archive */\n\
            cbjxs_send_config c = {0}; cbjxs_send_picture p = {0}; cbjxs_send_stats st;\n\

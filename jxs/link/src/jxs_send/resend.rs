@@ -18,7 +18,7 @@ use crate::jxs_link::{ReceiverReport, DATAGRAM_LEN};
 
 /// The longest a request waits on the socket while the packet thread works.
 pub(super) const SERVICE_PERIOD_NS: u64 = 500_000;
-/// Datagrams resent for one frame at most.
+/// Datagrams resent for one frame at most, by default (`SenderOptions::resend_cap`).
 pub const MAX_RESEND_PER_FRAME: u32 = 64;
 /// The pace the per-second budget assumes while there is none (line rate).
 pub const UNPACED_MBPS: u32 = 1000;
@@ -62,6 +62,8 @@ impl From<ResendCounts> for crate::jxs_link::ResendWindow {
 }
 
 pub(super) struct Resender {
+    /// Datagrams resent for one frame at most.
+    cap: u32,
     ring: Vec<Kept>,
     head: usize,
     requests: Vec<ResendRequest>,
@@ -80,13 +82,21 @@ pub(super) struct Resender {
 }
 
 impl Resender {
+    #[cfg(test)]
     pub(super) fn new(frames: usize) -> Self {
+        Self::with_cap(frames, MAX_RESEND_PER_FRAME)
+    }
+
+    /// A resender that resends at most `cap` datagrams of one frame (0 = the default).
+    pub(super) fn with_cap(frames: usize, cap: u32) -> Self {
+        let cap = if cap == 0 { MAX_RESEND_PER_FRAME } else { cap };
         Self {
+            cap,
             ring: (0..frames.max(1)).map(|_| Kept::default()).collect(),
             head: 0,
             requests: Vec::new(),
-            out: Vec::with_capacity(MAX_RESEND_PER_FRAME as usize * DATAGRAM_LEN),
-            ends: Vec::with_capacity(MAX_RESEND_PER_FRAME as usize),
+            out: Vec::with_capacity(cap as usize * DATAGRAM_LEN),
+            ends: Vec::with_capacity(cap as usize),
             last_service: None,
             second: None,
             spent: 0,
@@ -196,8 +206,7 @@ impl Resender {
                 }
                 let bytes = &slice[d * DATAGRAM_LEN..((d + 1) * DATAGRAM_LEN).min(slice.len())];
                 let wire = wire_bytes(bytes.len());
-                if k.resent >= MAX_RESEND_PER_FRAME || budget.is_some_and(|b| self.spent + wire > b)
-                {
+                if k.resent >= self.cap || budget.is_some_and(|b| self.spent + wire > b) {
                     self.counts.capped += 1;
                     continue;
                 }
@@ -419,6 +428,64 @@ mod tests {
     }
 
     #[test]
+    fn the_per_frame_cap_is_a_setting_with_64_by_default() {
+        assert_eq!(Resender::new(1).cap, 64);
+        assert_eq!(Resender::with_cap(1, 0).cap, 64);
+        let mut r = Resender::with_cap(1, 5);
+        assert_eq!(r.cap, 5);
+        r.record(100, 0, 1, &slice(100, 0, 8 * SEG));
+        let mut out = Vec::new();
+        let whole = Want {
+            slice_index: 0,
+            whole: true,
+            mask: 0,
+        };
+        r.gather(&req(100, vec![whole]), Instant::now(), None, &mut out);
+        assert_eq!((r.counts.resent, r.counts.capped), (5, 3));
+    }
+
+    #[test]
+    fn a_window_takes_every_count() {
+        let w: crate::jxs_link::ResendWindow = ResendCounts {
+            requests: 1,
+            resent: 2,
+            missed: 3,
+            capped: 4,
+            send_errors: 5,
+        }
+        .into();
+        assert_eq!(
+            w,
+            crate::jxs_link::ResendWindow {
+                requests: 1,
+                resent: 2,
+                missed: 3,
+                capped: 4,
+                send_errors: 5,
+            }
+        );
+    }
+
+    #[test]
+    fn a_budget_spent_exactly_sends_its_last_datagram() {
+        let mut r = Resender::new(2);
+        r.record(100, 0, 1, &slice(100, 0, 3 * SEG));
+        let mut out = Vec::new();
+        let whole = Want {
+            slice_index: 0,
+            whole: true,
+            mask: 0,
+        };
+        r.gather(
+            &req(100, vec![whole]),
+            Instant::now(),
+            Some(3 * 1538),
+            &mut out,
+        );
+        assert_eq!((r.counts.resent, r.counts.capped), (3, 0));
+    }
+
+    #[test]
     fn a_short_datagram_ends_its_send_and_a_send_holds_four_at_most() {
         let full = DATAGRAM_LEN;
         // 5 full, 1 short, 2 full, 1 short
@@ -457,6 +524,16 @@ mod tests {
         let k = r.ring.iter().find(|k| k.timecode == 300).unwrap();
         assert!(k.slices[2].is_empty() && !k.slices[0].is_empty());
         assert!(r.ring.iter().all(|k| k.timecode != 100));
+        // frame 200 is still kept, whole
+        let k = r.ring.iter().find(|k| k.timecode == 200).unwrap();
+        assert!(!k.slices[1].is_empty());
+        let mut r3 = Resender::new(3);
+        for tc in [1, 2, 3] {
+            r3.record(tc, 0, 1, &slice(tc, 0, SEG));
+        }
+        let mut kept: Vec<u64> = r3.ring.iter().map(|k| k.timecode).collect();
+        kept.sort();
+        assert_eq!(kept, vec![1, 2, 3], "a ring of three keeps three frames");
     }
 
     /// Over a real socket, unpaced: a request read from the socket is answered with the kept
@@ -510,5 +587,30 @@ mod tests {
         r.service(&tx, 5, None, true);
         assert_eq!(r.counts.requests, 2);
         assert_eq!(per_second_budget(UNPACED_MBPS), 12_500_000);
+    }
+
+    /// A resend to a receiver that is gone: the kernel refuses the sends after its ICMP answer,
+    /// and every refused send is counted.
+    #[test]
+    fn a_refused_resend_is_counted() {
+        let gone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = gone.local_addr().unwrap();
+        drop(gone);
+        let tx = JxsSocket::connect(&addr.to_string()).unwrap();
+        let mut r = Resender::new(1);
+        r.record(100, 0, 1, &slice(100, 0, 12 * SEG));
+        let whole = Want {
+            slice_index: 0,
+            whole: true,
+            mask: 0,
+        };
+        // three groups of four: the first draws the ICMP answer, the later ones are refused
+        for _ in 0..3 {
+            r.requests.push(req(100, vec![whole]));
+            r.service(&tx, 5, None, true);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(r.counts.send_errors >= 1, "{:?}", r.counts);
+        assert!(r.counts.send_errors <= r.counts.resent, "{:?}", r.counts);
     }
 }

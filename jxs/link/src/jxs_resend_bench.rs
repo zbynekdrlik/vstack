@@ -289,12 +289,7 @@ pub fn run(s: Scenario, frames: usize) -> Result<Outcome, String> {
             rx.hold_counts()
         })
     };
-    let mut opts = SenderOptions::new(BppMode::Fixed(8), None);
-    opts.resend_frames = if s.hold_ms > 0 {
-        jxs_link::HoldConfig::new(s.hold_ms, jxs_link::JXS_FPS as u32).slots as u32 + 1
-    } else {
-        0
-    };
+    let opts = SenderOptions::new(BppMode::Fixed(8), None).with_resend(s.hold_ms, 0);
     let tx = JxsSender::start_link(LinkConfig {
         target: up_addr.to_string(),
         camera_id: 100,

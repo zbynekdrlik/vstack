@@ -672,8 +672,8 @@ fn send(
     // a paced frame's sends not yet on the wire (vstack#27), reused frame after frame
     let mut queue = PacedQueue::default();
     // vstack#38: the resends of a link that opted in (off: nothing of it runs)
-    let mut resender =
-        (opts.resend_frames > 0).then(|| super::resend::Resender::new(opts.resend_frames as usize));
+    let mut resender = (opts.resend_frames > 0)
+        .then(|| super::resend::Resender::with_cap(opts.resend_frames as usize, opts.resend_cap));
     // off: today's 100 ms wait for a job; on: a request is served within ~1 ms between frames
     let job_wait = Duration::from_millis(if resender.is_some() { 1 } else { 100 });
     loop {
@@ -701,7 +701,8 @@ fn send(
         stats.progress_ms.store(monotonic_ms(), Ordering::Relaxed);
         match resender.as_mut() {
             Some(r) => {
-                frame_resent(r.service(&socket, camera_id, pace.as_mut(), true), &stats);
+                // the loop's turn already counts as progress (the wedge alarm)
+                r.service(&socket, camera_id, pace.as_mut(), true);
                 bpp.poll_report(r.take_report(), &stats);
             }
             None => bpp.poll(&socket, camera_id, &stats),
@@ -932,13 +933,6 @@ fn send(
         }
         let errors = frame.errors;
         window.send_errors += errors + socket.take_read_errors();
-    }
-}
-
-/// Resends between frames count as this thread's progress (the wedge alarm), nothing else.
-fn frame_resent(sent: SliceSent, stats: &Stats) {
-    if sent.first.is_some() {
-        stats.progress_ms.store(monotonic_ms(), Ordering::Relaxed);
     }
 }
 

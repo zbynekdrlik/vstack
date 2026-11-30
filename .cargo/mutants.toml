@@ -11,6 +11,22 @@ exclude_globs = ["jxs/sys/csrc/**", "jxs/link/src/jxs_resend_bench.rs", "jxs/lin
 # target; at corr == -MAX_SLEW_NS it returns stock - MAX_SLEW_NS, also target. Moving either
 # boundary by one changes no output, so no test can catch them.
 exclude_re = [
+  # vstack#38, equivalent mutants (each proven below):
+  # oldest(): two active slots never share a timecode (push routes a datagram to the slot that
+  # already holds its timecode), so `<` and `<=` pick the same slot.
+  '^jxs/link/src/jxs_link/assembler\.rs:[0-9]+:[0-9]+: replace < with <= in FrameAssembler::oldest$',
+  # ResendRequest::decode: at exactly the head's length the entry count is 0 or the length is
+  # wrong, both answered Length by the next check, so `<` and `<=` refuse the same inputs.
+  '^jxs/link/src/jxs_link/resend\.rs:[0-9]+:[0-9]+: replace < with <= in ResendRequest::decode$',
+  # Resender::gather's missed-bits tail: a whole-slice want has mask 0 (no bit to count), and a
+  # slice holds at most u16::MAX / 1456 = 45 datagrams, never 64.
+  '^jxs/link/src/jxs_send/resend\.rs:[0-9]+:[0-9]+: replace && with \|\| in Resender::gather$',
+  '^jxs/link/src/jxs_send/resend\.rs:[0-9]+:[0-9]+: replace < with <= in Resender::gather$',
+  # Resender::record: resizing a slot's slice list to the length it already has changes nothing.
+  '^jxs/link/src/jxs_send/resend\.rs:[0-9]+:[0-9]+: replace < with <= in Resender::record$',
+  # Resender::service: the gate at exactly SERVICE_PERIOD_NS apart is a 1 ns boundary of the
+  # monotonic clock no test can place a call on; both sides read the socket within 0.5 ms.
+  '^jxs/link/src/jxs_send/resend\.rs:[0-9]+:[0-9]+: replace < with <= in Resender::service$',
   # vstack#35: cbjxs_enc_pool_clocks never returns 0 (the shim reports no recorded thread as -1),
   # so `n > 0` and `n >= 0` agree on every value it can return.
   '^jxs/sys/src/session\.rs:[0-9]+:[0-9]+: replace > with >= in read_pool_clocks$',

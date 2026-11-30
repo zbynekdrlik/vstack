@@ -180,6 +180,8 @@ pub struct SenderOptions {
     /// vstack#38: frames kept for resends (0 = off, the default: no history, requests ignored).
     /// Only a link whose receiver holds a reserve sets it.
     pub resend_frames: u32,
+    /// vstack#38: datagrams resent for one frame at most (0 = the default, 64).
+    pub resend_cap: u32,
 }
 
 impl SenderOptions {
@@ -190,6 +192,24 @@ impl SenderOptions {
             pace_mbps: 0,
             auto_config: None,
             resend_frames: 0,
+            resend_cap: 0,
+        }
+    }
+
+    /// vstack#38: resends for a receiver that holds `hold_ms` (0 = off), at most `cap` datagrams
+    /// per frame (0 = 64). The sender keeps the frames that reserve needs: the receiver's held
+    /// frames plus one.
+    pub fn with_resend(self, hold_ms: u32, cap: u32) -> Self {
+        let resend_frames = if hold_ms == 0 {
+            0
+        } else {
+            crate::jxs_link::HoldConfig::new(hold_ms, crate::jxs_link::JXS_FPS as u32).slots as u32
+                + 1
+        };
+        Self {
+            resend_frames,
+            resend_cap: cap,
+            ..self
         }
     }
 
@@ -212,6 +232,17 @@ pub fn bpp_mode_text(m: BppMode) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resends_keep_the_receivers_held_frames_plus_one() {
+        let o = SenderOptions::new(BppMode::Fixed(8), None);
+        assert_eq!((o.resend_frames, o.resend_cap), (0, 0), "off by default");
+        let on = o.with_resend(33, 0);
+        assert_eq!((on.resend_frames, on.resend_cap), (5, 0), "4 held + 1");
+        assert_eq!(o.with_resend(100, 200).resend_frames, 3 + 3 + 1);
+        assert_eq!(o.with_resend(100, 200).resend_cap, 200);
+        assert_eq!(o.with_resend(0, 200).resend_frames, 0, "0 = off");
+    }
 
     #[test]
     fn the_bpp_is_fixed_when_pinned_else_automatic_between_the_bounds() {

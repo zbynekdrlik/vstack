@@ -75,7 +75,8 @@ fn open_sender(port: u16) -> *mut CbjxsSender {
         // 300 Mb/s, well under the test's 70 ms frame spacing), far above the encode span an
         // unpaced send would show
         pace_mbps: 300,
-        reserved2: 0,
+        resend_hold_ms: 0,
+        resend_cap: 0,
     };
     let mut err = [0 as c_char; 160];
     let tx = unsafe { cbjxs_send_open(&cfg, err.as_mut_ptr(), err.len()) };

@@ -21,9 +21,10 @@ extern "C" {
 #endif
 
 /* Bumped on any change of a struct or a signature below. */
-#define CBJXS_ABI_VERSION 6u /* 3: cbjxs_stats.link_mbps + fec_repaired; 4: cbjxs_set_late_ms (issue 1387);
+#define CBJXS_ABI_VERSION 7u /* 3: cbjxs_stats.link_mbps + fec_repaired; 4: cbjxs_set_late_ms (issue 1387);
                               * 5: cbjxs_stats.decoder_opens (was reserved2, vstack #20);
-                              * 6: cbjxs_set_decoder_cores (vstack#30) */
+                              * 6: cbjxs_set_decoder_cores (vstack#30);
+                              * 7: cbjxs_set_hold_ms, cbjxs_take_hold_stats (vstack#38) */
 
 /* cbjxs_frame.chroma (ABI 2, issue 1387 slice 3: the strih program reaches the stream as 4:2:0).
  * The same numbers as the sender's CBJXS_SEND_I420 / _I422 / _I444. */
@@ -84,6 +85,21 @@ typedef struct cbjxs_stats {
 	uint64_t fec_repaired; /* ABI 3: datagrams the FEC parity rebuilt (issue 1387) */
 } cbjxs_stats;
 
+/* ABI 7 (vstack#38): what the receiver's hold did. */
+typedef struct cbjxs_hold_stats {
+	uint32_t hold_ms;            /* the reserve in ms, 0 = no hold */
+	uint32_t max_missing_dgrams; /* the most datagrams one frame missed from its own sending (after
+	                              * FEC; a slice of which nothing came counts the frame's mean per
+	                              * slice) since the last cbjxs_take_hold_stats, held or not */
+	/* since the receiver opened: */
+	uint64_t asked_datagrams; /* datagrams asked for the first time (the raw loss FEC left) */
+	uint64_t asked_slices;    /* whole slices asked for the first time (their size unknown) */
+	uint64_t asked_again;     /* slices asked for again (round 2) */
+	uint64_t recovered;       /* datagrams that came after they were asked for, in time */
+	uint64_t too_late;        /* slices still missing at the deadline: concealed */
+	uint64_t requests_sent;   /* request datagrams sent to the sender */
+} cbjxs_hold_stats;
+
 /* CBJXS_ABI_VERSION of the linked library. */
 uint32_t cbjxs_abi_version(void);
 
@@ -123,6 +139,23 @@ int cbjxs_set_late_ms(cbjxs_receiver *rx, uint32_t late_ms);
  * 0 = done, -1 = NULL rx, -2 = not a cpulist of cores below 1024, the setting unchanged
  * (cbjxs_take_error names it). (ABI 6, vstack#30) */
 int cbjxs_set_decoder_cores(cbjxs_receiver *rx, const char *cores);
+
+/* ABI 7 (vstack#38): hold each frame up to hold_ms past its own arrival span for the sender to
+ * resend what is missing, instead of concealing it at once. 0 = OFF (the default: today's
+ * receiver exactly), at most 1000. Only before the first datagram arrives (call it right after
+ * cbjxs_open): the reserve never changes while frames flow. A frame with nothing missing is
+ * returned at once; one with a gap at the latest at its first datagram's arrival + one frame
+ * interval (33.3 ms) + hold_ms + its decode, so the caller's hold after decoding (the genlock
+ * pin) must cover that for the output time to stay constant. The sender must run the same
+ * reserve (cbjxs_send_config.resend_hold_ms); an old sender ignores the requests and every gap is
+ * concealed at the deadline. Requests go to the address the slices come from.
+ * 0 = done, -1 = NULL rx, -2 = over 1000 or a datagram already came, the setting unchanged
+ * (cbjxs_take_error names it). */
+int cbjxs_set_hold_ms(cbjxs_receiver *rx, uint32_t hold_ms);
+
+/* ABI 7: the hold's counters into *out; max_missing_dgrams restarts with every call.
+ * 0 = done, -1 = a NULL argument. */
+int cbjxs_take_hold_stats(cbjxs_receiver *rx, cbjxs_hold_stats *out);
 
 /* The kernel's effective receive buffer of the socket in bytes (SO_RCVBUF as the kernel reports
  * it, capped by net.core.rmem_max); -1 for NULL or an unreadable value. */
