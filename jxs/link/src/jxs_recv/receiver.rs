@@ -977,4 +977,59 @@ mod tests {
             .take_last_error()
             .is_some_and(|e| e.contains("resend request")));
     }
+
+    /// vstack#38: each window counts its own frames of which nothing came.
+    #[test]
+    fn each_window_counts_its_own_skipped_frames() {
+        let mut cfg = ReceiverConfig::new("127.0.0.1:0".parse().unwrap());
+        cfg.window = Duration::from_millis(60);
+        let mut rx = JxsReceiver::bind(cfg).unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.connect(rx.local_addr().unwrap()).unwrap();
+        let step = 10_000_000 / jxs_link::JXS_FPS;
+        let send = |k: u64| {
+            let mut buf = Vec::new();
+            jxs_link::build_slice_datagrams(
+                PacketHeader {
+                    camera_id: 5,
+                    timecode_100ns: 1_000_000_000 + k * step,
+                    slice_index: 0,
+                    slice_count: 1,
+                    offset: 0,
+                    slice_len: 0,
+                },
+                &[7u8; 50],
+                &mut buf,
+            )
+            .unwrap();
+            tx.send(&buf).unwrap();
+        };
+        let window = |rx: &mut JxsReceiver| {
+            let start = Instant::now();
+            let mut lines = Vec::new();
+            while start.elapsed() < Duration::from_millis(150) {
+                let _ = rx.poll(Duration::from_millis(5));
+                lines.extend(rx.take_window_line());
+            }
+            lines
+        };
+        send(0);
+        send(3);
+        let first = window(&mut rx);
+        send(4);
+        send(7);
+        let second = window(&mut rx);
+        let skipped = |lines: &[String]| -> u64 {
+            lines
+                .iter()
+                .map(|l| {
+                    let v = l.split(" frames_skipped=").nth(1).unwrap();
+                    v.split(' ').next().unwrap().parse::<u64>().unwrap()
+                })
+                .sum()
+        };
+        assert_eq!(skipped(&first), 2, "{first:?}");
+        assert_eq!(skipped(&second), 2, "{second:?}");
+        assert_eq!(rx.take_hold_stats().frames_skipped, 4);
+    }
 }

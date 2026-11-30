@@ -557,11 +557,10 @@ impl FrameAssembler {
         let joined = self.last_done.is_none() && !self.slots.iter().any(|s| s.active);
         let tc = h.timecode_100ns;
         if let Some(prev) = self.newest_claimed {
-            if tc > prev {
-                let step = 10_000_000 / super::JXS_FPS;
-                let intervals = (tc - prev + step / 2) / step;
-                self.frames_skipped += intervals.saturating_sub(1);
-            }
+            // whole intervals to the newest frame before (rounded: a timecode jitters)
+            let step = 10_000_000 / super::JXS_FPS;
+            let intervals = (tc.saturating_sub(prev) + step / 2) / step;
+            self.frames_skipped += intervals.saturating_sub(1);
         }
         self.newest_claimed = Some(self.newest_claimed.map_or(tc, |p| p.max(tc)));
         if let Some(free) = self.slots.iter().position(|s| !s.active) {
@@ -1291,6 +1290,14 @@ mod tests {
         let joined: Vec<bool> = r.done.iter().map(|d| d.joined).collect();
         assert_eq!(joined, vec![true, false, false, false, false]);
         assert_eq!(a.frames_skipped(), 2, "frames 3 and 4 never came");
+        // a jittered stamp rounds to whole intervals: 1.6 is two (one frame skipped), 1.4 one
+        let mut b = FrameAssembler::new();
+        for t in [0, step * 16 / 10, step * 30 / 10] {
+            for d in frame(tc(0) + t, &three()).iter().flatten() {
+                push(&mut b, d, 1, &mut r);
+            }
+        }
+        assert_eq!(b.frames_skipped(), 1);
         // a resync starts over: its first frame is joined again, its jump is no skipped frame
         a.flush(&mut r);
         for d in frame(tc(900), &three()).iter().flatten() {
