@@ -9,3 +9,10 @@ slow-timeout = { period = "60s", terminate-after = 8 }
 [[profile.default.overrides]]
 filter = 'test(/jxs_resend_bench::/)'
 threads-required = "num-cpus"
+
+# cargo-mutants runs each mutant under this profile (NEXTEST_PROFILE=mutants, set in CI and in
+# .claude/rules/ci-mutants.md): the live 1080p resend bench (10 s, the whole CPU) stays out of the
+# per-mutant suite; the code it drives is covered by the unit tests of each part.
+[profile.mutants]
+slow-timeout = { period = "60s", terminate-after = 8 }
+default-filter = 'not test(/jxs_resend_bench::/)'

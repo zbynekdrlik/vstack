@@ -2,7 +2,9 @@
 # never test_workspace = true. The vendored C codec is not Rust and is never mutated.
 profile = "mutants"
 test_tool = "nextest"
-exclude_globs = ["jxs/sys/csrc/**"]
+# The resend bench (vstack#38) is a test harness (a lossy relay around the real sender and
+# receiver, run by its own test and the example), not product code.
+exclude_globs = ["jxs/sys/csrc/**", "jxs/link/src/jxs_resend_bench.rs", "jxs/link/examples/**"]
 # cargo-mutants builds in copies of the tree with a cold target dir, so no CI cache step helps it.
 
 # Equivalent mutants: at corr == +MAX_SLEW_NS the clamp returns stock + MAX_SLEW_NS, which is
