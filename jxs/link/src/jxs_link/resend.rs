@@ -88,7 +88,9 @@ impl ResendRequest {
         }
         let timecode_100ns = u64::from_le_bytes(b[4..12].try_into().expect("8 bytes"));
         let wants = b[HEAD..]
-            .chunks_exact(ENTRY)
+            .as_chunks::<ENTRY>()
+            .0
+            .iter()
             .map(|e| Want {
                 slice_index: e[0],
                 whole: e[1] & 1 != 0,

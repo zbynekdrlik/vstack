@@ -3,3 +3,9 @@
 # so a hung test fails the job instead of running to the job's `timeout-minutes` cap.
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 8 }
+
+# vstack#38: the resend bench encodes and decodes 1080p live and judges timing; it takes every
+# test thread, so no other test shares the CPU with it.
+[[profile.default.overrides]]
+filter = 'test(/jxs_resend_bench::/)'
+threads-required = "num-cpus"

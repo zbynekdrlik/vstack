@@ -162,12 +162,6 @@ impl Plan {
         if hit {
             self.hit.insert(p.timecode_100ns);
             if (self.s.at..self.s.at + self.s.burst).contains(&seq) {
-                if std::env::var("RB_DEBUG").is_ok() {
-                    eprintln!(
-                        "DROP frame {index} seq {seq} slice {} off {} magic {magic:#x}",
-                        p.slice_index, p.offset
-                    );
-                }
                 self.dropped += 1;
                 return false;
             }
@@ -183,12 +177,6 @@ impl Plan {
         let Some(f) = self.frames.get_mut(&r.timecode_100ns) else {
             return true;
         };
-        if std::env::var("RB_DEBUG").is_ok() {
-            eprintln!(
-                "REQ frame {} seq_now {} wants {:?}",
-                f.index, f.seq, r.wants
-            );
-        }
         if self.hit.contains(&r.timecode_100ns) && f.requests_dropped < self.s.drop_requests {
             f.requests_dropped += 1;
             self.dropped_requests += 1;
@@ -416,7 +404,10 @@ mod tests {
         assert!(o.relay_rcvbuf >= 1 << 20, "{o:?}");
         assert_eq!(o.hold, None);
         assert_eq!(o.hit_frames, 3, "{o:?}");
-        assert_eq!(o.hit_whole, 0, "a 20-datagram burst is beyond the FEC: {o:?}");
+        assert_eq!(
+            o.hit_whole, 0,
+            "a 20-datagram burst is beyond the FEC: {o:?}"
+        );
         assert_eq!((o.resent, o.dropped_requests), (0, 0), "{o:?}");
         assert_eq!(o.clean_damaged, 0, "{o:?}");
 
@@ -427,7 +418,11 @@ mod tests {
         assert_eq!(o.hit_frames, 3, "{o:?}");
         assert_eq!(o.hit_whole, 3, "{o:?}");
         assert_eq!(h.too_late, 0, "{o:?}");
-        assert_eq!(h.asked_datagrams, 3 * 18, "only what the relay dropped: {o:?}");
+        assert_eq!(
+            h.asked_datagrams,
+            3 * 18,
+            "only what the relay dropped: {o:?}"
+        );
         assert_eq!((o.clean_damaged, o.dropped_busy), (0, 0), "{o:?}");
         assert!(o.resent >= 3 * 18 && o.resend_capped == 0, "{o:?}");
     }
