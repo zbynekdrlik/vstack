@@ -1132,6 +1132,9 @@ mod tests {
             Some(jxs_link::ResendWindow::default()),
             "resends on, nothing asked: {line}"
         );
+        // vstack#37: a paced window counts its trains: at least one burst each
+        let p = win.pace_stats.expect("paced");
+        assert!(p.train_bytes_max >= 16 * 1538, "{line}");
     }
 
     /// vstack#35: a real 1080p stream fills the slowest frame's split: the encoder pool's
@@ -1178,6 +1181,7 @@ mod tests {
         assert_eq!(win.probe_frames, win.frames, "every frame priced: {line}");
         assert!(win.probe_ns_max < 5_000_000, "{line}");
         assert_eq!(win.resend, None, "resends are off by default: {line}");
+        assert!(win.pace_stats.is_some(), "the start spread paces: {line}");
     }
 
     /// Issue 1387, 1.11.2026 SNV event: the camboxes booted before their network, the link

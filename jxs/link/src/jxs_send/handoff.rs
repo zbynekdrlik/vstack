@@ -676,6 +676,8 @@ fn send(
         .then(|| super::resend::Resender::with_cap(opts.resend_frames as usize, opts.resend_cap));
     // off: today's 100 ms wait for a job; on: a request is served within ~1 ms between frames
     let job_wait = Duration::from_millis(if resender.is_some() { 1 } else { 100 });
+    // vstack#37: what the pace did this window, across pace changes (`None` = never paced)
+    let mut pace_stats: Option<jxs_link::pace::PaceStats> = None;
     loop {
         if last_status.elapsed() >= STATUS_PERIOD {
             stats.drain_into(&mut window);
@@ -684,6 +686,10 @@ fn send(
             if let Some(r) = resender.as_mut() {
                 window.resend = Some(std::mem::take(&mut r.counts).into());
             }
+            if let Some(p) = pace.as_mut() {
+                pace_stats.get_or_insert_default().merge(p.take_stats());
+            }
+            window.pace_stats = pace_stats.take();
             if stats.not_yuyv.load(Ordering::Relaxed) && !warned_format {
                 tracing::warn!(
                     "jxs send: the capture is not YUYV -- frames are not sent (issue 1387)"
@@ -741,6 +747,9 @@ fn send(
         bpp.pace
             .on_frames(out.width(), out.height(), bpp.session_bpp());
         if let Some(d) = bpp.pace.changed() {
+            if let Some(p) = pace.as_mut() {
+                pace_stats.get_or_insert_default().merge(p.take_stats());
+            }
             pace = jxs_link::pace::PaceSchedule::new(d.mbps);
             if pace.is_some() && !std::mem::replace(&mut slack_tightened, true) {
                 super::tighten_timer_slack();

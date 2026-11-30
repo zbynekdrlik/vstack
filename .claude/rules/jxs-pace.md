@@ -35,3 +35,4 @@ paths:
   - A GSO send cuts at the full datagram size, so a short datagram (a slice's last) must end its send. In the middle it merges with the next and both are lost.
   - A recovered datagram does not move the frame's `last_arrival`, because the congestion span reads it.
   - Bound: delivery by first arrival + T + R + D. The pin must cover it.
+- **The pace counts its own bursts** (#37): the window line appends `pace_credit_sends`, `pace_restarts` (a wake later than one burst but under `IDLE_NS` = 2 ms; a later one is the idle gap between frames), `pace_late_us_max` and `pace_train_bytes_max`, the most bytes that left within one burst's wire time of a train's first send. With credit two bursts (~49 kB) can leave that close, not only 1.5.
