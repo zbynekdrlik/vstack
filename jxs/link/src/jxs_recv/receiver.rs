@@ -246,6 +246,8 @@ pub struct JxsReceiver {
     /// [`Self::take_hold_stats`] (vstack#38).
     requests_total: u64,
     max_missing_take: u32,
+    /// The assembler's skipped frames at the window's start.
+    skipped_start: u64,
     /// A datagram was received: the hold can no longer change ([`Self::set_hold_ms`]).
     started: bool,
 }
@@ -260,6 +262,8 @@ pub struct HoldStats {
     pub requests_sent: u64,
     /// The most datagrams one frame missed since the last take (also without a hold).
     pub max_missing_dgrams: u32,
+    /// Frames of which no datagram came, since the receiver opened.
+    pub frames_skipped: u64,
 }
 
 // The strih OBS source opens the receiver on one thread and polls it on another (jxs/recv-ffi's
@@ -295,7 +299,8 @@ fn push_one(
 
 impl JxsReceiver {
     /// Bind the listening socket. Nothing is received until the first [`Self::poll`].
-    pub fn bind(cfg: ReceiverConfig) -> std::io::Result<Self> {
+    pub fn bind(mut cfg: ReceiverConfig) -> std::io::Result<Self> {
+        cfg.hold_ms = cfg.hold_ms.min(jxs_link::assembler::MAX_HOLD_MS);
         let sock = JxsRecvSocket::bind(cfg.listen)?;
         let out = Arc::new(Mutex::new(Outbox::default()));
         let sink_out = Arc::clone(&out);
@@ -341,6 +346,7 @@ impl JxsReceiver {
             requests_sent: 0,
             requests_total: 0,
             max_missing_take: 0,
+            skipped_start: 0,
             started: false,
         })
     }
@@ -367,6 +373,7 @@ impl JxsReceiver {
             counts: self.assembler.hold_counts(),
             requests_sent: self.requests_total,
             max_missing_dgrams: std::mem::take(&mut self.max_missing_take),
+            frames_skipped: self.assembler.frames_skipped(),
         }
     }
 
@@ -633,8 +640,12 @@ impl JxsReceiver {
         let steps = self.wall_steps.steps_100ns();
         for (r, decoded_at, ok, opened) in &events {
             let tc = r.timecode as i64;
-            self.window.max_missing_dgrams = self.window.max_missing_dgrams.max(r.missing_dgrams);
-            self.max_missing_take = self.max_missing_take.max(r.missing_dgrams);
+            // a frame joined mid-way (the first after open or a resync) says nothing of the path
+            if !r.joined {
+                self.window.max_missing_dgrams =
+                    self.window.max_missing_dgrams.max(r.missing_dgrams);
+                self.max_missing_take = self.max_missing_take.max(r.missing_dgrams);
+            }
             self.meter.note_frame(
                 r.timecode,
                 r.first_arrival - steps,
@@ -705,6 +716,8 @@ impl JxsReceiver {
         if el < self.cfg.window {
             return;
         }
+        let skipped = self.assembler.frames_skipped();
+        self.window.frames_skipped = skipped - std::mem::replace(&mut self.skipped_start, skipped);
         if self.assembler.hold().is_some() {
             let now = self.assembler.hold_counts();
             self.window.hold = Some(jxs_link::recv_stats::HoldWindow::between(
@@ -782,6 +795,7 @@ mod tests {
             last_arrival: 0,
             held: false,
             missing_dgrams: 0,
+            joined: false,
         }
     }
 
@@ -868,12 +882,12 @@ mod tests {
         let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         tx.connect(rx.local_addr().unwrap()).unwrap();
         tx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let send = |index: u8| {
+        let send_at = |tc: u64, index: u8| {
             let mut buf = Vec::new();
             jxs_link::build_slice_datagrams(
                 PacketHeader {
                     camera_id: 5,
-                    timecode_100ns: 1_000,
+                    timecode_100ns: tc,
                     slice_index: index,
                     slice_count: 3,
                     offset: 0,
@@ -885,8 +899,12 @@ mod tests {
             .unwrap();
             tx.send(&buf).unwrap();
         };
-        send(0);
-        send(2);
+        // a whole frame first: the first frame after the open counts no missing datagrams
+        for i in 0..3 {
+            send_at(500, i);
+        }
+        send_at(1_000, 0);
+        send_at(1_000, 2);
         let start = Instant::now();
         let mut lines = Vec::new();
         while start.elapsed() < Duration::from_millis(300) {
@@ -920,7 +938,7 @@ mod tests {
                 )),
             "{lines:?}"
         );
-        assert_eq!(rx.totals().bytes, 200, "two 100-byte slices");
+        assert_eq!(rx.totals().bytes, 500, "five 100-byte slices");
         // slice 1 (one datagram, the frame's mean) never came; the maximum restarts per take
         let h = rx.take_hold_stats();
         assert_eq!(

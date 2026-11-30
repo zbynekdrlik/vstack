@@ -82,7 +82,7 @@ typedef struct cbjxs_send_config {
 	 * 1000 (more fails the open). The sender then keeps the last frames that reserve needs and
 	 * answers the receiver's requests: the original datagrams, at most 4 per send, on the same pace
 	 * as the live sends, ahead of the live sends still queued. resend_cap = the most datagrams
-	 * resent for one frame, 0 = 64; resends also take at most 10 % of the pace per second (of
+	 * resent for one frame, 0 = 64, at most 4096 (more fails the open); resends also take at most 10 % of the pace per second (of
 	 * 1 Gb/s while unpaced). The status line counts resend_requests, resent, resend_missed,
 	 * resend_capped and resend_fails. */
 	uint16_t resend_hold_ms;

@@ -95,8 +95,9 @@ impl Resender {
             ring: (0..frames.max(1)).map(|_| Kept::default()).collect(),
             head: 0,
             requests: Vec::new(),
-            out: Vec::with_capacity(cap as usize * DATAGRAM_LEN),
-            ends: Vec::with_capacity(cap as usize),
+            // grown on demand past the default cap
+            out: Vec::with_capacity(MAX_RESEND_PER_FRAME as usize * DATAGRAM_LEN),
+            ends: Vec::with_capacity(MAX_RESEND_PER_FRAME as usize),
             last_service: None,
             second: None,
             spent: 0,

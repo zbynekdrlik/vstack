@@ -220,6 +220,19 @@ unsafe fn write_c(buf: *mut c_char, len: usize, msg: &str) -> usize {
 }
 
 /// The bpp mode of a config: `0` keeps a default, `min == max` pins that bpp (auto off).
+/// vstack#38: the most datagrams a resend cap may name: more than any frame has (1080p 4:4:4 at
+/// 12 bpp is ~2.6k datagrams).
+const MAX_RESEND_CAP: u16 = 4096;
+
+/// vstack#38: a resend cap is 0 (64) or 1..=4096 datagrams per frame.
+fn check_resend_cap(cap: u16) -> Result<u32, String> {
+    if cap <= MAX_RESEND_CAP {
+        Ok(cap as u32)
+    } else {
+        Err(format!("resend_cap {cap} is over {MAX_RESEND_CAP}"))
+    }
+}
+
 /// vstack#38: a resend reserve is 0 (off) or 1..=1000 ms.
 fn check_resend_hold_ms(ms: u16) -> Result<u32, String> {
     if ms as u32 <= camera_box_jxs::jxs_link::assembler::MAX_HOLD_MS {
@@ -286,7 +299,10 @@ unsafe fn link_config(c: &CbjxsSendConfig) -> Result<LinkConfig, String> {
             .with_pace(camera_box_jxs::jxs_link::pace::check_pace_mbps(
                 c.pace_mbps,
             )?)
-            .with_resend(check_resend_hold_ms(c.resend_hold_ms)?, c.resend_cap as u32),
+            .with_resend(
+                check_resend_hold_ms(c.resend_hold_ms)?,
+                check_resend_cap(c.resend_cap)?,
+            ),
         egress_mark: false,
     })
 }
@@ -710,6 +726,12 @@ mod tests {
         c.resend_hold_ms = 1001;
         let e = unsafe { link_config(&c) }.unwrap_err();
         assert!(e.contains("resend_hold_ms 1001"), "{e}");
+        c.resend_hold_ms = 33;
+        c.resend_cap = 4096;
+        assert!(unsafe { link_config(&c) }.is_ok());
+        c.resend_cap = 4097;
+        let e = unsafe { link_config(&c) }.unwrap_err();
+        assert!(e.contains("resend_cap 4097"), "{e}");
     }
 
     #[test]

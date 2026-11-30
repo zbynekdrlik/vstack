@@ -605,6 +605,7 @@ mod tests {
                 last_arrival: 0,
                 held: false,
                 missing_dgrams: 0,
+                joined: false,
             });
         }
         let (errors, opens) = (sink.errors, sink.opens);
@@ -734,6 +735,7 @@ mod tests {
                 last_arrival: 0,
                 held: false,
                 missing_dgrams: 0,
+                joined: false,
             });
         }
         drop(sink);
@@ -868,6 +870,7 @@ mod tests {
                 last_arrival: 0,
                 held: false,
                 missing_dgrams: 0,
+                joined: false,
             });
         }
         assert_eq!(sink.header_changes, 8);
@@ -916,6 +919,7 @@ mod tests {
                 last_arrival: 0,
                 held: false,
                 missing_dgrams: 0,
+                joined: false,
             });
         }
         assert_eq!(sink.header_changes, 2, "4 -> 5 -> 4");

@@ -90,14 +90,20 @@ typedef struct cbjxs_hold_stats {
 	uint32_t hold_ms;            /* the reserve in ms, 0 = no hold */
 	uint32_t max_missing_dgrams; /* the most datagrams one frame missed from its own sending (after
 	                              * FEC; a slice of which nothing came counts the frame's mean per
-	                              * slice) since the last cbjxs_take_hold_stats, held or not */
+	                              * slice) since the last cbjxs_take_hold_stats, held or not; the
+	                              * first frame after the open or a resync is left out (it may be
+	                              * joined mid-way), and a frame of which nothing came is in
+	                              * frames_skipped instead */
 	/* since the receiver opened: */
 	uint64_t asked_datagrams; /* datagrams asked for the first time (the raw loss FEC left) */
 	uint64_t asked_slices;    /* whole slices asked for the first time (their size unknown) */
 	uint64_t asked_again;     /* slices asked for again (round 2) */
-	uint64_t recovered;       /* datagrams that came after they were asked for, in time */
+	uint64_t recovered;       /* datagrams that came after they were asked for, while their frame
+	                           * was still held */
 	uint64_t too_late;        /* slices still missing at the deadline: concealed */
 	uint64_t requests_sent;   /* request datagrams sent to the sender */
+	uint64_t frames_skipped;  /* frames of which no datagram came (lost whole, or never sent:
+	                           * the sender's dropped_busy looks the same here) */
 } cbjxs_hold_stats;
 
 /* CBJXS_ABI_VERSION of the linked library. */
@@ -144,7 +150,7 @@ int cbjxs_set_decoder_cores(cbjxs_receiver *rx, const char *cores);
  * resend what is missing, instead of concealing it at once. 0 = OFF (the default: today's
  * receiver exactly), at most 1000. Only before the first datagram arrives (call it right after
  * cbjxs_open): the reserve never changes while frames flow. A frame with nothing missing is
- * returned at once; one with a gap at the latest at its first datagram's arrival + one frame
+ * returned at once unless an older frame is still held (frames come out in order); one with a gap at the latest at its first datagram's arrival + one frame
  * interval (33.3 ms) + hold_ms + its decode, so the caller's hold after decoding (the genlock
  * pin) must cover that for the output time to stay constant. The sender must run the same
  * reserve (cbjxs_send_config.resend_hold_ms); an old sender ignores the requests and every gap is

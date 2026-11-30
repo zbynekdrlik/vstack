@@ -67,6 +67,9 @@ pub struct FrameReport {
     /// those still missing at its end plus those a resend brought. A slice of which nothing came
     /// counts the frame's mean datagrams per slice (at least 1): its size is unknown here.
     pub missing_dgrams: u32,
+    /// The first frame after the assembler started or started over (open, resync, flush): the
+    /// receiver may have joined it mid-frame, so its missing datagrams say nothing of the path.
+    pub joined: bool,
 }
 
 /// What became of one datagram.
@@ -120,6 +123,8 @@ struct Slot {
     last_ns: u64,
     /// Datagrams a resend brought (vstack#38).
     recovered: u32,
+    /// [`FrameReport::joined`].
+    joined: bool,
     slices: Vec<Slice>,
 }
 
@@ -243,6 +248,10 @@ pub struct HoldCounts {
 pub struct FrameAssembler {
     slots: Vec<Slot>,
     last_done: Option<u64>,
+    /// The newest timecode a frame was claimed for, and the frames between claims of which no
+    /// datagram came (vstack#38: a burst that takes a whole frame).
+    newest_claimed: Option<u64>,
+    frames_skipped: u64,
     hold: Option<HoldConfig>,
     /// Hold mode: the monotonic time of the newest push or tick.
     now_ns: u64,
@@ -254,6 +263,8 @@ impl Default for FrameAssembler {
         Self {
             slots: vec![Slot::default(), Slot::default()],
             last_done: None,
+            newest_claimed: None,
+            frames_skipped: 0,
             hold: None,
             now_ns: 0,
             counts: HoldCounts::default(),
@@ -402,6 +413,14 @@ impl FrameAssembler {
         }
         self.deliver(sink);
         self.last_done = None;
+        self.newest_claimed = None;
+    }
+
+    /// Frames of which no datagram came, since the assembler was made: a claimed timecode more
+    /// than one 30 fps interval past the newest one before it. A sender's own skipped frame
+    /// (`dropped_busy`) counts too: the receiver cannot tell it from a frame lost whole.
+    pub fn frames_skipped(&self) -> u64 {
+        self.frames_skipped
     }
 
     /// Take one datagram's payload (the bytes after the header) received at `arrival` (any
@@ -538,8 +557,19 @@ impl FrameAssembler {
         sink: &mut impl SliceSink,
     ) -> Option<usize> {
         let now = self.now_ns;
+        let joined = self.last_done.is_none() && !self.slots.iter().any(|s| s.active);
+        let tc = h.timecode_100ns;
+        if let Some(prev) = self.newest_claimed {
+            if tc > prev {
+                let step = 10_000_000 / super::JXS_FPS;
+                let intervals = (tc - prev + step / 2) / step;
+                self.frames_skipped += intervals.saturating_sub(1);
+            }
+        }
+        self.newest_claimed = Some(self.newest_claimed.map_or(tc, |p| p.max(tc)));
         if let Some(free) = self.slots.iter().position(|s| !s.active) {
             self.slots[free].claim(h, arrival, now);
+            self.slots[free].joined = joined;
             return Some(free);
         }
         let old = self.oldest()?;
@@ -550,6 +580,7 @@ impl FrameAssembler {
         self.deliver(sink);
         let free = self.slots.iter().position(|s| !s.active)?;
         self.slots[free].claim(h, arrival, now);
+        self.slots[free].joined = false;
         Some(free)
     }
 
@@ -608,6 +639,7 @@ impl FrameAssembler {
                 last_arrival: slot.last_arrival,
                 held: slot.slices[..slot.count].iter().any(|c| c.asks > 0),
                 missing_dgrams: slot.missing_dgrams(),
+                joined: slot.joined,
             };
             slot.active = false;
             self.last_done = Some(report.timecode);
@@ -693,6 +725,7 @@ mod tests {
                 last_arrival: 5,
                 held: false,
                 missing_dgrams: 0,
+                joined: true,
             }]
         );
     }
@@ -1243,5 +1276,30 @@ mod tests {
         push_at(&mut a, &g[0][0], 5 * MS, &mut r);
         // frame 100's quiet time (1 ms + 33.3) would come first: it is no frame any more
         assert_eq!(a.next_wake_ns(), Some(5 * MS + cfg().quiet_ns));
+    }
+
+    #[test]
+    fn the_first_frame_is_joined_and_a_frame_lost_whole_is_skipped() {
+        let step = 10_000_000 / super::super::JXS_FPS;
+        let tc = |k: u64| 1_000_000_000 + k * step;
+        let mut a = FrameAssembler::new();
+        let mut r = Rec::default();
+        // joined mid-frame: slices 0 and 1 of frame 0 never came
+        push(&mut a, &frame(tc(0), &three())[2][0], 1, &mut r);
+        for k in [1u64, 2, 5, 6] {
+            for d in frame(tc(k), &three()).iter().flatten() {
+                push(&mut a, d, 1, &mut r);
+            }
+        }
+        let joined: Vec<bool> = r.done.iter().map(|d| d.joined).collect();
+        assert_eq!(joined, vec![true, false, false, false, false]);
+        assert_eq!(a.frames_skipped(), 2, "frames 3 and 4 never came");
+        // a resync starts over: its first frame is joined again, its jump is no skipped frame
+        a.flush(&mut r);
+        for d in frame(tc(900), &three()).iter().flatten() {
+            push(&mut a, d, 1, &mut r);
+        }
+        assert!(r.done.last().unwrap().joined);
+        assert_eq!(a.frames_skipped(), 2);
     }
 }

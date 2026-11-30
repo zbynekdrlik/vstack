@@ -102,6 +102,8 @@ pub struct CbjxsHoldStats {
     pub recovered: u64,
     pub too_late: u64,
     pub requests_sent: u64,
+    /// Frames of which no datagram came, since the receiver opened.
+    pub frames_skipped: u64,
 }
 
 /// `cbjxs_stats`: the counters since the receiver opened.
@@ -324,6 +326,7 @@ pub unsafe extern "C" fn cbjxs_take_hold_stats(
         recovered: h.counts.recovered,
         too_late: h.counts.too_late,
         requests_sent: h.requests_sent,
+        frames_skipped: h.frames_skipped,
     };
     0
 }

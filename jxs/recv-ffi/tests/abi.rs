@@ -83,6 +83,7 @@ const HOLD_FIELDS: &[&str] = &[
     "recovered",
     "too_late",
     "requests_sent",
+    "frames_skipped",
 ];
 
 fn rust_hold_offset(f: &str) -> usize {
@@ -95,6 +96,7 @@ fn rust_hold_offset(f: &str) -> usize {
         "recovered" => offset_of!(CbjxsHoldStats, recovered),
         "too_late" => offset_of!(CbjxsHoldStats, too_late),
         "requests_sent" => offset_of!(CbjxsHoldStats, requests_sent),
+        "frames_skipped" => offset_of!(CbjxsHoldStats, frames_skipped),
         other => panic!("unknown hold field {other}"),
     }
 }

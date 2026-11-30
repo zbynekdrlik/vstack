@@ -59,6 +59,8 @@ pub struct RecvWindow {
     /// vstack#38: the most datagrams one frame missed from its own sending (after FEC; held
     /// or not: [`super::FrameReport::missing_dgrams`]).
     pub max_missing_dgrams: u32,
+    /// vstack#38: frames of which no datagram came (a whole frame lost, or skipped by the sender).
+    pub frames_skipped: u64,
     /// vstack#38: what the hold did in the window (`None` = no hold on this receiver).
     pub hold: Option<HoldWindow>,
     /// Sender timecode -> frame decoded here, ms (both on the dantesync wall clock).
@@ -127,7 +129,7 @@ impl RecvWindow {
             "jxs recv: fps={fps:.2} frames={} concealed={} lost_slices={} undecodable={} datagrams={} mbps={mbps:.1} \
              latency_ms_p50/p99/max={}/{}/{} first_arrival_ms_p50/max={}/{} spread_ms_p50/max={}/{} \
              dup={} stale={} malformed={} resyncs={} foreign={} reports={} fec_repaired={} fec_malformed={} \
-             max_missing_dgrams={} {} (issue 1387)",
+             max_missing_dgrams={} frames_skipped={} {} (issue 1387)",
             self.frames,
             self.concealed_frames,
             self.lost_slices,
@@ -149,6 +151,7 @@ impl RecvWindow {
             self.fec_repaired,
             self.fec_malformed,
             self.max_missing_dgrams,
+            self.frames_skipped,
             match self.hold {
                 Some(h) => format!(
                     "asked_dgrams={} asked_slices={} asked_again={} recovered={} too_late={} requests_sent={}",
@@ -222,7 +225,7 @@ mod tests {
         );
         assert!(
             line.ends_with(
-                " reports=0 fec_repaired=0 fec_malformed=0 max_missing_dgrams=0 asked_dgrams=- asked_slices=- asked_again=- recovered=- too_late=- requests_sent=- (issue 1387)"
+                " reports=0 fec_repaired=0 fec_malformed=0 max_missing_dgrams=0 frames_skipped=0 asked_dgrams=- asked_slices=- asked_again=- recovered=- too_late=- requests_sent=- (issue 1387)"
             ),
             "{line}"
         );
