@@ -2,12 +2,13 @@
 //! `jxs-send`); see the parent module doc. Built only with the `jxs` feature.
 
 use super::control::BppControl;
+use super::probe;
 use super::{
     encoder_wedged, jxs_link, monotonic_ms, monotonic_ns, slice_threads_for, JxsFrame, JxsSocket,
     Offered, PacedQueue, SenderOptions, SliceSent, Stats, FRAMES_IN_FLIGHT, STATUS_PERIOD,
     WEDGE_CHECK_PERIOD,
 };
-use crate::jxs_link::{PacketHeader, SendWindow};
+use crate::jxs_link::{PacketHeader, SendWindow, SlowFrame};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -44,6 +45,8 @@ enum Job {
         timecode_100ns: i64,
         handed_off: Instant,
         submitted: Instant,
+        /// The encoder pool's CPU and the process counters right after the submit (vstack#35).
+        start: probe::Mark,
     },
 }
 
@@ -588,12 +591,16 @@ fn feed(
             let submitted = Instant::now();
             match i.submit(pic) {
                 Ok(()) => {
+                    // a few µs before the job reaches the packet thread; that thread then waits
+                    // milliseconds for the first coded packet, so no slice leaves later
+                    let start = probe::Mark::take(|| i.pool_cpu_ns());
                     let now = stats.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
                     stats.in_flight_max.fetch_max(now, Ordering::Relaxed);
                     let job = Job::Frame {
                         timecode_100ns: r.timecode_100ns,
                         handed_off: r.handed_off,
                         submitted,
+                        start,
                     };
                     if job_tx.send(job).is_err() {
                         return;
@@ -690,7 +697,7 @@ fn send(
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        let (timecode, handed_off, submitted) = match job {
+        let (timecode, handed_off, submitted, start) = match job {
             Job::Session { output: o, bpp: b } => {
                 // every frame of the previous session came before this job: it is done, and
                 // closing it here costs ~0.1 ms (measured on the N150)
@@ -706,8 +713,11 @@ fn send(
                 timecode_100ns,
                 handed_off,
                 submitted,
-            } => (timecode_100ns, handed_off, submitted),
+                start,
+            } => (timecode_100ns, handed_off, submitted, start),
         };
+        // this thread's own counters from taking the frame (vstack#35)
+        let (send_start, send_start_ns) = probe::thread_mark();
         let Some(out) = output.as_ref() else {
             stats.in_flight.fetch_sub(1, Ordering::Relaxed);
             continue;
@@ -785,7 +795,12 @@ fn send(
         stats.in_flight.fetch_sub(1, Ordering::Relaxed);
         match result {
             Ok((pic, n)) => {
+                let coded = Instant::now();
                 let _ = free_tx.try_send(pic);
+                // the frame is coded: the pool's CPU and the counters end here (vstack#35), read
+                // after the picture is back so they never delay it
+                let end = probe::Mark::take(|| out.pool_cpu_ns());
+                let (send_end, send_end_ns) = probe::thread_mark();
                 // the paced rest of the frame, its picture already back in the pool (vstack#27)
                 if let Some(p) = pace.as_mut() {
                     let rest = socket.send_queued_paced(&mut queue, p);
@@ -804,8 +819,38 @@ fn send(
                     let first = first_sent
                         .map(|t| t.duration_since(handed_off).as_secs_f64() * 1000.0)
                         .unwrap_or(0.0);
-                    let encode_ms = submitted.elapsed().as_secs_f64() * 1000.0;
-                    window.note_frame(slices, bytes, first, encode_ms);
+                    // the frame's own time, without the end readings of vstack#35
+                    let encode_ms = submitted
+                        .elapsed()
+                        .saturating_sub(Duration::from_nanos(probe::cost_ns([
+                            end.cost_ns,
+                            send_end_ns,
+                            0,
+                            0,
+                        ])))
+                        .as_secs_f64()
+                        * 1000.0;
+                    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+                    window.note_frame_split(
+                        slices,
+                        bytes,
+                        first,
+                        SlowFrame {
+                            encode_ms,
+                            wait_ms: ms(submitted.saturating_duration_since(handed_off)),
+                            coded_ms: ms(coded.saturating_duration_since(submitted)),
+                            enc_cpu_ms: end.pool_cpu_ms_since(&start),
+                            send: probe::thread_since(send_start, send_end),
+                            whole_process: end.process_since(&start),
+                        },
+                    );
+                    window.note_probe(probe::cost_ns([
+                        start.cost_ns,
+                        send_start_ns,
+                        end.cost_ns,
+                        send_end_ns,
+                    ]));
+                    window.enc_threads = out.pool_threads();
                     if let (Some(a), Some(b)) = (first_sent, last_sent) {
                         let wire_ms = b.saturating_duration_since(a).as_secs_f64() * 1000.0;
                         window.note_wire(wire_ms);

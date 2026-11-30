@@ -17,11 +17,13 @@
 //! submit and returns the pictures it still held.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::{
-    cbjxs_enc_close, cbjxs_enc_get_packet, cbjxs_enc_open, cbjxs_enc_send, cbjxs_enc_try_packet,
-    check, CEnc, ChromaFormat, EncSettings, EncoderSettings, JxsError, YuvPlanes, GEOMETRY_ERROR,
+    cbjxs_enc_close, cbjxs_enc_get_packet, cbjxs_enc_open, cbjxs_enc_pool_clocks, cbjxs_enc_send,
+    cbjxs_enc_try_packet, check, CEnc, ChromaFormat, EncSettings, EncoderSettings, JxsError,
+    YuvPlanes, GEOMETRY_ERROR,
 };
 
 /// The most pictures a session holds at once. `submit` calls the library's BLOCKING
@@ -83,16 +85,69 @@ struct Session {
     chroma: ChromaFormat,
     bytes_per_frame: usize,
     state: Mutex<State>,
+    /// vstack#35: the CPU clock of every library thread this session's open created (`None` =
+    /// unavailable). The threads live until the handle closes, so the ids are read only while
+    /// `closed` is false: `abandon` sets it BEFORE it closes, and a read checks it before and
+    /// after, so a thread id the kernel recycled after the close is never read.
+    pool_clocks: Option<Vec<libc::clockid_t>>,
+    closed: AtomicBool,
 }
+
+/// The most library threads a session's CPU clocks are read for: the shim's
+/// `CBJXS_MAX_POOL_THREADS` (keep both equal; a smaller one here reads `-`, never a wrong value).
+const MAX_POOL_THREADS: usize = 32;
 
 impl Session {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    fn pool_cpu_ns(&self) -> Option<u64> {
+        let clocks = self.pool_clocks.as_ref()?;
+        if self.closed.load(Ordering::SeqCst) {
+            return None;
+        }
+        let mut sum = 0u64;
+        for &c in clocks {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: a valid out-pointer; a clock id of a thread that is gone fails (EINVAL),
+            // it never faults.
+            if unsafe { libc::clock_gettime(c, &mut ts) } != 0 {
+                return None;
+            }
+            sum = sum.saturating_add(timespec_ns(&ts));
+        }
+        // closed during the reads: a thread may be gone and its id reused, so drop them all
+        if self.closed.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(sum)
+    }
+}
+
+fn timespec_ns(ts: &libc::timespec) -> u64 {
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+fn read_pool_clocks(raw: *const CEnc) -> Option<Vec<libc::clockid_t>> {
+    let mut ids = [0i32; MAX_POOL_THREADS];
+    // SAFETY: a handle just opened; `ids` has room for MAX_POOL_THREADS entries.
+    let n = unsafe { cbjxs_enc_pool_clocks(raw, ids.as_mut_ptr(), MAX_POOL_THREADS as u32) };
+    (n > 0).then(|| {
+        ids[..n as usize]
+            .iter()
+            .map(|&c| c as libc::clockid_t)
+            .collect()
+    })
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
+        // no reader is left (both halves are gone), but every close sets it first (vstack#35)
+        self.closed.store(true, Ordering::SeqCst);
         let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
         if !st.raw.is_null() {
             // SAFETY: opened by cbjxs_enc_open, closed exactly once (abandon nulls it).
@@ -163,6 +218,8 @@ pub fn open_pipelined(s: EncoderSettings) -> Result<(EncoderInput, EncoderOutput
         height: s.height,
         chroma: s.chroma,
         bytes_per_frame: bytes_per_frame as usize,
+        pool_clocks: read_pool_clocks(raw),
+        closed: AtomicBool::new(false),
         state: Mutex::new(State {
             raw,
             in_flight: VecDeque::with_capacity(MAX_IN_FLIGHT),
@@ -178,6 +235,18 @@ pub fn open_pipelined(s: EncoderSettings) -> Result<(EncoderInput, EncoderOutput
 }
 
 impl EncoderInput {
+    /// The CPU time the session's library threads (the encoder pool: `jxe-*`) have used so far,
+    /// summed, in ns (vstack#35). `None` = unavailable: the threads were not recorded, a clock
+    /// read failed, or the session is closed. Lock-free, one `clock_gettime` per thread.
+    pub fn pool_cpu_ns(&self) -> Option<u64> {
+        self.s.pool_cpu_ns()
+    }
+
+    /// How many library threads `pool_cpu_ns` reads (`None` = unavailable).
+    pub fn pool_threads(&self) -> Option<usize> {
+        self.s.pool_clocks.as_ref().map(Vec::len)
+    }
+
     pub fn width(&self) -> u32 {
         self.s.width
     }
@@ -279,6 +348,16 @@ impl EncoderOutput {
         })
     }
 
+    /// [`EncoderInput::pool_cpu_ns`] from this half.
+    pub fn pool_cpu_ns(&self) -> Option<u64> {
+        self.s.pool_cpu_ns()
+    }
+
+    /// [`EncoderInput::pool_threads`] from this half.
+    pub fn pool_threads(&self) -> Option<usize> {
+        self.s.pool_clocks.as_ref().map(Vec::len)
+    }
+
     /// [`Self::recv_frame`] without blocking in the library (vstack#27): `on_event(Some(packet))`
     /// for every packet as above, `on_event(None)` each time no packet is out yet. The caller
     /// does its own work there (a paced send) and waits as it sees fit before the next look.
@@ -348,6 +427,8 @@ impl EncoderOutput {
     /// submit or receive answers a session-state error.
     pub fn abandon(&self) -> Vec<Picture> {
         let mut st = self.s.lock();
+        // before the close: a CPU clock read from now on reads nothing (vstack#35)
+        self.s.closed.store(true, Ordering::SeqCst);
         if !st.raw.is_null() {
             // SAFETY: opened by cbjxs_enc_open; this half is the only get_packet caller and is
             // here, the input half waits on the lock: nothing else uses the handle.
@@ -366,6 +447,15 @@ mod tests {
 
     const W: u32 = 256;
     const H: u32 = 64;
+
+    #[test]
+    fn a_timespec_reads_as_ns() {
+        let ts = libc::timespec {
+            tv_sec: 2,
+            tv_nsec: 5,
+        };
+        assert_eq!(timespec_ns(&ts), 2_000_000_005);
+    }
 
     fn settings() -> EncoderSettings {
         EncoderSettings::issue_1387(W, H).with_slice_threads(2)

@@ -6,6 +6,20 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+/* vstack#35, the vendored thread patch (SvtThreads.c, Linux only): the threads the calling
+ * thread creates. Elsewhere nothing is recorded and the pool's CPU reads unavailable. */
+#if defined(__linux__)
+extern void svt_jxs_thread_record_begin(pthread_t* buf, size_t cap);
+extern size_t svt_jxs_thread_record_end(void);
+#else
+static void svt_jxs_thread_record_begin(pthread_t* buf, size_t cap) {
+    (void)buf;
+    (void)cap;
+}
+static size_t svt_jxs_thread_record_end(void) { return 0; }
+#endif
 
 /* The library's per-process setup (its run-time CPU dispatch tables, filled by the first
  * encoder/decoder init through a plain static "first call" flag) is not thread-safe: two inits
@@ -14,6 +28,11 @@ static pthread_mutex_t cbjxs_init_lock = PTHREAD_MUTEX_INITIALIZER;
 
 struct cbjxs_enc {
     svt_jpeg_xs_encoder_api_t api;
+    /* vstack#35: the CPU clock of every library thread this encoder's init created. Valid until
+     * cbjxs_enc_close joins the threads; nclocks < 0 = unavailable (more threads than the array,
+     * or a clock id the kernel refused). */
+    clockid_t clocks[CBJXS_MAX_POOL_THREADS];
+    int32_t nclocks;
 };
 
 struct cbjxs_dec {
@@ -105,12 +124,21 @@ int32_t cbjxs_enc_open(const cbjxs_enc_settings* s, cbjxs_enc** out, uint32_t* b
         free(e);
         return (int32_t)err;
     }
+    pthread_t threads[CBJXS_MAX_POOL_THREADS];
     pthread_mutex_lock(&cbjxs_init_lock);
+    svt_jxs_thread_record_begin(threads, CBJXS_MAX_POOL_THREADS);
     err = svt_jpeg_xs_encoder_init(SVT_JPEGXS_API_VER_MAJOR, SVT_JPEGXS_API_VER_MINOR, &e->api);
+    const size_t created = svt_jxs_thread_record_end();
     pthread_mutex_unlock(&cbjxs_init_lock);
     if (err != SvtJxsErrorNone) {
         free(e);
         return (int32_t)err;
+    }
+    e->nclocks = created > 0 && created <= CBJXS_MAX_POOL_THREADS ? (int32_t)created : -1;
+    for (int32_t i = 0; i < e->nclocks; i++) {
+        if (pthread_getcpuclockid(threads[i], &e->clocks[i]) != 0) {
+            e->nclocks = -1;
+        }
     }
     *bytes_per_frame = bpf;
     *out = e;
@@ -157,6 +185,12 @@ int32_t cbjxs_enc_get_packet(cbjxs_enc* e, const uint8_t** data, uint32_t* len, 
 
 int32_t cbjxs_enc_try_packet(cbjxs_enc* e, const uint8_t** data, uint32_t* len, uint8_t* last) {
     return cbjxs_enc_packet(e, data, len, last, 0);
+}
+
+int32_t cbjxs_enc_pool_clocks(const cbjxs_enc* e, int32_t* out, uint32_t cap) {
+    if (!e || !out || e->nclocks < 0 || (uint32_t)e->nclocks > cap) return -1;
+    for (int32_t i = 0; i < e->nclocks; i++) out[i] = (int32_t)e->clocks[i];
+    return e->nclocks;
 }
 
 void cbjxs_enc_close(cbjxs_enc* e) {

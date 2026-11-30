@@ -23,6 +23,15 @@
   `jxd-init`, `jxd-work`, `jxd-final` (decoder), else `jxs-worker`. Unnamed, the threads read as
   their process (`obs`) on strih-snv, and a start-up stall could not be placed. Pinned by
   `jxs/sys/tests/thread_names.rs`. Re-apply it after every update.
+- **Thread record** (vstack#35, 29.11.2026): `SvtThreads.c` / `SvtThreads.h`. On Linux,
+  `svt_jxs_thread_record_begin` / `_end` collect the `pthread_t` of every library thread the
+  CALLING thread creates in between (thread-local). The shim wraps `svt_jpeg_xs_encoder_init` with
+  them and keeps each thread's CPU clock id, so the sender reads the encoder pool's CPU time with
+  `clock_gettime`, never from /proc. Pinned by `jxs/sys/tests/pool_cpu.rs`. Re-apply it after
+  every update. Declare anything that needs `pthread_t` AFTER the header's `_GNU_SOURCE`
+  `#include <pthread.h>`: an earlier include hides `pthread_setname_np`, which CI's GCC 14 rejects
+  (GCC 13 only warns). Check with `CFLAGS=-Werror=implicit-function-declaration cargo build -p
+  svt-jpegxs-sys` after `cargo clean -p svt-jpegxs-sys`.
 - **Built by** `jxs/sys/build.rs`: static, Release, no LTO, no `-march=native`, outputs in cargo's
   `OUT_DIR` (never in this tree). Needs cmake >= 3.10, a C compiler and nasm >= 2.14 (`ASM_NASM`
   names one that is not on PATH).

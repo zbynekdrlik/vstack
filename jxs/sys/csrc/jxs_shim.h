@@ -57,6 +57,15 @@ typedef struct cbjxs_enc_settings {
  * encoder requires per frame. */
 int32_t cbjxs_enc_open(const cbjxs_enc_settings* s, cbjxs_enc** out, uint32_t* bytes_per_frame);
 
+/* The most library threads one encoder may create for its CPU clocks to be read (vstack#35).
+ * session.rs MAX_POOL_THREADS must equal it. */
+#define CBJXS_MAX_POOL_THREADS 32u
+
+/* vstack#35: copy the CPU clock ids (clockid_t, an int on Linux) of the encoder's library threads
+ * into out. Returns how many, or -1 = unavailable (none recorded, too many, a refused clock id, or
+ * fewer than cap slots). The ids are valid only until cbjxs_enc_close joins the threads. */
+int32_t cbjxs_enc_pool_clocks(const cbjxs_enc* e, int32_t* out, uint32_t cap);
+
 /* Hand one picture to the encoder (blocking until queued). The planes and the bitstream buffer
  * must stay valid until the packet with *last == 1 of this picture was returned. */
 int32_t cbjxs_enc_send(cbjxs_enc* e, const uint8_t* y, const uint8_t* u, const uint8_t* v, uint32_t stride_y,

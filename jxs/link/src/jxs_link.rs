@@ -410,6 +410,67 @@ pub struct SendWindow {
     pub wire_ms_max: f64,
     /// Frames sent on a 30 fps slot the capture skipped ([`jxs_fill_slot`]).
     pub slot_fills: u64,
+    /// vstack#35: what the window's slowest frame (the one `encode_ms_max` reads) spent its
+    /// time on ([`SlowFrame`]); `None` = no whole frame in the window.
+    pub slowest: Option<SlowFrame>,
+    /// The encoder's library threads whose CPU clocks are read (`None` = unavailable).
+    pub enc_threads: Option<usize>,
+    /// What the per-frame readings of vstack#35 themselves cost (the clock reads and the
+    /// `getrusage` calls of one frame, on the feeder and the packet thread together).
+    pub probe_frames: u64,
+    pub probe_ns_sum: u64,
+    pub probe_ns_max: u64,
+}
+
+/// `getrusage` counters of a thread or of the process, or their change over a frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// Minor and major page faults, involuntary context switches.
+    pub minflt: u64,
+    pub majflt: u64,
+    pub nivcsw: u64,
+}
+
+impl Usage {
+    /// The change from `earlier` to `self` (a counter never runs backwards; saturates if it did).
+    pub fn since(self, earlier: Usage) -> Usage {
+        Usage {
+            minflt: self.minflt.saturating_sub(earlier.minflt),
+            majflt: self.majflt.saturating_sub(earlier.majflt),
+            nivcsw: self.nivcsw.saturating_sub(earlier.nivcsw),
+        }
+    }
+
+    /// `minflt/majflt/nivcsw`, `-/-/-` when unavailable.
+    fn text(u: Option<Usage>) -> String {
+        u.map_or("-/-/-".to_string(), |u| {
+            format!("{}/{}/{}", u.minflt, u.majflt, u.nivcsw)
+        })
+    }
+}
+
+/// vstack#35: one frame's time split, kept for the slowest frame of a window. Every reading that
+/// could not be taken is `None` and reads `-`, never 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SlowFrame {
+    /// Submit -> last packet sent (the frame's `encode_ms`: the frame `encode_ms_max` reads).
+    pub encode_ms: f64,
+    /// Hand-off -> submit: the wait for the feeder (the encoder's input queue).
+    pub wait_ms: f64,
+    /// Submit -> last packet read from the encoder (the frame coded; a paced frame's rest leaves
+    /// after it).
+    pub coded_ms: f64,
+    /// The CPU time of the encoder's whole thread pool over `coded_ms`. With several pictures in
+    /// flight the pool also works on the neighbouring frames, so this is the pool's CPU while
+    /// the frame was in flight, not CPU owned by that frame. Far below `coded_ms` hints that the
+    /// pool's threads did not run (a stall), but a stage waiting on another inside the codec
+    /// looks the same: a hint, not a proof.
+    pub enc_cpu_ms: Option<f64>,
+    /// The packet thread's own counters, from taking the frame to its last packet read.
+    pub send: Option<Usage>,
+    /// The WHOLE process's counters over `coded_ms`: in OBS that includes the UI, the other
+    /// sources and NDI, never the encoder alone.
+    pub whole_process: Option<Usage>,
 }
 
 /// The age of an instant (a frame's genlock timecode, or its capture instant) at the hand-off to
@@ -486,6 +547,52 @@ impl SendWindow {
         self.encode_ms_max = self.encode_ms_max.max(encode_ms);
     }
 
+    /// [`Self::note_frame`] with the frame's time split (vstack#35): kept when the frame is the
+    /// window's slowest so far, the same frame `encode_ms_max` reads.
+    pub fn note_frame_split(
+        &mut self,
+        slices: u64,
+        bytes: u64,
+        first_slice_ms: f64,
+        split: SlowFrame,
+    ) {
+        self.note_frame(slices, bytes, first_slice_ms, split.encode_ms);
+        if self.slowest.is_none_or(|s| split.encode_ms > s.encode_ms) {
+            self.slowest = Some(split);
+        }
+    }
+
+    /// The cost of one frame's vstack#35 readings.
+    pub fn note_probe(&mut self, ns: u64) {
+        self.probe_frames += 1;
+        self.probe_ns_sum += ns;
+        self.probe_ns_max = self.probe_ns_max.max(ns);
+    }
+
+    /// The vstack#35 fields, appended to the status line after `slot_fills=`.
+    fn split_text(&self) -> String {
+        let ms = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.2}"));
+        let s = self.slowest;
+        format!(
+            "enc_threads={} slow_wait_ms={} slow_coded_ms={} slow_enc_cpu_ms={} slow_send_minflt/majflt/nivcsw={} slow_wholeproc_minflt/majflt/nivcsw={} probe_us_avg/max={}",
+            self.enc_threads.map_or("-".to_string(), |n| n.to_string()),
+            ms(s.map(|s| s.wait_ms)),
+            ms(s.map(|s| s.coded_ms)),
+            ms(s.and_then(|s| s.enc_cpu_ms)),
+            Usage::text(s.and_then(|s| s.send)),
+            Usage::text(s.and_then(|s| s.whole_process)),
+            if self.probe_frames > 0 {
+                format!(
+                    "{:.1}/{:.1}",
+                    self.probe_ns_sum as f64 / self.probe_frames as f64 / 1000.0,
+                    self.probe_ns_max as f64 / 1000.0
+                )
+            } else {
+                "-/-".to_string()
+            },
+        )
+    }
+
     /// One whole frame's time on the wire (first send -> last send returned).
     pub fn note_wire(&mut self, wire_ms: f64) {
         self.wire_frames += 1;
@@ -498,12 +605,15 @@ impl SendWindow {
     /// capture_age_ms_avg/min/max= first_slice_ms_avg/max=
     /// encode_ms_avg/max= send_errors= encode_errors= report_age_s= reports= pace_mbps=
     /// wire_ms_avg/max= pace_src= rx_link_mbps= tx_link_mbps= path= cong_pct= queue_ms=
-    /// fec_sent= fec_repaired= slot_fills= (issue 1387)`. `bytes`
+    /// fec_sent= fec_repaired= slot_fills= enc_threads= slow_wait_ms= slow_coded_ms= slow_enc_cpu_ms=
+    /// slow_send_minflt/majflt/nivcsw= slow_wholeproc_minflt/majflt/nivcsw= probe_us_avg/max=
+    /// (issue 1387)`; the fields after `slot_fills=` are vstack#35's [`SlowFrame`] of the slowest
+    /// frame, `-` = unavailable. `bytes`
     /// counts the codestream, not the headers; `bpp_reason` / `report_age_s` / the two ages read `-` when
     /// there is none.
     pub fn status_line(&self) -> String {
         format!(
-            "jxs send: fps={:.1} bpp={} auto={} bpp_reason={} frames={} slices={} bytes={} dropped_busy={} in_flight={}/{} convert_ms_avg/max={:.2}/{:.2} handoff_age_ms_avg/min/max={} capture_age_ms_avg/min/max={} first_slice_ms_avg/max={:.2}/{:.2} encode_ms_avg/max={:.2}/{:.2} send_errors={} encode_errors={} report_age_s={} reports={} pace_mbps={} wire_ms_avg/max={:.2}/{:.2} pace_src={} rx_link_mbps={} tx_link_mbps={} path={} cong_pct={} queue_ms={} fec_sent={} fec_repaired={} slot_fills={} (issue 1387)",
+            "jxs send: fps={:.1} bpp={} auto={} bpp_reason={} frames={} slices={} bytes={} dropped_busy={} in_flight={}/{} convert_ms_avg/max={:.2}/{:.2} handoff_age_ms_avg/min/max={} capture_age_ms_avg/min/max={} first_slice_ms_avg/max={:.2}/{:.2} encode_ms_avg/max={:.2}/{:.2} send_errors={} encode_errors={} report_age_s={} reports={} pace_mbps={} wire_ms_avg/max={:.2}/{:.2} pace_src={} rx_link_mbps={} tx_link_mbps={} path={} cong_pct={} queue_ms={} fec_sent={} fec_repaired={} slot_fills={} {} (issue 1387)",
             if self.window_s > 0.0 {
                 self.frames as f64 / self.window_s
             } else {
@@ -544,6 +654,7 @@ impl SendWindow {
             self.fec_sent,
             self.fec_repaired,
             self.slot_fills,
+            self.split_text(),
         )
     }
 }
@@ -847,7 +958,7 @@ mod tests {
         w.note_wire(20.1);
         assert_eq!(
             w.status_line(),
-            "jxs send: fps=4.0 bpp=6 auto=on bpp_reason=clean-10s frames=2 slices=138 bytes=2000000 dropped_busy=3 in_flight=2/2 convert_ms_avg/max=0.50/0.75 handoff_age_ms_avg/min/max=25.00/21.00/29.00 capture_age_ms_avg/min/max=-/-/- first_slice_ms_avg/max=0.50/0.60 encode_ms_avg/max=15.00/16.00 send_errors=0 encode_errors=0 report_age_s=0.4 reports=5 pace_mbps=900 wire_ms_avg/max=19.80/20.10 pace_src=receiver-link rx_link_mbps=1000 tx_link_mbps=10000 path=clean cong_pct=100 queue_ms=0.5 fec_sent=300 fec_repaired=2 slot_fills=1 (issue 1387)"
+            "jxs send: fps=4.0 bpp=6 auto=on bpp_reason=clean-10s frames=2 slices=138 bytes=2000000 dropped_busy=3 in_flight=2/2 convert_ms_avg/max=0.50/0.75 handoff_age_ms_avg/min/max=25.00/21.00/29.00 capture_age_ms_avg/min/max=-/-/- first_slice_ms_avg/max=0.50/0.60 encode_ms_avg/max=15.00/16.00 send_errors=0 encode_errors=0 report_age_s=0.4 reports=5 pace_mbps=900 wire_ms_avg/max=19.80/20.10 pace_src=receiver-link rx_link_mbps=1000 tx_link_mbps=10000 path=clean cong_pct=100 queue_ms=0.5 fec_sent=300 fec_repaired=2 slot_fills=1 enc_threads=- slow_wait_ms=- slow_coded_ms=- slow_enc_cpu_ms=- slow_send_minflt/majflt/nivcsw=-/-/- slow_wholeproc_minflt/majflt/nivcsw=-/-/- probe_us_avg/max=-/- (issue 1387)"
         );
         let empty = SendWindow::default().status_line();
         assert!(empty.contains("convert_ms_avg/max=0.00/0.00"), "{empty}");
@@ -887,6 +998,13 @@ mod tests {
             "fec_sent=",
             "fec_repaired=",
             "slot_fills=",
+            "enc_threads=",
+            "slow_wait_ms=",
+            "slow_coded_ms=",
+            "slow_enc_cpu_ms=",
+            "slow_send_minflt/majflt/nivcsw=",
+            "slow_wholeproc_minflt/majflt/nivcsw=",
+            "probe_us_avg/max=",
         ];
         assert!(
             empty.contains(
@@ -932,5 +1050,64 @@ mod tests {
         let mut b = HandoffAge::default();
         b.note(-10_000);
         assert_eq!(b.avg_min_max_ms(), Some((-1.0, -1.0, -1.0)));
+    }
+
+    /// vstack#35: the slowest frame's split is the frame `encode_ms_max` reads, every value
+    /// that could not be read stays `-`, and the old line is untouched before the new fields.
+    #[test]
+    fn the_slowest_frames_split_is_appended_and_unavailable_reads_a_dash() {
+        let mut w = SendWindow::default();
+        let frame = |encode_ms: f64, cpu: Option<f64>| SlowFrame {
+            encode_ms,
+            wait_ms: encode_ms / 10.0,
+            coded_ms: encode_ms - 1.0,
+            enc_cpu_ms: cpu,
+            send: Some(Usage {
+                minflt: 1,
+                majflt: 0,
+                nivcsw: 2,
+            }),
+            whole_process: None,
+        };
+        w.note_frame_split(69, 1000, 0.5, frame(30.0, Some(55.5)));
+        w.note_frame_split(69, 1000, 0.5, frame(103.0, Some(12.25)));
+        w.note_frame_split(69, 1000, 0.5, frame(103.0, Some(99.0)));
+        w.note_frame_split(69, 1000, 0.5, frame(40.0, None));
+        w.enc_threads = Some(7);
+        w.note_probe(3_000);
+        w.note_probe(5_000);
+        assert_eq!(w.encode_ms_max, 103.0);
+        assert_eq!(w.slowest.map(|s| s.encode_ms), Some(w.encode_ms_max));
+        assert_eq!(w.frames, 4);
+        let line = w.status_line();
+        assert!(
+            line.ends_with(
+                " slot_fills=0 enc_threads=7 slow_wait_ms=10.30 slow_coded_ms=102.00 slow_enc_cpu_ms=12.25 slow_send_minflt/majflt/nivcsw=1/0/2 slow_wholeproc_minflt/majflt/nivcsw=-/-/- probe_us_avg/max=4.0/5.0 (issue 1387)"
+            ),
+            "the first frame at the max is kept: {line}"
+        );
+        // an unreadable pool clock is a dash, never a 0
+        let mut w = SendWindow::default();
+        w.note_frame_split(69, 1000, 0.5, frame(20.0, None));
+        let line = w.status_line();
+        assert!(line.contains(" slow_enc_cpu_ms=- "), "{line}");
+        assert!(line.contains(" enc_threads=- "), "{line}");
+        assert_eq!(
+            Usage {
+                minflt: 9,
+                majflt: 4,
+                nivcsw: 5
+            }
+            .since(Usage {
+                minflt: 2,
+                majflt: 5,
+                nivcsw: 5
+            }),
+            Usage {
+                minflt: 7,
+                majflt: 0,
+                nivcsw: 0
+            }
+        );
     }
 }

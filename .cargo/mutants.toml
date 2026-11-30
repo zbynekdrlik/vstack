@@ -9,6 +9,9 @@ exclude_globs = ["jxs/sys/csrc/**"]
 # target; at corr == -MAX_SLEW_NS it returns stock - MAX_SLEW_NS, also target. Moving either
 # boundary by one changes no output, so no test can catch them.
 exclude_re = [
+  # vstack#35: cbjxs_enc_pool_clocks never returns 0 (the shim reports no recorded thread as -1),
+  # so `n > 0` and `n >= 0` agree on every value it can return.
+  '^jxs/sys/src/session\.rs:[0-9]+:[0-9]+: replace > with >= in read_pool_clocks$',
   '^rig/core/src/genlock_wall_step\.rs:[0-9]+:[0-9]+: replace > with >= in deadline_ns$',
   '^rig/core/src/genlock_wall_step\.rs:[0-9]+:[0-9]+: replace < with <= in deadline_ns$',
   # vstack#8: `ms > u32::MAX` saturates to u32::MAX; at ms == u32::MAX the cast gives the same
