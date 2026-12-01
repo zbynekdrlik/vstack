@@ -63,7 +63,10 @@ typedef struct cbjxs_sender cbjxs_sender;
 
 typedef struct cbjxs_send_config {
 	const char *target; /* "host:port", IPv4 */
-	const char *cores;  /* the encoder's cores as a cpulist ("4-7"); NULL or "" = every online core */
+	const char *cores;  /* the encoder's cores as a cpulist ("4-7"); NULL or "" = the cores
+	                     * the thread calling cbjxs_send_open may run on (its taskset, vstack#43;
+	                     * open from a thread with the intended mask), every online core only
+	                     * when that mask cannot be read */
 	uint32_t emit_fps;  /* the caller's frame rate: at 30 or below every frame goes, above it only
 	                     * the frames on the 30 fps grid of the genlock timecode */
 	uint8_t stream_id;  /* the wire's camera id (a stream outside the CAM range, e.g. 100) */
