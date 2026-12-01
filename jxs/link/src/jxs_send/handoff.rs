@@ -324,6 +324,56 @@ fn raise_fifo(label: &str, fifo: Option<i32>, inherited: bool) {
     }
 }
 
+/// vstack#45: the opt-in nice (0 = unchanged) for the calling sender thread; a refusal is a WARN.
+fn set_nice(label: &str, nice: i32) {
+    if nice == 0 {
+        return;
+    }
+    match crate::affinity::set_current_thread_nice(nice) {
+        Ok(()) => tracing::info!("jxs send: {label} nice {nice} (vstack#45)"),
+        Err(e) => tracing::warn!("jxs send: {label}: nice {nice} not set: {e} (vstack#45)"),
+    }
+}
+
+/// vstack#45: what the packet thread does with its opt-in EEVDF slice.
+#[derive(Debug, PartialEq)]
+enum SlicePlan {
+    /// No slice asked for: the kernel's own.
+    Off,
+    /// A slice asked for, but the thread got its FIFO priority: a FIFO thread has no EEVDF
+    /// slice. (A refused FIFO leaves it SCHED_OTHER, and the slice is the fallback.)
+    SkipFifo(u32),
+    /// Set this slice, in us.
+    Set(u32),
+}
+
+fn slice_plan(us: u32, fifo: bool) -> SlicePlan {
+    match (us, fifo) {
+        (0, _) => SlicePlan::Off,
+        (us, true) => SlicePlan::SkipFifo(us),
+        (us, false) => SlicePlan::Set(us),
+    }
+}
+
+fn shorten_slice(label: &str, plan: SlicePlan) {
+    match plan {
+        SlicePlan::Off => {}
+        SlicePlan::SkipFifo(us) => tracing::info!(
+            "jxs send: {label} EEVDF slice {us} us skipped: the thread runs SCHED_FIFO (vstack#45)"
+        ),
+        SlicePlan::Set(us) => {
+            match crate::affinity::set_current_thread_slice_ns(us as u64 * 1000) {
+                Ok(()) => tracing::info!("jxs send: {label} EEVDF slice {us} us (vstack#45)"),
+                Err(e) => {
+                    tracing::warn!(
+                        "jxs send: {label}: EEVDF slice {us} us not set: {e} (vstack#45)"
+                    )
+                }
+            }
+        }
+    }
+}
+
 fn pin(label: &str, cores: &[usize]) {
     #[cfg(target_os = "linux")]
     if !crate::affinity::pin_current_thread_to(cores) {
@@ -651,6 +701,10 @@ fn send(
 ) {
     pin("jxs-send", &cores);
     raise_fifo("jxs-send", opts.fifo, false);
+    // the policy the thread really has: a refused FIFO leaves it SCHED_OTHER, on the slice
+    let fifo = crate::affinity::thread_policy(0).is_some_and(|(p, _)| p == libc::SCHED_FIFO as u32);
+    set_nice("jxs-send", opts.send_nice);
+    shorten_slice("jxs-send", slice_plan(opts.send_slice_us, fifo));
     let mut output: Option<EncoderOutput> = None;
     let mut window = SendWindow::default();
     let mut bpp = BppControl::new(opts, want, socket.local_iface());
@@ -970,6 +1024,20 @@ fn first_send_wall(steps_100ns: i64, ago: Duration) -> (i64, i64) {
         crate::jxs_recv::realtime_100ns() - ago_100ns - steps_100ns,
         steps_100ns,
     )
+}
+
+#[cfg(test)]
+mod slice_plan_tests {
+    use super::{slice_plan, SlicePlan};
+
+    /// vstack#45: no slice asked = none; beside FIFO it is skipped (a FIFO thread has none).
+    #[test]
+    fn the_packet_thread_sets_a_slice_only_when_asked_and_not_fifo() {
+        assert_eq!(slice_plan(0, false), SlicePlan::Off);
+        assert_eq!(slice_plan(0, true), SlicePlan::Off);
+        assert_eq!(slice_plan(300, false), SlicePlan::Set(300));
+        assert_eq!(slice_plan(300, true), SlicePlan::SkipFifo(300));
+    }
 }
 
 #[cfg(test)]

@@ -191,4 +191,107 @@ mod tests {
             "the offered picture's timecode"
         );
     }
+
+    /// The tids of this process's threads named `name`.
+    fn threads_named(name: &str) -> Vec<i32> {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|e| {
+                let tid = e.ok()?.file_name().to_str()?.parse::<i32>().ok()?;
+                let comm = std::fs::read_to_string(format!("/proc/self/task/{tid}/comm")).ok()?;
+                (comm.trim() == name).then_some(tid)
+            })
+            .collect()
+    }
+
+    /// vstack#45: a link opened with a nice and a slice runs its packet thread on both (the slice
+    /// set second keeps the nice).
+    #[test]
+    fn the_packet_thread_runs_on_the_configured_nice_and_slice() {
+        use crate::affinity::thread_slice_ns;
+        use crate::jxs_send::{BppMode, JxsSender, SenderOptions};
+        let target = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let before = threads_named("jxs-send");
+        let tx = JxsSender::start_link(super::LinkConfig {
+            target: target.local_addr().unwrap().to_string(),
+            camera_id: 100,
+            cores: Vec::new(),
+            opts: SenderOptions::new(BppMode::Fixed(4), None)
+                .with_send_slice_us(300)
+                .with_send_nice(5),
+            egress_mark: false,
+        })
+        .expect("start");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        // one thread with both: a sibling test's sender (cargo test, one process) has neither pair
+        let both = loop {
+            let found = threads_named("jxs-send")
+                .into_iter()
+                .filter(|t| !before.contains(t))
+                .any(|t| {
+                    crate::affinity::thread_nice(t) == Some(5)
+                        && thread_slice_ns(t) == Some(300_000)
+                });
+            if found || std::time::Instant::now() > deadline {
+                break found;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(
+            both,
+            "a jxs-send thread at nice 5 on the 0.3 ms slice (the slice keeps the nice)"
+        );
+        drop(tx);
+    }
+
+    /// vstack#45: with a FIFO priority asked for, jxs-send runs SCHED_FIFO at it when the process
+    /// may (CAP_SYS_NICE / RLIMIT_RTPRIO); when refused it stays SCHED_OTHER on the slice.
+    #[test]
+    fn the_packet_thread_takes_fifo_or_falls_back_to_the_slice() {
+        use crate::affinity::{thread_policy, thread_slice_ns};
+        use crate::jxs_send::{BppMode, JxsSender, SenderOptions};
+        // may this process run a thread at FIFO 10? Tried on a scratch thread, inline (a helper
+        // fn is a mutant an unprivileged CI runner cannot tell from `false`).
+        let fifo =
+            std::thread::spawn(|| crate::affinity::set_current_thread_fifo_reset_on_fork(10))
+                .join()
+                .unwrap();
+        let target = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let before = threads_named("jxs-send");
+        // 0.4 ms: no other test's sender uses this slice
+        let tx = JxsSender::start_link(super::LinkConfig {
+            target: target.local_addr().unwrap().to_string(),
+            camera_id: 100,
+            cores: Vec::new(),
+            opts: SenderOptions::new(BppMode::Fixed(4), Some(10)).with_send_slice_us(400),
+            egress_mark: false,
+        })
+        .expect("start");
+        let want = |t: i32| {
+            if fifo {
+                thread_policy(t) == Some((libc::SCHED_FIFO as u32, 10))
+            } else {
+                thread_policy(t) == Some((libc::SCHED_OTHER as u32, 0))
+                    && thread_slice_ns(t) == Some(400_000)
+            }
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let found = loop {
+            let found = threads_named("jxs-send")
+                .into_iter()
+                .filter(|t| !before.contains(t))
+                .any(want);
+            if found || std::time::Instant::now() > deadline {
+                break found;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let path = if fifo {
+            "FIFO 10"
+        } else {
+            "SCHED_OTHER on its 0.4 ms slice"
+        };
+        assert!(found, "jxs-send runs {path}");
+        drop(tx);
+    }
 }

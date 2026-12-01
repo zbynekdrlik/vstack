@@ -27,7 +27,7 @@ use camera_box_jxs::jxs_send::{
 };
 
 /// `CBJXS_SEND_ABI_VERSION` of `include/camera_box_jxs_send.h`.
-pub const CBJXS_SEND_ABI_VERSION: u32 = 4;
+pub const CBJXS_SEND_ABI_VERSION: u32 = 5;
 
 /// `cbjxs_send_stats.pace_source` (`CBJXS_SEND_PACE_*`).
 pub const CBJXS_SEND_PACE_LINE_RATE: u32 = 0;
@@ -83,13 +83,19 @@ pub struct CbjxsSendConfig {
     pub stream_id: u8,
     pub bpp_min: u8,
     pub bpp_max: u8,
-    pub reserved: u8,
+    /// ABI 5 (vstack#45, was `reserved`): `jxs-send`'s EEVDF slice in 0.1 ms, 0 = the kernel's own.
+    pub send_slice_100us: u8,
     /// ABI 2: the send pacing in Mb/s of wire; ABI 3: 0 = automatic (from the receiver's link).
     pub pace_mbps: u32,
     /// ABI 4 (vstack#38, was `reserved2`): resends for a receiver that holds `resend_hold_ms`
     /// (0 = off, at most 1000) and at most `resend_cap` datagrams per frame (0 = 64).
     pub resend_hold_ms: u16,
     pub resend_cap: u16,
+    /// ABI 5 (vstack#45): SCHED_FIFO for the sender threads, 0 = SCHED_OTHER, 1..=89.
+    pub send_fifo_prio: u8,
+    /// ABI 5 (vstack#45): `jxs-send`'s nice, 0 = unchanged, -20..=19.
+    pub send_nice: i8,
+    pub reserved: [u8; 6],
 }
 
 /// `cbjxs_send_picture`.
@@ -233,6 +239,27 @@ fn check_resend_cap(cap: u16) -> Result<u32, String> {
     }
 }
 
+/// vstack#45: a sender FIFO priority is 0 (SCHED_OTHER) or 1..=89, below the capture's.
+fn check_fifo_prio(prio: u8) -> Result<Option<i32>, String> {
+    let top = rig_core::affinity::CAPTURE_FIFO_PRIORITY - 1;
+    match prio as i32 {
+        0 => Ok(None),
+        p if p <= top => Ok(Some(p)),
+        p => Err(format!(
+            "send_fifo_prio {p} is over {top} (below the capture's SCHED_FIFO)"
+        )),
+    }
+}
+
+/// vstack#45: a packet-thread nice is -20..=19 (0 = unchanged).
+fn check_nice(nice: i8) -> Result<i32, String> {
+    if (-20..=19).contains(&nice) {
+        Ok(nice as i32)
+    } else {
+        Err(format!("send_nice {nice} is outside -20..=19"))
+    }
+}
+
 /// vstack#38: a resend reserve is 0 (off) or 1..=1000 ms.
 fn check_resend_hold_ms(ms: u16) -> Result<u32, String> {
     if ms as u32 <= camera_box_jxs::jxs_link::assembler::MAX_HOLD_MS {
@@ -295,14 +322,19 @@ unsafe fn link_config(c: &CbjxsSendConfig) -> Result<LinkConfig, String> {
         target: target.trim().to_string(),
         camera_id: c.stream_id,
         cores,
-        opts: SenderOptions::new(bpp_mode(c.bpp_min, c.bpp_max)?, None)
-            .with_pace(camera_box_jxs::jxs_link::pace::check_pace_mbps(
-                c.pace_mbps,
-            )?)
-            .with_resend(
-                check_resend_hold_ms(c.resend_hold_ms)?,
-                check_resend_cap(c.resend_cap)?,
-            ),
+        opts: SenderOptions::new(
+            bpp_mode(c.bpp_min, c.bpp_max)?,
+            check_fifo_prio(c.send_fifo_prio)?,
+        )
+        .with_pace(camera_box_jxs::jxs_link::pace::check_pace_mbps(
+            c.pace_mbps,
+        )?)
+        .with_resend(
+            check_resend_hold_ms(c.resend_hold_ms)?,
+            check_resend_cap(c.resend_cap)?,
+        )
+        .with_send_slice_us(c.send_slice_100us as u32 * 100)
+        .with_send_nice(check_nice(c.send_nice)?),
         egress_mark: false,
     })
 }
@@ -665,10 +697,13 @@ mod tests {
                 stream_id: 100,
                 bpp_min: min,
                 bpp_max: max,
-                reserved: 0,
+                send_slice_100us: 0,
                 pace_mbps,
                 resend_hold_ms: 0,
                 resend_cap: 0,
+                send_fifo_prio: 0,
+                send_nice: 0,
+                reserved: [0; 6],
             };
             let mut err = [0 as c_char; 128];
             let tx = unsafe { cbjxs_send_open(&c, err.as_mut_ptr(), err.len()) };
@@ -693,10 +728,13 @@ mod tests {
             stream_id: 100,
             bpp_min: 0,
             bpp_max: 0,
-            reserved: 0,
+            send_slice_100us: 0,
             pace_mbps,
             resend_hold_ms: 0,
             resend_cap: 0,
+            send_fifo_prio: 0,
+            send_nice: 0,
+            reserved: [0; 6],
         }
     }
 
@@ -732,6 +770,48 @@ mod tests {
         c.resend_cap = 4097;
         let e = unsafe { link_config(&c) }.unwrap_err();
         assert!(e.contains("resend_cap 4097"), "{e}");
+    }
+
+    /// vstack#45: the config's slice in 0.1 ms reaches the sender options in us, 0 = none.
+    #[test]
+    fn the_config_slice_reaches_the_sender_options() {
+        let mut c = cfg_with_pace(0);
+        let l = unsafe { link_config(&c) }.unwrap();
+        assert_eq!(l.opts.send_slice_us, 0, "the kernel's own by default");
+        c.send_slice_100us = 3;
+        let l = unsafe { link_config(&c) }.unwrap();
+        assert_eq!(l.opts.send_slice_us, 300);
+        c.send_slice_100us = 255;
+        let l = unsafe { link_config(&c) }.unwrap();
+        assert_eq!(l.opts.send_slice_us, 25_500);
+    }
+
+    /// vstack#45: the config's FIFO priority and nice reach the sender options; out of range
+    /// fails the open with the field's name.
+    #[test]
+    fn the_config_priority_and_nice_reach_the_sender_options() {
+        let mut c = cfg_with_pace(0);
+        let l = unsafe { link_config(&c) }.unwrap();
+        assert_eq!(
+            (l.opts.fifo, l.opts.send_nice),
+            (None, 0),
+            "as before by default"
+        );
+        c.send_fifo_prio = 89;
+        c.send_nice = -20;
+        let l = unsafe { link_config(&c) }.unwrap();
+        assert_eq!((l.opts.fifo, l.opts.send_nice), (Some(89), -20));
+        c.send_nice = 19;
+        assert_eq!(unsafe { link_config(&c) }.unwrap().opts.send_nice, 19);
+        c.send_fifo_prio = 90;
+        let e = unsafe { link_config(&c) }.unwrap_err();
+        assert!(e.contains("send_fifo_prio 90"), "{e}");
+        c.send_fifo_prio = 0;
+        for bad in [-21i8, 20] {
+            c.send_nice = bad;
+            let e = unsafe { link_config(&c) }.unwrap_err();
+            assert!(e.contains(&format!("send_nice {bad}")), "{e}");
+        }
     }
 
     #[test]

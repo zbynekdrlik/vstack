@@ -25,11 +25,14 @@ extern "C" {
 #endif
 
 /* Bumped on any change of a struct or a signature below. */
-#define CBJXS_SEND_ABI_VERSION 4u /* 2: cbjxs_send_config.pace_mbps, the stats' pace + wire time;
+#define CBJXS_SEND_ABI_VERSION 5u /* 2: cbjxs_send_config.pace_mbps, the stats' pace + wire time;
                                    * 3: pace_mbps 0 = AUTOMATIC from the receiver's link, the stats'
                                    * pace_source + both links;
                                    * 4: cbjxs_send_config.resend_hold_ms + resend_cap (vstack#38,
-                                   * were reserved2; 0 = off, the size is unchanged) */
+                                   * were reserved2; 0 = off, the size is unchanged);
+                                   * 5: cbjxs_send_config.send_slice_100us (vstack#45, was
+                                   * reserved; 0 = the kernel's own), send_fifo_prio, send_nice
+                                   * and reserved[6] at the end (0 = as before): 32 -> 40 bytes */
 
 /* cbjxs_send_stats.pace_source: where the window's pace came from (issue 1387). */
 #define CBJXS_SEND_PACE_LINE_RATE 0u     /* the receiver's link is as fast as the sender's */
@@ -72,7 +75,12 @@ typedef struct cbjxs_send_config {
 	uint8_t stream_id;  /* the wire's camera id (a stream outside the CAM range, e.g. 100) */
 	uint8_t bpp_min;    /* the automatic bpp's floor, 0 = 4 */
 	uint8_t bpp_max;    /* its ceiling, 0 = 8, at most 12; min == max = that bpp, fixed (auto off) */
-	uint8_t reserved;
+	/* ABI 5 (vstack#45, was reserved): the packet thread's (jxs-send) EEVDF slice in 0.1 ms,
+	 * 0 = the kernel's own, 1..255 = 0.1..25.5 ms. A short slice lets the thread preempt on
+	 * waking, so a paced burst waits less on a loaded run queue; it gives no more CPU and needs no
+	 * privilege (Linux >= 6.12; an older kernel or a refusal is a WARN, the link still opens).
+	 * Start at 3 (0.3 ms). Applies only while jxs-send is not SCHED_FIFO (send_fifo_prio). */
+	uint8_t send_slice_100us;
 	/* The send pacing in Mb/s of Ethernet wire (payload + 66 bytes per datagram). 0 = AUTOMATIC
 	 * (ABI 3): when the receiver's link (its report) is slower than the sender's own link, each
 	 * frame spread over 80 % of its interval, never over 90 % of that link (vstack #18, #23), else line
@@ -90,6 +98,17 @@ typedef struct cbjxs_send_config {
 	 * resend_capped and resend_fails. */
 	uint16_t resend_hold_ms;
 	uint16_t resend_cap;
+	/* ABI 5 (vstack#45): SCHED_FIFO for the sender threads (jxs-feed and the encoder's library
+	 * threads inherit it, jxs-send takes it with reset-on-fork), 0 = SCHED_OTHER, 1..89 (below
+	 * the capture's 90; more fails the open). Needs CAP_SYS_NICE or an RLIMIT_RTPRIO of at least
+	 * that priority on the process (the box's unit grants it); refused = a WARN, the threads stay
+	 * SCHED_OTHER and jxs-send takes send_slice_100us as its fallback. */
+	uint8_t send_fifo_prio;
+	/* ABI 5 (vstack#45): jxs-send's nice (setpriority on the thread), 0 = unchanged, -20..19
+	 * (outside fails the open). Lowering it needs RLIMIT_NICE or CAP_SYS_NICE on the process (the
+	 * box grants it); refused = one WARN, the link still opens. Set before the slice. */
+	int8_t send_nice;
+	uint8_t reserved[6];
 } cbjxs_send_config;
 
 typedef struct cbjxs_send_picture {

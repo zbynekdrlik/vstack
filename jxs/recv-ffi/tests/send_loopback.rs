@@ -69,7 +69,7 @@ fn open_sender(port: u16) -> *mut CbjxsSender {
         stream_id: 100,
         bpp_min: 0,
         bpp_max: 0,
-        reserved: 0,
+        send_slice_100us: 0,
         // paced well below line rate: every slice must still arrive, and the sender's own window
         // must show each frame spread over its wire time (a 4 bpp 1080p frame ~1 MB ~ 29 ms at
         // 300 Mb/s, well under the test's 70 ms frame spacing), far above the encode span an
@@ -77,6 +77,9 @@ fn open_sender(port: u16) -> *mut CbjxsSender {
         pace_mbps: 300,
         resend_hold_ms: 0,
         resend_cap: 0,
+        send_fifo_prio: 0,
+        send_nice: 0,
+        reserved: [0; 6],
     };
     let mut err = [0 as c_char; 160];
     let tx = unsafe { cbjxs_send_open(&cfg, err.as_mut_ptr(), err.len()) };
