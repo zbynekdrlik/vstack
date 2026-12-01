@@ -43,11 +43,7 @@ fn start_link_worker(_target: String, _cfg: LinkConfig) -> Result<JxsHandoff, St
 fn start_link_worker(target: String, cfg: LinkConfig) -> Result<JxsHandoff, String> {
     let socket =
         JxsSocket::connect_with(&target, cfg.egress_mark).map_err(|e| format!("{target}: {e}"))?;
-    let cores = if cfg.cores.is_empty() {
-        crate::affinity::online_cores()
-    } else {
-        cfg.cores
-    };
+    let cores = sender_cores(cfg.cores);
     tracing::info!(
         "jxs send: link ON to {} (stream id {}, UDP GSO {}, egress mark {}, send buffer {} bytes) -- JPEG XS {} at up to {} fps, latency profile, {} frames in flight, encoder on cores {cores:?} with {} slice threads, send {} (issue 1387)",
         socket
@@ -66,4 +62,39 @@ fn start_link_worker(target: String, cfg: LinkConfig) -> Result<JxsHandoff, Stri
     );
     handoff::spawn(socket, cfg.camera_id, cores, cfg.opts)
         .ok_or_else(|| "the sender threads could not be spawned".to_string())
+}
+
+/// The cores the sender's threads run on: `cores` as given, or for an empty list the cores the
+/// caller may run on (vstack#43).
+fn sender_cores(cores: Vec<usize>) -> Vec<usize> {
+    if cores.is_empty() {
+        crate::affinity::online_cores()
+    } else {
+        cores
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sender_cores;
+    use crate::affinity::{current_thread_cores, pin_current_thread_to};
+
+    /// vstack#43 (camera-box#1569): in OBS (taskset 4-15) an empty list put the sender's threads
+    /// on every online CPU, the NIC IRQ CPUs too. Empty must keep the caller's own mask.
+    #[test]
+    fn an_empty_core_list_keeps_the_callers_own_cores() {
+        std::thread::spawn(|| {
+            let own = current_thread_cores().expect("the thread's mask");
+            let one = own[own.len() - 1];
+            assert!(pin_current_thread_to(&[one]), "pin to core {one}");
+            assert_eq!(sender_cores(Vec::new()), [one]);
+            assert_eq!(
+                sender_cores(vec![own[0]]),
+                [own[0]],
+                "a given list is kept as it is"
+            );
+        })
+        .join()
+        .unwrap();
+    }
 }
