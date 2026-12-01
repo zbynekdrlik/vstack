@@ -15,7 +15,7 @@ pub struct LinkConfig {
     pub target: String,
     /// The wire's camera id (a stream id outside the CAM range, e.g. 100, for the program).
     pub camera_id: u8,
-    /// The encoder's cores (empty = every online core).
+    /// The encoder's cores (empty = the calling thread's own cores, vstack#43).
     pub cores: Vec<usize>,
     pub opts: SenderOptions,
     /// Set [`super::JXS_SOCKET_MARK`] (a cambox's egress pacing exemption; off elsewhere).
@@ -65,16 +65,19 @@ fn start_link_worker(target: String, cfg: LinkConfig) -> Result<JxsHandoff, Stri
 }
 
 /// The cores the sender's threads run on: `cores` as given, or for an empty list the cores the
-/// caller may run on (vstack#43).
+/// caller may run on (vstack#43: the host process's taskset holds), every online core only when
+/// that mask cannot be read.
+#[cfg(feature = "jxs")]
 fn sender_cores(cores: Vec<usize>) -> Vec<usize> {
-    if cores.is_empty() {
-        crate::affinity::online_cores()
-    } else {
-        cores
+    if !cores.is_empty() {
+        return cores;
     }
+    crate::affinity::current_thread_cores()
+        .filter(|own| !own.is_empty())
+        .unwrap_or_else(crate::affinity::online_cores)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "jxs"))]
 mod tests {
     use super::sender_cores;
     use crate::affinity::{current_thread_cores, pin_current_thread_to};
@@ -96,5 +99,38 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// A started link sends: one offered picture reaches the target as datagrams.
+    #[test]
+    fn a_started_link_sends_an_offered_picture_to_its_target() {
+        use crate::jxs_send::{BppMode, JxsFrame, JxsSender, SenderOptions};
+        let target = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        target
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let tx = JxsSender::start_link(super::LinkConfig {
+            target: target.local_addr().unwrap().to_string(),
+            camera_id: 100,
+            cores: Vec::new(),
+            opts: SenderOptions::new(BppMode::Fixed(4), None),
+            egress_mark: false,
+        })
+        .expect("start");
+        let (w, h) = (640, 352);
+        let picture = vec![0x80u8; (w * h * 2) as usize];
+        tx.offer(&JxsFrame {
+            data: &picture,
+            width: w,
+            height: h,
+            stride: w * 2,
+            yuyv: true,
+            timecode_100ns: 1_764_460_800 * 10_000_000,
+            capture_realtime_100ns: 0,
+            emit_fps: 30,
+        });
+        let mut buf = [0u8; 65536];
+        let n = target.recv(&mut buf).expect("a datagram of the picture");
+        assert!(n > 0);
     }
 }
