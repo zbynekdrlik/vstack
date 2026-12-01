@@ -607,6 +607,110 @@ pub fn set_current_thread_fifo_reset_on_fork(prio: i32) -> bool {
     set_current_thread_fifo(prio, capture_emit_sched_policy_word())
 }
 
+/// The shortest and longest EEVDF slice the kernel takes for a SCHED_OTHER thread
+/// (`sched_attr::sched_runtime`, Linux >= 6.12: 0.1 ms ..= 100 ms).
+pub const MIN_SLICE_NS: u64 = 100_000;
+pub const MAX_SLICE_NS: u64 = 100_000_000;
+
+/// The kernel's `struct sched_attr` (the 0.3.x libc crate has no binding for it).
+#[repr(C)]
+#[derive(Default)]
+struct SchedAttr {
+    size: u32,
+    policy: u32,
+    flags: u64,
+    nice: i32,
+    priority: u32,
+    runtime: u64,
+    deadline: u64,
+    period: u64,
+    util_min: u32,
+    util_max: u32,
+}
+
+/// The CURRENT thread's `sched_attr` (`None` when the kernel refuses the read).
+fn current_sched_attr() -> Option<SchedAttr> {
+    sched_attr_of(0)
+}
+
+/// Thread `tid`'s `sched_attr` (0 = the calling thread; `None` when the kernel refuses the read).
+fn sched_attr_of(tid: i32) -> Option<SchedAttr> {
+    let mut a = SchedAttr::default();
+    // SAFETY: sched_getattr(tid, ...) fills `a` for that thread, up to the size passed.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_sched_getattr,
+            tid,
+            &mut a as *mut SchedAttr,
+            std::mem::size_of::<SchedAttr>() as u32,
+            0u32,
+        )
+    };
+    (rc == 0).then_some(a)
+}
+
+/// The CURRENT thread's EEVDF slice in ns (`None` when unreadable or not SCHED_OTHER).
+pub fn current_thread_slice_ns() -> Option<u64> {
+    thread_slice_ns(0)
+}
+
+/// Thread `tid`'s EEVDF slice in ns (0 = the calling thread; `None` when unreadable or not
+/// SCHED_OTHER).
+pub fn thread_slice_ns(tid: i32) -> Option<u64> {
+    sched_attr_of(tid)
+        .filter(|a| a.policy == libc::SCHED_OTHER as u32)
+        .map(|a| a.runtime)
+}
+
+/// Give the CURRENT SCHED_OTHER thread an EEVDF slice of `ns` (vstack#45): a shorter slice gives
+/// it an earlier deadline, so on waking it preempts a thread that has run longer and waits less
+/// on the run queue. Needs no privilege (it gives no more CPU, only earlier turns); the thread's
+/// nice stays as it is. `Err` names why not: out of [`MIN_SLICE_NS`]..=[`MAX_SLICE_NS`], not
+/// SCHED_OTHER (a FIFO thread keeps its policy), or refused by the kernel (before 6.12).
+pub fn set_current_thread_slice_ns(ns: u64) -> Result<(), String> {
+    if !(MIN_SLICE_NS..=MAX_SLICE_NS).contains(&ns) {
+        return Err(format!(
+            "slice {ns} ns is outside {MIN_SLICE_NS}..={MAX_SLICE_NS} ns"
+        ));
+    }
+    let now = current_sched_attr().ok_or("sched_getattr refused")?;
+    if now.policy != libc::SCHED_OTHER as u32 {
+        return Err(format!(
+            "the thread runs policy {}, not SCHED_OTHER",
+            now.policy
+        ));
+    }
+    let mut a = SchedAttr {
+        nice: now.nice,
+        runtime: ns,
+        ..SchedAttr::default()
+    };
+    // Set as statements: a size of 0 reads as the kernel's first layout and SCHED_OTHER is 0,
+    // so deleting either from a struct expression is an equivalent mutant no test can see.
+    a.size = std::mem::size_of::<SchedAttr>() as u32;
+    a.policy = libc::SCHED_OTHER as u32;
+    // SAFETY: sched_setattr(0, ...) targets the calling thread; `a` is a valid sched_attr.
+    let rc = unsafe { libc::syscall(libc::SYS_sched_setattr, 0, &a as *const SchedAttr, 0u32) };
+    if rc != 0 {
+        return Err(format!(
+            "sched_setattr refused: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    slice_read_back(current_thread_slice_ns(), ns)
+}
+
+/// `Ok` when the slice read back is the one set: a kernel before 6.12 takes the call and ignores
+/// the slice of a SCHED_OTHER thread.
+fn slice_read_back(got: Option<u64>, ns: u64) -> Result<(), String> {
+    match got {
+        Some(got) if got == ns => Ok(()),
+        got => Err(format!(
+            "the kernel kept slice {got:?} ns, not {ns} (before Linux 6.12?)"
+        )),
+    }
+}
+
 /// Route the USB / uvcvideo capture-controller IRQ(s) onto the isolated capture
 /// core via `/proc/irq/<n>/smp_affinity`, so URB delivery runs on the quiet core
 /// next to the consumer instead of contending on the loaded general cores.
@@ -803,6 +907,69 @@ fn offload_other_irqs(
         "issue 1367 other device IRQs: {moved} moved onto cores {cores:?}, {} already off core {reserved}, {refused} fixed by the kernel, {failed} failed",
         plan.kept
     );
+}
+
+#[cfg(test)]
+mod slice_tests {
+    use super::*;
+
+    /// vstack#45: an unprivileged SCHED_OTHER thread takes a shorter EEVDF slice, and reads it back.
+    #[test]
+    fn a_thread_takes_an_eevdf_slice_and_reads_it_back() {
+        std::thread::spawn(|| {
+            set_current_thread_slice_ns(300_000).expect("a 0.3 ms slice");
+            assert_eq!(current_thread_slice_ns(), Some(300_000));
+            set_current_thread_slice_ns(MIN_SLICE_NS).expect("the shortest slice");
+            assert_eq!(current_thread_slice_ns(), Some(MIN_SLICE_NS));
+            set_current_thread_slice_ns(MAX_SLICE_NS).expect("the longest slice");
+            assert_eq!(current_thread_slice_ns(), Some(MAX_SLICE_NS));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// The slice keeps the thread's own nice: an unprivileged thread could not lower it back.
+    #[test]
+    fn a_slice_keeps_the_threads_nice() {
+        std::thread::spawn(|| {
+            // SAFETY: setpriority/getpriority on the calling thread (who 0 = itself).
+            let nice = |n: Option<i32>| unsafe {
+                if let Some(n) = n {
+                    assert_eq!(libc::setpriority(libc::PRIO_PROCESS, 0, n), 0, "raise nice");
+                }
+                libc::getpriority(libc::PRIO_PROCESS, 0)
+            };
+            let raised = (nice(None) + 3).min(19);
+            assert_eq!(nice(Some(raised)), raised);
+            set_current_thread_slice_ns(300_000).expect("a slice at a raised nice");
+            assert_eq!(nice(None), raised, "the nice is kept");
+            assert_eq!(current_thread_slice_ns(), Some(300_000));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_slice_the_kernel_did_not_keep_is_an_error() {
+        assert_eq!(slice_read_back(Some(300_000), 300_000), Ok(()));
+        let e = slice_read_back(Some(2_800_000), 300_000).unwrap_err();
+        assert!(e.contains("2800000") && e.contains("300000"), "{e}");
+        assert!(slice_read_back(None, 300_000).is_err(), "unreadable");
+    }
+
+    #[test]
+    fn a_slice_outside_the_kernels_range_is_refused_and_changes_nothing() {
+        std::thread::spawn(|| {
+            let before = current_thread_slice_ns();
+            for bad in [0, MIN_SLICE_NS - 1, MAX_SLICE_NS + 1] {
+                let e = set_current_thread_slice_ns(bad).unwrap_err();
+                assert!(e.contains(&bad.to_string()), "{e}");
+            }
+            assert_eq!(current_thread_slice_ns(), before);
+        })
+        .join()
+        .unwrap();
+    }
 }
 
 #[cfg(test)]

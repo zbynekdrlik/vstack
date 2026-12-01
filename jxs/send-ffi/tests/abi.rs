@@ -96,7 +96,7 @@ fn pins() -> Vec<(String, usize)> {
         stream_id,
         bpp_min,
         bpp_max,
-        reserved,
+        send_slice_100us,
         pace_mbps,
         resend_hold_ms,
         resend_cap
@@ -147,8 +147,8 @@ fn pins() -> Vec<(String, usize)> {
         fec_repaired
     );
     assert_eq!(
-        CBJXS_SEND_ABI_VERSION, 4,
-        "ABI 4: the resend reserve and cap (vstack#38) in what was reserved2"
+        CBJXS_SEND_ABI_VERSION, 5,
+        "ABI 5: the packet thread's EEVDF slice (vstack#45) in what was reserved"
     );
     v
 }

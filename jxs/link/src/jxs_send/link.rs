@@ -191,4 +191,47 @@ mod tests {
             "the offered picture's timecode"
         );
     }
+
+    /// The tids of this process's threads named `name`.
+    fn threads_named(name: &str) -> Vec<i32> {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|e| {
+                let tid = e.ok()?.file_name().to_str()?.parse::<i32>().ok()?;
+                let comm = std::fs::read_to_string(format!("/proc/self/task/{tid}/comm")).ok()?;
+                (comm.trim() == name).then_some(tid)
+            })
+            .collect()
+    }
+
+    /// vstack#45: a link opened with a slice runs its packet thread on that EEVDF slice.
+    #[test]
+    fn the_packet_thread_runs_on_the_configured_slice() {
+        use crate::affinity::thread_slice_ns;
+        use crate::jxs_send::{BppMode, JxsSender, SenderOptions};
+        let target = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let before = threads_named("jxs-send");
+        let tx = JxsSender::start_link(super::LinkConfig {
+            target: target.local_addr().unwrap().to_string(),
+            camera_id: 100,
+            cores: Vec::new(),
+            opts: SenderOptions::new(BppMode::Fixed(4), None).with_send_slice_us(300),
+            egress_mark: false,
+        })
+        .expect("start");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let slice = loop {
+            let ours: Vec<i32> = threads_named("jxs-send")
+                .into_iter()
+                .filter(|t| !before.contains(t))
+                .collect();
+            let read = ours.first().and_then(|&t| thread_slice_ns(t));
+            if read == Some(300_000) || std::time::Instant::now() > deadline {
+                break read;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(slice, Some(300_000), "jxs-send's slice");
+        drop(tx);
+    }
 }

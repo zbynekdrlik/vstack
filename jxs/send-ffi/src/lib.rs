@@ -27,7 +27,7 @@ use camera_box_jxs::jxs_send::{
 };
 
 /// `CBJXS_SEND_ABI_VERSION` of `include/camera_box_jxs_send.h`.
-pub const CBJXS_SEND_ABI_VERSION: u32 = 4;
+pub const CBJXS_SEND_ABI_VERSION: u32 = 5;
 
 /// `cbjxs_send_stats.pace_source` (`CBJXS_SEND_PACE_*`).
 pub const CBJXS_SEND_PACE_LINE_RATE: u32 = 0;
@@ -83,7 +83,8 @@ pub struct CbjxsSendConfig {
     pub stream_id: u8,
     pub bpp_min: u8,
     pub bpp_max: u8,
-    pub reserved: u8,
+    /// ABI 5 (vstack#45, was `reserved`): `jxs-send`'s EEVDF slice in 0.1 ms, 0 = the kernel's own.
+    pub send_slice_100us: u8,
     /// ABI 2: the send pacing in Mb/s of wire; ABI 3: 0 = automatic (from the receiver's link).
     pub pace_mbps: u32,
     /// ABI 4 (vstack#38, was `reserved2`): resends for a receiver that holds `resend_hold_ms`
@@ -302,7 +303,8 @@ unsafe fn link_config(c: &CbjxsSendConfig) -> Result<LinkConfig, String> {
             .with_resend(
                 check_resend_hold_ms(c.resend_hold_ms)?,
                 check_resend_cap(c.resend_cap)?,
-            ),
+            )
+            .with_send_slice_us(c.send_slice_100us as u32 * 100),
         egress_mark: false,
     })
 }
@@ -665,7 +667,7 @@ mod tests {
                 stream_id: 100,
                 bpp_min: min,
                 bpp_max: max,
-                reserved: 0,
+                send_slice_100us: 0,
                 pace_mbps,
                 resend_hold_ms: 0,
                 resend_cap: 0,
@@ -693,7 +695,7 @@ mod tests {
             stream_id: 100,
             bpp_min: 0,
             bpp_max: 0,
-            reserved: 0,
+            send_slice_100us: 0,
             pace_mbps,
             resend_hold_ms: 0,
             resend_cap: 0,
@@ -732,6 +734,20 @@ mod tests {
         c.resend_cap = 4097;
         let e = unsafe { link_config(&c) }.unwrap_err();
         assert!(e.contains("resend_cap 4097"), "{e}");
+    }
+
+    /// vstack#45: the config's slice in 0.1 ms reaches the sender options in us, 0 = none.
+    #[test]
+    fn the_config_slice_reaches_the_sender_options() {
+        let mut c = cfg_with_pace(0);
+        let l = unsafe { link_config(&c) }.unwrap();
+        assert_eq!(l.opts.send_slice_us, 0, "the kernel's own by default");
+        c.send_slice_100us = 3;
+        let l = unsafe { link_config(&c) }.unwrap();
+        assert_eq!(l.opts.send_slice_us, 300);
+        c.send_slice_100us = 255;
+        let l = unsafe { link_config(&c) }.unwrap();
+        assert_eq!(l.opts.send_slice_us, 25_500);
     }
 
     #[test]

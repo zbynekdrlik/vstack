@@ -32,7 +32,7 @@ fn the_sender_log_lines_reach_the_callback_and_null_stops_them() {
         stream_id: 100,
         bpp_min: 6,
         bpp_max: 6,
-        reserved: 0,
+        send_slice_100us: 0,
         pace_mbps: 0,
         resend_hold_ms: 0,
         resend_cap: 0,

@@ -324,6 +324,17 @@ fn raise_fifo(label: &str, fifo: Option<i32>, inherited: bool) {
     }
 }
 
+/// vstack#45: the opt-in EEVDF slice (`us`, 0 = none) for the calling sender thread.
+fn shorten_slice(label: &str, us: u32) {
+    if us == 0 {
+        return;
+    }
+    match crate::affinity::set_current_thread_slice_ns(us as u64 * 1000) {
+        Ok(()) => tracing::info!("jxs send: {label} EEVDF slice {us} us (vstack#45)"),
+        Err(e) => tracing::warn!("jxs send: {label}: EEVDF slice {us} us not set: {e} (vstack#45)"),
+    }
+}
+
 fn pin(label: &str, cores: &[usize]) {
     #[cfg(target_os = "linux")]
     if !crate::affinity::pin_current_thread_to(cores) {
@@ -651,6 +662,7 @@ fn send(
 ) {
     pin("jxs-send", &cores);
     raise_fifo("jxs-send", opts.fifo, false);
+    shorten_slice("jxs-send", opts.send_slice_us);
     let mut output: Option<EncoderOutput> = None;
     let mut window = SendWindow::default();
     let mut bpp = BppControl::new(opts, want, socket.local_iface());
