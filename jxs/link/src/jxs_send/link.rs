@@ -244,20 +244,18 @@ mod tests {
         drop(tx);
     }
 
-    /// Whether this process may run a thread at SCHED_FIFO `prio` (tried on a scratch thread).
-    fn may_fifo(prio: i32) -> bool {
-        std::thread::spawn(move || crate::affinity::set_current_thread_fifo_reset_on_fork(prio))
-            .join()
-            .unwrap()
-    }
-
     /// vstack#45: with a FIFO priority asked for, jxs-send runs SCHED_FIFO at it when the process
     /// may (CAP_SYS_NICE / RLIMIT_RTPRIO); when refused it stays SCHED_OTHER on the slice.
     #[test]
     fn the_packet_thread_takes_fifo_or_falls_back_to_the_slice() {
         use crate::affinity::{thread_policy, thread_slice_ns};
         use crate::jxs_send::{BppMode, JxsSender, SenderOptions};
-        let fifo = may_fifo(10);
+        // may this process run a thread at FIFO 10? Tried on a scratch thread, inline (a helper
+        // fn is a mutant an unprivileged CI runner cannot tell from `false`).
+        let fifo =
+            std::thread::spawn(|| crate::affinity::set_current_thread_fifo_reset_on_fork(10))
+                .join()
+                .unwrap();
         let target = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
         let before = threads_named("jxs-send");
         // 0.4 ms: no other test's sender uses this slice
