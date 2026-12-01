@@ -612,6 +612,35 @@ pub fn set_current_thread_fifo_reset_on_fork(prio: i32) -> bool {
 pub const MIN_SLICE_NS: u64 = 100_000;
 pub const MAX_SLICE_NS: u64 = 100_000_000;
 
+/// Set the CURRENT thread's nice to `nice` (-20..=19; on Linux a nice is per thread). Lowering it
+/// needs RLIMIT_NICE or CAP_SYS_NICE (vstack#45: the boxes grant it). `Err` names the refusal.
+pub fn set_current_thread_nice(nice: i32) -> Result<(), String> {
+    if !(-20..=19).contains(&nice) {
+        return Err(format!("nice {nice} is outside -20..=19"));
+    }
+    // SAFETY: setpriority(PRIO_PROCESS, 0, ..) targets the calling thread.
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) } != 0 {
+        return Err(format!(
+            "setpriority({nice}) refused: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Thread `tid`'s policy and priority (0 = the calling thread; `None` when unreadable).
+pub fn thread_policy(tid: i32) -> Option<(u32, u32)> {
+    sched_attr_of(tid).map(|a| (a.policy, a.priority))
+}
+
+/// Thread `tid`'s nice (0 = the calling thread; `None` when the kernel refuses the read).
+pub fn thread_nice(tid: i32) -> Option<i32> {
+    sched_attr_of(tid).map(|a| a.nice)
+}
+
+/// `sched_attr::sched_flags`' reset-on-fork bit (uapi `SCHED_FLAG_RESET_ON_FORK`).
+const SCHED_FLAG_RESET_ON_FORK: u64 = 0x01;
+
 /// The kernel's `struct sched_attr` (the 0.3.x libc crate has no binding for it).
 #[repr(C)]
 #[derive(Default)]
@@ -689,6 +718,8 @@ pub fn set_current_thread_slice_ns(ns: u64) -> Result<(), String> {
     // so deleting either from a struct expression is an equivalent mutant no test can see.
     a.size = std::mem::size_of::<SchedAttr>() as u32;
     a.policy = libc::SCHED_OTHER as u32;
+    // keep the thread's reset-on-fork: this call changes only the slice
+    a.flags = now.flags & SCHED_FLAG_RESET_ON_FORK;
     // SAFETY: sched_setattr(0, ...) targets the calling thread; `a` is a valid sched_attr.
     let rc = unsafe { libc::syscall(libc::SYS_sched_setattr, 0, &a as *const SchedAttr, 0u32) };
     if rc != 0 {
@@ -944,6 +975,73 @@ mod slice_tests {
             set_current_thread_slice_ns(300_000).expect("a slice at a raised nice");
             assert_eq!(nice(None), raised, "the nice is kept");
             assert_eq!(current_thread_slice_ns(), Some(300_000));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// vstack#45: a thread raises its own nice (allowed unprivileged) and reads it back; a nice
+    /// out of range is refused.
+    #[test]
+    fn a_thread_sets_its_own_nice() {
+        std::thread::spawn(|| {
+            let start = thread_nice(0).expect("nice");
+            let up = (start + 2).min(19);
+            set_current_thread_nice(up).expect("raise nice");
+            assert_eq!(thread_nice(0), Some(up));
+            for bad in [-21, 20] {
+                let e = set_current_thread_nice(bad).unwrap_err();
+                assert!(e.contains(&bad.to_string()), "{e}");
+            }
+            assert_eq!(thread_nice(0), Some(up), "a refused nice changes nothing");
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// The slice keeps the thread's reset-on-fork (an unprivileged thread may not clear it).
+    #[test]
+    fn a_slice_keeps_the_threads_reset_on_fork() {
+        std::thread::spawn(|| {
+            let param = libc::sched_param { sched_priority: 0 };
+            // SAFETY: sched_setscheduler(0, ...) targets the calling thread; `param` is a value.
+            let rc = unsafe {
+                libc::sched_setscheduler(0, libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK, &param)
+            };
+            assert_eq!(rc, 0, "set reset-on-fork");
+            set_current_thread_slice_ns(300_000).expect("a slice with reset-on-fork");
+            let a = current_sched_attr().expect("sched_getattr");
+            assert_eq!(a.flags & SCHED_FLAG_RESET_ON_FORK, SCHED_FLAG_RESET_ON_FORK);
+            assert_eq!(a.runtime, 300_000);
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// A thread reads its own policy: SCHED_BATCH needs no privilege.
+    #[test]
+    fn a_thread_reads_its_policy() {
+        std::thread::spawn(|| {
+            assert_eq!(thread_policy(0), Some((libc::SCHED_OTHER as u32, 0)));
+            let param = libc::sched_param { sched_priority: 0 };
+            // SAFETY: sched_setscheduler(0, ...) targets the calling thread; `param` is a value.
+            assert_eq!(
+                unsafe { libc::sched_setscheduler(0, libc::SCHED_BATCH, &param) },
+                0
+            );
+            assert_eq!(thread_policy(0), Some((libc::SCHED_BATCH as u32, 0)));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// The slice adds no reset-on-fork a thread did not have.
+    #[test]
+    fn a_slice_adds_no_reset_on_fork() {
+        std::thread::spawn(|| {
+            set_current_thread_slice_ns(300_000).expect("a slice");
+            let a = current_sched_attr().expect("sched_getattr");
+            assert_eq!(a.flags & SCHED_FLAG_RESET_ON_FORK, 0);
         })
         .join()
         .unwrap();

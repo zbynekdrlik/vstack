@@ -99,7 +99,10 @@ fn pins() -> Vec<(String, usize)> {
         send_slice_100us,
         pace_mbps,
         resend_hold_ms,
-        resend_cap
+        resend_cap,
+        send_fifo_prio,
+        send_nice,
+        reserved
     );
     off!(
         "cbjxs_send_picture",
@@ -148,7 +151,7 @@ fn pins() -> Vec<(String, usize)> {
     );
     assert_eq!(
         CBJXS_SEND_ABI_VERSION, 5,
-        "ABI 5: the packet thread's EEVDF slice (vstack#45) in what was reserved"
+        "ABI 5: the packet thread's EEVDF slice and the sender threads' FIFO priority (vstack#45)"
     );
     v
 }

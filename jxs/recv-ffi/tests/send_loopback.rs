@@ -77,6 +77,9 @@ fn open_sender(port: u16) -> *mut CbjxsSender {
         pace_mbps: 300,
         resend_hold_ms: 0,
         resend_cap: 0,
+        send_fifo_prio: 0,
+        send_nice: 0,
+        reserved: [0; 6],
     };
     let mut err = [0 as c_char; 160];
     let tx = unsafe { cbjxs_send_open(&cfg, err.as_mut_ptr(), err.len()) };

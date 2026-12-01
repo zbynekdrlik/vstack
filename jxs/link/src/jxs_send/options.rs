@@ -185,6 +185,9 @@ pub struct SenderOptions {
     /// vstack#45: the packet thread's (`jxs-send`) EEVDF slice in us, 0 = the kernel's own. A
     /// short slice lets it preempt on waking, so a paced burst waits less on a loaded run queue.
     pub send_slice_us: u32,
+    /// vstack#45: the packet thread's nice, 0 = unchanged (lowering it needs RLIMIT_NICE or
+    /// CAP_SYS_NICE).
+    pub send_nice: i32,
 }
 
 impl SenderOptions {
@@ -197,7 +200,13 @@ impl SenderOptions {
             resend_frames: 0,
             resend_cap: 0,
             send_slice_us: 0,
+            send_nice: 0,
         }
+    }
+
+    /// vstack#45: the packet thread's nice (0 = unchanged).
+    pub fn with_send_nice(self, send_nice: i32) -> Self {
+        Self { send_nice, ..self }
     }
 
     /// vstack#45: the packet thread's EEVDF slice (`us`, 0 = the kernel's own).

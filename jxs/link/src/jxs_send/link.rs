@@ -204,9 +204,10 @@ mod tests {
             .collect()
     }
 
-    /// vstack#45: a link opened with a slice runs its packet thread on that EEVDF slice.
+    /// vstack#45: a link opened with a nice and a slice runs its packet thread on both (the slice
+    /// set second keeps the nice).
     #[test]
-    fn the_packet_thread_runs_on_the_configured_slice() {
+    fn the_packet_thread_runs_on_the_configured_nice_and_slice() {
         use crate::affinity::thread_slice_ns;
         use crate::jxs_send::{BppMode, JxsSender, SenderOptions};
         let target = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
@@ -215,7 +216,9 @@ mod tests {
             target: target.local_addr().unwrap().to_string(),
             camera_id: 100,
             cores: Vec::new(),
-            opts: SenderOptions::new(BppMode::Fixed(4), None).with_send_slice_us(300),
+            opts: SenderOptions::new(BppMode::Fixed(4), None)
+                .with_send_slice_us(300)
+                .with_send_nice(5),
             egress_mark: false,
         })
         .expect("start");
@@ -225,13 +228,67 @@ mod tests {
                 .into_iter()
                 .filter(|t| !before.contains(t))
                 .collect();
-            let read = ours.first().and_then(|&t| thread_slice_ns(t));
-            if read == Some(300_000) || std::time::Instant::now() > deadline {
-                break read;
+            // another test's sender in the same process (cargo test) may be among the new ones
+            let read: Vec<Option<u64>> = ours.iter().map(|&t| thread_slice_ns(t)).collect();
+            if read.contains(&Some(300_000)) || std::time::Instant::now() > deadline {
+                break read.into_iter().find(|r| *r == Some(300_000)).flatten();
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
         assert_eq!(slice, Some(300_000), "jxs-send's slice");
+        let nices: Vec<Option<i32>> = threads_named("jxs-send")
+            .into_iter()
+            .filter(|t| !before.contains(t))
+            .map(crate::affinity::thread_nice)
+            .collect();
+        assert!(
+            nices.contains(&Some(5)),
+            "jxs-send's nice, set before its slice: {nices:?}"
+        );
+        drop(tx);
+    }
+
+    /// vstack#45: with a FIFO priority asked for, jxs-send runs SCHED_FIFO at it when the process
+    /// may (CAP_SYS_NICE / RLIMIT_RTPRIO); when refused it stays SCHED_OTHER on the slice.
+    #[test]
+    fn the_packet_thread_takes_fifo_or_falls_back_to_the_slice() {
+        use crate::affinity::{thread_policy, thread_slice_ns};
+        use crate::jxs_send::{BppMode, JxsSender, SenderOptions};
+        let target = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let before = threads_named("jxs-send");
+        let tx = JxsSender::start_link(super::LinkConfig {
+            target: target.local_addr().unwrap().to_string(),
+            camera_id: 100,
+            cores: Vec::new(),
+            opts: SenderOptions::new(BppMode::Fixed(4), Some(10)).with_send_slice_us(300),
+            egress_mark: false,
+        })
+        .expect("start");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let state = loop {
+            let ours: Vec<i32> = threads_named("jxs-send")
+                .into_iter()
+                .filter(|t| !before.contains(t))
+                .collect();
+            let states: Vec<_> = ours
+                .iter()
+                .map(|&t| (thread_policy(t), thread_slice_ns(t)))
+                .collect();
+            let done = states.iter().find(|(p, slice)| {
+                *p == Some((libc::SCHED_FIFO as u32, 10)) || *slice == Some(300_000)
+            });
+            if let Some(d) = done {
+                break Some(*d);
+            }
+            if std::time::Instant::now() > deadline {
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(
+            state.is_some(),
+            "jxs-send is FIFO 10 or on its 0.3 ms slice"
+        );
         drop(tx);
     }
 }
