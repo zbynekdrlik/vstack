@@ -9,20 +9,23 @@ use alsa::pcm::{Access, Format, HwParams, PCM};
 use alsa::{Direction, ValueOr};
 use anyhow::{anyhow, Context, Result};
 use std::collections::VecDeque;
-use std::net::UdpSocket;
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 
 use crate::playback_stall::{PlaybackObservation, PlaybackStallDetector, PlaybackVerdict};
+use crate::receive_watch::{ReceiveEvent, ReceiveWatch};
 
 mod playback_heal;
 mod power_button;
-use crate::vban::{VbanCodec, VbanHeader, MAX_VBAN_PACKET_SIZE, VBAN_HEADER_SIZE, VBAN_PORT};
+mod receiver;
+use crate::vban::{VBAN_HEADER_SIZE, VBAN_PORT};
 use playback_heal::{
     current_hid_identity, opened_card_identity, stall_reason_text, PlaybackHeal, Reopen,
 };
 pub use power_button::{run_power_button_loop, run_power_button_monitor};
+use receiver::VbanSocket;
 
 // ALSA configuration - optimized for low latency
 const ALSA_DEVICE: &str = "hw:CARD=HID,DEV=0";
@@ -289,79 +292,6 @@ fn recover_alsa(pcm: &PCM, err: i32) -> bool {
 const PLAYBACK_CHECK_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 
 // =============================================================================
-// VBAN Receiver
-// =============================================================================
-
-fn run_receiver(
-    config: &IntercomConfig,
-    playback_buffer: Arc<Mutex<AudioBuffer>>,
-    running: Arc<AtomicBool>,
-    frames_received: Arc<AtomicU64>,
-) -> Result<()> {
-    let socket = UdpSocket::bind(format!("0.0.0.0:{}", VBAN_PORT))?;
-    socket
-        .set_read_timeout(Some(std::time::Duration::from_millis(100)))
-        .ok();
-
-    tracing::info!(
-        "VBAN receiver listening on port {}, stream: {}",
-        VBAN_PORT,
-        config.stream_name
-    );
-    let mut packet_buf = [0u8; MAX_VBAN_PACKET_SIZE];
-
-    while running.load(Ordering::Relaxed) {
-        match socket.recv_from(&mut packet_buf) {
-            Ok((len, _addr)) => {
-                if len < VBAN_HEADER_SIZE {
-                    continue;
-                }
-                let header = match VbanHeader::decode(&packet_buf[..len]) {
-                    Ok(h) => h,
-                    Err(_) => continue,
-                };
-                if header.stream_name_str() != config.stream_name {
-                    continue;
-                }
-
-                let audio_data = &packet_buf[VBAN_HEADER_SIZE..len];
-                let samples: Vec<i16> = match header.codec {
-                    c if c == VbanCodec::Pcm16 as u8 => audio_data
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|chunk| i16::from_le_bytes(*chunk))
-                        .collect(),
-                    c if c == VbanCodec::Float32 as u8 => audio_data
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|chunk| {
-                            let f = f32::from_le_bytes(*chunk);
-                            (f * 32767.0).clamp(-32768.0, 32767.0) as i16
-                        })
-                        .collect(),
-                    _ => audio_data
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|chunk| i16::from_le_bytes(*chunk))
-                        .collect(),
-                };
-
-                if let Ok(mut buf) = playback_buffer.lock() {
-                    buf.push_samples(&samples);
-                }
-                frames_received.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(e) => tracing::warn!("VBAN receive error: {}", e),
-        }
-    }
-    Ok(())
-}
-
-// =============================================================================
 // Main Intercom Loop
 // =============================================================================
 
@@ -375,6 +305,23 @@ fn apply_intercom_priority() {
     crate::affinity::pin_off_capture_core("intercom");
 }
 
+/// Log one change the packets-stopped watch reports (issue 1539).
+fn log_receive_event(event: Option<ReceiveEvent>, stream_name: &str) {
+    match event {
+        Some(ReceiveEvent::Stopped) => tracing::warn!(
+            "Intercom packets stopped: none for stream {} on port {} in a whole status window",
+            stream_name,
+            VBAN_PORT
+        ),
+        Some(ReceiveEvent::Returned) => tracing::info!(
+            "Intercom packets are back: stream {} on port {}",
+            stream_name,
+            VBAN_PORT
+        ),
+        None => {}
+    }
+}
+
 /// `muted` is created ONCE by main.rs (starts MUTED) and shared with the power-button thread
 /// (issue 1501), so it survives the retries below.
 pub fn run_intercom(
@@ -386,6 +333,8 @@ pub fn run_intercom(
     tracing::info!("🎤 Microphone starts MUTED - press power button to unmute");
     // Issue 1539: the playback self-heal state (reopen count + budget) survives inner restarts.
     let mut playback_heal = PlaybackHeal::new();
+    // So does the packets-stopped watch, so a restart that never receives again is reported.
+    let mut receive_watch = ReceiveWatch::new();
 
     while running.load(Ordering::Relaxed) {
         tracing::info!(
@@ -394,12 +343,20 @@ pub fn run_intercom(
             config.target_host
         );
 
-        match run_intercom_inner(
+        let frames_received = Arc::new(AtomicU64::new(0));
+        let result = run_intercom_inner(
             &config,
             Arc::clone(&running),
             Arc::clone(&muted),
             &mut playback_heal,
-        ) {
+            &mut receive_watch,
+            Arc::clone(&frames_received),
+        );
+        // However the run returned, its receiver thread is joined, so the count is final.
+        let run_total = frames_received.load(Ordering::Relaxed);
+        log_receive_event(receive_watch.end_run(run_total), &config.stream_name);
+
+        match result {
             Ok(()) => {
                 tracing::info!("Intercom stopped normally");
                 break;
@@ -463,12 +420,49 @@ impl TestableAudioBuffer {
     }
 }
 
+/// The outgoing VBAN socket. The connect resolves `target_host` once. A name that does not resolve
+/// is an `Err`.
+fn connect_vban_sender(target_host: &str, stream_name: &str) -> Result<UdpSocket> {
+    let socket = UdpSocket::bind("0.0.0.0:0")?;
+    let target_addr = format!("{}:{}", target_host, VBAN_PORT);
+    socket.connect(&target_addr)?;
+    tracing::info!(
+        "VBAN sender targeting {}, stream: {}",
+        target_addr,
+        stream_name
+    );
+    Ok(socket)
+}
+
+/// The sender to use after a wait for the headset card, which can last for hours: a new one, so a
+/// DNS change during the wait counts. When that fails, `current` stays in use. It is never an
+/// error, because ending the run would close the card that just opened.
+fn renew_vban_sender(current: UdpSocket, target_host: &str, stream_name: &str) -> UdpSocket {
+    connect_vban_sender(target_host, stream_name).unwrap_or_else(|e| {
+        tracing::warn!(
+            "VBAN sender keeps its address from before the wait for the audio card, {} failed: {}",
+            target_host,
+            e
+        );
+        current
+    })
+}
+
 fn run_intercom_inner(
     config: &IntercomConfig,
     running: Arc<AtomicBool>,
     muted: Arc<AtomicBool>,
     playback_heal: &mut PlaybackHeal,
+    receive_watch: &mut ReceiveWatch,
+    frames_received: Arc<AtomicU64>,
 ) -> Result<()> {
+    // Take the VBAN port first (issue 1539): a taken port ends this run before any ALSA call.
+    // Every return drops it, so the port is free for the next run.
+    let receive_socket = VbanSocket::bind(SocketAddr::from(([0, 0, 0, 0], VBAN_PORT)))?;
+    // The sender too: a target that does not resolve ends this run before any ALSA call.
+    let mut vban_socket = connect_vban_sender(&config.target_host, &config.stream_name)?;
+    let mut waited_for_card = false;
+
     // Open ALSA devices with retry
     let capture = loop {
         match open_alsa_capture() {
@@ -478,6 +472,7 @@ fn run_intercom_inner(
                     return Ok(());
                 }
                 tracing::warn!("Waiting for audio capture device: {} - retrying...", e);
+                waited_for_card = true;
                 std::thread::sleep(std::time::Duration::from_secs(2));
             }
         }
@@ -491,39 +486,37 @@ fn run_intercom_inner(
                     return Ok(());
                 }
                 tracing::warn!("Waiting for audio playback device: {} - retrying...", e);
+                waited_for_card = true;
                 std::thread::sleep(std::time::Duration::from_secs(2));
             }
         }
     };
 
-    // VBAN sender
-    let vban_socket = UdpSocket::bind("0.0.0.0:0")?;
-    let target_addr = format!("{}:{}", config.target_host, VBAN_PORT);
-    vban_socket.connect(&target_addr)?;
-    tracing::info!(
-        "VBAN sender targeting {}, stream: {}",
-        target_addr,
-        config.stream_name
-    );
+    if waited_for_card {
+        vban_socket = renew_vban_sender(vban_socket, &config.target_host, &config.stream_name);
+    }
 
     // Playback buffer for VBAN receive
     let playback_buffer = Arc::new(Mutex::new(AudioBuffer::new(SAMPLE_RATE as usize)));
 
     // Stats
-    let frames_received = Arc::new(AtomicU64::new(0));
     let frames_sent = Arc::new(AtomicU64::new(0));
     let samples_captured = Arc::new(AtomicU64::new(0));
 
-    // Start VBAN receiver thread
-    let recv_config = config.clone();
-    let recv_buf = Arc::clone(&playback_buffer);
-    let recv_running = Arc::clone(&running);
-    let recv_frames = Arc::clone(&frames_received);
-    std::thread::spawn(move || {
-        if let Err(e) = run_receiver(&recv_config, recv_buf, recv_running, recv_frames) {
-            tracing::error!("VBAN receiver error: {}", e);
-        }
-    });
+    // Start the VBAN receiver thread. It belongs to THIS run (issue 1539): every return below drops
+    // it, which stops the thread and frees the port before the next run. The start discards
+    // what arrived while the card opened.
+    let mut receiver = receive_socket.start(
+        &config.stream_name,
+        Arc::clone(&playback_buffer),
+        Arc::clone(&running),
+        Arc::clone(&frames_received),
+    )?;
+    tracing::info!(
+        "VBAN receiver listening on port {}, stream: {}",
+        receiver.port(),
+        config.stream_name
+    );
 
     // Audio gains
     let sidetone_gain = config.sidetone_gain;
@@ -594,6 +587,9 @@ fn run_intercom_inner(
 
     while running.load(Ordering::Relaxed) {
         let is_muted = muted.load(Ordering::Relaxed);
+
+        // Issue 1539: a receiver thread that ended early restarts the whole intercom.
+        receiver.check()?;
 
         // === CAPTURE ===
         let io_cap = capture.io_i16()?;
@@ -802,6 +798,11 @@ fn run_intercom_inner(
             report_consumed = 0;
             report_measured_ns = 0;
 
+            log_receive_event(
+                receive_watch.observe(received - last_received),
+                &config.stream_name,
+            );
+
             // Watchdog: if no samples captured in this period, something is wrong
             if captured == last_capture_samples && capture_rate < 1000.0 {
                 tracing::warn!(
@@ -838,6 +839,47 @@ mod tests {
         assert!((config.headphone_gain - 15.0).abs() < 0.001);
         assert!(config.limiter_enabled);
         assert!((config.limiter_threshold - 0.5).abs() < 0.001);
+    }
+
+    /// A name that can never resolve, and never reaches a DNS server: a label may have 63
+    /// characters at most, so the resolver library refuses this one itself.
+    fn unresolvable_host() -> String {
+        format!("{}.invalid", "x".repeat(64))
+    }
+
+    #[test]
+    fn a_target_that_does_not_resolve_is_an_error_1539() {
+        let error = connect_vban_sender(&unresolvable_host(), "cam5").unwrap_err();
+        // Only a failed lookup: a failed bind or connect has an OS error number.
+        let error = error.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(error.raw_os_error(), None, "{error}");
+        assert!(error.to_string().contains("lookup"), "{error}");
+    }
+
+    #[test]
+    fn the_sender_is_connected_to_the_vban_port_of_its_target_1539() {
+        let socket = connect_vban_sender("127.15.39.10", "cam5").unwrap();
+        let target = SocketAddr::from(([127, 15, 39, 10], VBAN_PORT));
+        assert_eq!(socket.peer_addr().unwrap(), target);
+    }
+
+    #[test]
+    fn a_renewed_sender_goes_to_the_new_address_of_its_target_1539() {
+        let before = connect_vban_sender("127.15.39.10", "cam5").unwrap();
+        // The target's name now gives another address, as after a DNS change.
+        let after = renew_vban_sender(before, "127.15.39.11", "cam5");
+        let target = SocketAddr::from(([127, 15, 39, 11], VBAN_PORT));
+        assert_eq!(after.peer_addr().unwrap(), target);
+    }
+
+    #[test]
+    fn a_sender_that_cannot_be_renewed_keeps_its_address_1539() {
+        let before = connect_vban_sender("127.15.39.10", "cam5").unwrap();
+        let local = before.local_addr().unwrap();
+        let after = renew_vban_sender(before, &unresolvable_host(), "cam5");
+        let target = SocketAddr::from(([127, 15, 39, 10], VBAN_PORT));
+        assert_eq!(after.peer_addr().unwrap(), target);
+        assert_eq!(after.local_addr().unwrap(), local, "the same socket");
     }
 
     #[test]
