@@ -379,8 +379,9 @@ pub unsafe extern "C" fn cbjxs_set_decoder_cores(
 }
 
 /// vstack#47 (ABI 8): take datagrams only from `ipv4` (dotted, any port); NULL or "" = from anyone.
-/// Like the other setters it only stores a value: it never reaches the receive loop, so it needs
-/// no `catch_unwind` and does not check `poisoned`.
+/// A switch away from the current source finishes its open frames through the decoder, so the
+/// call runs under `catch_unwind` and refuses a receiver a panic made unusable, like
+/// `cbjxs_next_frame`.
 ///
 /// # Safety
 /// `rx` is NULL or a live receiver; `ipv4` is NULL or a NUL-terminated string.
@@ -396,11 +397,18 @@ pub unsafe extern "C" fn cbjxs_set_sender(rx: *mut CbjxsReceiver, ipv4: *const c
             .to_string_lossy()
             .into_owned()
     };
+    if r.poisoned {
+        return -2;
+    }
     match parse_sender(&text) {
-        Ok(sender) => {
-            r.rx.set_sender(sender);
-            0
-        }
+        Ok(sender) => match catch_unwind(AssertUnwindSafe(|| r.rx.set_sender(sender))) {
+            Ok(()) => 0,
+            Err(_) => {
+                r.poisoned = true;
+                r.error = Some("the receiver panicked while switching its sender".into());
+                -2
+            }
+        },
         Err(()) => {
             r.error = Some(format!("sender '{text}' is not an IPv4 address"));
             -2
@@ -627,6 +635,9 @@ mod tests {
         unsafe { (*rx).poisoned = true };
         let mut f = CbjxsFrame::default();
         assert_eq!(unsafe { cbjxs_next_frame(rx, 0, &mut f) }, -2);
+        // vstack#47: nor does it switch its sender
+        assert_eq!(unsafe { cbjxs_set_sender(rx, c"10.0.0.5".as_ptr()) }, -2);
+        assert_eq!(unsafe { (*rx).rx.config().sender }, None);
         unsafe { cbjxs_close(rx) };
     }
 

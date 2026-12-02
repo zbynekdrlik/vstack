@@ -169,10 +169,11 @@ int cbjxs_set_hold_ms(cbjxs_receiver *rx, uint32_t hold_ms);
  * it, counted in cbjxs_stats.foreign_sender (and foreign_sender= on the window line), and that
  * host never gets a report or a resend request. Callable at any time: it applies from the next
  * datagram; what a refused address set is forgotten (the report target, and the camera id it
- * locked when cbjxs_open took camera 0), so the declared sender's camera is taken next. Like the
- * other setters it only stores the setting, so it works on a receiver a panic made unusable.
+ * locked when cbjxs_open took camera 0, and its open frames, which go through the decoder), so
+ * the declared sender's camera is taken next.
  * 0 = done, -1 = NULL rx, -2 = not an IPv4 address (0.0.0.0 included), the setting unchanged
- * (cbjxs_take_error names it). */
+ * (cbjxs_take_error names it), or a receiver a panic made unusable (as cbjxs_next_frame: close
+ * it). */
 int cbjxs_set_sender(cbjxs_receiver *rx, const char *ipv4);
 
 /* ABI 7: the hold's counters into *out; max_missing_dgrams restarts with every call.

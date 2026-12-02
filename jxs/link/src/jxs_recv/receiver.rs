@@ -1196,6 +1196,12 @@ mod tests {
             "the refused frame's missing tail, in the window"
         );
         run(&mut rx);
+        // no report went out in the meantime (it would have emptied the window this checks)
+        assert_eq!(
+            rx.totals().reports_sent,
+            0,
+            "the test ran under one report period"
+        );
         let r = rx.take_report();
         assert_eq!(
             (r.frames, r.lost_slices, r.last_timecode_100ns),
