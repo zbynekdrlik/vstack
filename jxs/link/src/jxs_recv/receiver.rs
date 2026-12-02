@@ -473,11 +473,17 @@ impl JxsReceiver {
     /// with the next datagram. What was learnt from a source the new setting refuses is
     /// forgotten: the report target (no report goes there any more) and, when no camera was
     /// configured, the camera id it locked, so the declared sender's own camera is taken next.
+    /// The refused host's open frames are finished (their missing slices as lost), its FEC
+    /// groups and due resend requests dropped: an open slot of another camera would refuse every
+    /// datagram of the declared one as malformed.
     pub fn set_sender(&mut self, sender: Option<Ipv4Addr>) {
         self.cfg.sender = sender;
         if !from_expected(sender, self.sender) {
             self.sender = None;
             self.camera = self.cfg.camera;
+            self.assembler.flush(&mut self.sink);
+            self.fec.forget();
+            self.requests.clear();
         }
     }
 
@@ -1135,6 +1141,66 @@ mod tests {
         rx.sender = Some("10.0.0.6:4000".parse().unwrap());
         rx.set_sender(Some("10.0.0.5".parse().unwrap()));
         assert_eq!((rx.sender(), rx.camera()), (None, Some(7)));
+    }
+
+    /// vstack#47 review: a sender declared while a refused host's frame is half in finishes that
+    /// frame, so the declared host's camera is taken and nothing of it reads as malformed.
+    #[test]
+    fn a_sender_declared_mid_frame_takes_the_declared_camera() {
+        let mut rx =
+            JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let to = rx.local_addr().unwrap();
+        let old = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let declared = std::net::UdpSocket::bind("127.0.0.2:0").unwrap();
+        let send = |tx: &std::net::UdpSocket, camera_id: u8, tc: u64, index: u8| {
+            let mut buf = Vec::new();
+            jxs_link::build_slice_datagrams(
+                PacketHeader {
+                    camera_id,
+                    timecode_100ns: tc,
+                    slice_index: index,
+                    slice_count: 3,
+                    offset: 0,
+                    slice_len: 0,
+                },
+                &[7u8; 100],
+                &mut buf,
+            )
+            .unwrap();
+            tx.send_to(&buf, to).unwrap();
+        };
+        let run = |rx: &mut JxsReceiver| {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(100) {
+                let _ = rx.poll(Duration::from_millis(5));
+            }
+        };
+        // camera 9 from the old host: a whole frame, then one whose tail never comes (without a
+        // hold nothing closes it until a newer frame of camera 9)
+        for i in 0..3 {
+            send(&old, 9, 500, i);
+        }
+        send(&old, 9, 1_000, 0);
+        send(&old, 9, 1_000, 1);
+        run(&mut rx);
+        assert_eq!(rx.camera(), Some(9));
+        rx.set_sender(Some("127.0.0.2".parse().unwrap()));
+        let before = rx.totals();
+        for i in 0..3 {
+            send(&declared, 5, 2_000, i);
+        }
+        run(&mut rx);
+        let t = rx.totals();
+        assert_eq!(rx.camera(), Some(5));
+        assert_eq!(
+            t.malformed, before.malformed,
+            "the declared camera is never malformed"
+        );
+        assert_eq!(t.bytes - before.bytes, 300);
+        assert_eq!(
+            rx.sender().map(|a| a.ip()),
+            Some("127.0.0.2".parse().unwrap())
+        );
     }
 
     /// vstack#38: a request the socket refuses is counted and named, never lost silently.
