@@ -470,12 +470,14 @@ impl JxsReceiver {
     }
 
     /// vstack#47: take datagrams only from `sender` (any port; `None` = from anyone). Takes effect
-    /// with the next datagram. A sender already heard from another address is forgotten, so no
-    /// report goes there any more.
+    /// with the next datagram. What was learnt from a source the new setting refuses is
+    /// forgotten: the report target (no report goes there any more) and, when no camera was
+    /// configured, the camera id it locked, so the declared sender's own camera is taken next.
     pub fn set_sender(&mut self, sender: Option<Ipv4Addr>) {
         self.cfg.sender = sender;
-        if !self.sender.is_none_or(|a| from_expected(sender, Some(a))) {
+        if !from_expected(sender, self.sender) {
             self.sender = None;
+            self.camera = self.cfg.camera;
         }
     }
 
@@ -1092,26 +1094,47 @@ mod tests {
         assert_eq!(rx.camera(), Some(100));
     }
 
-    /// vstack#47: declaring a sender at run time forgets a report target at another address and
-    /// keeps one at the declared address; clearing it takes anyone again.
+    /// vstack#47: declaring a sender at run time forgets what a refused host set (the report
+    /// target and a learnt camera id), keeps both for the declared address; clearing it takes
+    /// anyone again.
     #[test]
-    fn declaring_a_sender_forgets_another_report_target() {
+    fn declaring_a_sender_forgets_what_a_refused_host_set() {
         let mut rx =
             JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
         rx.sender = Some("10.0.0.6:4000".parse().unwrap());
+        rx.camera = Some(100);
         rx.set_sender(Some("10.0.0.6".parse().unwrap()));
         assert_eq!(rx.sender(), Some("10.0.0.6:4000".parse().unwrap()), "kept");
+        assert_eq!(rx.camera(), Some(100), "kept with its sender");
         rx.set_sender(Some("10.0.0.5".parse().unwrap()));
         assert_eq!(rx.sender(), None, "forgotten");
+        assert_eq!(
+            rx.camera(),
+            None,
+            "the camera the refused host locked is forgotten too"
+        );
         assert_eq!(rx.config().sender, Some("10.0.0.5".parse().unwrap()));
         rx.sender = Some("10.0.0.7:4000".parse().unwrap());
+        rx.camera = Some(100);
         rx.set_sender(None);
         assert_eq!(
             rx.sender(),
             Some("10.0.0.7:4000".parse().unwrap()),
             "anyone = kept"
         );
+        assert_eq!(rx.camera(), Some(100));
         assert_eq!(rx.config().sender, None);
+        // a camera learnt without a source address is no declared sender's either
+        rx.sender = None;
+        rx.set_sender(Some("10.0.0.5".parse().unwrap()));
+        assert_eq!(rx.camera(), None);
+        // a configured camera stays whatever the sender
+        let mut cfg = ReceiverConfig::new("127.0.0.1:0".parse().unwrap());
+        cfg.camera = Some(7);
+        let mut rx = JxsReceiver::bind(cfg).unwrap();
+        rx.sender = Some("10.0.0.6:4000".parse().unwrap());
+        rx.set_sender(Some("10.0.0.5".parse().unwrap()));
+        assert_eq!((rx.sender(), rx.camera()), (None, Some(7)));
     }
 
     /// vstack#38: a request the socket refuses is counted and named, never lost silently.

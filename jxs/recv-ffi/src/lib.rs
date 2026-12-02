@@ -379,6 +379,8 @@ pub unsafe extern "C" fn cbjxs_set_decoder_cores(
 }
 
 /// vstack#47 (ABI 8): take datagrams only from `ipv4` (dotted, any port); NULL or "" = from anyone.
+/// Like the other setters it only stores a value: it never reaches the receive loop, so it needs
+/// no `catch_unwind` and does not check `poisoned`.
 ///
 /// # Safety
 /// `rx` is NULL or a live receiver; `ipv4` is NULL or a NUL-terminated string.

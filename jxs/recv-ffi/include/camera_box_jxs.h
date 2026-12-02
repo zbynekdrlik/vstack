@@ -163,11 +163,14 @@ int cbjxs_set_decoder_cores(cbjxs_receiver *rx, const char *cores);
 int cbjxs_set_hold_ms(cbjxs_receiver *rx, uint32_t hold_ms);
 
 /* ABI 8 (vstack#47): take datagrams only from this sender, a dotted IPv4 address ("10.0.0.5",
- * any source port); NULL or "" = from anyone (the default: today's receiver). A datagram from
+ * any source port; blanks around it are ignored); NULL, "" or only blanks = from anyone (the
+ * default: today's receiver). A datagram from
  * another address is dropped before the camera id, the FEC, the hold or any other counter reads
  * it, counted in cbjxs_stats.foreign_sender (and foreign_sender= on the window line), and that
  * host never gets a report or a resend request. Callable at any time: it applies from the next
- * datagram, and a report target at another address is forgotten.
+ * datagram; what a refused address set is forgotten (the report target, and the camera id it
+ * locked when cbjxs_open took camera 0), so the declared sender's camera is taken next. Like the
+ * other setters it only stores the setting, so it works on a receiver a panic made unusable.
  * 0 = done, -1 = NULL rx, -2 = not an IPv4 address (0.0.0.0 included), the setting unchanged
  * (cbjxs_take_error names it). */
 int cbjxs_set_sender(cbjxs_receiver *rx, const char *ipv4);
