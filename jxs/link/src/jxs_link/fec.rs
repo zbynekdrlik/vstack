@@ -161,6 +161,12 @@ impl FecRepair {
             .then_some(group)
     }
 
+    /// Forget every group (vstack#47: the stream's source changed), keeping the repair count.
+    pub fn forget(&mut self) {
+        self.groups.clear();
+        self.frames.clear();
+    }
+
     /// One received data datagram (its decoded header + payload). `out` = the rebuilt datagram
     /// when this one completed a repair.
     pub fn on_data(&mut self, h: &PacketHeader, payload: &[u8], out: &mut Vec<u8>) -> bool {
@@ -353,6 +359,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// vstack#47: a forgotten group never completes a repair; the count stays.
+    #[test]
+    fn a_forgotten_group_repairs_nothing() {
+        let mut data = Vec::new();
+        let mut par = Vec::new();
+        build_slice_datagrams(base(7, 5), &slice(4000, 3), &mut data).unwrap();
+        build_parity(&data, &mut par);
+        let ds = datagrams(&data);
+        assert_eq!(ds.len(), 3);
+        let mut f = FecRepair::default();
+        let mut out = Vec::new();
+        f.repaired = 4;
+        assert!(!f.on_parity(&datagrams(&par)[0], &mut out).unwrap());
+        f.forget();
+        assert!(f.groups.is_empty() && f.frames.is_empty());
+        // datagram 0 lost: the parity kept would rebuild it from these two
+        for d in &ds[1..] {
+            let h = PacketHeader::decode(d).unwrap();
+            assert!(
+                !f.on_data(&h, &d[HEADER_LEN..], &mut out),
+                "the parity is gone"
+            );
+        }
+        assert_eq!(f.repaired, 4);
     }
 
     #[test]

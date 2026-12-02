@@ -51,7 +51,7 @@ const FRAME_FIELDS: [&str; 15] = [
     "reserved",
 ];
 
-const STATS_FIELDS: [&str; 20] = [
+const STATS_FIELDS: [&str; 21] = [
     "frames",
     "concealed_frames",
     "lost_slices",
@@ -72,6 +72,7 @@ const STATS_FIELDS: [&str; 20] = [
     "link_mbps",
     "decoder_opens",
     "fec_repaired",
+    "foreign_sender",
 ];
 
 const HOLD_FIELDS: &[&str] = &[
@@ -144,6 +145,7 @@ fn rust_stats_offset(f: &str) -> usize {
         "link_mbps" => offset_of!(CbjxsStats, link_mbps),
         "decoder_opens" => offset_of!(CbjxsStats, decoder_opens),
         "fec_repaired" => offset_of!(CbjxsStats, fec_repaired),
+        "foreign_sender" => offset_of!(CbjxsStats, foreign_sender),
         other => panic!("unknown stats field {other}"),
     }
 }
@@ -280,6 +282,7 @@ fn the_header_declares_exactly_the_functions_the_library_exports() {
             "cbjxs_set_hold_ms",
             "cbjxs_set_late_ms",
             "cbjxs_set_max_bpp",
+            "cbjxs_set_sender",
             "cbjxs_take_error",
             "cbjxs_take_hold_stats",
         ]
@@ -400,7 +403,8 @@ fn link_into_shared_object(dir: &Path, flags: &[&str]) -> PathBuf {
            int r = cbjxs_next_frame(rx, 0, &f) + cbjxs_get_stats(rx, &s) + (int)cbjxs_take_error(rx, e, sizeof e)\n\
                    + (int)cbjxs_local_port(rx) + (int)cbjxs_abi_version()\n\
                    + cbjxs_set_max_bpp(rx, 6) + cbjxs_set_late_ms(rx, 1087) + (int)cbjxs_recv_buffer_bytes(rx)\n\
-                   + cbjxs_set_decoder_cores(rx, \"8-11\") + cbjxs_set_hold_ms(rx, 20);\n\
+                   + cbjxs_set_decoder_cores(rx, \"8-11\") + cbjxs_set_hold_ms(rx, 20)\n\
+                   + cbjxs_set_sender(rx, \"10.0.0.5\");\n\
            cbjxs_hold_stats h; r += cbjxs_take_hold_stats(rx, &h);\n\
            cbjxs_close(rx);\n\
            /* issue 1387 slice 3: the sender's ABI rides in the same archive */\n\

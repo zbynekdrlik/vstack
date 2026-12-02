@@ -30,6 +30,17 @@ fn picture(phase: u32) -> YuvPlanes {
 }
 
 fn send_frame(enc: &mut Encoder, tx: &UdpSocket, port: u16, timecode: u64, p: &YuvPlanes) {
+    send_frame_from(enc, tx, port, timecode, p, 5);
+}
+
+fn send_frame_from(
+    enc: &mut Encoder,
+    tx: &UdpSocket,
+    port: u16,
+    timecode: u64,
+    p: &YuvPlanes,
+    camera_id: u8,
+) {
     let (y, u, v) = enc.planes_mut().planes_mut();
     y.copy_from_slice(p.y());
     u.copy_from_slice(p.u());
@@ -40,7 +51,7 @@ fn send_frame(enc: &mut Encoder, tx: &UdpSocket, port: u16, timecode: u64, p: &Y
     let count = packets.len() as u8;
     for (i, pk) in packets.iter().enumerate() {
         let base = PacketHeader {
-            camera_id: 5,
+            camera_id,
             timecode_100ns: timecode,
             slice_index: i as u8,
             slice_count: count,
@@ -231,5 +242,45 @@ fn a_zero_timeout_poll_still_receives_and_a_new_max_bpp_reaches_the_report_witho
     }
     assert_eq!(cap, Some(6), "the next report carries the new cap");
     assert_eq!(unsafe { cbjxs_local_port(rx) }, port, "the same socket");
+    unsafe { cbjxs_close(rx) };
+}
+
+/// vstack#47 through the C ABI: with `cbjxs_set_sender` a host other than the declared one fills
+/// nothing, not even the camera id (it sends camera 9 first), and is counted in
+/// `cbjxs_stats.foreign_sender`; the declared host's frame then decodes.
+#[test]
+fn only_the_declared_sender_fills_the_receiver() {
+    let rx = open(0, 0);
+    let port = unsafe { cbjxs_local_port(rx) };
+    assert_eq!(unsafe { cbjxs_set_sender(rx, c"127.0.0.2".as_ptr()) }, 0);
+    let foreign = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let declared = UdpSocket::bind("127.0.0.2:0").unwrap();
+    let mut enc = Encoder::open(EncoderSettings::issue_1387(W, H)).unwrap();
+    send_frame_from(&mut enc, &foreign, port, 1_000_000, &picture(0), 9);
+    let mut f = CbjxsFrame::default();
+    assert_eq!(
+        unsafe { cbjxs_next_frame(rx, 300, &mut f) },
+        0,
+        "nothing taken"
+    );
+    let mut s = CbjxsStats::default();
+    assert_eq!(unsafe { cbjxs_get_stats(rx, &mut s) }, 0);
+    assert!(s.foreign_sender > 0, "counted");
+    assert_eq!((s.datagrams, s.bytes, s.foreign, s.camera_id), (0, 0, 0, 0));
+    let dropped = s.foreign_sender;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut got = 0;
+    let mut tc = 2_000_000;
+    while got == 0 && Instant::now() < deadline {
+        send_frame_from(&mut enc, &declared, port, tc, &picture(1), 5);
+        tc += 333_333;
+        got = unsafe { cbjxs_next_frame(rx, 300, &mut f) };
+        assert!(got == 0 || got == 1, "next_frame {got}");
+    }
+    assert_eq!(got, 1, "the declared sender's frame decodes");
+    assert_eq!((f.camera_id, f.width, f.height), (5, W, H));
+    assert_eq!(unsafe { cbjxs_get_stats(rx, &mut s) }, 0);
+    assert!(s.datagrams > 0);
+    assert_eq!((s.foreign_sender, s.camera_id), (dropped, 5));
     unsafe { cbjxs_close(rx) };
 }

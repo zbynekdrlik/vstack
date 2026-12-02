@@ -21,10 +21,11 @@ extern "C" {
 #endif
 
 /* Bumped on any change of a struct or a signature below. */
-#define CBJXS_ABI_VERSION 7u /* 3: cbjxs_stats.link_mbps + fec_repaired; 4: cbjxs_set_late_ms (issue 1387);
+#define CBJXS_ABI_VERSION 8u /* 3: cbjxs_stats.link_mbps + fec_repaired; 4: cbjxs_set_late_ms (issue 1387);
                               * 5: cbjxs_stats.decoder_opens (was reserved2, vstack #20);
                               * 6: cbjxs_set_decoder_cores (vstack#30);
-                              * 7: cbjxs_set_hold_ms, cbjxs_take_hold_stats (vstack#38) */
+                              * 7: cbjxs_set_hold_ms, cbjxs_take_hold_stats (vstack#38);
+                              * 8: cbjxs_set_sender, cbjxs_stats.foreign_sender (vstack#47) */
 
 /* cbjxs_frame.chroma (ABI 2, issue 1387 slice 3: the strih program reaches the stream as 4:2:0).
  * The same numbers as the sender's CBJXS_SEND_I420 / _I422 / _I444. */
@@ -83,6 +84,8 @@ typedef struct cbjxs_stats {
 	uint32_t decoder_opens; /* decoders opened from a whole frame (was reserved, 0 before vstack #20):
 	                         * a swap back to a recently seen bpp opens none */
 	uint64_t fec_repaired; /* ABI 3: datagrams the FEC parity rebuilt (issue 1387) */
+	uint64_t foreign_sender; /* ABI 8 (vstack#47): datagrams from another address than the one
+	                          * cbjxs_set_sender declared, dropped before anything else reads them */
 } cbjxs_stats;
 
 /* ABI 7 (vstack#38): what the receiver's hold did. */
@@ -158,6 +161,20 @@ int cbjxs_set_decoder_cores(cbjxs_receiver *rx, const char *cores);
  * 0 = done, -1 = NULL rx, -2 = over 1000 or a datagram already came, the setting unchanged
  * (cbjxs_take_error names it). */
 int cbjxs_set_hold_ms(cbjxs_receiver *rx, uint32_t hold_ms);
+
+/* ABI 8 (vstack#47): take datagrams only from this sender, a dotted IPv4 address ("10.0.0.5",
+ * any source port; blanks around it are ignored); NULL, "" or only blanks = from anyone (the
+ * default: today's receiver). A datagram from
+ * another address is dropped before the camera id, the FEC, the hold or any other counter reads
+ * it, counted in cbjxs_stats.foreign_sender (and foreign_sender= on the window line), and that
+ * host never gets a report or a resend request. Callable at any time: it applies from the next
+ * datagram; what a refused address set is forgotten (the report target, and the camera id it
+ * locked when cbjxs_open took camera 0, and its open frames, which go through the decoder), so
+ * the declared sender's camera is taken next.
+ * 0 = done, -1 = NULL rx, -2 = not an IPv4 address (0.0.0.0 included), the setting unchanged
+ * (cbjxs_take_error names it), or a receiver a panic made unusable (as cbjxs_next_frame: close
+ * it). */
+int cbjxs_set_sender(cbjxs_receiver *rx, const char *ipv4);
 
 /* ABI 7: the hold's counters into *out; max_missing_dgrams restarts with every call.
  * 0 = done, -1 = a NULL argument. */

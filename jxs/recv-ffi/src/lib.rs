@@ -25,7 +25,7 @@ use svt_jpegxs_sys::ChromaFormat;
 pub use jxs_send_ffi;
 
 /// `CBJXS_ABI_VERSION` of `include/camera_box_jxs.h`.
-pub const CBJXS_ABI_VERSION: u32 = 7;
+pub const CBJXS_ABI_VERSION: u32 = 8;
 
 /// `cbjxs_frame.chroma` (`CBJXS_CHROMA_*`; the same numbers as the sender's `CBJXS_SEND_I420` /
 /// `_I422` / `_I444`).
@@ -133,6 +133,8 @@ pub struct CbjxsStats {
     pub decoder_opens: u32,
     /// ABI 3: datagrams the FEC parity rebuilt.
     pub fec_repaired: u64,
+    /// ABI 8 (vstack#47): datagrams from another address than the declared sender, dropped.
+    pub foreign_sender: u64,
 }
 
 /// `cbjxs_receiver`: opaque to C.
@@ -376,6 +378,56 @@ pub unsafe extern "C" fn cbjxs_set_decoder_cores(
     }
 }
 
+/// vstack#47 (ABI 8): take datagrams only from `ipv4` (dotted, any port); NULL or "" = from anyone.
+/// A switch away from the current source finishes its open frames through the decoder, so the
+/// call runs under `catch_unwind` and refuses a receiver a panic made unusable, like
+/// `cbjxs_next_frame`.
+///
+/// # Safety
+/// `rx` is NULL or a live receiver; `ipv4` is NULL or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn cbjxs_set_sender(rx: *mut CbjxsReceiver, ipv4: *const c_char) -> i32 {
+    let Some(r) = rx.as_mut() else {
+        return -1;
+    };
+    let text = if ipv4.is_null() {
+        String::new()
+    } else {
+        std::ffi::CStr::from_ptr(ipv4)
+            .to_string_lossy()
+            .into_owned()
+    };
+    if r.poisoned {
+        return -2;
+    }
+    match parse_sender(&text) {
+        Ok(sender) => match catch_unwind(AssertUnwindSafe(|| r.rx.set_sender(sender))) {
+            Ok(()) => 0,
+            Err(_) => {
+                r.poisoned = true;
+                r.error = Some("the receiver panicked while switching its sender".into());
+                -2
+            }
+        },
+        Err(()) => {
+            r.error = Some(format!("sender '{text}' is not an IPv4 address"));
+            -2
+        }
+    }
+}
+
+/// `""` (blanks only) = any sender, else a dotted IPv4 address; 0.0.0.0 is no host's address.
+fn parse_sender(text: &str) -> Result<Option<Ipv4Addr>, ()> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    match text.parse::<Ipv4Addr>() {
+        Ok(ip) if !ip.is_unspecified() => Ok(Some(ip)),
+        _ => Err(()),
+    }
+}
+
 /// One past the highest core a cpulist may name (the kernel's `CPU_SETSIZE`).
 const MAX_CORE: usize = 1024;
 
@@ -445,6 +497,7 @@ pub unsafe extern "C" fn cbjxs_get_stats(rx: *const CbjxsReceiver, out: *mut Cbj
         link_mbps: r.rx.link_mbps().unwrap_or(0),
         decoder_opens: t.decoder_opens.min(u32::MAX as u64) as u32,
         fec_repaired: t.fec_repaired,
+        foreign_sender: t.foreign_sender,
     };
     0
 }
@@ -535,12 +588,56 @@ mod tests {
         unsafe { cbjxs_close(rx) };
     }
 
+    /// vstack#47: the declared sender is a dotted IPv4 address, NULL or "" = anyone; anything
+    /// else is refused, named and leaves the setting as it was.
+    #[test]
+    fn the_declared_sender_is_an_ipv4_address_or_anyone() {
+        assert_eq!(parse_sender(""), Ok(None));
+        assert_eq!(parse_sender("  "), Ok(None));
+        assert_eq!(
+            parse_sender(" 10.0.0.5 "),
+            Ok(Some(Ipv4Addr::new(10, 0, 0, 5)))
+        );
+        assert_eq!(parse_sender("0.0.0.0"), Err(()));
+        assert_eq!(parse_sender("10.0.0.5:9000"), Err(()));
+        assert_eq!(parse_sender("::1"), Err(()));
+        assert_eq!(parse_sender("strih"), Err(()));
+        let rx = unsafe { cbjxs_open(0, 0, 0, std::ptr::null_mut(), 0) };
+        assert_eq!(
+            unsafe { cbjxs_set_sender(std::ptr::null_mut(), c"10.0.0.5".as_ptr()) },
+            -1
+        );
+        assert_eq!(unsafe { cbjxs_set_sender(rx, c"10.0.0.5".as_ptr()) }, 0);
+        assert_eq!(
+            unsafe { (*rx).rx.config().sender },
+            Some(Ipv4Addr::new(10, 0, 0, 5))
+        );
+        assert_eq!(unsafe { cbjxs_set_sender(rx, c"10.0.0".as_ptr()) }, -2);
+        assert_eq!(
+            unsafe { (*rx).rx.config().sender },
+            Some(Ipv4Addr::new(10, 0, 0, 5)),
+            "unchanged"
+        );
+        let mut e = [0 as c_char; 96];
+        let n = unsafe { cbjxs_take_error(rx, e.as_mut_ptr(), e.len()) };
+        let msg = unsafe { std::ffi::CStr::from_ptr(e.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(n > 0 && msg.contains("'10.0.0'"), "{msg}");
+        assert_eq!(unsafe { cbjxs_set_sender(rx, std::ptr::null()) }, 0);
+        assert_eq!(unsafe { (*rx).rx.config().sender }, None);
+        unsafe { cbjxs_close(rx) };
+    }
+
     #[test]
     fn a_poisoned_receiver_refuses_every_poll() {
         let rx = unsafe { cbjxs_open(0, 0, 0, std::ptr::null_mut(), 0) };
         unsafe { (*rx).poisoned = true };
         let mut f = CbjxsFrame::default();
         assert_eq!(unsafe { cbjxs_next_frame(rx, 0, &mut f) }, -2);
+        // vstack#47: nor does it switch its sender
+        assert_eq!(unsafe { cbjxs_set_sender(rx, c"10.0.0.5".as_ptr()) }, -2);
+        assert_eq!(unsafe { (*rx).rx.config().sender }, None);
         unsafe { cbjxs_close(rx) };
     }
 
