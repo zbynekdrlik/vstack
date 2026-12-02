@@ -228,7 +228,7 @@ mod tests {
         );
         assert!(
             line.ends_with(
-                " reports=0 fec_repaired=0 fec_malformed=0 max_missing_dgrams=0 frames_skipped=0 asked_dgrams=- asked_slices=- asked_again=- recovered=- too_late=- requests_sent=- (issue 1387)"
+                " reports=0 fec_repaired=0 fec_malformed=0 max_missing_dgrams=0 frames_skipped=0 asked_dgrams=- asked_slices=- asked_again=- recovered=- too_late=- requests_sent=- foreign_sender=0 (issue 1387)"
             ),
             "{line}"
         );
