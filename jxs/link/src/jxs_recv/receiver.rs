@@ -473,9 +473,11 @@ impl JxsReceiver {
     /// with the next datagram. What was learnt from a source the new setting refuses is
     /// forgotten: the report target (no report goes there any more) and, when no camera was
     /// configured, the camera id it locked, so the declared sender's own camera is taken next.
-    /// The refused host's open frames are finished (their missing slices as lost), its FEC
-    /// groups and due resend requests dropped: an open slot of another camera would refuse every
-    /// datagram of the declared one as malformed.
+    /// The refused host's open frames are finished (their missing slices as lost in the window
+    /// and, with a hold, as `too_late`) and its FEC groups dropped: an open slot of another
+    /// camera would refuse every datagram of the declared one as malformed. What it put into the
+    /// next report and the congestion meter is dropped too, so the declared sender never reacts
+    /// to another host's losses or delays.
     pub fn set_sender(&mut self, sender: Option<Ipv4Addr>) {
         self.cfg.sender = sender;
         if !from_expected(sender, self.sender) {
@@ -483,7 +485,10 @@ impl JxsReceiver {
             self.camera = self.cfg.camera;
             self.assembler.flush(&mut self.sink);
             self.fec.forget();
-            self.requests.clear();
+            self.note_frames();
+            // the report's seq moves on: the sender only skips a seq it has seen already
+            let _ = self.report.take(0, 0);
+            let _ = self.meter.take();
         }
     }
 
@@ -1186,6 +1191,22 @@ mod tests {
         assert_eq!(rx.camera(), Some(9));
         rx.set_sender(Some("127.0.0.2".parse().unwrap()));
         let before = rx.totals();
+        assert_eq!(
+            before.lost_slices, 1,
+            "the refused frame's missing tail, in the window"
+        );
+        run(&mut rx);
+        let r = rx.take_report();
+        assert_eq!(
+            (r.frames, r.lost_slices, r.last_timecode_100ns),
+            (0, 0, 0),
+            "nothing of the refused host reaches the declared sender's report"
+        );
+        assert_eq!(
+            rx.meter.take(),
+            crate::jxs_link::congestion_meter::CongestionSample::default(),
+            "nor its congestion signal"
+        );
         for i in 0..3 {
             send(&declared, 5, 2_000, i);
         }
@@ -1201,6 +1222,51 @@ mod tests {
             rx.sender().map(|a| a.ip()),
             Some("127.0.0.2".parse().unwrap())
         );
+    }
+
+    /// vstack#47 review: a parity the refused host sent before the switch never repairs a
+    /// datagram of the declared one, even of the same camera id and timecode.
+    #[test]
+    fn a_refused_hosts_parity_repairs_nothing_after_the_switch() {
+        let mut rx =
+            JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let to = rx.local_addr().unwrap();
+        let old = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let declared = std::net::UdpSocket::bind("127.0.0.2:0").unwrap();
+        let mut data = Vec::new();
+        let mut par = Vec::new();
+        jxs_link::build_slice_datagrams(
+            PacketHeader {
+                camera_id: 100,
+                timecode_100ns: 1_000,
+                slice_index: 0,
+                slice_count: 1,
+                offset: 0,
+                slice_len: 0,
+            },
+            &[7u8; 4000],
+            &mut data,
+        )
+        .unwrap();
+        jxs_link::fec::build_parity(&data, &mut par);
+        let ds: Vec<&[u8]> = data.chunks(jxs_link::DATAGRAM_LEN).collect();
+        assert_eq!(ds.len(), 3);
+        let run = |rx: &mut JxsReceiver| {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(60) {
+                let _ = rx.poll(Duration::from_millis(5));
+            }
+        };
+        // datagram 0 is lost: the parity and datagram 1 wait for datagram 2 to rebuild it
+        old.send_to(&par, to).unwrap();
+        old.send_to(ds[1], to).unwrap();
+        run(&mut rx);
+        rx.set_sender(Some("127.0.0.2".parse().unwrap()));
+        declared.send_to(ds[2], to).unwrap();
+        run(&mut rx);
+        let t = rx.totals();
+        assert_eq!(t.datagrams, 3, "the parity and both datagrams came in");
+        assert_eq!(t.fec_repaired, 0, "the refused host's parity is forgotten");
     }
 
     /// vstack#38: a request the socket refuses is counted and named, never lost silently.
