@@ -1180,6 +1180,7 @@ mod tests {
                 let _ = rx.poll(Duration::from_millis(5));
             }
         };
+        let period_start = rx.last_report;
         // camera 9 from the old host: a whole frame, then one whose tail never comes (without a
         // hold nothing closes it until a newer frame of camera 9)
         for i in 0..3 {
@@ -1196,10 +1197,9 @@ mod tests {
             "the refused frame's missing tail, in the window"
         );
         run(&mut rx);
-        // no report went out in the meantime (it would have emptied the window this checks)
+        // no report period ended in the meantime (it would have emptied the window this checks)
         assert_eq!(
-            rx.totals().reports_sent,
-            0,
+            rx.last_report, period_start,
             "the test ran under one report period"
         );
         let r = rx.take_report();
