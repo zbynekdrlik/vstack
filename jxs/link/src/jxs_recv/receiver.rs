@@ -15,7 +15,7 @@
 //! reported to the sender as a loss, exactly as the probe always did.
 
 use std::collections::VecDeque;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -50,6 +50,10 @@ pub struct ReceiverConfig {
     /// vstack#38: the reserve in ms a frame is held for resends before it is decoded (0 = off,
     /// the default: today's path). Fixed for the receiver's life.
     pub hold_ms: u32,
+    /// vstack#47: take datagrams only from this source address (any port); `None` = from anyone
+    /// (today's behaviour). Others are dropped before the assembler and counted as
+    /// `foreign_sender`, so no report or resend request ever goes to them.
+    pub sender: Option<Ipv4Addr>,
 }
 
 impl ReceiverConfig {
@@ -64,7 +68,17 @@ impl ReceiverConfig {
             send_reports: true,
             window: Duration::from_secs(5),
             hold_ms: 0,
+            sender: None,
         }
+    }
+}
+
+/// vstack#47: whether a datagram from `from` is taken when the receiver expects `expected`. A
+/// datagram with no source address the kernel gave is never the expected one.
+pub(crate) fn from_expected(expected: Option<Ipv4Addr>, from: Option<SocketAddr>) -> bool {
+    match expected {
+        None => true,
+        Some(ip) => from.is_some_and(|a| a.ip() == std::net::IpAddr::V4(ip)),
     }
 }
 
@@ -117,6 +131,8 @@ pub struct ReceiverTotals {
     pub dropped_unread: u64,
     /// Datagrams the FEC rebuilt (issue 1387 item 3).
     pub fec_repaired: u64,
+    /// vstack#47: datagrams from another source than the declared sender, dropped.
+    pub foreign_sender: u64,
 }
 
 impl ReceiverTotals {
@@ -134,6 +150,7 @@ impl ReceiverTotals {
         self.foreign += w.foreign;
         self.reports_sent += w.reports_sent;
         self.fec_repaired += w.fec_repaired;
+        self.foreign_sender += w.foreign_sender;
     }
 }
 
@@ -452,6 +469,16 @@ impl JxsReceiver {
             .and_then(|(_, n)| jxs_link::link_speed::link_speed_mbps(n));
     }
 
+    /// vstack#47: take datagrams only from `sender` (any port; `None` = from anyone). Takes effect
+    /// with the next datagram. A sender already heard from another address is forgotten, so no
+    /// report goes there any more.
+    pub fn set_sender(&mut self, sender: Option<Ipv4Addr>) {
+        self.cfg.sender = sender;
+        if !self.sender.is_none_or(|a| from_expected(sender, Some(a))) {
+            self.sender = None;
+        }
+    }
+
     /// The camera id being taken (`None` until the first datagram when none was configured).
     pub fn camera(&self) -> Option<u8> {
         self.camera
@@ -543,8 +570,14 @@ impl JxsReceiver {
             ..
         } = self;
         let origin = *origin;
+        let expected = self.cfg.sender;
         let started = &mut self.started;
         sock.recv_batch_from(|d, arrival, from| {
+            // vstack#47: another host's datagram never reaches the stream, its counters or the hold
+            if !from_expected(expected, from) {
+                window.foreign_sender += 1;
+                return;
+            }
             *started = true;
             let now_ns = origin.elapsed().as_nanos() as u64;
             window.datagrams += 1;
@@ -951,6 +984,134 @@ mod tests {
             lines.iter().any(|l| l.contains(" max_missing_dgrams=1 ")),
             "{lines:?}"
         );
+    }
+
+    /// vstack#47: only the declared address is taken, on any port; a datagram with no source
+    /// address is never the declared one.
+    #[test]
+    fn only_the_declared_address_is_taken() {
+        let ip: Ipv4Addr = "10.0.0.5".parse().unwrap();
+        assert!(from_expected(None, None), "no sender declared = anyone");
+        assert!(from_expected(None, Some("10.0.0.9:1".parse().unwrap())));
+        assert!(from_expected(
+            Some(ip),
+            Some("10.0.0.5:40000".parse().unwrap())
+        ));
+        assert!(!from_expected(
+            Some(ip),
+            Some("10.0.0.6:40000".parse().unwrap())
+        ));
+        assert!(!from_expected(Some(ip), None));
+        assert!(!from_expected(
+            Some(ip),
+            Some("[::ffff:10.0.0.5]:1".parse().unwrap())
+        ));
+    }
+
+    /// vstack#47 over real sockets: a host other than the declared sender fills nothing. Its
+    /// datagrams are counted as `foreign_sender` only, it becomes no report target, it gets no
+    /// datagram back and it does not lock the hold; the declared host's datagrams are taken.
+    #[test]
+    fn a_foreign_sender_is_dropped_counted_and_never_answered() {
+        let mut cfg = ReceiverConfig::new("127.0.0.1:0".parse().unwrap());
+        cfg.sender = Some("127.0.0.2".parse().unwrap());
+        cfg.window = Duration::from_millis(100);
+        let mut rx = JxsReceiver::bind(cfg).unwrap();
+        let to = rx.local_addr().unwrap();
+        let foreign = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let declared = std::net::UdpSocket::bind("127.0.0.2:0").unwrap();
+        foreign
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let frame = |tc: u64| {
+            (0..3u8)
+                .map(|i| {
+                    let mut buf = Vec::new();
+                    jxs_link::build_slice_datagrams(
+                        PacketHeader {
+                            camera_id: 100,
+                            timecode_100ns: tc,
+                            slice_index: i,
+                            slice_count: 3,
+                            offset: 0,
+                            slice_len: 0,
+                        },
+                        &[7u8; 100],
+                        &mut buf,
+                    )
+                    .unwrap();
+                    buf
+                })
+                .collect::<Vec<_>>()
+        };
+        let run = |rx: &mut JxsReceiver, ms: u64| {
+            let mut lines = Vec::new();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(ms) {
+                let _ = rx.poll(Duration::from_millis(5));
+                lines.extend(rx.take_window_line());
+            }
+            lines
+        };
+        for d in frame(500).iter().chain(&frame(1_000)) {
+            foreign.send_to(d, to).unwrap();
+        }
+        let lines = run(&mut rx, jxs_link::REPORT_PERIOD_MS + 100);
+        let t = rx.totals();
+        assert_eq!(
+            (t.foreign_sender, t.datagrams, t.bytes, t.foreign),
+            (6, 0, 0, 0),
+            "counted as foreign_sender only"
+        );
+        assert_eq!((rx.sender(), rx.camera()), (None, None));
+        assert!(
+            foreign.recv(&mut [0u8; 64]).is_err(),
+            "no report, no request"
+        );
+        assert_eq!(
+            rx.set_hold_ms(20),
+            Ok(()),
+            "a foreign datagram does not lock the hold"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains(" foreign_sender=6 (issue 1387)")),
+            "{lines:?}"
+        );
+        for d in frame(2_000) {
+            declared.send_to(&d, to).unwrap();
+        }
+        run(&mut rx, 150);
+        let t = rx.totals();
+        assert_eq!((t.foreign_sender, t.datagrams, t.bytes), (6, 3, 300));
+        assert_eq!(
+            rx.sender().map(|a| a.ip()),
+            Some("127.0.0.2".parse().unwrap())
+        );
+        assert_eq!(rx.camera(), Some(100));
+    }
+
+    /// vstack#47: declaring a sender at run time forgets a report target at another address and
+    /// keeps one at the declared address; clearing it takes anyone again.
+    #[test]
+    fn declaring_a_sender_forgets_another_report_target() {
+        let mut rx =
+            JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        rx.sender = Some("10.0.0.6:4000".parse().unwrap());
+        rx.set_sender(Some("10.0.0.6".parse().unwrap()));
+        assert_eq!(rx.sender(), Some("10.0.0.6:4000".parse().unwrap()), "kept");
+        rx.set_sender(Some("10.0.0.5".parse().unwrap()));
+        assert_eq!(rx.sender(), None, "forgotten");
+        assert_eq!(rx.config().sender, Some("10.0.0.5".parse().unwrap()));
+        rx.sender = Some("10.0.0.7:4000".parse().unwrap());
+        rx.set_sender(None);
+        assert_eq!(
+            rx.sender(),
+            Some("10.0.0.7:4000".parse().unwrap()),
+            "anyone = kept"
+        );
+        assert_eq!(rx.config().sender, None);
     }
 
     /// vstack#38: a request the socket refuses is counted and named, never lost silently.

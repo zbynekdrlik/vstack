@@ -56,6 +56,8 @@ pub struct RecvWindow {
     /// Datagrams the FEC rebuilt (issue 1387 item 3), FEC datagrams that were not valid.
     pub fec_repaired: u64,
     pub fec_malformed: u64,
+    /// vstack#47: datagrams from another source than the declared sender, dropped unread.
+    pub foreign_sender: u64,
     /// vstack#38: the most datagrams one frame missed from its own sending (after FEC; held
     /// or not: [`super::FrameReport::missing_dgrams`]).
     pub max_missing_dgrams: u32,
@@ -129,7 +131,7 @@ impl RecvWindow {
             "jxs recv: fps={fps:.2} frames={} concealed={} lost_slices={} undecodable={} datagrams={} mbps={mbps:.1} \
              latency_ms_p50/p99/max={}/{}/{} first_arrival_ms_p50/max={}/{} spread_ms_p50/max={}/{} \
              dup={} stale={} malformed={} resyncs={} foreign={} reports={} fec_repaired={} fec_malformed={} \
-             max_missing_dgrams={} frames_skipped={} {} (issue 1387)",
+             max_missing_dgrams={} frames_skipped={} {} foreign_sender={} (issue 1387)",
             self.frames,
             self.concealed_frames,
             self.lost_slices,
@@ -165,6 +167,7 @@ impl RecvWindow {
                 None => "asked_dgrams=- asked_slices=- asked_again=- recovered=- too_late=- requests_sent=-"
                     .to_string(),
             },
+            self.foreign_sender,
         )
     }
 }
