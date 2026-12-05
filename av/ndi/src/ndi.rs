@@ -1256,7 +1256,7 @@ pub struct ReceivedAudio {
     /// Same meaning as [`ReceivedFrame::timecode_100ns`].
     pub timecode_100ns: i64,
     /// The SDK's `timestamp` (100ns): the moment the sending side submitted the frame, generated
-    /// by the SDK, or `NDIlib_recv_timestamp_undefined` when unavailable.
+    /// by the SDK. Passed through raw: when unavailable it is the SDK's undefined sentinel.
     pub timestamp_100ns: i64,
     /// `samples_per_channel x channels` samples, channel-interleaved: sample `i` of channel `c`
     /// sits at `i * channels + c`. The SDK delivers planar `FLTp`; this is the one copy.
@@ -1504,7 +1504,8 @@ impl NdiReceiver {
     }
 
     /// Copy a captured video frame out of the SDK's buffer and free it. `None` (the frame still
-    /// freed) when it carries no data, or a stride or height that is not positive.
+    /// freed) when it carries no data, a width, stride or height that is not positive, or a size
+    /// that overflows.
     fn take_video(&self, video_frame: &NDIlib_video_frame_v2_recv_t) -> Option<ReceivedFrame> {
         // Copy frame data (receiver may reuse buffer). A negative stride or height reads nothing.
         let data_size = usize::try_from(video_frame.line_stride_in_bytes)
@@ -1512,7 +1513,8 @@ impl NdiReceiver {
             .zip(usize::try_from(video_frame.yres).ok())
             .and_then(|(stride, rows)| stride.checked_mul(rows))
             .unwrap_or(0);
-        let frame = (!video_frame.p_data.is_null() && data_size > 0).then(|| ReceivedFrame {
+        let readable = !video_frame.p_data.is_null() && data_size > 0 && video_frame.xres > 0;
+        let frame = readable.then(|| ReceivedFrame {
             width: video_frame.xres as u32,
             height: video_frame.yres as u32,
             fourcc: video_frame.fourcc,
@@ -1547,9 +1549,16 @@ impl Drop for NdiReceiver {
     }
 }
 
+/// The most channels a received audio frame may claim. The boxes' sources send 2 to 64 (a Dante
+/// bus); more than this is a corrupt header, not a source.
+pub const MAX_AUDIO_CHANNELS: usize = 512;
+/// The most samples per channel a received audio frame may claim: one second at 192 kHz.
+pub const MAX_AUDIO_SAMPLES: usize = 192_000;
+
 /// Interleave a captured planar-float (`FLTp`) audio frame (vstack#49). `None`, with a WARN, for
-/// a frame this receiver cannot read: another FourCC, no channels or samples, no data, or a plane
-/// stride shorter than its samples (the planes would overlap: the frame is not what it claims).
+/// a frame this receiver cannot read: another FourCC, no channels or samples, more of either than
+/// [`MAX_AUDIO_CHANNELS`] / [`MAX_AUDIO_SAMPLES`] (a corrupt header: reading it would run past the
+/// SDK's buffer), no data, or a plane stride shorter than its samples (the planes would overlap).
 fn interleave_fltp(frame: &NDIlib_audio_frame_v3_t) -> Option<ReceivedAudio> {
     let channels = usize::try_from(frame.no_channels).unwrap_or(0);
     let samples = usize::try_from(frame.no_samples).unwrap_or(0);
@@ -1557,7 +1566,9 @@ fn interleave_fltp(frame: &NDIlib_audio_frame_v3_t) -> Option<ReceivedAudio> {
     let plane_bytes = samples.saturating_mul(4);
     if frame.fourcc != NDILIB_FOURCC_AUDIO_FLTP
         || channels == 0
+        || channels > MAX_AUDIO_CHANNELS
         || samples == 0
+        || samples > MAX_AUDIO_SAMPLES
         || frame.p_data.is_null()
         || stride < plane_bytes
     {
@@ -1572,7 +1583,6 @@ fn interleave_fltp(frame: &NDIlib_audio_frame_v3_t) -> Option<ReceivedAudio> {
         return None;
     }
     // The planes lie `stride` apart; each is read as its own samples only, never its padding.
-    // `channels * stride` bytes are what the SDK holds, so these products fit in a usize.
     let mut interleaved = vec![0f32; channels * samples];
     for c in 0..channels {
         let plane =
