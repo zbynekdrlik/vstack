@@ -145,9 +145,15 @@ impl Queue {
             }
             Align::Pad(d) => {
                 let room = Self::max_samples(rate as u32, ch).saturating_sub(q.len());
-                for _ in 0..samples(d).min(room) {
-                    q.push_front(0.0);
-                }
+                let n = samples(d).min(room);
+                // Allocate the silence with the lock released, then one move under it: the
+                // device callback waits on this lock (a std Mutex on its real-time path, held only
+                // for copies).
+                drop(q);
+                let mut padded = VecDeque::from(vec![0.0f32; n]);
+                let mut q = self.lock();
+                padded.append(&mut q);
+                *q = padded;
             }
         }
     }
@@ -175,6 +181,15 @@ impl Queue {
         }
     }
 
+    /// On a stream's first callback: put this (the callback's) thread at [`AUDIO_NICE`] and keep
+    /// the result for the log. Later callbacks do nothing.
+    pub fn raise_priority_once(&self) {
+        if !self.priority_set.swap(true, Ordering::Relaxed) {
+            self.priority_result
+                .store(raise_priority(), Ordering::Relaxed);
+        }
+    }
+
     pub fn clear(&self) {
         self.lock().clear();
     }
@@ -190,7 +205,8 @@ pub fn run_output(
 ) {
     let mut warned: Option<String> = None;
     while running.load(Ordering::Relaxed) {
-        let cfg = config.borrow().audio.clone();
+        let whole = config.borrow().clone();
+        let cfg = whole.audio.clone();
         let rate = queue.rate.load(Ordering::Relaxed);
         if cfg.source == AudioSource::Off || rate == 0 {
             std::thread::sleep(Duration::from_millis(200));
@@ -204,7 +220,7 @@ pub fn run_output(
                 // Only the sound's own settings reopen it: a picture-only change keeps it playing.
                 while running.load(Ordering::Relaxed)
                     && !failed.load(Ordering::Relaxed)
-                    && config.borrow_and_update().audio == cfg
+                    && !whole.reconfigures_sound(&config.borrow_and_update())
                     && queue.rate.load(Ordering::Relaxed) == rate
                 {
                     if !priority_logged && queue.priority_set.load(Ordering::Relaxed) {
@@ -220,6 +236,7 @@ pub fn run_output(
                 }
                 queue.priority_set.store(false, Ordering::Relaxed);
                 queue.playing.store(false, Ordering::Relaxed);
+                queue.device_delay_us.store(0, Ordering::Relaxed);
                 queue.channels.store(0, Ordering::Relaxed);
                 drop(stream);
                 tracing::info!("audio: {} closed (config, rate or stream change)", cfg.pcm);
@@ -299,9 +316,7 @@ fn build<T: SizedSample + FromSample<f32>>(
         .build_output_stream(
             config,
             move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
-                if !q.priority_set.swap(true, Ordering::Relaxed) {
-                    q.priority_result.store(raise_priority(), Ordering::Relaxed);
-                }
+                q.raise_priority_once();
                 let ts = info.timestamp();
                 let delay = ts.playback.duration_since(ts.callback);
                 q.device_delay_us
@@ -329,7 +344,8 @@ pub fn raise_priority() -> i64 {
     if unsafe { libc::setpriority(libc::PRIO_PROCESS, tid, AUDIO_NICE) } == 0 {
         0
     } else {
-        std::io::Error::last_os_error().raw_os_error().unwrap_or(-1) as i64
+        // The errno setpriority just set (read before anything else can overwrite it).
+        (unsafe { *libc::__errno_location() }) as i64
     }
 }
 

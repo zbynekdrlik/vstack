@@ -5,7 +5,7 @@
 //! on vblank and measures each frame's arrival-to-screen delay, which the sound is aligned to.
 
 use crate::audio::{self, Queue};
-use crate::config::{AudioSettings, AudioSource, Config, OutputSettings};
+use crate::config::{AudioSettings, AudioSource, Config};
 use crate::counters::Counters;
 use crate::kms::{KmsOutput, Picture};
 use crate::limiter::Processor;
@@ -22,6 +22,8 @@ use tokio::sync::watch;
 
 /// How often a missing source or output is retried.
 pub const RETRY: Duration = Duration::from_secs(2);
+/// A source failing sooner than this after connecting is retried after [`RETRY`], not at once.
+pub const STABLE: Duration = Duration::from_secs(5);
 /// No frame of either kind for this long = the source is gone: reconnect.
 pub const SOURCE_SILENT: Duration = Duration::from_secs(5);
 /// How long the finder looks for a named source / the fleet default (camera-box #1362's window).
@@ -104,8 +106,9 @@ impl AudioPath {
             counters,
         );
         Counters::add(&counters.audio_frames, 1);
-        if video_delay_us == NO_DELAY {
-            // No picture on screen: nothing to align to, the sound plays as it comes.
+        if video_delay_us == NO_DELAY || queue.channels.load(Ordering::Relaxed) == 0 {
+            // No picture on screen, or no device playing: nothing to align, the sound (if any)
+            // plays as it comes.
             self.streak = None;
             return;
         }
@@ -270,22 +273,23 @@ pub fn run_input(
         warned = None;
         tracing::info!("input: connected to {}", rx.source_name());
         counters.ndi_connected.store(true, Ordering::Relaxed);
+        let connected = Instant::now();
         let mut audio_path = AudioPath::new(cfg.audio.clone(), Instant::now());
         // Only a change of the sound's own settings rebuilds its processor (a picture-only PUT
         // must not reset the limiter mid-reduction).
-        let mut current_audio = cfg.audio.clone();
+        let mut current = cfg.clone();
         let mut last_frame = Instant::now();
         while running.load(Ordering::Relaxed) {
             if config.has_changed().unwrap_or(true) {
                 let now = config.borrow_and_update().clone();
-                if now.video.ndi_source != source {
+                if cfg.reconnects(&now) {
                     tracing::info!("input: source changed, reconnecting");
                     break;
                 }
-                if now.audio != current_audio {
+                if current.reconfigures_sound(&now) {
                     audio_path.set_config(now.audio.clone());
-                    current_audio = now.audio.clone();
                 }
+                current = now;
             }
             if silent(last_frame, Instant::now()) {
                 tracing::warn!(
@@ -298,6 +302,11 @@ pub fn run_input(
                 Ok(g) => g,
                 Err(e) => {
                     tracing::warn!("input: capture failed: {e:#}, reconnecting");
+                    if connected.elapsed() < STABLE {
+                        // A source that fails right after connecting is retried like a failed
+                        // connect, not in a tight loop.
+                        std::thread::sleep(RETRY);
+                    }
                     break;
                 }
             };
@@ -331,8 +340,8 @@ pub fn run_video(
 ) {
     let mut warned: Option<String> = None;
     while running.load(Ordering::Relaxed) {
-        let want: OutputSettings = config.borrow().output.clone();
-        let mut out = match KmsOutput::open(&want) {
+        let want: Config = config.borrow().clone();
+        let mut out = match KmsOutput::open(&want.output) {
             Ok(o) => o,
             Err(e) => {
                 shared.picture_lost();
@@ -346,7 +355,7 @@ pub fn run_video(
             }
         };
         warned = None;
-        while running.load(Ordering::Relaxed) && config.borrow().output == want {
+        while running.load(Ordering::Relaxed) && !want.reconfigures_picture(&config.borrow()) {
             let Some((frame, at)) = shared.take(Duration::from_millis(200)) else {
                 continue;
             };

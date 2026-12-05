@@ -57,8 +57,9 @@ async fn main() -> Result<()> {
         rates: Arc::new(Mutex::new(Rates::default())),
         put_lock: Arc::default(),
         config_error: Arc::new(Mutex::new(config_error)),
+        running: Arc::new(AtomicBool::new(true)),
     };
-    let running = Arc::new(AtomicBool::new(true));
+    let running = state.running.clone();
     let shared = Arc::new(Shared::default());
     let queue = Arc::new(Queue::default());
     let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
@@ -102,16 +103,21 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("binding {}", args.listen))?;
     axum::serve(listener, api::router(state))
-        .with_graceful_shutdown(async {
-            // systemd stops a unit with SIGTERM; a terminal with SIGINT.
-            let mut term =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                    .expect("installing the SIGTERM handler");
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = term.recv() => {}
+        .with_graceful_shutdown({
+            let running = running.clone();
+            async move {
+                // systemd stops a unit with SIGTERM; a terminal with SIGINT.
+                let mut term =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                        .expect("installing the SIGTERM handler");
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+                tracing::info!("vdisplay: shutdown signal received");
+                // Stop the picture and sound now: the HTTP drain may wait on a live /api/ws.
+                running.store(false, Ordering::Relaxed);
             }
-            tracing::info!("vdisplay: shutdown signal received");
         })
         .await?;
     running.store(false, Ordering::Relaxed);

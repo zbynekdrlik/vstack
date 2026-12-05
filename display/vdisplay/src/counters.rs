@@ -18,7 +18,8 @@ pub struct Counters {
     pub audio_overruns: AtomicU64,
     /// Times the sound was moved (dropped or padded) to play with the picture.
     pub av_corrections: AtomicU64,
-    /// When the sound plays relative to the picture with the same NDI timecode (µs, + = late).
+    /// The sound's delay (queued + the device's) minus the picture's measured arrival-to-flip
+    /// delay (µs, + = the sound is late).
     pub av_offset_us: AtomicI64,
     /// The limiter's deepest gain reduction over the last window (milli-dB, 0 or negative).
     pub limiter_reduction_mdb: AtomicI64,

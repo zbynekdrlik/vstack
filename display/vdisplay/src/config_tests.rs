@@ -161,3 +161,25 @@ fn a_missing_file_is_the_defaults_and_a_bad_one_names_its_path() {
     let err = Config::load(dir.path()).unwrap_err();
     assert!(err.starts_with("reading "), "{err}");
 }
+
+#[test]
+fn each_part_of_the_config_reopens_only_its_own_side() {
+    let base = Config::default();
+    let mut video = base.clone();
+    video.video.ndi_source = Some("STRIH-SNV (program)".into());
+    let mut sound = base.clone();
+    sound.audio.gain_db = 6.0;
+    let mut picture = base.clone();
+    picture.output.mode = "1920x1080@50".into();
+    let flags = |new: &Config| {
+        (
+            base.reconnects(new),
+            base.reconfigures_sound(new),
+            base.reconfigures_picture(new),
+        )
+    };
+    assert_eq!(flags(&base), (false, false, false));
+    assert_eq!(flags(&video), (true, false, false));
+    assert_eq!(flags(&sound), (false, true, false));
+    assert_eq!(flags(&picture), (false, false, true));
+}

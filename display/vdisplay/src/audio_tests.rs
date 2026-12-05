@@ -185,3 +185,14 @@ fn the_callback_thread_takes_the_normal_nice_level() {
         }
     }
 }
+
+#[test]
+fn the_priority_is_set_once_per_stream() {
+    let q = queue(2);
+    q.raise_priority_once();
+    assert!(q.priority_set.load(Ordering::Relaxed));
+    // A later callback leaves the first result alone.
+    q.priority_result.store(99, Ordering::Relaxed);
+    q.raise_priority_once();
+    assert_eq!(q.priority_result.load(Ordering::Relaxed), 99);
+}

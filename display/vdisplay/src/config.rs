@@ -186,6 +186,22 @@ pub fn parse_output_mode(s: &str) -> Result<Option<OutputMode>, String> {
 }
 
 impl Config {
+    /// A change from `self` to `new` the NDI input must reconnect for.
+    pub fn reconnects(&self, new: &Config) -> bool {
+        self.video != new.video
+    }
+
+    /// A change from `self` to `new` the sound must be rebuilt for (its device, gain, limiter);
+    /// a picture-only change keeps it playing.
+    pub fn reconfigures_sound(&self, new: &Config) -> bool {
+        self.audio != new.audio
+    }
+
+    /// A change from `self` to `new` the HDMI output must be reopened for.
+    pub fn reconfigures_picture(&self, new: &Config) -> bool {
+        self.output != new.output
+    }
+
     /// Read the config file at `path`; a missing file is the defaults (saved there on the first
     /// `PUT /api/config`).
     pub fn load(path: &std::path::Path) -> Result<Self, String> {

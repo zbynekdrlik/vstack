@@ -13,6 +13,7 @@ fn state(dir: &tempfile::TempDir) -> (AppState, watch::Receiver<Config>) {
         rates: Arc::new(Mutex::new(Rates::default())),
         put_lock: Arc::default(),
         config_error: Arc::default(),
+        running: Arc::new(std::sync::atomic::AtomicBool::new(true)),
     };
     (s, rx)
 }
@@ -179,4 +180,63 @@ async fn a_refused_start_config_shows_in_the_status_until_a_valid_put() {
     call(&s, "PUT", "/api/config", &Config::default().to_json()).await;
     let (_, v) = call(&s, "GET", "/api/status", "").await;
     assert!(v["config_error"].is_null());
+}
+
+#[tokio::test]
+async fn a_put_waits_for_the_one_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, rx) = state(&dir);
+    let held = s.put_lock.clone().lock_owned().await;
+    let s2 = s.clone();
+    let put =
+        tokio::spawn(
+            async move { call(&s2, "PUT", "/api/config", &Config::default().to_json()).await },
+        );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!put.is_finished(), "the PUT waits for the lock");
+    assert!(
+        !dir.path().join("vdisplay.json").exists(),
+        "nothing saved meanwhile"
+    );
+    assert!(!rx.has_changed().unwrap());
+    drop(held);
+    assert_eq!(put.await.unwrap().0, StatusCode::OK);
+    assert!(dir.path().join("vdisplay.json").exists());
+}
+
+#[test]
+fn a_config_lives_in_its_parent_or_the_working_directory() {
+    use std::path::Path;
+    assert_eq!(
+        config_dir(Path::new("/etc/vstack/vdisplay.json")),
+        Path::new("/etc/vstack")
+    );
+    assert_eq!(config_dir(Path::new("vdisplay.json")), Path::new("."));
+    assert_eq!(config_dir(Path::new("/")), Path::new("."));
+}
+
+#[tokio::test]
+async fn the_websocket_closes_at_shutdown() {
+    use futures_util::StreamExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    let running = s.running.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router(s)).await });
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/ws"))
+        .await
+        .unwrap();
+    running.store(false, Ordering::Relaxed);
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(m)) = ws.next().await {
+            if m.is_close() {
+                return true;
+            }
+        }
+        true
+    })
+    .await;
+    assert_eq!(ended, Ok(true), "the socket ends within a period");
+    server.abort();
 }

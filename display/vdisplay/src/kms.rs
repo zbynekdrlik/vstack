@@ -196,6 +196,9 @@ impl KmsOutput {
         let mut last = anyhow!("no DRM card found");
         for path in paths {
             if !std::path::Path::new(&path).exists() {
+                if cfg.card != "auto" {
+                    bail!("{path}: no such DRM card");
+                }
                 continue;
             }
             match Self::open_card(&path, &cfg.connector, want_mode) {
@@ -354,7 +357,9 @@ impl KmsOutput {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let n = unsafe { libc::poll(&mut pfd, 1, left.as_millis() as libc::c_int) };
+            // Round up: a sub-millisecond remainder must still wait, not spin.
+            let ms = left.as_micros().div_ceil(1000) as libc::c_int;
+            let n = unsafe { libc::poll(&mut pfd, 1, ms) };
             if n < 0 {
                 let e = std::io::Error::last_os_error();
                 if e.kind() == std::io::ErrorKind::Interrupted {
@@ -376,7 +381,9 @@ impl KmsOutput {
 
 impl Drop for KmsOutput {
     fn drop(&mut self) {
-        // Stop scanning out before the buffers go, so the screen never shows a freed buffer.
+        // Stop scanning out before the buffers go. Should that fail, removing a framebuffer that a
+        // CRTC still scans makes the kernel turn that CRTC off itself, so nothing shows a freed
+        // buffer either way; a flip still pending completes or is dropped with the file.
         let _ = self.card.set_crtc(self.crtc, None, (0, 0), &[], None);
         for (db, fb) in self.buffers.drain(..) {
             let _ = self.card.destroy_framebuffer(fb);

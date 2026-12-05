@@ -303,3 +303,17 @@ fn a_streak_on_one_side_moves_the_sound_and_jitter_does_not() {
     path.on_audio(frame(), t, &q, &c, 10_000);
     assert_eq!(c.av_corrections.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn without_a_playing_device_the_sound_is_never_moved() {
+    let t = Instant::now();
+    let mut path = AudioPath::new(AudioSettings::default(), t);
+    let q = Queue::default(); // 0 channels: no device open
+    q.device_delay_us.store(500_000, Ordering::Relaxed);
+    let c = Counters::default();
+    for _ in 0..2 * ALIGN_CONFIRM {
+        path.on_audio(sound(48_000, vec![0.0; 960]), t, &q, &c, 10_000);
+    }
+    assert_eq!(c.av_corrections.load(Ordering::Relaxed), 0);
+    assert_eq!(c.av_offset_us.load(Ordering::Relaxed), 0);
+}

@@ -32,6 +32,8 @@ pub struct AppState {
     /// Why the config file was refused at start (the service then runs on the defaults until a
     /// valid config is PUT); `None` once one is.
     pub config_error: Arc<Mutex<Option<String>>>,
+    /// Cleared at shutdown: an open /api/ws ends, so the HTTP drain never waits on it.
+    pub running: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -128,12 +130,25 @@ pub async fn save(path: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
     f.sync_all().await?;
     drop(f);
     tokio::fs::rename(&tmp, path).await?;
-    // The rename itself is durable only once its directory is.
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
-    tokio::fs::File::open(dir.unwrap_or(std::path::Path::new(".")))
-        .await?
-        .sync_all()
-        .await
+    // The rename is durable only once its directory is. Best effort: the file is already
+    // replaced, so a failed directory sync must not report the save as failed.
+    let dir = config_dir(path);
+    let synced = async { tokio::fs::File::open(dir).await?.sync_all().await }.await;
+    if let Err(e) = synced {
+        tracing::warn!(
+            "api: config saved, its directory {} not synced: {e}",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// The directory a config file lives in (`.` for a bare file name).
+pub fn config_dir(path: &std::path::Path) -> &std::path::Path {
+    match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => std::path::Path::new("."),
+    }
 }
 
 async fn ws(State(s): State<AppState>, up: WebSocketUpgrade) -> Response {
@@ -144,6 +159,10 @@ async fn send_status(mut socket: WebSocket, s: AppState) {
     let mut tick = tokio::time::interval(STATUS_PERIOD);
     loop {
         tick.tick().await;
+        if !s.running.load(Ordering::Relaxed) {
+            let _ = socket.send(Message::Close(None)).await;
+            return;
+        }
         let text = serde_json::to_string(&s.status()).expect("a status always serializes");
         if socket.send(Message::Text(text.into())).await.is_err() {
             return;
