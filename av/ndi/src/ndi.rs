@@ -1502,34 +1502,28 @@ impl NdiReceiver {
         })
     }
 
-    /// Copy a captured video frame out of the SDK's buffer and free it. `None` when it carries
-    /// no data.
+    /// Copy a captured video frame out of the SDK's buffer and free it. `None` (the frame still
+    /// freed) when it carries no data.
     fn take_video(&self, video_frame: &NDIlib_video_frame_v2_recv_t) -> Option<ReceivedFrame> {
         // Copy frame data (receiver may reuse buffer)
         let data_size = (video_frame.line_stride_in_bytes * video_frame.yres) as usize;
-        let data = if !video_frame.p_data.is_null() && data_size > 0 {
-            unsafe { std::slice::from_raw_parts(video_frame.p_data, data_size).to_vec() }
-        } else {
-            return None;
-        };
-
-        let frame = ReceivedFrame {
+        let frame = (!video_frame.p_data.is_null() && data_size > 0).then(|| ReceivedFrame {
             width: video_frame.xres as u32,
             height: video_frame.yres as u32,
             fourcc: video_frame.fourcc,
             stride: video_frame.line_stride_in_bytes as u32,
-            data,
+            data: unsafe { std::slice::from_raw_parts(video_frame.p_data, data_size).to_vec() },
             // Per-node EMIT time stamped by the source (100ns since epoch). Read
             // BEFORE recv_free_video_v2 frees the frame below.
             timecode_100ns: video_frame.timecode,
-        };
+        });
 
-        // Free the NDI frame
+        // Free the NDI frame, an empty one too
         unsafe {
             (self.lib.recv_free_video_v2)(self.receiver, video_frame);
         }
 
-        Some(frame)
+        frame
     }
 
     /// The exact name of the NDI source this receiver connected to.
