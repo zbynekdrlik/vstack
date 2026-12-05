@@ -1341,7 +1341,7 @@ fn capture_frame_copies_video_frames_and_logs_the_first_five_then_every_hundredt
         // A stride wider than an 8K BGRA row is a corrupt header: nothing is read, still freed.
         with_fake(|f| {
             f.capture = Some(CaptureScript {
-                line_stride: (MAX_VIDEO_WIDTH * 4 + 1) as c_int,
+                line_stride: (MAX_VIDEO_STRIDE + 1) as c_int,
                 ..video(Some(vec![1; 32]), 2)
             })
         });
@@ -1746,7 +1746,12 @@ fn a_width_wider_than_its_stride_gives_no_frame() {
 #[test]
 fn video_at_each_8k_limit_is_read() {
     for (what, xres, stride, rows) in [
-        ("the widest stride", MAX_VIDEO_WIDTH, MAX_VIDEO_WIDTH * 4, 1),
+        (
+            "the widest stride",
+            MAX_VIDEO_STRIDE / 4,
+            MAX_VIDEO_STRIDE,
+            1,
+        ),
         ("the most rows", 1, 4, MAX_VIDEO_HEIGHT),
     ] {
         let mut r = fake_receiver(RECEIVER);

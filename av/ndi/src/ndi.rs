@@ -1245,19 +1245,19 @@ pub struct ReceivedFrame {
     pub timecode_100ns: i64,
 }
 
-/// 8K's width: its BGRA row (4 bytes a pixel) is the longest video stride a receiver reads. The
-/// width is bounded through the stride: a frame's row of pixels must fit in its stride.
-pub const MAX_VIDEO_WIDTH: usize = 8192;
+/// The longest video stride a receiver reads: an 8K (8192-pixel) BGRA row, 4 bytes a pixel. The
+/// width is bounded through it: a frame's row of pixels must fit in its stride.
+pub const MAX_VIDEO_STRIDE: usize = 8192 * 4;
 /// The tallest video frame a receiver reads (8K).
 pub const MAX_VIDEO_HEIGHT: usize = 4320;
 
 /// The bytes one pixel of a received FourCC takes in a row: 4 for BGRA/BGRX (what the receiver
-/// asks for), 2 for UYVY, 1 for any other, which bounds only a width of one byte a pixel.
-fn bytes_per_pixel(fourcc: u32) -> usize {
+/// asks for), 2 for UYVY. `None` for any other: its row cannot be checked, so it is not read.
+fn bytes_per_pixel(fourcc: u32) -> Option<usize> {
     match fourcc {
-        NDILIBD_FOURCC_BGRA | NDILIBD_FOURCC_BGRX => 4,
-        NDILIBD_FOURCC_UYVY => 2,
-        _ => 1,
+        NDILIBD_FOURCC_BGRA | NDILIBD_FOURCC_BGRX => Some(4),
+        NDILIBD_FOURCC_UYVY => Some(2),
+        _ => None,
     }
 }
 
@@ -1545,20 +1545,19 @@ impl NdiReceiver {
     /// Copy a captured video frame out of the SDK's buffer and free it. `None` (the frame still
     /// freed) when it carries no data, a width, stride or height that is not positive, a row of
     /// pixels wider than the stride ([`bytes_per_pixel`]: a consumer indexes by the width), or a stride
-    /// or height past the 8K limits ([`MAX_VIDEO_WIDTH`] BGRA row, [`MAX_VIDEO_HEIGHT`]): a corrupt
+    /// or height past the 8K limits ([`MAX_VIDEO_STRIDE`], [`MAX_VIDEO_HEIGHT`]): a corrupt
     /// header must never send the copy past the SDK's buffer.
     fn take_video(&self, video_frame: &NDIlib_video_frame_v2_recv_t) -> Option<ReceivedFrame> {
         // Copy frame data (receiver may reuse buffer). A negative stride or height reads nothing.
         let data_size = usize::try_from(video_frame.line_stride_in_bytes)
             .ok()
             .zip(usize::try_from(video_frame.yres).ok())
-            .filter(|&(stride, rows)| stride <= MAX_VIDEO_WIDTH * 4 && rows <= MAX_VIDEO_HEIGHT)
+            .filter(|&(stride, rows)| stride <= MAX_VIDEO_STRIDE && rows <= MAX_VIDEO_HEIGHT)
             .map_or(0, |(stride, rows)| stride * rows);
-        let row_fits = usize::try_from(video_frame.xres).is_ok_and(|w| {
-            w > 0
-                && w * bytes_per_pixel(video_frame.fourcc)
-                    <= video_frame.line_stride_in_bytes as usize
-        });
+        let row_fits = usize::try_from(video_frame.xres)
+            .ok()
+            .zip(bytes_per_pixel(video_frame.fourcc))
+            .is_some_and(|(w, bpp)| w > 0 && w * bpp <= video_frame.line_stride_in_bytes as usize);
         let readable = !video_frame.p_data.is_null() && data_size > 0 && row_fits;
         let frame = readable.then(|| ReceivedFrame {
             width: video_frame.xres as u32,
