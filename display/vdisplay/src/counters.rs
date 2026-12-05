@@ -22,7 +22,7 @@ pub struct Counters {
     /// Times the sound was moved (dropped or padded) to play with the picture.
     pub av_corrections: AtomicU64,
     /// The sound's delay (queued + the device's) minus the picture's measured arrival-to-flip
-    /// delay (µs, + = the sound is late).
+    /// delay (µs, + = the sound is late); 0 while no picture is shown or no device plays.
     pub av_offset_us: AtomicI64,
     /// The limiter's deepest gain reduction over the last window (milli-dB, 0 or negative).
     pub limiter_reduction_mdb: AtomicI64,

@@ -108,7 +108,8 @@ impl AudioPath {
         Counters::add(&counters.audio_frames, 1);
         if video_delay_us == NO_DELAY || queue.channels.load(Ordering::Relaxed) == 0 {
             // No picture on screen, or no device playing: nothing to align, the sound (if any)
-            // plays as it comes.
+            // plays as it comes, and the offset reads 0 (nothing to compare).
+            counters.av_offset_us.store(0, Ordering::Relaxed);
             self.streak = None;
             return;
         }

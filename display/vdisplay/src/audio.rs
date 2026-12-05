@@ -136,15 +136,20 @@ impl Queue {
         if ch == 0 || self.channels.load(Ordering::Relaxed) as usize != ch {
             return 0;
         }
-        q.extend(mapped);
+        // Make room first, so the queue never grows past its bound (no reallocation under the
+        // lock, whatever the frame's length): the oldest sound goes, then a frame longer than the
+        // whole bound keeps only its newest part.
         let max = Self::max_samples(rate, ch);
-        if q.len() > max {
-            let over = q.len() - max;
-            q.drain(..over);
+        let mut mapped = mapped;
+        let over = (q.len() + mapped.len()).saturating_sub(max);
+        let from_queue = over.min(q.len());
+        q.drain(..from_queue);
+        mapped.drain(..over - from_queue);
+        q.extend(mapped);
+        if over > 0 {
             Counters::add(&counters.audio_overruns, 1);
-            return over / ch;
         }
-        0
+        over / ch
     }
 
     /// Give the queue all the room it can use at `rate` and `ch` channels (its bound plus one
@@ -268,6 +273,9 @@ pub fn run_output(
                     && !failed.load(Ordering::Relaxed)
                     && !whole.reconfigures_sound(&config.borrow_and_update())
                     && queue.rate.load(Ordering::Relaxed) == rate
+                    // A rate change closes the queue; a change back within one poll leaves the
+                    // rate equal, so a closed queue reopens the stream too.
+                    && queue.channels.load(Ordering::Relaxed) != 0
                 {
                     if !priority_logged && queue.priority_set.load(Ordering::Acquire) {
                         priority_logged = true;

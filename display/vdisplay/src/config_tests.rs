@@ -183,3 +183,27 @@ fn each_part_of_the_config_reopens_only_its_own_side() {
     assert_eq!(flags(&sound), (false, true, false));
     assert_eq!(flags(&picture), (false, false, true));
 }
+
+#[test]
+fn the_card_is_auto_or_a_drm_card_node_only() {
+    for ok in ["auto", "/dev/dri/card0", "/dev/dri/card12"] {
+        assert!(is_card(ok), "{ok}");
+    }
+    for bad in [
+        "",
+        "/dev/dri/card",
+        "/dev/dri/card1a",
+        "/dev/dri/renderD128",
+        "/etc/shadow",
+        "/dev/dri/card0/../../sda",
+        "AUTO",
+    ] {
+        assert!(!is_card(bad), "{bad}");
+        let mut cfg = Config::default();
+        cfg.output.card = bad.into();
+        assert!(
+            cfg.validate().unwrap_err().starts_with("output.card"),
+            "{bad}"
+        );
+    }
+}

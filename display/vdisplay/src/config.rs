@@ -146,6 +146,13 @@ fn auto() -> String {
     "auto".to_string()
 }
 
+/// `auto` or a DRM card node `/dev/dri/card<N>`.
+pub fn is_card(s: &str) -> bool {
+    s == "auto"
+        || s.strip_prefix("/dev/dri/card")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// A fixed output mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputMode {
@@ -271,8 +278,12 @@ impl Config {
             }
         }
         let o = &self.output;
-        if o.card.trim().is_empty() {
-            return Err("output.card: empty (use \"auto\" or a /dev/dri/cardN path)".into());
+        if !is_card(&o.card) {
+            // The service opens it read-write as root: only a DRM card node, never any path.
+            return Err(format!(
+                "output.card {:?}: expected \"auto\" or /dev/dri/cardN",
+                o.card
+            ));
         }
         if o.connector.trim().is_empty() {
             return Err("output.connector: empty (use \"auto\" or a DRM connector name)".into());

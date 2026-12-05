@@ -100,7 +100,10 @@ fn the_queue_reserves_its_bound_and_a_margin() {
     let q = queue(2);
     q.reserve_for(48_000, 2);
     let cap = q.lock().capacity();
-    assert!((96_000 + 9_600..2 * (96_000 + 9_600)).contains(&cap), "{cap}");
+    assert!(
+        (96_000 + 9_600..2 * (96_000 + 9_600)).contains(&cap),
+        "{cap}"
+    );
 }
 
 #[test]
@@ -256,4 +259,22 @@ fn a_move_reports_whether_anything_moved() {
         !q.apply(Align::Pad(Duration::from_millis(5))),
         "a full queue has no room"
     );
+}
+
+#[test]
+fn a_frame_longer_than_the_bound_keeps_its_newest_part_without_growing_the_queue() {
+    let c = Counters::default();
+    let q = queue(1);
+    q.reserve_for(48_000, 1);
+    let cap = q.lock().capacity();
+    q.push(&[0.0; 4_800], 1, 48_000, &c);
+    // 2 s in one frame: the old 100 ms and the frame's first second go.
+    let long: Vec<f32> = (0..96_000).map(|i| i as f32).collect();
+    assert_eq!(q.push(&long, 1, 48_000, &c), 4_800 + 48_000);
+    assert_eq!(c.audio_overruns.load(Ordering::Relaxed), 1);
+    assert_eq!(q.queued(), Duration::from_secs(1));
+    let mut first = [0f32; 1];
+    q.fill(&mut first);
+    assert_eq!(first[0], 48_000.0, "the newest second remains");
+    assert_eq!(q.lock().capacity(), cap, "never reallocated");
 }
