@@ -1282,12 +1282,27 @@ fn capture_frame_copies_video_frames_and_logs_the_first_five_then_every_hundredt
         );
         assert_eq!(calls.len(), 2);
 
-        // 3: a zero-height frame and 4: a frame without data give nothing.
+        // 3: a zero-height frame and 4: a frame without data give nothing, but the SDK still
+        // gets each frame back: every captured video frame must be freed.
         with_fake(|f| f.capture = Some(video(Some(vec![1; 8]), 0)));
         assert!(r.capture_frame(40).unwrap().is_none());
         with_fake(|f| f.capture = Some(video(None, 2)));
         assert!(r.capture_frame(40).unwrap().is_none());
-        assert_eq!(take_calls(), [capture_call(), capture_call()]);
+        let calls = take_calls();
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert_eq!((&calls[0], &calls[2]), (&capture_call(), &capture_call()));
+        assert!(
+            matches!(calls[1], Call::RecvFree { recv: RECEIVER, xres: 3, data } if data != 0),
+            "{calls:?}"
+        );
+        assert_eq!(
+            calls[3],
+            Call::RecvFree {
+                recv: RECEIVER,
+                xres: 3,
+                data: 0
+            }
+        );
 
         // 5: a non-video frame type gives nothing.
         with_fake(|f| {
