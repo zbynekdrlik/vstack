@@ -1700,6 +1700,58 @@ fn an_unreadable_audio_frame_is_freed_warned_and_dropped() {
     }
 }
 
+/// A frame's width must fit its stride (4 bytes a pixel for BGRA/BGRX, 2 for UYVY, 1 for any other
+/// FourCC): a consumer indexes the data by the width.
+#[test]
+fn a_width_wider_than_its_stride_gives_no_frame() {
+    for (what, fourcc, xres, readable) in [
+        ("BGRA at the stride", NDILIBD_FOURCC_BGRA, 4, true),
+        ("BGRA past the stride", NDILIBD_FOURCC_BGRA, 5, false),
+        ("BGRX past the stride", NDILIBD_FOURCC_BGRX, 5, false),
+        ("UYVY at the stride", NDILIBD_FOURCC_UYVY, 8, true),
+        ("UYVY past the stride", NDILIBD_FOURCC_UYVY, 9, false),
+        (
+            "another FourCC at the stride",
+            u32::from_le_bytes(*b"NV12"),
+            16,
+            true,
+        ),
+        (
+            "another FourCC past the stride",
+            u32::from_le_bytes(*b"NV12"),
+            17,
+            false,
+        ),
+        (
+            "a width near i32::MAX",
+            NDILIBD_FOURCC_BGRA,
+            i32::MAX,
+            false,
+        ),
+    ] {
+        let mut r = fake_receiver(RECEIVER);
+        with_fake(|f| {
+            f.capture = Some(CaptureScript {
+                frame_type: NDILIB_FRAME_TYPE_VIDEO,
+                xres,
+                yres: 2,
+                fourcc,
+                line_stride: 16,
+                timecode: 0,
+                data: Some(vec![7; 32]),
+            })
+        });
+        assert_eq!(r.capture(40).unwrap().is_some(), readable, "{what}");
+        let calls = take_calls();
+        assert!(
+            matches!(calls[1], Call::RecvFree { recv: RECEIVER, .. }),
+            "{what}: {calls:?}"
+        );
+        drop(r);
+        take_calls();
+    }
+}
+
 /// A video frame at each 8K limit is still read: the widest stride (one row) and the most rows
 /// (a 1-pixel width), so the test never holds a whole 141 MB frame.
 #[test]
