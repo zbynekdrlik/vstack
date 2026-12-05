@@ -1338,6 +1338,35 @@ fn capture_frame_copies_video_frames_and_logs_the_first_five_then_every_hundredt
         );
         assert_eq!(calls.len(), 2);
 
+        // A stride wider than an 8K BGRA row is a corrupt header: nothing is read, still freed.
+        with_fake(|f| {
+            f.capture = Some(CaptureScript {
+                line_stride: (MAX_VIDEO_WIDTH * 4 + 1) as c_int,
+                ..video(Some(vec![1; 32]), 2)
+            })
+        });
+        assert!(r.capture_frame(40).unwrap().is_none());
+        let calls = take_calls();
+        assert!(
+            matches!(calls[1], Call::RecvFree { recv: RECEIVER, .. }),
+            "{calls:?}"
+        );
+        assert_eq!(calls.len(), 2);
+        // So is a height over 8K's.
+        with_fake(|f| {
+            f.capture = Some(CaptureScript {
+                yres: (MAX_VIDEO_HEIGHT + 1) as c_int,
+                ..video(Some(vec![1; 32]), 2)
+            })
+        });
+        assert!(r.capture_frame(40).unwrap().is_none());
+        let calls = take_calls();
+        assert!(
+            matches!(calls[1], Call::RecvFree { recv: RECEIVER, .. }),
+            "{calls:?}"
+        );
+        assert_eq!(calls.len(), 2);
+
         // A zero width gives nothing, still freed.
         with_fake(|f| {
             f.capture = Some(CaptureScript {
@@ -1369,7 +1398,7 @@ fn capture_frame_copies_video_frames_and_logs_the_first_five_then_every_hundredt
         }
     });
     // Calls 1-5 and call 100 log their frame type; calls 2-5 were video (the negative-stride
-    // frame added the fourth; the negative-width one, call 6, is past the first five).
+    // frame added the fourth; the later video calls are past the first five).
     assert_eq!(events.of(tracing::Level::DEBUG, "NDI recv frame_type="), 6);
     assert_eq!(
         events.of(tracing::Level::DEBUG, "NDI recv frame_type=1 "),
@@ -1589,7 +1618,7 @@ fn an_unreadable_audio_frame_is_freed_warned_and_dropped() {
             fltp(1_000_000, 4, 16, planes()),
         ),
         (
-            "more samples than one frame holds",
+            "more samples per channel than the limit",
             fltp(1, 1 << 20, 1 << 22, planes()),
         ),
         ("a plane stride ~2 GB long", fltp(2, 4, i32::MAX, planes())),
@@ -1640,6 +1669,29 @@ fn an_unreadable_audio_frame_is_freed_warned_and_dropped() {
         drop(r);
         take_calls();
     }
+}
+
+/// A video frame at the 8K limits is still read.
+#[test]
+fn video_at_the_8k_limits_is_read() {
+    let mut r = fake_receiver(RECEIVER);
+    let stride = MAX_VIDEO_WIDTH * 4;
+    let bytes = pattern(stride * MAX_VIDEO_HEIGHT, 3, 1);
+    with_fake(|f| {
+        f.capture = Some(CaptureScript {
+            frame_type: NDILIB_FRAME_TYPE_VIDEO,
+            xres: MAX_VIDEO_WIDTH as c_int,
+            yres: MAX_VIDEO_HEIGHT as c_int,
+            fourcc: NDILIBD_FOURCC_BGRA,
+            line_stride: stride as c_int,
+            timecode: 0,
+            data: Some(bytes.clone()),
+        })
+    });
+    let Some(Received::Video(frame)) = r.capture(40).unwrap() else {
+        panic!("a video frame");
+    };
+    assert_eq!(frame.data, bytes);
 }
 
 /// The largest frame each limit allows is still read, every sample in place.
