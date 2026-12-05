@@ -240,3 +240,14 @@ async fn the_websocket_closes_at_shutdown() {
     assert_eq!(ended, Ok(true), "the socket ends within a period");
     server.abort();
 }
+
+#[tokio::test]
+async fn a_failed_save_leaves_no_temp_file() {
+    let dir = tempfile::tempdir().unwrap();
+    // The target is a directory: the write succeeds, the rename over it fails.
+    let target = dir.path().join("vdisplay.json");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("keep"), "x").unwrap();
+    assert!(save(&target, &Config::default()).await.is_err());
+    assert!(!dir.path().join("vdisplay.json.tmp").exists());
+}

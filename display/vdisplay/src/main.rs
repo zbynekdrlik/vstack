@@ -99,6 +99,9 @@ async fn main() -> Result<()> {
         })?,
     ];
     tokio::spawn(api::run_rates(state.counters.clone(), state.rates.clone()));
+    // systemd stops a unit with SIGTERM; a terminal with SIGINT.
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("installing the SIGTERM handler")?;
     let listener = tokio::net::TcpListener::bind(&args.listen)
         .await
         .with_context(|| format!("binding {}", args.listen))?;
@@ -106,10 +109,6 @@ async fn main() -> Result<()> {
         .with_graceful_shutdown({
             let running = running.clone();
             async move {
-                // systemd stops a unit with SIGTERM; a terminal with SIGINT.
-                let mut term =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                        .expect("installing the SIGTERM handler");
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => {}
                     _ = term.recv() => {}

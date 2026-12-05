@@ -367,15 +367,17 @@ pub fn run_video(
             };
             match out.present(pic) {
                 Ok(true) => shared.presented(at, Instant::now(), &counters),
-                Ok(false) => {}
+                Ok(false) => Counters::add(&counters.video_unreadable, 1),
                 Err(e) => {
                     tracing::warn!("video: {}: {e:#}; reopening in {RETRY:?}", out.label);
-                    shared.picture_lost();
                     std::thread::sleep(RETRY);
                     break;
                 }
             }
         }
+        // Reopened (a failure, a picture change) or stopping: the old output's delay no longer
+        // holds until a frame is shown on the new one.
+        shared.picture_lost();
     }
 }
 

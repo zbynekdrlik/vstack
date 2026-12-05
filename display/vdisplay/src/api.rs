@@ -125,11 +125,19 @@ pub async fn save(path: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    let mut f = tokio::fs::File::create(&tmp).await?;
-    f.write_all(cfg.to_json().as_bytes()).await?;
-    f.sync_all().await?;
-    drop(f);
-    tokio::fs::rename(&tmp, path).await?;
+    let written = async {
+        let mut f = tokio::fs::File::create(&tmp).await?;
+        f.write_all(cfg.to_json().as_bytes()).await?;
+        f.sync_all().await?;
+        drop(f);
+        tokio::fs::rename(&tmp, path).await
+    }
+    .await;
+    if let Err(e) = written {
+        // Leave no half-written temp file behind (the next PUT would overwrite it anyway).
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
     // The rename is durable only once its directory is. Best effort: the file is already
     // replaced, so a failed directory sync must not report the save as failed.
     let dir = config_dir(path);

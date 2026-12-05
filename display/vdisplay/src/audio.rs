@@ -115,6 +115,11 @@ impl Queue {
         let mut mapped = VecDeque::with_capacity(src.len() / src_ch.max(1) * ch);
         map_channels(src, src_ch, ch, &mut mapped);
         let mut q = self.lock();
+        if self.channels.load(Ordering::Relaxed) as usize != ch {
+            // The device was reopened with another channel count meanwhile: this frame's
+            // interleave no longer fits, so it is not queued.
+            return 0;
+        }
         q.extend(mapped);
         let max = Self::max_samples(rate, ch);
         if q.len() > max {
@@ -144,13 +149,14 @@ impl Queue {
                 q.drain(..n);
             }
             Align::Pad(d) => {
-                let room = Self::max_samples(rate as u32, ch).saturating_sub(q.len());
-                let n = samples(d).min(room);
-                // Allocate the silence with the lock released, then one move under it: the
-                // device callback waits on this lock (a std Mutex on its real-time path, held only
-                // for copies).
+                let max = Self::max_samples(rate as u32, ch);
+                let n = samples(d).min(max.saturating_sub(q.len()));
+                // Allocate the silence with the lock released, sized for the whole queue too, then
+                // one move under it with no reallocation: the device callback waits on this lock
+                // (a std Mutex on its real-time path, held only for copies).
                 drop(q);
-                let mut padded = VecDeque::from(vec![0.0f32; n]);
+                let mut padded = VecDeque::with_capacity(n + max);
+                padded.resize(n, 0.0f32);
                 let mut q = self.lock();
                 padded.append(&mut q);
                 *q = padded;

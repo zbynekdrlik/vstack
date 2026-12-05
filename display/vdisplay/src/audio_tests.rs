@@ -196,3 +196,30 @@ fn the_priority_is_set_once_per_stream() {
     q.raise_priority_once();
     assert_eq!(q.priority_result.load(Ordering::Relaxed), 99);
 }
+
+#[test]
+fn a_frame_mapped_for_a_reopened_device_is_not_queued() {
+    // A push reads the channel count, maps, then queues: if the device reopened with another
+    // count in between, the mapped frame must not land in the new interleave. Simulated by a
+    // count that changes while the queue lock is held by the test.
+    let c = Counters::default();
+    let q = std::sync::Arc::new(queue(2));
+    let guard = q.lock();
+    let q2 = q.clone();
+    let pushing = std::thread::spawn(move || {
+        let c = Counters::default();
+        q2.push(&[1.0; 960], 2, 48_000, &c)
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    q.channels.store(6, Ordering::Relaxed);
+    drop(guard);
+    assert_eq!(pushing.join().unwrap(), 0);
+    assert_eq!(q.queued(), Duration::ZERO);
+    // With the count unchanged the frame lands.
+    assert_eq!(q.push(&[1.0; 960], 2, 48_000, &c), 0);
+    assert_eq!(
+        q.queued(),
+        Duration::from_millis(10),
+        "480 frames of 6 channels"
+    );
+}

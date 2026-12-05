@@ -370,6 +370,10 @@ impl KmsOutput {
             if n == 0 {
                 continue;
             }
+            if pfd.revents & libc::POLLIN == 0 {
+                // POLLERR / POLLHUP: a read would block past the deadline.
+                bail!("the card reported poll events {:#x}", pfd.revents);
+            }
             for ev in self.card.receive_events().context("reading card events")? {
                 if matches!(ev, Event::PageFlip(f) if f.crtc == self.crtc) {
                     return Ok(());

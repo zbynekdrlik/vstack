@@ -12,6 +12,9 @@ pub struct Counters {
     pub video_presented: AtomicU64,
     /// Frames replaced by a newer one before they were shown.
     pub video_dropped: AtomicU64,
+    /// Frames that could not be drawn (shorter than their size claims): received = presented +
+    /// dropped + unreadable (+ the one waiting).
+    pub video_unreadable: AtomicU64,
     pub audio_frames: AtomicU64,
     pub audio_underruns: AtomicU64,
     /// Audio dropped because the output could not take it (its queue was full).
@@ -31,6 +34,7 @@ pub struct Totals {
     pub video_received: u64,
     pub video_presented: u64,
     pub video_dropped: u64,
+    pub video_unreadable: u64,
     pub audio_frames: u64,
     pub audio_underruns: u64,
     pub audio_overruns: u64,
@@ -44,6 +48,7 @@ impl Counters {
             video_received: r(&self.video_received),
             video_presented: r(&self.video_presented),
             video_dropped: r(&self.video_dropped),
+            video_unreadable: r(&self.video_unreadable),
             audio_frames: r(&self.audio_frames),
             audio_underruns: r(&self.audio_underruns),
             audio_overruns: r(&self.audio_overruns),
@@ -93,6 +98,7 @@ mod tests {
         Counters::add(&c.video_received, 1);
         Counters::add(&c.video_presented, 2);
         Counters::add(&c.video_dropped, 3);
+        Counters::add(&c.video_unreadable, 8);
         Counters::add(&c.audio_frames, 4);
         Counters::add(&c.audio_underruns, 5);
         Counters::add(&c.audio_overruns, 6);
@@ -103,6 +109,7 @@ mod tests {
                 video_received: 1,
                 video_presented: 2,
                 video_dropped: 3,
+                video_unreadable: 8,
                 audio_frames: 4,
                 audio_underruns: 5,
                 audio_overruns: 6,
@@ -117,6 +124,7 @@ mod tests {
             video_received: 100,
             video_presented: 90,
             video_dropped: 1,
+            video_unreadable: 0,
             audio_frames: 1000,
             audio_underruns: 0,
             audio_overruns: 0,
@@ -126,6 +134,7 @@ mod tests {
             video_received: 200,
             video_presented: 190,
             video_dropped: 3,
+            video_unreadable: 0,
             audio_frames: 1094,
             audio_underruns: 2,
             audio_overruns: 0,
