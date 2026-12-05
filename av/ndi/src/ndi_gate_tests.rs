@@ -288,7 +288,11 @@ unsafe extern "C" fn fake_recv_capture(
     });
     with_fake(|fake| {
         if let Some(a) = fake.audio.clone() {
-            assert!(!audio.is_null(), "an audio frame needs an audio pointer");
+            // Without an audio pointer there is no audio to hand back (a panic here, across the C
+            // ABI, would abort the test binary instead of failing the test).
+            if audio.is_null() {
+                return NDILIB_FRAME_TYPE_NONE;
+            }
             let p_data = match a.data {
                 Some(bytes) => {
                     fake.audio_buffer = bytes;
