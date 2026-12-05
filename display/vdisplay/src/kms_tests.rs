@@ -259,3 +259,12 @@ fn a_cea_mode_carries_positive_syncs_and_is_user_defined() {
         (2448, 2492, 2640, 1084, 1089, 1125)
     );
 }
+
+#[test]
+fn only_bgrx_and_bgra_frames_are_drawn() {
+    assert!(drawable(u32::from_le_bytes(*b"BGRX")));
+    assert!(drawable(u32::from_le_bytes(*b"BGRA")));
+    for other in [*b"UYVY", *b"RGBA", *b"NV12", [0; 4]] {
+        assert!(!drawable(u32::from_le_bytes(other)), "{other:?}");
+    }
+}

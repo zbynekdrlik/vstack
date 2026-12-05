@@ -120,6 +120,12 @@ fn cea_mode(m: OutputMode) -> Option<Mode> {
     }))
 }
 
+/// A frame in this FourCC can be drawn: BGRX or BGRA (what the receiver asks the SDK for), whose
+/// bytes are XRGB8888 in memory.
+pub fn drawable(fourcc: u32) -> bool {
+    fourcc == u32::from_le_bytes(*b"BGRX") || fourcc == u32::from_le_bytes(*b"BGRA")
+}
+
 /// A BGRX/BGRA picture (4 bytes a pixel) to draw.
 #[derive(Debug, Clone, Copy)]
 pub struct Picture<'a> {

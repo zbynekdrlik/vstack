@@ -133,8 +133,13 @@ impl Queue {
         counters: &Counters,
     ) -> usize {
         let mut q = self.lock();
-        if ch == 0 || self.channels.load(Ordering::Relaxed) as usize != ch {
+        if ch == 0 {
             return 0;
+        }
+        if self.channels.load(Ordering::Relaxed) as usize != ch {
+            // Mapped for a device that was reopened meanwhile: lost, and counted as such.
+            Counters::add(&counters.audio_overruns, 1);
+            return mapped.len() / ch;
         }
         // Make room first, so the queue never grows past its bound (no reallocation under the
         // lock, whatever the frame's length): the oldest sound goes, then a frame longer than the
@@ -201,7 +206,10 @@ impl Queue {
                 let n = want.min(max.saturating_sub(q.len()));
                 padded.resize(n, 0.0f32);
                 padded.append(&mut q);
-                *q = padded;
+                // Swap in, free the old (empty) buffer after the lock is released.
+                let old = std::mem::replace(&mut *q, padded);
+                drop(q);
+                drop(old);
                 n > 0
             }
         }
@@ -294,6 +302,7 @@ pub fn run_output(
                 queue.playing.store(false, Ordering::Relaxed);
                 queue.device_delay_us.store(0, Ordering::Relaxed);
                 queue.channels.store(0, Ordering::Relaxed);
+                counters.limiter_reduction_mdb.store(0, Ordering::Relaxed);
                 tracing::info!("audio: {} closed (config, rate or stream change)", cfg.pcm);
                 if failed.load(Ordering::Relaxed) && opened.elapsed() < STABLE {
                     // A stream that dies right after opening is retried like a failed open.

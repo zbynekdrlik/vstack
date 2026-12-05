@@ -229,7 +229,16 @@ fn a_frame_mapped_for_a_reopened_device_is_not_queued() {
     let c = Counters::default();
     let q = queue(6);
     let mapped: VecDeque<f32> = vec![1.0; 960].into();
-    assert_eq!(q.commit(mapped.clone(), 2, 48_000, &c), 0);
+    assert_eq!(
+        q.commit(mapped.clone(), 2, 48_000, &c),
+        480,
+        "the frame is lost ..."
+    );
+    assert_eq!(
+        c.audio_overruns.load(Ordering::Relaxed),
+        1,
+        "... and counted"
+    );
     assert_eq!(q.queued(), Duration::ZERO);
     assert_eq!(
         q.commit(mapped.clone(), 0, 48_000, &c),

@@ -7,7 +7,7 @@
 use crate::audio::{self, Queue};
 use crate::config::{AudioSettings, AudioSource, Config};
 use crate::counters::Counters;
-use crate::kms::{KmsOutput, Picture};
+use crate::kms::{drawable, KmsOutput, Picture};
 use crate::limiter::Processor;
 use av_ndi::ndi::{NdiReceiver, Received, ReceivedAudio, ReceivedFrame};
 use av_ndi::preview_source::{
@@ -32,7 +32,7 @@ pub const FIND_DEFAULT_SECS: u32 = 30;
 /// The smoothing of the measured video delay (a new frame's weight).
 pub const DELAY_WEIGHT: f64 = 0.1;
 /// The sound moves only after this many audio frames in a row lay out of the tolerance on the
-/// same side (~0.2 s of 1024-sample frames): the queue's depth swings by a frame and the device
+/// same side (~0.2-0.3 s of NDI audio frames, 21-33 ms each): the queue's depth swings by a frame and the device
 /// buffer between callbacks, and moving the sound on that jitter would be audible.
 pub const ALIGN_CONFIRM: u32 = 10;
 
@@ -380,10 +380,23 @@ pub fn run_video(
             }
         };
         warned = None;
+        let mut warned_fourcc: Option<u32> = None;
         while running.load(Ordering::Relaxed) && !want.reconfigures_picture(&config.borrow()) {
             let Some((frame, at)) = shared.take(Duration::from_millis(200)) else {
                 continue;
             };
+            if !drawable(frame.fourcc) {
+                // The receiver asks for BGRX/BGRA; anything else cannot be drawn as it is.
+                Counters::add(&counters.video_unreadable, 1);
+                if warned_fourcc != Some(frame.fourcc) {
+                    tracing::warn!(
+                        "video: frames in FourCC {:#010x} cannot be drawn (BGRX/BGRA only)",
+                        frame.fourcc
+                    );
+                    warned_fourcc = Some(frame.fourcc);
+                }
+                continue;
+            }
             let pic = Picture {
                 data: &frame.data,
                 width: frame.width as usize,

@@ -45,6 +45,11 @@ impl Processor {
         for frame in samples.chunks_mut(channels) {
             let mut peak = 0f32;
             for s in frame.iter_mut() {
+                // A NaN or infinite sample from the source would reach the device as NaN
+                // (inf x 0 after the limiter): it plays as silence instead.
+                if !s.is_finite() {
+                    *s = 0.0;
+                }
                 *s *= self.gain;
                 peak = peak.max(s.abs());
             }
@@ -85,9 +90,20 @@ mod tests {
     }
 
     #[test]
-    fn an_infinite_sample_reports_the_floor_not_minus_infinity() {
+    fn a_non_finite_sample_plays_as_silence() {
         let mut p = Processor::new(0.0, Some(-1.0), 48_000);
-        let mut s = [f32::INFINITY, 0.0];
+        let mut s = [f32::INFINITY, 0.5, f32::NAN, f32::NEG_INFINITY, 0.25, 0.0];
+        p.process(&mut s, 2);
+        assert_eq!(s, [0.0, 0.5, 0.0, 0.0, 0.25, 0.0]);
+        assert_eq!(p.take_reduction_db(), 0.0);
+    }
+
+    #[test]
+    fn a_zero_gain_reports_the_floor_not_minus_infinity() {
+        // A frame at f32::MAX x the +40 dB gain overflows to infinity after the input check:
+        // the limiter's gain goes to 0, its reduction reads the floor.
+        let mut p = Processor::new(40.0, Some(-1.0), 48_000);
+        let mut s = [f32::MAX, 0.0];
         p.process(&mut s, 2);
         assert_eq!(p.take_reduction_db(), REDUCTION_FLOOR_DB);
     }
