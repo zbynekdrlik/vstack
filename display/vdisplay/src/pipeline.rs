@@ -60,7 +60,8 @@ impl AudioPath {
         self.processor = None;
     }
 
-    /// Take one NDI audio frame: nothing unless the sound's source is NDI.
+    /// Take one NDI audio frame: nothing unless the sound's source is NDI. `video_delay_us` is
+    /// the picture's measured delay, or [`NO_DELAY`].
     pub fn on_audio(
         &mut self,
         mut a: ReceivedAudio,
@@ -95,6 +96,10 @@ impl AudioPath {
             counters,
         );
         Counters::add(&counters.audio_frames, 1);
+        if video_delay_us == NO_DELAY {
+            // No picture on screen: nothing to align to, the sound plays as it comes.
+            return;
+        }
         queue.apply(audio::align(audio::audio_delay_us(queue), video_delay_us));
         counters.av_offset_us.store(
             audio::audio_delay_us(queue) - video_delay_us,
@@ -103,13 +108,26 @@ impl AudioPath {
     }
 }
 
+/// `Shared::video_delay_us` before a frame reached the screen (or after the output was lost): no
+/// delay measured, so the sound is never moved to it.
+pub const NO_DELAY: i64 = i64::MIN;
+
 /// The picture waiting for the screen, and the measured video delay.
-#[derive(Default)]
 pub struct Shared {
     latest: Mutex<Option<(ReceivedFrame, Instant)>>,
     ready: Condvar,
-    /// A frame's arrival to its flip, smoothed (µs).
+    /// A frame's arrival to its flip, smoothed (µs); [`NO_DELAY`] until one is measured.
     pub video_delay_us: AtomicI64,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            latest: Mutex::default(),
+            ready: Condvar::default(),
+            video_delay_us: AtomicI64::new(NO_DELAY),
+        }
+    }
 }
 
 impl Shared {
@@ -135,6 +153,11 @@ impl Shared {
         guard.take()
     }
 
+    /// The output is gone (closed or failing): the delay is unknown until a frame is shown again.
+    pub fn picture_lost(&self) {
+        self.video_delay_us.store(NO_DELAY, Ordering::Relaxed);
+    }
+
     /// A frame that arrived `at` is on screen at `now`: count it, fold in its delay.
     pub fn presented(&self, at: Instant, now: Instant, counters: &Counters) {
         Counters::add(&counters.video_presented, 1);
@@ -145,7 +168,7 @@ impl Shared {
     pub fn note_delay(&self, delay: Duration) {
         let d = delay.as_micros() as i64;
         let old = self.video_delay_us.load(Ordering::Relaxed);
-        let new = if old == 0 {
+        let new = if old == NO_DELAY {
             d
         } else {
             (old as f64 + (d - old) as f64 * DELAY_WEIGHT) as i64
@@ -286,6 +309,7 @@ pub fn run_video(
         let mut out = match KmsOutput::open(&want) {
             Ok(o) => o,
             Err(e) => {
+                shared.picture_lost();
                 let msg = format!("{e:#}");
                 if warned.as_deref() != Some(msg.as_str()) {
                     tracing::warn!("video: {msg}; retrying every {RETRY:?}");
@@ -311,6 +335,7 @@ pub fn run_video(
                 Ok(false) => {}
                 Err(e) => {
                     tracing::warn!("video: {}: {e:#}; reopening", out.label);
+                    shared.picture_lost();
                     break;
                 }
             }

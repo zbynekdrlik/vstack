@@ -28,10 +28,10 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-# /etc/vstack holds the config PUT /api/config saves (created and made writable by systemd);
-# /dev for the DRM card and the ALSA device.
+# /etc/vstack holds the config PUT /api/config saves: systemd creates it, and it must be listed
+# writable (ProtectSystem=strict keeps all of /etc read-only). /dev for the DRM card and ALSA.
 ConfigurationDirectory=vstack
-ReadWritePaths=/dev /run
+ReadWritePaths=/etc/vstack /dev /run
 SupplementaryGroups=video audio
 
 [Install]
