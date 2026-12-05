@@ -99,7 +99,8 @@ fn the_queue_reserves_its_bound_and_a_margin() {
     assert_eq!(Queue::margin(48_000, 2), 9_600);
     let q = queue(2);
     q.reserve_for(48_000, 2);
-    assert!(q.lock().capacity() >= 96_000 + 9_600);
+    let cap = q.lock().capacity();
+    assert!((96_000 + 9_600..2 * (96_000 + 9_600)).contains(&cap), "{cap}");
 }
 
 #[test]
