@@ -1475,8 +1475,9 @@ impl NdiReceiver {
 
     /// Capture the next video OR audio frame (blocking with timeout, vstack#49). `None` when
     /// nothing arrived within the timeout, on a metadata or status frame, or on a frame this
-    /// receiver cannot read (logged). Both kinds are copied out and freed inside the call. A
-    /// video-only consumer keeps [`Self::capture_frame`]: it asks the SDK for no audio at all.
+    /// receiver cannot read (an audio one is WARN-logged). `None` never means the source is gone:
+    /// call again. Both kinds are copied out and freed inside the call. A video-only consumer
+    /// keeps [`Self::capture_frame`]: it asks the SDK for no audio at all.
     pub fn capture(&mut self, timeout_ms: u32) -> Result<Option<Received>> {
         let mut video_frame: NDIlib_video_frame_v2_recv_t = unsafe { std::mem::zeroed() };
         let mut audio_frame: NDIlib_audio_frame_v3_t = unsafe { std::mem::zeroed() };
@@ -1503,10 +1504,14 @@ impl NdiReceiver {
     }
 
     /// Copy a captured video frame out of the SDK's buffer and free it. `None` (the frame still
-    /// freed) when it carries no data.
+    /// freed) when it carries no data, or a stride or height that is not positive.
     fn take_video(&self, video_frame: &NDIlib_video_frame_v2_recv_t) -> Option<ReceivedFrame> {
-        // Copy frame data (receiver may reuse buffer)
-        let data_size = (video_frame.line_stride_in_bytes * video_frame.yres) as usize;
+        // Copy frame data (receiver may reuse buffer). A negative stride or height reads nothing.
+        let data_size = usize::try_from(video_frame.line_stride_in_bytes)
+            .ok()
+            .zip(usize::try_from(video_frame.yres).ok())
+            .and_then(|(stride, rows)| stride.checked_mul(rows))
+            .unwrap_or(0);
         let frame = (!video_frame.p_data.is_null() && data_size > 0).then(|| ReceivedFrame {
             width: video_frame.xres as u32,
             height: video_frame.yres as u32,
@@ -1544,12 +1549,12 @@ impl Drop for NdiReceiver {
 
 /// Interleave a captured planar-float (`FLTp`) audio frame (vstack#49). `None`, with a WARN, for
 /// a frame this receiver cannot read: another FourCC, no channels or samples, no data, or a plane
-/// stride shorter than its samples (reading it would run past the SDK's buffer).
+/// stride shorter than its samples (the planes would overlap: the frame is not what it claims).
 fn interleave_fltp(frame: &NDIlib_audio_frame_v3_t) -> Option<ReceivedAudio> {
     let channels = usize::try_from(frame.no_channels).unwrap_or(0);
     let samples = usize::try_from(frame.no_samples).unwrap_or(0);
     let stride = usize::try_from(frame.channel_stride_in_bytes).unwrap_or(0);
-    let plane_bytes = samples * 4;
+    let plane_bytes = samples.saturating_mul(4);
     if frame.fourcc != NDILIB_FOURCC_AUDIO_FLTP
         || channels == 0
         || samples == 0
@@ -1566,12 +1571,12 @@ fn interleave_fltp(frame: &NDIlib_audio_frame_v3_t) -> Option<ReceivedAudio> {
         );
         return None;
     }
-    // The planes lie `stride` apart; the last one needs only its own samples.
-    let total = stride * (channels - 1) + plane_bytes;
-    let bytes = unsafe { std::slice::from_raw_parts(frame.p_data, total) };
+    // The planes lie `stride` apart; each is read as its own samples only, never its padding.
+    // `channels * stride` bytes are what the SDK holds, so these products fit in a usize.
     let mut interleaved = vec![0f32; channels * samples];
     for c in 0..channels {
-        let plane = &bytes[c * stride..c * stride + plane_bytes];
+        let plane =
+            unsafe { std::slice::from_raw_parts(frame.p_data.add(c * stride), plane_bytes) };
         for (i, sample) in plane.as_chunks::<4>().0.iter().enumerate() {
             interleaved[i * channels + c] = f32::from_ne_bytes(*sample);
         }
