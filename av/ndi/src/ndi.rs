@@ -1577,6 +1577,8 @@ impl Drop for NdiReceiver {
 pub const MAX_AUDIO_CHANNELS: usize = 512;
 /// The most samples per channel a received audio frame may claim: one second at 192 kHz.
 pub const MAX_AUDIO_SAMPLES: usize = 192_000;
+/// The most bytes of padding a received audio plane may carry past its samples.
+pub const MAX_AUDIO_PLANE_PADDING: usize = 4096;
 
 /// Interleave a captured planar-float (`FLTp`) audio frame (vstack#49). `None` (the caller WARNs) for
 /// a frame this receiver cannot read: another FourCC, no channels or samples, more of either than

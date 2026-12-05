@@ -1338,6 +1338,21 @@ fn capture_frame_copies_video_frames_and_logs_the_first_five_then_every_hundredt
         );
         assert_eq!(calls.len(), 2);
 
+        // A zero width gives nothing, still freed.
+        with_fake(|f| {
+            f.capture = Some(CaptureScript {
+                xres: 0,
+                ..video(Some(vec![1; 32]), 2)
+            })
+        });
+        assert!(r.capture_frame(40).unwrap().is_none());
+        let calls = take_calls();
+        assert!(
+            matches!(calls[1], Call::RecvFree { recv: RECEIVER, .. }),
+            "{calls:?}"
+        );
+        assert_eq!(calls.len(), 2);
+
         // 5: a non-video frame type gives nothing.
         with_fake(|f| {
             f.capture = Some(CaptureScript {
@@ -1577,6 +1592,31 @@ fn an_unreadable_audio_frame_is_freed_warned_and_dropped() {
             "more samples than one frame holds",
             fltp(1, 1 << 20, 1 << 22, planes()),
         ),
+        ("a plane stride ~2 GB long", fltp(2, 4, i32::MAX, planes())),
+        (
+            "a plane stride past the padding allowance",
+            fltp(2, 4, 16 + MAX_AUDIO_PLANE_PADDING as c_int + 1, planes()),
+        ),
+        ("513 channels", fltp(513, 1, 4, planes())),
+        ("192001 samples", fltp(1, 192_001, 768_004, planes())),
+        (
+            "more channel samples than one frame holds",
+            fltp(32, 96_001, 384_004, planes()),
+        ),
+        (
+            "no sample rate",
+            AudioScript {
+                sample_rate: 0,
+                ..fltp(2, 4, 16, planes())
+            },
+        ),
+        (
+            "a negative sample rate",
+            AudioScript {
+                sample_rate: -48_000,
+                ..fltp(2, 4, 16, planes())
+            },
+        ),
     ];
     for (what, script) in cases {
         // A fresh receiver per case: each case is its own first drop, so it WARNs.
@@ -1597,6 +1637,46 @@ fn an_unreadable_audio_frame_is_freed_warned_and_dropped() {
             "{what}: {calls:?}"
         );
         assert_eq!(calls.len(), 2, "{what}");
+        drop(r);
+        take_calls();
+    }
+}
+
+/// The largest frame each limit allows is still read, every sample in place.
+#[test]
+fn audio_at_each_limit_is_read() {
+    let cases = [
+        ("512 channels", 512, 1, 4),
+        ("192000 samples", 1, 192_000, 768_000),
+        ("32 x 96000 channel samples", 32, 96_000, 384_000),
+        (
+            "the full padding allowance",
+            2,
+            4,
+            16 + MAX_AUDIO_PLANE_PADDING,
+        ),
+    ];
+    for (what, channels, samples, stride) in cases {
+        let mut r = fake_receiver(RECEIVER);
+        let planes = fltp_planes(channels, samples, stride);
+        with_fake(|f| {
+            f.audio = Some(fltp(
+                channels as c_int,
+                samples as c_int,
+                stride as c_int,
+                Some(planes),
+            ))
+        });
+        let Some(Received::Audio(audio)) = r.capture(40).unwrap() else {
+            panic!("{what}: an audio frame");
+        };
+        assert_eq!(audio.interleaved_f32.len(), channels * samples, "{what}");
+        let last = samples - 1;
+        assert_eq!(
+            audio.interleaved_f32[last * channels + channels - 1],
+            ((channels - 1) * 10 + last) as f32,
+            "{what}"
+        );
         drop(r);
         take_calls();
     }
