@@ -417,6 +417,7 @@ fn fake_receiver(handle: usize) -> NdiReceiver {
         lib: Arc::new(fake_lib()),
         receiver: handle as *mut c_void,
         source_name: "STRIH (program)".to_string(),
+        audio_dropped: 0,
     }
 }
 
@@ -1399,6 +1400,36 @@ fn fltp(channels: c_int, samples: c_int, stride: c_int, data: Option<Vec<u8>>) -
     }
 }
 
+/// The layout of both video frame structs (sent and received), per the NDI SDK header
+/// Processing.NDI.structs.h `NDIlib_video_frame_v2_t`.
+#[test]
+fn the_video_frames_match_the_sdk_layout() {
+    use std::mem::{offset_of, size_of};
+    macro_rules! offsets {
+        ($t:ty) => {
+            [
+                offset_of!($t, xres),
+                offset_of!($t, yres),
+                offset_of!($t, fourcc),
+                offset_of!($t, frame_rate_n),
+                offset_of!($t, frame_rate_d),
+                offset_of!($t, picture_aspect_ratio),
+                offset_of!($t, frame_format_type),
+                offset_of!($t, timecode),
+                offset_of!($t, p_data),
+                offset_of!($t, line_stride_in_bytes),
+                offset_of!($t, p_metadata),
+                offset_of!($t, timestamp),
+            ]
+        };
+    }
+    let want = [0, 4, 8, 12, 16, 20, 24, 32, 40, 48, 56, 64];
+    assert_eq!(offsets!(NDIlib_video_frame_v2_t), want);
+    assert_eq!(offsets!(NDIlib_video_frame_v2_recv_t), want);
+    assert_eq!(size_of::<NDIlib_video_frame_v2_t>(), 72);
+    assert_eq!(size_of::<NDIlib_video_frame_v2_recv_t>(), 72);
+}
+
 /// The layout of `NDIlib_audio_frame_v3_t` and the FLTp code, per the NDI SDK header
 /// Processing.NDI.structs.h (DistroAV's lib/ndi copy): a wrong offset reads garbage from the SDK.
 #[test]
@@ -1520,7 +1551,6 @@ fn capture_returns_video_and_interleaved_audio_and_frees_both() {
 
 #[test]
 fn an_unreadable_audio_frame_is_freed_warned_and_dropped() {
-    let mut r = fake_receiver(RECEIVER);
     let planes = || Some(fltp_planes(2, 4, 16));
     let cases = [
         (
@@ -1549,6 +1579,8 @@ fn an_unreadable_audio_frame_is_freed_warned_and_dropped() {
         ),
     ];
     for (what, script) in cases {
+        // A fresh receiver per case: each case is its own first drop, so it WARNs.
+        let mut r = fake_receiver(RECEIVER);
         let channels = script.channels;
         with_fake(|f| f.audio = Some(script));
         let (got, events) = capture_events(|| r.capture(40).unwrap());
@@ -1565,7 +1597,31 @@ fn an_unreadable_audio_frame_is_freed_warned_and_dropped() {
             "{what}: {calls:?}"
         );
         assert_eq!(calls.len(), 2, "{what}");
+        drop(r);
+        take_calls();
     }
+}
+
+/// A source that keeps sending unreadable audio WARNs for the first five drops, then every
+/// hundredth; every one is still freed.
+#[test]
+fn unreadable_audio_warns_for_the_first_five_then_every_hundredth() {
+    let mut r = fake_receiver(RECEIVER);
+    with_fake(|f| f.audio = Some(fltp(2, 4, 16, None)));
+    let ((), events) = capture_events(|| {
+        for _ in 0..200 {
+            assert_eq!(r.capture(40).unwrap(), None);
+        }
+    });
+    assert_eq!(
+        events.of(tracing::Level::WARN, "NDI audio frame dropped"),
+        7
+    );
+    let frees = take_calls()
+        .iter()
+        .filter(|c| matches!(c, Call::RecvFreeAudio { .. }))
+        .count();
+    assert_eq!(frees, 200);
 }
 
 fn source(name: Option<&str>, url: Option<&str>) -> (Option<CString>, Option<CString>) {

@@ -1276,6 +1276,8 @@ pub struct NdiReceiver {
     lib: Arc<NdiLib>,
     receiver: *mut c_void,
     source_name: String,
+    /// Audio frames [`Self::capture`] could not read, for the rate-limited WARN.
+    audio_dropped: u64,
 }
 
 // SAFETY: NdiReceiver uses thread-safe NDI operations
@@ -1424,6 +1426,7 @@ impl NdiReceiver {
             lib,
             receiver,
             source_name: found_name,
+            audio_dropped: 0,
         })
     }
 
@@ -1496,11 +1499,31 @@ impl NdiReceiver {
             NDILIB_FRAME_TYPE_VIDEO => self.take_video(&video_frame).map(Received::Video),
             NDILIB_FRAME_TYPE_AUDIO => {
                 let audio = interleave_fltp(&audio_frame);
+                if audio.is_none() {
+                    self.note_audio_dropped(&audio_frame);
+                }
                 unsafe { (self.lib.recv_free_audio_v3)(self.receiver, &audio_frame) };
                 audio.map(Received::Audio)
             }
             _ => None,
         })
+    }
+
+    /// Count an unreadable audio frame and WARN for the first five, then every hundredth: a source
+    /// that keeps sending them would otherwise log ~47 lines a second.
+    fn note_audio_dropped(&mut self, frame: &NDIlib_audio_frame_v3_t) {
+        self.audio_dropped += 1;
+        if self.audio_dropped <= 5 || self.audio_dropped.is_multiple_of(100) {
+            tracing::warn!(
+                dropped = self.audio_dropped,
+                fourcc = frame.fourcc,
+                channels = frame.no_channels,
+                samples = frame.no_samples,
+                stride = frame.channel_stride_in_bytes,
+                data_null = frame.p_data.is_null(),
+                "NDI audio frame dropped: not readable planar float"
+            );
+        }
     }
 
     /// Copy a captured video frame out of the SDK's buffer and free it. `None` (the frame still
@@ -1555,7 +1578,7 @@ pub const MAX_AUDIO_CHANNELS: usize = 512;
 /// The most samples per channel a received audio frame may claim: one second at 192 kHz.
 pub const MAX_AUDIO_SAMPLES: usize = 192_000;
 
-/// Interleave a captured planar-float (`FLTp`) audio frame (vstack#49). `None`, with a WARN, for
+/// Interleave a captured planar-float (`FLTp`) audio frame (vstack#49). `None` (the caller WARNs) for
 /// a frame this receiver cannot read: another FourCC, no channels or samples, more of either than
 /// [`MAX_AUDIO_CHANNELS`] / [`MAX_AUDIO_SAMPLES`] (a corrupt header: reading it would run past the
 /// SDK's buffer), no data, or a plane stride shorter than its samples (the planes would overlap).
@@ -1572,14 +1595,6 @@ fn interleave_fltp(frame: &NDIlib_audio_frame_v3_t) -> Option<ReceivedAudio> {
         || frame.p_data.is_null()
         || stride < plane_bytes
     {
-        tracing::warn!(
-            fourcc = frame.fourcc,
-            channels = frame.no_channels,
-            samples = frame.no_samples,
-            stride = frame.channel_stride_in_bytes,
-            data_null = frame.p_data.is_null(),
-            "NDI audio frame dropped: not readable planar float"
-        );
         return None;
     }
     // The planes lie `stride` apart; each is read as its own samples only, never its padding.
