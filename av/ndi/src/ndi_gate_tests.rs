@@ -1367,6 +1367,16 @@ fn capture_frame_copies_video_frames_and_logs_the_first_five_then_every_hundredt
         );
         assert_eq!(calls.len(), 2);
 
+        // A negative height gives nothing, still freed.
+        with_fake(|f| f.capture = Some(video(Some(vec![1; 32]), -2)));
+        assert!(r.capture_frame(40).unwrap().is_none());
+        let calls = take_calls();
+        assert!(
+            matches!(calls[1], Call::RecvFree { recv: RECEIVER, .. }),
+            "{calls:?}"
+        );
+        assert_eq!(calls.len(), 2);
+
         // A zero width gives nothing, still freed.
         with_fake(|f| {
             f.capture = Some(CaptureScript {
@@ -1472,6 +1482,23 @@ fn the_video_frames_match_the_sdk_layout() {
     assert_eq!(offsets!(NDIlib_video_frame_v2_recv_t), want);
     assert_eq!(size_of::<NDIlib_video_frame_v2_t>(), 72);
     assert_eq!(size_of::<NDIlib_video_frame_v2_recv_t>(), 72);
+}
+
+/// The layout of `NDIlib_metadata_frame_t` (Processing.NDI.structs.h), which `send_metadata` hands
+/// the SDK.
+#[test]
+fn the_metadata_frame_matches_the_sdk_layout() {
+    use std::mem::{offset_of, size_of};
+    type F = NDIlib_metadata_frame_t;
+    assert_eq!(
+        [
+            offset_of!(F, length),
+            offset_of!(F, timecode),
+            offset_of!(F, p_data)
+        ],
+        [0, 8, 16]
+    );
+    assert_eq!(size_of::<F>(), 24);
 }
 
 /// The layout of `NDIlib_audio_frame_v3_t` and the FLTp code, per the NDI SDK header
@@ -1608,6 +1635,8 @@ fn an_unreadable_audio_frame_is_freed_warned_and_dropped() {
         ("negative channels", fltp(-1, 4, 16, planes())),
         ("no samples", fltp(2, 0, 16, planes())),
         ("no data", fltp(2, 4, 16, None)),
+        ("negative samples", fltp(2, -4, 16, planes())),
+        ("a negative plane stride", fltp(2, 4, -16, planes())),
         ("a plane stride under the samples", fltp(2, 4, 15, planes())),
         (
             "i32::MAX samples, the stride under them",
@@ -1671,27 +1700,34 @@ fn an_unreadable_audio_frame_is_freed_warned_and_dropped() {
     }
 }
 
-/// A video frame at the 8K limits is still read.
+/// A video frame at each 8K limit is still read: the widest stride (one row) and the most rows
+/// (a 1-pixel width), so the test never holds a whole 141 MB frame.
 #[test]
-fn video_at_the_8k_limits_is_read() {
-    let mut r = fake_receiver(RECEIVER);
-    let stride = MAX_VIDEO_WIDTH * 4;
-    let bytes = pattern(stride * MAX_VIDEO_HEIGHT, 3, 1);
-    with_fake(|f| {
-        f.capture = Some(CaptureScript {
-            frame_type: NDILIB_FRAME_TYPE_VIDEO,
-            xres: MAX_VIDEO_WIDTH as c_int,
-            yres: MAX_VIDEO_HEIGHT as c_int,
-            fourcc: NDILIBD_FOURCC_BGRA,
-            line_stride: stride as c_int,
-            timecode: 0,
-            data: Some(bytes.clone()),
-        })
-    });
-    let Some(Received::Video(frame)) = r.capture(40).unwrap() else {
-        panic!("a video frame");
-    };
-    assert_eq!(frame.data, bytes);
+fn video_at_each_8k_limit_is_read() {
+    for (what, xres, stride, rows) in [
+        ("the widest stride", MAX_VIDEO_WIDTH, MAX_VIDEO_WIDTH * 4, 1),
+        ("the most rows", 1, 4, MAX_VIDEO_HEIGHT),
+    ] {
+        let mut r = fake_receiver(RECEIVER);
+        let bytes = pattern(stride * rows, 3, 1);
+        with_fake(|f| {
+            f.capture = Some(CaptureScript {
+                frame_type: NDILIB_FRAME_TYPE_VIDEO,
+                xres: xres as c_int,
+                yres: rows as c_int,
+                fourcc: NDILIBD_FOURCC_BGRA,
+                line_stride: stride as c_int,
+                timecode: 0,
+                data: Some(bytes.clone()),
+            })
+        });
+        let Some(Received::Video(frame)) = r.capture(40).unwrap() else {
+            panic!("{what}: a video frame");
+        };
+        assert_eq!(frame.data, bytes, "{what}");
+        drop(r);
+        take_calls();
+    }
 }
 
 /// The largest frame each limit allows is still read, every sample in place.

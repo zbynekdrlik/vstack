@@ -1245,7 +1245,8 @@ pub struct ReceivedFrame {
     pub timecode_100ns: i64,
 }
 
-/// The widest video frame a receiver reads (8K); its BGRA row, 4 bytes a pixel, bounds the stride.
+/// 8K's width: its BGRA row (4 bytes a pixel) is the longest video stride a receiver reads. The
+/// width itself is not checked against it; the stride bounds the copy.
 pub const MAX_VIDEO_WIDTH: usize = 8192;
 /// The tallest video frame a receiver reads (8K).
 pub const MAX_VIDEO_HEIGHT: usize = 4320;
