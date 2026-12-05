@@ -1,0 +1,286 @@
+//! The threads between the NDI source and the outputs (vstack#51). One NDI connection carries
+//! picture and sound, so both come from the same source by construction. The input thread hands
+//! the newest picture to the video thread (a frame not yet shown is replaced, never queued behind)
+//! and the sound to the audio queue, moved to play with the picture. The video thread presents
+//! on vblank and measures each frame's arrival-to-screen delay, which the sound is aligned to.
+
+use crate::audio::{self, Queue};
+use crate::config::{AudioSource, Config, OutputSettings};
+use crate::counters::Counters;
+use crate::kms::{KmsOutput, Picture};
+use crate::limiter::Processor;
+use av_ndi::ndi::{NdiReceiver, Received, ReceivedFrame};
+use av_ndi::preview_source::{
+    pick_preview_source, resolve_followed_preview_source, DiscoveredSource, DEFAULT_PREVIEW_SOURCE,
+    STRIH_DNS_NAME,
+};
+use std::net::{IpAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+
+/// How often a missing source or output is retried.
+pub const RETRY: Duration = Duration::from_secs(2);
+/// No frame of either kind for this long = the source is gone: reconnect.
+pub const SOURCE_SILENT: Duration = Duration::from_secs(5);
+/// How long the finder looks for a named source / the fleet default (camera-box #1362's window).
+pub const FIND_NAMED_SECS: u32 = 10;
+pub const FIND_DEFAULT_SECS: u32 = 30;
+/// The smoothing of the measured video delay (a new frame's weight).
+pub const DELAY_WEIGHT: f64 = 0.1;
+
+/// The picture waiting for the screen, and the measured video delay.
+#[derive(Default)]
+pub struct Shared {
+    latest: Mutex<Option<(ReceivedFrame, Instant)>>,
+    ready: Condvar,
+    /// A frame's arrival to its flip, smoothed (µs).
+    pub video_delay_us: AtomicI64,
+}
+
+impl Shared {
+    /// Offer a new frame; `true` when it replaced one never shown.
+    pub fn offer(&self, frame: ReceivedFrame, at: Instant) -> bool {
+        let replaced = self
+            .latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace((frame, at))
+            .is_some();
+        self.ready.notify_one();
+        replaced
+    }
+
+    /// Take the waiting frame, waiting up to `timeout` for one.
+    pub fn take(&self, timeout: Duration) -> Option<(ReceivedFrame, Instant)> {
+        let guard = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut guard, _) = self
+            .ready
+            .wait_timeout_while(guard, timeout, |f| f.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    }
+
+    /// Fold one frame's delay into the smoothed one (the first frame sets it).
+    pub fn note_delay(&self, delay: Duration) {
+        let d = delay.as_micros() as i64;
+        let old = self.video_delay_us.load(Ordering::Relaxed);
+        let new = if old == 0 {
+            d
+        } else {
+            (old as f64 + (d - old) as f64 * DELAY_WEIGHT) as i64
+        };
+        self.video_delay_us.store(new, Ordering::Relaxed);
+    }
+}
+
+/// The exact NDI name to connect to among `found`: a configured name only itself; no name = the
+/// fleet default (camera-box #1362/#1431: the strih interkom output, following `strih.lan`).
+pub fn pick_source(
+    configured: Option<&str>,
+    found: &[DiscoveredSource],
+    strih_ip: Option<IpAddr>,
+    window_elapsed: bool,
+) -> Option<String> {
+    match configured {
+        Some(name) => found
+            .iter()
+            .find(|s| s.name == name)
+            .map(|s| s.name.clone()),
+        None => pick_preview_source(
+            &resolve_followed_preview_source(found, DEFAULT_PREVIEW_SOURCE, strih_ip),
+            window_elapsed,
+        ),
+    }
+}
+
+fn strih_ip() -> Option<IpAddr> {
+    (STRIH_DNS_NAME, 0)
+        .to_socket_addrs()
+        .ok()?
+        .map(|a| a.ip())
+        .next()
+}
+
+fn connect(configured: Option<&str>) -> anyhow::Result<NdiReceiver> {
+    let ip = if configured.is_none() {
+        strih_ip()
+    } else {
+        None
+    };
+    let (secs, label) = match configured {
+        Some(n) => (FIND_NAMED_SECS, n.to_string()),
+        None => (
+            FIND_DEFAULT_SECS,
+            format!("the fleet default ({DEFAULT_PREVIEW_SOURCE})"),
+        ),
+    };
+    NdiReceiver::connect_with(secs, &label, |found, elapsed| {
+        pick_source(configured, found, ip, elapsed)
+    })
+}
+
+/// The input thread: connect, capture, hand out; reconnect on a source change or silence.
+pub fn run_input(
+    mut config: watch::Receiver<Config>,
+    shared: Arc<Shared>,
+    queue: Arc<Queue>,
+    counters: Arc<Counters>,
+    running: Arc<AtomicBool>,
+) {
+    let mut warned: Option<String> = None;
+    while running.load(Ordering::Relaxed) {
+        let cfg = config.borrow_and_update().clone();
+        let source = cfg.video.ndi_source.clone();
+        let mut rx = match connect(source.as_deref()) {
+            Ok(rx) => rx,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if warned.as_deref() != Some(msg.as_str()) {
+                    tracing::warn!("input: {msg}; retrying");
+                    warned = Some(msg);
+                }
+                std::thread::sleep(RETRY);
+                continue;
+            }
+        };
+        warned = None;
+        tracing::info!("input: connected to {}", rx.source_name());
+        counters.ndi_connected.store(true, Ordering::Relaxed);
+        let mut audio_cfg = cfg.audio.clone();
+        let mut processor: Option<(u32, Processor)> = None;
+        let mut last_frame = Instant::now();
+        let mut last_reduction = Instant::now();
+        while running.load(Ordering::Relaxed) {
+            if config.has_changed().unwrap_or(true) {
+                let now = config.borrow_and_update().clone();
+                if now.video.ndi_source != source {
+                    tracing::info!("input: source changed, reconnecting");
+                    break;
+                }
+                audio_cfg = now.audio.clone();
+                processor = None;
+            }
+            if last_frame.elapsed() > SOURCE_SILENT {
+                tracing::warn!(
+                    "input: {} silent for {SOURCE_SILENT:?}, reconnecting",
+                    rx.source_name()
+                );
+                break;
+            }
+            let got = match rx.capture(40) {
+                Ok(g) => g,
+                Err(e) => {
+                    tracing::warn!("input: capture failed: {e:#}, reconnecting");
+                    break;
+                }
+            };
+            match got {
+                Some(Received::Video(frame)) => {
+                    last_frame = Instant::now();
+                    Counters::add(&counters.video_received, 1);
+                    if shared.offer(frame, last_frame) {
+                        Counters::add(&counters.video_dropped, 1);
+                    }
+                }
+                Some(Received::Audio(mut a)) => {
+                    last_frame = Instant::now();
+                    if audio_cfg.source != AudioSource::Ndi {
+                        continue;
+                    }
+                    let p = match &mut processor {
+                        Some((rate, p)) if *rate == a.sample_rate => p,
+                        _ => {
+                            &mut processor
+                                .insert((
+                                    a.sample_rate,
+                                    Processor::new(
+                                        audio_cfg.gain_db,
+                                        audio_cfg.limiter_ceiling_dbfs,
+                                        a.sample_rate,
+                                    ),
+                                ))
+                                .1
+                        }
+                    };
+                    p.process(&mut a.interleaved_f32, a.channels as usize);
+                    if last_reduction.elapsed() >= Duration::from_secs(1) {
+                        let db = p.take_reduction_db();
+                        counters
+                            .limiter_reduction_mdb
+                            .store((db * 1000.0) as i64, Ordering::Relaxed);
+                        last_reduction = Instant::now();
+                    }
+                    queue.push(
+                        &a.interleaved_f32,
+                        a.channels as usize,
+                        a.sample_rate,
+                        &counters,
+                    );
+                    Counters::add(&counters.audio_frames, 1);
+                    let video = shared.video_delay_us.load(Ordering::Relaxed);
+                    queue.apply(audio::align(audio::audio_delay_us(&queue), video));
+                    counters
+                        .av_offset_us
+                        .store(audio::audio_delay_us(&queue) - video, Ordering::Relaxed);
+                }
+                None => {}
+            }
+        }
+        counters.ndi_connected.store(false, Ordering::Relaxed);
+    }
+}
+
+/// The video thread: open the configured output, present each newest frame, reopen on an output
+/// change or a failure.
+pub fn run_video(
+    config: watch::Receiver<Config>,
+    shared: Arc<Shared>,
+    counters: Arc<Counters>,
+    running: Arc<AtomicBool>,
+) {
+    let mut warned: Option<String> = None;
+    while running.load(Ordering::Relaxed) {
+        let want: OutputSettings = config.borrow().output.clone();
+        let mut out = match KmsOutput::open(&want) {
+            Ok(o) => o,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if warned.as_deref() != Some(msg.as_str()) {
+                    tracing::warn!("video: {msg}; retrying every {RETRY:?}");
+                    warned = Some(msg);
+                }
+                std::thread::sleep(RETRY);
+                continue;
+            }
+        };
+        warned = None;
+        while running.load(Ordering::Relaxed) && config.borrow().output == want {
+            let Some((frame, at)) = shared.take(Duration::from_millis(200)) else {
+                continue;
+            };
+            let pic = Picture {
+                data: &frame.data,
+                width: frame.width as usize,
+                height: frame.height as usize,
+                stride: frame.stride as usize,
+            };
+            match out.present(pic) {
+                Ok(true) => {
+                    Counters::add(&counters.video_presented, 1);
+                    shared.note_delay(at.elapsed());
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!("video: {}: {e:#}; reopening", out.label);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "pipeline_tests.rs"]
+mod tests;

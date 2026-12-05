@@ -52,8 +52,8 @@ impl Default for Config {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VideoSettings {
-    /// An NDI source name (substring match), or `None` = av-ndi's cambox preview resolver (the
-    /// fleet default, camera-box #1362).
+    /// An NDI source's exact name (a pin: never a substring, never another), or `None` = the
+    /// fleet default through av-ndi's preview resolver (camera-box #1362/#1431).
     #[serde(default)]
     pub ndi_source: Option<String>,
 }

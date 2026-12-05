@@ -1,0 +1,286 @@
+//! The sound on an ALSA device (vstack#51). The pure parts are tested: the channel map, the bounded
+//! queue between the NDI input and the device, and the alignment decision that keeps the sound
+//! with the picture. `run_output` is the glue over cpal (the crate and version dstack's dlisten
+//! uses): the device is a pin by its ALSA PCM name, a missing one plays nothing, never another.
+
+use crate::config::{AudioSettings, AudioSource, Config};
+use crate::counters::Counters;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, SizedSample};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::watch;
+
+/// The queue holds at most this much sound; more means the device stopped taking it.
+pub const QUEUE_MAX_SECS: u32 = 1;
+/// The sound may sit this far from the picture before it is moved back (lip-sync stays inside
+/// ±20 ms).
+pub const ALIGN_TOLERANCE_US: i64 = 20_000;
+/// How often a missing device or a failed stream is retried.
+pub const RETRY: Duration = Duration::from_secs(2);
+
+/// Map `src` (interleaved, `src_ch` per frame) onto `dst_ch` device channels, appending to `out`:
+/// the first channels one to one, a mono source on the first two, the rest silent.
+pub fn map_channels(src: &[f32], src_ch: usize, dst_ch: usize, out: &mut VecDeque<f32>) {
+    if src_ch == 0 || dst_ch == 0 {
+        return;
+    }
+    for frame in src.chunks_exact(src_ch) {
+        for d in 0..dst_ch {
+            out.push_back(if d < src_ch {
+                frame[d]
+            } else if src_ch == 1 && d == 1 {
+                frame[0]
+            } else {
+                0.0
+            });
+        }
+    }
+}
+
+/// How to move the sound so it plays with the picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Keep,
+    /// The sound is late by this much: drop it from the queue.
+    Drop(Duration),
+    /// The sound is early by this much: put silence before it.
+    Pad(Duration),
+}
+
+/// `audio_delay_us` (queued + the device's own delay) against `video_delay_us` (a frame's
+/// arrival to its flip): within the tolerance keep, else move by the whole difference.
+pub fn align(audio_delay_us: i64, video_delay_us: i64) -> Align {
+    let diff = audio_delay_us - video_delay_us;
+    if diff > ALIGN_TOLERANCE_US {
+        Align::Drop(Duration::from_micros(diff as u64))
+    } else if diff < -ALIGN_TOLERANCE_US {
+        Align::Pad(Duration::from_micros((-diff) as u64))
+    } else {
+        Align::Keep
+    }
+}
+
+/// The sound between the NDI input and the device: interleaved samples at the device's channel
+/// count and the source's rate, and what the device reports about its own delay.
+#[derive(Debug, Default)]
+pub struct Queue {
+    samples: Mutex<VecDeque<f32>>,
+    /// The device's channel count (0 = no device yet).
+    pub channels: AtomicU16,
+    /// The source's sample rate (0 = no sound yet).
+    pub rate: AtomicU32,
+    /// The device's delay from a callback to playback (µs).
+    pub device_delay_us: AtomicI64,
+    /// The device is taking sound; underruns count only then.
+    pub playing: AtomicBool,
+}
+
+impl Queue {
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<f32>> {
+        self.samples.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The queued sound's length.
+    pub fn queued(&self) -> Duration {
+        let ch = self.channels.load(Ordering::Relaxed) as u64;
+        let rate = self.rate.load(Ordering::Relaxed) as u64;
+        if ch == 0 || rate == 0 {
+            return Duration::ZERO;
+        }
+        Duration::from_micros(self.lock().len() as u64 / ch * 1_000_000 / rate)
+    }
+
+    /// Append one source frame (`src_ch` channels at `rate`). A rate change empties the queue
+    /// (the device stream is rebuilt for it). Past [`QUEUE_MAX_SECS`] the oldest sound goes and
+    /// counts as an overrun. Without a device (0 channels) only the rate is noted, so the output
+    /// can open at it. Returns the frames dropped.
+    pub fn push(&self, src: &[f32], src_ch: usize, rate: u32, counters: &Counters) -> usize {
+        let ch = self.channels.load(Ordering::Relaxed) as usize;
+        if self.rate.swap(rate, Ordering::Relaxed) != rate {
+            self.lock().clear();
+        }
+        if ch == 0 {
+            return 0;
+        }
+        let mut q = self.lock();
+        map_channels(src, src_ch, ch, &mut q);
+        let max = (rate * QUEUE_MAX_SECS) as usize * ch;
+        if q.len() > max {
+            let over = q.len() - max;
+            q.drain(..over);
+            Counters::add(&counters.audio_overruns, 1);
+            return over / ch;
+        }
+        0
+    }
+
+    /// Move the queued sound by `a`.
+    pub fn apply(&self, a: Align) {
+        let ch = self.channels.load(Ordering::Relaxed) as usize;
+        let rate = self.rate.load(Ordering::Relaxed) as u64;
+        let samples = |d: Duration| (d.as_micros() as u64 * rate / 1_000_000) as usize * ch;
+        let mut q = self.lock();
+        match a {
+            Align::Keep => {}
+            Align::Drop(d) => {
+                let n = samples(d).min(q.len());
+                q.drain(..n);
+            }
+            Align::Pad(d) => {
+                for _ in 0..samples(d) {
+                    q.push_front(0.0);
+                }
+            }
+        }
+    }
+
+    /// Fill `out` from the queue; silence where it ran short. `true` = it ran short.
+    pub fn fill<T: SizedSample + FromSample<f32>>(&self, out: &mut [T]) -> bool {
+        let mut q = self.lock();
+        let mut short = false;
+        for o in out.iter_mut() {
+            *o = T::from_sample(q.pop_front().unwrap_or_else(|| {
+                short = true;
+                0.0
+            }));
+        }
+        short
+    }
+
+    pub fn clear(&self) {
+        self.lock().clear();
+    }
+}
+
+/// Run the sound output until `running` clears: open the configured device at the source's rate,
+/// rebuild on a config change, a rate change or a stream error, retry a missing device.
+pub fn run_output(
+    mut config: watch::Receiver<Config>,
+    queue: Arc<Queue>,
+    counters: Arc<Counters>,
+    running: Arc<AtomicBool>,
+) {
+    let mut warned: Option<String> = None;
+    while running.load(Ordering::Relaxed) {
+        let cfg = config.borrow_and_update().audio.clone();
+        let rate = queue.rate.load(Ordering::Relaxed);
+        if cfg.source == AudioSource::Off || rate == 0 {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        let failed = Arc::new(AtomicBool::new(false));
+        match open_stream(&cfg, rate, &queue, &counters, &failed) {
+            Ok(stream) => {
+                warned = None;
+                while running.load(Ordering::Relaxed)
+                    && !failed.load(Ordering::Relaxed)
+                    && !config.has_changed().unwrap_or(true)
+                    && queue.rate.load(Ordering::Relaxed) == rate
+                {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                queue.playing.store(false, Ordering::Relaxed);
+                queue.channels.store(0, Ordering::Relaxed);
+                drop(stream);
+                tracing::info!("audio: {} closed (config, rate or stream change)", cfg.pcm);
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if warned.as_deref() != Some(msg.as_str()) {
+                    tracing::warn!("audio: {}: {msg}; retrying every {RETRY:?}", cfg.pcm);
+                    warned = Some(msg);
+                }
+                std::thread::sleep(RETRY);
+            }
+        }
+    }
+}
+
+fn open_stream(
+    cfg: &AudioSettings,
+    rate: u32,
+    queue: &Arc<Queue>,
+    counters: &Arc<Counters>,
+    failed: &Arc<AtomicBool>,
+) -> anyhow::Result<cpal::Stream> {
+    let host = cpal::default_host();
+    let id: cpal::DeviceId = format!("alsa:{}", cfg.pcm)
+        .parse()
+        .map_err(|e| anyhow::anyhow!("device id: {e}"))?;
+    let device = host
+        .device_by_id(&id)
+        .ok_or_else(|| anyhow::anyhow!("no such ALSA playback device"))?;
+    let default = device
+        .default_output_config()
+        .map_err(|e| anyhow::anyhow!("reading its config: {e}"))?;
+    let channels = default.channels();
+    let frames = rate * cfg.latency_ms / 1000;
+    let config = cpal::StreamConfig {
+        channels,
+        sample_rate: rate,
+        buffer_size: cpal::BufferSize::Fixed(frames.max(64)),
+    };
+    queue.clear();
+    queue.channels.store(channels, Ordering::Relaxed);
+    let stream = match default.sample_format() {
+        cpal::SampleFormat::F32 => build::<f32>(&device, config, queue, counters, failed),
+        cpal::SampleFormat::I16 => build::<i16>(&device, config, queue, counters, failed),
+        cpal::SampleFormat::I32 => build::<i32>(&device, config, queue, counters, failed),
+        f => anyhow::bail!("sample format {f} not supported"),
+    }?;
+    stream
+        .play()
+        .map_err(|e| anyhow::anyhow!("starting the stream: {e}"))?;
+    tracing::info!(
+        "audio: playing on {} ({channels} ch, {rate} Hz, {} sample format, {} ms buffer)",
+        cfg.pcm,
+        default.sample_format(),
+        cfg.latency_ms
+    );
+    Ok(stream)
+}
+
+fn build<T: SizedSample + FromSample<f32>>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    queue: &Arc<Queue>,
+    counters: &Arc<Counters>,
+    failed: &Arc<AtomicBool>,
+) -> anyhow::Result<cpal::Stream> {
+    let (q, c, f) = (queue.clone(), counters.clone(), failed.clone());
+    device
+        .build_output_stream(
+            config,
+            move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
+                let ts = info.timestamp();
+                let delay = ts.playback.duration_since(ts.callback);
+                q.device_delay_us
+                    .store(delay.as_micros() as i64, Ordering::Relaxed);
+                let short = q.fill(out);
+                if short && q.playing.load(Ordering::Relaxed) {
+                    Counters::add(&c.audio_underruns, 1);
+                }
+                if !short {
+                    q.playing.store(true, Ordering::Relaxed);
+                }
+            },
+            move |e: cpal::Error| {
+                tracing::warn!("audio: stream error: {e}");
+                f.store(true, Ordering::Relaxed);
+            },
+            None,
+        )
+        .map_err(|e| anyhow::anyhow!("opening the stream: {e}"))
+}
+
+/// When the sound plays relative to the picture now (µs, + = late).
+pub fn audio_delay_us(queue: &Queue) -> i64 {
+    queue.queued().as_micros() as i64 + queue.device_delay_us.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+#[path = "audio_tests.rs"]
+mod tests;

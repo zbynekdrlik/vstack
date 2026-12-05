@@ -1,0 +1,109 @@
+use super::*;
+
+#[test]
+fn channels_map_one_to_one_mono_to_both_and_the_rest_silent() {
+    let mut out = VecDeque::new();
+    map_channels(&[1.0, 2.0, 3.0, 4.0], 2, 2, &mut out);
+    assert_eq!(out, [1.0, 2.0, 3.0, 4.0]);
+    out.clear();
+    map_channels(&[1.0, 2.0], 1, 3, &mut out);
+    assert_eq!(out, [1.0, 1.0, 0.0, 2.0, 2.0, 0.0]);
+    out.clear();
+    map_channels(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 3, 2, &mut out);
+    assert_eq!(out, [1.0, 2.0, 4.0, 5.0]);
+    out.clear();
+    map_channels(&[1.0, 2.0, 3.0, 4.0], 2, 4, &mut out);
+    assert_eq!(out, [1.0, 2.0, 0.0, 0.0, 3.0, 4.0, 0.0, 0.0]);
+    out.clear();
+    map_channels(&[1.0], 0, 2, &mut out);
+    map_channels(&[1.0], 1, 0, &mut out);
+    assert!(out.is_empty());
+}
+
+#[test]
+fn the_sound_moves_only_outside_the_tolerance() {
+    assert_eq!(align(60_000, 50_000), Align::Keep);
+    assert_eq!(align(70_000, 50_000), Align::Keep);
+    assert_eq!(align(30_000, 50_000), Align::Keep);
+    assert_eq!(
+        align(70_001, 50_000),
+        Align::Drop(Duration::from_micros(20_001))
+    );
+    assert_eq!(
+        align(29_999, 50_000),
+        Align::Pad(Duration::from_micros(20_001))
+    );
+}
+
+fn queue(channels: u16) -> Queue {
+    let q = Queue::default();
+    q.channels.store(channels, Ordering::Relaxed);
+    q
+}
+
+#[test]
+fn the_queue_measures_moves_and_fills() {
+    let c = Counters::default();
+    let q = queue(2);
+    // 480 stereo frames at 48 kHz = 10 ms.
+    let src: Vec<f32> = (0..960).map(|i| i as f32).collect();
+    assert_eq!(q.push(&src, 2, 48_000, &c), 0);
+    assert_eq!(q.queued(), Duration::from_millis(10));
+    q.apply(Align::Pad(Duration::from_millis(5)));
+    assert_eq!(q.queued(), Duration::from_millis(15));
+    q.apply(Align::Drop(Duration::from_millis(5)));
+    assert_eq!(q.queued(), Duration::from_millis(10));
+    q.apply(Align::Keep);
+    assert_eq!(q.queued(), Duration::from_millis(10));
+    // The padding went in front and came out first; the drop took it again.
+    let mut out = [0f32; 4];
+    assert!(!q.fill(&mut out));
+    assert_eq!(out, [0.0, 1.0, 2.0, 3.0]);
+    // Draining past the end fills silence and reports it.
+    let mut rest = vec![9f32; 960];
+    assert!(q.fill(&mut rest));
+    assert_eq!(rest[955], 959.0);
+    assert_eq!(rest[956..], [0.0; 4]);
+    let mut ints = [7i16; 2];
+    assert!(q.fill(&mut ints));
+    assert_eq!(ints, [0, 0]);
+    // A drop longer than the queue empties it.
+    q.push(&src, 2, 48_000, &c);
+    q.apply(Align::Drop(Duration::from_secs(1)));
+    assert_eq!(q.queued(), Duration::ZERO);
+}
+
+#[test]
+fn the_queue_is_bounded_and_a_rate_change_empties_it() {
+    let c = Counters::default();
+    let q = queue(1);
+    let second = vec![0.5f32; 48_000];
+    assert_eq!(q.push(&second, 1, 48_000, &c), 0);
+    assert_eq!(c.audio_overruns.load(Ordering::Relaxed), 0);
+    assert_eq!(q.push(&second[..480], 1, 48_000, &c), 480);
+    assert_eq!(c.audio_overruns.load(Ordering::Relaxed), 1);
+    assert_eq!(q.queued(), Duration::from_secs(1));
+    q.push(&second[..441], 1, 44_100, &c);
+    assert_eq!(q.queued(), Duration::from_millis(10));
+    assert_eq!(q.rate.load(Ordering::Relaxed), 44_100);
+}
+
+#[test]
+fn without_a_device_only_the_rate_is_noted() {
+    let c = Counters::default();
+    let q = queue(0);
+    assert_eq!(q.push(&[1.0; 96], 2, 48_000, &c), 0);
+    assert_eq!(q.rate.load(Ordering::Relaxed), 48_000);
+    assert_eq!(q.queued(), Duration::ZERO);
+    q.channels.store(2, Ordering::Relaxed);
+    assert_eq!(q.queued(), Duration::ZERO, "nothing was queued");
+}
+
+#[test]
+fn the_audio_delay_is_the_queue_plus_the_device() {
+    let c = Counters::default();
+    let q = queue(2);
+    q.push(&[0.0; 960], 2, 48_000, &c);
+    q.device_delay_us.store(25_000, Ordering::Relaxed);
+    assert_eq!(audio_delay_us(&q), 35_000);
+}
