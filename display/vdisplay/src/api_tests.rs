@@ -1,0 +1,121 @@
+use super::*;
+use axum::body::Body;
+use axum::http::Request;
+use http_body_util::BodyExt;
+use tower::ServiceExt;
+
+fn state(dir: &tempfile::TempDir) -> (AppState, watch::Receiver<Config>) {
+    let (tx, rx) = watch::channel(Config::default());
+    let s = AppState {
+        config: tx,
+        config_path: dir.path().join("vdisplay.json"),
+        counters: Arc::new(Counters::default()),
+        rates: Arc::new(Mutex::new(Rates::default())),
+    };
+    (s, rx)
+}
+
+async fn call(
+    s: &AppState,
+    method: &str,
+    uri: &str,
+    body: &str,
+) -> (StatusCode, serde_json::Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let res = router(s.clone()).oneshot(req).await.unwrap();
+    let code = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (code, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn the_status_carries_the_version_config_and_counters() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    Counters::add(&s.counters.video_presented, 7);
+    s.counters.ndi_connected.store(true, Ordering::Relaxed);
+    s.counters.av_offset_us.store(-1500, Ordering::Relaxed);
+    s.counters
+        .limiter_reduction_mdb
+        .store(-3250, Ordering::Relaxed);
+    s.rates.lock().unwrap().video_presented_fps = 50.0;
+    let (code, v) = call(&s, "GET", "/api/status", "").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["app"], "vdisplay");
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(v["config"]["output"]["mode"], "auto");
+    assert_eq!(v["ndi_connected"], true);
+    assert_eq!(v["totals"]["video_presented"], 7);
+    assert_eq!(v["rates"]["video_presented_fps"], 50.0);
+    assert_eq!(v["av_offset_ms"], -1.5);
+    assert_eq!(v["limiter_reduction_db"], -3.25);
+}
+
+#[tokio::test]
+async fn a_valid_config_is_saved_and_applied_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, mut rx) = state(&dir);
+    let mut cfg = Config::default();
+    cfg.output.mode = "1920x1080@50".into();
+    cfg.audio.gain_db = 24.0;
+    let (code, v) = call(&s, "PUT", "/api/config", &cfg.to_json()).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["output"]["mode"], "1920x1080@50");
+    assert!(rx.has_changed().unwrap(), "the pipelines are told");
+    assert_eq!(*rx.borrow_and_update(), cfg);
+    let saved = std::fs::read_to_string(dir.path().join("vdisplay.json")).unwrap();
+    assert_eq!(Config::from_json(&saved).unwrap(), cfg);
+    assert!(!dir.path().join("vdisplay.json.tmp").exists());
+    let (code, v) = call(&s, "GET", "/api/config", "").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["audio"]["gain_db"], 24.0);
+}
+
+#[tokio::test]
+async fn a_refused_config_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, rx) = state(&dir);
+    let (code, v) = call(
+        &s,
+        "PUT",
+        "/api/config",
+        r#"{"version": 1, "output": {"mode": "1920x1080"}}"#,
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert!(
+        v["error"].as_str().unwrap().starts_with("output.mode"),
+        "{v}"
+    );
+    assert!(!rx.has_changed().unwrap());
+    assert!(!dir.path().join("vdisplay.json").exists());
+}
+
+#[tokio::test]
+async fn a_config_that_cannot_be_saved_is_not_applied() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, rx) = state(&dir);
+    s.config_path = dir.path().join("missing-dir").join("vdisplay.json");
+    let (code, v) = call(&s, "PUT", "/api/config", &Config::default().to_json()).await;
+    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(v["error"].as_str().unwrap().contains("not saved"), "{v}");
+    assert!(!rx.has_changed().unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_rates_follow_the_counters() {
+    let counters = Arc::new(Counters::default());
+    let rates = Arc::new(Mutex::new(Rates::default()));
+    let task = tokio::spawn(run_rates(counters.clone(), rates.clone()));
+    tokio::task::yield_now().await;
+    Counters::add(&counters.video_presented, 50);
+    tokio::time::advance(STATUS_PERIOD).await;
+    tokio::task::yield_now().await;
+    let fps = rates.lock().unwrap().video_presented_fps;
+    assert!(fps > 0.0, "{fps}");
+    task.abort();
+}
