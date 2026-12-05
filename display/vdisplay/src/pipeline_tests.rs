@@ -237,3 +237,14 @@ fn without_a_presented_picture_the_sound_is_never_cut() {
     }
     assert_eq!(q.queued(), Duration::from_millis(100));
 }
+
+#[test]
+fn a_lost_picture_forgets_its_delay() {
+    let s = Shared::default();
+    s.note_delay(Duration::from_millis(30));
+    s.picture_lost();
+    assert_eq!(s.video_delay_us.load(Ordering::Relaxed), NO_DELAY);
+    // The next shown frame starts the measure afresh, not smoothed against the lost one.
+    s.note_delay(Duration::from_millis(50));
+    assert_eq!(s.video_delay_us.load(Ordering::Relaxed), 50_000);
+}

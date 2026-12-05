@@ -334,8 +334,9 @@ pub fn run_video(
                 Ok(true) => shared.presented(at, Instant::now(), &counters),
                 Ok(false) => {}
                 Err(e) => {
-                    tracing::warn!("video: {}: {e:#}; reopening", out.label);
+                    tracing::warn!("video: {}: {e:#}; reopening in {RETRY:?}", out.label);
                     shared.picture_lost();
+                    std::thread::sleep(RETRY);
                     break;
                 }
             }

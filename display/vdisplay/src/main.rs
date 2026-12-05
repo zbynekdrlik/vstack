@@ -47,6 +47,7 @@ async fn main() -> Result<()> {
         config_path: args.config,
         counters: Arc::new(Counters::default()),
         rates: Arc::new(Mutex::new(Rates::default())),
+        put_lock: Arc::default(),
     };
     let running = Arc::new(AtomicBool::new(true));
     let shared = Arc::new(Shared::default());
@@ -93,7 +94,14 @@ async fn main() -> Result<()> {
         .with_context(|| format!("binding {}", args.listen))?;
     axum::serve(listener, api::router(state))
         .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+            // systemd stops a unit with SIGTERM; a terminal with SIGINT.
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("installing the SIGTERM handler");
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
             tracing::info!("vdisplay: shutdown signal received");
         })
         .await?;

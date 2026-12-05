@@ -64,7 +64,8 @@ pub enum AudioSource {
     /// The sound of the NDI connection the picture comes from.
     #[default]
     Ndi,
-    /// A Dante channel through dstack's dlisten (a later step of vstack#51).
+    /// A Dante channel through dstack's dlisten: declared (camera-box #1574's schema), refused
+    /// until it is built (a later step of vstack#51) instead of playing silence.
     Dante,
     /// No sound.
     Off,
@@ -75,7 +76,7 @@ pub enum AudioSource {
 pub struct AudioSettings {
     #[serde(default)]
     pub source: AudioSource,
-    /// `<device>:<channel>` when `source` is `dante`.
+    /// `<device>:<channel>` for the Dante source (kept for camera-box #1574's schema).
     #[serde(default)]
     pub dante_channel: Option<String>,
     /// The ALSA playback device, by name. A pin: a missing device plays nothing, never another.
@@ -224,13 +225,10 @@ impl Config {
             return Err("video.ndi_source: empty (use null for the fleet default source)".into());
         }
         let a = &self.audio;
-        if a.source == AudioSource::Dante
-            && a.dante_channel
-                .as_deref()
-                .is_none_or(|c| c.trim().is_empty())
-        {
+        if a.source == AudioSource::Dante {
             return Err(
-                "audio.dante_channel: required when audio.source is dante (<device>:<channel>)"
+                "audio.source dante: not built yet (vstack#51: the Dante source through dstack's \
+                 dlisten comes later); use ndi or off"
                     .into(),
             );
         }

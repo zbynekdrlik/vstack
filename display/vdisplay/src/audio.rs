@@ -20,6 +20,8 @@ pub const QUEUE_MAX_MS: u32 = 1000;
 pub const ALIGN_TOLERANCE_US: i64 = 20_000;
 /// How often a missing device or a failed stream is retried.
 pub const RETRY: Duration = Duration::from_secs(2);
+/// A stream that fails sooner than this after opening is retried after [`RETRY`], not at once.
+pub const STABLE: Duration = Duration::from_secs(5);
 
 /// Map `src` (interleaved, `src_ch` per frame) onto `dst_ch` device channels, appending to `out`:
 /// the first channels one to one, a mono source on the first two, the rest silent.
@@ -105,8 +107,11 @@ impl Queue {
         if ch == 0 {
             return 0;
         }
+        // Map outside the lock: the device callback waits on it only for the copy.
+        let mut mapped = VecDeque::with_capacity(src.len() / src_ch.max(1) * ch);
+        map_channels(src, src_ch, ch, &mut mapped);
         let mut q = self.lock();
-        map_channels(src, src_ch, ch, &mut q);
+        q.extend(mapped);
         let max = Self::max_samples(rate, ch);
         if q.len() > max {
             let over = q.len() - max;
@@ -181,7 +186,7 @@ pub fn run_output(
 ) {
     let mut warned: Option<String> = None;
     while running.load(Ordering::Relaxed) {
-        let cfg = config.borrow_and_update().audio.clone();
+        let cfg = config.borrow().audio.clone();
         let rate = queue.rate.load(Ordering::Relaxed);
         if cfg.source == AudioSource::Off || rate == 0 {
             std::thread::sleep(Duration::from_millis(200));
@@ -190,10 +195,11 @@ pub fn run_output(
         let failed = Arc::new(AtomicBool::new(false));
         match open_stream(&cfg, rate, &queue, &counters, &failed) {
             Ok(stream) => {
-                warned = None;
+                let opened = std::time::Instant::now();
+                // Only the sound's own settings reopen it: a picture-only change keeps it playing.
                 while running.load(Ordering::Relaxed)
                     && !failed.load(Ordering::Relaxed)
-                    && !config.has_changed().unwrap_or(true)
+                    && config.borrow_and_update().audio == cfg
                     && queue.rate.load(Ordering::Relaxed) == rate
                 {
                     std::thread::sleep(Duration::from_millis(100));
@@ -202,6 +208,12 @@ pub fn run_output(
                 queue.channels.store(0, Ordering::Relaxed);
                 drop(stream);
                 tracing::info!("audio: {} closed (config, rate or stream change)", cfg.pcm);
+                if failed.load(Ordering::Relaxed) && opened.elapsed() < STABLE {
+                    // A stream that dies right after opening is retried like a failed open.
+                    std::thread::sleep(RETRY);
+                } else {
+                    warned = None;
+                }
             }
             Err(e) => {
                 let msg = format!("{e:#}");

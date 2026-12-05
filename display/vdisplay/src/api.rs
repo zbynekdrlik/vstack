@@ -27,6 +27,8 @@ pub struct AppState {
     pub config_path: PathBuf,
     pub counters: Arc<Counters>,
     pub rates: Arc<Mutex<Rates>>,
+    /// One PUT at a time: the saved file and the live config are always the same one.
+    pub put_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -90,6 +92,7 @@ async fn put_config(State(s): State<AppState>, body: String) -> Response {
         Ok(c) => c,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
+    let _one_at_a_time = s.put_lock.lock().await;
     if let Err(e) = save(&s.config_path, &cfg).await {
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -104,12 +107,16 @@ async fn put_config(State(s): State<AppState>, body: String) -> Response {
     Json(cfg).into_response()
 }
 
-/// Write a config file atomically.
+/// Write a config file atomically: a temp file, flushed to disk, renamed over the old one.
 pub async fn save(path: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    tokio::fs::write(&tmp, cfg.to_json()).await?;
+    let mut f = tokio::fs::File::create(&tmp).await?;
+    f.write_all(cfg.to_json().as_bytes()).await?;
+    f.sync_all().await?;
+    drop(f);
     tokio::fs::rename(&tmp, path).await
 }
 

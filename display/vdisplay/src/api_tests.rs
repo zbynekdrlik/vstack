@@ -11,6 +11,7 @@ fn state(dir: &tempfile::TempDir) -> (AppState, watch::Receiver<Config>) {
         config_path: dir.path().join("vdisplay.json"),
         counters: Arc::new(Counters::default()),
         rates: Arc::new(Mutex::new(Rates::default())),
+        put_lock: Arc::default(),
     };
     (s, rx)
 }
@@ -141,4 +142,21 @@ async fn the_websocket_sends_the_status() {
     assert_eq!(v["app"], "vdisplay");
     assert_eq!(v["totals"]["video_presented"], 3);
     server.abort();
+}
+
+#[tokio::test]
+async fn concurrent_puts_leave_the_file_and_the_live_config_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, rx) = state(&dir);
+    let puts = (0..8).map(|i| {
+        let s = s.clone();
+        let mut cfg = Config::default();
+        cfg.audio.gain_db = i as f32;
+        tokio::spawn(async move { call(&s, "PUT", "/api/config", &cfg.to_json()).await })
+    });
+    for p in puts.collect::<Vec<_>>() {
+        assert_eq!(p.await.unwrap().0, StatusCode::OK);
+    }
+    let saved = std::fs::read_to_string(dir.path().join("vdisplay.json")).unwrap();
+    assert_eq!(Config::from_json(&saved).unwrap(), *rx.borrow());
 }

@@ -363,6 +363,8 @@ impl KmsOutput {
 
 impl Drop for KmsOutput {
     fn drop(&mut self) {
+        // Stop scanning out before the buffers go, so the screen never shows a freed buffer.
+        let _ = self.card.set_crtc(self.crtc, None, (0, 0), &[], None);
         for (db, fb) in self.buffers.drain(..) {
             let _ = self.card.destroy_framebuffer(fb);
             let _ = self.card.destroy_dumb_buffer(db);

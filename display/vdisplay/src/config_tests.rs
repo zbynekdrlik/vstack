@@ -25,13 +25,14 @@ fn a_full_config_round_trips() {
     let text = r#"{
         "version": 1,
         "video": {"ndi_source": "STRIH (program)"},
-        "audio": {"source": "dante", "dante_channel": "strih:1", "pcm": "hdmi:CARD=PCH,DEV=0",
+        "audio": {"source": "off", "dante_channel": "strih:1", "pcm": "hdmi:CARD=PCH,DEV=0",
                   "latency_ms": 80, "gain_db": 24.5, "limiter_ceiling_dbfs": null},
         "output": {"card": "/dev/dri/card1", "connector": "HDMI-A-1", "mode": "1920x1080@50"}
     }"#;
     let cfg = Config::from_json(text).unwrap();
     assert_eq!(cfg.video.ndi_source.as_deref(), Some("STRIH (program)"));
-    assert_eq!(cfg.audio.source, AudioSource::Dante);
+    assert_eq!(cfg.audio.source, AudioSource::Off);
+    assert_eq!(cfg.audio.dante_channel.as_deref(), Some("strih:1"));
     assert_eq!(cfg.audio.gain_db, 24.5);
     assert_eq!(cfg.audio.limiter_ceiling_dbfs, None);
     assert_eq!(cfg.output.mode, "1920x1080@50");
@@ -49,17 +50,14 @@ fn an_unknown_field_is_refused_not_ignored() {
 #[test]
 fn each_rule_names_its_field() {
     type Break = fn(&mut Config);
-    let cases: [(&str, Break); 13] = [
+    let cases: [(&str, Break); 12] = [
         ("version 2", |c| c.version = 2),
         ("video.ndi_source", |c| {
             c.video.ndi_source = Some("  ".into())
         }),
-        ("audio.dante_channel", |c| {
-            c.audio.source = AudioSource::Dante
-        }),
-        ("audio.dante_channel", |c| {
+        ("audio.source dante", |c| {
             c.audio.source = AudioSource::Dante;
-            c.audio.dante_channel = Some(" ".into())
+            c.audio.dante_channel = Some("strih:1".into())
         }),
         ("audio.pcm", |c| c.audio.pcm = " ".into()),
         ("audio.latency_ms 4", |c| c.audio.latency_ms = 4),
@@ -97,13 +95,9 @@ fn each_bound_itself_is_allowed() {
     cfg.audio.gain_db = GAIN_MAX_DB;
     cfg.audio.limiter_ceiling_dbfs = Some(CEILING_MAX_DBFS);
     cfg.validate().unwrap();
-    // Audio off needs no device; dante with a channel is fine.
+    // Audio off needs no device.
     cfg.audio.source = AudioSource::Off;
     cfg.audio.pcm = String::new();
-    cfg.validate().unwrap();
-    cfg.audio.source = AudioSource::Dante;
-    cfg.audio.pcm = "default".into();
-    cfg.audio.dante_channel = Some("strih:1".into());
     cfg.validate().unwrap();
 }
 
