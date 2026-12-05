@@ -1246,10 +1246,20 @@ pub struct ReceivedFrame {
 }
 
 /// 8K's width: its BGRA row (4 bytes a pixel) is the longest video stride a receiver reads. The
-/// width itself is not checked against it; the stride bounds the copy.
+/// width is bounded through the stride: a frame's row of pixels must fit in its stride.
 pub const MAX_VIDEO_WIDTH: usize = 8192;
 /// The tallest video frame a receiver reads (8K).
 pub const MAX_VIDEO_HEIGHT: usize = 4320;
+
+/// The bytes one pixel of a received FourCC takes in a row: 4 for BGRA/BGRX (what the receiver
+/// asks for), 2 for UYVY, 1 for any other, which bounds only a width of one byte a pixel.
+fn bytes_per_pixel(fourcc: u32) -> usize {
+    match fourcc {
+        NDILIBD_FOURCC_BGRA | NDILIBD_FOURCC_BGRX => 4,
+        NDILIBD_FOURCC_UYVY => 2,
+        _ => 1,
+    }
+}
 
 /// Audio frame received from an NDI source (vstack#49), copied out of the SDK's buffer and
 /// already freed.
@@ -1533,7 +1543,8 @@ impl NdiReceiver {
     }
 
     /// Copy a captured video frame out of the SDK's buffer and free it. `None` (the frame still
-    /// freed) when it carries no data, a width, stride or height that is not positive, or a stride
+    /// freed) when it carries no data, a width, stride or height that is not positive, a row of
+    /// pixels wider than the stride ([`bytes_per_pixel`]: a consumer indexes by the width), or a stride
     /// or height past the 8K limits ([`MAX_VIDEO_WIDTH`] BGRA row, [`MAX_VIDEO_HEIGHT`]): a corrupt
     /// header must never send the copy past the SDK's buffer.
     fn take_video(&self, video_frame: &NDIlib_video_frame_v2_recv_t) -> Option<ReceivedFrame> {
@@ -1543,7 +1554,12 @@ impl NdiReceiver {
             .zip(usize::try_from(video_frame.yres).ok())
             .filter(|&(stride, rows)| stride <= MAX_VIDEO_WIDTH * 4 && rows <= MAX_VIDEO_HEIGHT)
             .map_or(0, |(stride, rows)| stride * rows);
-        let readable = !video_frame.p_data.is_null() && data_size > 0 && video_frame.xres > 0;
+        let row_fits = usize::try_from(video_frame.xres).is_ok_and(|w| {
+            w > 0
+                && w * bytes_per_pixel(video_frame.fourcc)
+                    <= video_frame.line_stride_in_bytes as usize
+        });
+        let readable = !video_frame.p_data.is_null() && data_size > 0 && row_fits;
         let frame = readable.then(|| ReceivedFrame {
             width: video_frame.xres as u32,
             height: video_frame.yres as u32,
