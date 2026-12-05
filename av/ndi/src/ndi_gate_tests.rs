@@ -1336,11 +1336,12 @@ fn capture_frame_copies_video_frames_and_logs_the_first_five_then_every_hundredt
             assert!(r.capture_frame(40).unwrap().is_none());
         }
     });
-    // Calls 1-5 and call 100 log their frame type.
+    // Calls 1-5 and call 100 log their frame type; calls 2-5 were video (the negative-stride
+    // frame added the fourth).
     assert_eq!(events.of(tracing::Level::DEBUG, "NDI recv frame_type="), 6);
     assert_eq!(
         events.of(tracing::Level::DEBUG, "NDI recv frame_type=1 "),
-        3
+        4
     );
 }
 
@@ -1518,6 +1519,7 @@ fn an_unreadable_audio_frame_is_freed_warned_and_dropped() {
         ("no samples", fltp(2, 0, 16, planes())),
         ("no data", fltp(2, 4, 16, None)),
         ("a plane stride under the samples", fltp(2, 4, 15, planes())),
+        ("i32::MAX samples", fltp(2, i32::MAX, i32::MAX, planes())),
     ];
     for (what, script) in cases {
         let channels = script.channels;
