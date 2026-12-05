@@ -1304,6 +1304,23 @@ fn capture_frame_copies_video_frames_and_logs_the_first_five_then_every_hundredt
             }
         );
 
+        // A negative stride (a product the old i32 multiply turned into a huge length) gives
+        // nothing and reads nothing, and the frame is still freed.
+        with_fake(|f| {
+            f.capture = Some(CaptureScript {
+                line_stride: -16,
+                ..video(Some(vec![1; 32]), 2)
+            })
+        });
+        assert!(r.capture_frame(40).unwrap().is_none());
+        let calls = take_calls();
+        assert_eq!(calls[0], capture_call());
+        assert!(
+            matches!(calls[1], Call::RecvFree { recv: RECEIVER, .. }),
+            "{calls:?}"
+        );
+        assert_eq!(calls.len(), 2);
+
         // 5: a non-video frame type gives nothing.
         with_fake(|f| {
             f.capture = Some(CaptureScript {
