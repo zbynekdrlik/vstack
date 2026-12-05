@@ -221,3 +221,19 @@ fn a_new_rate_builds_a_new_processor() {
     path.on_audio(sound(44_100, vec![0.5; 96]), t, &q, &c, 0);
     assert_eq!(first(&q), 0.5);
 }
+
+#[test]
+fn without_a_presented_picture_the_sound_is_never_cut() {
+    // No frame reached the screen yet (no HDMI sink, KMS still retrying): nothing is measured,
+    // so the sound must play as it comes, never trimmed to a zero picture delay.
+    let shared = Shared::default();
+    let t = Instant::now();
+    let mut path = AudioPath::new(AudioSettings::default(), t);
+    let q = stereo_queue();
+    let c = Counters::default();
+    for _ in 0..10 {
+        let video = shared.video_delay_us.load(Ordering::Relaxed);
+        path.on_audio(sound(48_000, vec![0.0; 960]), t, &q, &c, video);
+    }
+    assert_eq!(q.queued(), Duration::from_millis(100));
+}
