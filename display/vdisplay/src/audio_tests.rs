@@ -83,9 +83,32 @@ fn the_queue_is_bounded_and_a_rate_change_empties_it() {
     assert_eq!(q.push(&second[..480], 1, 48_000, &c), 480);
     assert_eq!(c.audio_overruns.load(Ordering::Relaxed), 1);
     assert_eq!(q.queued(), Duration::from_secs(1));
+    // A new rate empties and closes the queue: the old-rate stream must not play it.
+    assert_eq!(q.push(&second[..441], 1, 44_100, &c), 0);
+    assert_eq!(q.rate.load(Ordering::Relaxed), 44_100);
+    assert_eq!(q.channels.load(Ordering::Relaxed), 0);
+    q.channels.store(1, Ordering::Relaxed);
+    assert_eq!(q.queued(), Duration::ZERO);
+    // Once the output reopens at the new rate, its frames queue.
     q.push(&second[..441], 1, 44_100, &c);
     assert_eq!(q.queued(), Duration::from_millis(10));
-    assert_eq!(q.rate.load(Ordering::Relaxed), 44_100);
+}
+
+#[test]
+fn the_queue_reserves_its_bound_and_a_margin() {
+    assert_eq!(Queue::margin(48_000, 2), 9_600);
+    let q = queue(2);
+    q.reserve_for(48_000, 2);
+    assert!(q.lock().capacity() >= 96_000 + 9_600);
+}
+
+#[test]
+fn padding_takes_its_room_under_the_final_lock() {
+    let c = Counters::default();
+    let q = queue(1);
+    q.push(&vec![0.0; 47_520], 1, 48_000, &c); // 990 ms
+    q.apply(Align::Pad(Duration::from_millis(500)));
+    assert_eq!(q.queued(), Duration::from_secs(1), "only the 10 ms of room");
 }
 
 #[test]

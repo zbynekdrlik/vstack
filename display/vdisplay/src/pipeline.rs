@@ -220,12 +220,24 @@ pub fn pick_source(
     }
 }
 
+/// How long a `strih.lan` lookup may hold up a connect (a slow resolver must not stall it).
+pub const DNS_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// `strih.lan`'s address, looked up on a helper thread and given up after [`DNS_TIMEOUT`].
 fn strih_ip() -> Option<IpAddr> {
-    (STRIH_DNS_NAME, 0)
-        .to_socket_addrs()
-        .ok()?
-        .map(|a| a.ip())
-        .next()
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("vdisplay-dns".into())
+        .spawn(move || {
+            let ip = (STRIH_DNS_NAME, 0)
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut a| a.next())
+                .map(|a| a.ip());
+            let _ = tx.send(ip);
+        })
+        .ok()?;
+    rx.recv_timeout(DNS_TIMEOUT).ok().flatten()
 }
 
 fn connect(configured: Option<&str>) -> anyhow::Result<NdiReceiver> {
@@ -369,6 +381,7 @@ pub fn run_video(
                 Ok(true) => shared.presented(at, Instant::now(), &counters),
                 Ok(false) => Counters::add(&counters.video_unreadable, 1),
                 Err(e) => {
+                    Counters::add(&counters.video_dropped, 1);
                     tracing::warn!("video: {}: {e:#}; reopening in {RETRY:?}", out.label);
                     std::thread::sleep(RETRY);
                     break;

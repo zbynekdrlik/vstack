@@ -105,8 +105,13 @@ impl Queue {
     /// can open at it. Returns the frames dropped.
     pub fn push(&self, src: &[f32], src_ch: usize, rate: u32, counters: &Counters) -> usize {
         let ch = self.channels.load(Ordering::Relaxed) as usize;
-        if self.rate.swap(rate, Ordering::Relaxed) != rate {
+        let old = self.rate.swap(rate, Ordering::Relaxed);
+        if old != rate && old != 0 {
+            // The open stream plays the old rate: close the queue until the output rebuilds it
+            // for the new one (a burst at the wrong rate would play pitch-shifted).
+            self.channels.store(0, Ordering::Relaxed);
             self.lock().clear();
+            return 0;
         }
         if ch == 0 {
             return 0;
@@ -131,6 +136,20 @@ impl Queue {
         0
     }
 
+    /// Give the queue all the room it can use at `rate` and `ch` channels (its bound plus one
+    /// frame's margin), so neither a push nor a pad ever reallocates under the lock.
+    pub fn reserve_for(&self, rate: u32, ch: usize) {
+        let mut q = self.lock();
+        let want = Self::max_samples(rate, ch) + Self::margin(rate, ch);
+        let more = want.saturating_sub(q.len());
+        q.reserve(more);
+    }
+
+    /// One NDI audio frame's worth of headroom past the bound: 100 ms.
+    pub fn margin(rate: u32, ch: usize) -> usize {
+        rate as usize / 10 * ch
+    }
+
     /// The most samples the queue holds at `rate` and `ch` channels.
     pub fn max_samples(rate: u32, ch: usize) -> usize {
         (rate as u64 * QUEUE_MAX_MS as u64 / 1000) as usize * ch
@@ -150,14 +169,16 @@ impl Queue {
             }
             Align::Pad(d) => {
                 let max = Self::max_samples(rate as u32, ch);
-                let n = samples(d).min(max.saturating_sub(q.len()));
+                let want = samples(d).min(max);
                 // Allocate the silence with the lock released, sized for the whole queue too, then
                 // one move under it with no reallocation: the device callback waits on this lock
-                // (a std Mutex on its real-time path, held only for copies).
+                // (a std Mutex on its real-time path, held only for copies). The room is taken
+                // under that same lock, so the bound holds whatever was pushed meanwhile.
                 drop(q);
-                let mut padded = VecDeque::with_capacity(n + max);
-                padded.resize(n, 0.0f32);
+                let mut padded =
+                    VecDeque::with_capacity(want + max + Self::margin(rate as u32, ch));
                 let mut q = self.lock();
+                padded.resize(want.min(max.saturating_sub(q.len())), 0.0f32);
                 padded.append(&mut q);
                 *q = padded;
             }
@@ -190,9 +211,11 @@ impl Queue {
     /// On a stream's first callback: put this (the callback's) thread at [`AUDIO_NICE`] and keep
     /// the result for the log. Later callbacks do nothing.
     pub fn raise_priority_once(&self) {
-        if !self.priority_set.swap(true, Ordering::Relaxed) {
+        // The result first, then the flag the output thread reads it by (one callback thread).
+        if !self.priority_set.load(Ordering::Acquire) {
             self.priority_result
                 .store(raise_priority(), Ordering::Relaxed);
+            self.priority_set.store(true, Ordering::Release);
         }
     }
 
@@ -229,7 +252,7 @@ pub fn run_output(
                     && !whole.reconfigures_sound(&config.borrow_and_update())
                     && queue.rate.load(Ordering::Relaxed) == rate
                 {
-                    if !priority_logged && queue.priority_set.load(Ordering::Relaxed) {
+                    if !priority_logged && queue.priority_set.load(Ordering::Acquire) {
                         priority_logged = true;
                         match queue.priority_result.load(Ordering::Relaxed) {
                             0 => tracing::info!("audio: callback thread at nice {AUDIO_NICE}"),
@@ -300,6 +323,7 @@ fn open_stream(
         .play()
         .map_err(|e| anyhow::anyhow!("starting the stream: {e}"))?;
     // Only a playing stream takes sound: a failed open leaves the queue closed (0 channels).
+    queue.reserve_for(rate, channels as usize);
     queue.channels.store(channels, Ordering::Relaxed);
     tracing::info!(
         "audio: playing on {} ({channels} ch, {rate} Hz, {} sample format, {} ms buffer)",

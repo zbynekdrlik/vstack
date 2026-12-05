@@ -10,7 +10,7 @@ pub struct Counters {
     pub video_received: AtomicU64,
     /// Frames that reached the screen: page flips completed, not frames received.
     pub video_presented: AtomicU64,
-    /// Frames replaced by a newer one before they were shown.
+    /// Frames never shown: replaced by a newer one first, or lost with a failed flip.
     pub video_dropped: AtomicU64,
     /// Frames that could not be drawn (shorter than their size claims): received = presented +
     /// dropped + unreadable (+ the one waiting).

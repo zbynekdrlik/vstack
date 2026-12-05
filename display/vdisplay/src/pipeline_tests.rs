@@ -222,12 +222,12 @@ fn a_new_rate_builds_a_new_processor() {
     let c = Counters::default();
     // A burst drives the 48 kHz limiter down ...
     path.on_audio(sound(48_000, vec![1.0; 96]), t, &q, &c, 0);
-    // ... a 44.1 kHz frame starts from a fresh one: a quiet sample passes untouched.
-    q.clear();
+    // ... a 44.1 kHz frame starts a fresh one (that frame closes the queue until the output
+    // reopens at the new rate, as run_output does) ...
     path.on_audio(sound(44_100, vec![0.5; 96]), t, &q, &c, 0);
-    assert_eq!(first(&q), 0.5);
-    // The same rate again keeps the processor (still at unity from the quiet frame).
-    q.clear();
+    assert_eq!(q.channels.load(Ordering::Relaxed), 0);
+    q.channels.store(2, Ordering::Relaxed);
+    // ... so a quiet sample passes untouched: the 48 kHz one would still hold ~-1 dB.
     path.on_audio(sound(44_100, vec![0.5; 96]), t, &q, &c, 0);
     assert_eq!(first(&q), 0.5);
 }
