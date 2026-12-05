@@ -1700,8 +1700,8 @@ fn an_unreadable_audio_frame_is_freed_warned_and_dropped() {
     }
 }
 
-/// A frame's width must fit its stride (4 bytes a pixel for BGRA/BGRX, 2 for UYVY, 1 for any other
-/// FourCC): a consumer indexes the data by the width.
+/// A frame's width must fit its stride (4 bytes a pixel for BGRA/BGRX, 2 for UYVY), and any other
+/// FourCC gives no frame: a consumer indexes the data by the width.
 #[test]
 fn a_width_wider_than_its_stride_gives_no_frame() {
     for (what, fourcc, xres, readable) in [
@@ -1710,18 +1710,7 @@ fn a_width_wider_than_its_stride_gives_no_frame() {
         ("BGRX past the stride", NDILIBD_FOURCC_BGRX, 5, false),
         ("UYVY at the stride", NDILIBD_FOURCC_UYVY, 8, true),
         ("UYVY past the stride", NDILIBD_FOURCC_UYVY, 9, false),
-        (
-            "another FourCC at the stride",
-            u32::from_le_bytes(*b"NV12"),
-            16,
-            true,
-        ),
-        (
-            "another FourCC past the stride",
-            u32::from_le_bytes(*b"NV12"),
-            17,
-            false,
-        ),
+        ("another FourCC", u32::from_le_bytes(*b"NV12"), 1, false),
         (
             "a width near i32::MAX",
             NDILIBD_FOURCC_BGRA,
