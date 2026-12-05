@@ -148,9 +148,11 @@ fn first(q: &Queue) -> f32 {
 #[test]
 fn ndi_sound_is_gained_queued_counted_and_aligned() {
     let t = Instant::now();
-    let mut cfg = AudioSettings::default();
-    cfg.gain_db = 20.0;
-    cfg.limiter_ceiling_dbfs = None;
+    let mut cfg = AudioSettings {
+        gain_db: 20.0,
+        limiter_ceiling_dbfs: None,
+        ..Default::default()
+    };
     let mut path = AudioPath::new(cfg.clone(), t);
     let q = stereo_queue();
     let c = Counters::default();
