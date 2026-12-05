@@ -1577,25 +1577,35 @@ impl Drop for NdiReceiver {
 pub const MAX_AUDIO_CHANNELS: usize = 512;
 /// The most samples per channel a received audio frame may claim: one second at 192 kHz.
 pub const MAX_AUDIO_SAMPLES: usize = 192_000;
-/// The most bytes of padding a received audio plane may carry past its samples.
+/// The most bytes of padding a received audio plane may carry past its samples: a longer stride
+/// is a corrupt header, and following it would read past the SDK's buffer.
 pub const MAX_AUDIO_PLANE_PADDING: usize = 4096;
+/// The most samples (channels x samples per channel) one received audio frame may hold: 32
+/// channels of 2 s at 48 kHz, 12 MB interleaved.
+pub const MAX_AUDIO_FRAME_SAMPLES: usize = 32 * 96_000;
 
 /// Interleave a captured planar-float (`FLTp`) audio frame (vstack#49). `None` (the caller WARNs) for
-/// a frame this receiver cannot read: another FourCC, no channels or samples, more of either than
-/// [`MAX_AUDIO_CHANNELS`] / [`MAX_AUDIO_SAMPLES`] (a corrupt header: reading it would run past the
-/// SDK's buffer), no data, or a plane stride shorter than its samples (the planes would overlap).
+/// a frame this receiver cannot read: another FourCC, no sample rate, no channels or samples, more
+/// than [`MAX_AUDIO_CHANNELS`] / [`MAX_AUDIO_SAMPLES`] / [`MAX_AUDIO_FRAME_SAMPLES`], no data, a
+/// plane stride shorter than its samples (the planes would overlap) or longer than they are plus
+/// [`MAX_AUDIO_PLANE_PADDING`]. Every limit is checked before anything is allocated or read: a
+/// corrupt header must never send a read past the SDK's buffer. The checks run in order, so
+/// `channels * samples` cannot overflow.
 fn interleave_fltp(frame: &NDIlib_audio_frame_v3_t) -> Option<ReceivedAudio> {
     let channels = usize::try_from(frame.no_channels).unwrap_or(0);
     let samples = usize::try_from(frame.no_samples).unwrap_or(0);
     let stride = usize::try_from(frame.channel_stride_in_bytes).unwrap_or(0);
     let plane_bytes = samples.saturating_mul(4);
     if frame.fourcc != NDILIB_FOURCC_AUDIO_FLTP
+        || frame.sample_rate <= 0
         || channels == 0
         || channels > MAX_AUDIO_CHANNELS
         || samples == 0
         || samples > MAX_AUDIO_SAMPLES
         || frame.p_data.is_null()
+        || channels * samples > MAX_AUDIO_FRAME_SAMPLES
         || stride < plane_bytes
+        || stride > plane_bytes + MAX_AUDIO_PLANE_PADDING
     {
         return None;
     }
@@ -1609,7 +1619,7 @@ fn interleave_fltp(frame: &NDIlib_audio_frame_v3_t) -> Option<ReceivedAudio> {
         }
     }
     Some(ReceivedAudio {
-        sample_rate: u32::try_from(frame.sample_rate).unwrap_or(0),
+        sample_rate: frame.sample_rate as u32,
         channels: channels as u32,
         samples_per_channel: samples as u32,
         timecode_100ns: frame.timecode,
