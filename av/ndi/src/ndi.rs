@@ -191,11 +191,29 @@ pub struct NDIlib_video_frame_v2_recv_t {
     pub timestamp: i64,
 }
 
+/// `NDIlib_audio_frame_v3_t` (Processing.NDI.structs.h, NDI 5/6). `channel_stride_in_bytes`
+/// shares a union with `data_size_in_bytes`; for the planar float `FLTp` the receiver gets, it is
+/// the byte distance between two channel planes.
+#[repr(C)]
+pub struct NDIlib_audio_frame_v3_t {
+    pub sample_rate: c_int,
+    pub no_channels: c_int,
+    pub no_samples: c_int,
+    pub timecode: i64,
+    pub fourcc: u32,
+    pub p_data: *mut u8,
+    pub channel_stride_in_bytes: c_int,
+    pub p_metadata: *const c_char,
+    pub timestamp: i64,
+}
+
+/// `NDIlib_FourCC_audio_type_FLTP`: planar 32-bit float, the only audio FourCC a v3 receiver gets.
+const NDILIB_FOURCC_AUDIO_FLTP: u32 = u32::from_le_bytes(*b"FLTp");
+
 // Frame types returned by recv_capture
 #[allow(dead_code)]
 const NDILIB_FRAME_TYPE_NONE: c_int = 0;
 const NDILIB_FRAME_TYPE_VIDEO: c_int = 1;
-#[allow(dead_code)]
 const NDILIB_FRAME_TYPE_AUDIO: c_int = 2;
 #[allow(dead_code)]
 const NDILIB_FRAME_TYPE_METADATA: c_int = 3;
@@ -245,8 +263,8 @@ type NDIlib_recv_destroy_fn = unsafe extern "C" fn(*mut c_void);
 type NDIlib_recv_capture_v3_fn = unsafe extern "C" fn(
     *mut c_void,
     *mut NDIlib_video_frame_v2_recv_t,
-    *mut c_void, // audio frame (null)
-    *mut c_void, // metadata frame (null)
+    *mut NDIlib_audio_frame_v3_t, // null = this receiver takes no audio
+    *mut c_void,                  // metadata frame (null)
     u32,
 ) -> c_int;
 #[allow(non_camel_case_types)]
@@ -262,6 +280,9 @@ type NDIlib_recv_send_metadata_fn =
 #[allow(non_camel_case_types)]
 type NDIlib_recv_free_video_v2_fn =
     unsafe extern "C" fn(*mut c_void, *const NDIlib_video_frame_v2_recv_t);
+#[allow(non_camel_case_types)]
+type NDIlib_recv_free_audio_v3_fn =
+    unsafe extern "C" fn(*mut c_void, *const NDIlib_audio_frame_v3_t);
 
 /// NDI library wrapper with dynamic loading
 struct NdiLib {
@@ -282,6 +303,7 @@ struct NdiLib {
     recv_destroy: NDIlib_recv_destroy_fn,
     recv_capture_v3: NDIlib_recv_capture_v3_fn,
     recv_free_video_v2: NDIlib_recv_free_video_v2_fn,
+    recv_free_audio_v3: NDIlib_recv_free_audio_v3_fn,
     recv_send_metadata: NDIlib_recv_send_metadata_fn,
 }
 
@@ -392,6 +414,9 @@ impl NdiLib {
             let recv_free_video_v2: NDIlib_recv_free_video_v2_fn = *library
                 .get::<NDIlib_recv_free_video_v2_fn>(b"NDIlib_recv_free_video_v2")
                 .context("NDIlib_recv_free_video_v2 not found")?;
+            let recv_free_audio_v3: NDIlib_recv_free_audio_v3_fn = *library
+                .get::<NDIlib_recv_free_audio_v3_fn>(b"NDIlib_recv_free_audio_v3")
+                .context("NDIlib_recv_free_audio_v3 not found")?;
             let recv_send_metadata: NDIlib_recv_send_metadata_fn = *library
                 .get::<NDIlib_recv_send_metadata_fn>(b"NDIlib_recv_send_metadata")
                 .context("NDIlib_recv_send_metadata not found")?;
@@ -418,6 +443,7 @@ impl NdiLib {
                 recv_destroy,
                 recv_capture_v3,
                 recv_free_video_v2,
+                recv_free_audio_v3,
                 recv_send_metadata,
             })
         }
@@ -1201,6 +1227,7 @@ impl Drop for NdiSender {
 // ============================================================================
 
 /// Video frame received from NDI source
+#[derive(Debug, PartialEq)]
 pub struct ReceivedFrame {
     pub width: u32,
     pub height: u32,
@@ -1218,7 +1245,33 @@ pub struct ReceivedFrame {
     pub timecode_100ns: i64,
 }
 
-/// NDI receiver wrapper - receives video from an NDI source
+/// Audio frame received from an NDI source (vstack#49), copied out of the SDK's buffer and
+/// already freed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReceivedAudio {
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub samples_per_channel: u32,
+    /// The NDI frame `timecode` (100ns since the Unix epoch), as the emitting node stamped it.
+    /// Same meaning as [`ReceivedFrame::timecode_100ns`].
+    pub timecode_100ns: i64,
+    /// The SDK's `timestamp` (100ns): the moment the sending side submitted the frame, generated
+    /// by the SDK, or `NDIlib_recv_timestamp_undefined` when unavailable.
+    pub timestamp_100ns: i64,
+    /// `samples_per_channel x channels` samples, channel-interleaved: sample `i` of channel `c`
+    /// sits at `i * channels + c`. The SDK delivers planar `FLTp`; this is the one copy.
+    pub interleaved_f32: Vec<f32>,
+}
+
+/// What [`NdiReceiver::capture`] got.
+#[derive(Debug, PartialEq)]
+pub enum Received {
+    Video(ReceivedFrame),
+    Audio(ReceivedAudio),
+}
+
+/// NDI receiver wrapper - receives video (and, through [`NdiReceiver::capture`], audio) from an
+/// NDI source
 pub struct NdiReceiver {
     lib: Arc<NdiLib>,
     receiver: *mut c_void,
@@ -1417,13 +1470,47 @@ impl NdiReceiver {
         if frame_type != NDILIB_FRAME_TYPE_VIDEO {
             return Ok(None);
         }
+        Ok(self.take_video(&video_frame))
+    }
 
+    /// Capture the next video OR audio frame (blocking with timeout, vstack#49). `None` when
+    /// nothing arrived within the timeout, on a metadata or status frame, or on a frame this
+    /// receiver cannot read (logged). Both kinds are copied out and freed inside the call. A
+    /// video-only consumer keeps [`Self::capture_frame`]: it asks the SDK for no audio at all.
+    pub fn capture(&mut self, timeout_ms: u32) -> Result<Option<Received>> {
+        let mut video_frame: NDIlib_video_frame_v2_recv_t = unsafe { std::mem::zeroed() };
+        let mut audio_frame: NDIlib_audio_frame_v3_t = unsafe { std::mem::zeroed() };
+
+        let frame_type = unsafe {
+            (self.lib.recv_capture_v3)(
+                self.receiver,
+                &mut video_frame,
+                &mut audio_frame,
+                ptr::null_mut(), // no metadata
+                timeout_ms,
+            )
+        };
+
+        Ok(match frame_type {
+            NDILIB_FRAME_TYPE_VIDEO => self.take_video(&video_frame).map(Received::Video),
+            NDILIB_FRAME_TYPE_AUDIO => {
+                let audio = interleave_fltp(&audio_frame);
+                unsafe { (self.lib.recv_free_audio_v3)(self.receiver, &audio_frame) };
+                audio.map(Received::Audio)
+            }
+            _ => None,
+        })
+    }
+
+    /// Copy a captured video frame out of the SDK's buffer and free it. `None` when it carries
+    /// no data.
+    fn take_video(&self, video_frame: &NDIlib_video_frame_v2_recv_t) -> Option<ReceivedFrame> {
         // Copy frame data (receiver may reuse buffer)
         let data_size = (video_frame.line_stride_in_bytes * video_frame.yres) as usize;
         let data = if !video_frame.p_data.is_null() && data_size > 0 {
             unsafe { std::slice::from_raw_parts(video_frame.p_data, data_size).to_vec() }
         } else {
-            return Ok(None);
+            return None;
         };
 
         let frame = ReceivedFrame {
@@ -1439,10 +1526,10 @@ impl NdiReceiver {
 
         // Free the NDI frame
         unsafe {
-            (self.lib.recv_free_video_v2)(self.receiver, &video_frame);
+            (self.lib.recv_free_video_v2)(self.receiver, video_frame);
         }
 
-        Ok(Some(frame))
+        Some(frame)
     }
 
     /// The exact name of the NDI source this receiver connected to.
@@ -1459,6 +1546,50 @@ impl Drop for NdiReceiver {
             }
         }
     }
+}
+
+/// Interleave a captured planar-float (`FLTp`) audio frame (vstack#49). `None`, with a WARN, for
+/// a frame this receiver cannot read: another FourCC, no channels or samples, no data, or a plane
+/// stride shorter than its samples (reading it would run past the SDK's buffer).
+fn interleave_fltp(frame: &NDIlib_audio_frame_v3_t) -> Option<ReceivedAudio> {
+    let channels = usize::try_from(frame.no_channels).unwrap_or(0);
+    let samples = usize::try_from(frame.no_samples).unwrap_or(0);
+    let stride = usize::try_from(frame.channel_stride_in_bytes).unwrap_or(0);
+    let plane_bytes = samples * 4;
+    if frame.fourcc != NDILIB_FOURCC_AUDIO_FLTP
+        || channels == 0
+        || samples == 0
+        || frame.p_data.is_null()
+        || stride < plane_bytes
+    {
+        tracing::warn!(
+            fourcc = frame.fourcc,
+            channels = frame.no_channels,
+            samples = frame.no_samples,
+            stride = frame.channel_stride_in_bytes,
+            data_null = frame.p_data.is_null(),
+            "NDI audio frame dropped: not readable planar float"
+        );
+        return None;
+    }
+    // The planes lie `stride` apart; the last one needs only its own samples.
+    let total = stride * (channels - 1) + plane_bytes;
+    let bytes = unsafe { std::slice::from_raw_parts(frame.p_data, total) };
+    let mut interleaved = vec![0f32; channels * samples];
+    for c in 0..channels {
+        let plane = &bytes[c * stride..c * stride + plane_bytes];
+        for (i, sample) in plane.as_chunks::<4>().0.iter().enumerate() {
+            interleaved[i * channels + c] = f32::from_ne_bytes(*sample);
+        }
+    }
+    Some(ReceivedAudio {
+        sample_rate: u32::try_from(frame.sample_rate).unwrap_or(0),
+        channels: channels as u32,
+        samples_per_channel: samples as u32,
+        timecode_100ns: frame.timecode,
+        timestamp_100ns: frame.timestamp,
+        interleaved_f32: interleaved,
+    })
 }
 
 // ============================================================================

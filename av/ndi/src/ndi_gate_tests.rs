@@ -73,6 +73,11 @@ enum Call {
         xres: c_int,
         data: usize,
     },
+    RecvFreeAudio {
+        recv: usize,
+        channels: c_int,
+        data: usize,
+    },
     RecvMetadata {
         recv: usize,
         length: c_int,
@@ -90,6 +95,21 @@ struct CaptureScript {
     fourcc: u32,
     line_stride: c_int,
     timecode: i64,
+    /// `None` leaves `p_data` null.
+    data: Option<Vec<u8>>,
+}
+
+/// What the stand-in `recv_capture_v3` hands back as an audio frame. The planes are laid out
+/// `stride` bytes apart in one buffer.
+#[derive(Clone)]
+struct AudioScript {
+    sample_rate: c_int,
+    channels: c_int,
+    samples: c_int,
+    fourcc: u32,
+    stride: c_int,
+    timecode: i64,
+    timestamp: i64,
     /// `None` leaves `p_data` null.
     data: Option<Vec<u8>>,
 }
@@ -112,6 +132,9 @@ struct Fake {
     recv_result: usize,
     capture: Option<CaptureScript>,
     capture_buffer: Vec<u8>,
+    /// When set, `recv_capture_v3` returns this audio frame (it needs a non-null audio pointer).
+    audio: Option<AudioScript>,
+    audio_buffer: Vec<u8>,
 }
 
 thread_local! {
@@ -253,7 +276,7 @@ unsafe extern "C" fn fake_recv_destroy(recv: *mut c_void) {
 unsafe extern "C" fn fake_recv_capture(
     recv: *mut c_void,
     video: *mut NDIlib_video_frame_v2_recv_t,
-    audio: *mut c_void,
+    audio: *mut NDIlib_audio_frame_v3_t,
     metadata: *mut c_void,
     timeout_ms: u32,
 ) -> c_int {
@@ -264,6 +287,26 @@ unsafe extern "C" fn fake_recv_capture(
         metadata_null: metadata.is_null(),
     });
     with_fake(|fake| {
+        if let Some(a) = fake.audio.clone() {
+            assert!(!audio.is_null(), "an audio frame needs an audio pointer");
+            let p_data = match a.data {
+                Some(bytes) => {
+                    fake.audio_buffer = bytes;
+                    fake.audio_buffer.as_mut_ptr()
+                }
+                None => ptr::null_mut(),
+            };
+            let f = unsafe { &mut *audio };
+            f.sample_rate = a.sample_rate;
+            f.no_channels = a.channels;
+            f.no_samples = a.samples;
+            f.fourcc = a.fourcc;
+            f.channel_stride_in_bytes = a.stride;
+            f.timecode = a.timecode;
+            f.timestamp = a.timestamp;
+            f.p_data = p_data;
+            return NDILIB_FRAME_TYPE_AUDIO;
+        }
         let Some(script) = fake.capture.clone() else {
             return NDILIB_FRAME_TYPE_NONE;
         };
@@ -291,6 +334,18 @@ unsafe extern "C" fn fake_recv_free(recv: *mut c_void, video: *const NDIlib_vide
         recv: recv as usize,
         xres: v.xres,
         data: v.p_data as usize,
+    });
+}
+
+unsafe extern "C" fn fake_recv_free_audio(
+    recv: *mut c_void,
+    audio: *const NDIlib_audio_frame_v3_t,
+) {
+    let a = unsafe { &*audio };
+    record(Call::RecvFreeAudio {
+        recv: recv as usize,
+        channels: a.no_channels,
+        data: a.p_data as usize,
     });
 }
 
@@ -325,6 +380,7 @@ fn fake_lib() -> NdiLib {
         recv_destroy: fake_recv_destroy,
         recv_capture_v3: fake_recv_capture,
         recv_free_video_v2: fake_recv_free,
+        recv_free_audio_v3: fake_recv_free_audio,
         recv_send_metadata: fake_recv_metadata,
     }
 }
@@ -1254,6 +1310,201 @@ fn capture_frame_copies_video_frames_and_logs_the_first_five_then_every_hundredt
         events.of(tracing::Level::DEBUG, "NDI recv frame_type=1 "),
         3
     );
+}
+
+fn capture_av_call() -> Call {
+    Call::RecvCapture {
+        recv: RECEIVER,
+        timeout_ms: 40,
+        audio_null: false,
+        metadata_null: true,
+    }
+}
+
+/// `channels` planes of `samples` floats, `stride` bytes apart (the gap filled with 0xEE): sample
+/// `i` of channel `c` is `c * 10 + i`, so the interleave order shows in the values.
+fn fltp_planes(channels: usize, samples: usize, stride: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for c in 0..channels {
+        let start = bytes.len();
+        for i in 0..samples {
+            bytes.extend_from_slice(&((c * 10 + i) as f32).to_ne_bytes());
+        }
+        if c + 1 < channels {
+            bytes.resize(start + stride, 0xEE);
+        }
+    }
+    bytes
+}
+
+fn fltp(channels: c_int, samples: c_int, stride: c_int, data: Option<Vec<u8>>) -> AudioScript {
+    AudioScript {
+        sample_rate: 48_000,
+        channels,
+        samples,
+        fourcc: NDILIB_FOURCC_AUDIO_FLTP,
+        stride,
+        timecode: 16_000_000_000_456,
+        timestamp: 16_000_000_000_789,
+        data,
+    }
+}
+
+/// The layout of `NDIlib_audio_frame_v3_t` and the FLTp code, per the NDI SDK header
+/// Processing.NDI.structs.h (DistroAV's lib/ndi copy): a wrong offset reads garbage from the SDK.
+#[test]
+fn the_audio_frame_matches_the_sdk_layout() {
+    use std::mem::{offset_of, size_of};
+    type F = NDIlib_audio_frame_v3_t;
+    assert_eq!(
+        [
+            offset_of!(F, sample_rate),
+            offset_of!(F, no_channels),
+            offset_of!(F, no_samples),
+            offset_of!(F, timecode),
+            offset_of!(F, fourcc),
+            offset_of!(F, p_data),
+            offset_of!(F, channel_stride_in_bytes),
+            offset_of!(F, p_metadata),
+            offset_of!(F, timestamp),
+        ],
+        [0, 4, 8, 16, 24, 32, 40, 48, 56]
+    );
+    assert_eq!(size_of::<F>(), 64);
+    // NDI_LIB_FOURCC('F', 'L', 'T', 'p')
+    assert_eq!(
+        NDILIB_FOURCC_AUDIO_FLTP,
+        b'F' as u32 | (b'L' as u32) << 8 | (b'T' as u32) << 16 | (b'p' as u32) << 24
+    );
+}
+
+#[test]
+fn capture_returns_video_and_interleaved_audio_and_frees_both() {
+    let mut r = fake_receiver(RECEIVER);
+
+    // Nothing arrived: the call still offers an audio frame.
+    assert_eq!(r.capture(40).unwrap(), None);
+    assert_eq!(take_calls(), [capture_av_call()]);
+
+    // A video frame comes back as `Received::Video`, copied and freed.
+    let bytes = pattern(32, 5, 1);
+    with_fake(|f| {
+        f.capture = Some(CaptureScript {
+            frame_type: NDILIB_FRAME_TYPE_VIDEO,
+            xres: 3,
+            yres: 2,
+            fourcc: NDILIBD_FOURCC_BGRA,
+            line_stride: 16,
+            timecode: 16_000_000_000_123,
+            data: Some(bytes.clone()),
+        })
+    });
+    let Some(Received::Video(frame)) = r.capture(40).unwrap() else {
+        panic!("a video frame");
+    };
+    assert_eq!(frame.data, bytes);
+    assert_eq!(frame.timecode_100ns, 16_000_000_000_123);
+    let calls = take_calls();
+    assert_eq!(calls[0], capture_av_call());
+    assert!(
+        matches!(calls[1], Call::RecvFree { recv: RECEIVER, xres: 3, data } if data != 0),
+        "{calls:?}"
+    );
+    assert_eq!(calls.len(), 2);
+
+    // 3 channels of 4 samples, the planes 20 bytes apart (4 bytes of padding): interleaved per
+    // sample, the padding never read, then freed.
+    with_fake(|f| f.audio = Some(fltp(3, 4, 20, Some(fltp_planes(3, 4, 20)))));
+    let Some(Received::Audio(audio)) = r.capture(40).unwrap() else {
+        panic!("an audio frame");
+    };
+    assert_eq!(
+        audio,
+        ReceivedAudio {
+            sample_rate: 48_000,
+            channels: 3,
+            samples_per_channel: 4,
+            timecode_100ns: 16_000_000_000_456,
+            timestamp_100ns: 16_000_000_000_789,
+            interleaved_f32: vec![
+                0.0, 10.0, 20.0, 1.0, 11.0, 21.0, 2.0, 12.0, 22.0, 3.0, 13.0, 23.0
+            ],
+        }
+    );
+    let calls = take_calls();
+    assert_eq!(calls[0], capture_av_call());
+    assert!(
+        matches!(calls[1], Call::RecvFreeAudio { recv: RECEIVER, channels: 3, data } if data != 0),
+        "{calls:?}"
+    );
+    assert_eq!(calls.len(), 2);
+
+    // Planes packed back to back (stride = the samples' bytes) and a single channel read too.
+    with_fake(|f| f.audio = Some(fltp(2, 3, 12, Some(fltp_planes(2, 3, 12)))));
+    let Some(Received::Audio(audio)) = r.capture(40).unwrap() else {
+        panic!("an audio frame");
+    };
+    assert_eq!(audio.interleaved_f32, [0.0, 10.0, 1.0, 11.0, 2.0, 12.0]);
+    with_fake(|f| f.audio = Some(fltp(1, 2, 8, Some(fltp_planes(1, 2, 8)))));
+    let Some(Received::Audio(audio)) = r.capture(40).unwrap() else {
+        panic!("an audio frame");
+    };
+    assert_eq!((audio.channels, audio.interleaved_f32), (1, vec![0.0, 1.0]));
+    take_calls();
+
+    // A metadata frame type gives nothing and frees nothing.
+    with_fake(|f| {
+        f.audio = None;
+        f.capture = Some(CaptureScript {
+            frame_type: NDILIB_FRAME_TYPE_METADATA,
+            xres: 3,
+            yres: 2,
+            fourcc: NDILIBD_FOURCC_BGRA,
+            line_stride: 16,
+            timecode: 0,
+            data: Some(vec![1; 32]),
+        })
+    });
+    assert_eq!(r.capture(40).unwrap(), None);
+    assert_eq!(take_calls(), [capture_av_call()]);
+}
+
+#[test]
+fn an_unreadable_audio_frame_is_freed_warned_and_dropped() {
+    let mut r = fake_receiver(RECEIVER);
+    let planes = || Some(fltp_planes(2, 4, 16));
+    let cases = [
+        (
+            "another FourCC",
+            AudioScript {
+                fourcc: u32::from_le_bytes(*b"S16 "),
+                ..fltp(2, 4, 16, planes())
+            },
+        ),
+        ("no channels", fltp(0, 4, 16, planes())),
+        ("negative channels", fltp(-1, 4, 16, planes())),
+        ("no samples", fltp(2, 0, 16, planes())),
+        ("no data", fltp(2, 4, 16, None)),
+        ("a plane stride under the samples", fltp(2, 4, 15, planes())),
+    ];
+    for (what, script) in cases {
+        let channels = script.channels;
+        with_fake(|f| f.audio = Some(script));
+        let (got, events) = capture_events(|| r.capture(40).unwrap());
+        assert_eq!(got, None, "{what}");
+        assert_eq!(
+            events.of(tracing::Level::WARN, "NDI audio frame dropped"),
+            1,
+            "{what}"
+        );
+        let calls = take_calls();
+        assert_eq!(calls[0], capture_av_call(), "{what}");
+        assert!(
+            matches!(calls[1], Call::RecvFreeAudio { recv: RECEIVER, channels: c, .. } if c == channels),
+            "{what}: {calls:?}"
+        );
+        assert_eq!(calls.len(), 2, "{what}");
+    }
 }
 
 fn source(name: Option<&str>, url: Option<&str>) -> (Option<CString>, Option<CString>) {
