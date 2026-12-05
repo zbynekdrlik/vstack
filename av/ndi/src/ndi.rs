@@ -1557,7 +1557,8 @@ impl NdiReceiver {
         let row_fits = usize::try_from(video_frame.xres)
             .ok()
             .zip(bytes_per_pixel(video_frame.fourcc))
-            .is_some_and(|(w, bpp)| w > 0 && w * bpp <= video_frame.line_stride_in_bytes as usize);
+            .zip(usize::try_from(video_frame.line_stride_in_bytes).ok())
+            .is_some_and(|((w, bpp), stride)| w > 0 && w * bpp <= stride);
         let readable = !video_frame.p_data.is_null() && data_size > 0 && row_fits;
         let frame = readable.then(|| ReceivedFrame {
             width: video_frame.xres as u32,
@@ -1594,8 +1595,8 @@ impl Drop for NdiReceiver {
     }
 }
 
-/// The most channels a received audio frame may claim. The boxes' sources send 2 to 64 (a Dante
-/// bus); more than this is a corrupt header, not a source.
+/// The most channels a received audio frame may claim: far past any real source; more is a corrupt
+/// header.
 pub const MAX_AUDIO_CHANNELS: usize = 512;
 /// The most samples per channel a received audio frame may claim: one second at 192 kHz.
 pub const MAX_AUDIO_SAMPLES: usize = 192_000;
@@ -1613,6 +1614,10 @@ pub const MAX_AUDIO_FRAME_SAMPLES: usize = 32 * 96_000;
 /// [`MAX_AUDIO_PLANE_PADDING`]. Every limit is checked before anything is allocated or read: a
 /// corrupt header must never send a read past the SDK's buffer. The checks run in order, so
 /// `channels * samples` cannot overflow.
+///
+/// The one thing taken on trust is the SDK's contract (Processing.NDI.structs.h: for planar audio
+/// `channel_stride_in_bytes` is "the stride in bytes for a single channel"): `p_data` holds
+/// `no_channels` planes that far apart. The last plane is read only up to its own samples.
 fn interleave_fltp(frame: &NDIlib_audio_frame_v3_t) -> Option<ReceivedAudio> {
     let channels = usize::try_from(frame.no_channels).unwrap_or(0);
     let samples = usize::try_from(frame.no_samples).unwrap_or(0);

@@ -1741,6 +1741,21 @@ fn a_width_wider_than_its_stride_gives_no_frame() {
     }
 }
 
+/// The limits' values, which the boundary tests only use relatively.
+#[test]
+fn the_frame_limits_are_8k_video_and_a_dante_sized_audio_frame() {
+    assert_eq!((MAX_VIDEO_STRIDE, MAX_VIDEO_HEIGHT), (32_768, 4_320));
+    assert_eq!(
+        (
+            MAX_AUDIO_CHANNELS,
+            MAX_AUDIO_SAMPLES,
+            MAX_AUDIO_FRAME_SAMPLES,
+            MAX_AUDIO_PLANE_PADDING
+        ),
+        (512, 192_000, 3_072_000, 4_096)
+    );
+}
+
 /// A video frame at each 8K limit is still read: the widest stride (one row) and the most rows
 /// (a 1-pixel width), so the test never holds a whole 141 MB frame.
 #[test]
