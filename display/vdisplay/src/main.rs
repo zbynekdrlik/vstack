@@ -127,6 +127,12 @@ async fn main() -> Result<()> {
         while !t.is_finished() && std::time::Instant::now() < grace {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        if t.is_finished() {
+            let name = t.thread().name().unwrap_or("?").to_string();
+            if t.join().is_err() {
+                tracing::error!("vdisplay: the {name} thread panicked");
+            }
+        }
     }
     Ok(())
 }

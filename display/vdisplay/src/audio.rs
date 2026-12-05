@@ -119,10 +119,21 @@ impl Queue {
         // Map outside the lock: the device callback waits on it only for the copy.
         let mut mapped = VecDeque::with_capacity(src.len() / src_ch.max(1) * ch);
         map_channels(src, src_ch, ch, &mut mapped);
+        self.commit(mapped, ch, rate, counters)
+    }
+
+    /// Queue `mapped` (interleaved for `ch` device channels at `rate`) unless the device was
+    /// reopened with another channel count since it was mapped: that interleave no longer fits.
+    /// Past the bound the oldest sound goes and counts as an overrun. Returns the frames dropped.
+    pub fn commit(
+        &self,
+        mapped: VecDeque<f32>,
+        ch: usize,
+        rate: u32,
+        counters: &Counters,
+    ) -> usize {
         let mut q = self.lock();
-        if self.channels.load(Ordering::Relaxed) as usize != ch {
-            // The device was reopened with another channel count meanwhile: this frame's
-            // interleave no longer fits, so it is not queued.
+        if ch == 0 || self.channels.load(Ordering::Relaxed) as usize != ch {
             return 0;
         }
         q.extend(mapped);
@@ -145,7 +156,8 @@ impl Queue {
         q.reserve(more);
     }
 
-    /// One NDI audio frame's worth of headroom past the bound: 100 ms.
+    /// Headroom past the bound for the frame that crosses it: 100 ms, several NDI audio frames
+    /// (typically 21-33 ms each).
     pub fn margin(rate: u32, ch: usize) -> usize {
         rate as usize / 10 * ch
     }
@@ -155,17 +167,20 @@ impl Queue {
         (rate as u64 * QUEUE_MAX_MS as u64 / 1000) as usize * ch
     }
 
-    /// Move the queued sound by `a`; padding never grows it past the queue's bound.
-    pub fn apply(&self, a: Align) {
+    /// Move the queued sound by `a`; padding never grows it past the queue's bound. `true` when
+    /// something moved (a drop finds only the queued sound: the device's own buffer stays).
+    pub fn apply(&self, a: Align) -> bool {
+        let mut q = self.lock();
+        // Read under the lock: the queue's interleave is the channel count it holds now.
         let ch = self.channels.load(Ordering::Relaxed) as usize;
         let rate = self.rate.load(Ordering::Relaxed) as u64;
         let samples = |d: Duration| (d.as_micros() as u64 * rate / 1_000_000) as usize * ch;
-        let mut q = self.lock();
         match a {
-            Align::Keep => {}
+            Align::Keep => false,
             Align::Drop(d) => {
                 let n = samples(d).min(q.len());
                 q.drain(..n);
+                n > 0
             }
             Align::Pad(d) => {
                 let max = Self::max_samples(rate as u32, ch);
@@ -178,9 +193,11 @@ impl Queue {
                 let mut padded =
                     VecDeque::with_capacity(want + max + Self::margin(rate as u32, ch));
                 let mut q = self.lock();
-                padded.resize(want.min(max.saturating_sub(q.len())), 0.0f32);
+                let n = want.min(max.saturating_sub(q.len()));
+                padded.resize(n, 0.0f32);
                 padded.append(&mut q);
                 *q = padded;
+                n > 0
             }
         }
     }
@@ -263,11 +280,12 @@ pub fn run_output(
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
+                // The stream first: no callback may run after its flags are cleared.
+                drop(stream);
                 queue.priority_set.store(false, Ordering::Relaxed);
                 queue.playing.store(false, Ordering::Relaxed);
                 queue.device_delay_us.store(0, Ordering::Relaxed);
                 queue.channels.store(0, Ordering::Relaxed);
-                drop(stream);
                 tracing::info!("audio: {} closed (config, rate or stream change)", cfg.pcm);
                 if failed.load(Ordering::Relaxed) && opened.elapsed() < STABLE {
                     // A stream that dies right after opening is retried like a failed open.

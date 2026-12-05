@@ -199,13 +199,11 @@ fn the_callback_thread_takes_the_normal_nice_level() {
     })
     .join()
     .unwrap();
-    // Unprivileged (CI, this account): EACCES and the level stays; privileged (a box): nice 0.
-    match r {
-        (0, nice) => assert_eq!(nice, AUDIO_NICE),
-        (e, nice) => {
-            assert_eq!(e, libc::EACCES as i64);
-            assert_eq!(nice, 19);
-        }
+    // Unprivileged (CI, this account): EACCES and the level stays; root (a box): nice 0.
+    if unsafe { libc::geteuid() } == 0 {
+        assert_eq!(r, (0, AUDIO_NICE));
+    } else {
+        assert_eq!(r, (libc::EACCES as i64, 19));
     }
 }
 
@@ -222,27 +220,39 @@ fn the_priority_is_set_once_per_stream() {
 
 #[test]
 fn a_frame_mapped_for_a_reopened_device_is_not_queued() {
-    // A push reads the channel count, maps, then queues: if the device reopened with another
-    // count in between, the mapped frame must not land in the new interleave. Simulated by a
-    // count that changes while the queue lock is held by the test.
+    // A push maps for the channel count it read, then commits under the lock: a device reopened
+    // with another count in between makes the commit refuse the frame.
     let c = Counters::default();
-    let q = std::sync::Arc::new(queue(2));
-    let guard = q.lock();
-    let q2 = q.clone();
-    let pushing = std::thread::spawn(move || {
-        let c = Counters::default();
-        q2.push(&[1.0; 960], 2, 48_000, &c)
-    });
-    std::thread::sleep(Duration::from_millis(50));
-    q.channels.store(6, Ordering::Relaxed);
-    drop(guard);
-    assert_eq!(pushing.join().unwrap(), 0);
+    let q = queue(6);
+    let mapped: VecDeque<f32> = vec![1.0; 960].into();
+    assert_eq!(q.commit(mapped.clone(), 2, 48_000, &c), 0);
     assert_eq!(q.queued(), Duration::ZERO);
-    // With the count unchanged the frame lands.
-    assert_eq!(q.push(&[1.0; 960], 2, 48_000, &c), 0);
     assert_eq!(
-        q.queued(),
-        Duration::from_millis(10),
-        "480 frames of 6 channels"
+        q.commit(mapped.clone(), 0, 48_000, &c),
+        0,
+        "no device when mapped"
+    );
+    q.channels.store(2, Ordering::Relaxed);
+    q.rate.store(48_000, Ordering::Relaxed);
+    assert_eq!(q.commit(mapped, 2, 48_000, &c), 0);
+    assert_eq!(q.queued(), Duration::from_millis(10));
+}
+
+#[test]
+fn a_move_reports_whether_anything_moved() {
+    let c = Counters::default();
+    let q = queue(2);
+    assert!(
+        !q.apply(Align::Drop(Duration::from_millis(5))),
+        "nothing queued to drop"
+    );
+    assert!(!q.apply(Align::Keep));
+    q.push(&[0.0; 960], 2, 48_000, &c);
+    assert!(q.apply(Align::Drop(Duration::from_millis(5))));
+    assert!(q.apply(Align::Pad(Duration::from_millis(5))));
+    q.push(&vec![0.0; 96_000], 2, 48_000, &c);
+    assert!(
+        !q.apply(Align::Pad(Duration::from_millis(5))),
+        "a full queue has no room"
     );
 }

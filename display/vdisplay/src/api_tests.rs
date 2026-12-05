@@ -229,12 +229,14 @@ async fn the_websocket_closes_at_shutdown() {
         .unwrap();
     running.store(false, Ordering::Relaxed);
     let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        // Status frames may still arrive first; the socket must then end with a Close frame,
+        // not a drop or an error.
         while let Some(Ok(m)) = ws.next().await {
             if m.is_close() {
                 return true;
             }
         }
-        true
+        false
     })
     .await;
     assert_eq!(ended, Ok(true), "the socket ends within a period");

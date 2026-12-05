@@ -182,6 +182,8 @@ pub struct KmsOutput {
     height: usize,
     /// What the log and the status name it by: `card path / connector / WxH@Hz`.
     pub label: String,
+    /// This process set the CRTC's mode (only then does Drop turn it off).
+    mode_set: bool,
 }
 
 impl KmsOutput {
@@ -285,6 +287,7 @@ impl KmsOutput {
             width: w.into(),
             height: h.into(),
             label,
+            mode_set: false,
         };
         for _ in 0..2 {
             let mut db = out
@@ -318,6 +321,7 @@ impl KmsOutput {
                 Some(mode),
             )
             .context("setting the mode (is another process the DRM master?)")?;
+        out.mode_set = true;
         tracing::info!("kms: output {} set", out.label);
         Ok(out)
     }
@@ -388,7 +392,9 @@ impl Drop for KmsOutput {
         // Stop scanning out before the buffers go. Should that fail, removing a framebuffer that a
         // CRTC still scans makes the kernel turn that CRTC off itself, so nothing shows a freed
         // buffer either way; a flip still pending completes or is dropped with the file.
-        let _ = self.card.set_crtc(self.crtc, None, (0, 0), &[], None);
+        if self.mode_set {
+            let _ = self.card.set_crtc(self.crtc, None, (0, 0), &[], None);
+        }
         for (db, fb) in self.buffers.drain(..) {
             let _ = self.card.destroy_framebuffer(fb);
             let _ = self.card.destroy_dumb_buffer(db);

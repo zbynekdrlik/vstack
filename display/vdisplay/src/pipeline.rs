@@ -120,8 +120,11 @@ impl AudioPath {
             _ => Some((late, 1)),
         };
         if matches!(self.streak, Some((_, n)) if n >= ALIGN_CONFIRM) {
-            queue.apply(a);
-            Counters::add(&counters.av_corrections, 1);
+            // Counted only when something moved: a late sound with nothing queued (the device's
+            // own buffer is the delay) cannot be pulled earlier, and av_offset_ms shows that.
+            if queue.apply(a) {
+                Counters::add(&counters.av_corrections, 1);
+            }
             self.streak = None;
         }
         counters.av_offset_us.store(
@@ -223,8 +226,15 @@ pub fn pick_source(
 /// How long a `strih.lan` lookup may hold up a connect (a slow resolver must not stall it).
 pub const DNS_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// `strih.lan`'s address, looked up on a helper thread and given up after [`DNS_TIMEOUT`].
+/// A lookup thread is still out (a hung resolver): no second one is started.
+static DNS_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// `strih.lan`'s address, looked up on a helper thread and given up after [`DNS_TIMEOUT`]. While
+/// an earlier lookup still hangs, none is started and the name rules apply alone.
 fn strih_ip() -> Option<IpAddr> {
+    if DNS_PENDING.swap(true, Ordering::AcqRel) {
+        return None;
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("vdisplay-dns".into())
@@ -234,8 +244,10 @@ fn strih_ip() -> Option<IpAddr> {
                 .ok()
                 .and_then(|mut a| a.next())
                 .map(|a| a.ip());
+            DNS_PENDING.store(false, Ordering::Release);
             let _ = tx.send(ip);
         })
+        .inspect_err(|_| DNS_PENDING.store(false, Ordering::Release))
         .ok()?;
     rx.recv_timeout(DNS_TIMEOUT).ok().flatten()
 }

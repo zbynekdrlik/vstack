@@ -5,6 +5,9 @@
 /// How fast the gain comes back after a peak: 100 ms to ~63 %.
 pub const RELEASE_MS: f32 = 100.0;
 
+/// The deepest reduction reported (dB).
+pub const REDUCTION_FLOOR_DB: f32 = -120.0;
+
 /// dB -> a linear factor.
 pub fn db_to_linear(db: f32) -> f32 {
     10f32.powf(db / 20.0)
@@ -66,7 +69,8 @@ impl Processor {
 
     /// The deepest gain reduction since the last call, in dB (0 = none, negative = reduced).
     pub fn take_reduction_db(&mut self) -> f32 {
-        let db = 20.0 * self.deepest.log10();
+        // An infinite sample drives the gain to 0 (-inf dB): report the floor instead.
+        let db = (20.0 * self.deepest.log10()).max(REDUCTION_FLOOR_DB);
         self.deepest = self.env;
         db
     }
@@ -78,6 +82,14 @@ mod tests {
 
     fn peak(s: &[f32]) -> f32 {
         s.iter().fold(0f32, |m, x| m.max(x.abs()))
+    }
+
+    #[test]
+    fn an_infinite_sample_reports_the_floor_not_minus_infinity() {
+        let mut p = Processor::new(0.0, Some(-1.0), 48_000);
+        let mut s = [f32::INFINITY, 0.0];
+        p.process(&mut s, 2);
+        assert_eq!(p.take_reduction_db(), REDUCTION_FLOOR_DB);
     }
 
     #[test]
