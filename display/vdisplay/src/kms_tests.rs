@@ -1,0 +1,216 @@
+use super::*;
+
+fn conn(name: &str, connected: bool) -> ConnectorView {
+    ConnectorView {
+        name: name.into(),
+        connected,
+    }
+}
+
+#[test]
+fn auto_takes_the_first_connected_connector_and_a_name_is_a_pin() {
+    let conns = [
+        conn("eDP-1", false),
+        conn("HDMI-A-1", true),
+        conn("HDMI-A-2", true),
+    ];
+    assert_eq!(pick_connector(&conns, "auto"), Some(1));
+    assert_eq!(pick_connector(&conns, "HDMI-A-2"), Some(2));
+    assert_eq!(pick_connector(&conns, "hdmi-a-2"), Some(2), "any case");
+    // A pinned connector is driven even when it reports no sink (an SDI converter may not).
+    assert_eq!(pick_connector(&conns, "eDP-1"), Some(0));
+    assert_eq!(pick_connector(&conns, "DP-1"), None, "never another");
+    assert_eq!(pick_connector(&[conn("HDMI-A-1", false)], "auto"), None);
+}
+
+fn mode(width: u32, height: u32, refresh_hz: u32, preferred: bool, interlaced: bool) -> ModeView {
+    ModeView {
+        width,
+        height,
+        refresh_hz,
+        preferred,
+        interlaced,
+    }
+}
+
+const P1080_50: OutputMode = OutputMode {
+    width: 1920,
+    height: 1080,
+    refresh_hz: 50,
+};
+
+#[test]
+fn auto_takes_the_preferred_progressive_mode() {
+    let modes = [
+        mode(1920, 1080, 60, true, true),
+        mode(1280, 720, 60, false, false),
+        mode(1920, 1080, 60, true, false),
+    ];
+    assert_eq!(pick_mode(&modes, None), Some(ModeChoice::Listed(2)));
+    // No preferred progressive: the first progressive; only interlaced: the first; none: none.
+    let modes = [
+        mode(1920, 1080, 60, true, true),
+        mode(1280, 720, 50, false, false),
+    ];
+    assert_eq!(pick_mode(&modes, None), Some(ModeChoice::Listed(1)));
+    assert_eq!(
+        pick_mode(&[mode(1920, 1080, 60, false, true)], None),
+        Some(ModeChoice::Listed(0))
+    );
+    assert_eq!(pick_mode(&[], None), None);
+}
+
+#[test]
+fn a_fixed_mode_is_listed_or_its_cea_timing() {
+    let modes = [
+        mode(1920, 1080, 50, false, true),
+        mode(1920, 1080, 60, true, false),
+        mode(1920, 1080, 50, false, false),
+    ];
+    assert_eq!(
+        pick_mode(&modes, Some(P1080_50)),
+        Some(ModeChoice::Listed(2))
+    );
+    // Not listed (only interlaced or another rate): the CEA timing.
+    assert_eq!(
+        pick_mode(&modes[..2], Some(P1080_50)),
+        Some(ModeChoice::Cea(P1080_50))
+    );
+    // Not listed and no CEA timing: nothing.
+    let odd = OutputMode {
+        width: 1600,
+        height: 900,
+        refresh_hz: 50,
+    };
+    assert_eq!(pick_mode(&modes, Some(odd)), None);
+}
+
+#[test]
+fn the_cea_timings_are_the_standard_ones() {
+    let t = |w, h, hz| {
+        cea_timing(OutputMode {
+            width: w,
+            height: h,
+            refresh_hz: hz,
+        })
+        .unwrap()
+    };
+    // clock / (htotal * vtotal) is the refresh rate.
+    for (w, h, hz) in [
+        (1920, 1080, 60),
+        (1920, 1080, 50),
+        (1920, 1080, 30),
+        (1920, 1080, 25),
+        (1920, 1080, 24),
+        (1280, 720, 60),
+        (1280, 720, 50),
+    ] {
+        let (clock, hh, vv) = t(w, h, hz);
+        let rate = clock as f64 * 1000.0 / (hh[3] as f64 * vv[3] as f64);
+        assert!((rate - hz as f64).abs() < 0.01, "{w}x{h}@{hz}: {rate}");
+        assert_eq!((hh[0] as u32, vv[0] as u32), (w, h));
+        assert!(hh[0] < hh[1] && hh[1] < hh[2] && hh[2] < hh[3]);
+        assert!(vv[0] < vv[1] && vv[1] < vv[2] && vv[2] < vv[3]);
+    }
+    assert_eq!(t(1920, 1080, 50).1, [1920, 2448, 2492, 2640]);
+    let m = cea_mode(P1080_50).unwrap();
+    assert_eq!(
+        (m.size(), m.vrefresh(), m.clock()),
+        ((1920, 1080), 50, 148_500)
+    );
+    assert_eq!(m.name().to_str().unwrap(), "1920x1080");
+    assert!(cea_mode(OutputMode {
+        width: 800,
+        height: 600,
+        refresh_hz: 60
+    })
+    .is_none());
+}
+
+/// A `w x h` BGRX picture whose pixel (x, y) is [x, y, 7, 0], rows padded to `stride`.
+fn picture(w: usize, h: usize, stride: usize) -> Vec<u8> {
+    let mut v = vec![0xEE; stride * h];
+    for y in 0..h {
+        for x in 0..w {
+            v[y * stride + x * 4..y * stride + x * 4 + 4]
+                .copy_from_slice(&[x as u8, y as u8, 7, 0]);
+        }
+    }
+    v
+}
+
+fn px(buf: &[u8], pitch: usize, x: usize, y: usize) -> [u8; 4] {
+    buf[y * pitch + x * 4..y * pitch + x * 4 + 4]
+        .try_into()
+        .unwrap()
+}
+
+#[test]
+fn a_same_size_picture_is_copied_row_by_row() {
+    let src = picture(3, 2, 16);
+    let mut dst = vec![0xAA; 20 * 2];
+    let pic = Picture {
+        data: &src,
+        width: 3,
+        height: 2,
+        stride: 16,
+    };
+    assert!(draw(pic, &mut dst, 3, 2, 20));
+    assert_eq!(px(&dst, 20, 2, 1), [2, 1, 7, 0]);
+    assert_eq!(px(&dst, 20, 0, 0), [0, 0, 7, 0]);
+    // The pitch padding is left alone, the source padding never copied.
+    assert_eq!(&dst[12..20], &[0xAA; 8]);
+}
+
+#[test]
+fn another_size_is_scaled_nearest_neighbour() {
+    // 4x2 up to 8x4: each source pixel covers 2x2.
+    let src = picture(4, 2, 16);
+    let mut dst = vec![0; 32 * 4];
+    let pic = Picture {
+        data: &src,
+        width: 4,
+        height: 2,
+        stride: 16,
+    };
+    assert!(draw(pic, &mut dst, 8, 4, 32));
+    assert_eq!(px(&dst, 32, 0, 0), [0, 0, 7, 0]);
+    assert_eq!(px(&dst, 32, 1, 1), [0, 0, 7, 0]);
+    assert_eq!(px(&dst, 32, 2, 1), [1, 0, 7, 0]);
+    assert_eq!(px(&dst, 32, 7, 3), [3, 1, 7, 0]);
+    // 4x2 down to 2x1: every second pixel of the first row.
+    let mut small = vec![0; 8];
+    assert!(draw(pic, &mut small, 2, 1, 8));
+    assert_eq!(small, [0, 0, 7, 0, 2, 0, 7, 0]);
+}
+
+#[test]
+fn a_picture_shorter_than_it_claims_draws_nothing() {
+    let src = picture(3, 2, 16);
+    let mut dst = vec![0xAA; 12 * 2];
+    fn ok(data: &[u8], width: usize, height: usize, stride: usize) -> Picture<'_> {
+        Picture {
+            data,
+            width,
+            height,
+            stride,
+        }
+    }
+    // The last row needs only its pixels, not its padding: 16 + 12 bytes is enough.
+    assert!(draw(ok(&src[..28], 3, 2, 16), &mut dst, 3, 2, 12));
+    assert!(!draw(ok(&src[..27], 3, 2, 16), &mut dst, 3, 2, 12));
+    assert!(
+        !draw(ok(&src, 5, 2, 16), &mut dst, 3, 2, 12),
+        "stride under a row"
+    );
+    assert!(!draw(ok(&src, 0, 2, 16), &mut dst, 3, 2, 12));
+    assert!(!draw(ok(&src, 3, 0, 16), &mut dst, 3, 2, 12));
+    assert!(
+        !draw(ok(&src, 3, 2, 16), &mut dst, 3, 2, 8),
+        "pitch under a row"
+    );
+    assert!(
+        !draw(ok(&src, 3, 2, 16), &mut dst[..23], 3, 2, 12),
+        "buffer too small"
+    );
+}

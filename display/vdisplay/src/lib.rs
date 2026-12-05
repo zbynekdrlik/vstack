@@ -5,4 +5,5 @@
 pub mod api;
 pub mod config;
 pub mod counters;
+pub mod kms;
 pub mod limiter;
