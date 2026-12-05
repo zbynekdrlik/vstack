@@ -12,6 +12,7 @@ fn state(dir: &tempfile::TempDir) -> (AppState, watch::Receiver<Config>) {
         counters: Arc::new(Counters::default()),
         rates: Arc::new(Mutex::new(Rates::default())),
         put_lock: Arc::default(),
+        config_error: Arc::default(),
     };
     (s, rx)
 }
@@ -159,4 +160,23 @@ async fn concurrent_puts_leave_the_file_and_the_live_config_the_same() {
     }
     let saved = std::fs::read_to_string(dir.path().join("vdisplay.json")).unwrap();
     assert_eq!(Config::from_json(&saved).unwrap(), *rx.borrow());
+}
+
+#[tokio::test]
+async fn a_refused_start_config_shows_in_the_status_until_a_valid_put() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    *s.config_error.lock().unwrap() = Some("vdisplay.json: version 2".into());
+    let (_, v) = call(&s, "GET", "/api/status", "").await;
+    assert_eq!(v["config_error"], "vdisplay.json: version 2");
+    let (code, _) = call(&s, "PUT", "/api/config", r#"{"version": 2}"#).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let (_, v) = call(&s, "GET", "/api/status", "").await;
+    assert_eq!(
+        v["config_error"], "vdisplay.json: version 2",
+        "a refused PUT keeps it"
+    );
+    call(&s, "PUT", "/api/config", &Config::default().to_json()).await;
+    let (_, v) = call(&s, "GET", "/api/status", "").await;
+    assert!(v["config_error"].is_null());
 }

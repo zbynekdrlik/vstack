@@ -257,7 +257,7 @@ impl KmsOutput {
                     m.height,
                     m.refresh_hz
                 );
-                cea_mode(m).expect("pick_mode returns Cea only for a known timing")
+                cea_mode(m).ok_or_else(|| anyhow!("no CEA timing for {m:?}"))?
             }
             None => bail!(
                 "{}: no usable mode for {want_mode:?} among {modes:?}",
@@ -272,38 +272,51 @@ impl KmsOutput {
             .next()
             .ok_or_else(|| anyhow!("{}: no CRTC can drive it", views[ci].name))?;
         let (w, h) = mode.size();
-        let mut buffers = Vec::new();
-        for _ in 0..2 {
-            let mut db = card
-                .create_dumb_buffer((w.into(), h.into()), DrmFourcc::Xrgb8888, 32)
-                .context("creating a dumb buffer")?;
-            card.map_dumb_buffer(&mut db)
-                .context("mapping a dumb buffer")?
-                .fill(0);
-            let fb = card
-                .add_framebuffer(&db, 24, 32)
-                .context("adding a framebuffer")?;
-            buffers.push((db, fb));
-        }
-        card.set_crtc(
-            crtc,
-            Some(buffers[0].1),
-            (0, 0),
-            &[conn.handle()],
-            Some(mode),
-        )
-        .context("setting the mode (is another process the DRM master?)")?;
         let label = format!("{path} {} {w}x{h}@{}", views[ci].name, mode.vrefresh());
-        tracing::info!("kms: output {label} set");
-        Ok(Self {
+        // Owned from here on: an error below drops it, and Drop frees whatever was made.
+        let mut out = Self {
             card,
             crtc,
-            buffers,
+            buffers: Vec::new(),
             back: 1,
             width: w.into(),
             height: h.into(),
             label,
-        })
+        };
+        for _ in 0..2 {
+            let mut db = out
+                .card
+                .create_dumb_buffer((w.into(), h.into()), DrmFourcc::Xrgb8888, 32)
+                .context("creating a dumb buffer")?;
+            let made = out
+                .card
+                .map_dumb_buffer(&mut db)
+                .map(|mut m| m.fill(0))
+                .context("mapping a dumb buffer")
+                .and_then(|()| {
+                    out.card
+                        .add_framebuffer(&db, 24, 32)
+                        .context("adding a framebuffer")
+                });
+            match made {
+                Ok(fb) => out.buffers.push((db, fb)),
+                Err(e) => {
+                    let _ = out.card.destroy_dumb_buffer(db);
+                    return Err(e);
+                }
+            }
+        }
+        out.card
+            .set_crtc(
+                crtc,
+                Some(out.buffers[0].1),
+                (0, 0),
+                &[conn.handle()],
+                Some(mode),
+            )
+            .context("setting the mode (is another process the DRM master?)")?;
+        tracing::info!("kms: output {} set", out.label);
+        Ok(out)
     }
 
     /// Draw `pic` into the back buffer, flip it in on the next vblank and wait for the flip.

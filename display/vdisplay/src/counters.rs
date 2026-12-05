@@ -16,6 +16,8 @@ pub struct Counters {
     pub audio_underruns: AtomicU64,
     /// Audio dropped because the output could not take it (its queue was full).
     pub audio_overruns: AtomicU64,
+    /// Times the sound was moved (dropped or padded) to play with the picture.
+    pub av_corrections: AtomicU64,
     /// When the sound plays relative to the picture with the same NDI timecode (µs, + = late).
     pub av_offset_us: AtomicI64,
     /// The limiter's deepest gain reduction over the last window (milli-dB, 0 or negative).
@@ -31,6 +33,7 @@ pub struct Totals {
     pub audio_frames: u64,
     pub audio_underruns: u64,
     pub audio_overruns: u64,
+    pub av_corrections: u64,
 }
 
 impl Counters {
@@ -43,6 +46,7 @@ impl Counters {
             audio_frames: r(&self.audio_frames),
             audio_underruns: r(&self.audio_underruns),
             audio_overruns: r(&self.audio_overruns),
+            av_corrections: r(&self.av_corrections),
         }
     }
 
@@ -91,6 +95,7 @@ mod tests {
         Counters::add(&c.audio_frames, 4);
         Counters::add(&c.audio_underruns, 5);
         Counters::add(&c.audio_overruns, 6);
+        Counters::add(&c.av_corrections, 7);
         assert_eq!(
             c.totals(),
             Totals {
@@ -100,6 +105,7 @@ mod tests {
                 audio_frames: 4,
                 audio_underruns: 5,
                 audio_overruns: 6,
+                av_corrections: 7,
             }
         );
     }
@@ -113,6 +119,7 @@ mod tests {
             audio_frames: 1000,
             audio_underruns: 0,
             audio_overruns: 0,
+            av_corrections: 0,
         };
         let now = Totals {
             video_received: 200,
@@ -121,6 +128,7 @@ mod tests {
             audio_frames: 1094,
             audio_underruns: 2,
             audio_overruns: 0,
+            av_corrections: 0,
         };
         let r = Rates::between(before, now, 2.0);
         assert_eq!(

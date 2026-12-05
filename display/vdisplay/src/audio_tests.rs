@@ -163,3 +163,25 @@ fn clear_empties_the_queue() {
     q.clear();
     assert_eq!(q.queued(), Duration::ZERO);
 }
+
+#[test]
+fn the_callback_thread_takes_the_normal_nice_level() {
+    // Run on a thread of its own at the unit's nice 19, as the service's threads are.
+    let r = std::thread::spawn(|| {
+        let tid = unsafe { libc::gettid() } as libc::id_t;
+        assert_eq!(unsafe { libc::setpriority(libc::PRIO_PROCESS, tid, 19) }, 0);
+        let r = raise_priority();
+        let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, tid) };
+        (r, nice)
+    })
+    .join()
+    .unwrap();
+    // Unprivileged (CI, this account): EACCES and the level stays; privileged (a box): nice 0.
+    match r {
+        (0, nice) => assert_eq!(nice, AUDIO_NICE),
+        (e, nice) => {
+            assert_eq!(e, libc::EACCES as i64);
+            assert_eq!(nice, 19);
+        }
+    }
+}

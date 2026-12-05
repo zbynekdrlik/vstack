@@ -14,7 +14,8 @@ ExecStart=/usr/local/bin/vdisplay --config /etc/vstack/vdisplay.json --listen 0.
 Restart=always
 RestartSec=2
 
-# Lowest priority, never realtime: a capture or a sender on the same box always wins.
+# Lowest priority, never realtime: a capture or a sender on the same box always wins. Only the
+# sound's callback thread takes nice 0 back (vdisplay::audio::AUDIO_NICE), so it never underruns.
 Nice=19
 CPUWeight=20
 
@@ -32,7 +33,6 @@ PrivateTmp=yes
 # writable (ProtectSystem=strict keeps all of /etc read-only). /dev for the DRM card and ALSA.
 ConfigurationDirectory=vstack
 ReadWritePaths=/etc/vstack /dev /run
-SupplementaryGroups=video audio
 
 [Install]
 WantedBy=multi-user.target

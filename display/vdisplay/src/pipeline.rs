@@ -29,6 +29,11 @@ pub const FIND_NAMED_SECS: u32 = 10;
 pub const FIND_DEFAULT_SECS: u32 = 30;
 /// The smoothing of the measured video delay (a new frame's weight).
 pub const DELAY_WEIGHT: f64 = 0.1;
+/// The sound moves only after this many audio frames in a row lay out of the tolerance on the
+/// same side (~0.2 s of 1024-sample frames): the queue's depth swings by a frame and the device
+/// buffer between callbacks, and moving the sound on that jitter would be audible.
+pub const ALIGN_CONFIRM: u32 = 10;
+
 /// How often the limiter's deepest reduction is published.
 pub const REDUCTION_PERIOD: Duration = Duration::from_secs(1);
 
@@ -43,6 +48,8 @@ pub struct AudioPath {
     cfg: AudioSettings,
     processor: Option<(u32, Processor)>,
     last_reduction: Instant,
+    /// The out-of-tolerance side seen on the last frames (`true` = late) and how many in a row.
+    streak: Option<(bool, u32)>,
 }
 
 impl AudioPath {
@@ -51,6 +58,7 @@ impl AudioPath {
             cfg,
             processor: None,
             last_reduction: now,
+            streak: None,
         }
     }
 
@@ -98,9 +106,21 @@ impl AudioPath {
         Counters::add(&counters.audio_frames, 1);
         if video_delay_us == NO_DELAY {
             // No picture on screen: nothing to align to, the sound plays as it comes.
+            self.streak = None;
             return;
         }
-        queue.apply(audio::align(audio::audio_delay_us(queue), video_delay_us));
+        let a = audio::align(audio::audio_delay_us(queue), video_delay_us);
+        let late = matches!(a, audio::Align::Drop(_));
+        self.streak = match (a, self.streak) {
+            (audio::Align::Keep, _) => None,
+            (_, Some((side, n))) if side == late => Some((side, n + 1)),
+            _ => Some((late, 1)),
+        };
+        if matches!(self.streak, Some((_, n)) if n >= ALIGN_CONFIRM) {
+            queue.apply(a);
+            Counters::add(&counters.av_corrections, 1);
+            self.streak = None;
+        }
         counters.av_offset_us.store(
             audio::audio_delay_us(queue) - video_delay_us,
             Ordering::Relaxed,
@@ -251,6 +271,9 @@ pub fn run_input(
         tracing::info!("input: connected to {}", rx.source_name());
         counters.ndi_connected.store(true, Ordering::Relaxed);
         let mut audio_path = AudioPath::new(cfg.audio.clone(), Instant::now());
+        // Only a change of the sound's own settings rebuilds its processor (a picture-only PUT
+        // must not reset the limiter mid-reduction).
+        let mut current_audio = cfg.audio.clone();
         let mut last_frame = Instant::now();
         while running.load(Ordering::Relaxed) {
             if config.has_changed().unwrap_or(true) {
@@ -259,7 +282,10 @@ pub fn run_input(
                     tracing::info!("input: source changed, reconnecting");
                     break;
                 }
-                audio_path.set_config(now.audio.clone());
+                if now.audio != current_audio {
+                    audio_path.set_config(now.audio.clone());
+                    current_audio = now.audio.clone();
+                }
             }
             if silent(last_frame, Instant::now()) {
                 tracing::warn!(

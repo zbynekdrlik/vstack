@@ -29,6 +29,9 @@ pub struct AppState {
     pub rates: Arc<Mutex<Rates>>,
     /// One PUT at a time: the saved file and the live config are always the same one.
     pub put_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Why the config file was refused at start (the service then runs on the defaults until a
+    /// valid config is PUT); `None` once one is.
+    pub config_error: Arc<Mutex<Option<String>>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -36,6 +39,7 @@ pub struct Status {
     pub app: &'static str,
     pub version: &'static str,
     pub config: Config,
+    pub config_error: Option<String>,
     pub ndi_connected: bool,
     pub totals: Totals,
     pub rates: Rates,
@@ -50,6 +54,11 @@ impl AppState {
             app: "vdisplay",
             version: env!("CARGO_PKG_VERSION"),
             config: self.config.borrow().clone(),
+            config_error: self
+                .config_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             ndi_connected: c.ndi_connected.load(Ordering::Relaxed),
             totals: c.totals(),
             rates: *self.rates.lock().unwrap_or_else(|e| e.into_inner()),
@@ -104,6 +113,7 @@ async fn put_config(State(s): State<AppState>, body: String) -> Response {
         s.config_path.display()
     );
     s.config.send_replace(cfg.clone());
+    *s.config_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
     Json(cfg).into_response()
 }
 
@@ -117,7 +127,13 @@ pub async fn save(path: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
     f.write_all(cfg.to_json().as_bytes()).await?;
     f.sync_all().await?;
     drop(f);
-    tokio::fs::rename(&tmp, path).await
+    tokio::fs::rename(&tmp, path).await?;
+    // The rename itself is durable only once its directory is.
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+    tokio::fs::File::open(dir.unwrap_or(std::path::Path::new(".")))
+        .await?
+        .sync_all()
+        .await
 }
 
 async fn ws(State(s): State<AppState>, up: WebSocketUpgrade) -> Response {

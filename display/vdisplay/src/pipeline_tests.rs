@@ -162,10 +162,17 @@ fn ndi_sound_is_gained_queued_counted_and_aligned() {
     assert_eq!(q.queued(), Duration::from_millis(10));
     assert_eq!(c.av_offset_us.load(Ordering::Relaxed), 0);
     assert!((first(&q) - 0.1).abs() < 1e-6, "+20 dB");
-    // A picture 50 ms late: the sound is padded to it.
+    // A picture 200 ms late: the sound is padded to it once ALIGN_CONFIRM frames in a row lay
+    // early (10 x 10 ms queued, still far under 200 ms), not on the first one.
     q.clear();
-    path.on_audio(sound(48_000, vec![0.01; 960]), t, &q, &c, 50_000);
-    assert_eq!(q.queued(), Duration::from_millis(50));
+    for n in 1..ALIGN_CONFIRM {
+        path.on_audio(sound(48_000, vec![0.01; 960]), t, &q, &c, 200_000);
+        assert_eq!(q.queued(), Duration::from_millis(10 * n as u64));
+    }
+    assert_eq!(c.av_corrections.load(Ordering::Relaxed), 0);
+    path.on_audio(sound(48_000, vec![0.01; 960]), t, &q, &c, 200_000);
+    assert_eq!(q.queued(), Duration::from_millis(200));
+    assert_eq!(c.av_corrections.load(Ordering::Relaxed), 1);
     assert_eq!(c.av_offset_us.load(Ordering::Relaxed), 0);
     // A new config takes effect on the next frame.
     q.clear();
@@ -179,7 +186,10 @@ fn ndi_sound_is_gained_queued_counted_and_aligned() {
     path.set_config(cfg);
     path.on_audio(sound(48_000, vec![0.01; 960]), t, &q, &c, 10_000);
     assert_eq!(q.queued(), Duration::ZERO);
-    assert_eq!(c.audio_frames.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        c.audio_frames.load(Ordering::Relaxed),
+        2 + ALIGN_CONFIRM as u64
+    );
 }
 
 #[test]
@@ -247,4 +257,49 @@ fn a_lost_picture_forgets_its_delay() {
     // The next shown frame starts the measure afresh, not smoothed against the lost one.
     s.note_delay(Duration::from_millis(50));
     assert_eq!(s.video_delay_us.load(Ordering::Relaxed), 50_000);
+}
+
+#[test]
+fn a_streak_on_one_side_moves_the_sound_and_jitter_does_not() {
+    let t = Instant::now();
+    let mut path = AudioPath::new(AudioSettings::default(), t);
+    let q = stereo_queue();
+    let c = Counters::default();
+    let frame = || sound(48_000, vec![0.0; 960]); // 10 ms each
+                                                  // Alternating early / in tolerance: the streak restarts, nothing moves.
+    for i in 0..40 {
+        q.clear();
+        let video = if i % 2 == 0 { 100_000 } else { 10_000 };
+        path.on_audio(frame(), t, &q, &c, video);
+    }
+    assert_eq!(c.av_corrections.load(Ordering::Relaxed), 0);
+    // Alternating early / late: a side change restarts the streak too.
+    for i in 0..40 {
+        q.clear();
+        if i % 2 == 0 {
+            path.on_audio(frame(), t, &q, &c, 100_000);
+        } else {
+            q.push(&vec![0.0; 9_600], 2, 48_000, &c);
+            path.on_audio(frame(), t, &q, &c, 10_000);
+        }
+    }
+    assert_eq!(c.av_corrections.load(Ordering::Relaxed), 0);
+    // Late on ALIGN_CONFIRM frames in a row: the sound is dropped back to the picture. (A frame
+    // with no picture first: the last loop left a streak of one.)
+    path.on_audio(frame(), t, &q, &c, NO_DELAY);
+    q.clear();
+    q.push(&vec![0.0; 96_000], 2, 48_000, &c); // 1 s queued
+    for _ in 0..ALIGN_CONFIRM {
+        path.on_audio(frame(), t, &q, &c, 10_000);
+    }
+    assert_eq!(c.av_corrections.load(Ordering::Relaxed), 1);
+    assert_eq!(q.queued(), Duration::from_millis(10));
+    // No picture: the streak is forgotten.
+    q.push(&vec![0.0; 96_000], 2, 48_000, &c);
+    for _ in 0..ALIGN_CONFIRM - 1 {
+        path.on_audio(frame(), t, &q, &c, 10_000);
+    }
+    path.on_audio(frame(), t, &q, &c, NO_DELAY);
+    path.on_audio(frame(), t, &q, &c, 10_000);
+    assert_eq!(c.av_corrections.load(Ordering::Relaxed), 1);
 }

@@ -78,6 +78,10 @@ pub struct Queue {
     pub device_delay_us: AtomicI64,
     /// The device is taking sound; underruns count only then.
     pub playing: AtomicBool,
+    /// The callback thread set its own priority (once per stream).
+    pub priority_set: AtomicBool,
+    /// That `setpriority` result: 0 = done, else the errno.
+    pub priority_result: AtomicI64,
 }
 
 impl Queue {
@@ -196,14 +200,25 @@ pub fn run_output(
         match open_stream(&cfg, rate, &queue, &counters, &failed) {
             Ok(stream) => {
                 let opened = std::time::Instant::now();
+                let mut priority_logged = false;
                 // Only the sound's own settings reopen it: a picture-only change keeps it playing.
                 while running.load(Ordering::Relaxed)
                     && !failed.load(Ordering::Relaxed)
                     && config.borrow_and_update().audio == cfg
                     && queue.rate.load(Ordering::Relaxed) == rate
                 {
+                    if !priority_logged && queue.priority_set.load(Ordering::Relaxed) {
+                        priority_logged = true;
+                        match queue.priority_result.load(Ordering::Relaxed) {
+                            0 => tracing::info!("audio: callback thread at nice {AUDIO_NICE}"),
+                            e => tracing::warn!(
+                                "audio: callback thread stays at the unit's nice (errno {e})"
+                            ),
+                        }
+                    }
                     std::thread::sleep(Duration::from_millis(100));
                 }
+                queue.priority_set.store(false, Ordering::Relaxed);
                 queue.playing.store(false, Ordering::Relaxed);
                 queue.channels.store(0, Ordering::Relaxed);
                 drop(stream);
@@ -252,7 +267,6 @@ fn open_stream(
         buffer_size: cpal::BufferSize::Fixed(frames),
     };
     queue.clear();
-    queue.channels.store(channels, Ordering::Relaxed);
     let stream = match default.sample_format() {
         cpal::SampleFormat::F32 => build::<f32>(&device, config, queue, counters, failed),
         cpal::SampleFormat::I16 => build::<i16>(&device, config, queue, counters, failed),
@@ -262,6 +276,8 @@ fn open_stream(
     stream
         .play()
         .map_err(|e| anyhow::anyhow!("starting the stream: {e}"))?;
+    // Only a playing stream takes sound: a failed open leaves the queue closed (0 channels).
+    queue.channels.store(channels, Ordering::Relaxed);
     tracing::info!(
         "audio: playing on {} ({channels} ch, {rate} Hz, {} sample format, {} ms buffer)",
         cfg.pcm,
@@ -283,6 +299,9 @@ fn build<T: SizedSample + FromSample<f32>>(
         .build_output_stream(
             config,
             move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
+                if !q.priority_set.swap(true, Ordering::Relaxed) {
+                    q.priority_result.store(raise_priority(), Ordering::Relaxed);
+                }
                 let ts = info.timestamp();
                 let delay = ts.playback.duration_since(ts.callback);
                 q.device_delay_us
@@ -297,6 +316,21 @@ fn build<T: SizedSample + FromSample<f32>>(
             None,
         )
         .map_err(|e| anyhow::anyhow!("opening the stream: {e}"))
+}
+
+/// The nice level of the sound's callback thread. The unit runs the service at Nice=19 so the
+/// picture never competes with a capture on the box; the sound's callback must not starve
+/// (an underrun is audible), so it takes the normal level back (the box grants the privilege).
+pub const AUDIO_NICE: i32 = 0;
+
+/// Set the calling thread's nice to [`AUDIO_NICE`]: 0 = done, else the errno.
+pub fn raise_priority() -> i64 {
+    let tid = unsafe { libc::gettid() } as libc::id_t;
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, tid, AUDIO_NICE) } == 0 {
+        0
+    } else {
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(-1) as i64
+    }
 }
 
 /// The device buffer for `latency_ms` at `rate`, at least 64 frames.

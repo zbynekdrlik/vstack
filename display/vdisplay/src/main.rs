@@ -34,7 +34,15 @@ async fn main() -> Result<()> {
         )
         .init();
     let args = Args::parse();
-    let config = Config::load(&args.config).map_err(|e| anyhow::anyhow!(e))?;
+    // A refused file does not stop the service: it runs on the defaults, the status names the
+    // error and a valid PUT replaces it (a crash loop would leave nothing to PUT to).
+    let (config, config_error) = match Config::load(&args.config) {
+        Ok(c) => (c, None),
+        Err(e) => {
+            tracing::error!("{e}; running on the defaults until a valid config is PUT");
+            (Config::default(), Some(e))
+        }
+    };
     tracing::info!(
         "vdisplay {} starting: config {}, API on {}",
         env!("CARGO_PKG_VERSION"),
@@ -48,6 +56,7 @@ async fn main() -> Result<()> {
         counters: Arc::new(Counters::default()),
         rates: Arc::new(Mutex::new(Rates::default())),
         put_lock: Arc::default(),
+        config_error: Arc::new(Mutex::new(config_error)),
     };
     let running = Arc::new(AtomicBool::new(true));
     let shared = Arc::new(Shared::default());
