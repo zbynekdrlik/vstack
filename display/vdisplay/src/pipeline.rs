@@ -5,11 +5,11 @@
 //! on vblank and measures each frame's arrival-to-screen delay, which the sound is aligned to.
 
 use crate::audio::{self, Queue};
-use crate::config::{AudioSource, Config, OutputSettings};
+use crate::config::{AudioSettings, AudioSource, Config, OutputSettings};
 use crate::counters::Counters;
 use crate::kms::{KmsOutput, Picture};
 use crate::limiter::Processor;
-use av_ndi::ndi::{NdiReceiver, Received, ReceivedFrame};
+use av_ndi::ndi::{NdiReceiver, Received, ReceivedAudio, ReceivedFrame};
 use av_ndi::preview_source::{
     pick_preview_source, resolve_followed_preview_source, DiscoveredSource, DEFAULT_PREVIEW_SOURCE,
     STRIH_DNS_NAME,
@@ -29,6 +29,79 @@ pub const FIND_NAMED_SECS: u32 = 10;
 pub const FIND_DEFAULT_SECS: u32 = 30;
 /// The smoothing of the measured video delay (a new frame's weight).
 pub const DELAY_WEIGHT: f64 = 0.1;
+/// How often the limiter's deepest reduction is published.
+pub const REDUCTION_PERIOD: Duration = Duration::from_secs(1);
+
+/// No frame since `last` for longer than [`SOURCE_SILENT`] at `now`.
+pub fn silent(last: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last) > SOURCE_SILENT
+}
+
+/// The sound's way from an NDI frame to the queue: gain and limiter (rebuilt for a new rate or
+/// config), the queue, the alignment to the picture, and the counters.
+pub struct AudioPath {
+    cfg: AudioSettings,
+    processor: Option<(u32, Processor)>,
+    last_reduction: Instant,
+}
+
+impl AudioPath {
+    pub fn new(cfg: AudioSettings, now: Instant) -> Self {
+        Self {
+            cfg,
+            processor: None,
+            last_reduction: now,
+        }
+    }
+
+    /// A new audio config: the next frame builds its processor from it.
+    pub fn set_config(&mut self, cfg: AudioSettings) {
+        self.cfg = cfg;
+        self.processor = None;
+    }
+
+    /// Take one NDI audio frame: nothing unless the sound's source is NDI.
+    pub fn on_audio(
+        &mut self,
+        mut a: ReceivedAudio,
+        now: Instant,
+        queue: &Queue,
+        counters: &Counters,
+        video_delay_us: i64,
+    ) {
+        if self.cfg.source != AudioSource::Ndi {
+            return;
+        }
+        let cfg = &self.cfg;
+        let p = match &mut self.processor {
+            Some((rate, p)) if *rate == a.sample_rate => p,
+            slot => {
+                let p = Processor::new(cfg.gain_db, cfg.limiter_ceiling_dbfs, a.sample_rate);
+                &mut slot.insert((a.sample_rate, p)).1
+            }
+        };
+        p.process(&mut a.interleaved_f32, a.channels as usize);
+        if now.saturating_duration_since(self.last_reduction) >= REDUCTION_PERIOD {
+            let db = p.take_reduction_db();
+            counters
+                .limiter_reduction_mdb
+                .store((db * 1000.0).round() as i64, Ordering::Relaxed);
+            self.last_reduction = now;
+        }
+        queue.push(
+            &a.interleaved_f32,
+            a.channels as usize,
+            a.sample_rate,
+            counters,
+        );
+        Counters::add(&counters.audio_frames, 1);
+        queue.apply(audio::align(audio::audio_delay_us(queue), video_delay_us));
+        counters.av_offset_us.store(
+            audio::audio_delay_us(queue) - video_delay_us,
+            Ordering::Relaxed,
+        );
+    }
+}
 
 /// The picture waiting for the screen, and the measured video delay.
 #[derive(Default)]
@@ -60,6 +133,12 @@ impl Shared {
             .wait_timeout_while(guard, timeout, |f| f.is_none())
             .unwrap_or_else(|e| e.into_inner());
         guard.take()
+    }
+
+    /// A frame that arrived `at` is on screen at `now`: count it, fold in its delay.
+    pub fn presented(&self, at: Instant, now: Instant, counters: &Counters) {
+        Counters::add(&counters.video_presented, 1);
+        self.note_delay(now.saturating_duration_since(at));
     }
 
     /// Fold one frame's delay into the smoothed one (the first frame sets it).
@@ -148,10 +227,8 @@ pub fn run_input(
         warned = None;
         tracing::info!("input: connected to {}", rx.source_name());
         counters.ndi_connected.store(true, Ordering::Relaxed);
-        let mut audio_cfg = cfg.audio.clone();
-        let mut processor: Option<(u32, Processor)> = None;
+        let mut audio_path = AudioPath::new(cfg.audio.clone(), Instant::now());
         let mut last_frame = Instant::now();
-        let mut last_reduction = Instant::now();
         while running.load(Ordering::Relaxed) {
             if config.has_changed().unwrap_or(true) {
                 let now = config.borrow_and_update().clone();
@@ -159,10 +236,9 @@ pub fn run_input(
                     tracing::info!("input: source changed, reconnecting");
                     break;
                 }
-                audio_cfg = now.audio.clone();
-                processor = None;
+                audio_path.set_config(now.audio.clone());
             }
-            if last_frame.elapsed() > SOURCE_SILENT {
+            if silent(last_frame, Instant::now()) {
                 tracing::warn!(
                     "input: {} silent for {SOURCE_SILENT:?}, reconnecting",
                     rx.source_name()
@@ -184,46 +260,10 @@ pub fn run_input(
                         Counters::add(&counters.video_dropped, 1);
                     }
                 }
-                Some(Received::Audio(mut a)) => {
+                Some(Received::Audio(a)) => {
                     last_frame = Instant::now();
-                    if audio_cfg.source != AudioSource::Ndi {
-                        continue;
-                    }
-                    let p = match &mut processor {
-                        Some((rate, p)) if *rate == a.sample_rate => p,
-                        _ => {
-                            &mut processor
-                                .insert((
-                                    a.sample_rate,
-                                    Processor::new(
-                                        audio_cfg.gain_db,
-                                        audio_cfg.limiter_ceiling_dbfs,
-                                        a.sample_rate,
-                                    ),
-                                ))
-                                .1
-                        }
-                    };
-                    p.process(&mut a.interleaved_f32, a.channels as usize);
-                    if last_reduction.elapsed() >= Duration::from_secs(1) {
-                        let db = p.take_reduction_db();
-                        counters
-                            .limiter_reduction_mdb
-                            .store((db * 1000.0) as i64, Ordering::Relaxed);
-                        last_reduction = Instant::now();
-                    }
-                    queue.push(
-                        &a.interleaved_f32,
-                        a.channels as usize,
-                        a.sample_rate,
-                        &counters,
-                    );
-                    Counters::add(&counters.audio_frames, 1);
                     let video = shared.video_delay_us.load(Ordering::Relaxed);
-                    queue.apply(audio::align(audio::audio_delay_us(&queue), video));
-                    counters
-                        .av_offset_us
-                        .store(audio::audio_delay_us(&queue) - video, Ordering::Relaxed);
+                    audio_path.on_audio(a, last_frame, &queue, &counters, video);
                 }
                 None => {}
             }
@@ -267,10 +307,7 @@ pub fn run_video(
                 stride: frame.stride as usize,
             };
             match out.present(pic) {
-                Ok(true) => {
-                    Counters::add(&counters.video_presented, 1);
-                    shared.note_delay(at.elapsed());
-                }
+                Ok(true) => shared.presented(at, Instant::now(), &counters),
                 Ok(false) => {}
                 Err(e) => {
                     tracing::warn!("video: {}: {e:#}; reopening", out.label);

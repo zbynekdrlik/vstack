@@ -100,3 +100,122 @@ fn no_configured_source_follows_the_fleet_default() {
         Some(DEFAULT_PREVIEW_SOURCE)
     );
 }
+
+#[test]
+fn silence_is_longer_than_the_limit() {
+    let t = Instant::now();
+    assert!(!silent(t, t + SOURCE_SILENT));
+    assert!(silent(t, t + SOURCE_SILENT + Duration::from_millis(1)));
+    assert!(
+        !silent(t + Duration::from_secs(1), t),
+        "a clock read before never counts"
+    );
+}
+
+#[test]
+fn a_presented_frame_counts_and_feeds_the_delay() {
+    let s = Shared::default();
+    let c = Counters::default();
+    let t = Instant::now();
+    s.presented(t, t + Duration::from_millis(33), &c);
+    assert_eq!(c.video_presented.load(Ordering::Relaxed), 1);
+    assert_eq!(s.video_delay_us.load(Ordering::Relaxed), 33_000);
+}
+
+fn sound(rate: u32, samples: Vec<f32>) -> ReceivedAudio {
+    ReceivedAudio {
+        sample_rate: rate,
+        channels: 2,
+        samples_per_channel: (samples.len() / 2) as u32,
+        timecode_100ns: 0,
+        timestamp_100ns: 0,
+        interleaved_f32: samples,
+    }
+}
+
+fn stereo_queue() -> Queue {
+    let q = Queue::default();
+    q.channels.store(2, Ordering::Relaxed);
+    q
+}
+
+fn first(q: &Queue) -> f32 {
+    let mut out = [0f32; 1];
+    q.fill(&mut out);
+    out[0]
+}
+
+#[test]
+fn ndi_sound_is_gained_queued_counted_and_aligned() {
+    let t = Instant::now();
+    let mut cfg = AudioSettings::default();
+    cfg.gain_db = 20.0;
+    cfg.limiter_ceiling_dbfs = None;
+    let mut path = AudioPath::new(cfg.clone(), t);
+    let q = stereo_queue();
+    let c = Counters::default();
+    // 10 ms of sound against a 10 ms picture delay: kept as it is.
+    path.on_audio(sound(48_000, vec![0.01; 960]), t, &q, &c, 10_000);
+    assert_eq!(c.audio_frames.load(Ordering::Relaxed), 1);
+    assert_eq!(q.queued(), Duration::from_millis(10));
+    assert_eq!(c.av_offset_us.load(Ordering::Relaxed), 0);
+    assert!((first(&q) - 0.1).abs() < 1e-6, "+20 dB");
+    // A picture 50 ms late: the sound is padded to it.
+    q.clear();
+    path.on_audio(sound(48_000, vec![0.01; 960]), t, &q, &c, 50_000);
+    assert_eq!(q.queued(), Duration::from_millis(50));
+    assert_eq!(c.av_offset_us.load(Ordering::Relaxed), 0);
+    // A new config takes effect on the next frame.
+    q.clear();
+    cfg.gain_db = 0.0;
+    path.set_config(cfg.clone());
+    path.on_audio(sound(48_000, vec![0.01; 960]), t, &q, &c, 10_000);
+    assert!((first(&q) - 0.01).abs() < 1e-7, "unity gain now");
+    // The sound off: nothing reaches the queue.
+    q.clear();
+    cfg.source = AudioSource::Off;
+    path.set_config(cfg);
+    path.on_audio(sound(48_000, vec![0.01; 960]), t, &q, &c, 10_000);
+    assert_eq!(q.queued(), Duration::ZERO);
+    assert_eq!(c.audio_frames.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn the_limiter_reduction_is_published_once_a_period() {
+    let t = Instant::now();
+    let cfg = AudioSettings::default(); // ceiling -1 dBFS
+    let mut path = AudioPath::new(cfg, t);
+    let q = stereo_queue();
+    let c = Counters::default();
+    // A full-scale burst: ~1 dB of reduction, not yet published.
+    path.on_audio(sound(48_000, vec![1.0; 96]), t, &q, &c, 0);
+    assert_eq!(c.limiter_reduction_mdb.load(Ordering::Relaxed), 0);
+    // One period later it is.
+    path.on_audio(
+        sound(48_000, vec![0.0; 96]),
+        t + REDUCTION_PERIOD,
+        &q,
+        &c,
+        0,
+    );
+    assert_eq!(c.limiter_reduction_mdb.load(Ordering::Relaxed), -1000);
+}
+
+#[test]
+fn a_new_rate_builds_a_new_processor() {
+    let t = Instant::now();
+    let cfg = AudioSettings::default();
+    let mut path = AudioPath::new(cfg, t);
+    let q = stereo_queue();
+    let c = Counters::default();
+    // A burst drives the 48 kHz limiter down ...
+    path.on_audio(sound(48_000, vec![1.0; 96]), t, &q, &c, 0);
+    // ... a 44.1 kHz frame starts from a fresh one: a quiet sample passes untouched.
+    q.clear();
+    path.on_audio(sound(44_100, vec![0.5; 96]), t, &q, &c, 0);
+    assert_eq!(first(&q), 0.5);
+    // The same rate again keeps the processor (still at unity from the quiet frame).
+    q.clear();
+    path.on_audio(sound(44_100, vec![0.5; 96]), t, &q, &c, 0);
+    assert_eq!(first(&q), 0.5);
+}

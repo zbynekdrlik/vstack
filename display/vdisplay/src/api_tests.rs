@@ -119,3 +119,26 @@ async fn the_rates_follow_the_counters() {
     assert!(fps > 0.0, "{fps}");
     task.abort();
 }
+
+#[tokio::test]
+async fn the_websocket_sends_the_status() {
+    use futures_util::StreamExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    Counters::add(&s.counters.video_presented, 3);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router(s)).await });
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/ws"))
+        .await
+        .unwrap();
+    let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("a status within a period")
+        .unwrap()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+    assert_eq!(v["app"], "vdisplay");
+    assert_eq!(v["totals"]["video_presented"], 3);
+    server.abort();
+}

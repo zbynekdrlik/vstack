@@ -26,19 +26,6 @@ struct Args {
     listen: String,
 }
 
-fn load(path: &std::path::Path) -> Result<Config> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => {
-            Config::from_json(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            tracing::warn!("config {} missing: running on the defaults", path.display());
-            Ok(Config::default())
-        }
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-    }
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -47,7 +34,7 @@ async fn main() -> Result<()> {
         )
         .init();
     let args = Args::parse();
-    let config = load(&args.config)?;
+    let config = Config::load(&args.config).map_err(|e| anyhow::anyhow!(e))?;
     tracing::info!(
         "vdisplay {} starting: config {}, API on {}",
         env!("CARGO_PKG_VERSION"),

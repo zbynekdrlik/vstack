@@ -196,9 +196,11 @@ fn a_picture_shorter_than_it_claims_draws_nothing() {
             stride,
         }
     }
-    // The last row needs only its pixels, not its padding: 16 + 12 bytes is enough.
-    assert!(draw(ok(&src[..28], 3, 2, 16), &mut dst, 3, 2, 12));
-    assert!(!draw(ok(&src[..27], 3, 2, 16), &mut dst, 3, 2, 12));
+    // The last row needs only its pixels, not its padding: 2 x 16 + 12 bytes for 3 rows.
+    let tall = picture(3, 3, 16);
+    let mut out = vec![0; 12 * 3];
+    assert!(draw(ok(&tall[..44], 3, 3, 16), &mut out, 3, 3, 12));
+    assert!(!draw(ok(&tall[..43], 3, 3, 16), &mut out, 3, 3, 12));
     assert!(
         !draw(ok(&src, 5, 2, 16), &mut dst, 3, 2, 12),
         "stride under a row"
@@ -212,5 +214,48 @@ fn a_picture_shorter_than_it_claims_draws_nothing() {
     assert!(
         !draw(ok(&src, 3, 2, 16), &mut dst[..23], 3, 2, 12),
         "buffer too small"
+    );
+}
+
+#[test]
+fn one_matching_side_still_scales_the_other() {
+    let src = picture(4, 2, 16);
+    let pic = Picture {
+        data: &src,
+        width: 4,
+        height: 2,
+        stride: 16,
+    };
+    // Same width, twice the height: each row twice.
+    let mut dst = vec![0; 16 * 4];
+    assert!(draw(pic, &mut dst, 4, 4, 16));
+    assert_eq!(px(&dst, 16, 3, 1), [3, 0, 7, 0]);
+    assert_eq!(px(&dst, 16, 3, 2), [3, 1, 7, 0]);
+    // Same height, twice the width: each pixel twice.
+    let mut dst = vec![0; 32 * 2];
+    assert!(draw(pic, &mut dst, 8, 2, 32));
+    assert_eq!(px(&dst, 32, 7, 1), [3, 1, 7, 0]);
+    assert_eq!(px(&dst, 32, 2, 0), [1, 0, 7, 0]);
+}
+
+#[test]
+fn a_cea_mode_carries_positive_syncs_and_is_user_defined() {
+    let m: drm_ffi::drm_mode_modeinfo = cea_mode(P1080_50).unwrap().into();
+    assert_eq!(
+        m.flags,
+        drm_ffi::DRM_MODE_FLAG_PHSYNC | drm_ffi::DRM_MODE_FLAG_PVSYNC
+    );
+    assert_eq!(m.flags, 5);
+    assert_eq!(m.type_, drm_ffi::DRM_MODE_TYPE_USERDEF);
+    assert_eq!(
+        (
+            m.hsync_start,
+            m.hsync_end,
+            m.htotal,
+            m.vsync_start,
+            m.vsync_end,
+            m.vtotal
+        ),
+        (2448, 2492, 2640, 1084, 1089, 1125)
     );
 }

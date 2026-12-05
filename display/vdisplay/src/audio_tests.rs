@@ -107,3 +107,59 @@ fn the_audio_delay_is_the_queue_plus_the_device() {
     q.device_delay_us.store(25_000, Ordering::Relaxed);
     assert_eq!(audio_delay_us(&q), 35_000);
 }
+
+#[test]
+fn the_bound_counts_frames_of_every_channel() {
+    assert_eq!(Queue::max_samples(48_000, 2), 96_000);
+    assert_eq!(Queue::max_samples(44_100, 3), 132_300);
+    let c = Counters::default();
+    let q = queue(2);
+    let second: Vec<f32> = vec![0.25; 96_000];
+    assert_eq!(q.push(&second, 2, 48_000, &c), 0);
+    // 100 more stereo frames: 100 frames (200 samples) go.
+    assert_eq!(q.push(&second[..200], 2, 48_000, &c), 100);
+    assert_eq!(q.queued(), Duration::from_secs(1));
+}
+
+#[test]
+fn padding_never_grows_the_queue_past_its_bound() {
+    let c = Counters::default();
+    let q = queue(2);
+    q.push(&[0.0; 960], 2, 48_000, &c);
+    q.apply(Align::Pad(Duration::from_secs(5)));
+    assert_eq!(q.queued(), Duration::from_secs(1));
+}
+
+#[test]
+fn an_underrun_counts_only_once_the_device_played() {
+    let c = Counters::default();
+    let q = queue(2);
+    q.note_fill(true, &c);
+    assert_eq!(
+        c.audio_underruns.load(Ordering::Relaxed),
+        0,
+        "not started yet"
+    );
+    assert!(!q.playing.load(Ordering::Relaxed));
+    q.note_fill(false, &c);
+    assert!(q.playing.load(Ordering::Relaxed));
+    q.note_fill(true, &c);
+    q.note_fill(true, &c);
+    assert_eq!(c.audio_underruns.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn the_device_buffer_follows_the_latency() {
+    assert_eq!(buffer_frames(48_000, 60), 2_880);
+    assert_eq!(buffer_frames(44_100, 100), 4_410);
+    assert_eq!(buffer_frames(48_000, 1), 64, "at least 64 frames");
+}
+
+#[test]
+fn clear_empties_the_queue() {
+    let c = Counters::default();
+    let q = queue(1);
+    q.push(&[0.5; 480], 1, 48_000, &c);
+    q.clear();
+    assert_eq!(q.queued(), Duration::ZERO);
+}

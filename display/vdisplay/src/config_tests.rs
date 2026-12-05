@@ -152,3 +152,18 @@ fn a_mode_is_auto_or_inside_the_bounds() {
         );
     }
 }
+
+#[test]
+fn a_missing_file_is_the_defaults_and_a_bad_one_names_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("vdisplay.json");
+    assert_eq!(Config::load(&missing), Ok(Config::default()));
+    std::fs::write(&missing, r#"{"version": 1, "audio": {"gain_db": 12}}"#).unwrap();
+    assert_eq!(Config::load(&missing).unwrap().audio.gain_db, 12.0);
+    std::fs::write(&missing, r#"{"version": 2}"#).unwrap();
+    let err = Config::load(&missing).unwrap_err();
+    assert!(err.starts_with(&missing.display().to_string()), "{err}");
+    assert!(err.contains("version 2"), "{err}");
+    let err = Config::load(dir.path()).unwrap_err();
+    assert!(err.starts_with("reading "), "{err}");
+}

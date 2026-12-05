@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
 
-/// The queue holds at most this much sound; more means the device stopped taking it.
-pub const QUEUE_MAX_SECS: u32 = 1;
+/// The queue holds at most this much sound (ms); more means the device stopped taking it.
+pub const QUEUE_MAX_MS: u32 = 1000;
 /// The sound may sit this far from the picture before it is moved back (lip-sync stays inside
 /// ±20 ms).
 pub const ALIGN_TOLERANCE_US: i64 = 20_000;
@@ -94,7 +94,7 @@ impl Queue {
     }
 
     /// Append one source frame (`src_ch` channels at `rate`). A rate change empties the queue
-    /// (the device stream is rebuilt for it). Past [`QUEUE_MAX_SECS`] the oldest sound goes and
+    /// (the device stream is rebuilt for it). Past [`QUEUE_MAX_MS`] the oldest sound goes and
     /// counts as an overrun. Without a device (0 channels) only the rate is noted, so the output
     /// can open at it. Returns the frames dropped.
     pub fn push(&self, src: &[f32], src_ch: usize, rate: u32, counters: &Counters) -> usize {
@@ -107,7 +107,7 @@ impl Queue {
         }
         let mut q = self.lock();
         map_channels(src, src_ch, ch, &mut q);
-        let max = (rate * QUEUE_MAX_SECS) as usize * ch;
+        let max = Self::max_samples(rate, ch);
         if q.len() > max {
             let over = q.len() - max;
             q.drain(..over);
@@ -117,7 +117,12 @@ impl Queue {
         0
     }
 
-    /// Move the queued sound by `a`.
+    /// The most samples the queue holds at `rate` and `ch` channels.
+    pub fn max_samples(rate: u32, ch: usize) -> usize {
+        (rate as u64 * QUEUE_MAX_MS as u64 / 1000) as usize * ch
+    }
+
+    /// Move the queued sound by `a`; padding never grows it past the queue's bound.
     pub fn apply(&self, a: Align) {
         let ch = self.channels.load(Ordering::Relaxed) as usize;
         let rate = self.rate.load(Ordering::Relaxed) as u64;
@@ -130,7 +135,8 @@ impl Queue {
                 q.drain(..n);
             }
             Align::Pad(d) => {
-                for _ in 0..samples(d) {
+                let room = Self::max_samples(rate as u32, ch).saturating_sub(q.len());
+                for _ in 0..samples(d).min(room) {
                     q.push_front(0.0);
                 }
             }
@@ -148,6 +154,16 @@ impl Queue {
             }));
         }
         short
+    }
+
+    /// After a device callback: a short fill is an underrun once the device has played, a full
+    /// one marks it playing.
+    pub fn note_fill(&self, short: bool, counters: &Counters) {
+        if !short {
+            self.playing.store(true, Ordering::Relaxed);
+        } else if self.playing.load(Ordering::Relaxed) {
+            Counters::add(&counters.audio_underruns, 1);
+        }
     }
 
     pub fn clear(&self) {
@@ -217,11 +233,11 @@ fn open_stream(
         .default_output_config()
         .map_err(|e| anyhow::anyhow!("reading its config: {e}"))?;
     let channels = default.channels();
-    let frames = rate * cfg.latency_ms / 1000;
+    let frames = buffer_frames(rate, cfg.latency_ms);
     let config = cpal::StreamConfig {
         channels,
         sample_rate: rate,
-        buffer_size: cpal::BufferSize::Fixed(frames.max(64)),
+        buffer_size: cpal::BufferSize::Fixed(frames),
     };
     queue.clear();
     queue.channels.store(channels, Ordering::Relaxed);
@@ -260,12 +276,7 @@ fn build<T: SizedSample + FromSample<f32>>(
                 q.device_delay_us
                     .store(delay.as_micros() as i64, Ordering::Relaxed);
                 let short = q.fill(out);
-                if short && q.playing.load(Ordering::Relaxed) {
-                    Counters::add(&c.audio_underruns, 1);
-                }
-                if !short {
-                    q.playing.store(true, Ordering::Relaxed);
-                }
+                q.note_fill(short, &c);
             },
             move |e: cpal::Error| {
                 tracing::warn!("audio: stream error: {e}");
@@ -274,6 +285,11 @@ fn build<T: SizedSample + FromSample<f32>>(
             None,
         )
         .map_err(|e| anyhow::anyhow!("opening the stream: {e}"))
+}
+
+/// The device buffer for `latency_ms` at `rate`, at least 64 frames.
+pub fn buffer_frames(rate: u32, latency_ms: u32) -> u32 {
+    (rate as u64 * latency_ms as u64 / 1000).max(64) as u32
 }
 
 /// When the sound plays relative to the picture now (µs, + = late).

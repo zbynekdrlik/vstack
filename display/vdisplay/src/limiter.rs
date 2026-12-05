@@ -5,10 +5,6 @@
 /// How fast the gain comes back after a peak: 100 ms to ~63 %.
 pub const RELEASE_MS: f32 = 100.0;
 
-/// The release lands on its target once within this (linear gain, under 0.001 dB), or once a step
-/// no longer moves it: in f32 an exponential step stops short (~0.9997 at 100 ms, 48 kHz).
-pub const SNAP: f32 = 1e-4;
-
 /// dB -> a linear factor.
 pub fn db_to_linear(db: f32) -> f32 {
     10f32.powf(db / 20.0)
@@ -57,12 +53,9 @@ impl Processor {
                 self.env = target;
             } else {
                 let next = self.env + (target - self.env) * self.release;
-                // f32 stalls short of the target once a step falls under its precision: land.
-                self.env = if next == self.env || target - next < SNAP {
-                    target
-                } else {
-                    next
-                };
+                // In f32 the exponential step stops moving short of the target (~0.9997 at
+                // 100 ms, 48 kHz) once it falls under the precision: land on it then.
+                self.env = if next == self.env { target } else { next };
             }
             self.deepest = self.deepest.min(self.env);
             for s in frame.iter_mut() {

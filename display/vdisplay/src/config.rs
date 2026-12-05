@@ -185,6 +185,19 @@ pub fn parse_output_mode(s: &str) -> Result<Option<OutputMode>, String> {
 }
 
 impl Config {
+    /// Read the config file at `path`; a missing file is the defaults (saved there on the first
+    /// `PUT /api/config`).
+    pub fn load(path: &std::path::Path) -> Result<Self, String> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::from_json(&text).map_err(|e| format!("{}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::warn!("config {} missing: running on the defaults", path.display());
+                Ok(Self::default())
+            }
+            Err(e) => Err(format!("reading {}: {e}", path.display())),
+        }
+    }
+
     /// Parse and validate a config file's text.
     pub fn from_json(s: &str) -> Result<Self, String> {
         let cfg: Self = serde_json::from_str(s).map_err(|e| format!("config: {e}"))?;
