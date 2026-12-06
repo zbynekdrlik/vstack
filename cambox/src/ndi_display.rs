@@ -132,6 +132,15 @@ fn resolve_strih_lan() -> Option<std::net::IpAddr> {
         .or_else(|| addrs.first().copied())
 }
 
+/// Issue 1569 (owner 2.12.2026, a cambox as the program monitor): does this display follow the
+/// strih behind `strih.lan` (issue 1431)? Only the fleet-wide cameraman preview does, the default
+/// `STRIH-SNV (interkom)`. An explicit other source (cam2's EVENT `--display "STRIH-SNV (2ME PGM)"`)
+/// is taken by its exact name: the strih.lan rule picks only a strih INTERKOM output, so following
+/// it would show the interkom instead of the program.
+pub fn follows_strih_lan(preferred: &str) -> bool {
+    preferred == crate::preview_source::DEFAULT_PREVIEW_SOURCE
+}
+
 /// Run the NDI display loop with automatic reconnection
 /// This should be called from a low-priority thread
 /// Issue 1501: show the local camera from `tap` while its switch says local. Returns when the
@@ -267,10 +276,15 @@ pub fn run_display_loop(
         let preferred = config.source_name.as_str();
         // issue 1431: re-resolve strih.lan on EVERY connect, so a changed router record moves the
         // preview with the intercom, the shading and the clock at the next reconnect.
-        let strih_ip = resolve_strih_lan();
-        if let Some(line) = strih_lan_log_line(last_strih_lan.as_ref(), strih_ip) {
-            tracing::info!("{}", line);
-            last_strih_lan = Some(strih_ip);
+        // issue 1569: only the default cameraman preview follows strih.lan; an explicit other
+        // source (cam2's EVENT program monitor) is matched by its exact name alone.
+        let follow = follows_strih_lan(preferred);
+        let strih_ip = if follow { resolve_strih_lan() } else { None };
+        if follow {
+            if let Some(line) = strih_lan_log_line(last_strih_lan.as_ref(), strih_ip) {
+                tracing::info!("{}", line);
+                last_strih_lan = Some(strih_ip);
+            }
         }
         tracing::info!(
             "NDI display: connecting to preview source (preferred '{}')...",
@@ -507,6 +521,52 @@ mod tests {
         assert_eq!(config.source_name, "STRIH-SNV (interkom)");
         assert_eq!(config.fb_device, "/dev/fb1");
         assert_eq!(config.find_timeout_secs, 60);
+    }
+
+    #[test]
+    fn only_the_default_preview_follows_strih_lan_1569() {
+        assert!(follows_strih_lan(
+            crate::preview_source::DEFAULT_PREVIEW_SOURCE
+        ));
+        assert!(!follows_strih_lan("STRIH-SNV (2ME PGM)"));
+        assert!(!follows_strih_lan("STRIH-SNV (MULTIVIEW)"));
+    }
+
+    #[test]
+    fn an_explicit_program_source_is_picked_by_name_beside_the_strih_lan_interkom_1569() {
+        use crate::preview_source::{
+            pick_preview_source, resolve_followed_preview_source, DiscoveredSource,
+        };
+        // the joint rig of 2.12.2026: strih.lan = strih-snv, which publishes both outputs
+        let ip: std::net::IpAddr = "10.77.9.202".parse().unwrap();
+        let sources = vec![
+            DiscoveredSource {
+                name: "STRIH-SNV (interkom)".to_string(),
+                address: Some("10.77.9.202:5961".to_string()),
+            },
+            DiscoveredSource {
+                name: "STRIH-SNV (2ME PGM)".to_string(),
+                address: Some("10.77.9.202:5962".to_string()),
+            },
+        ];
+        let program = "STRIH-SNV (2ME PGM)";
+        // following strih.lan would show the interkom (the bug this guards against) ...
+        let followed = resolve_followed_preview_source(&sources, program, Some(ip));
+        assert_eq!(
+            pick_preview_source(&followed, false).as_deref(),
+            Some("STRIH-SNV (interkom)")
+        );
+        // ... so an explicit program source does not follow and gets the program on sight
+        let strih_ip = if follows_strih_lan(program) {
+            Some(ip)
+        } else {
+            None
+        };
+        let resolved = resolve_followed_preview_source(&sources, program, strih_ip);
+        assert_eq!(
+            pick_preview_source(&resolved, false).as_deref(),
+            Some(program)
+        );
     }
 
     #[test]
