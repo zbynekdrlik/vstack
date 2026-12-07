@@ -30,8 +30,8 @@ exclude_re = [
   '^display/vdisplay/src/kms\.rs:117:46: replace \| with \^ in cea_mode$',
   # Processor::process: at peak == ceiling the target ceiling / peak is 1.0 either way; at
   # target == env the attack sets env = target and the release step lands on it (next == env).
-  '^display/vdisplay/src/limiter\.rs:54:34: replace > with >= in Processor::process$',
-  '^display/vdisplay/src/limiter\.rs:55:23: replace < with <= in Processor::process$',
+  '^display/vdisplay/src/limiter\.rs:60:34: replace > with >= in Processor::process$',
+  '^display/vdisplay/src/limiter\.rs:61:23: replace < with <= in Processor::process$',
   # vstack#38, equivalent mutants (each proven below):
   # oldest(): two active slots never share a timecode (push routes a datagram to the slot that
   # already holds its timecode), so `<` and `<=` pick the same slot.
