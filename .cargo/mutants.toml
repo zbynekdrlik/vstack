@@ -21,8 +21,8 @@ exclude_re = [
   '^display/vdisplay/src/main\.rs:[0-9]+:[0-9]+: .* in main$',
   # The device scans behind GET /api/sources (DRM cards, ALSA devices, the NDI finder's first
   # wait): device-bound; their shape is vdisplay-config's (mode_text) and the API test's.
-  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: replace list_cards -> .*$',
-  '^display/vdisplay/src/audio\.rs:[0-9]+:[0-9]+: replace list_pcms -> .*$',
+  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: (replace list_cards -> .*|.* in list_cards)$',
+  '^display/vdisplay/src/audio\.rs:[0-9]+:[0-9]+: (replace list_pcms -> .*|.* in list_pcms)$',
   '^display/vdisplay/src/main\.rs:[0-9]+:[0-9]+: (replace list_sources -> .*|.* in list_sources)$',
   # The embedded page's file lookup: its answer depends on Trunk's output being in the build
   # (release job and the UI E2E), absent from the mutation build.
