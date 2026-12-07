@@ -345,6 +345,8 @@ fn only_card_nodes_are_taken_in_number_order() {
         "card",
         "card2a",
         "card0",
+        // u32 parses a sign: only the digit check refuses this one
+        "card+1",
     ]
     .map(String::from);
     assert_eq!(
