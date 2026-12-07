@@ -295,7 +295,7 @@ pub fn run_input(
         };
         warned = None;
         tracing::info!("input: connected to {}", rx.source_name());
-        counters.ndi_connected.store(true, Ordering::Relaxed);
+        counters.set_source(Some(rx.source_name().to_string()));
         let connected = Instant::now();
         let mut audio_path = AudioPath::new(cfg.audio.clone(), Instant::now());
         // Only a change of the sound's own settings rebuilds its processor (a picture-only PUT
@@ -349,7 +349,7 @@ pub fn run_input(
                 None => {}
             }
         }
-        counters.ndi_connected.store(false, Ordering::Relaxed);
+        counters.set_source(None);
         // Nothing is measured without a source: the status shows no stale offset or reduction.
         counters.av_offset_us.store(0, Ordering::Relaxed);
         counters.limiter_reduction_mdb.store(0, Ordering::Relaxed);

@@ -81,6 +81,8 @@ jobs:
         run: cargo nextest run --locked -p av-ndi
       - name: Run tests (vdisplay)
         run: cargo nextest run --locked -p vdisplay
+      - name: Run tests (vdisplay-config)
+        run: cargo nextest run --locked -p vdisplay-config
       - name: Run tests (camera-box-jxs, no codec)
         run: cargo nextest run --locked -p camera-box-jxs
       - name: Run tests (camera-box-jxs, codec)

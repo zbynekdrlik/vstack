@@ -1872,6 +1872,54 @@ fn discovered(name: &str, address: Option<&str>) -> crate::preview_source::Disco
 }
 
 #[test]
+fn a_finder_lists_the_named_sources_with_their_addresses() {
+    with_fake(|f| {
+        f.find_result = FINDER;
+        f.sources = vec![
+            source(Some("STRIH (program)"), Some("10.77.8.5:5961")),
+            source(None, Some("10.77.8.6:5961")),
+            source(Some("CAM-2 (usb)"), None),
+        ];
+    });
+    let mut finder = NdiFinder::with_lib(Arc::new(fake_lib())).unwrap();
+    assert_eq!(
+        finder.sources(500),
+        vec![
+            discovered("STRIH (program)", Some("10.77.8.5:5961")),
+            discovered("CAM-2 (usb)", None),
+        ]
+    );
+    // without a wait the list is read at once
+    assert_eq!(finder.sources(0).len(), 2);
+    with_fake(|f| f.null_sources_with_count = Some(3));
+    assert!(finder.sources(0).is_empty(), "a null array lists nothing");
+    drop(finder);
+    assert_eq!(
+        take_calls(),
+        [
+            Call::FindCreate {
+                show_local: true,
+                groups_null: true,
+                extra_ips_null: true
+            },
+            Call::FindWait(FINDER, 500),
+            Call::FindGet(FINDER),
+            Call::FindGet(FINDER),
+            Call::FindGet(FINDER),
+            Call::FindDestroy(FINDER),
+            Call::LibDestroy,
+        ]
+    );
+    with_fake(|f| {
+        f.find_result = 0;
+        f.null_sources_with_count = None;
+    });
+    let err = NdiFinder::with_lib(Arc::new(fake_lib())).err().unwrap();
+    assert_eq!(err.to_string(), "Failed to create NDI finder");
+    take_calls();
+}
+
+#[test]
 fn connect_lists_the_named_sources_and_connects_to_the_exact_pick() {
     with_fake(|f| {
         f.find_result = FINDER;

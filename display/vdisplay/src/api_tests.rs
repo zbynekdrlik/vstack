@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::Sources;
 use axum::body::Body;
 use axum::http::Request;
 use http_body_util::BodyExt;
@@ -14,6 +15,18 @@ fn state(dir: &tempfile::TempDir) -> (AppState, watch::Receiver<Config>) {
         put_lock: Arc::default(),
         config_error: Arc::default(),
         running: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        listing: Arc::new(tokio::sync::Semaphore::new(1)),
+        listing_wait: LISTING_WAIT,
+        listing_since: Arc::default(),
+        sources: Arc::new(|| Sources {
+            ndi: vec![crate::config::NdiSource {
+                name: "STRIH-SNV (program)".into(),
+                address: Some("10.77.9.20:5961".into()),
+            }],
+            pcms: vec!["hdmi:CARD=PCH,DEV=0".into()],
+            cards: vec![],
+            errors: vec![],
+        }),
     };
     (s, rx)
 }
@@ -40,7 +53,7 @@ async fn the_status_carries_the_version_config_and_counters() {
     let dir = tempfile::tempdir().unwrap();
     let (s, _rx) = state(&dir);
     Counters::add(&s.counters.video_presented, 7);
-    s.counters.ndi_connected.store(true, Ordering::Relaxed);
+    s.counters.set_source(Some("STRIH-SNV (interkom)".into()));
     s.counters.av_offset_us.store(-1500, Ordering::Relaxed);
     s.counters
         .limiter_reduction_mdb
@@ -52,6 +65,7 @@ async fn the_status_carries_the_version_config_and_counters() {
     assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(v["config"]["output"]["mode"], "auto");
     assert_eq!(v["ndi_connected"], true);
+    assert_eq!(v["ndi_source_name"], "STRIH-SNV (interkom)");
     assert_eq!(v["totals"]["video_presented"], 7);
     assert_eq!(v["rates"]["video_presented_fps"], 50.0);
     assert_eq!(v["av_offset_ms"], -1.5);
@@ -252,4 +266,371 @@ async fn a_failed_save_leaves_no_temp_file() {
     std::fs::write(target.join("keep"), "x").unwrap();
     assert!(save(&target, &Config::default()).await.is_err());
     assert!(!dir.path().join("vdisplay.json.tmp").exists());
+}
+
+#[tokio::test]
+async fn the_root_serves_the_page_or_names_the_api_and_other_paths_are_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    let get = |uri: &'static str| {
+        let s = s.clone();
+        async move {
+            let res = router(s)
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let code = res.status();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            (code, bytes)
+        }
+    };
+    let (code, body) = get("/").await;
+    assert_eq!(code, StatusCode::OK);
+    match page_file("index.html") {
+        // a build with the page (the ui feature and Trunk's output): its index
+        Some((mime, data)) => {
+            assert_eq!(mime, "text/html");
+            assert_eq!(&body[..], &data[..]);
+        }
+        None => assert_eq!(&body[..], NO_PAGE.as_bytes()),
+    }
+    assert_eq!(get("/index.html").await.1, body, "the same page by name");
+    assert_eq!(get("/no-such-file.js").await.0, StatusCode::NOT_FOUND);
+}
+
+async fn call_with(
+    s: &AppState,
+    method: &str,
+    uri: &str,
+    body: &str,
+    if_match: Option<&str>,
+) -> (StatusCode, Option<String>, serde_json::Value) {
+    let mut req = Request::builder().method(method).uri(uri);
+    if let Some(m) = if_match {
+        req = req.header("if-match", m);
+    }
+    let res = router(s.clone())
+        .oneshot(req.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let code = res.status();
+    let etag = res
+        .headers()
+        .get("etag")
+        .map(|v| v.to_str().unwrap().to_string());
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (code, etag, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn a_write_against_a_stale_revision_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, rx) = state(&dir);
+    // two editors read the same revision
+    let (_, tag, _) = call_with(&s, "GET", "/api/config", "", None).await;
+    let tag = tag.expect("GET /api/config carries an ETag");
+    assert_eq!(tag, Config::default().etag());
+    let mut first = Config::default();
+    first.audio.gain_db = 6.0;
+    let (code, new_tag, _) =
+        call_with(&s, "PUT", "/api/config", &first.to_json(), Some(&tag)).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        new_tag.as_deref(),
+        Some(first.etag().as_str()),
+        "the new revision"
+    );
+    // the second editor's write names the old revision: refused, nothing changes
+    let mut second = Config::default();
+    second.audio.gain_db = -6.0;
+    let (code, _, v) = call_with(&s, "PUT", "/api/config", &second.to_json(), Some(&tag)).await;
+    assert_eq!(code, StatusCode::PRECONDITION_FAILED);
+    assert!(
+        v["error"].as_str().unwrap().starts_with("config changed"),
+        "{v}"
+    );
+    assert_eq!(rx.borrow().audio.gain_db, 6.0);
+    // without If-Match a write is taken as is
+    let (code, _, _) = call_with(&s, "PUT", "/api/config", &second.to_json(), None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(rx.borrow().audio.gain_db, -6.0);
+}
+
+#[tokio::test]
+async fn the_sources_list_what_the_box_can_show_and_play() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    let (code, v) = call(&s, "GET", "/api/sources", "").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["ndi"][0]["name"], "STRIH-SNV (program)");
+    assert_eq!(v["ndi"][0]["address"], "10.77.9.20:5961");
+    assert_eq!(v["pcms"][0], "hdmi:CARD=PCH,DEV=0");
+    assert!(v["cards"].as_array().unwrap().is_empty());
+    assert!(v["errors"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn if_match_star_passes_and_a_weak_tag_is_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, rx) = state(&dir);
+    let tag = Config::default().etag();
+    let mut c = Config::default();
+    c.audio.gain_db = 3.0;
+    let (code, _, _) = call_with(
+        &s,
+        "PUT",
+        "/api/config",
+        &c.to_json(),
+        Some(&format!("W/{tag}")),
+    )
+    .await;
+    assert_eq!(code, StatusCode::PRECONDITION_FAILED);
+    // a list: none of it current -> refused; the current tag among others -> taken
+    let others = "\"0000000000000000\", \"1111111111111111\"";
+    let (code, _, _) = call_with(&s, "PUT", "/api/config", &c.to_json(), Some(others)).await;
+    assert_eq!(code, StatusCode::PRECONDITION_FAILED);
+    let list = format!("\"0000000000000000\", {tag}");
+    let mut d = Config::default();
+    d.audio.gain_db = 1.0;
+    let (code, _, _) = call_with(&s, "PUT", "/api/config", &d.to_json(), Some(&list)).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(rx.borrow().audio.gain_db, 1.0);
+    let (code, _, _) = call_with(&s, "PUT", "/api/config", &c.to_json(), Some("*")).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        rx.borrow().audio.gain_db,
+        3.0,
+        "* takes whatever is current"
+    );
+}
+
+#[test]
+fn a_failed_listing_leaves_its_list_empty_and_says_why() {
+    let card = crate::config::CardInfo {
+        path: "/dev/dri/card0".into(),
+        connectors: vec![],
+    };
+    let ok = sources_from(
+        Ok(vec![crate::config::NdiSource {
+            name: "CAM-2 (usb)".into(),
+            address: None,
+        }]),
+        (vec!["default".into()], vec![]),
+        (vec![card.clone()], vec![]),
+    );
+    assert_eq!(ok.ndi[0].name, "CAM-2 (usb)");
+    assert_eq!(ok.pcms, ["default"]);
+    assert_eq!(ok.cards, [card]);
+    assert!(ok.errors.is_empty());
+    let bad = sources_from(
+        Err("ndi: no runtime".into()),
+        (vec![], vec!["alsa: busy".into()]),
+        (vec![], vec!["/dev/dri/card0: permission denied".into()]),
+    );
+    assert!(bad.ndi.is_empty() && bad.pcms.is_empty());
+    assert_eq!(
+        bad.errors,
+        [
+            "/dev/dri/card0: permission denied",
+            "ndi: no runtime",
+            "alsa: busy"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn repeated_if_match_lines_are_one_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, rx) = state(&dir);
+    let tag = Config::default().etag();
+    let mut c = Config::default();
+    c.audio.gain_db = 2.0;
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/api/config")
+        .header("if-match", "\"0000000000000000\"")
+        .header("if-match", tag.as_str())
+        .body(Body::from(c.to_json()))
+        .unwrap();
+    let res = router(s).oneshot(req).await.unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::OK,
+        "the second line names the current tag"
+    );
+    assert_eq!(rx.borrow().audio.gain_db, 2.0);
+}
+
+#[tokio::test]
+async fn listings_run_one_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _rx) = state(&dir);
+    let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (r, m) = (running.clone(), most.clone());
+    s.sources = Arc::new(move || {
+        let now = r.fetch_add(1, Ordering::SeqCst) + 1;
+        m.fetch_max(now, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(30));
+        r.fetch_sub(1, Ordering::SeqCst);
+        Sources::default()
+    });
+    let calls: Vec<_> = (0..4)
+        .map(|_| {
+            let s = s.clone();
+            tokio::spawn(async move { call(&s, "GET", "/api/sources", "").await.0 })
+        })
+        .collect();
+    for c in calls {
+        assert_eq!(c.await.unwrap(), StatusCode::OK);
+    }
+    assert_eq!(most.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_closed_listing_gate_answers_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    s.listing.close();
+    let (code, v) = call(&s, "GET", "/api/sources", "").await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(v["error"], "shutting down");
+}
+
+#[tokio::test]
+async fn a_dropped_listing_still_holds_its_turn_until_its_scan_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _rx) = state(&dir);
+    let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (r, m) = (running.clone(), most.clone());
+    s.sources = Arc::new(move || {
+        let now = r.fetch_add(1, Ordering::SeqCst) + 1;
+        m.fetch_max(now, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(200));
+        r.fetch_sub(1, Ordering::SeqCst);
+        Sources::default()
+    });
+    let first = {
+        let s = s.clone();
+        tokio::spawn(async move { call(&s, "GET", "/api/sources", "").await })
+    };
+    until_scanning(&s).await;
+    first.abort(); // the client went away mid-scan
+    let (code, _) = call(&s, "GET", "/api/sources", "").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        most.load(Ordering::SeqCst),
+        1,
+        "the second scan waited for the first"
+    );
+}
+
+#[tokio::test]
+async fn a_wedged_listing_turns_the_next_away_after_its_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _rx) = state(&dir);
+    s.listing_wait = Duration::from_millis(50);
+    // the scan is held until the test releases it: no race against a sleep
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = Arc::new(Mutex::new(held));
+    s.sources = Arc::new(move || {
+        let _ = held.lock().unwrap().recv();
+        Sources::default()
+    });
+    let first = {
+        let s = s.clone();
+        tokio::spawn(async move { call(&s, "GET", "/api/sources", "").await.0 })
+    };
+    until_scanning(&s).await;
+    let busy = s
+        .status()
+        .listing_busy_s
+        .expect("the first scan is running");
+    assert!((0.0..5.0).contains(&busy), "{busy}");
+    let res = router(s.clone())
+        .oneshot(
+            Request::builder()
+                .uri("/api/sources")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(res.headers()["retry-after"], "1");
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("an earlier listing"),
+        "{v}"
+    );
+    release.send(()).unwrap();
+    assert_eq!(first.await.unwrap(), StatusCode::OK);
+    assert_eq!(s.status().listing_busy_s, None, "the scan ended");
+}
+
+#[test]
+fn only_a_new_finder_waits_for_the_lan() {
+    assert_eq!(ndi_wait_ms(true), 1500);
+    assert_eq!(ndi_wait_ms(false), 0);
+}
+
+#[tokio::test]
+async fn another_method_on_an_unknown_path_is_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    let res = router(s)
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/confg")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+/// Wait (at most 2 s) until a listing's scan is running.
+async fn until_scanning(s: &AppState) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while s.status().listing_busy_s.is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the scan never started"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_panicking_scan_clears_its_busy_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _rx) = state(&dir);
+    s.sources = Arc::new(|| panic!("a device call failed hard"));
+    let (code, _) = call(&s, "GET", "/api/sources", "").await;
+    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(s.status().listing_busy_s, None);
+}
+
+#[tokio::test]
+async fn head_reads_the_root_like_get() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    let res = router(s)
+        .oneshot(
+            Request::builder()
+                .method("HEAD")
+                .uri("/")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
 }

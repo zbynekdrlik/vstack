@@ -457,6 +457,19 @@ pub fn buffer_frames(rate: u32, latency_ms: u32) -> u32 {
     (rate as u64 * latency_ms as u64 / 1000).max(64) as u32
 }
 
+/// The ALSA playback devices by the PCM id `audio.pcm` takes (`GET /api/sources`).
+/// And why a device (or the whole list) could not be read.
+pub fn list_pcms() -> (Vec<String>, Vec<String>) {
+    let devices = match cpal::default_host().output_devices() {
+        Ok(d) => d,
+        Err(e) => return (Vec::new(), vec![format!("alsa: {e}")]),
+    };
+    vdisplay_config::split_read(
+        devices.map(|d| d.id().map(|id| id.id().to_string())),
+        "alsa: a device's id",
+    )
+}
+
 /// When the sound plays relative to the picture now (µs, + = late).
 pub fn audio_delay_us(queue: &Queue) -> i64 {
     queue.queued().as_micros() as i64 + queue.device_delay_us.load(Ordering::Relaxed)

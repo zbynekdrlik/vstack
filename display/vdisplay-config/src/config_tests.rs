@@ -148,21 +148,6 @@ fn a_mode_is_auto_or_inside_the_bounds() {
 }
 
 #[test]
-fn a_missing_file_is_the_defaults_and_a_bad_one_names_its_path() {
-    let dir = tempfile::tempdir().unwrap();
-    let missing = dir.path().join("vdisplay.json");
-    assert_eq!(Config::load(&missing), Ok(Config::default()));
-    std::fs::write(&missing, r#"{"version": 1, "audio": {"gain_db": 12}}"#).unwrap();
-    assert_eq!(Config::load(&missing).unwrap().audio.gain_db, 12.0);
-    std::fs::write(&missing, r#"{"version": 2}"#).unwrap();
-    let err = Config::load(&missing).unwrap_err();
-    assert!(err.starts_with(&missing.display().to_string()), "{err}");
-    assert!(err.contains("version 2"), "{err}");
-    let err = Config::load(dir.path()).unwrap_err();
-    assert!(err.starts_with("reading "), "{err}");
-}
-
-#[test]
 fn each_part_of_the_config_reopens_only_its_own_side() {
     let base = Config::default();
     let mut video = base.clone();
@@ -206,4 +191,132 @@ fn the_card_is_auto_or_a_drm_card_node_only() {
             "{bad}"
         );
     }
+}
+
+#[test]
+fn rates_are_per_second_over_the_window() {
+    let before = Totals {
+        video_received: 100,
+        video_presented: 90,
+        video_dropped: 1,
+        video_unreadable: 0,
+        audio_frames: 1000,
+        audio_underruns: 0,
+        audio_overruns: 0,
+        audio_reopen_drops: 0,
+        av_corrections: 0,
+    };
+    let now = Totals {
+        video_received: 200,
+        video_presented: 190,
+        video_dropped: 3,
+        video_unreadable: 0,
+        audio_frames: 1094,
+        audio_underruns: 2,
+        audio_overruns: 0,
+        audio_reopen_drops: 0,
+        av_corrections: 0,
+    };
+    let r = Rates::between(before, now, 2.0);
+    assert_eq!(
+        r,
+        Rates {
+            video_received_fps: 50.0,
+            video_presented_fps: 50.0,
+            video_dropped_ps: 1.0,
+            audio_frames_ps: 47.0,
+            audio_underruns_ps: 1.0,
+        }
+    );
+    assert_eq!(Rates::between(before, now, 0.0), Rates::default());
+    // A counter that went backwards (never in practice) reads 0, not a wrap.
+    assert_eq!(Rates::between(now, before, 1.0).video_received_fps, 0.0);
+}
+
+#[test]
+fn the_etag_follows_the_content() {
+    let a = Config::default();
+    let mut b = Config::default();
+    assert_eq!(a.etag(), b.etag(), "equal configs, equal tags");
+    b.audio.gain_db = 6.0;
+    assert_ne!(a.etag(), b.etag());
+    let t = a.etag();
+    assert!(
+        t.starts_with('"') && t.ends_with('"') && t.len() == 18,
+        "{t}"
+    );
+    // pinned: the FNV-1a constants and the JSON shape decide the tag
+    assert_eq!(a.etag(), Config::from_json(&a.to_json()).unwrap().etag());
+}
+
+#[test]
+fn the_default_configs_etag_is_pinned() {
+    // A changed hash, or a changed JSON shape (field order, pretty print), changes every tag a
+    // client holds: that must be a deliberate change. (Also what the live service sent on dev1.)
+    assert_eq!(Config::default().etag(), "\"252a8d5241f6f686\"");
+}
+
+#[test]
+fn the_etag_is_fnv_1a_of_the_json() {
+    // FNV-1a 64 of the JSON bytes, computed here independently
+    let c = Config::default();
+    let mut h: u64 = 14695981039346656037;
+    for b in c.to_json().as_bytes() {
+        h = (h ^ *b as u64).wrapping_mul(1099511628211);
+    }
+    assert_eq!(c.etag(), format!("\"{h:016x}\""));
+}
+
+#[test]
+fn a_listed_mode_reads_as_output_mode_takes_it() {
+    assert_eq!(mode_text(1920, 1080, 50), "1920x1080@50");
+    // every listed mode is one output.mode accepts
+    for (w, h, hz) in [(1920, 1080, 50), (1280, 720, 60), (3840, 2160, 30)] {
+        let m = parse_output_mode(&mode_text(w, h, hz)).unwrap().unwrap();
+        assert_eq!((m.width, m.height, m.refresh_hz), (w, h, hz));
+    }
+}
+
+#[test]
+fn if_match_takes_star_a_list_and_never_a_weak_tag() {
+    let c = Config::default();
+    let t = c.etag();
+    assert!(c.if_match_allows(&t));
+    assert!(c.if_match_allows(&format!(" {t} ")));
+    assert!(c.if_match_allows("*"));
+    assert!(c.if_match_allows(&format!("\"0000000000000000\", {t}")));
+    assert!(!c.if_match_allows("\"0000000000000000\""));
+    assert!(
+        !c.if_match_allows(&format!("W/{t}")),
+        "weak tags never match"
+    );
+    assert!(!c.if_match_allows(""));
+}
+
+#[test]
+fn only_a_mode_output_mode_takes_is_listed() {
+    assert_eq!(listed_mode(1920, 1080, 50).as_deref(), Some("1920x1080@50"));
+    assert!(listed_mode(MODE_MAX_WIDTH, MODE_MAX_HEIGHT, MODE_MAX_HZ).is_some());
+    assert_eq!(listed_mode(MODE_MAX_WIDTH + 1, 1080, 60), None);
+    assert_eq!(listed_mode(640, MODE_MIN_HEIGHT - 1, 60), None);
+    assert_eq!(listed_mode(1920, 1080, 0), None);
+}
+
+#[test]
+fn a_connectors_list_keeps_its_progressive_modes_in_order() {
+    let modes = [
+        (1920, 1080, 60, false),
+        (1920, 1080, 50, true),
+        (9000, 1080, 60, false),
+        (1280, 720, 50, false),
+    ];
+    assert_eq!(listed_modes(modes), ["1920x1080@60", "1280x720@50"]);
+}
+
+#[test]
+fn a_listings_failures_are_named_and_the_rest_kept() {
+    let items: Vec<Result<u8, &str>> = vec![Ok(1), Err("busy"), Ok(2), Err("gone")];
+    let (ok, errors) = split_read(items, "alsa");
+    assert_eq!(ok, [1, 2]);
+    assert_eq!(errors, ["alsa: busy", "alsa: gone"]);
 }

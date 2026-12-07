@@ -13,7 +13,14 @@ path = "src/lib.rs"
 name = "vdisplay"
 path = "src/main.rs"
 
+[features]
+# The web page (display/vdisplay-ui), built by Trunk into its dist/ first, embedded in the binary.
+# Off by default: the service's tests need no WASM build. Not in the release yet: the page's scope
+# waits for the owner (vstack#51).
+ui = ["dep:rust-embed"]
+
 [dependencies]
+rust-embed = { version = "8", features = ["mime-guess"], optional = true }
 anyhow = "1"
 # KMS (Smithay drm-rs): the card, the connector, the mode, dumb buffers and page flips.
 # The sound output on ALSA: the crate and version dstack's dlisten uses (house consistency).
@@ -23,6 +30,7 @@ drm = "0.15.0"
 drm-ffi = "0.9.1"
 libc = "0.2"
 av-ndi = { path = "../../av/ndi" }
+vdisplay-config = { path = "../vdisplay-config" }
 clap = { version = "4", features = ["derive"] }
 # The config file is JSON, the shape camera-box #1574 designed (its DisplayServiceConfig).
 # The house service stack (airuleset house-stack, reviewed 21.11.2026: axum 0.8.9, tokio 1.54).

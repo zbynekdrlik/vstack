@@ -1,9 +1,10 @@
-//! The HTTP API (vstack#51, the house service stack): `GET /api/status`, `GET`/`PUT /api/config`
-//! (validated, saved, applied live through a watch channel), and `/api/ws`, the status once a
-//! second for a live view. dcontroller picks sources through it.
+//! The HTTP API (vstack#51, the house service stack) dcontroller drives (dcontroller#197):
+//! `GET /api/status`, `GET`/`PUT /api/config` (validated, saved, applied live through a watch
+//! channel, revisioned by ETag / If-Match), `GET /api/sources` (what the box can show and play
+//! from, for dcontroller's pickers) and `/api/ws`, the status once a second.
 
-use crate::config::Config;
-use crate::counters::{Counters, Rates, Totals};
+use crate::config::{Config, Sources, Status};
+use crate::counters::{Counters, Rates};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -34,38 +35,58 @@ pub struct AppState {
     pub config_error: Arc<Mutex<Option<String>>>,
     /// Cleared at shutdown: an open /api/ws ends, so the HTTP drain never waits on it.
     pub running: Arc<std::sync::atomic::AtomicBool>,
+    /// What the box can show and play from (`GET /api/sources`), run on a blocking-pool thread
+    /// (the NDI wait, the device scans).
+    pub sources: Arc<dyn Fn() -> Sources + Send + Sync>,
+    /// One listing at a time: a burst of requests waits here, not on blocking-pool threads
+    /// (which the config save also uses).
+    pub listing: Arc<tokio::sync::Semaphore>,
+    /// How long a listing waits for its turn before answering 503 (a wedged scan, e.g. a hung
+    /// device call, never piles requests up without limit).
+    pub listing_wait: Duration,
+    /// When the running listing took its turn (`None` = none runs): its time queued for a
+    /// blocking thread included.
+    pub listing_since: Arc<Mutex<Option<Instant>>>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct Status {
-    pub app: &'static str,
-    pub version: &'static str,
-    pub config: Config,
-    pub config_error: Option<String>,
-    pub ndi_connected: bool,
-    pub totals: Totals,
-    pub rates: Rates,
-    pub av_offset_ms: f64,
-    pub limiter_reduction_db: f64,
+/// What a listing waits for its turn in the service.
+pub const LISTING_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a listing waits for the NDI finder to hear the LAN: a new finder needs a moment
+/// (ms), a kept one is up to date.
+pub fn ndi_wait_ms(new_finder: bool) -> u32 {
+    if new_finder {
+        1500
+    } else {
+        0
+    }
 }
 
 impl AppState {
     pub fn status(&self) -> Status {
         let c = &self.counters;
+        // one read: connected and the source's name always agree
+        let source = c.source();
         Status {
-            app: "vdisplay",
-            version: env!("CARGO_PKG_VERSION"),
+            app: "vdisplay".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
             config: self.config.borrow().clone(),
             config_error: self
                 .config_error
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
-            ndi_connected: c.ndi_connected.load(Ordering::Relaxed),
+            ndi_connected: source.is_some(),
+            ndi_source_name: source,
             totals: c.totals(),
             rates: *self.rates.lock().unwrap_or_else(|e| e.into_inner()),
             av_offset_ms: c.av_offset_us.load(Ordering::Relaxed) as f64 / 1000.0,
             limiter_reduction_db: c.limiter_reduction_mdb.load(Ordering::Relaxed) as f64 / 1000.0,
+            listing_busy_s: self
+                .listing_since
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .map(|t| t.elapsed().as_secs_f64()),
         }
     }
 }
@@ -75,15 +96,147 @@ pub fn router(state: AppState) -> Router {
         .route("/api/status", get(get_status))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/ws", get(ws))
+        .route("/api/sources", get(get_sources))
+        .fallback(page)
         .with_state(state)
 }
+
+/// The page and its files (vdisplay-ui's Trunk build, embedded with the `ui` feature).
+#[cfg(feature = "ui")]
+#[derive(rust_embed::Embed)]
+#[folder = "../vdisplay-ui/dist"]
+// A build without Trunk's output (CI's --all-features lint and tests) embeds nothing. The release
+// job does not build the page yet: its scope waits for the owner (vstack#51).
+#[allow_missing = true]
+struct Page;
+
+/// A file of the embedded page: its media type and bytes (`None` in a build without the page,
+/// or without Trunk's output).
+fn page_file(path: &str) -> Option<(String, Vec<u8>)> {
+    #[cfg(feature = "ui")]
+    {
+        Page::get(path).map(|f| (f.metadata.mimetype().to_string(), f.data.into_owned()))
+    }
+    #[cfg(not(feature = "ui"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// The web page at `/`, its files by name; a build without the page answers `/` with a line
+/// naming the API, any other path with 404.
+async fn page(method: axum::http::Method, uri: axum::http::Uri) -> Response {
+    // GET (and HEAD, its header-only twin) reads the page; any other method on an unknown path
+    // is 404 (not 405).
+    if !matches!(method, axum::http::Method::GET | axum::http::Method::HEAD) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let path = uri.path().trim_start_matches('/');
+    let path = if path.is_empty() { "index.html" } else { path };
+    if let Some((mime, data)) = page_file(path) {
+        return ([(axum::http::header::CONTENT_TYPE, mime)], data).into_response();
+    }
+    if path == "index.html" {
+        return NO_PAGE.into_response();
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+/// Merge the three listings into what `GET /api/sources` answers: a listing that failed leaves
+/// its list empty and says why in `errors`.
+pub fn sources_from(
+    ndi: Result<Vec<crate::config::NdiSource>, String>,
+    pcms: (Vec<String>, Vec<String>),
+    cards: (Vec<crate::config::CardInfo>, Vec<String>),
+) -> Sources {
+    let mut out = Sources {
+        cards: cards.0,
+        errors: cards.1,
+        ..Sources::default()
+    };
+    match ndi {
+        Ok(n) => out.ndi = n,
+        Err(e) => out.errors.push(e),
+    }
+    out.pcms = pcms.0;
+    out.errors.extend(pcms.1);
+    out
+}
+
+/// What `/` says in a build without the page.
+pub const NO_PAGE: &str =
+    "vdisplay: the API is /api/status, /api/config, /api/sources and /api/ws; the page is not in this build";
 
 async fn get_status(State(s): State<AppState>) -> Json<Status> {
     Json(s.status())
 }
 
-async fn get_config(State(s): State<AppState>) -> Json<Config> {
-    Json(s.config.borrow().clone())
+/// Marks a listing's scan as running for the status, until it ends, a panic included.
+struct Busy(Arc<Mutex<Option<Instant>>>);
+
+impl Busy {
+    fn start(since: Arc<Mutex<Option<Instant>>>) -> Self {
+        *since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        Self(since)
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+async fn get_sources(State(s): State<AppState>) -> Response {
+    let wait = tokio::time::timeout(s.listing_wait, s.listing.clone().acquire_owned()).await;
+    let permit = match wait {
+        Ok(Ok(p)) => p,
+        Ok(Err(_)) => return error(StatusCode::SERVICE_UNAVAILABLE, "shutting down".into()),
+        Err(_) => {
+            tracing::warn!(
+                "api: a listing waited {:?} for its turn; the running scan may be wedged",
+                s.listing_wait
+            );
+            let mut res = error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "an earlier listing is still running after {:?}",
+                    s.listing_wait
+                ),
+            );
+            // Retry-After is the turn wait, not an estimate of when a wedged scan ends: a retry
+            // may meet another 503 (status.listing_busy_s shows how long the scan has run).
+            res.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from(s.listing_wait.as_secs().max(1)),
+            );
+            return res;
+        }
+    };
+    let list = s.sources.clone();
+    // Busy from the moment the turn is taken (a scan queued for a blocking thread shows too).
+    let busy = Busy::start(s.listing_since.clone());
+    // The permit goes with the scan: a request dropped mid-scan still holds it until the scan ends.
+    match tokio::task::spawn_blocking(move || {
+        let _one_at_a_time = permit;
+        let _busy = busy;
+        list()
+    })
+    .await
+    {
+        Ok(sources) => Json(sources).into_response(),
+        Err(e) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("listing the sources: {e}"),
+        ),
+    }
+}
+
+async fn get_config(State(s): State<AppState>) -> Response {
+    let cfg = s.config.borrow().clone();
+    let etag = cfg.etag();
+    ([(axum::http::header::ETAG, etag)], Json(cfg)).into_response()
 }
 
 #[derive(Serialize)]
@@ -98,12 +251,38 @@ fn error(code: StatusCode, msg: String) -> Response {
 
 /// Replace the whole config: validate, save (temp file + rename, so a crash never leaves half a
 /// file), then apply. A refused config changes nothing.
-async fn put_config(State(s): State<AppState>, body: String) -> Response {
+async fn put_config(
+    State(s): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: String,
+) -> Response {
     let cfg = match Config::from_json(&body) {
         Ok(c) => c,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
     let _one_at_a_time = s.put_lock.lock().await;
+    // dcontroller#197: a write names the revision it was made from; another editor's write in
+    // between makes it stale (412), never a silent overwrite. Without If-Match it is taken as is.
+    // RFC 9110 5.3: repeated If-Match lines are one comma list
+    let lines: Vec<String> = headers
+        .get_all(axum::http::header::IF_MATCH)
+        .iter()
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).to_string())
+        .collect();
+    if !lines.is_empty() {
+        let want = lines.join(", ");
+        let current = s.config.borrow().clone();
+        if !current.if_match_allows(&want) {
+            // RFC 9110 13.1.1: a failed If-Match is 412 Precondition Failed
+            return error(
+                StatusCode::PRECONDITION_FAILED,
+                format!(
+                    "config changed since it was read (If-Match {want}, now {})",
+                    current.etag()
+                ),
+            );
+        }
+    }
     if let Err(e) = save(&s.config_path, &cfg).await {
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -116,7 +295,8 @@ async fn put_config(State(s): State<AppState>, body: String) -> Response {
     );
     s.config.send_replace(cfg.clone());
     *s.config_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    Json(cfg).into_response()
+    let etag = cfg.etag();
+    ([(axum::http::header::ETAG, etag)], Json(cfg)).into_response()
 }
 
 /// Write a config file atomically: a temp file, flushed to disk, renamed over the old one.

@@ -5,3 +5,4 @@ TARGETS.md
 *.key
 mutants.out/
 mutants.out.old/
+.playwright-mcp/

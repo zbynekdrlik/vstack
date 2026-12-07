@@ -26,6 +26,36 @@ struct Args {
     listen: String,
 }
 
+/// One NDI finder for the process's life (av-ndi's NdiFinder), made on the first listing.
+static FINDER: std::sync::Mutex<Option<av_ndi::ndi::NdiFinder>> = std::sync::Mutex::new(None);
+
+/// What the box can show and play from: the NDI sources it sees, its ALSA devices, its DRM cards.
+fn list_sources() -> vdisplay::config::Sources {
+    vdisplay::api::sources_from(
+        list_ndi(),
+        vdisplay::audio::list_pcms(),
+        vdisplay::kms::list_cards(),
+    )
+}
+
+/// The NDI sources the process's finder sees. The lock is held over a new finder's first wait
+/// (1.5 s): a listing that comes meanwhile waits for it, once in the process's life.
+fn list_ndi() -> Result<Vec<vdisplay::config::NdiSource>, String> {
+    let mut finder = FINDER.lock().unwrap_or_else(|e| e.into_inner());
+    let wait = vdisplay::api::ndi_wait_ms(finder.is_none());
+    if finder.is_none() {
+        *finder = Some(av_ndi::ndi::NdiFinder::new().map_err(|e| format!("ndi: {e:#}"))?);
+    }
+    let f = finder.as_mut().expect("set above");
+    Ok(f.sources(wait)
+        .into_iter()
+        .map(|s| vdisplay::config::NdiSource {
+            name: s.name,
+            address: s.address,
+        })
+        .collect())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -36,7 +66,7 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     // A refused file does not stop the service: it runs on the defaults, the status names the
     // error and a valid PUT replaces it (a crash loop would leave nothing to PUT to).
-    let (config, config_error) = match Config::load(&args.config) {
+    let (config, config_error) = match vdisplay::config::load(&args.config) {
         Ok(c) => (c, None),
         Err(e) => {
             tracing::error!("{e}; running on the defaults until a valid config is PUT");
@@ -58,6 +88,10 @@ async fn main() -> Result<()> {
         put_lock: Arc::default(),
         config_error: Arc::new(Mutex::new(config_error)),
         running: Arc::new(AtomicBool::new(true)),
+        sources: Arc::new(list_sources),
+        listing: Arc::new(tokio::sync::Semaphore::new(1)),
+        listing_wait: vdisplay::api::LISTING_WAIT,
+        listing_since: Arc::default(),
     };
     let running = state.running.clone();
     let shared = Arc::new(Shared::default());

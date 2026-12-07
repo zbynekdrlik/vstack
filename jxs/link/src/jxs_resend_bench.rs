@@ -429,6 +429,14 @@ mod tests {
         // the relay dropped 18 data datagrams (and 2 parity) per frame: exactly those came back
         assert_eq!(h.recovered, 3 * 18, "only what the relay dropped: {o:?}");
         assert_eq!((o.clean_damaged, o.dropped_busy), (0, 0), "{o:?}");
-        assert_eq!((o.resent, o.resend_capped), (3 * 18, 0), "{o:?}");
+        assert_eq!(o.resend_capped, 0, "{o:?}");
+        // One resend per dropped datagram, unless a resend came after the hold's re-ask (a slow
+        // run, e.g. under coverage instrumentation): the repeated round asks again and the
+        // sender resends again. The recovered count above stays exact either way.
+        if h.repeated == 0 {
+            assert_eq!(o.resent, 3 * 18, "{o:?}");
+        } else {
+            assert!(o.resent > 3 * 18, "a repeated round resends again: {o:?}");
+        }
     }
 }
