@@ -44,6 +44,8 @@ pub struct AppState {
     /// How long a listing waits for its turn before answering 503 (a wedged scan, e.g. a hung
     /// device call, never piles requests up without limit).
     pub listing_wait: Duration,
+    /// When the running listing's scan started (`None` = none runs).
+    pub listing_since: Arc<Mutex<Option<Instant>>>,
 }
 
 /// What a listing waits for its turn in the service.
@@ -79,6 +81,11 @@ impl AppState {
             rates: *self.rates.lock().unwrap_or_else(|e| e.into_inner()),
             av_offset_ms: c.av_offset_us.load(Ordering::Relaxed) as f64 / 1000.0,
             limiter_reduction_db: c.limiter_reduction_mdb.load(Ordering::Relaxed) as f64 / 1000.0,
+            listing_busy_s: self
+                .listing_since
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .map(|t| t.elapsed().as_secs_f64()),
         }
     }
 }
@@ -89,7 +96,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/ws", get(ws))
         .route("/api/sources", get(get_sources))
-        .fallback(get(page))
+        .fallback(page)
         .with_state(state)
 }
 
@@ -118,7 +125,11 @@ fn page_file(path: &str) -> Option<(String, Vec<u8>)> {
 
 /// The web page at `/`, its files by name; a build without the page answers `/` with a line
 /// naming the API, any other path with 404.
-async fn page(uri: axum::http::Uri) -> Response {
+async fn page(method: axum::http::Method, uri: axum::http::Uri) -> Response {
+    // Only GET reads the page; any other method on an unknown path is 404 (not 405).
+    if method != axum::http::Method::GET {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let path = uri.path().trim_start_matches('/');
     let path = if path.is_empty() { "index.html" } else { path };
     if let Some((mime, data)) = page_file(path) {
@@ -160,25 +171,38 @@ async fn get_status(State(s): State<AppState>) -> Json<Status> {
 }
 
 async fn get_sources(State(s): State<AppState>) -> Response {
-    let permit = match tokio::time::timeout(s.listing_wait, s.listing.clone().acquire_owned()).await
-    {
+    let wait = tokio::time::timeout(s.listing_wait, s.listing.clone().acquire_owned()).await;
+    let permit = match wait {
         Ok(Ok(p)) => p,
         Ok(Err(_)) => return error(StatusCode::SERVICE_UNAVAILABLE, "shutting down".into()),
         Err(_) => {
-            return error(
+            tracing::warn!(
+                "api: a listing waited {:?} for its turn; the running scan may be wedged",
+                s.listing_wait
+            );
+            let mut res = error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!(
                     "an earlier listing is still running after {:?}",
                     s.listing_wait
                 ),
-            )
+            );
+            res.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from(s.listing_wait.as_secs().max(1)),
+            );
+            return res;
         }
     };
     let list = s.sources.clone();
+    let since = s.listing_since.clone();
     // The permit goes with the scan: a request dropped mid-scan still holds it until the scan ends.
     match tokio::task::spawn_blocking(move || {
         let _one_at_a_time = permit;
-        list()
+        *since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        let out = list();
+        *since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        out
     })
     .await
     {

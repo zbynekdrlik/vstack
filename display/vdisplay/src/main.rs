@@ -91,6 +91,7 @@ async fn main() -> Result<()> {
         sources: Arc::new(list_sources),
         listing: Arc::new(tokio::sync::Semaphore::new(1)),
         listing_wait: vdisplay::api::LISTING_WAIT,
+        listing_since: Arc::default(),
     };
     let running = state.running.clone();
     let shared = Arc::new(Shared::default());

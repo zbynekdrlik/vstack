@@ -250,6 +250,13 @@ fn the_etag_follows_the_content() {
 }
 
 #[test]
+fn the_default_configs_etag_is_pinned() {
+    // A changed hash, or a changed JSON shape (field order, pretty print), changes every tag a
+    // client holds: that must be a deliberate change. (Also what the live service sent on dev1.)
+    assert_eq!(Config::default().etag(), "\"252a8d5241f6f686\"");
+}
+
+#[test]
 fn the_etag_is_fnv_1a_of_the_json() {
     // FNV-1a 64 of the JSON bytes, computed here independently
     let c = Config::default();

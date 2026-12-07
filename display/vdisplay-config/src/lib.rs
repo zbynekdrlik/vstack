@@ -363,6 +363,9 @@ pub struct Status {
     pub rates: Rates,
     pub av_offset_ms: f64,
     pub limiter_reduction_db: f64,
+    /// How long the running `GET /api/sources` scan has taken (s), `None` when none runs: a
+    /// large value is a wedged device call holding every later listing off.
+    pub listing_busy_s: Option<f64>,
 }
 
 /// What the box can show and play from (`GET /api/sources`, dcontroller#197: the pickers).

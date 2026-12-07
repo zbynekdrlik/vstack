@@ -17,6 +17,7 @@ fn state(dir: &tempfile::TempDir) -> (AppState, watch::Receiver<Config>) {
         running: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         listing: Arc::new(tokio::sync::Semaphore::new(1)),
         listing_wait: LISTING_WAIT,
+        listing_since: Arc::default(),
         sources: Arc::new(|| Sources {
             ndi: vec![crate::config::NdiSource {
                 name: "STRIH-SNV (program)".into(),
@@ -539,8 +540,24 @@ async fn a_wedged_listing_turns_the_next_away_after_its_wait() {
         tokio::spawn(async move { call(&s, "GET", "/api/sources", "").await.0 })
     };
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let (code, v) = call(&s, "GET", "/api/sources", "").await;
-    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+    let busy = s
+        .status()
+        .listing_busy_s
+        .expect("the first scan is running");
+    assert!(busy > 0.0 && busy < 1.0, "{busy}");
+    let res = router(s.clone())
+        .oneshot(
+            Request::builder()
+                .uri("/api/sources")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(res.headers()["retry-after"], "1");
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert!(
         v["error"]
             .as_str()
@@ -549,10 +566,28 @@ async fn a_wedged_listing_turns_the_next_away_after_its_wait() {
         "{v}"
     );
     assert_eq!(first.await.unwrap(), StatusCode::OK);
+    assert_eq!(s.status().listing_busy_s, None, "the scan ended");
 }
 
 #[test]
 fn only_a_new_finder_waits_for_the_lan() {
     assert_eq!(ndi_wait_ms(true), 1500);
     assert_eq!(ndi_wait_ms(false), 0);
+}
+
+#[tokio::test]
+async fn another_method_on_an_unknown_path_is_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    let res = router(s)
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/confg")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }

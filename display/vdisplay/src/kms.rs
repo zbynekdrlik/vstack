@@ -303,6 +303,9 @@ impl KmsOutput {
             if paths.is_empty() && !errors.is_empty() {
                 bail!("{}", errors.join("; "));
             }
+            for e in &errors {
+                tracing::warn!("kms: {e}");
+            }
             paths
         } else {
             vec![cfg.card.clone()]
