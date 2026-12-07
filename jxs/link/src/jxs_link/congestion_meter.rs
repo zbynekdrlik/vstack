@@ -81,8 +81,9 @@ impl WallSteps {
         realtime_minus_monotonic_100ns() - self.offset0
     }
 
-    /// Test only: as if the wall clock had stepped by `by_100ns` since this was made.
-    #[cfg(test)]
+    /// Test only (the receiver's tests, which need the codec): as if the wall clock had stepped
+    /// by `by_100ns` since this was made.
+    #[cfg(all(test, feature = "jxs"))]
     pub(crate) fn stepped(self, by_100ns: i64) -> Self {
         Self {
             offset0: self.offset0 - by_100ns,
