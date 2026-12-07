@@ -329,4 +329,39 @@ mod tests {
             c.audio.pcm = String::new();
         }));
     }
+
+    /// ECMA-262's `\s` (WhiteSpace: TAB VT FF SP NBSP ZWNBSP and Zs; LineTerminator: LF CR
+    /// LS PS), as the spec lists it.
+    fn ecma_space(c: char) -> bool {
+        matches!(
+            c,
+            '\t' | '\u{b}'
+                | '\u{c}'
+                | ' '
+                | '\u{a0}'
+                | '\u{feff}'
+                | '\n'
+                | '\r'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{1680}'
+                | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+        )
+    }
+
+    #[test]
+    fn the_non_space_pattern_and_blank_agree_on_every_character() {
+        // `[^\s\u0085]` refuses a text of ECMA spaces and NEL only; validate's blank() must
+        // call exactly those characters space
+        for c in (0..=0x10ffff).filter_map(char::from_u32) {
+            assert_eq!(
+                blank(&c.to_string()),
+                ecma_space(c) || c == '\u{85}',
+                "U+{:04X}",
+                c as u32
+            );
+        }
+        assert!(blank(""));
+        assert!(!blank(" a "));
+    }
 }

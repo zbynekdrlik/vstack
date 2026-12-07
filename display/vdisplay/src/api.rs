@@ -447,6 +447,8 @@ pub async fn run_rates(
     loop {
         tick.tick().await;
         let now = (Instant::now(), counters.totals());
+        // (a connect between the totals and this read tags one reading with the new source:
+        // the window then starts a tick early, its rates still the new source's own)
         let source = counters.source();
         let w = ring.push(
             now.0.duration_since(start).as_secs_f64(),

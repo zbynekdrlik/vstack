@@ -12,6 +12,13 @@ pub use schema::config_schema;
 
 use serde::{Deserialize, Serialize};
 
+/// A text with nothing but spaces: Unicode White_Space and U+FEFF, exactly the characters the
+/// schema's `[^\s\u0085]` pattern (ECMA `\s` and NEL) counts as space, so the form and the
+/// service refuse the same names.
+pub fn blank(s: &str) -> bool {
+    s.chars().all(|c| c.is_whitespace() || c == '\u{feff}')
+}
+
 /// The config format this build reads.
 pub const CONFIG_VERSION: u32 = 1;
 
@@ -262,7 +269,7 @@ impl Config {
                 self.version
             ));
         }
-        if matches!(self.video.ndi_source.as_deref(), Some(s) if s.trim().is_empty()) {
+        if matches!(self.video.ndi_source.as_deref(), Some(s) if blank(s)) {
             return Err("video.ndi_source: empty (use null for the fleet default source)".into());
         }
         let a = &self.audio;
@@ -273,7 +280,7 @@ impl Config {
                     .into(),
             );
         }
-        if a.source != AudioSource::Off && a.pcm.trim().is_empty() {
+        if a.source != AudioSource::Off && blank(&a.pcm) {
             return Err("audio.pcm: empty (an ALSA playback device)".into());
         }
         if !(LATENCY_MIN_MS..=LATENCY_MAX_MS).contains(&a.latency_ms) {
@@ -303,7 +310,7 @@ impl Config {
                 o.card
             ));
         }
-        if o.connector.trim().is_empty() {
+        if blank(&o.connector) {
             return Err("output.connector: empty (use \"auto\" or a DRM connector name)".into());
         }
         parse_output_mode(&o.mode).map_err(|e| format!("output.{e}"))?;

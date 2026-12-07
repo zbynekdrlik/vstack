@@ -38,7 +38,8 @@ pub struct HealthWindow {
     pub secs: f64,
     /// The rates over the whole window.
     pub rates: Rates,
-    /// The A/V offset that held through the window (ms): the readings' median by size, so one
+    /// The A/V offset that held through the window (ms): the readings' upper median by size (of
+    /// six, the fourth smallest), so one
     /// or two samples taken mid-alignment never read as out of sync, and an offset swinging
     /// across zero is judged by how far it swings, not by its one pass through 0.
     pub av_offset_ms: f64,
