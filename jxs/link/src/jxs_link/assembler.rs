@@ -641,7 +641,10 @@ impl FrameAssembler {
                 last_arrival: slot.last_arrival,
                 held: slot.slices[..slot.count].iter().any(|c| c.asks > 0),
                 missing_dgrams: slot.missing_dgrams(),
-                joined: slot.joined,
+                // The first frame delivered after an open or a resync is joined too, even when a
+                // straggler of it claimed its slot after the frame that was first claimed: its
+                // start also went by before the receiver listened (vstack#52).
+                joined: slot.joined || self.last_done.is_none(),
             };
             slot.active = false;
             self.last_done = Some(report.timecode);

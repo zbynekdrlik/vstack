@@ -207,6 +207,13 @@ type Callback = Box<dyn FnMut(&FrameReport, Option<&YuvPlanes>, bool) + Send>;
 /// which steps the sender's bpp down). A frame decoded through a decoder open from the whole frame
 /// is late by the receiver's own init, not by the path: it never counts (vstack #21, camera-box
 /// #1536: the open after a bpp step up made that frame late, and the sender stepped straight back).
+/// A frame that tells the sender nothing of its codec time or lateness: one decoded through a
+/// decoder open (vstack #21), or the joined one (vstack#52: it waited for a newer frame to close
+/// it, and its time is the receiver's start, not the path's).
+pub(crate) fn no_codec_sample(opened: bool, joined: bool) -> bool {
+    opened || joined
+}
+
 pub(crate) fn reports_late(latency_ms: f64, late_ms: f64, opened: bool) -> bool {
     !opened && latency_ms > late_ms
 }
@@ -703,6 +710,7 @@ impl JxsReceiver {
                 );
             }
             if *ok {
+                let no_codec = no_codec_sample(*opened, r.joined);
                 let latency_ms = ms(decoded_at - tc);
                 self.window.note_frame(
                     latency_ms,
@@ -712,11 +720,11 @@ impl JxsReceiver {
                 );
                 // a held frame's decode time includes its wait for a resend: no codec sample
                 let decode_us =
-                    report_decode_us(*decoded_at, r.last_arrival, *opened).filter(|_| !r.held);
+                    report_decode_us(*decoded_at, r.last_arrival, no_codec).filter(|_| !r.held);
                 self.report.note_frame(
                     lost,
                     r.timecode,
-                    reports_late(latency_ms, self.late_bound_ms(), *opened),
+                    reports_late(latency_ms, self.late_bound_ms(), no_codec),
                     decode_us,
                 );
             } else {
@@ -788,6 +796,15 @@ impl JxsReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neither_an_opened_nor_a_joined_frame_is_a_codec_sample() {
+        // vstack#52: a joined frame's decode time and lateness are the receiver's start
+        assert!(!no_codec_sample(false, false));
+        assert!(no_codec_sample(true, false));
+        assert!(no_codec_sample(false, true));
+        assert!(no_codec_sample(true, true));
+    }
 
     #[test]
     fn a_frame_decoded_through_an_open_is_never_reported_late() {
