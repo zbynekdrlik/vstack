@@ -44,7 +44,8 @@ pub struct AppState {
     /// How long a listing waits for its turn before answering 503 (a wedged scan, e.g. a hung
     /// device call, never piles requests up without limit).
     pub listing_wait: Duration,
-    /// When the running listing's scan started (`None` = none runs).
+    /// When the running listing took its turn (`None` = none runs): its time queued for a
+    /// blocking thread included.
     pub listing_since: Arc<Mutex<Option<Instant>>>,
 }
 
@@ -204,6 +205,8 @@ async fn get_sources(State(s): State<AppState>) -> Response {
                     s.listing_wait
                 ),
             );
+            // Retry-After is the turn wait, not an estimate of when a wedged scan ends: a retry
+            // may meet another 503 (status.listing_busy_s shows how long the scan has run).
             res.headers_mut().insert(
                 axum::http::header::RETRY_AFTER,
                 axum::http::HeaderValue::from(s.listing_wait.as_secs().max(1)),
