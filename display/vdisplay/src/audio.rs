@@ -142,7 +142,7 @@ impl Queue {
         }
         if self.channels.load(Ordering::Relaxed) as usize != ch {
             // Mapped for a device that was reopened meanwhile: lost, and counted as such.
-            Counters::add(&counters.audio_overruns, 1);
+            Counters::add(&counters.audio_reopen_drops, 1);
             return mapped.len() / ch;
         }
         // Make room first, so the queue never grows past its bound (no reallocation under the
@@ -217,17 +217,27 @@ impl Queue {
                 // under that same lock, so the bound holds whatever was pushed meanwhile.
                 drop(q);
                 let padded = VecDeque::with_capacity(want + max + Self::margin(rate as u32, ch));
-                self.pad_into(padded, want, ch, max)
+                self.pad_into(padded, want, ch, rate as u32, max)
             }
         }
     }
 
     /// Put `want` samples of silence before the queue, inside `padded` (allocated by the caller
     /// with the lock released), unless the device was reopened with another channel count than
-    /// `ch` since: that silence would shift the new interleave. `true` when some was added.
-    pub fn pad_into(&self, mut padded: VecDeque<f32>, want: usize, ch: usize, max: usize) -> bool {
+    /// `ch` or another rate than `rate` since: that silence was sized for the old stream. `true`
+    /// when some was added.
+    pub fn pad_into(
+        &self,
+        mut padded: VecDeque<f32>,
+        want: usize,
+        ch: usize,
+        rate: u32,
+        max: usize,
+    ) -> bool {
         let mut q = self.lock();
-        if self.channels.load(Ordering::Relaxed) as usize != ch {
+        if self.channels.load(Ordering::Relaxed) as usize != ch
+            || self.rate.load(Ordering::Relaxed) != rate
+        {
             return false;
         }
         let n = want.min(max.saturating_sub(q.len()));

@@ -241,9 +241,14 @@ fn a_frame_mapped_for_a_reopened_device_is_not_queued() {
         "the frame is lost ..."
     );
     assert_eq!(
-        c.audio_overruns.load(Ordering::Relaxed),
+        c.audio_reopen_drops.load(Ordering::Relaxed),
         1,
         "... and counted"
+    );
+    assert_eq!(
+        c.audio_overruns.load(Ordering::Relaxed),
+        0,
+        "not as an overrun"
     );
     assert_eq!(q.queued(), Duration::ZERO);
     assert_eq!(
@@ -301,11 +306,14 @@ fn padding_for_a_reopened_device_is_not_applied() {
     q.push(&[0.0; 960], 2, 48_000, &c);
     // Allocated for 2 channels, but the device now has 6: nothing lands.
     q.channels.store(6, Ordering::Relaxed);
-    assert!(!q.pad_into(VecDeque::new(), 480, 2, 96_000));
+    assert!(!q.pad_into(VecDeque::new(), 480, 2, 48_000, 96_000));
     q.channels.store(2, Ordering::Relaxed);
     assert_eq!(q.queued(), Duration::from_millis(10));
-    // For the same count it lands, in front.
-    assert!(q.pad_into(VecDeque::new(), 480, 2, 96_000));
+    // Sized for another rate (the stream reopened at 44.1 kHz): nothing lands either.
+    assert!(!q.pad_into(VecDeque::new(), 480, 2, 44_100, 96_000));
+    assert_eq!(q.queued(), Duration::from_millis(10));
+    // For the same count and rate it lands, in front.
+    assert!(q.pad_into(VecDeque::new(), 480, 2, 48_000, 96_000));
     assert_eq!(q.queued(), Duration::from_millis(15));
 }
 

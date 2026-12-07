@@ -19,6 +19,8 @@ pub struct Counters {
     pub audio_underruns: AtomicU64,
     /// Audio dropped because the output could not take it (its queue was full).
     pub audio_overruns: AtomicU64,
+    /// Audio frames dropped because the device reopened while they were mapped for it.
+    pub audio_reopen_drops: AtomicU64,
     /// Times the sound was moved (dropped or padded) to play with the picture.
     pub av_corrections: AtomicU64,
     /// The sound's delay (queued + the device's) minus the picture's measured arrival-to-flip
@@ -38,6 +40,7 @@ pub struct Totals {
     pub audio_frames: u64,
     pub audio_underruns: u64,
     pub audio_overruns: u64,
+    pub audio_reopen_drops: u64,
     pub av_corrections: u64,
 }
 
@@ -52,6 +55,7 @@ impl Counters {
             audio_frames: r(&self.audio_frames),
             audio_underruns: r(&self.audio_underruns),
             audio_overruns: r(&self.audio_overruns),
+            audio_reopen_drops: r(&self.audio_reopen_drops),
             av_corrections: r(&self.av_corrections),
         }
     }
@@ -102,6 +106,7 @@ mod tests {
         Counters::add(&c.audio_frames, 4);
         Counters::add(&c.audio_underruns, 5);
         Counters::add(&c.audio_overruns, 6);
+        Counters::add(&c.audio_reopen_drops, 9);
         Counters::add(&c.av_corrections, 7);
         assert_eq!(
             c.totals(),
@@ -113,6 +118,7 @@ mod tests {
                 audio_frames: 4,
                 audio_underruns: 5,
                 audio_overruns: 6,
+                audio_reopen_drops: 9,
                 av_corrections: 7,
             }
         );
@@ -128,6 +134,7 @@ mod tests {
             audio_frames: 1000,
             audio_underruns: 0,
             audio_overruns: 0,
+            audio_reopen_drops: 0,
             av_corrections: 0,
         };
         let now = Totals {
@@ -138,6 +145,7 @@ mod tests {
             audio_frames: 1094,
             audio_underruns: 2,
             audio_overruns: 0,
+            audio_reopen_drops: 0,
             av_corrections: 0,
         };
         let r = Rates::between(before, now, 2.0);

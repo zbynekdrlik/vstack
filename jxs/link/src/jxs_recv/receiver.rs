@@ -695,8 +695,9 @@ impl JxsReceiver {
             let tc = r.timecode as i64;
             // A frame joined mid-way (the first after open or a resync) says nothing of the path:
             // its missing slices went by before the receiver listened (vstack#52), and its
-            // arrival and span are cut short. It is shown and counted as a frame, never as a loss,
-            // and never reaches the congestion meter.
+            // arrival and span are cut short. It is no loss and never reaches the congestion
+            // meter; the window still shows it as one frame with its own first arrival, latency
+            // and span (what this receiver saw of it).
             let lost = if r.joined { 0 } else { r.lost_slices };
             if !r.joined {
                 self.window.max_missing_dgrams =
