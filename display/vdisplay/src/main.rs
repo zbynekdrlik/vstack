@@ -90,6 +90,7 @@ async fn main() -> Result<()> {
         config_error: Arc::new(Mutex::new(config_error)),
         running: Arc::new(AtomicBool::new(true)),
         sources: Arc::new(list_sources),
+        listing: Arc::new(tokio::sync::Semaphore::new(1)),
     };
     let running = state.running.clone();
     let shared = Arc::new(Shared::default());

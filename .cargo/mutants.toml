@@ -13,7 +13,7 @@ exclude_globs = ["jxs/sys/csrc/**", "jxs/link/src/jxs_resend_bench.rs", "jxs/lin
 exclude_re = [
   # vstack#51 vdisplay, device-bound plumbing (not equivalent: CI has no DRM card, ALSA device or
   # NDI source). Each function's decisions live in pure, tested code (pick_connector, pick_mode,
-  # draw, cea_timing, Queue, buffer_frames, AudioPath, silent, Shared, Config::load); what is left
+  # draw, cea_timing, Queue, buffer_frames, AudioPath, silent, Shared, config::load, sources_from, card_nodes); what is left
   # opens the device, loops and retries.
   '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: .* in KmsOutput::(open|open_card|present|wait_flip)$',
   '^display/vdisplay/src/audio\.rs:[0-9]+:[0-9]+: .* in (run_output|open_stream)$',
@@ -21,7 +21,7 @@ exclude_re = [
   '^display/vdisplay/src/main\.rs:[0-9]+:[0-9]+: .* in main$',
   # The device scans behind GET /api/sources (DRM cards, ALSA devices, the NDI finder's first
   # wait): device-bound; their shape is vdisplay-config's (mode_text) and the API test's.
-  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: (replace (list_cards|card_paths) -> .*|.* in (list_cards|card_paths))$',
+  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: (replace (list_cards|card_paths|read_card) -> .*|.* in (list_cards|card_paths|read_card))$',
   '^display/vdisplay/src/audio\.rs:[0-9]+:[0-9]+: (replace list_pcms -> .*|.* in list_pcms)$',
   '^display/vdisplay/src/main\.rs:[0-9]+:[0-9]+: (replace (list_sources|list_ndi) -> .*|.* in (list_sources|list_ndi))$',
   # The embedded page's file lookup: its answer depends on Trunk's output being in the build
@@ -135,10 +135,10 @@ exclude_re = [
   # CPU-bound, not equivalent: AVX2 detection returning true differs only on a CPU without AVX2,
   # and the gate runners have it (the test asserts both against /proc/cpuinfo and catches it on
   # such a CPU). The non-x86_64 bodies are cfg'd out of the x86_64 gate build: no test runs them.
-  '^av/ndi/src/ndi\.rs:787:9: replace NdiSender::detect_avx2 -> bool with true$',
-  '^av/ndi/src/ndi\.rs:1606:5: replace has_avx2 -> bool with true$',
-  '^av/ndi/src/ndi\.rs:792:9: replace NdiSender::detect_avx2 -> bool with true$',
-  '^av/ndi/src/ndi\.rs:1611:5: replace has_avx2 -> bool with true$',
+  # Anchored to the function, not its line (line pins drifted as ndi.rs grew): only the `true`
+  # replacement is excluded, `false` stays tested.
+  '^av/ndi/src/ndi\.rs:[0-9]+:[0-9]+: replace NdiSender::detect_avx2 -> bool with true$',
+  '^av/ndi/src/ndi\.rs:[0-9]+:[0-9]+: replace has_avx2 -> bool with true$',
   # Equivalent, pinned to line:col. In wait_for_next_boundary_100ns the wait is clamped to >= 0,
   # and `>=` only adds thread::sleep(Duration::ZERO), which returns at once: same boundary.
   '^av/ndi/src/ndi\.rs:80:19: replace > with >= in wait_for_next_boundary_100ns$',

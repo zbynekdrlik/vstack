@@ -397,16 +397,14 @@ pub struct ConnectorInfo {
     /// What `output.connector` takes, e.g. `HDMI-A-1`.
     pub name: String,
     pub connected: bool,
-    /// What `output.mode` takes, the sink's list (`WxH@Hz`, `i` appended for interlaced).
+    /// What `output.mode` takes: the progressive modes the sink lists (`WxH@Hz`).
     pub modes: Vec<String>,
 }
 
-/// A mode as `output.mode` writes it: `1920x1080@50`, `1920x1080@50i` for an interlaced one.
-pub fn mode_text(width: u32, height: u32, refresh_hz: u32, interlaced: bool) -> String {
-    format!(
-        "{width}x{height}@{refresh_hz}{}",
-        if interlaced { "i" } else { "" }
-    )
+/// A mode as `output.mode` takes it: `1920x1080@50` (progressive: vdisplay never sets an
+/// interlaced mode, so none is listed).
+pub fn mode_text(width: u32, height: u32, refresh_hz: u32) -> String {
+    format!("{width}x{height}@{refresh_hz}")
 }
 
 #[cfg(test)]

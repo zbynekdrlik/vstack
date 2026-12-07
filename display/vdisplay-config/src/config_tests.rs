@@ -262,12 +262,12 @@ fn the_etag_is_fnv_1a_of_the_json() {
 
 #[test]
 fn a_listed_mode_reads_as_output_mode_takes_it() {
-    assert_eq!(mode_text(1920, 1080, 50, false), "1920x1080@50");
-    assert_eq!(mode_text(1920, 1080, 50, true), "1920x1080@50i");
-    // a progressive listed mode is a valid output.mode
-    assert!(parse_output_mode(&mode_text(1280, 720, 60, false))
-        .unwrap()
-        .is_some());
+    assert_eq!(mode_text(1920, 1080, 50), "1920x1080@50");
+    // every listed mode is one output.mode accepts
+    for (w, h, hz) in [(1920, 1080, 50), (1280, 720, 60), (3840, 2160, 30)] {
+        let m = parse_output_mode(&mode_text(w, h, hz)).unwrap().unwrap();
+        assert_eq!((m.width, m.height, m.refresh_hz), (w, h, hz));
+    }
 }
 
 #[test]

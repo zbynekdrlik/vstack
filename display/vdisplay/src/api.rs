@@ -38,6 +38,9 @@ pub struct AppState {
     /// What the box can show and play from (`GET /api/sources`), read on the request's own
     /// blocking thread (the NDI wait, the device scans).
     pub sources: Arc<dyn Fn() -> Sources + Send + Sync>,
+    /// One listing at a time: a burst of requests waits here, not on blocking-pool threads
+    /// (which the config save also uses).
+    pub listing: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -116,10 +119,11 @@ async fn page(uri: axum::http::Uri) -> Response {
 pub fn sources_from(
     ndi: Result<Vec<crate::config::NdiSource>, String>,
     pcms: Result<Vec<String>, String>,
-    cards: Vec<crate::config::CardInfo>,
+    cards: (Vec<crate::config::CardInfo>, Vec<String>),
 ) -> Sources {
     let mut out = Sources {
-        cards,
+        cards: cards.0,
+        errors: cards.1,
         ..Sources::default()
     };
     match ndi {
@@ -142,6 +146,9 @@ async fn get_status(State(s): State<AppState>) -> Json<Status> {
 }
 
 async fn get_sources(State(s): State<AppState>) -> Response {
+    let Ok(_one) = s.listing.acquire().await else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "shutting down".into());
+    };
     let list = s.sources.clone();
     match tokio::task::spawn_blocking(move || list()).await {
         Ok(sources) => Json(sources).into_response(),
@@ -182,8 +189,14 @@ async fn put_config(
     let _one_at_a_time = s.put_lock.lock().await;
     // dcontroller#197: a write names the revision it was made from; another editor's write in
     // between makes it stale (409), never a silent overwrite. Without If-Match it is taken as is.
-    if let Some(want) = headers.get(axum::http::header::IF_MATCH) {
-        let want = String::from_utf8_lossy(want.as_bytes()).to_string();
+    // RFC 9110 5.3: repeated If-Match lines are one comma list
+    let lines: Vec<String> = headers
+        .get_all(axum::http::header::IF_MATCH)
+        .iter()
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).to_string())
+        .collect();
+    if !lines.is_empty() {
+        let want = lines.join(", ");
         let current = s.config.borrow().clone();
         if !current.if_match_allows(&want) {
             // RFC 9110 13.1.1: a failed If-Match is 412 Precondition Failed

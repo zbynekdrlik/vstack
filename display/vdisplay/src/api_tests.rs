@@ -15,6 +15,7 @@ fn state(dir: &tempfile::TempDir) -> (AppState, watch::Receiver<Config>) {
         put_lock: Arc::default(),
         config_error: Arc::default(),
         running: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        listing: Arc::new(tokio::sync::Semaphore::new(1)),
         sources: Arc::new(|| Sources {
             ndi: vec![crate::config::NdiSource {
                 name: "STRIH-SNV (program)".into(),
@@ -413,7 +414,7 @@ fn a_failed_listing_leaves_its_list_empty_and_says_why() {
             address: None,
         }]),
         Ok(vec!["default".into()]),
-        vec![card.clone()],
+        (vec![card.clone()], vec![]),
     );
     assert_eq!(ok.ndi[0].name, "CAM-2 (usb)");
     assert_eq!(ok.pcms, ["default"]);
@@ -422,8 +423,74 @@ fn a_failed_listing_leaves_its_list_empty_and_says_why() {
     let bad = sources_from(
         Err("ndi: no runtime".into()),
         Err("alsa: busy".into()),
-        vec![],
+        (vec![], vec!["/dev/dri/card0: permission denied".into()]),
     );
     assert!(bad.ndi.is_empty() && bad.pcms.is_empty());
-    assert_eq!(bad.errors, ["ndi: no runtime", "alsa: busy"]);
+    assert_eq!(
+        bad.errors,
+        [
+            "/dev/dri/card0: permission denied",
+            "ndi: no runtime",
+            "alsa: busy"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn repeated_if_match_lines_are_one_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, rx) = state(&dir);
+    let tag = Config::default().etag();
+    let mut c = Config::default();
+    c.audio.gain_db = 2.0;
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/api/config")
+        .header("if-match", "\"0000000000000000\"")
+        .header("if-match", tag.as_str())
+        .body(Body::from(c.to_json()))
+        .unwrap();
+    let res = router(s).oneshot(req).await.unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::OK,
+        "the second line names the current tag"
+    );
+    assert_eq!(rx.borrow().audio.gain_db, 2.0);
+}
+
+#[tokio::test]
+async fn listings_run_one_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _rx) = state(&dir);
+    let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (r, m) = (running.clone(), most.clone());
+    s.sources = Arc::new(move || {
+        let now = r.fetch_add(1, Ordering::SeqCst) + 1;
+        m.fetch_max(now, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(30));
+        r.fetch_sub(1, Ordering::SeqCst);
+        Sources::default()
+    });
+    let calls: Vec<_> = (0..4)
+        .map(|_| {
+            let s = s.clone();
+            tokio::spawn(async move { call(&s, "GET", "/api/sources", "").await.0 })
+        })
+        .collect();
+    for c in calls {
+        assert_eq!(c.await.unwrap(), StatusCode::OK);
+    }
+    assert_eq!(most.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_closed_listing_gate_answers_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    s.listing.close();
+    let (code, v) = call(&s, "GET", "/api/sources", "").await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(v["error"], "shutting down");
 }

@@ -201,52 +201,61 @@ pub fn card_nodes(names: impl IntoIterator<Item = String>) -> Vec<String> {
     cards.into_iter().map(|(_, p)| p).collect()
 }
 
-/// The card nodes in /dev/dri.
-fn card_paths() -> Vec<String> {
-    let names = std::fs::read_dir("/dev/dri")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok());
-    card_nodes(names)
+/// The card nodes in /dev/dri, or why that directory could not be read.
+fn card_paths() -> Result<Vec<String>, String> {
+    let dir = std::fs::read_dir("/dev/dri").map_err(|e| format!("/dev/dri: {e}"))?;
+    Ok(card_nodes(
+        dir.flatten()
+            .filter_map(|e| e.file_name().into_string().ok()),
+    ))
 }
 
-/// The DRM cards this box has, their connectors and the modes each lists (`GET /api/sources`).
-/// A card that cannot be read is left out.
-pub fn list_cards() -> Vec<vdisplay_config::CardInfo> {
-    card_paths()
-        .into_iter()
-        .filter_map(|path| {
-            // Read only, and the connectors as last probed (no forced probe): a listing must not
-            // disturb the output that is showing the picture.
-            let file = std::fs::OpenOptions::new().read(true).open(&path).ok()?;
-            let card = Card(file);
-            let res = card.resource_handles().ok()?;
-            let connectors = res
-                .connectors()
+/// The DRM cards this box has, their connectors and the modes `output.mode` can take (the
+/// progressive ones the sink lists), for `GET /api/sources`; and, for each card that could not
+/// be read, why.
+pub fn list_cards() -> (Vec<vdisplay_config::CardInfo>, Vec<String>) {
+    let paths = match card_paths() {
+        Ok(p) => p,
+        Err(e) => return (Vec::new(), vec![e]),
+    };
+    let mut cards = Vec::new();
+    let mut errors = Vec::new();
+    for path in paths {
+        match read_card(&path) {
+            Ok(c) => cards.push(c),
+            Err(e) => errors.push(format!("{path}: {e}")),
+        }
+    }
+    (cards, errors)
+}
+
+fn read_card(path: &str) -> std::io::Result<vdisplay_config::CardInfo> {
+    // Read only, and the connectors as last probed (no forced probe): a listing must not
+    // disturb the output that is showing the picture.
+    let card = Card(std::fs::OpenOptions::new().read(true).open(path)?);
+    let res = card.resource_handles()?;
+    let connectors = res
+        .connectors()
+        .iter()
+        .filter_map(|h| card.get_connector(*h, false).ok())
+        .map(|c| vdisplay_config::ConnectorInfo {
+            name: c.to_string(),
+            connected: c.state() == connector::State::Connected,
+            modes: c
+                .modes()
                 .iter()
-                .filter_map(|h| card.get_connector(*h, false).ok())
-                .map(|c| vdisplay_config::ConnectorInfo {
-                    name: c.to_string(),
-                    connected: c.state() == connector::State::Connected,
-                    modes: c
-                        .modes()
-                        .iter()
-                        .map(|m| {
-                            let (w, h) = m.size();
-                            vdisplay_config::mode_text(
-                                w.into(),
-                                h.into(),
-                                m.vrefresh(),
-                                m.flags().contains(drm::control::ModeFlags::INTERLACE),
-                            )
-                        })
-                        .collect(),
+                .filter(|m| !m.flags().contains(drm::control::ModeFlags::INTERLACE))
+                .map(|m| {
+                    let (w, h) = m.size();
+                    vdisplay_config::mode_text(w.into(), h.into(), m.vrefresh())
                 })
-                .collect();
-            Some(vdisplay_config::CardInfo { path, connectors })
+                .collect(),
         })
-        .collect()
+        .collect();
+    Ok(vdisplay_config::CardInfo {
+        path: path.to_string(),
+        connectors,
+    })
 }
 
 struct Card(std::fs::File);
@@ -281,7 +290,7 @@ impl KmsOutput {
     pub fn open(cfg: &OutputSettings) -> Result<Self> {
         let want_mode = parse_output_mode(&cfg.mode).map_err(|e| anyhow!(e))?;
         let paths: Vec<String> = if cfg.card == "auto" {
-            card_paths()
+            card_paths().map_err(|e| anyhow!(e))?
         } else {
             vec![cfg.card.clone()]
         };
