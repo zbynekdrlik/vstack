@@ -49,6 +49,7 @@ impl AppState {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
             ndi_connected: c.ndi_connected.load(Ordering::Relaxed),
+            ndi_source_name: c.source(),
             totals: c.totals(),
             rates: *self.rates.lock().unwrap_or_else(|e| e.into_inner()),
             av_offset_ms: c.av_offset_us.load(Ordering::Relaxed) as f64 / 1000.0,
@@ -111,8 +112,10 @@ async fn get_status(State(s): State<AppState>) -> Json<Status> {
     Json(s.status())
 }
 
-async fn get_config(State(s): State<AppState>) -> Json<Config> {
-    Json(s.config.borrow().clone())
+async fn get_config(State(s): State<AppState>) -> Response {
+    let cfg = s.config.borrow().clone();
+    let etag = cfg.etag();
+    ([(axum::http::header::ETAG, etag)], Json(cfg)).into_response()
 }
 
 #[derive(Serialize)]
@@ -127,12 +130,30 @@ fn error(code: StatusCode, msg: String) -> Response {
 
 /// Replace the whole config: validate, save (temp file + rename, so a crash never leaves half a
 /// file), then apply. A refused config changes nothing.
-async fn put_config(State(s): State<AppState>, body: String) -> Response {
+async fn put_config(
+    State(s): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: String,
+) -> Response {
     let cfg = match Config::from_json(&body) {
         Ok(c) => c,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
     let _one_at_a_time = s.put_lock.lock().await;
+    // dcontroller#197: a write names the revision it was made from; another editor's write in
+    // between makes it stale (409), never a silent overwrite. Without If-Match it is taken as is.
+    if let Some(want) = headers.get(axum::http::header::IF_MATCH) {
+        let now = s.config.borrow().etag();
+        if want.as_bytes() != now.as_bytes() {
+            return error(
+                StatusCode::CONFLICT,
+                format!(
+                    "config changed since it was read (If-Match {}, now {now})",
+                    String::from_utf8_lossy(want.as_bytes())
+                ),
+            );
+        }
+    }
     if let Err(e) = save(&s.config_path, &cfg).await {
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -145,7 +166,8 @@ async fn put_config(State(s): State<AppState>, body: String) -> Response {
     );
     s.config.send_replace(cfg.clone());
     *s.config_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    Json(cfg).into_response()
+    let etag = cfg.etag();
+    ([(axum::http::header::ETAG, etag)], Json(cfg)).into_response()
 }
 
 /// Write a config file atomically: a temp file, flushed to disk, renamed over the old one.

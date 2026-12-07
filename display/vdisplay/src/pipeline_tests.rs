@@ -317,3 +317,15 @@ fn without_a_playing_device_the_sound_is_never_moved() {
     assert_eq!(c.av_corrections.load(Ordering::Relaxed), 0);
     assert_eq!(c.av_offset_us.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn the_connected_source_is_named_and_cleared() {
+    let c = Counters::default();
+    assert_eq!(c.source(), None);
+    c.set_source(Some("CAM-2 (usb)".into()));
+    assert_eq!(c.source().as_deref(), Some("CAM-2 (usb)"));
+    assert!(c.ndi_connected.load(Ordering::Relaxed));
+    c.set_source(None);
+    assert_eq!(c.source(), None);
+    assert!(!c.ndi_connected.load(Ordering::Relaxed));
+}

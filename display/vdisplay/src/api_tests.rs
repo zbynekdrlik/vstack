@@ -40,7 +40,7 @@ async fn the_status_carries_the_version_config_and_counters() {
     let dir = tempfile::tempdir().unwrap();
     let (s, _rx) = state(&dir);
     Counters::add(&s.counters.video_presented, 7);
-    s.counters.ndi_connected.store(true, Ordering::Relaxed);
+    s.counters.set_source(Some("STRIH-SNV (interkom)".into()));
     s.counters.av_offset_us.store(-1500, Ordering::Relaxed);
     s.counters
         .limiter_reduction_mdb
@@ -52,6 +52,7 @@ async fn the_status_carries_the_version_config_and_counters() {
     assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(v["config"]["output"]["mode"], "auto");
     assert_eq!(v["ndi_connected"], true);
+    assert_eq!(v["ndi_source_name"], "STRIH-SNV (interkom)");
     assert_eq!(v["totals"]["video_presented"], 7);
     assert_eq!(v["rates"]["video_presented_fps"], 50.0);
     assert_eq!(v["av_offset_ms"], -1.5);
@@ -282,4 +283,62 @@ async fn the_root_serves_the_page_or_names_the_api_and_other_paths_are_not_found
     }
     assert_eq!(get("/index.html").await.1, body, "the same page by name");
     assert_eq!(get("/no-such-file.js").await.0, StatusCode::NOT_FOUND);
+}
+
+async fn call_with(
+    s: &AppState,
+    method: &str,
+    uri: &str,
+    body: &str,
+    if_match: Option<&str>,
+) -> (StatusCode, Option<String>, serde_json::Value) {
+    let mut req = Request::builder().method(method).uri(uri);
+    if let Some(m) = if_match {
+        req = req.header("if-match", m);
+    }
+    let res = router(s.clone())
+        .oneshot(req.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let code = res.status();
+    let etag = res
+        .headers()
+        .get("etag")
+        .map(|v| v.to_str().unwrap().to_string());
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (code, etag, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn a_write_against_a_stale_revision_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, rx) = state(&dir);
+    // two editors read the same revision
+    let (_, tag, _) = call_with(&s, "GET", "/api/config", "", None).await;
+    let tag = tag.expect("GET /api/config carries an ETag");
+    assert_eq!(tag, Config::default().etag());
+    let mut first = Config::default();
+    first.audio.gain_db = 6.0;
+    let (code, new_tag, _) =
+        call_with(&s, "PUT", "/api/config", &first.to_json(), Some(&tag)).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        new_tag.as_deref(),
+        Some(first.etag().as_str()),
+        "the new revision"
+    );
+    // the second editor's write names the old revision: refused, nothing changes
+    let mut second = Config::default();
+    second.audio.gain_db = -6.0;
+    let (code, _, v) = call_with(&s, "PUT", "/api/config", &second.to_json(), Some(&tag)).await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert!(
+        v["error"].as_str().unwrap().starts_with("config changed"),
+        "{v}"
+    );
+    assert_eq!(rx.borrow().audio.gain_db, 6.0);
+    // without If-Match a write is taken as is
+    let (code, _, _) = call_with(&s, "PUT", "/api/config", &second.to_json(), None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(rx.borrow().audio.gain_db, -6.0);
 }

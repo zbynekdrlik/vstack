@@ -28,9 +28,27 @@ pub struct Counters {
     pub av_offset_us: AtomicI64,
     /// The limiter's deepest gain reduction over the last window (milli-dB, 0 or negative).
     pub limiter_reduction_mdb: AtomicI64,
+    /// The NDI source connected now (`None` while not connected).
+    pub ndi_source_name: std::sync::Mutex<Option<String>>,
 }
 
 impl Counters {
+    /// Note the connected NDI source (`None` = disconnected), with the connected flag.
+    pub fn set_source(&self, name: Option<String>) {
+        self.ndi_connected.store(name.is_some(), Ordering::Relaxed);
+        *self
+            .ndi_source_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = name;
+    }
+
+    pub fn source(&self) -> Option<String> {
+        self.ndi_source_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn totals(&self) -> Totals {
         let r = |a: &AtomicU64| a.load(Ordering::Relaxed);
         Totals {

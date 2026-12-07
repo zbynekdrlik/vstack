@@ -219,6 +219,17 @@ impl Config {
         Ok(cfg)
     }
 
+    /// The config's revision for `ETag` / `If-Match` (dcontroller#197): a 64-bit FNV-1a of its
+    /// JSON, quoted. Equal configs give equal tags, and a write against another tag is stale.
+    pub fn etag(&self) -> String {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in self.to_json().bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("\"{h:016x}\"")
+    }
+
     /// The pretty JSON a config file holds.
     pub fn to_json(&self) -> String {
         let mut s = serde_json::to_string_pretty(self).expect("a config always serializes");
@@ -333,6 +344,9 @@ pub struct Status {
     /// Why the config file was refused at start (the service then runs on the defaults).
     pub config_error: Option<String>,
     pub ndi_connected: bool,
+    /// The NDI source actually connected (also when `video.ndi_source` is null, the fleet
+    /// default); `None` while not connected.
+    pub ndi_source_name: Option<String>,
     pub totals: Totals,
     pub rates: Rates,
     pub av_offset_ms: f64,

@@ -232,3 +232,30 @@ fn rates_are_per_second_over_the_window() {
     // A counter that went backwards (never in practice) reads 0, not a wrap.
     assert_eq!(Rates::between(now, before, 1.0).video_received_fps, 0.0);
 }
+
+#[test]
+fn the_etag_follows_the_content() {
+    let a = Config::default();
+    let mut b = Config::default();
+    assert_eq!(a.etag(), b.etag(), "equal configs, equal tags");
+    b.audio.gain_db = 6.0;
+    assert_ne!(a.etag(), b.etag());
+    let t = a.etag();
+    assert!(
+        t.starts_with('"') && t.ends_with('"') && t.len() == 18,
+        "{t}"
+    );
+    // pinned: the FNV-1a constants and the JSON shape decide the tag
+    assert_eq!(a.etag(), Config::from_json(&a.to_json()).unwrap().etag());
+}
+
+#[test]
+fn the_etag_is_fnv_1a_of_the_json() {
+    // FNV-1a 64 of the JSON bytes, computed here independently
+    let c = Config::default();
+    let mut h: u64 = 14695981039346656037;
+    for b in c.to_json().as_bytes() {
+        h = (h ^ *b as u64).wrapping_mul(1099511628211);
+    }
+    assert_eq!(c.etag(), format!("\"{h:016x}\""));
+}
