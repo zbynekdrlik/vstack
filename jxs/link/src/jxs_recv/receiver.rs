@@ -1310,6 +1310,10 @@ mod tests {
                 if Some(i) == skip {
                     continue;
                 }
+                if i + 1 == packets.len() {
+                    // the last slice 30 ms after the rest: each frame's arrival spread is ~30 ms
+                    std::thread::sleep(Duration::from_millis(30));
+                }
                 let mut buf = Vec::new();
                 jxs_link::build_slice_datagrams(
                     PacketHeader {
@@ -1381,6 +1385,17 @@ mod tests {
         assert!(
             first.iter().all(|ms| (2_000.0..10_000.0).contains(ms)),
             "{first:?}"
+        );
+        // and a frame's spread from its first to its last arrival
+        let spread: Vec<f64> = lines
+            .iter()
+            .filter_map(|l| l.split("spread_ms_p50/max=").nth(1))
+            .filter_map(|v| v.split(['/', ' ']).nth(1)?.parse().ok())
+            .collect();
+        assert!(!spread.is_empty(), "{lines:?}");
+        assert!(
+            spread.iter().all(|ms| (20.0..1_000.0).contains(ms)),
+            "{spread:?}"
         );
     }
 

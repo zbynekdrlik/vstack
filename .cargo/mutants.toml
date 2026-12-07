@@ -16,7 +16,7 @@ exclude_re = [
   # draw, cea_timing, Queue, buffer_frames, AudioPath, silent, Shared, Config::load); what is left
   # opens the device, loops and retries.
   '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: .* in KmsOutput::(open|open_card|present|wait_flip)$',
-  '^display/vdisplay/src/audio\.rs:[0-9]+:[0-9]+: .* in run_output$',
+  '^display/vdisplay/src/audio\.rs:[0-9]+:[0-9]+: .* in (run_output|open_stream)$',
   '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: .* in (run_input|run_video)$',
   '^display/vdisplay/src/main\.rs:[0-9]+:[0-9]+: .* in main$',
   # The same functions' whole-body replacements, plus the KMS teardown and the strih.lan lookup
