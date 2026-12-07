@@ -4,6 +4,11 @@
 //! fbdev device replaced by a KMS card. Read at start, replaced live over `PUT /api/config`.
 
 pub mod form;
+pub mod health;
+pub mod schema;
+
+pub use health::{judge, Health};
+pub use schema::config_schema;
 
 use serde::{Deserialize, Serialize};
 
@@ -352,6 +357,12 @@ impl Rates {
 pub struct Status {
     pub app: String,
     pub version: String,
+    /// This process's run: a new one after every start (a restart reads as a new id).
+    pub run_id: String,
+    /// The service's verdict on itself ([`judge`]); dcontroller never guesses thresholds.
+    pub health: Health,
+    /// Every problem behind `health`, one operator line each; empty when ok.
+    pub problems: Vec<String>,
     pub config: Config,
     /// Why the config file was refused at start (the service then runs on the defaults).
     pub config_error: Option<String>,

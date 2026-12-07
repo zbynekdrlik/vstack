@@ -1,9 +1,11 @@
 //! The HTTP API (vstack#51, the house service stack) dcontroller drives (dcontroller#197):
 //! `GET /api/status`, `GET`/`PUT /api/config` (validated, saved, applied live through a watch
 //! channel, revisioned by ETag / If-Match), `GET /api/sources` (what the box can show and play
-//! from, for dcontroller's pickers) and `/api/ws`, the status once a second.
+//! from, for dcontroller's pickers), `GET /api/schema` (the config's JSON Schema) and `/api/ws`,
+//! the status once a second. The status carries the service's own `health` and `problems`
+//! (airuleset#1448's rig service contract).
 
-use crate::config::{Config, Sources, Status};
+use crate::config::{Config, Health, Sources, Status};
 use crate::counters::{Counters, Rates};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
@@ -24,6 +26,8 @@ pub const STATUS_PERIOD: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub struct AppState {
+    /// This process's run ([`run_id`]): the status names it, so a restart reads as a new run.
+    pub run_id: String,
     pub config: watch::Sender<Config>,
     pub config_path: PathBuf,
     pub counters: Arc<Counters>,
@@ -49,6 +53,11 @@ pub struct AppState {
     pub listing_since: Arc<Mutex<Option<Instant>>>,
 }
 
+/// A run's id: when it started (ms since the epoch) and its pid, both hex.
+pub fn run_id(started_ms: u128, pid: u32) -> String {
+    format!("{started_ms:x}-{pid:x}")
+}
+
 /// What a listing waits for its turn in the service.
 pub const LISTING_WAIT: Duration = Duration::from_secs(10);
 
@@ -67,9 +76,12 @@ impl AppState {
         let c = &self.counters;
         // one read: connected and the source's name always agree
         let source = c.source();
-        Status {
+        let mut s = Status {
             app: "vdisplay".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            run_id: self.run_id.clone(),
+            health: Health::Ok,
+            problems: vec![],
             config: self.config.borrow().clone(),
             config_error: self
                 .config_error
@@ -87,7 +99,9 @@ impl AppState {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .map(|t| t.elapsed().as_secs_f64()),
-        }
+        };
+        (s.health, s.problems) = crate::config::judge(&s);
+        s
     }
 }
 
@@ -97,6 +111,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/ws", get(ws))
         .route("/api/sources", get(get_sources))
+        .route("/api/schema", get(get_schema))
         .fallback(page)
         .with_state(state)
 }
@@ -166,7 +181,7 @@ pub fn sources_from(
 
 /// What `/` says in a build without the page.
 pub const NO_PAGE: &str =
-    "vdisplay: the API is /api/status, /api/config, /api/sources and /api/ws; the page is not in this build";
+    "vdisplay: the API is /api/status, /api/config, /api/sources, /api/schema and /api/ws; the page is not in this build";
 
 async fn get_status(State(s): State<AppState>) -> Json<Status> {
     Json(s.status())
@@ -253,6 +268,7 @@ fn error(code: StatusCode, msg: String) -> Response {
 /// file), then apply. A refused config changes nothing.
 async fn put_config(
     State(s): State<AppState>,
+    ext: axum::http::Extensions,
     headers: axum::http::HeaderMap,
     body: String,
 ) -> Response {
@@ -289,14 +305,53 @@ async fn put_config(
             format!("config not saved to {}: {e}", s.config_path.display()),
         );
     }
+    // airuleset#1448: every change is logged with who made it, before and after
+    let before = s.config.send_replace(cfg.clone());
     tracing::info!(
-        "api: config replaced and saved to {}",
-        s.config_path.display()
+        "{}",
+        change_line(&who(&ext, &headers), &before, &cfg, &s.config_path)
     );
-    s.config.send_replace(cfg.clone());
     *s.config_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let etag = cfg.etag();
     ([(axum::http::header::ETAG, etag)], Json(cfg)).into_response()
+}
+
+/// Who sent a request: the peer address (when the server keeps it) and the client's name.
+fn who(ext: &axum::http::Extensions, headers: &axum::http::HeaderMap) -> String {
+    let addr = ext
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.to_string())
+        .unwrap_or_else(|| "unknown peer".to_string());
+    match headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(agent) => format!("{addr} ({agent})"),
+        None => addr,
+    }
+}
+
+/// The log line of an applied config: who, before and after (the whole JSON, one line each).
+pub fn change_line(who: &str, before: &Config, after: &Config, path: &std::path::Path) -> String {
+    let one = |c: &Config| serde_json::to_string(c).unwrap_or_default();
+    if before == after {
+        return format!(
+            "api: config from {who} saved to {}, unchanged: {}",
+            path.display(),
+            one(after)
+        );
+    }
+    format!(
+        "api: config changed by {who}, saved to {}: before {} after {}",
+        path.display(),
+        one(before),
+        one(after)
+    )
+}
+
+/// `GET /api/schema`: the config's JSON Schema, dcontroller's form.
+async fn get_schema() -> Json<serde_json::Value> {
+    Json(crate::config::config_schema())
 }
 
 /// Write a config file atomically: a temp file, flushed to disk, renamed over the old one.
