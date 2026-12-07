@@ -62,10 +62,18 @@ async fn main() -> Result<()> {
     let running = state.running.clone();
     let shared = Arc::new(Shared::default());
     let queue = Arc::new(Queue::default());
+    // A pipeline thread that panics ends the process, so systemd restarts the unit (Restart=
+    // always) instead of a live service showing and playing nothing.
     let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
+        let label = name.to_string();
         std::thread::Builder::new()
             .name(name.to_string())
-            .spawn(f)
+            .spawn(move || {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+                    tracing::error!("vdisplay: the {label} thread panicked; exiting for a restart");
+                    std::process::exit(70);
+                }
+            })
             .with_context(|| format!("starting the {name} thread"))
     };
     let threads = [

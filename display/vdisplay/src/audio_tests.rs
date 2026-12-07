@@ -308,3 +308,13 @@ fn padding_for_a_reopened_device_is_not_applied() {
     assert!(q.pad_into(VecDeque::new(), 480, 2, 96_000));
     assert_eq!(q.queued(), Duration::from_millis(15));
 }
+
+#[test]
+fn a_stream_opens_the_queue_only_at_the_current_rate() {
+    let q = queue(0);
+    q.rate.store(48_000, Ordering::Relaxed);
+    assert!(!q.open_at(44_100, 2), "the source moved on to 48 kHz");
+    assert_eq!(q.channels.load(Ordering::Relaxed), 0);
+    assert!(q.open_at(48_000, 2));
+    assert_eq!(q.channels.load(Ordering::Relaxed), 2);
+}

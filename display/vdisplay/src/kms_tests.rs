@@ -281,7 +281,11 @@ fn the_column_map_is_kept_and_rebuilt_only_for_new_sizes() {
     let mut xs = Vec::new();
     let mut dst = vec![0; 32 * 4];
     assert!(draw_with(pic, &mut dst, 8, 4, 32, &mut xs));
-    assert_eq!(xs, [0, 0, 4, 4, 8, 8, 12, 12]);
+    assert_eq!(
+        xs,
+        [4, 0, 0, 4, 4, 8, 8, 12, 12],
+        "keyed by the source width 4"
+    );
     let kept = xs.as_ptr();
     assert!(draw_with(pic, &mut dst, 8, 4, 32, &mut xs));
     assert_eq!(xs.as_ptr(), kept, "the same map, not rebuilt");
@@ -294,6 +298,36 @@ fn the_column_map_is_kept_and_rebuilt_only_for_new_sizes() {
         stride: 32,
     };
     assert!(draw_with(pic8, &mut dst, 8, 4, 32, &mut xs));
-    assert_eq!(xs, [0, 4, 8, 12, 16, 20, 24, 28]);
+    assert_eq!(xs, [8, 0, 4, 8, 12, 16, 20, 24, 28]);
     assert_eq!(px(&dst, 32, 7, 0), [7, 0, 7, 0]);
+}
+
+#[test]
+fn adjacent_source_widths_get_their_own_map() {
+    // 7 and 8 source pixels onto 8: the last output pixel maps to source column 7 for both
+    // widths, so only the stored width tells the maps apart.
+    let mut xs = Vec::new();
+    let mut dst = vec![0; 32];
+    let a = picture(7, 1, 28);
+    let b = picture(8, 1, 32);
+    fn pic(data: &[u8], width: usize) -> Picture<'_> {
+        Picture {
+            data,
+            width,
+            height: 1,
+            stride: width * 4,
+        }
+    }
+    assert!(draw_with(pic(&a, 7), &mut dst, 8, 1, 32, &mut xs));
+    assert_eq!(
+        px(&dst, 32, 1, 0),
+        [0, 0, 7, 0],
+        "7 wide: column 1 shows source 0"
+    );
+    assert!(draw_with(pic(&b, 8), &mut dst, 8, 1, 32, &mut xs));
+    assert_eq!(
+        px(&dst, 32, 1, 0),
+        [1, 0, 7, 0],
+        "8 wide: column 1 shows source 1"
+    );
 }

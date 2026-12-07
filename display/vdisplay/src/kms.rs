@@ -169,16 +169,16 @@ pub fn draw_with(
         }
         return true;
     }
-    // The map's last entry is the source column of the last output pixel: it tells a stale map.
-    let last = (width - 1) * src.width / width * 4;
-    if xs.len() != width || xs.last() != Some(&last) {
+    // The map is keyed by both widths: its first entry holds the source width it was built for.
+    if xs.len() != width + 1 || xs[0] != src.width {
         xs.clear();
+        xs.push(src.width);
         xs.extend((0..width).map(|x| x * src.width / width * 4));
     }
     for y in 0..height {
         let s = &src.data[(y * src.height / height) * src.stride..];
         let d = &mut dst[y * pitch..y * pitch + width * 4];
-        for (px, &sx) in d.as_chunks_mut::<4>().0.iter_mut().zip(xs.iter()) {
+        for (px, &sx) in d.as_chunks_mut::<4>().0.iter_mut().zip(xs[1..].iter()) {
             px.copy_from_slice(&s[sx..sx + 4]);
         }
     }

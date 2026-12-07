@@ -105,13 +105,17 @@ impl Queue {
     /// can open at it. Returns the frames dropped.
     pub fn push(&self, src: &[f32], src_ch: usize, rate: u32, counters: &Counters) -> usize {
         let ch = self.channels.load(Ordering::Relaxed) as usize;
-        let old = self.rate.swap(rate, Ordering::Relaxed);
-        if old != rate && old != 0 {
-            // The open stream plays the old rate: close the queue until the output rebuilds it
-            // for the new one (a burst at the wrong rate would play pitch-shifted).
-            self.channels.store(0, Ordering::Relaxed);
-            self.lock().clear();
-            return 0;
+        if self.rate.load(Ordering::Relaxed) != rate {
+            // Under the lock, so a stream opening meanwhile (`open_at`) sees either rate whole.
+            let mut q = self.lock();
+            let old = self.rate.swap(rate, Ordering::Relaxed);
+            if old != rate && old != 0 {
+                // The open stream plays the old rate: close the queue until the output rebuilds
+                // it for the new one (a burst at the wrong rate would play pitch-shifted).
+                self.channels.store(0, Ordering::Relaxed);
+                q.clear();
+                return 0;
+            }
         }
         if ch == 0 {
             return 0;
@@ -155,6 +159,18 @@ impl Queue {
             Counters::add(&counters.audio_overruns, 1);
         }
         over / ch
+    }
+
+    /// Open the queue for a stream at `rate` with `ch` channels, unless the source's rate moved
+    /// on while it opened (then a frame at the new rate would play at the old one): `false`, and
+    /// the output reopens at the new rate.
+    pub fn open_at(&self, rate: u32, ch: u16) -> bool {
+        let _q = self.lock();
+        if self.rate.load(Ordering::Relaxed) != rate {
+            return false;
+        }
+        self.channels.store(ch, Ordering::Relaxed);
+        true
     }
 
     /// Give the queue all the room it can use at `rate` and `ch` channels (its bound plus one
@@ -369,7 +385,9 @@ fn open_stream(
         .map_err(|e| anyhow::anyhow!("starting the stream: {e}"))?;
     // Only a playing stream takes sound: a failed open leaves the queue closed (0 channels).
     queue.reserve_for(rate, channels as usize);
-    queue.channels.store(channels, Ordering::Relaxed);
+    if !queue.open_at(rate, channels) {
+        anyhow::bail!("the source rate changed while the stream opened");
+    }
     tracing::info!(
         "audio: playing on {} ({channels} ch, {rate} Hz, {} sample format, {} ms buffer)",
         cfg.pcm,
