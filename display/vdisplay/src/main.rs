@@ -80,11 +80,17 @@ async fn main() -> Result<()> {
         args.listen
     );
     let (tx, rx) = watch::channel(config);
+    let started_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or_default();
     let state = AppState {
+        run_id: vdisplay::api::run_id(started_ms, std::process::id()),
         config: tx,
         config_path: args.config,
         counters: Arc::new(Counters::default()),
         rates: Arc::new(Mutex::new(Rates::default())),
+        window: Arc::default(),
         put_lock: Arc::default(),
         config_error: Arc::new(Mutex::new(config_error)),
         running: Arc::new(AtomicBool::new(true)),
@@ -140,27 +146,35 @@ async fn main() -> Result<()> {
             Box::new(move || audio::run_output(rx, q, c, r))
         })?,
     ];
-    tokio::spawn(api::run_rates(state.counters.clone(), state.rates.clone()));
+    tokio::spawn(api::run_rates(
+        state.counters.clone(),
+        state.rates.clone(),
+        state.window.clone(),
+    ));
     // systemd stops a unit with SIGTERM; a terminal with SIGINT.
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("installing the SIGTERM handler")?;
     let listener = tokio::net::TcpListener::bind(&args.listen)
         .await
         .with_context(|| format!("binding {}", args.listen))?;
-    axum::serve(listener, api::router(state))
-        .with_graceful_shutdown({
-            let running = running.clone();
-            async move {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = term.recv() => {}
-                }
-                tracing::info!("vdisplay: shutdown signal received");
-                // Stop the picture and sound now: the HTTP drain may wait on a live /api/ws.
-                running.store(false, Ordering::Relaxed);
+    // the peer address names who changed the config (airuleset#1448)
+    axum::serve(
+        listener,
+        api::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown({
+        let running = running.clone();
+        async move {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
             }
-        })
-        .await?;
+            tracing::info!("vdisplay: shutdown signal received");
+            // Stop the picture and sound now: the HTTP drain may wait on a live /api/ws.
+            running.store(false, Ordering::Relaxed);
+        }
+    })
+    .await?;
     running.store(false, Ordering::Relaxed);
     // The input thread may sit in the NDI finder for its whole window: the threads are not joined
     // past a short grace, the process exits and systemd sees a clean stop.

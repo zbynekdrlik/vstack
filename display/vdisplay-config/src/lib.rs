@@ -4,8 +4,20 @@
 //! fbdev device replaced by a KMS card. Read at start, replaced live over `PUT /api/config`.
 
 pub mod form;
+pub mod health;
+pub mod schema;
+
+pub use health::{judge, Health, HealthWindow, WindowRing, HEALTH_WINDOW_PERIODS, LISTING_WAIT_S};
+pub use schema::config_schema;
 
 use serde::{Deserialize, Serialize};
+
+/// A text with nothing but spaces: Unicode White_Space and U+FEFF, exactly the characters the
+/// schema's `[^\s\u0085]` pattern (ECMA `\s` and NEL) counts as space, so the form and the
+/// service refuse the same names.
+pub fn blank(s: &str) -> bool {
+    s.chars().all(|c| c.is_whitespace() || c == '\u{feff}')
+}
 
 /// The config format this build reads.
 pub const CONFIG_VERSION: u32 = 1;
@@ -257,7 +269,7 @@ impl Config {
                 self.version
             ));
         }
-        if matches!(self.video.ndi_source.as_deref(), Some(s) if s.trim().is_empty()) {
+        if matches!(self.video.ndi_source.as_deref(), Some(s) if blank(s)) {
             return Err("video.ndi_source: empty (use null for the fleet default source)".into());
         }
         let a = &self.audio;
@@ -268,7 +280,7 @@ impl Config {
                     .into(),
             );
         }
-        if a.source != AudioSource::Off && a.pcm.trim().is_empty() {
+        if a.source != AudioSource::Off && blank(&a.pcm) {
             return Err("audio.pcm: empty (an ALSA playback device)".into());
         }
         if !(LATENCY_MIN_MS..=LATENCY_MAX_MS).contains(&a.latency_ms) {
@@ -298,7 +310,7 @@ impl Config {
                 o.card
             ));
         }
-        if o.connector.trim().is_empty() {
+        if blank(&o.connector) {
             return Err("output.connector: empty (use \"auto\" or a DRM connector name)".into());
         }
         parse_output_mode(&o.mode).map_err(|e| format!("output.{e}"))?;
@@ -352,6 +364,12 @@ impl Rates {
 pub struct Status {
     pub app: String,
     pub version: String,
+    /// This process's run: a new one after every start (a restart reads as a new id).
+    pub run_id: String,
+    /// The service's verdict on itself ([`judge`]); dcontroller never guesses thresholds.
+    pub health: Health,
+    /// Every problem behind `health`, one operator line each; empty when ok.
+    pub problems: Vec<String>,
     pub config: Config,
     /// Why the config file was refused at start (the service then runs on the defaults).
     pub config_error: Option<String>,
@@ -367,6 +385,9 @@ pub struct Status {
     /// a wait for a blocking thread included), `None` when none runs: a large value is a wedged
     /// device call holding every later listing off.
     pub listing_busy_s: Option<f64>,
+    /// What `health` is judged on: the last seconds' rates and the A/V offset that held through
+    /// them; `None` until the service has run that long.
+    pub window: Option<HealthWindow>,
 }
 
 /// What the box can show and play from (`GET /api/sources`, dcontroller#197: the pickers).

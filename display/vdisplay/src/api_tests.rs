@@ -8,10 +8,12 @@ use tower::ServiceExt;
 fn state(dir: &tempfile::TempDir) -> (AppState, watch::Receiver<Config>) {
     let (tx, rx) = watch::channel(Config::default());
     let s = AppState {
+        run_id: run_id(0x18f, 7),
         config: tx,
         config_path: dir.path().join("vdisplay.json"),
         counters: Arc::new(Counters::default()),
         rates: Arc::new(Mutex::new(Rates::default())),
+        window: Arc::default(),
         put_lock: Arc::default(),
         config_error: Arc::default(),
         running: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -127,13 +129,31 @@ async fn a_config_that_cannot_be_saved_is_not_applied() {
 async fn the_rates_follow_the_counters() {
     let counters = Arc::new(Counters::default());
     let rates = Arc::new(Mutex::new(Rates::default()));
-    let task = tokio::spawn(run_rates(counters.clone(), rates.clone()));
+    let window = Arc::new(Mutex::new(None));
+    let task = tokio::spawn(run_rates(counters.clone(), rates.clone(), window.clone()));
     tokio::task::yield_now().await;
-    Counters::add(&counters.video_presented, 50);
-    tokio::time::advance(STATUS_PERIOD).await;
+    // a frame right after start never reads as a rate over a microsecond window
+    Counters::add(&counters.video_dropped, 1);
     tokio::task::yield_now().await;
-    let fps = rates.lock().unwrap().video_presented_fps;
-    assert!(fps > 0.0, "{fps}");
+    assert_eq!(rates.lock().unwrap().video_dropped_ps, 0.0);
+    for second in 1..=crate::config::HEALTH_WINDOW_PERIODS {
+        Counters::add(&counters.video_presented, 50);
+        tokio::time::advance(STATUS_PERIOD).await;
+        tokio::task::yield_now().await;
+        let fps = rates.lock().unwrap().video_presented_fps;
+        assert!((49.0..=51.0).contains(&fps), "{fps}");
+        let w = *window.lock().unwrap();
+        if second < crate::config::HEALTH_WINDOW_PERIODS {
+            assert_eq!(w, None, "{second}");
+        } else {
+            let w = w.expect("a window after five seconds");
+            assert!(
+                (49.0..=51.0).contains(&w.rates.video_presented_fps),
+                "{w:?}"
+            );
+            assert!((0.19..=0.21).contains(&w.rates.video_dropped_ps), "{w:?}");
+        }
+    }
     task.abort();
 }
 
@@ -633,4 +653,139 @@ async fn head_reads_the_root_like_get() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_status_carries_the_run_and_the_services_own_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    let (_, v) = call(&s, "GET", "/api/status", "").await;
+    assert_eq!(v["run_id"], "18f-7");
+    assert_eq!(v["health"], "bad");
+    assert_eq!(
+        v["problems"],
+        serde_json::json!(["no NDI source connected (fleet default): nothing on the screen"])
+    );
+    s.counters.set_source(Some("STRIH-SNV (program)".into()));
+    let fine = Rates {
+        video_received_fps: 50.0,
+        video_presented_fps: 50.0,
+        video_dropped_ps: 0.0,
+        audio_frames_ps: 50.0,
+        audio_underruns_ps: 0.0,
+    };
+    *s.window.lock().unwrap() = Some(crate::config::HealthWindow {
+        secs: 5.0,
+        rates: fine,
+        av_offset_ms: 0.0,
+    });
+    let (_, v) = call(&s, "GET", "/api/status", "").await;
+    assert_eq!(
+        (&v["health"], &v["problems"]),
+        (&serde_json::json!("ok"), &serde_json::json!([]))
+    );
+}
+
+#[test]
+fn a_run_id_is_the_start_and_the_pid_in_hex() {
+    assert_eq!(run_id(0x18f_0000_0000, 0x1a2b), "18f00000000-1a2b");
+    assert_ne!(run_id(1, 2), run_id(1, 3));
+    assert_ne!(run_id(1, 2), run_id(2, 2));
+}
+
+#[tokio::test]
+async fn the_schema_is_the_configs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    let (code, v) = call(&s, "GET", "/api/schema", "").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v, crate::config::config_schema());
+    assert_eq!(
+        v["properties"]["audio"]["properties"]["pcm"]["x-options"],
+        "pcms"
+    );
+}
+
+#[test]
+fn a_change_line_names_who_before_and_after() {
+    let before = Config::default();
+    let mut after = Config::default();
+    after.audio.gain_db = 6.0;
+    let p = std::path::Path::new("/etc/vstack/vdisplay.json");
+    let line = change_line("10.77.8.5:51000 (dcontroller)", &before, &after, p);
+    assert!(
+        line.starts_with("api: config changed by 10.77.8.5:51000 (dcontroller), saved to /etc/vstack/vdisplay.json: before {"),
+        "{line}"
+    );
+    assert!(line.contains("\"gain_db\":0.0"), "{line}");
+    assert!(
+        line.ends_with(&format!("after {}", serde_json::to_string(&after).unwrap())),
+        "{line}"
+    );
+    let same = change_line("x", &before, &before, p);
+    assert_eq!(
+        same,
+        format!(
+            "api: config from x saved to /etc/vstack/vdisplay.json, unchanged: {}",
+            serde_json::to_string(&before).unwrap()
+        )
+    );
+}
+
+#[test]
+fn who_is_the_peer_and_the_client_or_says_it_is_unknown() {
+    let mut ext = axum::http::Extensions::new();
+    let mut h = axum::http::HeaderMap::new();
+    assert_eq!(who(&ext, &h), "unknown peer");
+    ext.insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+        [10, 77, 8, 5],
+        51000,
+    ))));
+    assert_eq!(who(&ext, &h), "10.77.8.5:51000");
+    h.insert(
+        axum::http::header::USER_AGENT,
+        "dcontroller/0.9".parse().unwrap(),
+    );
+    assert_eq!(who(&ext, &h), "10.77.8.5:51000 \"dcontroller/0.9\"");
+    // a forged field stays inside its quotes, and a long name is cut
+    h.insert(axum::http::header::USER_AGENT, "x\" saved".parse().unwrap());
+    assert_eq!(who(&ext, &h), "10.77.8.5:51000 \"x\\\" saved\"");
+    h.insert(
+        axum::http::header::USER_AGENT,
+        "a".repeat(500).parse().unwrap(),
+    );
+    assert_eq!(
+        who(&ext, &h),
+        format!("10.77.8.5:51000 {:?}", "a".repeat(USER_AGENT_MAX))
+    );
+}
+
+#[tokio::test]
+async fn a_put_is_applied_through_the_server_that_keeps_the_peer() {
+    // the real serve path (into_make_service_with_connect_info): the PUT's extractors still take it
+    let dir = tempfile::tempdir().unwrap();
+    let (s, rx) = state(&dir);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(s).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let mut cfg = Config::default();
+    cfg.audio.gain_db = 3.0;
+    let body = cfg.to_json();
+    let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    conn.write_all(
+        format!(
+            "PUT /api/config HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut out = String::new();
+    conn.read_to_string(&mut out).await.unwrap();
+    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+    assert_eq!(rx.borrow().audio.gain_db, 3.0);
+    server.abort();
 }
