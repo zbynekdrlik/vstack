@@ -1148,6 +1148,70 @@ mod tests {
         assert_eq!((rx.sender(), rx.camera()), (None, Some(7)));
     }
 
+    /// vstack#52: the frame a receiver joins mid-way (here its slice 0 came before the open) is
+    /// no loss on the path: its missing slices reach neither the window, nor the sender's report,
+    /// nor the congestion meter. A later frame's real loss still counts.
+    #[test]
+    fn the_joined_first_frame_counts_no_lost_slices() {
+        let mut rx =
+            JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let to = rx.local_addr().unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let send = |tc: u64, index: u8| {
+            let mut buf = Vec::new();
+            jxs_link::build_slice_datagrams(
+                PacketHeader {
+                    camera_id: 5,
+                    timecode_100ns: tc,
+                    slice_index: index,
+                    slice_count: 3,
+                    offset: 0,
+                    slice_len: 0,
+                },
+                &[7u8; 100],
+                &mut buf,
+            )
+            .unwrap();
+            tx.send_to(&buf, to).unwrap();
+        };
+        let run = |rx: &mut JxsReceiver| {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(100) {
+                let _ = rx.poll(Duration::from_millis(5));
+            }
+        };
+        let period_start = rx.last_report;
+        // joined mid-frame: slice 0 of frame 500 went by before the receiver listened
+        send(500, 1);
+        send(500, 2);
+        for i in 0..3 {
+            send(1_000, i);
+        }
+        for i in 0..3 {
+            send(1_500, i);
+        }
+        run(&mut rx);
+        assert_eq!(rx.last_report, period_start, "one report period");
+        assert_eq!(
+            rx.totals().lost_slices,
+            0,
+            "the joined frame is no path loss"
+        );
+        assert_eq!(
+            rx.take_report().lost_slices,
+            0,
+            "the sender hears of no loss"
+        );
+        // a real loss later still counts: frame 2000 misses slice 1, frame 2500 closes it
+        send(2_000, 0);
+        send(2_000, 2);
+        for i in 0..3 {
+            send(2_500, i);
+        }
+        run(&mut rx);
+        assert_eq!(rx.totals().lost_slices, 1);
+    }
+
     /// vstack#47 review: a sender declared while a refused host's frame is half in finishes that
     /// frame, so the declared host's camera is taken and nothing of it reads as malformed.
     #[test]
