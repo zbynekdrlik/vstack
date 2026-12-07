@@ -7,7 +7,7 @@ pub mod form;
 pub mod health;
 pub mod schema;
 
-pub use health::{judge, Health, HealthWindow, WindowRing, HEALTH_WINDOW_READINGS, LISTING_WAIT_S};
+pub use health::{judge, Health, HealthWindow, WindowRing, HEALTH_WINDOW_PERIODS, LISTING_WAIT_S};
 pub use schema::config_schema;
 
 use serde::{Deserialize, Serialize};

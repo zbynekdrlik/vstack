@@ -136,14 +136,14 @@ async fn the_rates_follow_the_counters() {
     Counters::add(&counters.video_dropped, 1);
     tokio::task::yield_now().await;
     assert_eq!(rates.lock().unwrap().video_dropped_ps, 0.0);
-    for second in 1..=crate::config::HEALTH_WINDOW_READINGS {
+    for second in 1..=crate::config::HEALTH_WINDOW_PERIODS {
         Counters::add(&counters.video_presented, 50);
         tokio::time::advance(STATUS_PERIOD).await;
         tokio::task::yield_now().await;
         let fps = rates.lock().unwrap().video_presented_fps;
         assert!((49.0..=51.0).contains(&fps), "{fps}");
         let w = *window.lock().unwrap();
-        if second < crate::config::HEALTH_WINDOW_READINGS {
+        if second < crate::config::HEALTH_WINDOW_PERIODS {
             assert_eq!(w, None, "{second}");
         } else {
             let w = w.expect("a window after five seconds");

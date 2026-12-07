@@ -27,21 +27,21 @@ pub const AV_OFFSET_WARN_MS: f64 = 45.0;
 /// How long a source listing waits for its turn (s): the service's `LISTING_WAIT`, and the
 /// time from which a running listing is judged wedged.
 pub const LISTING_WAIT_S: u64 = 10;
-/// The health window: rates and the A/V offset are judged over this many one-second readings,
-/// so one dropped frame or one late sample never flips the verdict back and forth each second.
-pub const HEALTH_WINDOW_READINGS: usize = 5;
+/// The health window: rates and the A/V offset are judged over this many one-second periods
+/// (one reading more: the window's two ends), so one dropped frame or one late sample never
+/// flips the verdict back and forth each second.
+pub const HEALTH_WINDOW_PERIODS: usize = 5;
 
-/// What the health is judged on over the last [`HEALTH_WINDOW_READINGS`] seconds.
+/// What the health is judged on over the last [`HEALTH_WINDOW_PERIODS`] seconds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct HealthWindow {
     /// The window's length (s).
     pub secs: f64,
     /// The rates over the whole window.
     pub rates: Rates,
-    /// The A/V offset that held through the window (ms): the readings' upper median by size (of
-    /// six, the fourth smallest), so one
-    /// or two samples taken mid-alignment never read as out of sync, and an offset swinging
-    /// across zero is judged by how far it swings, not by its one pass through 0.
+    /// The A/V offset that held through the window (ms): the readings' upper median by size
+    /// (of six, the fourth smallest). One or two samples taken mid-alignment never read as out
+    /// of sync, and an offset swinging across zero is judged by how far it swings.
     pub av_offset_ms: f64,
 }
 
@@ -54,7 +54,7 @@ pub struct WindowRing {
 }
 
 impl WindowRing {
-    /// Take a reading; the window once it spans [`HEALTH_WINDOW_READINGS`] periods (`None`
+    /// Take a reading; the window once it spans [`HEALTH_WINDOW_PERIODS`] periods (`None`
     /// before: a service just started has no verdict on its rates yet).
     /// A new source starts a new window: the old one's drops never judge it.
     pub fn push(
@@ -70,10 +70,10 @@ impl WindowRing {
         }
         self.readings.push_back((at_s, totals, av_offset_us));
         // one reading in, at most one out: an `if`, never a loop a mutant could make endless
-        if self.readings.len() > HEALTH_WINDOW_READINGS + 1 {
+        if self.readings.len() > HEALTH_WINDOW_PERIODS + 1 {
             self.readings.pop_front();
         }
-        if self.readings.len() < HEALTH_WINDOW_READINGS + 1 {
+        if self.readings.len() < HEALTH_WINDOW_PERIODS + 1 {
             return None;
         }
         let (first, last) = (self.readings.front()?, self.readings.back()?);
@@ -385,7 +385,7 @@ mod tests {
     fn the_window_spans_five_readings_and_slides() {
         let mut ring = WindowRing::default();
         let a = Some("A");
-        for i in 0..HEALTH_WINDOW_READINGS {
+        for i in 0..HEALTH_WINDOW_PERIODS {
             assert_eq!(
                 ring.push(i as f64, totals(50 * i as u64, 0), 0, a),
                 None,
@@ -432,7 +432,7 @@ mod tests {
     #[test]
     fn a_new_source_starts_a_new_window() {
         let mut ring = WindowRing::default();
-        for i in 0..=HEALTH_WINDOW_READINGS {
+        for i in 0..=HEALTH_WINDOW_PERIODS {
             ring.push(i as f64, totals(0, 0), 0, Some("A"));
         }
         assert!(ring.push(6.0, totals(0, 0), 0, Some("A")).is_some());
