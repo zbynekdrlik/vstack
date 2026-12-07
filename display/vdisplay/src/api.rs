@@ -41,6 +41,22 @@ pub struct AppState {
     /// One listing at a time: a burst of requests waits here, not on blocking-pool threads
     /// (which the config save also uses).
     pub listing: Arc<tokio::sync::Semaphore>,
+    /// How long a listing waits for its turn before answering 503 (a wedged scan, e.g. a hung
+    /// device call, never piles requests up without limit).
+    pub listing_wait: Duration,
+}
+
+/// What a listing waits for its turn in the service.
+pub const LISTING_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a listing waits for the NDI finder to hear the LAN: a new finder needs a moment
+/// (ms), a kept one is up to date.
+pub fn ndi_wait_ms(new_finder: bool) -> u32 {
+    if new_finder {
+        1500
+    } else {
+        0
+    }
 }
 
 impl AppState {
@@ -144,8 +160,19 @@ async fn get_status(State(s): State<AppState>) -> Json<Status> {
 }
 
 async fn get_sources(State(s): State<AppState>) -> Response {
-    let Ok(permit) = s.listing.clone().acquire_owned().await else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "shutting down".into());
+    let permit = match tokio::time::timeout(s.listing_wait, s.listing.clone().acquire_owned()).await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(_)) => return error(StatusCode::SERVICE_UNAVAILABLE, "shutting down".into()),
+        Err(_) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "an earlier listing is still running after {:?}",
+                    s.listing_wait
+                ),
+            )
+        }
     };
     let list = s.sources.clone();
     // The permit goes with the scan: a request dropped mid-scan still holds it until the scan ends.
@@ -192,7 +219,7 @@ async fn put_config(
     };
     let _one_at_a_time = s.put_lock.lock().await;
     // dcontroller#197: a write names the revision it was made from; another editor's write in
-    // between makes it stale (409), never a silent overwrite. Without If-Match it is taken as is.
+    // between makes it stale (412), never a silent overwrite. Without If-Match it is taken as is.
     // RFC 9110 5.3: repeated If-Match lines are one comma list
     let lines: Vec<String> = headers
         .get_all(axum::http::header::IF_MATCH)

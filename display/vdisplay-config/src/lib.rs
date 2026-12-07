@@ -407,6 +407,32 @@ pub fn mode_text(width: u32, height: u32, refresh_hz: u32) -> String {
     format!("{width}x{height}@{refresh_hz}")
 }
 
+/// A connector's modes as the picker lists them, from `(width, height, refresh_hz, interlaced)`:
+/// the progressive ones `output.mode` takes, in the sink's order.
+pub fn listed_modes(modes: impl IntoIterator<Item = (u32, u32, u32, bool)>) -> Vec<String> {
+    modes
+        .into_iter()
+        .filter(|m| !m.3)
+        .filter_map(|(w, h, hz, _)| listed_mode(w, h, hz))
+        .collect()
+}
+
+/// Split a listing's items into what was read and, for each that failed, `"<label>: <error>"`.
+pub fn split_read<T, E: std::fmt::Display>(
+    items: impl IntoIterator<Item = Result<T, E>>,
+    label: &str,
+) -> (Vec<T>, Vec<String>) {
+    let mut ok = Vec::new();
+    let mut errors = Vec::new();
+    for item in items {
+        match item {
+            Ok(v) => ok.push(v),
+            Err(e) => errors.push(format!("{label}: {e}")),
+        }
+    }
+    (ok, errors)
+}
+
 /// A sink's mode as the picker lists it, or `None` when `output.mode` would refuse it (outside
 /// the mode bounds): a listed mode is always one a PUT takes.
 pub fn listed_mode(width: u32, height: u32, refresh_hz: u32) -> Option<String> {

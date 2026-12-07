@@ -201,61 +201,70 @@ pub fn card_nodes(names: impl IntoIterator<Item = String>) -> Vec<String> {
     cards.into_iter().map(|(_, p)| p).collect()
 }
 
-/// The card nodes in /dev/dri, or why that directory could not be read.
-fn card_paths() -> Result<Vec<String>, String> {
-    let dir = std::fs::read_dir("/dev/dri").map_err(|e| format!("/dev/dri: {e}"))?;
-    Ok(card_nodes(
-        dir.flatten()
-            .filter_map(|e| e.file_name().into_string().ok()),
-    ))
+/// The card nodes in /dev/dri, and why an entry (or the directory) could not be read.
+fn card_paths() -> (Vec<String>, Vec<String>) {
+    let dir = match std::fs::read_dir("/dev/dri") {
+        Ok(d) => d,
+        Err(e) => return (Vec::new(), vec![format!("/dev/dri: {e}")]),
+    };
+    let (entries, errors) = vdisplay_config::split_read(dir, "/dev/dri entry");
+    let names = entries
+        .into_iter()
+        .filter_map(|e| e.file_name().into_string().ok());
+    (card_nodes(names), errors)
 }
 
 /// The DRM cards this box has, their connectors and the modes `output.mode` can take (the
-/// progressive ones the sink lists), for `GET /api/sources`; and, for each card that could not
-/// be read, why.
+/// progressive ones the sink lists), for `GET /api/sources`; and what could not be read, and why.
 pub fn list_cards() -> (Vec<vdisplay_config::CardInfo>, Vec<String>) {
-    let paths = match card_paths() {
-        Ok(p) => p,
-        Err(e) => return (Vec::new(), vec![e]),
-    };
+    let (paths, mut errors) = card_paths();
     let mut cards = Vec::new();
-    let mut errors = Vec::new();
     for path in paths {
         match read_card(&path) {
-            Ok(c) => cards.push(c),
+            Ok((c, e)) => {
+                cards.push(c);
+                errors.extend(e);
+            }
             Err(e) => errors.push(format!("{path}: {e}")),
         }
     }
     (cards, errors)
 }
 
-fn read_card(path: &str) -> std::io::Result<vdisplay_config::CardInfo> {
+fn read_card(path: &str) -> std::io::Result<(vdisplay_config::CardInfo, Vec<String>)> {
     // Read only, and the connectors as last probed (no forced probe): a listing must not
     // disturb the output that is showing the picture.
     let card = Card(std::fs::OpenOptions::new().read(true).open(path)?);
     let res = card.resource_handles()?;
-    let connectors = res
-        .connectors()
-        .iter()
-        .filter_map(|h| card.get_connector(*h, false).ok())
+    let (infos, errors) = vdisplay_config::split_read(
+        res.connectors()
+            .iter()
+            .map(|h| card.get_connector(*h, false)),
+        &format!("{path} connector"),
+    );
+    let connectors = infos
+        .into_iter()
         .map(|c| vdisplay_config::ConnectorInfo {
             name: c.to_string(),
             connected: c.state() == connector::State::Connected,
-            modes: c
-                .modes()
-                .iter()
-                .filter(|m| !m.flags().contains(drm::control::ModeFlags::INTERLACE))
-                .filter_map(|m| {
-                    let (w, h) = m.size();
-                    vdisplay_config::listed_mode(w.into(), h.into(), m.vrefresh())
-                })
-                .collect(),
+            modes: vdisplay_config::listed_modes(c.modes().iter().map(|m| {
+                let (w, h) = m.size();
+                (
+                    w.into(),
+                    h.into(),
+                    m.vrefresh(),
+                    m.flags().contains(drm::control::ModeFlags::INTERLACE),
+                )
+            })),
         })
         .collect();
-    Ok(vdisplay_config::CardInfo {
-        path: path.to_string(),
-        connectors,
-    })
+    Ok((
+        vdisplay_config::CardInfo {
+            path: path.to_string(),
+            connectors,
+        },
+        errors,
+    ))
 }
 
 struct Card(std::fs::File);
@@ -290,7 +299,11 @@ impl KmsOutput {
     pub fn open(cfg: &OutputSettings) -> Result<Self> {
         let want_mode = parse_output_mode(&cfg.mode).map_err(|e| anyhow!(e))?;
         let paths: Vec<String> = if cfg.card == "auto" {
-            card_paths().map_err(|e| anyhow!(e))?
+            let (paths, errors) = card_paths();
+            if paths.is_empty() && !errors.is_empty() {
+                bail!("{}", errors.join("; "));
+            }
+            paths
         } else {
             vec![cfg.card.clone()]
         };

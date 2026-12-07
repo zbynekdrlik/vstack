@@ -16,6 +16,7 @@ fn state(dir: &tempfile::TempDir) -> (AppState, watch::Receiver<Config>) {
         config_error: Arc::default(),
         running: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         listing: Arc::new(tokio::sync::Semaphore::new(1)),
+        listing_wait: LISTING_WAIT,
         sources: Arc::new(|| Sources {
             ndi: vec![crate::config::NdiSource {
                 name: "STRIH-SNV (program)".into(),
@@ -522,4 +523,36 @@ async fn a_dropped_listing_still_holds_its_turn_until_its_scan_ends() {
         1,
         "the second scan waited for the first"
     );
+}
+
+#[tokio::test]
+async fn a_wedged_listing_turns_the_next_away_after_its_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _rx) = state(&dir);
+    s.listing_wait = Duration::from_millis(50);
+    s.sources = Arc::new(|| {
+        std::thread::sleep(Duration::from_millis(400));
+        Sources::default()
+    });
+    let first = {
+        let s = s.clone();
+        tokio::spawn(async move { call(&s, "GET", "/api/sources", "").await.0 })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let (code, v) = call(&s, "GET", "/api/sources", "").await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("an earlier listing"),
+        "{v}"
+    );
+    assert_eq!(first.await.unwrap(), StatusCode::OK);
+}
+
+#[test]
+fn only_a_new_finder_waits_for_the_lan() {
+    assert_eq!(ndi_wait_ms(true), 1500);
+    assert_eq!(ndi_wait_ms(false), 0);
 }

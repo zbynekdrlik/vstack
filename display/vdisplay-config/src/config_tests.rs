@@ -294,3 +294,22 @@ fn only_a_mode_output_mode_takes_is_listed() {
     assert_eq!(listed_mode(640, MODE_MIN_HEIGHT - 1, 60), None);
     assert_eq!(listed_mode(1920, 1080, 0), None);
 }
+
+#[test]
+fn a_connectors_list_keeps_its_progressive_modes_in_order() {
+    let modes = [
+        (1920, 1080, 60, false),
+        (1920, 1080, 50, true),
+        (9000, 1080, 60, false),
+        (1280, 720, 50, false),
+    ];
+    assert_eq!(listed_modes(modes), ["1920x1080@60", "1280x720@50"]);
+}
+
+#[test]
+fn a_listings_failures_are_named_and_the_rest_kept() {
+    let items: Vec<Result<u8, &str>> = vec![Ok(1), Err("busy"), Ok(2), Err("gone")];
+    let (ok, errors) = split_read(items, "alsa");
+    assert_eq!(ok, [1, 2]);
+    assert_eq!(errors, ["alsa: busy", "alsa: gone"]);
+}

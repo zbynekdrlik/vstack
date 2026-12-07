@@ -42,8 +42,7 @@ fn list_sources() -> vdisplay::config::Sources {
 /// (1.5 s): a listing that comes meanwhile waits for it, once in the process's life.
 fn list_ndi() -> Result<Vec<vdisplay::config::NdiSource>, String> {
     let mut finder = FINDER.lock().unwrap_or_else(|e| e.into_inner());
-    // a new finder needs a moment to hear the LAN; a kept one is up to date
-    let wait = if finder.is_none() { 1500 } else { 0 };
+    let wait = vdisplay::api::ndi_wait_ms(finder.is_none());
     if finder.is_none() {
         *finder = Some(av_ndi::ndi::NdiFinder::new().map_err(|e| format!("ndi: {e:#}"))?);
     }
@@ -91,6 +90,7 @@ async fn main() -> Result<()> {
         running: Arc::new(AtomicBool::new(true)),
         sources: Arc::new(list_sources),
         listing: Arc::new(tokio::sync::Semaphore::new(1)),
+        listing_wait: vdisplay::api::LISTING_WAIT,
     };
     let running = state.running.clone();
     let shared = Arc::new(Shared::default());

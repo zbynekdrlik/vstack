@@ -464,15 +464,10 @@ pub fn list_pcms() -> (Vec<String>, Vec<String>) {
         Ok(d) => d,
         Err(e) => return (Vec::new(), vec![format!("alsa: {e}")]),
     };
-    let mut pcms = Vec::new();
-    let mut errors = Vec::new();
-    for d in devices {
-        match d.id() {
-            Ok(id) => pcms.push(id.id().to_string()),
-            Err(e) => errors.push(format!("alsa: a device's id: {e}")),
-        }
-    }
-    (pcms, errors)
+    vdisplay_config::split_read(
+        devices.map(|d| d.id().map(|id| id.id().to_string())),
+        "alsa: a device's id",
+    )
 }
 
 /// When the sound plays relative to the picture now (µs, + = late).
