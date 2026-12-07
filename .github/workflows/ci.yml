@@ -282,7 +282,9 @@ jobs:
     # systemd unit), the way dstack ships dlisten. Idempotent: a re-run replaces the assets.
     needs: [release-tag]
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-    runs-on: ubuntu-latest
+    # The boxes run Ubuntu 24.04 (noble, glibc 2.39), the release camera-box builds for: a binary
+    # built on a newer runner (ubuntu-latest) needs a newer glibc and does not start there.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: write
@@ -297,6 +299,12 @@ jobs:
           sudo apt-get install -y nasm libasound2-dev
       - name: Build
         run: cargo build --locked --release -p vdisplay
+      - name: The binary runs on glibc 2.39 (the boxes' noble)
+        run: |
+          set -euo pipefail
+          need="$(objdump -T target/release/vdisplay | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)"
+          echo "newest glibc symbol: ${need}"
+          [ "$(printf '%s\n2.39\n' "$need" | sort -V | tail -1)" = "2.39" ] || { echo "::error::needs glibc ${need} > 2.39"; exit 1; }
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
