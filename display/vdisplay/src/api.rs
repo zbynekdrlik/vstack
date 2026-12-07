@@ -32,6 +32,8 @@ pub struct AppState {
     pub config_path: PathBuf,
     pub counters: Arc<Counters>,
     pub rates: Arc<Mutex<Rates>>,
+    /// The health window ([`run_rates`] keeps it).
+    pub window: Arc<Mutex<Option<crate::config::HealthWindow>>>,
     /// One PUT at a time: the saved file and the live config are always the same one.
     pub put_lock: Arc<tokio::sync::Mutex<()>>,
     /// Why the config file was refused at start (the service then runs on the defaults until a
@@ -59,7 +61,7 @@ pub fn run_id(started_ms: u128, pid: u32) -> String {
 }
 
 /// What a listing waits for its turn in the service.
-pub const LISTING_WAIT: Duration = Duration::from_secs(10);
+pub const LISTING_WAIT: Duration = Duration::from_secs(crate::config::LISTING_WAIT_S);
 
 /// How long a listing waits for the NDI finder to hear the LAN: a new finder needs a moment
 /// (ms), a kept one is up to date.
@@ -99,6 +101,7 @@ impl AppState {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .map(|t| t.elapsed().as_secs_f64()),
+            window: *self.window.lock().unwrap_or_else(|e| e.into_inner()),
         };
         (s.health, s.problems) = crate::config::judge(&s);
         s
@@ -322,14 +325,21 @@ fn who(ext: &axum::http::Extensions, headers: &axum::http::HeaderMap) -> String 
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0.to_string())
         .unwrap_or_else(|| "unknown peer".to_string());
-    match headers
-        .get(axum::http::header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-    {
-        Some(agent) => format!("{addr} ({agent})"),
+    // the client names itself: quoted and escaped (it can never pass for another field of the
+    // line), and cut to a sane length
+    match headers.get(axum::http::header::USER_AGENT).map(|v| {
+        String::from_utf8_lossy(v.as_bytes())
+            .chars()
+            .take(USER_AGENT_MAX)
+            .collect::<String>()
+    }) {
+        Some(agent) => format!("{addr} {agent:?}"),
         None => addr,
     }
 }
+
+/// The most of a client's User-Agent a change line keeps (chars).
+pub const USER_AGENT_MAX: usize = 128;
 
 /// The log line of an applied config: who, before and after (the whole JSON, one line each).
 pub fn change_line(who: &str, before: &Config, after: &Config, path: &std::path::Path) -> String {
@@ -414,12 +424,25 @@ async fn send_status(mut socket: WebSocket, s: AppState) {
 }
 
 /// Take the rates once a period, for the status (runs until the runtime stops).
-pub async fn run_rates(counters: Arc<Counters>, rates: Arc<Mutex<Rates>>) {
+pub async fn run_rates(
+    counters: Arc<Counters>,
+    rates: Arc<Mutex<Rates>>,
+    window: Arc<Mutex<Option<crate::config::HealthWindow>>>,
+) {
     let mut tick = tokio::time::interval(STATUS_PERIOD);
-    let mut before = (Instant::now(), counters.totals());
+    // an interval's first tick is at once: take the start reading on it, so the first rates
+    // cover a whole period (never a microsecond window that turns one frame into thousands/s)
+    tick.tick().await;
+    let start = Instant::now();
+    let mut before = (start, counters.totals());
+    let mut ring = crate::config::WindowRing::default();
+    let av = || counters.av_offset_us.load(Ordering::Relaxed);
+    ring.push(0.0, before.1, av());
     loop {
         tick.tick().await;
         let now = (Instant::now(), counters.totals());
+        let w = ring.push(now.0.duration_since(start).as_secs_f64(), now.1, av());
+        *window.lock().unwrap_or_else(|e| e.into_inner()) = w;
         let r = Rates::between(
             before.1,
             now.1,

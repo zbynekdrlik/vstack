@@ -13,6 +13,7 @@ fn state(dir: &tempfile::TempDir) -> (AppState, watch::Receiver<Config>) {
         config_path: dir.path().join("vdisplay.json"),
         counters: Arc::new(Counters::default()),
         rates: Arc::new(Mutex::new(Rates::default())),
+        window: Arc::default(),
         put_lock: Arc::default(),
         config_error: Arc::default(),
         running: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -128,13 +129,31 @@ async fn a_config_that_cannot_be_saved_is_not_applied() {
 async fn the_rates_follow_the_counters() {
     let counters = Arc::new(Counters::default());
     let rates = Arc::new(Mutex::new(Rates::default()));
-    let task = tokio::spawn(run_rates(counters.clone(), rates.clone()));
+    let window = Arc::new(Mutex::new(None));
+    let task = tokio::spawn(run_rates(counters.clone(), rates.clone(), window.clone()));
     tokio::task::yield_now().await;
-    Counters::add(&counters.video_presented, 50);
-    tokio::time::advance(STATUS_PERIOD).await;
+    // a frame right after start never reads as a rate over a microsecond window
+    Counters::add(&counters.video_dropped, 1);
     tokio::task::yield_now().await;
-    let fps = rates.lock().unwrap().video_presented_fps;
-    assert!(fps > 0.0, "{fps}");
+    assert_eq!(rates.lock().unwrap().video_dropped_ps, 0.0);
+    for second in 1..=crate::config::HEALTH_WINDOW_READINGS {
+        Counters::add(&counters.video_presented, 50);
+        tokio::time::advance(STATUS_PERIOD).await;
+        tokio::task::yield_now().await;
+        let fps = rates.lock().unwrap().video_presented_fps;
+        assert!((49.0..=51.0).contains(&fps), "{fps}");
+        let w = *window.lock().unwrap();
+        if second < crate::config::HEALTH_WINDOW_READINGS {
+            assert_eq!(w, None, "{second}");
+        } else {
+            let w = w.expect("a window after five seconds");
+            assert!(
+                (49.0..=51.0).contains(&w.rates.video_presented_fps),
+                "{w:?}"
+            );
+            assert!((0.19..=0.21).contains(&w.rates.video_dropped_ps), "{w:?}");
+        }
+    }
     task.abort();
 }
 
@@ -648,13 +667,18 @@ async fn the_status_carries_the_run_and_the_services_own_verdict() {
         serde_json::json!(["no NDI source connected (fleet default): nothing on the screen"])
     );
     s.counters.set_source(Some("STRIH-SNV (program)".into()));
-    *s.rates.lock().unwrap() = Rates {
+    let fine = Rates {
         video_received_fps: 50.0,
         video_presented_fps: 50.0,
         video_dropped_ps: 0.0,
         audio_frames_ps: 50.0,
         audio_underruns_ps: 0.0,
     };
+    *s.window.lock().unwrap() = Some(crate::config::HealthWindow {
+        secs: 5.0,
+        rates: fine,
+        av_offset_ms: 0.0,
+    });
     let (_, v) = call(&s, "GET", "/api/status", "").await;
     assert_eq!(
         (&v["health"], &v["problems"]),
@@ -722,7 +746,18 @@ fn who_is_the_peer_and_the_client_or_says_it_is_unknown() {
         axum::http::header::USER_AGENT,
         "dcontroller/0.9".parse().unwrap(),
     );
-    assert_eq!(who(&ext, &h), "10.77.8.5:51000 (dcontroller/0.9)");
+    assert_eq!(who(&ext, &h), "10.77.8.5:51000 \"dcontroller/0.9\"");
+    // a forged field stays inside its quotes, and a long name is cut
+    h.insert(axum::http::header::USER_AGENT, "x\" saved".parse().unwrap());
+    assert_eq!(who(&ext, &h), "10.77.8.5:51000 \"x\\\" saved\"");
+    h.insert(
+        axum::http::header::USER_AGENT,
+        "a".repeat(500).parse().unwrap(),
+    );
+    assert_eq!(
+        who(&ext, &h),
+        format!("10.77.8.5:51000 {:?}", "a".repeat(USER_AGENT_MAX))
+    );
 }
 
 #[tokio::test]

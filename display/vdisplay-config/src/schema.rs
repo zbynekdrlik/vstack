@@ -33,7 +33,7 @@ pub fn config_schema() -> Value {
                         "title": "NDI source",
                         "description": "An NDI source's exact name; null = the fleet default source.",
                         "type": ["string", "null"],
-                        "minLength": 1,
+                        "pattern": "\\S",
                         "default": d.video.ndi_source,
                         "x-options": "ndi",
                         "x-option-value": "name"
@@ -60,14 +60,14 @@ pub fn config_schema() -> Value {
                     },
                     "pcm": {
                         "title": "Sound device",
-                        "description": "The ALSA playback device by its PCM id; a missing one plays nothing, never another.",
+                        "description": "The ALSA playback device by its PCM id; a missing one plays nothing, never another. Required unless the sound is off.",
                         "type": "string",
-                        "minLength": 1,
                         "default": d.audio.pcm,
                         "x-options": "pcms"
                     },
                     "latency_ms": {
                         "title": "Device buffer",
+                        "description": "Whole milliseconds.",
                         "type": "integer",
                         "unit": "ms",
                         "minimum": LATENCY_MIN_MS,
@@ -102,6 +102,7 @@ pub fn config_schema() -> Value {
                         "title": "Graphics card",
                         "description": "auto = the first card with a connected output, or a path such as /dev/dri/card0.",
                         "type": "string",
+                        "pattern": "^(auto|/dev/dri/card[0-9]+)$",
                         "default": d.output.card,
                         "x-options": "cards",
                         "x-option-value": "path"
@@ -110,14 +111,24 @@ pub fn config_schema() -> Value {
                         "title": "Output",
                         "description": "auto = the first connected one, or a name such as HDMI-A-1 (the card's connectors in /api/sources).",
                         "type": "string",
-                        "default": d.output.connector
+                        "pattern": "\\S",
+                        "default": d.output.connector,
+                        "x-options-in": "cards[path = output.card].connectors[].name"
                     },
                     "mode": {
                         "title": "Mode",
-                        "description": "auto = the sink's preferred mode, or WxH@Hz such as 1920x1080@50 (the connector's modes in /api/sources).",
+                        "description": format!(
+                            "auto = the sink's preferred mode, or WxH@Hz such as 1920x1080@50 (the connector's modes in /api/sources); W {MODE_MIN_WIDTH}..{MODE_MAX_WIDTH}, H {MODE_MIN_HEIGHT}..{MODE_MAX_HEIGHT}, Hz {MODE_MIN_HZ}..{MODE_MAX_HZ}."
+                        ),
                         "type": "string",
-                        "pattern": "^(auto|[0-9]+x[0-9]+@[0-9]+)$",
-                        "default": d.output.mode
+                        "pattern": "^(auto|[0-9]{3,4}x[0-9]{3,4}@[0-9]{1,3})$",
+                        "default": d.output.mode,
+                        "x-options-in": "cards[path = output.card].connectors[name = output.connector].modes[]",
+                        "x-mode-bounds": {
+                            "width": [MODE_MIN_WIDTH, MODE_MAX_WIDTH],
+                            "height": [MODE_MIN_HEIGHT, MODE_MAX_HEIGHT],
+                            "hz": [MODE_MIN_HZ, MODE_MAX_HZ]
+                        }
                     }
                 }
             }
@@ -190,6 +201,7 @@ mod tests {
                 continue;
             }
             let want = p.split('.').fold(&d, |v, k| &v[k]);
+            assert!(f.get("default").is_some(), "{p}: no default");
             assert_eq!(&f["default"], want, "{p}");
         }
     }
@@ -273,10 +285,46 @@ mod tests {
         let s = config_schema();
         assert_eq!(
             field(&s, "output.mode")["pattern"],
-            "^(auto|[0-9]+x[0-9]+@[0-9]+)$"
+            "^(auto|[0-9]{3,4}x[0-9]{3,4}@[0-9]{1,3})$"
         );
-        let mut c = Config::default();
-        c.output.mode = "1920x1080@50".into();
-        assert_eq!(c.validate(), Ok(()));
+        let b = &field(&s, "output.mode")["x-mode-bounds"];
+        assert_eq!(b["width"], json!([MODE_MIN_WIDTH, MODE_MAX_WIDTH]));
+        assert_eq!(b["height"], json!([MODE_MIN_HEIGHT, MODE_MAX_HEIGHT]));
+        assert_eq!(b["hz"], json!([MODE_MIN_HZ, MODE_MAX_HZ]));
+        let ok = |f: &dyn Fn(&mut Config)| {
+            let mut c = Config::default();
+            f(&mut c);
+            c.validate()
+        };
+        assert_eq!(ok(&|c| c.output.mode = "1920x1080@50".into()), Ok(()));
+        assert_eq!(ok(&|c| c.output.mode = "7680x4320@240".into()), Ok(()));
+        // outside the bounds the pattern's digit counts let through: the bounds refuse it
+        assert!(ok(&|c| c.output.mode = "9999x1080@50".into()).is_err());
+    }
+
+    #[test]
+    fn what_the_patterns_refuse_validate_refuses_too() {
+        let s = config_schema();
+        assert_eq!(field(&s, "video.ndi_source")["pattern"], "\\S");
+        assert_eq!(field(&s, "output.connector")["pattern"], "\\S");
+        assert_eq!(
+            field(&s, "output.card")["pattern"],
+            "^(auto|/dev/dri/card[0-9]+)$"
+        );
+        let refused = |f: &dyn Fn(&mut Config)| {
+            let mut c = Config::default();
+            f(&mut c);
+            c.validate().is_err()
+        };
+        assert!(refused(&|c| c.video.ndi_source = Some("  ".into())));
+        assert!(refused(&|c| c.output.connector = " ".into()));
+        assert!(refused(&|c| c.output.card = "/etc/passwd".into()));
+        assert!(!refused(&|c| c.output.card = "/dev/dri/card1".into()));
+        // pcm may be empty with the sound off (the schema does not require it)
+        assert!(field(&s, "audio.pcm").get("minLength").is_none());
+        assert!(!refused(&|c| {
+            c.audio.source = AudioSource::Off;
+            c.audio.pcm = String::new();
+        }));
     }
 }

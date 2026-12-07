@@ -7,7 +7,7 @@ pub mod form;
 pub mod health;
 pub mod schema;
 
-pub use health::{judge, Health};
+pub use health::{judge, Health, HealthWindow, WindowRing, HEALTH_WINDOW_READINGS, LISTING_WAIT_S};
 pub use schema::config_schema;
 
 use serde::{Deserialize, Serialize};
@@ -378,6 +378,9 @@ pub struct Status {
     /// a wait for a blocking thread included), `None` when none runs: a large value is a wedged
     /// device call holding every later listing off.
     pub listing_busy_s: Option<f64>,
+    /// What `health` is judged on: the last seconds' rates and the A/V offset that held through
+    /// them; `None` until the service has run that long.
+    pub window: Option<HealthWindow>,
 }
 
 /// What the box can show and play from (`GET /api/sources`, dcontroller#197: the pickers).

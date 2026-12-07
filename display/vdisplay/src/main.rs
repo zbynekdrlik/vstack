@@ -90,6 +90,7 @@ async fn main() -> Result<()> {
         config_path: args.config,
         counters: Arc::new(Counters::default()),
         rates: Arc::new(Mutex::new(Rates::default())),
+        window: Arc::default(),
         put_lock: Arc::default(),
         config_error: Arc::new(Mutex::new(config_error)),
         running: Arc::new(AtomicBool::new(true)),
@@ -145,7 +146,11 @@ async fn main() -> Result<()> {
             Box::new(move || audio::run_output(rx, q, c, r))
         })?,
     ];
-    tokio::spawn(api::run_rates(state.counters.clone(), state.rates.clone()));
+    tokio::spawn(api::run_rates(
+        state.counters.clone(),
+        state.rates.clone(),
+        state.window.clone(),
+    ));
     // systemd stops a unit with SIGTERM; a terminal with SIGINT.
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("installing the SIGTERM handler")?;
