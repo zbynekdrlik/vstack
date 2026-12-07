@@ -458,15 +458,14 @@ pub fn buffer_frames(rate: u32, latency_ms: u32) -> u32 {
 }
 
 /// The ALSA playback devices by the PCM id `audio.pcm` takes (`GET /api/sources`).
-pub fn list_pcms() -> Vec<String> {
-    let host = cpal::default_host();
-    let Ok(devices) = host.output_devices() else {
-        return Vec::new();
-    };
-    devices
+pub fn list_pcms() -> Result<Vec<String>, String> {
+    let devices = cpal::default_host()
+        .output_devices()
+        .map_err(|e| format!("alsa: {e}"))?;
+    Ok(devices
         .filter_map(|d| d.id().ok())
         .map(|id| id.id().to_string())
-        .collect()
+        .collect())
 }
 
 /// When the sound plays relative to the picture now (µs, + = late).

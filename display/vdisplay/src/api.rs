@@ -42,6 +42,8 @@ pub struct AppState {
 impl AppState {
     pub fn status(&self) -> Status {
         let c = &self.counters;
+        // one read: connected and the source's name always agree
+        let source = c.source();
         Status {
             app: "vdisplay".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -51,8 +53,8 @@ impl AppState {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
-            ndi_connected: c.ndi_connected.load(Ordering::Relaxed),
-            ndi_source_name: c.source(),
+            ndi_connected: source.is_some(),
+            ndi_source_name: source,
             totals: c.totals(),
             rates: *self.rates.lock().unwrap_or_else(|e| e.into_inner()),
             av_offset_ms: c.av_offset_us.load(Ordering::Relaxed) as f64 / 1000.0,
@@ -75,8 +77,8 @@ pub fn router(state: AppState) -> Router {
 #[cfg(feature = "ui")]
 #[derive(rust_embed::Embed)]
 #[folder = "../vdisplay-ui/dist"]
-// A build without Trunk's output (CI's --all-features lint and tests) embeds nothing; the release
-// job builds the page first and checks the binary serves it.
+// A build without Trunk's output (CI's --all-features lint and tests) embeds nothing. The release
+// job does not build the page yet: its scope waits for the owner (vstack#51).
 #[allow_missing = true]
 struct Page;
 
@@ -158,13 +160,14 @@ async fn put_config(
     // dcontroller#197: a write names the revision it was made from; another editor's write in
     // between makes it stale (409), never a silent overwrite. Without If-Match it is taken as is.
     if let Some(want) = headers.get(axum::http::header::IF_MATCH) {
-        let now = s.config.borrow().etag();
-        if want.as_bytes() != now.as_bytes() {
+        let want = String::from_utf8_lossy(want.as_bytes()).to_string();
+        let current = s.config.borrow().clone();
+        if !current.if_match_allows(&want) {
             return error(
                 StatusCode::CONFLICT,
                 format!(
-                    "config changed since it was read (If-Match {}, now {now})",
-                    String::from_utf8_lossy(want.as_bytes())
+                    "config changed since it was read (If-Match {want}, now {})",
+                    current.etag()
                 ),
             );
         }

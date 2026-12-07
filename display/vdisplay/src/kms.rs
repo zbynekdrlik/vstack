@@ -185,12 +185,37 @@ pub fn draw_with(
     true
 }
 
+/// The DRM card nodes among `names` (a directory's entries): `card<N>` only, in number order.
+pub fn card_nodes(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut cards: Vec<(u32, String)> = names
+        .into_iter()
+        .filter_map(|n| {
+            let num = n.strip_prefix("card")?;
+            if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some((num.parse::<u32>().ok()?, format!("/dev/dri/{n}")))
+        })
+        .collect();
+    cards.sort();
+    cards.into_iter().map(|(_, p)| p).collect()
+}
+
+/// The card nodes in /dev/dri.
+fn card_paths() -> Vec<String> {
+    let names = std::fs::read_dir("/dev/dri")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok());
+    card_nodes(names)
+}
+
 /// The DRM cards this box has, their connectors and the modes each lists (`GET /api/sources`).
 /// A card that cannot be read is left out.
 pub fn list_cards() -> Vec<vdisplay_config::CardInfo> {
-    (0..8)
-        .map(|n| format!("/dev/dri/card{n}"))
-        .filter(|p| std::path::Path::new(p).exists())
+    card_paths()
+        .into_iter()
         .filter_map(|path| {
             let file = std::fs::OpenOptions::new()
                 .read(true)
@@ -258,7 +283,7 @@ impl KmsOutput {
     pub fn open(cfg: &OutputSettings) -> Result<Self> {
         let want_mode = parse_output_mode(&cfg.mode).map_err(|e| anyhow!(e))?;
         let paths: Vec<String> = if cfg.card == "auto" {
-            (0..8).map(|n| format!("/dev/dri/card{n}")).collect()
+            card_paths()
         } else {
             vec![cfg.card.clone()]
         };

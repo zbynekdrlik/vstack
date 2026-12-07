@@ -52,7 +52,10 @@ fn list_sources() -> vdisplay::config::Sources {
             .collect();
     }
     drop(finder);
-    out.pcms = vdisplay::audio::list_pcms();
+    match vdisplay::audio::list_pcms() {
+        Ok(p) => out.pcms = p,
+        Err(e) => out.errors.push(e),
+    }
     out.cards = vdisplay::kms::list_cards();
     out
 }

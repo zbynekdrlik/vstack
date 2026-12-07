@@ -324,8 +324,6 @@ fn the_connected_source_is_named_and_cleared() {
     assert_eq!(c.source(), None);
     c.set_source(Some("CAM-2 (usb)".into()));
     assert_eq!(c.source().as_deref(), Some("CAM-2 (usb)"));
-    assert!(c.ndi_connected.load(Ordering::Relaxed));
     c.set_source(None);
     assert_eq!(c.source(), None);
-    assert!(!c.ndi_connected.load(Ordering::Relaxed));
 }

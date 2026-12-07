@@ -365,3 +365,24 @@ async fn the_sources_list_what_the_box_can_show_and_play() {
     assert!(v["cards"].as_array().unwrap().is_empty());
     assert!(v["errors"].as_array().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn if_match_star_passes_and_a_weak_tag_is_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, rx) = state(&dir);
+    let tag = Config::default().etag();
+    let mut c = Config::default();
+    c.audio.gain_db = 3.0;
+    let (code, _, _) = call_with(
+        &s,
+        "PUT",
+        "/api/config",
+        &c.to_json(),
+        Some(&format!("W/{tag}")),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    let (code, _, _) = call_with(&s, "PUT", "/api/config", &c.to_json(), Some("*")).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(rx.borrow().audio.gain_db, 3.0);
+}

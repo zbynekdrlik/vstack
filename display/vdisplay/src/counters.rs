@@ -1,12 +1,11 @@
 //! The health counters (vstack#51): what a verify check reads to grade "seka-neseka". Totals are
 //! atomics the threads bump; the status reports them and their rate over the last window.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 pub use vdisplay_config::{Rates, Totals};
 
 #[derive(Debug, Default)]
 pub struct Counters {
-    pub ndi_connected: AtomicBool,
     pub video_received: AtomicU64,
     /// Frames that reached the screen: page flips completed, not frames received.
     pub video_presented: AtomicU64,
@@ -33,9 +32,8 @@ pub struct Counters {
 }
 
 impl Counters {
-    /// Note the connected NDI source (`None` = disconnected), with the connected flag.
+    /// Note the connected NDI source (`None` = disconnected).
     pub fn set_source(&self, name: Option<String>) {
-        self.ndi_connected.store(name.is_some(), Ordering::Relaxed);
         *self
             .ndi_source_name
             .lock()

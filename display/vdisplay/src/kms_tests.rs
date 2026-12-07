@@ -334,3 +334,21 @@ fn adjacent_source_widths_get_their_own_map() {
         "8 wide: column 1 shows source 1"
     );
 }
+
+#[test]
+fn only_card_nodes_are_taken_in_number_order() {
+    let names = [
+        "renderD128",
+        "card10",
+        "by-path",
+        "card1",
+        "card",
+        "card2a",
+        "card0",
+    ]
+    .map(String::from);
+    assert_eq!(
+        card_nodes(names),
+        ["/dev/dri/card0", "/dev/dri/card1", "/dev/dri/card10"]
+    );
+}

@@ -269,3 +269,19 @@ fn a_listed_mode_reads_as_output_mode_takes_it() {
         .unwrap()
         .is_some());
 }
+
+#[test]
+fn if_match_takes_star_a_list_and_never_a_weak_tag() {
+    let c = Config::default();
+    let t = c.etag();
+    assert!(c.if_match_allows(&t));
+    assert!(c.if_match_allows(&format!(" {t} ")));
+    assert!(c.if_match_allows("*"));
+    assert!(c.if_match_allows(&format!("\"0000000000000000\", {t}")));
+    assert!(!c.if_match_allows("\"0000000000000000\""));
+    assert!(
+        !c.if_match_allows(&format!("W/{t}")),
+        "weak tags never match"
+    );
+    assert!(!c.if_match_allows(""));
+}

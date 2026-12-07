@@ -230,6 +230,18 @@ impl Config {
         format!("\"{h:016x}\"")
     }
 
+    /// Whether a PUT's `If-Match` header lets it replace this config (RFC 9110 13.1.1): `*`
+    /// (any config: there always is one), or a list naming this config's tag. A weak tag (`W/`)
+    /// never matches: If-Match compares strongly.
+    pub fn if_match_allows(&self, header: &str) -> bool {
+        let header = header.trim();
+        if header == "*" {
+            return true;
+        }
+        let now = self.etag();
+        header.split(',').map(str::trim).any(|t| t == now)
+    }
+
     /// The pretty JSON a config file holds.
     pub fn to_json(&self) -> String {
         let mut s = serde_json::to_string_pretty(self).expect("a config always serializes");
