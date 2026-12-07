@@ -1238,6 +1238,55 @@ mod tests {
         assert_eq!(rx.totals().lost_slices, 1);
     }
 
+    /// The congestion meter reads arrivals with the receiver's own wall steps taken out: a step
+    /// moves neither the delay nor the span (the meter module's doc).
+    #[test]
+    fn a_wall_step_is_taken_out_of_the_meters_arrivals() {
+        let mut rx =
+            JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let to = rx.local_addr().unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let send = |tc: u64, index: u8| {
+            let mut buf = Vec::new();
+            jxs_link::build_slice_datagrams(
+                PacketHeader {
+                    camera_id: 5,
+                    timecode_100ns: tc,
+                    slice_index: index,
+                    slice_count: 3,
+                    offset: 0,
+                    slice_len: 0,
+                },
+                &[7u8; 100],
+                &mut buf,
+            )
+            .unwrap();
+            tx.send_to(&buf, to).unwrap();
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+            / 100;
+        // as if the wall clock had stepped 10 s forward since the receiver opened
+        rx.wall_steps = rx.wall_steps.stepped(100_000_000);
+        for k in 0..3u64 {
+            for i in 0..3 {
+                send(now + k * 333_333, i);
+            }
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(100) {
+            let _ = rx.poll(Duration::from_millis(5));
+        }
+        let m = rx.meter.take();
+        // arrivals minus the 10 s step: about 10 s early (the frames' wall arrival never stepped)
+        let delay = m.delay_mean_us.expect("frames were noted");
+        assert!((-10_500_000..-9_000_000).contains(&delay), "{m:?}");
+        // the span is a difference of two stepped arrivals: the step cancels
+        assert!(m.span_p50_us.expect("whole frames") < 1_000_000, "{m:?}");
+    }
+
     /// vstack#52 review: a decodable joined frame with the decoder already open (here after a
     /// sender change flushed the assembler) is no loss and no codec sample: its concealed slice,
     /// its lateness and its decode time all stay out of the window and the sender's report.
@@ -1245,8 +1294,9 @@ mod tests {
     #[test]
     fn a_decodable_joined_frame_after_a_flush_is_no_loss_and_never_late() {
         use svt_jpegxs_sys::{Encoder, EncoderSettings};
-        let mut rx =
-            JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let mut cfg = ReceiverConfig::new("127.0.0.1:0".parse().unwrap());
+        cfg.window = Duration::from_millis(50);
+        let mut rx = JxsReceiver::bind(cfg).unwrap();
         let to = rx.local_addr().unwrap();
         let tx = std::net::UdpSocket::bind("127.0.0.2:0").unwrap();
         let mut enc = Encoder::open(EncoderSettings::issue_1387(256, 64)).expect("encoder");
@@ -1279,10 +1329,12 @@ mod tests {
                 }
             }
         };
-        let run = |rx: &mut JxsReceiver| {
+        let mut lines = Vec::new();
+        let mut run = |rx: &mut JxsReceiver| {
             let start = Instant::now();
             while start.elapsed() < Duration::from_millis(150) {
                 let _ = rx.poll(Duration::from_millis(5));
+                lines.extend(rx.take_window_line());
             }
         };
         let now = std::time::SystemTime::now()
@@ -1318,6 +1370,17 @@ mod tests {
         let r = rx.take_report();
         // the two closing frames are late; the joined one is not counted
         assert_eq!((r.lost_slices, r.late_frames), (0, 2), "{r:?}");
+        // a frame's first arrival is read from its timecode: ~3 s here (the frames are that old)
+        let first: Vec<f64> = lines
+            .iter()
+            .filter_map(|l| l.split("first_arrival_ms_p50/max=").nth(1))
+            .filter_map(|v| v.split(['/', ' ']).nth(1)?.parse().ok())
+            .collect();
+        assert!(!first.is_empty(), "{lines:?}");
+        assert!(
+            first.iter().all(|ms| (2_000.0..10_000.0).contains(ms)),
+            "{first:?}"
+        );
     }
 
     /// vstack#47 review: a sender declared while a refused host's frame is half in finishes that
