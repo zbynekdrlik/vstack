@@ -139,6 +139,19 @@ pub struct Picture<'a> {
 /// sizes match, else nearest-neighbour scaling. NDI's BGRX bytes are XRGB8888 in memory, so no
 /// pixel conversion. A picture too short for its claimed size draws nothing (returns false).
 pub fn draw(src: Picture<'_>, dst: &mut [u8], width: usize, height: usize, pitch: usize) -> bool {
+    draw_with(src, dst, width, height, pitch, &mut Vec::new())
+}
+
+/// [`draw`] with the scaling's column map kept in `xs` across calls: rebuilt only when the sizes
+/// change, never allocated per frame.
+pub fn draw_with(
+    src: Picture<'_>,
+    dst: &mut [u8],
+    width: usize,
+    height: usize,
+    pitch: usize,
+    xs: &mut Vec<usize>,
+) -> bool {
     let row = src.width * 4;
     if src.width == 0
         || src.height == 0
@@ -156,11 +169,16 @@ pub fn draw(src: Picture<'_>, dst: &mut [u8], width: usize, height: usize, pitch
         }
         return true;
     }
-    let xs: Vec<usize> = (0..width).map(|x| x * src.width / width * 4).collect();
+    // The map's last entry is the source column of the last output pixel: it tells a stale map.
+    let last = (width - 1) * src.width / width * 4;
+    if xs.len() != width || xs.last() != Some(&last) {
+        xs.clear();
+        xs.extend((0..width).map(|x| x * src.width / width * 4));
+    }
     for y in 0..height {
         let s = &src.data[(y * src.height / height) * src.stride..];
         let d = &mut dst[y * pitch..y * pitch + width * 4];
-        for (px, &sx) in d.as_chunks_mut::<4>().0.iter_mut().zip(&xs) {
+        for (px, &sx) in d.as_chunks_mut::<4>().0.iter_mut().zip(xs.iter()) {
             px.copy_from_slice(&s[sx..sx + 4]);
         }
     }
@@ -190,6 +208,8 @@ pub struct KmsOutput {
     pub label: String,
     /// This process set the CRTC's mode (only then does Drop turn it off).
     mode_set: bool,
+    /// The scaling's column map, kept across frames.
+    xs: Vec<usize>,
 }
 
 impl KmsOutput {
@@ -294,6 +314,7 @@ impl KmsOutput {
             height: h.into(),
             label,
             mode_set: false,
+            xs: Vec::new(),
         };
         for _ in 0..2 {
             let mut db = out
@@ -342,7 +363,14 @@ impl KmsOutput {
                 .card
                 .map_dumb_buffer(db)
                 .context("mapping the back buffer")?;
-            if !draw(pic, &mut map[..], self.width, self.height, pitch) {
+            if !draw_with(
+                pic,
+                &mut map[..],
+                self.width,
+                self.height,
+                pitch,
+                &mut self.xs,
+            ) {
                 return Ok(false);
             }
         }

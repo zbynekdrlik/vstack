@@ -268,3 +268,32 @@ fn only_bgrx_and_bgra_frames_are_drawn() {
         assert!(!drawable(u32::from_le_bytes(other)), "{other:?}");
     }
 }
+
+#[test]
+fn the_column_map_is_kept_and_rebuilt_only_for_new_sizes() {
+    let src = picture(4, 2, 16);
+    let pic = Picture {
+        data: &src,
+        width: 4,
+        height: 2,
+        stride: 16,
+    };
+    let mut xs = Vec::new();
+    let mut dst = vec![0; 32 * 4];
+    assert!(draw_with(pic, &mut dst, 8, 4, 32, &mut xs));
+    assert_eq!(xs, [0, 0, 4, 4, 8, 8, 12, 12]);
+    let kept = xs.as_ptr();
+    assert!(draw_with(pic, &mut dst, 8, 4, 32, &mut xs));
+    assert_eq!(xs.as_ptr(), kept, "the same map, not rebuilt");
+    // Another size gets its own map (same output width, another source width).
+    let wide = picture(8, 2, 32);
+    let pic8 = Picture {
+        data: &wide,
+        width: 8,
+        height: 2,
+        stride: 32,
+    };
+    assert!(draw_with(pic8, &mut dst, 8, 4, 32, &mut xs));
+    assert_eq!(xs, [0, 4, 8, 12, 16, 20, 24, 28]);
+    assert_eq!(px(&dst, 32, 7, 0), [7, 0, 7, 0]);
+}

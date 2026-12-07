@@ -352,6 +352,9 @@ pub fn run_input(
             }
         }
         counters.ndi_connected.store(false, Ordering::Relaxed);
+        // Nothing is measured without a source: the status shows no stale offset or reduction.
+        counters.av_offset_us.store(0, Ordering::Relaxed);
+        counters.limiter_reduction_mdb.store(0, Ordering::Relaxed);
     }
 }
 

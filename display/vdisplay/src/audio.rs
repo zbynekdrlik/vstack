@@ -200,19 +200,29 @@ impl Queue {
                 // (a std Mutex on its real-time path, held only for copies). The room is taken
                 // under that same lock, so the bound holds whatever was pushed meanwhile.
                 drop(q);
-                let mut padded =
-                    VecDeque::with_capacity(want + max + Self::margin(rate as u32, ch));
-                let mut q = self.lock();
-                let n = want.min(max.saturating_sub(q.len()));
-                padded.resize(n, 0.0f32);
-                padded.append(&mut q);
-                // Swap in, free the old (empty) buffer after the lock is released.
-                let old = std::mem::replace(&mut *q, padded);
-                drop(q);
-                drop(old);
-                n > 0
+                let padded = VecDeque::with_capacity(want + max + Self::margin(rate as u32, ch));
+                self.pad_into(padded, want, ch, max)
             }
         }
+    }
+
+    /// Put `want` samples of silence before the queue, inside `padded` (allocated by the caller
+    /// with the lock released), unless the device was reopened with another channel count than
+    /// `ch` since: that silence would shift the new interleave. `true` when some was added.
+    pub fn pad_into(&self, mut padded: VecDeque<f32>, want: usize, ch: usize, max: usize) -> bool {
+        let mut q = self.lock();
+        if self.channels.load(Ordering::Relaxed) as usize != ch {
+            return false;
+        }
+        let n = want.min(max.saturating_sub(q.len()));
+        padded.clear();
+        padded.resize(n, 0.0f32);
+        padded.append(&mut q);
+        // Swap in, free the old (empty) buffer after the lock is released.
+        let old = std::mem::replace(&mut *q, padded);
+        drop(q);
+        drop(old);
+        n > 0
     }
 
     /// Fill `out` from the queue; silence where it ran short. `true` = it ran short.

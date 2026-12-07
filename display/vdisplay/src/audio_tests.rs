@@ -204,7 +204,13 @@ fn the_callback_thread_takes_the_normal_nice_level() {
     .join()
     .unwrap();
     // Unprivileged (CI, this account): EACCES and the level stays; root (a box): nice 0.
-    if unsafe { libc::geteuid() } == 0 {
+    // Allowed: root, or an RLIMIT_NICE that reaches nice 0 (the limit is 20 - nice).
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    unsafe { libc::getrlimit(libc::RLIMIT_NICE, &mut lim) };
+    if unsafe { libc::geteuid() } == 0 || lim.rlim_cur >= (20 - AUDIO_NICE) as libc::rlim_t {
         assert_eq!(r, (0, AUDIO_NICE));
     } else {
         assert_eq!(r, (libc::EACCES as i64, 19));
@@ -286,4 +292,19 @@ fn a_frame_longer_than_the_bound_keeps_its_newest_part_without_growing_the_queue
     q.fill(&mut first);
     assert_eq!(first[0], 48_000.0, "the newest second remains");
     assert_eq!(q.lock().capacity(), cap, "never reallocated");
+}
+
+#[test]
+fn padding_for_a_reopened_device_is_not_applied() {
+    let c = Counters::default();
+    let q = queue(2);
+    q.push(&[0.0; 960], 2, 48_000, &c);
+    // Allocated for 2 channels, but the device now has 6: nothing lands.
+    q.channels.store(6, Ordering::Relaxed);
+    assert!(!q.pad_into(VecDeque::new(), 480, 2, 96_000));
+    q.channels.store(2, Ordering::Relaxed);
+    assert_eq!(q.queued(), Duration::from_millis(10));
+    // For the same count it lands, in front.
+    assert!(q.pad_into(VecDeque::new(), 480, 2, 96_000));
+    assert_eq!(q.queued(), Duration::from_millis(15));
 }
