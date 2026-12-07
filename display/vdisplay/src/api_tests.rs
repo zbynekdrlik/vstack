@@ -253,3 +253,27 @@ async fn a_failed_save_leaves_no_temp_file() {
     assert!(save(&target, &Config::default()).await.is_err());
     assert!(!dir.path().join("vdisplay.json.tmp").exists());
 }
+
+#[cfg(not(feature = "ui"))]
+#[tokio::test]
+async fn without_the_page_the_root_names_the_api_and_other_paths_are_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    let res = router(s.clone())
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&bytes[..], NO_PAGE.as_bytes());
+    let res = router(s)
+        .oneshot(
+            Request::builder()
+                .uri("/app.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}

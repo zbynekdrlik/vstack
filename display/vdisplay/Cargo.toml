@@ -13,7 +13,13 @@ path = "src/lib.rs"
 name = "vdisplay"
 path = "src/main.rs"
 
+[features]
+# The web page (display/vdisplay-ui), built by Trunk into its dist/ first, embedded in the binary.
+# Off by default: the service's tests need no WASM build. The release job turns it on.
+ui = ["dep:rust-embed"]
+
 [dependencies]
+rust-embed = { version = "8", features = ["mime-guess"], optional = true }
 anyhow = "1"
 # KMS (Smithay drm-rs): the card, the connector, the mode, dumb buffers and page flips.
 # The sound output on ALSA: the crate and version dstack's dlisten uses (house consistency).

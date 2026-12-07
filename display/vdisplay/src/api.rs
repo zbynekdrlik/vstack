@@ -62,8 +62,38 @@ pub fn router(state: AppState) -> Router {
         .route("/api/status", get(get_status))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/ws", get(ws))
+        .fallback(get(page))
         .with_state(state)
 }
+
+/// The page and its files (vdisplay-ui's Trunk build, embedded with the `ui` feature).
+#[cfg(feature = "ui")]
+#[derive(rust_embed::Embed)]
+#[folder = "../vdisplay-ui/dist"]
+// A build without Trunk's output (CI's --all-features lint and tests) embeds nothing; the release
+// job builds the page first and checks the binary serves it.
+#[allow_missing = true]
+struct Page;
+
+/// The web page at `/`, its files by name; without the `ui` feature a line naming the API.
+async fn page(uri: axum::http::Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    let path = if path.is_empty() { "index.html" } else { path };
+    #[cfg(feature = "ui")]
+    if let Some(f) = Page::get(path) {
+        let mime = f.metadata.mimetype().to_string();
+        return ([(axum::http::header::CONTENT_TYPE, mime)], f.data).into_response();
+    }
+    #[cfg(not(feature = "ui"))]
+    if path == "index.html" {
+        return NO_PAGE.into_response();
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+/// What `/` says in a build without the page.
+pub const NO_PAGE: &str =
+    "vdisplay: the API is /api/status, /api/config and /api/ws; the page is not in this build";
 
 async fn get_status(State(s): State<AppState>) -> Json<Status> {
     Json(s.status())
