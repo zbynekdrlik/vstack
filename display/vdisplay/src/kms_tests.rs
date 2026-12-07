@@ -286,9 +286,12 @@ fn the_column_map_is_kept_and_rebuilt_only_for_new_sizes() {
         [4, 0, 0, 4, 4, 8, 8, 12, 12],
         "keyed by the source width 4"
     );
-    let kept = xs.as_ptr();
+    // Kept, not rebuilt: a marked entry (output column 0 now reads source column 3) survives
+    // the next frame of the same sizes.
+    xs[1] = 12;
     assert!(draw_with(pic, &mut dst, 8, 4, 32, &mut xs));
-    assert_eq!(xs.as_ptr(), kept, "the same map, not rebuilt");
+    assert_eq!(xs[1], 12, "the same map, not rebuilt");
+    assert_eq!(px(&dst, 32, 0, 0), [3, 0, 7, 0]);
     // Another size gets its own map (same output width, another source width).
     let wide = picture(8, 2, 32);
     let pic8 = Picture {
