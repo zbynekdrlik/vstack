@@ -1,6 +1,6 @@
 [package]
 name = "vdisplay-ui"
-version = "0.1.33"
+version = "0.1.34"
 edition = "2021"
 description = "vdisplay's web page (vstack#51): Leptos CSR built to WASM by Trunk, embedded in the service"
 license = "MIT"
