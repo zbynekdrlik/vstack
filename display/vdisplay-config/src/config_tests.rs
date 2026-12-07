@@ -285,3 +285,12 @@ fn if_match_takes_star_a_list_and_never_a_weak_tag() {
     );
     assert!(!c.if_match_allows(""));
 }
+
+#[test]
+fn only_a_mode_output_mode_takes_is_listed() {
+    assert_eq!(listed_mode(1920, 1080, 50).as_deref(), Some("1920x1080@50"));
+    assert!(listed_mode(MODE_MAX_WIDTH, MODE_MAX_HEIGHT, MODE_MAX_HZ).is_some());
+    assert_eq!(listed_mode(MODE_MAX_WIDTH + 1, 1080, 60), None);
+    assert_eq!(listed_mode(640, MODE_MIN_HEIGHT - 1, 60), None);
+    assert_eq!(listed_mode(1920, 1080, 0), None);
+}

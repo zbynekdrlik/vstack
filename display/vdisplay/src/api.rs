@@ -118,7 +118,7 @@ async fn page(uri: axum::http::Uri) -> Response {
 /// its list empty and says why in `errors`.
 pub fn sources_from(
     ndi: Result<Vec<crate::config::NdiSource>, String>,
-    pcms: Result<Vec<String>, String>,
+    pcms: (Vec<String>, Vec<String>),
     cards: (Vec<crate::config::CardInfo>, Vec<String>),
 ) -> Sources {
     let mut out = Sources {
@@ -130,10 +130,8 @@ pub fn sources_from(
         Ok(n) => out.ndi = n,
         Err(e) => out.errors.push(e),
     }
-    match pcms {
-        Ok(p) => out.pcms = p,
-        Err(e) => out.errors.push(e),
-    }
+    out.pcms = pcms.0;
+    out.errors.extend(pcms.1);
     out
 }
 
@@ -146,11 +144,17 @@ async fn get_status(State(s): State<AppState>) -> Json<Status> {
 }
 
 async fn get_sources(State(s): State<AppState>) -> Response {
-    let Ok(_one) = s.listing.acquire().await else {
+    let Ok(permit) = s.listing.clone().acquire_owned().await else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "shutting down".into());
     };
     let list = s.sources.clone();
-    match tokio::task::spawn_blocking(move || list()).await {
+    // The permit goes with the scan: a request dropped mid-scan still holds it until the scan ends.
+    match tokio::task::spawn_blocking(move || {
+        let _one_at_a_time = permit;
+        list()
+    })
+    .await
+    {
         Ok(sources) => Json(sources).into_response(),
         Err(e) => error(
             StatusCode::INTERNAL_SERVER_ERROR,

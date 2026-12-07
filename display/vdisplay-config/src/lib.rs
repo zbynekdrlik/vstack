@@ -407,6 +407,13 @@ pub fn mode_text(width: u32, height: u32, refresh_hz: u32) -> String {
     format!("{width}x{height}@{refresh_hz}")
 }
 
+/// A sink's mode as the picker lists it, or `None` when `output.mode` would refuse it (outside
+/// the mode bounds): a listed mode is always one a PUT takes.
+pub fn listed_mode(width: u32, height: u32, refresh_hz: u32) -> Option<String> {
+    let text = mode_text(width, height, refresh_hz);
+    matches!(parse_output_mode(&text), Ok(Some(_))).then_some(text)
+}
+
 #[cfg(test)]
 #[path = "config_tests.rs"]
 mod tests;

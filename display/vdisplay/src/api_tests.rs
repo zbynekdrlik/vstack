@@ -413,7 +413,7 @@ fn a_failed_listing_leaves_its_list_empty_and_says_why() {
             name: "CAM-2 (usb)".into(),
             address: None,
         }]),
-        Ok(vec!["default".into()]),
+        (vec!["default".into()], vec![]),
         (vec![card.clone()], vec![]),
     );
     assert_eq!(ok.ndi[0].name, "CAM-2 (usb)");
@@ -422,7 +422,7 @@ fn a_failed_listing_leaves_its_list_empty_and_says_why() {
     assert!(ok.errors.is_empty());
     let bad = sources_from(
         Err("ndi: no runtime".into()),
-        Err("alsa: busy".into()),
+        (vec![], vec!["alsa: busy".into()]),
         (vec![], vec!["/dev/dri/card0: permission denied".into()]),
     );
     assert!(bad.ndi.is_empty() && bad.pcms.is_empty());
@@ -493,4 +493,33 @@ async fn a_closed_listing_gate_answers_unavailable() {
     let (code, v) = call(&s, "GET", "/api/sources", "").await;
     assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(v["error"], "shutting down");
+}
+
+#[tokio::test]
+async fn a_dropped_listing_still_holds_its_turn_until_its_scan_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _rx) = state(&dir);
+    let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (r, m) = (running.clone(), most.clone());
+    s.sources = Arc::new(move || {
+        let now = r.fetch_add(1, Ordering::SeqCst) + 1;
+        m.fetch_max(now, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(200));
+        r.fetch_sub(1, Ordering::SeqCst);
+        Sources::default()
+    });
+    let first = {
+        let s = s.clone();
+        tokio::spawn(async move { call(&s, "GET", "/api/sources", "").await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    first.abort(); // the client went away mid-scan
+    let (code, _) = call(&s, "GET", "/api/sources", "").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        most.load(Ordering::SeqCst),
+        1,
+        "the second scan waited for the first"
+    );
 }

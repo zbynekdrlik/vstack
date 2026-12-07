@@ -245,9 +245,9 @@ fn read_card(path: &str) -> std::io::Result<vdisplay_config::CardInfo> {
                 .modes()
                 .iter()
                 .filter(|m| !m.flags().contains(drm::control::ModeFlags::INTERLACE))
-                .map(|m| {
+                .filter_map(|m| {
                     let (w, h) = m.size();
-                    vdisplay_config::mode_text(w.into(), h.into(), m.vrefresh())
+                    vdisplay_config::listed_mode(w.into(), h.into(), m.vrefresh())
                 })
                 .collect(),
         })

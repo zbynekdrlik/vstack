@@ -458,14 +458,21 @@ pub fn buffer_frames(rate: u32, latency_ms: u32) -> u32 {
 }
 
 /// The ALSA playback devices by the PCM id `audio.pcm` takes (`GET /api/sources`).
-pub fn list_pcms() -> Result<Vec<String>, String> {
-    let devices = cpal::default_host()
-        .output_devices()
-        .map_err(|e| format!("alsa: {e}"))?;
-    Ok(devices
-        .filter_map(|d| d.id().ok())
-        .map(|id| id.id().to_string())
-        .collect())
+/// And why a device (or the whole list) could not be read.
+pub fn list_pcms() -> (Vec<String>, Vec<String>) {
+    let devices = match cpal::default_host().output_devices() {
+        Ok(d) => d,
+        Err(e) => return (Vec::new(), vec![format!("alsa: {e}")]),
+    };
+    let mut pcms = Vec::new();
+    let mut errors = Vec::new();
+    for d in devices {
+        match d.id() {
+            Ok(id) => pcms.push(id.id().to_string()),
+            Err(e) => errors.push(format!("alsa: a device's id: {e}")),
+        }
+    }
+    (pcms, errors)
 }
 
 /// When the sound plays relative to the picture now (µs, + = late).
