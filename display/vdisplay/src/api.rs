@@ -212,11 +212,12 @@ async fn get_sources(State(s): State<AppState>) -> Response {
         }
     };
     let list = s.sources.clone();
-    let since = s.listing_since.clone();
+    // Busy from the moment the turn is taken (a scan queued for a blocking thread shows too).
+    let busy = Busy::start(s.listing_since.clone());
     // The permit goes with the scan: a request dropped mid-scan still holds it until the scan ends.
     match tokio::task::spawn_blocking(move || {
         let _one_at_a_time = permit;
-        let _busy = Busy::start(since);
+        let _busy = busy;
         list()
     })
     .await

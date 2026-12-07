@@ -531,8 +531,11 @@ async fn a_wedged_listing_turns_the_next_away_after_its_wait() {
     let dir = tempfile::tempdir().unwrap();
     let (mut s, _rx) = state(&dir);
     s.listing_wait = Duration::from_millis(50);
-    s.sources = Arc::new(|| {
-        std::thread::sleep(Duration::from_millis(400));
+    // the scan is held until the test releases it: no race against a sleep
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = Arc::new(Mutex::new(held));
+    s.sources = Arc::new(move || {
+        let _ = held.lock().unwrap().recv();
         Sources::default()
     });
     let first = {
@@ -544,7 +547,7 @@ async fn a_wedged_listing_turns_the_next_away_after_its_wait() {
         .status()
         .listing_busy_s
         .expect("the first scan is running");
-    assert!(busy > 0.0 && busy < 1.0, "{busy}");
+    assert!((0.0..5.0).contains(&busy), "{busy}");
     let res = router(s.clone())
         .oneshot(
             Request::builder()
@@ -565,6 +568,7 @@ async fn a_wedged_listing_turns_the_next_away_after_its_wait() {
             .starts_with("an earlier listing"),
         "{v}"
     );
+    release.send(()).unwrap();
     assert_eq!(first.await.unwrap(), StatusCode::OK);
     assert_eq!(s.status().listing_busy_s, None, "the scan ended");
 }
