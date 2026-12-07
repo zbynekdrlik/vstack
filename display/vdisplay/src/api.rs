@@ -75,16 +75,28 @@ pub fn router(state: AppState) -> Router {
 #[allow_missing = true]
 struct Page;
 
-/// The web page at `/`, its files by name; without the `ui` feature a line naming the API.
+/// A file of the embedded page: its media type and bytes (`None` in a build without the page,
+/// or without Trunk's output).
+fn page_file(path: &str) -> Option<(String, Vec<u8>)> {
+    #[cfg(feature = "ui")]
+    {
+        Page::get(path).map(|f| (f.metadata.mimetype().to_string(), f.data.into_owned()))
+    }
+    #[cfg(not(feature = "ui"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// The web page at `/`, its files by name; a build without the page answers `/` with a line
+/// naming the API, any other path with 404.
 async fn page(uri: axum::http::Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     let path = if path.is_empty() { "index.html" } else { path };
-    #[cfg(feature = "ui")]
-    if let Some(f) = Page::get(path) {
-        let mime = f.metadata.mimetype().to_string();
-        return ([(axum::http::header::CONTENT_TYPE, mime)], f.data).into_response();
+    if let Some((mime, data)) = page_file(path) {
+        return ([(axum::http::header::CONTENT_TYPE, mime)], data).into_response();
     }
-    #[cfg(not(feature = "ui"))]
     if path == "index.html" {
         return NO_PAGE.into_response();
     }

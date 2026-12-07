@@ -19,6 +19,9 @@ exclude_re = [
   '^display/vdisplay/src/audio\.rs:[0-9]+:[0-9]+: .* in (run_output|open_stream)$',
   '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: .* in (run_input|run_video)$',
   '^display/vdisplay/src/main\.rs:[0-9]+:[0-9]+: .* in main$',
+  # The embedded page's file lookup: its answer depends on Trunk's output being in the build
+  # (release job and the UI E2E), absent from the mutation build.
+  '^display/vdisplay/src/api\.rs:[0-9]+:[0-9]+: replace page_file -> .*$',
   # The same functions' whole-body replacements, plus the KMS teardown and the strih.lan lookup
   # (a DNS read on the box's network).
   '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: replace (KmsOutput::(present|wait_flip) -> .*|<impl Drop for KmsOutput>::drop with \(\))$',
