@@ -686,41 +686,46 @@ impl JxsReceiver {
         let steps = self.wall_steps.steps_100ns();
         for (r, decoded_at, ok, opened) in &events {
             let tc = r.timecode as i64;
-            // a frame joined mid-way (the first after open or a resync) says nothing of the path
+            // A frame joined mid-way (the first after open or a resync) says nothing of the path:
+            // its missing slices went by before the receiver listened (vstack#52), and its
+            // arrival and span are cut short. It is shown and counted as a frame, never as a loss,
+            // and never reaches the congestion meter.
+            let lost = if r.joined { 0 } else { r.lost_slices };
             if !r.joined {
                 self.window.max_missing_dgrams =
                     self.window.max_missing_dgrams.max(r.missing_dgrams);
                 self.max_missing_take = self.max_missing_take.max(r.missing_dgrams);
+                self.meter.note_frame(
+                    r.timecode,
+                    r.first_arrival - steps,
+                    r.last_arrival - steps,
+                    r.lost_slices,
+                );
             }
-            self.meter.note_frame(
-                r.timecode,
-                r.first_arrival - steps,
-                r.last_arrival - steps,
-                r.lost_slices,
-            );
             if *ok {
                 let latency_ms = ms(decoded_at - tc);
                 self.window.note_frame(
                     latency_ms,
                     ms(r.first_arrival - tc),
                     ms(r.last_arrival - r.first_arrival),
-                    r.lost_slices,
+                    lost,
                 );
                 // a held frame's decode time includes its wait for a resend: no codec sample
                 let decode_us =
                     report_decode_us(*decoded_at, r.last_arrival, *opened).filter(|_| !r.held);
                 self.report.note_frame(
-                    r.lost_slices,
+                    lost,
                     r.timecode,
                     reports_late(latency_ms, self.late_bound_ms(), *opened),
                     decode_us,
                 );
             } else {
                 self.window.undecodable_frames += 1;
-                self.window.lost_slices += r.lost_slices as u64;
-                // a frame the decoder gave up on reached the screen as nothing: a loss
-                self.report
-                    .note_frame(r.lost_slices.max(1), r.timecode, false, None);
+                self.window.lost_slices += lost as u64;
+                // a frame the decoder gave up on reached the screen as nothing: a loss, unless it
+                // is the joined one, which never was whole on this receiver
+                let loss = if r.joined { 0 } else { r.lost_slices.max(1) };
+                self.report.note_frame(loss, r.timecode, false, None);
             }
         }
         // hand the (now empty) buffer back so the callback never reallocates it
@@ -1197,10 +1202,14 @@ mod tests {
             0,
             "the joined frame is no path loss"
         );
+        // The test's slices carry no real codestream, so every frame is undecodable, and an
+        // undecodable frame reports a loss of at least 1 to the sender. The joined one must add
+        // nothing: 3 undecodable frames, 2 losses reported.
+        assert_eq!(rx.totals().undecodable_frames, 3);
         assert_eq!(
             rx.take_report().lost_slices,
-            0,
-            "the sender hears of no loss"
+            2,
+            "the sender hears of no loss for the joined frame"
         );
         // a real loss later still counts: frame 2000 misses slice 1, frame 2500 closes it
         send(2_000, 0);
