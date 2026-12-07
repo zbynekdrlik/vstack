@@ -1280,6 +1280,31 @@ mod tests {
         assert_eq!(a.next_wake_ns(), Some(5 * MS + cfg().quiet_ns));
     }
 
+    /// vstack#52 review: a straggler of an older frame claims its slot after the first claimed
+    /// frame, but is delivered first (oldest first): it is joined too, its missing slices went by
+    /// before the receiver listened.
+    #[test]
+    fn the_first_frame_delivered_is_joined_even_when_claimed_second() {
+        let step = 10_000_000 / super::super::JXS_FPS;
+        let tc = |k: u64| 1_000_000_000 + k * step;
+        let mut a = FrameAssembler::new();
+        let mut r = Rec::default();
+        // frame 1's last slice first, then a straggler of frame 0's last slice
+        push(&mut a, &frame(tc(1), &three())[2][0], 1, &mut r);
+        push(&mut a, &frame(tc(0), &three())[2][0], 1, &mut r);
+        for k in [2u64, 3] {
+            for d in frame(tc(k), &three()).iter().flatten() {
+                push(&mut a, d, 1, &mut r);
+            }
+        }
+        let done: Vec<(u64, bool)> = r.done.iter().map(|d| (d.timecode, d.joined)).collect();
+        assert_eq!(
+            done,
+            vec![(tc(0), true), (tc(1), true), (tc(2), false), (tc(3), false)],
+            "both frames that started before the receiver listened are joined"
+        );
+    }
+
     #[test]
     fn the_first_frame_is_joined_and_a_frame_lost_whole_is_skipped() {
         let step = 10_000_000 / super::super::JXS_FPS;
