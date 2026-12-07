@@ -1585,6 +1585,69 @@ impl NdiReceiver {
     }
 }
 
+/// A long-lived NDI finder that lists what the LAN carries (vstack#51: dcontroller's source
+/// picker). It keeps discovering between calls, so a list is ready at once. It holds its own
+/// loaded library for its whole life: never one load and drop per call next to a receiver.
+pub struct NdiFinder {
+    lib: Arc<NdiLib>,
+    finder: *mut c_void,
+}
+
+// SAFETY: the finder handle is only used from the thread holding `&mut self`.
+unsafe impl Send for NdiFinder {}
+
+impl NdiFinder {
+    pub fn new() -> Result<Self> {
+        Self::with_lib(Arc::new(NdiLib::load()?))
+    }
+
+    fn with_lib(lib: Arc<NdiLib>) -> Result<Self> {
+        let settings = NDIlib_find_create_t {
+            show_local_sources: true,
+            p_groups: ptr::null(),
+            p_extra_ips: ptr::null(),
+        };
+        let finder = unsafe { (lib.find_create_v2)(&settings) };
+        if finder.is_null() {
+            anyhow::bail!("Failed to create NDI finder");
+        }
+        Ok(Self { lib, finder })
+    }
+
+    /// The sources seen now, after waiting up to `wait_ms` for a change (0 = no wait).
+    pub fn sources(&mut self, wait_ms: u32) -> Vec<crate::preview_source::DiscoveredSource> {
+        if wait_ms > 0 {
+            unsafe { (self.lib.find_wait_for_sources)(self.finder, wait_ms) };
+        }
+        let mut n: u32 = 0;
+        let list = unsafe { (self.lib.find_get_current_sources)(self.finder, &mut n) };
+        if list.is_null() {
+            return Vec::new();
+        }
+        // The array and its strings belong to the finder until the next call: copied out now.
+        (0..n as usize)
+            .map(|i| unsafe { *list.add(i) })
+            .filter(|s| !s.p_ndi_name.is_null())
+            .map(|s| crate::preview_source::DiscoveredSource {
+                name: unsafe { CStr::from_ptr(s.p_ndi_name) }
+                    .to_string_lossy()
+                    .to_string(),
+                address: (!s.p_url_address.is_null()).then(|| {
+                    unsafe { CStr::from_ptr(s.p_url_address) }
+                        .to_string_lossy()
+                        .to_string()
+                }),
+            })
+            .collect()
+    }
+}
+
+impl Drop for NdiFinder {
+    fn drop(&mut self) {
+        unsafe { (self.lib.find_destroy)(self.finder) };
+    }
+}
+
 impl Drop for NdiReceiver {
     fn drop(&mut self) {
         if !self.receiver.is_null() {

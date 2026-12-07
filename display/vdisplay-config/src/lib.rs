@@ -353,6 +353,50 @@ pub struct Status {
     pub limiter_reduction_db: f64,
 }
 
+/// What the box can show and play from (`GET /api/sources`, dcontroller#197: the pickers).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Sources {
+    /// The NDI sources this box sees now.
+    pub ndi: Vec<NdiSource>,
+    /// The ALSA playback devices, by the PCM id `audio.pcm` takes.
+    pub pcms: Vec<String>,
+    /// The DRM cards with their connectors and modes.
+    pub cards: Vec<CardInfo>,
+    /// A list that could not be read, and why (e.g. no NDI runtime).
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NdiSource {
+    pub name: String,
+    /// The finder's `ip:port`, when it reports one.
+    pub address: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CardInfo {
+    /// What `output.card` takes, e.g. `/dev/dri/card0`.
+    pub path: String,
+    pub connectors: Vec<ConnectorInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConnectorInfo {
+    /// What `output.connector` takes, e.g. `HDMI-A-1`.
+    pub name: String,
+    pub connected: bool,
+    /// What `output.mode` takes, the sink's list (`WxH@Hz`, `i` appended for interlaced).
+    pub modes: Vec<String>,
+}
+
+/// A mode as `output.mode` writes it: `1920x1080@50`, `1920x1080@50i` for an interlaced one.
+pub fn mode_text(width: u32, height: u32, refresh_hz: u32, interlaced: bool) -> String {
+    format!(
+        "{width}x{height}@{refresh_hz}{}",
+        if interlaced { "i" } else { "" }
+    )
+}
+
 #[cfg(test)]
 #[path = "config_tests.rs"]
 mod tests;

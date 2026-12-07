@@ -2,7 +2,7 @@
 //! (validated, saved, applied live through a watch channel), and `/api/ws`, the status once a
 //! second for a live view. dcontroller picks sources through it.
 
-use crate::config::{Config, Status};
+use crate::config::{Config, Sources, Status};
 use crate::counters::{Counters, Rates};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
@@ -34,6 +34,9 @@ pub struct AppState {
     pub config_error: Arc<Mutex<Option<String>>>,
     /// Cleared at shutdown: an open /api/ws ends, so the HTTP drain never waits on it.
     pub running: Arc<std::sync::atomic::AtomicBool>,
+    /// What the box can show and play from (`GET /api/sources`), read on the request's own
+    /// blocking thread (the NDI wait, the device scans).
+    pub sources: Arc<dyn Fn() -> Sources + Send + Sync>,
 }
 
 impl AppState {
@@ -63,6 +66,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/status", get(get_status))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/ws", get(ws))
+        .route("/api/sources", get(get_sources))
         .fallback(get(page))
         .with_state(state)
 }
@@ -110,6 +114,17 @@ pub const NO_PAGE: &str =
 
 async fn get_status(State(s): State<AppState>) -> Json<Status> {
     Json(s.status())
+}
+
+async fn get_sources(State(s): State<AppState>) -> Response {
+    let list = s.sources.clone();
+    match tokio::task::spawn_blocking(move || list()).await {
+        Ok(sources) => Json(sources).into_response(),
+        Err(e) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("listing the sources: {e}"),
+        ),
+    }
 }
 
 async fn get_config(State(s): State<AppState>) -> Response {

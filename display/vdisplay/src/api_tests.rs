@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::Sources;
 use axum::body::Body;
 use axum::http::Request;
 use http_body_util::BodyExt;
@@ -14,6 +15,15 @@ fn state(dir: &tempfile::TempDir) -> (AppState, watch::Receiver<Config>) {
         put_lock: Arc::default(),
         config_error: Arc::default(),
         running: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        sources: Arc::new(|| Sources {
+            ndi: vec![crate::config::NdiSource {
+                name: "STRIH-SNV (program)".into(),
+                address: Some("10.77.9.20:5961".into()),
+            }],
+            pcms: vec!["hdmi:CARD=PCH,DEV=0".into()],
+            cards: vec![],
+            errors: vec![],
+        }),
     };
     (s, rx)
 }
@@ -341,4 +351,17 @@ async fn a_write_against_a_stale_revision_is_refused() {
     let (code, _, _) = call_with(&s, "PUT", "/api/config", &second.to_json(), None).await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(rx.borrow().audio.gain_db, -6.0);
+}
+
+#[tokio::test]
+async fn the_sources_list_what_the_box_can_show_and_play() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    let (code, v) = call(&s, "GET", "/api/sources", "").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["ndi"][0]["name"], "STRIH-SNV (program)");
+    assert_eq!(v["ndi"][0]["address"], "10.77.9.20:5961");
+    assert_eq!(v["pcms"][0], "hdmi:CARD=PCH,DEV=0");
+    assert!(v["cards"].as_array().unwrap().is_empty());
+    assert!(v["errors"].as_array().unwrap().is_empty());
 }

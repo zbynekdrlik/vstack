@@ -185,6 +185,47 @@ pub fn draw_with(
     true
 }
 
+/// The DRM cards this box has, their connectors and the modes each lists (`GET /api/sources`).
+/// A card that cannot be read is left out.
+pub fn list_cards() -> Vec<vdisplay_config::CardInfo> {
+    (0..8)
+        .map(|n| format!("/dev/dri/card{n}"))
+        .filter(|p| std::path::Path::new(p).exists())
+        .filter_map(|path| {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .ok()?;
+            let card = Card(file);
+            let res = card.resource_handles().ok()?;
+            let connectors = res
+                .connectors()
+                .iter()
+                .filter_map(|h| card.get_connector(*h, true).ok())
+                .map(|c| vdisplay_config::ConnectorInfo {
+                    name: c.to_string(),
+                    connected: c.state() == connector::State::Connected,
+                    modes: c
+                        .modes()
+                        .iter()
+                        .map(|m| {
+                            let (w, h) = m.size();
+                            vdisplay_config::mode_text(
+                                w.into(),
+                                h.into(),
+                                m.vrefresh(),
+                                m.flags().contains(drm::control::ModeFlags::INTERLACE),
+                            )
+                        })
+                        .collect(),
+                })
+                .collect();
+            Some(vdisplay_config::CardInfo { path, connectors })
+        })
+        .collect()
+}
+
 struct Card(std::fs::File);
 
 impl AsFd for Card {

@@ -26,6 +26,37 @@ struct Args {
     listen: String,
 }
 
+/// One NDI finder for the process's life (av-ndi's NdiFinder), made on the first listing.
+static FINDER: std::sync::Mutex<Option<av_ndi::ndi::NdiFinder>> = std::sync::Mutex::new(None);
+
+/// What the box can show and play from: the NDI sources it sees, its ALSA devices, its DRM cards.
+fn list_sources() -> vdisplay::config::Sources {
+    let mut out = vdisplay::config::Sources::default();
+    let mut finder = FINDER.lock().unwrap_or_else(|e| e.into_inner());
+    // a new finder needs a moment to hear the LAN; a kept one is up to date
+    let wait = if finder.is_none() { 1500 } else { 0 };
+    if finder.is_none() {
+        match av_ndi::ndi::NdiFinder::new() {
+            Ok(f) => *finder = Some(f),
+            Err(e) => out.errors.push(format!("ndi: {e:#}")),
+        }
+    }
+    if let Some(f) = finder.as_mut() {
+        out.ndi = f
+            .sources(wait)
+            .into_iter()
+            .map(|s| vdisplay::config::NdiSource {
+                name: s.name,
+                address: s.address,
+            })
+            .collect();
+    }
+    drop(finder);
+    out.pcms = vdisplay::audio::list_pcms();
+    out.cards = vdisplay::kms::list_cards();
+    out
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -58,6 +89,7 @@ async fn main() -> Result<()> {
         put_lock: Arc::default(),
         config_error: Arc::new(Mutex::new(config_error)),
         running: Arc::new(AtomicBool::new(true)),
+        sources: Arc::new(list_sources),
     };
     let running = state.running.clone();
     let shared = Arc::new(Shared::default());
