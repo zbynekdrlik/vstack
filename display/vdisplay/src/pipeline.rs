@@ -160,14 +160,12 @@ impl Default for Shared {
 impl Shared {
     /// Offer a new frame; `true` when it replaced one never shown.
     pub fn offer(&self, frame: ReceivedFrame, at: Instant) -> bool {
-        let replaced = self
-            .latest
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace((frame, at))
-            .is_some();
+        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        let old = latest.replace((frame, at));
+        drop(latest);
         self.ready.notify_one();
-        replaced
+        // the replaced frame is freed outside the lock
+        old.is_some()
     }
 
     /// Take the waiting frame, waiting up to `timeout` for one.
