@@ -515,7 +515,7 @@ async fn a_dropped_listing_still_holds_its_turn_until_its_scan_ends() {
         let s = s.clone();
         tokio::spawn(async move { call(&s, "GET", "/api/sources", "").await })
     };
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    until_scanning(&s).await;
     first.abort(); // the client went away mid-scan
     let (code, _) = call(&s, "GET", "/api/sources", "").await;
     assert_eq!(code, StatusCode::OK);
@@ -539,7 +539,7 @@ async fn a_wedged_listing_turns_the_next_away_after_its_wait() {
         let s = s.clone();
         tokio::spawn(async move { call(&s, "GET", "/api/sources", "").await.0 })
     };
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    until_scanning(&s).await;
     let busy = s
         .status()
         .listing_busy_s
@@ -590,4 +590,43 @@ async fn another_method_on_an_unknown_path_is_not_found() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+/// Wait (at most 2 s) until a listing's scan is running.
+async fn until_scanning(s: &AppState) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while s.status().listing_busy_s.is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the scan never started"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_panicking_scan_clears_its_busy_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _rx) = state(&dir);
+    s.sources = Arc::new(|| panic!("a device call failed hard"));
+    let (code, _) = call(&s, "GET", "/api/sources", "").await;
+    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(s.status().listing_busy_s, None);
+}
+
+#[tokio::test]
+async fn head_reads_the_root_like_get() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    let res = router(s)
+        .oneshot(
+            Request::builder()
+                .method("HEAD")
+                .uri("/")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
 }

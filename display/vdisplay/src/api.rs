@@ -35,8 +35,8 @@ pub struct AppState {
     pub config_error: Arc<Mutex<Option<String>>>,
     /// Cleared at shutdown: an open /api/ws ends, so the HTTP drain never waits on it.
     pub running: Arc<std::sync::atomic::AtomicBool>,
-    /// What the box can show and play from (`GET /api/sources`), read on the request's own
-    /// blocking thread (the NDI wait, the device scans).
+    /// What the box can show and play from (`GET /api/sources`), run on a blocking-pool thread
+    /// (the NDI wait, the device scans).
     pub sources: Arc<dyn Fn() -> Sources + Send + Sync>,
     /// One listing at a time: a burst of requests waits here, not on blocking-pool threads
     /// (which the config save also uses).
@@ -126,8 +126,9 @@ fn page_file(path: &str) -> Option<(String, Vec<u8>)> {
 /// The web page at `/`, its files by name; a build without the page answers `/` with a line
 /// naming the API, any other path with 404.
 async fn page(method: axum::http::Method, uri: axum::http::Uri) -> Response {
-    // Only GET reads the page; any other method on an unknown path is 404 (not 405).
-    if method != axum::http::Method::GET {
+    // GET (and HEAD, its header-only twin) reads the page; any other method on an unknown path
+    // is 404 (not 405).
+    if !matches!(method, axum::http::Method::GET | axum::http::Method::HEAD) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let path = uri.path().trim_start_matches('/');
@@ -170,6 +171,22 @@ async fn get_status(State(s): State<AppState>) -> Json<Status> {
     Json(s.status())
 }
 
+/// Marks a listing's scan as running for the status, until it ends, a panic included.
+struct Busy(Arc<Mutex<Option<Instant>>>);
+
+impl Busy {
+    fn start(since: Arc<Mutex<Option<Instant>>>) -> Self {
+        *since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        Self(since)
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 async fn get_sources(State(s): State<AppState>) -> Response {
     let wait = tokio::time::timeout(s.listing_wait, s.listing.clone().acquire_owned()).await;
     let permit = match wait {
@@ -199,10 +216,8 @@ async fn get_sources(State(s): State<AppState>) -> Response {
     // The permit goes with the scan: a request dropped mid-scan still holds it until the scan ends.
     match tokio::task::spawn_blocking(move || {
         let _one_at_a_time = permit;
-        *since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-        let out = list();
-        *since.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        out
+        let _busy = Busy::start(since);
+        list()
     })
     .await
     {
