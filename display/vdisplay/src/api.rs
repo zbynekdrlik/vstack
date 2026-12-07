@@ -1,6 +1,7 @@
-//! The HTTP API (vstack#51, the house service stack): `GET /api/status`, `GET`/`PUT /api/config`
-//! (validated, saved, applied live through a watch channel), and `/api/ws`, the status once a
-//! second for a live view. dcontroller picks sources through it.
+//! The HTTP API (vstack#51, the house service stack) dcontroller drives (dcontroller#197):
+//! `GET /api/status`, `GET`/`PUT /api/config` (validated, saved, applied live through a watch
+//! channel, revisioned by ETag / If-Match), `GET /api/sources` (what the box can show and play
+//! from, for dcontroller's pickers) and `/api/ws`, the status once a second.
 
 use crate::config::{Config, Sources, Status};
 use crate::counters::{Counters, Rates};
@@ -110,9 +111,31 @@ async fn page(uri: axum::http::Uri) -> Response {
     StatusCode::NOT_FOUND.into_response()
 }
 
+/// Merge the three listings into what `GET /api/sources` answers: a listing that failed leaves
+/// its list empty and says why in `errors`.
+pub fn sources_from(
+    ndi: Result<Vec<crate::config::NdiSource>, String>,
+    pcms: Result<Vec<String>, String>,
+    cards: Vec<crate::config::CardInfo>,
+) -> Sources {
+    let mut out = Sources {
+        cards,
+        ..Sources::default()
+    };
+    match ndi {
+        Ok(n) => out.ndi = n,
+        Err(e) => out.errors.push(e),
+    }
+    match pcms {
+        Ok(p) => out.pcms = p,
+        Err(e) => out.errors.push(e),
+    }
+    out
+}
+
 /// What `/` says in a build without the page.
 pub const NO_PAGE: &str =
-    "vdisplay: the API is /api/status, /api/config and /api/ws; the page is not in this build";
+    "vdisplay: the API is /api/status, /api/config, /api/sources and /api/ws; the page is not in this build";
 
 async fn get_status(State(s): State<AppState>) -> Json<Status> {
     Json(s.status())
@@ -163,8 +186,9 @@ async fn put_config(
         let want = String::from_utf8_lossy(want.as_bytes()).to_string();
         let current = s.config.borrow().clone();
         if !current.if_match_allows(&want) {
+            // RFC 9110 13.1.1: a failed If-Match is 412 Precondition Failed
             return error(
-                StatusCode::CONFLICT,
+                StatusCode::PRECONDITION_FAILED,
                 format!(
                     "config changed since it was read (If-Match {want}, now {})",
                     current.etag()

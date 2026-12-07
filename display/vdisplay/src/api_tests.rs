@@ -341,7 +341,7 @@ async fn a_write_against_a_stale_revision_is_refused() {
     let mut second = Config::default();
     second.audio.gain_db = -6.0;
     let (code, _, v) = call_with(&s, "PUT", "/api/config", &second.to_json(), Some(&tag)).await;
-    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(code, StatusCode::PRECONDITION_FAILED);
     assert!(
         v["error"].as_str().unwrap().starts_with("config changed"),
         "{v}"
@@ -381,8 +381,49 @@ async fn if_match_star_passes_and_a_weak_tag_is_stale() {
         Some(&format!("W/{tag}")),
     )
     .await;
-    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(code, StatusCode::PRECONDITION_FAILED);
+    // a list: none of it current -> refused; the current tag among others -> taken
+    let others = "\"0000000000000000\", \"1111111111111111\"";
+    let (code, _, _) = call_with(&s, "PUT", "/api/config", &c.to_json(), Some(others)).await;
+    assert_eq!(code, StatusCode::PRECONDITION_FAILED);
+    let list = format!("\"0000000000000000\", {tag}");
+    let mut d = Config::default();
+    d.audio.gain_db = 1.0;
+    let (code, _, _) = call_with(&s, "PUT", "/api/config", &d.to_json(), Some(&list)).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(rx.borrow().audio.gain_db, 1.0);
     let (code, _, _) = call_with(&s, "PUT", "/api/config", &c.to_json(), Some("*")).await;
     assert_eq!(code, StatusCode::OK);
-    assert_eq!(rx.borrow().audio.gain_db, 3.0);
+    assert_eq!(
+        rx.borrow().audio.gain_db,
+        3.0,
+        "* takes whatever is current"
+    );
+}
+
+#[test]
+fn a_failed_listing_leaves_its_list_empty_and_says_why() {
+    let card = crate::config::CardInfo {
+        path: "/dev/dri/card0".into(),
+        connectors: vec![],
+    };
+    let ok = sources_from(
+        Ok(vec![crate::config::NdiSource {
+            name: "CAM-2 (usb)".into(),
+            address: None,
+        }]),
+        Ok(vec!["default".into()]),
+        vec![card.clone()],
+    );
+    assert_eq!(ok.ndi[0].name, "CAM-2 (usb)");
+    assert_eq!(ok.pcms, ["default"]);
+    assert_eq!(ok.cards, [card]);
+    assert!(ok.errors.is_empty());
+    let bad = sources_from(
+        Err("ndi: no runtime".into()),
+        Err("alsa: busy".into()),
+        vec![],
+    );
+    assert!(bad.ndi.is_empty() && bad.pcms.is_empty());
+    assert_eq!(bad.errors, ["ndi: no runtime", "alsa: busy"]);
 }

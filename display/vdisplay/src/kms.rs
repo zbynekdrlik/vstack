@@ -217,17 +217,15 @@ pub fn list_cards() -> Vec<vdisplay_config::CardInfo> {
     card_paths()
         .into_iter()
         .filter_map(|path| {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .ok()?;
+            // Read only, and the connectors as last probed (no forced probe): a listing must not
+            // disturb the output that is showing the picture.
+            let file = std::fs::OpenOptions::new().read(true).open(&path).ok()?;
             let card = Card(file);
             let res = card.resource_handles().ok()?;
             let connectors = res
                 .connectors()
                 .iter()
-                .filter_map(|h| card.get_connector(*h, true).ok())
+                .filter_map(|h| card.get_connector(*h, false).ok())
                 .map(|c| vdisplay_config::ConnectorInfo {
                     name: c.to_string(),
                     connected: c.state() == connector::State::Connected,

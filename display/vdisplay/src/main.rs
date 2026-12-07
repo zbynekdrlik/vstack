@@ -31,33 +31,30 @@ static FINDER: std::sync::Mutex<Option<av_ndi::ndi::NdiFinder>> = std::sync::Mut
 
 /// What the box can show and play from: the NDI sources it sees, its ALSA devices, its DRM cards.
 fn list_sources() -> vdisplay::config::Sources {
-    let mut out = vdisplay::config::Sources::default();
+    vdisplay::api::sources_from(
+        list_ndi(),
+        vdisplay::audio::list_pcms(),
+        vdisplay::kms::list_cards(),
+    )
+}
+
+/// The NDI sources the process's finder sees. The lock is held over a new finder's first wait
+/// (1.5 s): a listing that comes meanwhile waits for it, once in the process's life.
+fn list_ndi() -> Result<Vec<vdisplay::config::NdiSource>, String> {
     let mut finder = FINDER.lock().unwrap_or_else(|e| e.into_inner());
     // a new finder needs a moment to hear the LAN; a kept one is up to date
     let wait = if finder.is_none() { 1500 } else { 0 };
     if finder.is_none() {
-        match av_ndi::ndi::NdiFinder::new() {
-            Ok(f) => *finder = Some(f),
-            Err(e) => out.errors.push(format!("ndi: {e:#}")),
-        }
+        *finder = Some(av_ndi::ndi::NdiFinder::new().map_err(|e| format!("ndi: {e:#}"))?);
     }
-    if let Some(f) = finder.as_mut() {
-        out.ndi = f
-            .sources(wait)
-            .into_iter()
-            .map(|s| vdisplay::config::NdiSource {
-                name: s.name,
-                address: s.address,
-            })
-            .collect();
-    }
-    drop(finder);
-    match vdisplay::audio::list_pcms() {
-        Ok(p) => out.pcms = p,
-        Err(e) => out.errors.push(e),
-    }
-    out.cards = vdisplay::kms::list_cards();
-    out
+    let f = finder.as_mut().expect("set above");
+    Ok(f.sources(wait)
+        .into_iter()
+        .map(|s| vdisplay::config::NdiSource {
+            name: s.name,
+            address: s.address,
+        })
+        .collect())
 }
 
 #[tokio::main]
