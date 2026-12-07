@@ -1,0 +1,42 @@
+[package]
+name = "vdisplay"
+version.workspace = true
+edition.workspace = true
+description = "The vstack program display (vstack#51): one NDI source's picture on a local HDMI output (KMS) and its sound on an ALSA device, configured live over HTTP"
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "vdisplay"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+# KMS (Smithay drm-rs): the card, the connector, the mode, dumb buffers and page flips.
+# The sound output on ALSA: the crate and version dstack's dlisten uses (house consistency).
+cpal = { version = "=0.18.2", default-features = false }
+drm = "0.15.0"
+# The raw mode struct, for a CEA mode the sink does not list (drm 0.15 builds on drm-ffi 0.9).
+drm-ffi = "0.9.1"
+libc = "0.2"
+av-ndi = { path = "../../av/ndi" }
+clap = { version = "4", features = ["derive"] }
+# The config file is JSON, the shape camera-box #1574 designed (its DisplayServiceConfig).
+# The house service stack (airuleset house-stack, reviewed 21.11.2026: axum 0.8.9, tokio 1.54).
+axum = { version = "0.8.9", features = ["ws"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio-tungstenite = "0.29"
+futures-util = "0.3"
+tokio = { version = "1.54", features = ["test-util"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

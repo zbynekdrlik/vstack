@@ -1,0 +1,11 @@
+//! vdisplay, the vstack program display (vstack#51): one NDI source's picture on a local HDMI
+//! output and its sound on an ALSA device, a standalone service camera-box pins and installs (the
+//! way dstack ships dlisten). The config is one JSON file, read and replaced live over HTTP.
+
+pub mod api;
+pub mod audio;
+pub mod config;
+pub mod counters;
+pub mod kms;
+pub mod limiter;
+pub mod pipeline;

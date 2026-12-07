@@ -1,0 +1,146 @@
+//! `vdisplay`: the program display service (vstack#51).
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
+use vdisplay::api::{self, AppState};
+use vdisplay::audio::{self, Queue};
+use vdisplay::config::Config;
+use vdisplay::counters::{Counters, Rates};
+use vdisplay::pipeline::{self, Shared};
+
+#[derive(Parser, Debug)]
+#[command(
+    version,
+    about = "The vstack program display: NDI picture to HDMI, its sound to ALSA"
+)]
+struct Args {
+    /// The config file (JSON). Missing = the defaults, saved there on the first PUT.
+    #[arg(long, default_value = "/etc/vstack/vdisplay.json")]
+    config: PathBuf,
+    /// Where the HTTP API listens.
+    #[arg(long, default_value = "0.0.0.0:8790")]
+    listen: String,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let args = Args::parse();
+    // A refused file does not stop the service: it runs on the defaults, the status names the
+    // error and a valid PUT replaces it (a crash loop would leave nothing to PUT to).
+    let (config, config_error) = match Config::load(&args.config) {
+        Ok(c) => (c, None),
+        Err(e) => {
+            tracing::error!("{e}; running on the defaults until a valid config is PUT");
+            (Config::default(), Some(e))
+        }
+    };
+    tracing::info!(
+        "vdisplay {} starting: config {}, API on {}",
+        env!("CARGO_PKG_VERSION"),
+        args.config.display(),
+        args.listen
+    );
+    let (tx, rx) = watch::channel(config);
+    let state = AppState {
+        config: tx,
+        config_path: args.config,
+        counters: Arc::new(Counters::default()),
+        rates: Arc::new(Mutex::new(Rates::default())),
+        put_lock: Arc::default(),
+        config_error: Arc::new(Mutex::new(config_error)),
+        running: Arc::new(AtomicBool::new(true)),
+    };
+    let running = state.running.clone();
+    let shared = Arc::new(Shared::default());
+    let queue = Arc::new(Queue::default());
+    // A pipeline thread that panics ends the process, so systemd restarts the unit (Restart=
+    // always) instead of a live service showing and playing nothing.
+    let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
+        let label = name.to_string();
+        std::thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+                    tracing::error!("vdisplay: the {label} thread panicked; exiting for a restart");
+                    std::process::exit(70);
+                }
+            })
+            .with_context(|| format!("starting the {name} thread"))
+    };
+    let threads = [
+        spawn("vdisplay-input", {
+            let (rx, sh, q, c, r) = (
+                rx.clone(),
+                shared.clone(),
+                queue.clone(),
+                state.counters.clone(),
+                running.clone(),
+            );
+            Box::new(move || pipeline::run_input(rx, sh, q, c, r))
+        })?,
+        spawn("vdisplay-video", {
+            let (rx, sh, c, r) = (
+                rx.clone(),
+                shared.clone(),
+                state.counters.clone(),
+                running.clone(),
+            );
+            Box::new(move || pipeline::run_video(rx, sh, c, r))
+        })?,
+        spawn("vdisplay-audio", {
+            let (rx, q, c, r) = (
+                rx.clone(),
+                queue.clone(),
+                state.counters.clone(),
+                running.clone(),
+            );
+            Box::new(move || audio::run_output(rx, q, c, r))
+        })?,
+    ];
+    tokio::spawn(api::run_rates(state.counters.clone(), state.rates.clone()));
+    // systemd stops a unit with SIGTERM; a terminal with SIGINT.
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("installing the SIGTERM handler")?;
+    let listener = tokio::net::TcpListener::bind(&args.listen)
+        .await
+        .with_context(|| format!("binding {}", args.listen))?;
+    axum::serve(listener, api::router(state))
+        .with_graceful_shutdown({
+            let running = running.clone();
+            async move {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+                tracing::info!("vdisplay: shutdown signal received");
+                // Stop the picture and sound now: the HTTP drain may wait on a live /api/ws.
+                running.store(false, Ordering::Relaxed);
+            }
+        })
+        .await?;
+    running.store(false, Ordering::Relaxed);
+    // The input thread may sit in the NDI finder for its whole window: the threads are not joined
+    // past a short grace, the process exits and systemd sees a clean stop.
+    let grace = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    for t in threads {
+        while !t.is_finished() && std::time::Instant::now() < grace {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if t.is_finished() {
+            let name = t.thread().name().unwrap_or("?").to_string();
+            if t.join().is_err() {
+                tracing::error!("vdisplay: the {name} thread panicked");
+            }
+        }
+    }
+    Ok(())
+}

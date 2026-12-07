@@ -203,6 +203,13 @@ impl Outbox {
 
 type Callback = Box<dyn FnMut(&FrameReport, Option<&YuvPlanes>, bool) + Send>;
 
+/// A frame that tells the sender nothing of its codec time or lateness: one decoded through a
+/// decoder open (vstack #21), or the joined one (vstack#52: it waited for a newer frame to close
+/// it, and its time is the receiver's start, not the path's).
+pub(crate) fn no_codec_sample(opened: bool, joined: bool) -> bool {
+    opened || joined
+}
+
 /// Whether a decoded frame counts as late in the receiver report (`ReceiverReport::late_frames`,
 /// which steps the sender's bpp down). A frame decoded through a decoder open from the whole frame
 /// is late by the receiver's own init, not by the path: it never counts (vstack #21, camera-box
@@ -686,41 +693,48 @@ impl JxsReceiver {
         let steps = self.wall_steps.steps_100ns();
         for (r, decoded_at, ok, opened) in &events {
             let tc = r.timecode as i64;
-            // a frame joined mid-way (the first after open or a resync) says nothing of the path
+            // A frame joined mid-way (the first after open or a resync) says nothing of the path:
+            // its missing slices went by before the receiver listened (vstack#52), and its
+            // arrival and span are cut short. It is no loss and never reaches the congestion
+            // meter; the window still shows it as one frame with its own first arrival, latency
+            // and span (what this receiver saw of it).
+            let lost = if r.joined { 0 } else { r.lost_slices };
             if !r.joined {
                 self.window.max_missing_dgrams =
                     self.window.max_missing_dgrams.max(r.missing_dgrams);
                 self.max_missing_take = self.max_missing_take.max(r.missing_dgrams);
+                self.meter.note_frame(
+                    r.timecode,
+                    r.first_arrival - steps,
+                    r.last_arrival - steps,
+                    r.lost_slices,
+                );
             }
-            self.meter.note_frame(
-                r.timecode,
-                r.first_arrival - steps,
-                r.last_arrival - steps,
-                r.lost_slices,
-            );
             if *ok {
+                let no_codec = no_codec_sample(*opened, r.joined);
                 let latency_ms = ms(decoded_at - tc);
                 self.window.note_frame(
                     latency_ms,
                     ms(r.first_arrival - tc),
                     ms(r.last_arrival - r.first_arrival),
-                    r.lost_slices,
+                    lost,
                 );
                 // a held frame's decode time includes its wait for a resend: no codec sample
                 let decode_us =
-                    report_decode_us(*decoded_at, r.last_arrival, *opened).filter(|_| !r.held);
+                    report_decode_us(*decoded_at, r.last_arrival, no_codec).filter(|_| !r.held);
                 self.report.note_frame(
-                    r.lost_slices,
+                    lost,
                     r.timecode,
-                    reports_late(latency_ms, self.late_bound_ms(), *opened),
+                    reports_late(latency_ms, self.late_bound_ms(), no_codec),
                     decode_us,
                 );
             } else {
                 self.window.undecodable_frames += 1;
-                self.window.lost_slices += r.lost_slices as u64;
-                // a frame the decoder gave up on reached the screen as nothing: a loss
-                self.report
-                    .note_frame(r.lost_slices.max(1), r.timecode, false, None);
+                self.window.lost_slices += lost as u64;
+                // a frame the decoder gave up on reached the screen as nothing: a loss, unless it
+                // is the joined one, which never was whole on this receiver
+                let loss = if r.joined { 0 } else { r.lost_slices.max(1) };
+                self.report.note_frame(loss, r.timecode, false, None);
             }
         }
         // hand the (now empty) buffer back so the callback never reallocates it
@@ -783,6 +797,15 @@ impl JxsReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neither_an_opened_nor_a_joined_frame_is_a_codec_sample() {
+        // vstack#52: a joined frame's decode time and lateness are the receiver's start
+        assert!(!no_codec_sample(false, false));
+        assert!(no_codec_sample(true, false));
+        assert!(no_codec_sample(false, true));
+        assert!(no_codec_sample(true, true));
+    }
 
     #[test]
     fn a_frame_decoded_through_an_open_is_never_reported_late() {
@@ -1146,6 +1169,234 @@ mod tests {
         rx.sender = Some("10.0.0.6:4000".parse().unwrap());
         rx.set_sender(Some("10.0.0.5".parse().unwrap()));
         assert_eq!((rx.sender(), rx.camera()), (None, Some(7)));
+    }
+
+    /// vstack#52: the frame a receiver joins mid-way (here its slice 0 came before the open) is
+    /// no loss on the path: its missing slices reach neither the window, nor the sender's report,
+    /// nor the congestion meter. A later frame's real loss still counts.
+    #[test]
+    fn the_joined_first_frame_counts_no_lost_slices() {
+        let mut rx =
+            JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let to = rx.local_addr().unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let send = |tc: u64, index: u8| {
+            let mut buf = Vec::new();
+            jxs_link::build_slice_datagrams(
+                PacketHeader {
+                    camera_id: 5,
+                    timecode_100ns: tc,
+                    slice_index: index,
+                    slice_count: 3,
+                    offset: 0,
+                    slice_len: 0,
+                },
+                &[7u8; 100],
+                &mut buf,
+            )
+            .unwrap();
+            tx.send_to(&buf, to).unwrap();
+        };
+        let run = |rx: &mut JxsReceiver| {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(100) {
+                let _ = rx.poll(Duration::from_millis(5));
+            }
+        };
+        let period_start = rx.last_report;
+        // joined mid-frame: slice 0 of frame 500 went by before the receiver listened
+        send(500, 1);
+        send(500, 2);
+        for i in 0..3 {
+            send(1_000, i);
+        }
+        for i in 0..3 {
+            send(1_500, i);
+        }
+        run(&mut rx);
+        assert_eq!(rx.last_report, period_start, "one report period");
+        assert_eq!(
+            rx.totals().lost_slices,
+            0,
+            "the joined frame is no path loss"
+        );
+        // The test's slices carry no real codestream, so every frame is undecodable, and an
+        // undecodable frame reports a loss of at least 1 to the sender. The joined one must add
+        // nothing: 3 undecodable frames, 2 losses reported.
+        assert_eq!(rx.totals().undecodable_frames, 3);
+        assert_eq!(
+            rx.take_report().lost_slices,
+            2,
+            "the sender hears of no loss for the joined frame"
+        );
+        // a real loss later still counts: frame 2000 misses slice 1, frame 2500 closes it
+        send(2_000, 0);
+        send(2_000, 2);
+        for i in 0..3 {
+            send(2_500, i);
+        }
+        run(&mut rx);
+        assert_eq!(rx.totals().lost_slices, 1);
+    }
+
+    /// The congestion meter reads arrivals with the receiver's own wall steps taken out: a step
+    /// moves neither the delay nor the span (the meter module's doc).
+    #[test]
+    fn a_wall_step_is_taken_out_of_the_meters_arrivals() {
+        let mut rx =
+            JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let to = rx.local_addr().unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let send = |tc: u64, index: u8| {
+            let mut buf = Vec::new();
+            jxs_link::build_slice_datagrams(
+                PacketHeader {
+                    camera_id: 5,
+                    timecode_100ns: tc,
+                    slice_index: index,
+                    slice_count: 3,
+                    offset: 0,
+                    slice_len: 0,
+                },
+                &[7u8; 100],
+                &mut buf,
+            )
+            .unwrap();
+            tx.send_to(&buf, to).unwrap();
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+            / 100;
+        // as if the wall clock had stepped 10 s forward since the receiver opened
+        rx.wall_steps = rx.wall_steps.stepped(100_000_000);
+        for k in 0..3u64 {
+            for i in 0..3 {
+                send(now + k * 333_333, i);
+            }
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(100) {
+            let _ = rx.poll(Duration::from_millis(5));
+        }
+        let m = rx.meter.take();
+        // arrivals minus the 10 s step: about 10 s early (the frames' wall arrival never stepped)
+        let delay = m.delay_mean_us.expect("frames were noted");
+        assert!((-10_500_000..-9_000_000).contains(&delay), "{m:?}");
+        // the span is a difference of two stepped arrivals: the step cancels
+        assert!(m.span_p50_us.expect("whole frames") < 1_000_000, "{m:?}");
+    }
+
+    /// vstack#52 review: a decodable joined frame with the decoder already open (here after a
+    /// sender change flushed the assembler) is no loss and no codec sample: its concealed slice,
+    /// its lateness and its decode time all stay out of the window and the sender's report.
+    #[cfg(feature = "jxs")]
+    #[test]
+    fn a_decodable_joined_frame_after_a_flush_is_no_loss_and_never_late() {
+        use svt_jpegxs_sys::{Encoder, EncoderSettings};
+        let mut cfg = ReceiverConfig::new("127.0.0.1:0".parse().unwrap());
+        cfg.window = Duration::from_millis(50);
+        let mut rx = JxsReceiver::bind(cfg).unwrap();
+        let to = rx.local_addr().unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.2:0").unwrap();
+        let mut enc = Encoder::open(EncoderSettings::issue_1387(256, 64)).expect("encoder");
+        let mut send = |tc: u64, skip: Option<usize>| {
+            let mut packets: Vec<Vec<u8>> = Vec::new();
+            enc.encode_frame(|_, b, _| packets.push(b.to_vec()))
+                .expect("encode");
+            let n = packets.len() as u8;
+            for (i, p) in packets.iter().enumerate() {
+                if Some(i) == skip {
+                    continue;
+                }
+                if i + 1 == packets.len() {
+                    // the last slice 30 ms after the rest: each frame's arrival spread is ~30 ms
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                let mut buf = Vec::new();
+                jxs_link::build_slice_datagrams(
+                    PacketHeader {
+                        camera_id: 5,
+                        timecode_100ns: tc,
+                        slice_index: i as u8,
+                        slice_count: n,
+                        offset: 0,
+                        slice_len: 0,
+                    },
+                    p,
+                    &mut buf,
+                )
+                .unwrap();
+                // one slice is several datagrams, back to back in buf
+                for d in buf.chunks(jxs_link::DATAGRAM_LEN) {
+                    tx.send_to(d, to).unwrap();
+                }
+            }
+        };
+        let mut lines = Vec::new();
+        let mut run = |rx: &mut JxsReceiver| {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(150) {
+                let _ = rx.poll(Duration::from_millis(5));
+                lines.extend(rx.take_window_line());
+            }
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+            / 100;
+        let step = 333_333;
+        // Every frame is a few seconds old, so each is late, in timecode order. Two whole frames
+        // open the decoder.
+        let t0 = now - 30_000_000;
+        send(t0, None);
+        send(t0 + step, None);
+        run(&mut rx);
+        // a declared other host flushes the assembler, then ours is declared again (no flush)
+        rx.set_sender(Some("127.0.0.3".parse().unwrap()));
+        rx.set_sender(Some("127.0.0.2".parse().unwrap()));
+        let _ = rx.take_report();
+        let before = rx.totals();
+        // the joined frame (late, slice 2 missing), then two whole frames that close it
+        send(t0 + 2 * step, Some(2));
+        send(t0 + 3 * step, None);
+        send(t0 + 4 * step, None);
+        run(&mut rx);
+        let after = rx.totals();
+        assert_eq!(after.lost_slices - before.lost_slices, 0, "no loss");
+        assert_eq!(after.concealed_frames - before.concealed_frames, 0);
+        assert_eq!(
+            after.undecodable_frames - before.undecodable_frames,
+            0,
+            "it decoded"
+        );
+        let r = rx.take_report();
+        // the two closing frames are late; the joined one is not counted
+        assert_eq!((r.lost_slices, r.late_frames), (0, 2), "{r:?}");
+        // a frame's first arrival is read from its timecode: ~3 s here (the frames are that old)
+        let first: Vec<f64> = lines
+            .iter()
+            .filter_map(|l| l.split("first_arrival_ms_p50/max=").nth(1))
+            .filter_map(|v| v.split(['/', ' ']).nth(1)?.parse().ok())
+            .collect();
+        assert!(!first.is_empty(), "{lines:?}");
+        assert!(
+            first.iter().all(|ms| (2_000.0..10_000.0).contains(ms)),
+            "{first:?}"
+        );
+        // and a frame's spread from its first to its last arrival
+        let spread: Vec<f64> = lines
+            .iter()
+            .filter_map(|l| l.split("spread_ms_p50/max=").nth(1))
+            .filter_map(|v| v.split(['/', ' ']).nth(1)?.parse().ok())
+            .collect();
+        assert!(!spread.is_empty(), "{lines:?}");
+        assert!(
+            spread.iter().all(|ms| (20.0..1_000.0).contains(ms)),
+            "{spread:?}"
+        );
     }
 
     /// vstack#47 review: a sender declared while a refused host's frame is half in finishes that

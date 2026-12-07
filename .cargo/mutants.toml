@@ -11,6 +11,27 @@ exclude_globs = ["jxs/sys/csrc/**", "jxs/link/src/jxs_resend_bench.rs", "jxs/lin
 # target; at corr == -MAX_SLEW_NS it returns stock - MAX_SLEW_NS, also target. Moving either
 # boundary by one changes no output, so no test can catch them.
 exclude_re = [
+  # vstack#51 vdisplay, device-bound plumbing (not equivalent: CI has no DRM card, ALSA device or
+  # NDI source). Each function's decisions live in pure, tested code (pick_connector, pick_mode,
+  # draw, cea_timing, Queue, buffer_frames, AudioPath, silent, Shared, Config::load); what is left
+  # opens the device, loops and retries.
+  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: .* in KmsOutput::(open|open_card|present|wait_flip)$',
+  '^display/vdisplay/src/audio\.rs:[0-9]+:[0-9]+: .* in (run_output|open_stream)$',
+  '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: .* in (run_input|run_video)$',
+  '^display/vdisplay/src/main\.rs:[0-9]+:[0-9]+: .* in main$',
+  # The same functions' whole-body replacements, plus the KMS teardown and the strih.lan lookup
+  # (a DNS read on the box's network).
+  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: replace (KmsOutput::(present|wait_flip) -> .*|<impl Drop for KmsOutput>::drop with \(\))$',
+  '^display/vdisplay/src/audio\.rs:[0-9]+:[0-9]+: replace run_output with \(\)$',
+  '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: replace ((run_input|run_video) with \(\)|strih_ip -> .*)$',
+  '^display/vdisplay/src/main\.rs:[0-9]+:[0-9]+: replace main -> .*$',
+  # vstack#51 equivalents, pinned to line:col. cea_mode: PHSYNC (1) and PVSYNC (4) share no bit,
+  # so `|` and `^` give the same 5.
+  '^display/vdisplay/src/kms\.rs:117:46: replace \| with \^ in cea_mode$',
+  # Processor::process: at peak == ceiling the target ceiling / peak is 1.0 either way; at
+  # target == env the attack sets env = target and the release step lands on it (next == env).
+  '^display/vdisplay/src/limiter\.rs:60:34: replace > with >= in Processor::process$',
+  '^display/vdisplay/src/limiter\.rs:61:23: replace < with <= in Processor::process$',
   # vstack#38, equivalent mutants (each proven below):
   # oldest(): two active slots never share a timecode (push routes a datagram to the slot that
   # already holds its timecode), so `<` and `<=` pick the same slot.

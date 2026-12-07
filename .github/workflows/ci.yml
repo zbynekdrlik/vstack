@@ -31,7 +31,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y nasm
+          sudo apt-get install -y nasm libasound2-dev
       - uses: Swatinem/rust-cache@v2
         with:
           key: lint
@@ -61,7 +61,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y nasm
+          sudo apt-get install -y nasm libasound2-dev
       - uses: taiki-e/install-action@cargo-nextest
       - uses: Swatinem/rust-cache@v2
         with:
@@ -79,6 +79,8 @@ jobs:
         run: cargo nextest run --locked -p av-capture
       - name: Run tests (av-ndi)
         run: cargo nextest run --locked -p av-ndi
+      - name: Run tests (vdisplay)
+        run: cargo nextest run --locked -p vdisplay
       - name: Run tests (camera-box-jxs, no codec)
         run: cargo nextest run --locked -p camera-box-jxs
       - name: Run tests (camera-box-jxs, codec)
@@ -105,7 +107,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y nasm
+          sudo apt-get install -y nasm libasound2-dev
       - uses: taiki-e/install-action@cargo-llvm-cov
       - uses: taiki-e/install-action@cargo-nextest
       - uses: Swatinem/rust-cache@v2
@@ -140,7 +142,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y nasm
+          sudo apt-get install -y nasm libasound2-dev
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants@27.1.0,cargo-nextest
@@ -192,7 +194,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y nasm
+          sudo apt-get install -y nasm libasound2-dev
       - name: Resolve the newest compatible dependencies
         run: cargo update
       - name: Check every crate and target
@@ -273,3 +275,40 @@ jobs:
               echo "tag v${ver} already names ${GITHUB_SHA}"
               ;;
           esac
+
+  release-vdisplay:
+    name: Release the vdisplay binary (main only)
+    # vstack#51: camera-box installs vdisplay from the tag's GitHub release (the binary and its
+    # systemd unit), the way dstack ships dlisten. Idempotent: a re-run replaces the assets.
+    needs: [release-tag]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm libasound2-dev
+      - name: Build
+        run: cargo build --locked --release -p vdisplay
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ver="$(scripts/release-version.sh read Cargo.toml)"
+          cp target/release/vdisplay "$RUNNER_TEMP/vdisplay-x86_64-linux"
+          cp display/vdisplay/vdisplay.service "$RUNNER_TEMP/vdisplay.service"
+          if ! gh release view "v${ver}" >/dev/null 2>&1; then
+            gh release create "v${ver}" --verify-tag --title "v${ver}" \
+              --notes "vstack v${ver}. vdisplay: the program display service (vstack#51)."
+          fi
+          gh release upload "v${ver}" --clobber \
+            "$RUNNER_TEMP/vdisplay-x86_64-linux" "$RUNNER_TEMP/vdisplay.service"
+          gh release view "v${ver}" --json assets --jq '.assets[].name'

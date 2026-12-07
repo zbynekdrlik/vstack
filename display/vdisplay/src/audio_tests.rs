@@ -1,0 +1,328 @@
+use super::*;
+
+#[test]
+fn channels_map_one_to_one_mono_to_both_and_the_rest_silent() {
+    let mut out = VecDeque::new();
+    map_channels(&[1.0, 2.0, 3.0, 4.0], 2, 2, &mut out);
+    assert_eq!(out, [1.0, 2.0, 3.0, 4.0]);
+    out.clear();
+    map_channels(&[1.0, 2.0], 1, 3, &mut out);
+    assert_eq!(out, [1.0, 1.0, 0.0, 2.0, 2.0, 0.0]);
+    out.clear();
+    map_channels(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 3, 2, &mut out);
+    assert_eq!(out, [1.0, 2.0, 4.0, 5.0]);
+    out.clear();
+    map_channels(&[1.0, 2.0, 3.0, 4.0], 2, 4, &mut out);
+    assert_eq!(out, [1.0, 2.0, 0.0, 0.0, 3.0, 4.0, 0.0, 0.0]);
+    out.clear();
+    map_channels(&[1.0], 0, 2, &mut out);
+    map_channels(&[1.0], 1, 0, &mut out);
+    assert!(out.is_empty());
+}
+
+#[test]
+fn the_sound_moves_only_outside_the_tolerance() {
+    assert_eq!(align(60_000, 50_000), Align::Keep);
+    assert_eq!(align(70_000, 50_000), Align::Keep);
+    assert_eq!(align(30_000, 50_000), Align::Keep);
+    assert_eq!(
+        align(70_001, 50_000),
+        Align::Drop(Duration::from_micros(20_001))
+    );
+    assert_eq!(
+        align(29_999, 50_000),
+        Align::Pad(Duration::from_micros(20_001))
+    );
+}
+
+fn queue(channels: u16) -> Queue {
+    let q = Queue::default();
+    q.channels.store(channels, Ordering::Relaxed);
+    q
+}
+
+#[test]
+fn the_queue_measures_moves_and_fills() {
+    let c = Counters::default();
+    let q = queue(2);
+    // 480 stereo frames at 48 kHz = 10 ms.
+    let src: Vec<f32> = (0..960).map(|i| i as f32).collect();
+    assert_eq!(q.push(&src, 2, 48_000, &c), 0);
+    assert_eq!(q.queued(), Duration::from_millis(10));
+    q.apply(Align::Pad(Duration::from_millis(5)));
+    assert_eq!(q.queued(), Duration::from_millis(15));
+    q.apply(Align::Drop(Duration::from_millis(5)));
+    assert_eq!(q.queued(), Duration::from_millis(10));
+    q.apply(Align::Keep);
+    assert_eq!(q.queued(), Duration::from_millis(10));
+    // The padding went in front and came out first; the drop took it again.
+    let mut out = [0f32; 4];
+    assert!(!q.fill(&mut out));
+    assert_eq!(out, [0.0, 1.0, 2.0, 3.0]);
+    // Draining past the end fills silence and reports it.
+    let mut rest = vec![9f32; 960];
+    assert!(q.fill(&mut rest));
+    assert_eq!(rest[955], 959.0);
+    assert_eq!(rest[956..], [0.0; 4]);
+    let mut ints = [7i16; 2];
+    assert!(q.fill(&mut ints));
+    assert_eq!(ints, [0, 0]);
+    // A drop longer than the queue empties it.
+    q.push(&src, 2, 48_000, &c);
+    q.apply(Align::Drop(Duration::from_secs(1)));
+    assert_eq!(q.queued(), Duration::ZERO);
+}
+
+#[test]
+fn the_queue_is_bounded_and_a_rate_change_empties_it() {
+    let c = Counters::default();
+    let q = queue(1);
+    let second = vec![0.5f32; 48_000];
+    assert_eq!(q.push(&second, 1, 48_000, &c), 0);
+    assert_eq!(c.audio_overruns.load(Ordering::Relaxed), 0);
+    assert_eq!(q.push(&second[..480], 1, 48_000, &c), 480);
+    assert_eq!(c.audio_overruns.load(Ordering::Relaxed), 1);
+    assert_eq!(q.queued(), Duration::from_secs(1));
+    // A new rate empties and closes the queue: the old-rate stream must not play it.
+    assert_eq!(q.push(&second[..441], 1, 44_100, &c), 0);
+    assert_eq!(q.rate.load(Ordering::Relaxed), 44_100);
+    assert_eq!(q.channels.load(Ordering::Relaxed), 0);
+    q.channels.store(1, Ordering::Relaxed);
+    assert_eq!(q.queued(), Duration::ZERO);
+    // Once the output reopens at the new rate, its frames queue.
+    q.push(&second[..441], 1, 44_100, &c);
+    assert_eq!(q.queued(), Duration::from_millis(10));
+}
+
+#[test]
+fn the_queue_reserves_its_bound_and_a_margin() {
+    assert_eq!(Queue::margin(48_000, 2), 9_600);
+    let q = queue(2);
+    q.reserve_for(48_000, 2);
+    let cap = q.lock().capacity();
+    assert!(
+        (96_000 + 9_600..2 * (96_000 + 9_600)).contains(&cap),
+        "{cap}"
+    );
+}
+
+#[test]
+fn padding_takes_its_room_under_the_final_lock() {
+    let c = Counters::default();
+    let q = queue(1);
+    q.push(&vec![0.0; 47_520], 1, 48_000, &c); // 990 ms
+    q.apply(Align::Pad(Duration::from_millis(500)));
+    assert_eq!(q.queued(), Duration::from_secs(1), "only the 10 ms of room");
+}
+
+#[test]
+fn without_a_device_only_the_rate_is_noted() {
+    let c = Counters::default();
+    let q = queue(0);
+    assert_eq!(q.push(&[1.0; 96], 2, 48_000, &c), 0);
+    assert_eq!(q.rate.load(Ordering::Relaxed), 48_000);
+    assert_eq!(q.queued(), Duration::ZERO);
+    q.channels.store(2, Ordering::Relaxed);
+    assert_eq!(q.queued(), Duration::ZERO, "nothing was queued");
+}
+
+#[test]
+fn the_audio_delay_is_the_queue_plus_the_device() {
+    let c = Counters::default();
+    let q = queue(2);
+    q.push(&[0.0; 960], 2, 48_000, &c);
+    q.device_delay_us.store(25_000, Ordering::Relaxed);
+    assert_eq!(audio_delay_us(&q), 35_000);
+}
+
+#[test]
+fn the_bound_counts_frames_of_every_channel() {
+    assert_eq!(Queue::max_samples(48_000, 2), 96_000);
+    assert_eq!(Queue::max_samples(44_100, 3), 132_300);
+    let c = Counters::default();
+    let q = queue(2);
+    let second: Vec<f32> = vec![0.25; 96_000];
+    assert_eq!(q.push(&second, 2, 48_000, &c), 0);
+    // 100 more stereo frames: 100 frames (200 samples) go.
+    assert_eq!(q.push(&second[..200], 2, 48_000, &c), 100);
+    assert_eq!(q.queued(), Duration::from_secs(1));
+}
+
+#[test]
+fn padding_never_grows_the_queue_past_its_bound() {
+    let c = Counters::default();
+    let q = queue(2);
+    q.push(&[0.0; 960], 2, 48_000, &c);
+    q.apply(Align::Pad(Duration::from_secs(5)));
+    assert_eq!(q.queued(), Duration::from_secs(1));
+}
+
+#[test]
+fn an_underrun_counts_only_once_the_device_played() {
+    let c = Counters::default();
+    let q = queue(2);
+    q.note_fill(true, &c);
+    assert_eq!(
+        c.audio_underruns.load(Ordering::Relaxed),
+        0,
+        "not started yet"
+    );
+    assert!(!q.playing.load(Ordering::Relaxed));
+    q.note_fill(false, &c);
+    assert!(q.playing.load(Ordering::Relaxed));
+    q.note_fill(true, &c);
+    q.note_fill(true, &c);
+    assert_eq!(c.audio_underruns.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn the_device_buffer_follows_the_latency() {
+    assert_eq!(buffer_frames(48_000, 60), 2_880);
+    assert_eq!(buffer_frames(44_100, 100), 4_410);
+    assert_eq!(buffer_frames(48_000, 1), 64, "at least 64 frames");
+}
+
+#[test]
+fn clear_empties_the_queue() {
+    let c = Counters::default();
+    let q = queue(1);
+    q.push(&[0.5; 480], 1, 48_000, &c);
+    q.clear();
+    assert_eq!(q.queued(), Duration::ZERO);
+}
+
+#[test]
+fn the_callback_thread_takes_the_normal_nice_level() {
+    // Run on a thread of its own at the unit's nice 19, as the service's threads are.
+    let r = std::thread::spawn(|| {
+        let tid = unsafe { libc::gettid() } as libc::id_t;
+        assert_eq!(unsafe { libc::setpriority(libc::PRIO_PROCESS, tid, 19) }, 0);
+        let r = raise_priority();
+        let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, tid) };
+        (r, nice)
+    })
+    .join()
+    .unwrap();
+    // Unprivileged (CI, this account): EACCES and the level stays; root (a box): nice 0.
+    // Allowed: root, or an RLIMIT_NICE that reaches nice 0 (the limit is 20 - nice).
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    unsafe { libc::getrlimit(libc::RLIMIT_NICE, &mut lim) };
+    if unsafe { libc::geteuid() } == 0 || lim.rlim_cur >= (20 - AUDIO_NICE) as libc::rlim_t {
+        assert_eq!(r, (0, AUDIO_NICE));
+    } else {
+        assert_eq!(r, (libc::EACCES as i64, 19));
+    }
+}
+
+#[test]
+fn the_priority_is_set_once_per_stream() {
+    let q = queue(2);
+    q.raise_priority_once();
+    assert!(q.priority_set.load(Ordering::Relaxed));
+    // A later callback leaves the first result alone.
+    q.priority_result.store(99, Ordering::Relaxed);
+    q.raise_priority_once();
+    assert_eq!(q.priority_result.load(Ordering::Relaxed), 99);
+}
+
+#[test]
+fn a_frame_mapped_for_a_reopened_device_is_not_queued() {
+    // A push maps for the channel count it read, then commits under the lock: a device reopened
+    // with another count in between makes the commit refuse the frame.
+    let c = Counters::default();
+    let q = queue(6);
+    let mapped: VecDeque<f32> = vec![1.0; 960].into();
+    assert_eq!(
+        q.commit(mapped.clone(), 2, 48_000, &c),
+        480,
+        "the frame is lost ..."
+    );
+    assert_eq!(
+        c.audio_reopen_drops.load(Ordering::Relaxed),
+        1,
+        "... and counted"
+    );
+    assert_eq!(
+        c.audio_overruns.load(Ordering::Relaxed),
+        0,
+        "not as an overrun"
+    );
+    assert_eq!(q.queued(), Duration::ZERO);
+    assert_eq!(
+        q.commit(mapped.clone(), 0, 48_000, &c),
+        0,
+        "no device when mapped"
+    );
+    q.channels.store(2, Ordering::Relaxed);
+    q.rate.store(48_000, Ordering::Relaxed);
+    assert_eq!(q.commit(mapped, 2, 48_000, &c), 0);
+    assert_eq!(q.queued(), Duration::from_millis(10));
+}
+
+#[test]
+fn a_move_reports_whether_anything_moved() {
+    let c = Counters::default();
+    let q = queue(2);
+    assert!(
+        !q.apply(Align::Drop(Duration::from_millis(5))),
+        "nothing queued to drop"
+    );
+    assert!(!q.apply(Align::Keep));
+    q.push(&[0.0; 960], 2, 48_000, &c);
+    assert!(q.apply(Align::Drop(Duration::from_millis(5))));
+    assert!(q.apply(Align::Pad(Duration::from_millis(5))));
+    q.push(&vec![0.0; 96_000], 2, 48_000, &c);
+    assert!(
+        !q.apply(Align::Pad(Duration::from_millis(5))),
+        "a full queue has no room"
+    );
+}
+
+#[test]
+fn a_frame_longer_than_the_bound_keeps_its_newest_part_without_growing_the_queue() {
+    let c = Counters::default();
+    let q = queue(1);
+    q.reserve_for(48_000, 1);
+    let cap = q.lock().capacity();
+    q.push(&[0.0; 4_800], 1, 48_000, &c);
+    // 2 s in one frame: the old 100 ms and the frame's first second go.
+    let long: Vec<f32> = (0..96_000).map(|i| i as f32).collect();
+    assert_eq!(q.push(&long, 1, 48_000, &c), 4_800 + 48_000);
+    assert_eq!(c.audio_overruns.load(Ordering::Relaxed), 1);
+    assert_eq!(q.queued(), Duration::from_secs(1));
+    let mut first = [0f32; 1];
+    q.fill(&mut first);
+    assert_eq!(first[0], 48_000.0, "the newest second remains");
+    assert_eq!(q.lock().capacity(), cap, "never reallocated");
+}
+
+#[test]
+fn padding_for_a_reopened_device_is_not_applied() {
+    let c = Counters::default();
+    let q = queue(2);
+    q.push(&[0.0; 960], 2, 48_000, &c);
+    // Allocated for 2 channels, but the device now has 6: nothing lands.
+    q.channels.store(6, Ordering::Relaxed);
+    assert!(!q.pad_into(VecDeque::new(), 480, 2, 48_000, 96_000));
+    q.channels.store(2, Ordering::Relaxed);
+    assert_eq!(q.queued(), Duration::from_millis(10));
+    // Sized for another rate (the stream reopened at 44.1 kHz): nothing lands either.
+    assert!(!q.pad_into(VecDeque::new(), 480, 2, 44_100, 96_000));
+    assert_eq!(q.queued(), Duration::from_millis(10));
+    // For the same count and rate it lands, in front.
+    assert!(q.pad_into(VecDeque::new(), 480, 2, 48_000, 96_000));
+    assert_eq!(q.queued(), Duration::from_millis(15));
+}
+
+#[test]
+fn a_stream_opens_the_queue_only_at_the_current_rate() {
+    let q = queue(0);
+    q.rate.store(48_000, Ordering::Relaxed);
+    assert!(!q.open_at(44_100, 2), "the source moved on to 48 kHz");
+    assert_eq!(q.channels.load(Ordering::Relaxed), 0);
+    assert!(q.open_at(48_000, 2));
+    assert_eq!(q.channels.load(Ordering::Relaxed), 2);
+}

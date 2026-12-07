@@ -1,0 +1,255 @@
+use super::*;
+use axum::body::Body;
+use axum::http::Request;
+use http_body_util::BodyExt;
+use tower::ServiceExt;
+
+fn state(dir: &tempfile::TempDir) -> (AppState, watch::Receiver<Config>) {
+    let (tx, rx) = watch::channel(Config::default());
+    let s = AppState {
+        config: tx,
+        config_path: dir.path().join("vdisplay.json"),
+        counters: Arc::new(Counters::default()),
+        rates: Arc::new(Mutex::new(Rates::default())),
+        put_lock: Arc::default(),
+        config_error: Arc::default(),
+        running: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    };
+    (s, rx)
+}
+
+async fn call(
+    s: &AppState,
+    method: &str,
+    uri: &str,
+    body: &str,
+) -> (StatusCode, serde_json::Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let res = router(s.clone()).oneshot(req).await.unwrap();
+    let code = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (code, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn the_status_carries_the_version_config_and_counters() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    Counters::add(&s.counters.video_presented, 7);
+    s.counters.ndi_connected.store(true, Ordering::Relaxed);
+    s.counters.av_offset_us.store(-1500, Ordering::Relaxed);
+    s.counters
+        .limiter_reduction_mdb
+        .store(-3250, Ordering::Relaxed);
+    s.rates.lock().unwrap().video_presented_fps = 50.0;
+    let (code, v) = call(&s, "GET", "/api/status", "").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["app"], "vdisplay");
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(v["config"]["output"]["mode"], "auto");
+    assert_eq!(v["ndi_connected"], true);
+    assert_eq!(v["totals"]["video_presented"], 7);
+    assert_eq!(v["rates"]["video_presented_fps"], 50.0);
+    assert_eq!(v["av_offset_ms"], -1.5);
+    assert_eq!(v["limiter_reduction_db"], -3.25);
+}
+
+#[tokio::test]
+async fn a_valid_config_is_saved_and_applied_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, mut rx) = state(&dir);
+    let mut cfg = Config::default();
+    cfg.output.mode = "1920x1080@50".into();
+    cfg.audio.gain_db = 24.0;
+    let (code, v) = call(&s, "PUT", "/api/config", &cfg.to_json()).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["output"]["mode"], "1920x1080@50");
+    assert!(rx.has_changed().unwrap(), "the pipelines are told");
+    assert_eq!(*rx.borrow_and_update(), cfg);
+    let saved = std::fs::read_to_string(dir.path().join("vdisplay.json")).unwrap();
+    assert_eq!(Config::from_json(&saved).unwrap(), cfg);
+    assert!(!dir.path().join("vdisplay.json.tmp").exists());
+    let (code, v) = call(&s, "GET", "/api/config", "").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(v["audio"]["gain_db"], 24.0);
+}
+
+#[tokio::test]
+async fn a_refused_config_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, rx) = state(&dir);
+    let (code, v) = call(
+        &s,
+        "PUT",
+        "/api/config",
+        r#"{"version": 1, "output": {"mode": "1920x1080"}}"#,
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert!(
+        v["error"].as_str().unwrap().starts_with("output.mode"),
+        "{v}"
+    );
+    assert!(!rx.has_changed().unwrap());
+    assert!(!dir.path().join("vdisplay.json").exists());
+}
+
+#[tokio::test]
+async fn a_config_that_cannot_be_saved_is_not_applied() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, rx) = state(&dir);
+    s.config_path = dir.path().join("missing-dir").join("vdisplay.json");
+    let (code, v) = call(&s, "PUT", "/api/config", &Config::default().to_json()).await;
+    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(v["error"].as_str().unwrap().contains("not saved"), "{v}");
+    assert!(!rx.has_changed().unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_rates_follow_the_counters() {
+    let counters = Arc::new(Counters::default());
+    let rates = Arc::new(Mutex::new(Rates::default()));
+    let task = tokio::spawn(run_rates(counters.clone(), rates.clone()));
+    tokio::task::yield_now().await;
+    Counters::add(&counters.video_presented, 50);
+    tokio::time::advance(STATUS_PERIOD).await;
+    tokio::task::yield_now().await;
+    let fps = rates.lock().unwrap().video_presented_fps;
+    assert!(fps > 0.0, "{fps}");
+    task.abort();
+}
+
+#[tokio::test]
+async fn the_websocket_sends_the_status() {
+    use futures_util::StreamExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    Counters::add(&s.counters.video_presented, 3);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router(s)).await });
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/ws"))
+        .await
+        .unwrap();
+    let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("a status within a period")
+        .unwrap()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+    assert_eq!(v["app"], "vdisplay");
+    assert_eq!(v["totals"]["video_presented"], 3);
+    server.abort();
+}
+
+#[tokio::test]
+async fn concurrent_puts_leave_the_file_and_the_live_config_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, rx) = state(&dir);
+    let puts = (0..8).map(|i| {
+        let s = s.clone();
+        let mut cfg = Config::default();
+        cfg.audio.gain_db = i as f32;
+        tokio::spawn(async move { call(&s, "PUT", "/api/config", &cfg.to_json()).await })
+    });
+    for p in puts.collect::<Vec<_>>() {
+        assert_eq!(p.await.unwrap().0, StatusCode::OK);
+    }
+    let saved = std::fs::read_to_string(dir.path().join("vdisplay.json")).unwrap();
+    assert_eq!(Config::from_json(&saved).unwrap(), *rx.borrow());
+}
+
+#[tokio::test]
+async fn a_refused_start_config_shows_in_the_status_until_a_valid_put() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    *s.config_error.lock().unwrap() = Some("vdisplay.json: version 2".into());
+    let (_, v) = call(&s, "GET", "/api/status", "").await;
+    assert_eq!(v["config_error"], "vdisplay.json: version 2");
+    let (code, _) = call(&s, "PUT", "/api/config", r#"{"version": 2}"#).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let (_, v) = call(&s, "GET", "/api/status", "").await;
+    assert_eq!(
+        v["config_error"], "vdisplay.json: version 2",
+        "a refused PUT keeps it"
+    );
+    call(&s, "PUT", "/api/config", &Config::default().to_json()).await;
+    let (_, v) = call(&s, "GET", "/api/status", "").await;
+    assert!(v["config_error"].is_null());
+}
+
+#[tokio::test]
+async fn a_put_waits_for_the_one_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, rx) = state(&dir);
+    let held = s.put_lock.clone().lock_owned().await;
+    let s2 = s.clone();
+    let put =
+        tokio::spawn(
+            async move { call(&s2, "PUT", "/api/config", &Config::default().to_json()).await },
+        );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!put.is_finished(), "the PUT waits for the lock");
+    assert!(
+        !dir.path().join("vdisplay.json").exists(),
+        "nothing saved meanwhile"
+    );
+    assert!(!rx.has_changed().unwrap());
+    drop(held);
+    assert_eq!(put.await.unwrap().0, StatusCode::OK);
+    assert!(dir.path().join("vdisplay.json").exists());
+}
+
+#[test]
+fn a_config_lives_in_its_parent_or_the_working_directory() {
+    use std::path::Path;
+    assert_eq!(
+        config_dir(Path::new("/etc/vstack/vdisplay.json")),
+        Path::new("/etc/vstack")
+    );
+    assert_eq!(config_dir(Path::new("vdisplay.json")), Path::new("."));
+    assert_eq!(config_dir(Path::new("/")), Path::new("."));
+}
+
+#[tokio::test]
+async fn the_websocket_closes_at_shutdown() {
+    use futures_util::StreamExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    let running = s.running.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router(s)).await });
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/ws"))
+        .await
+        .unwrap();
+    running.store(false, Ordering::Relaxed);
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        // Status frames may still arrive first; the socket must then end with a Close frame,
+        // not a drop or an error.
+        while let Some(Ok(m)) = ws.next().await {
+            if m.is_close() {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    assert_eq!(ended, Ok(true), "the socket ends within a period");
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_failed_save_leaves_no_temp_file() {
+    let dir = tempfile::tempdir().unwrap();
+    // The target is a directory: the write succeeds, the rename over it fails.
+    let target = dir.path().join("vdisplay.json");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("keep"), "x").unwrap();
+    assert!(save(&target, &Config::default()).await.is_err());
+    assert!(!dir.path().join("vdisplay.json.tmp").exists());
+}
