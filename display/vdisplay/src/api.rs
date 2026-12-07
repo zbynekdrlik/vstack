@@ -130,7 +130,7 @@ pub fn router(state: AppState) -> Router {
 #[derive(rust_embed::Embed)]
 #[folder = "../vdisplay-ui/dist"]
 // A build without Trunk's output (CI's --all-features lint and tests) embeds nothing. The release
-// job does not build the page yet: its scope waits for the owner (vstack#51).
+// job and the page-e2e job run Trunk first, so theirs carries the page.
 #[allow_missing = true]
 struct Page;
 

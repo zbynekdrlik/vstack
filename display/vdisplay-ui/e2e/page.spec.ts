@@ -1,0 +1,147 @@
+// The box's own settings page (vstack#51, owner 7.12.2026: the fallback when dcontroller has a
+// problem): it shows the version and health, saves a change the service applies, shows a refused
+// value, and never overwrites a change another editor (dcontroller) made meanwhile.
+import { test, expect, Page, ConsoleMessage } from "@playwright/test";
+
+let consoleLines: string[] = [];
+
+function watchConsole(page: Page) {
+  consoleLines = [];
+  page.on("console", (m: ConsoleMessage) => {
+    if (m.type() === "error" || m.type() === "warning") consoleLines.push(`${m.type()}: ${m.text()}`);
+  });
+  page.on("pageerror", (e) => consoleLines.push(`pageerror: ${e.message}`));
+}
+
+async function open(page: Page) {
+  watchConsole(page);
+  await page.goto("/");
+  // the form is filled from the saved config, the header from the live status
+  await expect(page.locator("input[name=gain_db]")).not.toHaveValue("");
+  await expect(page.locator("#version")).toHaveText(/^v\d+\.\d+\.\d+$/);
+}
+
+async function config(request: import("@playwright/test").APIRequestContext) {
+  return (await request.get("/api/config")).json();
+}
+
+test.beforeEach(async ({ request }) => {
+  // every test starts from the defaults global-setup read (no If-Match: taken as is)
+  const r = await request.put("/api/config", { data: JSON.parse(process.env.VDISPLAY_DEFAULTS!) });
+  expect(r.ok()).toBeTruthy();
+});
+
+test("shows the version, health and problems of the running service", async ({ page, request }) => {
+  // pinned to a source no network has: the service judges itself bad and names it
+  const cfg = await config(request);
+  cfg.video.ndi_source = "NO-SUCH-BOX (e2e)";
+  expect((await request.put("/api/config", { data: cfg })).ok()).toBeTruthy();
+  await open(page);
+  const status = await (await request.get("/api/status")).json();
+  await expect(page.locator("#version")).toHaveText(`v${status.version}`);
+  await expect(page.locator("#health")).toHaveText("bad");
+  await expect(page.locator("#health")).toHaveClass("bad");
+  await expect(page.locator("#problems li").first()).toContainText("NO-SUCH-BOX (e2e)");
+  expect(consoleLines).toEqual([]);
+});
+
+test("a saved change is applied by the service", async ({ page, request }) => {
+  await open(page);
+  await page.locator("input[name=gain_db]").fill("6.5");
+  await page.locator("input[name=ndi_source]").fill("STUDIO (program)");
+  await page.locator("select[name=audio_source]").selectOption("off");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.locator("#message")).toHaveText("Saved and applied.");
+  const cfg = await config(request);
+  expect(cfg.audio.gain_db).toBe(6.5);
+  expect(cfg.audio.source).toBe("off");
+  expect(cfg.video.ndi_source).toBe("STUDIO (program)");
+  // a second save from the same page carries the new revision and goes through
+  await page.locator("input[name=gain_db]").fill("3");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.locator("#message")).toHaveText("Saved and applied.");
+  expect((await config(request)).audio.gain_db).toBe(3);
+  // after a reload the page shows what was saved
+  await page.reload();
+  await expect(page.locator("input[name=gain_db]")).toHaveValue("3");
+  await expect(page.locator("input[name=ndi_source]")).toHaveValue("STUDIO (program)");
+  expect(consoleLines).toEqual([]);
+});
+
+test("a value out of bounds is named by the page and never sent", async ({ page, request }) => {
+  await open(page);
+  const before = await config(request);
+  // the page checks with the service's own rules (vdisplay_config::validate) before it sends
+  const puts: string[] = [];
+  page.on("request", (r) => {
+    if (r.method() === "PUT") puts.push(r.url());
+  });
+  await page.locator("input[name=gain_db]").fill("41");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.locator("#message")).toHaveText(/^audio\.gain_db 41/);
+  await expect(page.locator("#message")).toHaveClass(/bad/);
+  expect(puts).toEqual([]);
+  expect(await config(request)).toEqual(before);
+  expect(consoleLines).toEqual([]);
+});
+
+test("a change made elsewhere meanwhile is not overwritten", async ({ page, request }) => {
+  await open(page);
+  // dcontroller changes the config after the page read it
+  const theirs = await config(request);
+  theirs.audio.gain_db = -12;
+  expect((await request.put("/api/config", { data: theirs })).ok()).toBeTruthy();
+  // the page's save is made from the old revision: refused, and the form reloads theirs
+  await page.locator("input[name=gain_db]").fill("9");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.locator("#message")).toContainText("changed elsewhere");
+  await expect(page.locator("input[name=gain_db]")).toHaveValue("-12");
+  expect((await config(request)).audio.gain_db).toBe(-12);
+  // made again on the reloaded form, the change goes through
+  await page.locator("input[name=gain_db]").fill("9");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.locator("#message")).toHaveText("Saved and applied.");
+  expect((await config(request)).audio.gain_db).toBe(9);
+  // the browser logs the refused request's 412 itself; that line is this test's expected outcome
+  expect(consoleLines.filter((l) => !l.includes("412"))).toEqual([]);
+});
+
+test("the box's listed values are offered for the fields", async ({ page, request }) => {
+  await open(page);
+  // the page has its listing (what the box saw) once the form says so
+  await expect(page.locator("form")).toHaveAttribute("data-sources", "read");
+  const sources = await (await request.get("/api/sources")).json();
+  const values = (id: string) =>
+    page.locator(`#${id} option`).evaluateAll((o) => o.map((e) => (e as HTMLOptionElement).value));
+  // the card picker offers auto, then each card the box lists
+  await expect.poll(() => values("card-options")).toEqual([
+    "auto",
+    ...sources.cards.map((c: { path: string }) => c.path),
+  ]);
+  await expect.poll(() => values("pcm-options")).toEqual(sources.pcms);
+  // the NDI sources the box sees (none on a CI runner; dev1 sees the rig's)
+  const ndi = await values("ndi_source-options");
+  expect(new Set(ndi)).toEqual(new Set(sources.ndi.map((s: { name: string }) => s.name)));
+  expect(consoleLines).toEqual([]);
+});
+
+test("a lost status connection clears the health and connects again", async ({ page, request }) => {
+  const cfg = await config(request);
+  cfg.video.ndi_source = "NO-SUCH-BOX (e2e)";
+  expect((await request.put("/api/config", { data: cfg })).ok()).toBeTruthy();
+  // the status socket passes through the test, which can close it as a service restart would
+  const sockets: import("@playwright/test").WebSocketRoute[] = [];
+  await page.routeWebSocket("**/api/ws", (ws) => {
+    ws.connectToServer();
+    sockets.push(ws);
+  });
+  await open(page);
+  await expect(page.locator("#health")).toHaveText("bad");
+  await sockets[0].close();
+  // never a stale verdict: the health shows nothing until the status comes again
+  await expect(page.locator("#health")).toHaveText("-");
+  await expect(page.locator("#problems li")).toHaveCount(0);
+  await expect(page.locator("#health")).toHaveText("bad");
+  expect(sockets.length).toBe(2);
+  expect(consoleLines).toEqual([]);
+});

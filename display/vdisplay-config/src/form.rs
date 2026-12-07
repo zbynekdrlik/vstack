@@ -1,7 +1,7 @@
 //! The UI's config form (vstack#51), as plain text fields: built from a [`Config`], turned back
 //! into one with each field's own error. Pure, so `cargo test` covers what the page does.
 
-use crate::{AudioSource, Config};
+use crate::{AudioSource, Config, Sources};
 
 /// The form's fields, as the page edits them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -77,6 +77,86 @@ fn number<T: std::str::FromStr>(field: &str, text: &str) -> Result<T, String> {
     text.trim()
         .parse()
         .map_err(|_| format!("{field} {:?}: not a number", text.trim()))
+}
+
+/// The values the page offers as suggestions for its text fields, from `GET /api/sources`. A
+/// field still takes any text: the box may see a source the listing missed, or none yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Picks {
+    pub ndi: Vec<String>,
+    pub pcms: Vec<String>,
+    /// `auto`, then each card.
+    pub cards: Vec<String>,
+    /// `auto`, then the connectors of the chosen card (of every card while it is `auto`).
+    pub connectors: Vec<String>,
+    /// `auto`, then the modes of the chosen connector (of every listed connector while it is
+    /// `auto`), each once.
+    pub modes: Vec<String>,
+}
+
+/// The suggestions for a form whose card and connector fields read `card` and `connector`.
+pub fn picks(sources: &Sources, card: &str, connector: &str) -> Picks {
+    let (card, connector) = (card.trim(), connector.trim());
+    let cards = sources
+        .cards
+        .iter()
+        .filter(|c| card == "auto" || card.is_empty() || c.path == card);
+    let mut connectors = vec!["auto".to_string()];
+    let mut modes = vec!["auto".to_string()];
+    for c in cards {
+        for k in &c.connectors {
+            if !connectors.contains(&k.name) {
+                connectors.push(k.name.clone());
+            }
+            if connector == "auto" || connector.is_empty() || k.name == connector {
+                for m in &k.modes {
+                    if !modes.contains(m) {
+                        modes.push(m.clone());
+                    }
+                }
+            }
+        }
+    }
+    Picks {
+        ndi: sources.ndi.iter().map(|s| s.name.clone()).collect(),
+        pcms: sources.pcms.clone(),
+        cards: std::iter::once("auto".to_string())
+            .chain(sources.cards.iter().map(|c| c.path.clone()))
+            .collect(),
+        connectors,
+        modes,
+    }
+}
+
+/// What a save's reply means for the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Saved {
+    /// Applied; the reply's ETag is the new revision.
+    Applied,
+    /// Another editor (dcontroller) changed the config since the page read it (412): the page
+    /// reloads the saved config and says so; the user makes the change again.
+    Stale(String),
+    /// Refused (the service's error line).
+    Refused(String),
+}
+
+/// A save's reply, from its HTTP status and body.
+pub fn saved(status: u16, body: &str) -> Saved {
+    if (200..300).contains(&status) {
+        return Saved::Applied;
+    }
+    let error = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("HTTP {status}: {body}"));
+    if status == 412 {
+        Saved::Stale(format!(
+            "Not saved: the config was changed elsewhere (dcontroller?) since this page read it. \
+             The form now shows the saved config; make the change again. ({error})"
+        ))
+    } else {
+        Saved::Refused(error)
+    }
 }
 
 /// One health figure as the page shows it: `-` while nothing is measured.
@@ -169,6 +249,87 @@ mod tests {
             let err = f.to_config(&base).unwrap_err();
             assert!(err.starts_with(field), "{field}: {err}");
         }
+    }
+
+    fn sources() -> Sources {
+        use crate::{CardInfo, ConnectorInfo, NdiSource};
+        let k = |name: &str, modes: &[&str]| ConnectorInfo {
+            name: name.into(),
+            connected: true,
+            modes: modes.iter().map(|m| m.to_string()).collect(),
+        };
+        Sources {
+            ndi: vec![NdiSource {
+                name: "STRIH-SNV (program)".into(),
+                address: None,
+            }],
+            pcms: vec!["default".into(), "hdmi:CARD=PCH,DEV=0".into()],
+            cards: vec![
+                CardInfo {
+                    path: "/dev/dri/card0".into(),
+                    connectors: vec![
+                        k("HDMI-A-1", &["1920x1080@50", "1280x720@50"]),
+                        k("DP-1", &["1920x1080@50", "3840x2160@30"]),
+                    ],
+                },
+                CardInfo {
+                    path: "/dev/dri/card1".into(),
+                    connectors: vec![k("HDMI-A-2", &["1024x768@60"])],
+                },
+            ],
+            errors: vec![],
+        }
+    }
+
+    #[test]
+    fn picks_follow_the_chosen_card_and_connector() {
+        let s = sources();
+        let all = picks(&s, "auto", "auto");
+        assert_eq!(all.ndi, ["STRIH-SNV (program)"]);
+        assert_eq!(all.pcms, ["default", "hdmi:CARD=PCH,DEV=0"]);
+        assert_eq!(all.cards, ["auto", "/dev/dri/card0", "/dev/dri/card1"]);
+        assert_eq!(all.connectors, ["auto", "HDMI-A-1", "DP-1", "HDMI-A-2"]);
+        assert_eq!(
+            all.modes,
+            [
+                "auto",
+                "1920x1080@50",
+                "1280x720@50",
+                "3840x2160@30",
+                "1024x768@60"
+            ]
+        );
+        let card0 = picks(&s, " /dev/dri/card0 ", "");
+        assert_eq!(card0.connectors, ["auto", "HDMI-A-1", "DP-1"]);
+        assert_eq!(card0.modes.len(), 4);
+        let dp = picks(&s, "/dev/dri/card0", " DP-1 ");
+        assert_eq!(dp.modes, ["auto", "1920x1080@50", "3840x2160@30"]);
+        let none = picks(&s, "/dev/dri/card9", "auto");
+        assert_eq!(
+            (none.connectors, none.modes),
+            (vec!["auto".to_string()], vec!["auto".to_string()])
+        );
+        assert_eq!(picks(&Sources::default(), "auto", "auto").cards, ["auto"]);
+    }
+
+    #[test]
+    fn a_save_reply_is_applied_stale_or_refused() {
+        assert_eq!(saved(200, "{}"), Saved::Applied);
+        assert_eq!(saved(204, ""), Saved::Applied);
+        let Saved::Stale(m) = saved(412, r#"{"error":"config changed since it was read"}"#) else {
+            panic!("412 is stale")
+        };
+        assert!(
+            m.contains("changed elsewhere") && m.contains("config changed since it was read"),
+            "{m}"
+        );
+        assert_eq!(
+            saved(400, r#"{"error":"audio.gain_db 41: above 40"}"#),
+            Saved::Refused("audio.gain_db 41: above 40".into())
+        );
+        assert_eq!(saved(500, "boom"), Saved::Refused("HTTP 500: boom".into()));
+        assert_eq!(saved(300, "x"), Saved::Refused("HTTP 300: x".into()));
+        assert_eq!(saved(199, "x"), Saved::Refused("HTTP 199: x".into()));
     }
 
     #[test]

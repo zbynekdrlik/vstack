@@ -1,6 +1,7 @@
 ---
 paths:
   - "display/vdisplay/**"
+  - "display/vdisplay-ui/**"
 ---
 
 # vdisplay, the program display service (vstack#51)
@@ -16,3 +17,4 @@ paths:
 - **Tests:** the decisions are in tested, device-free code (`pick_connector`, `pick_mode`, `draw`, `Queue`, `AudioPath`, `config::load`, `sources_from`, `card_nodes`); the device plumbing is excluded from mutants by function in `.cargo/mutants.toml`. This account cannot open `/dev/dri/card0`: the KMS and ALSA paths are verified on a cambox, only with camera-box's agreement.
 - **The release binary is built on `ubuntu-24.04`** (the boxes' noble, glibc 2.39) and CI refuses one that needs a newer glibc: v0.1.30's, built on `ubuntu-latest`, needed glibc 2.43 and started on no box (and not on dev1).
 - CI needs `libasound2-dev` in every job that builds the workspace (cpal's ALSA backend).
+- **The box's own settings page** (`display/vdisplay-ui`, Leptos CSR by Trunk, embedded with `--features ui`; owner 7.12.2026: the fallback when dcontroller has a problem, so a full form, released). Its logic is `vdisplay_config::form` (pure, unit-tested): `picks` (the `/api/sources` values as `<datalist>` suggestions, any text still goes) and `saved` (2xx applied / 412 stale / refused). It saves with `If-Match` = the ETag it read; a 412 reloads the form and says the config changed elsewhere, never overwrites dcontroller's change. Playwright E2E (`display/vdisplay-ui/e2e`, CI job `page-e2e`) drives the real binary. Locally: `trunk build --release --locked` in `display/vdisplay-ui`, `cargo build -p vdisplay --features ui`, then `PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright npx playwright test` in `e2e/`; `playwright install` is hook-blocked on this account, so `@playwright/test` is pinned to the version whose Chromium revision `/opt/ms-playwright` has (1.64.1 = 1248). A test that needs a fixed health pins an NDI name no network has (dev1 sees real sources, CI none); the page shows `Saving…` on submit so a test waits for the second save's own reply. One save at a time (a second would carry the old ETag: a false 412). A closed status socket clears the health to `-` and reconnects after `RECONNECT` (never a stale `ok` after a service restart); the E2E closes it through `page.routeWebSocket`. **A version bump also moves the page's own workspace:** `display/vdisplay-ui/Cargo.toml` and its `Cargo.lock` (`cargo update -p vdisplay-ui -p vdisplay-config --offline` in `display/vdisplay-ui`); the `version-rules` job refuses a lock left behind (the page builds `--locked`).

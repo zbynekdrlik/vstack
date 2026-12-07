@@ -15,8 +15,8 @@ path = "src/main.rs"
 
 [features]
 # The web page (display/vdisplay-ui), built by Trunk into its dist/ first, embedded in the binary.
-# Off by default: the service's tests need no WASM build. Not in the release yet: the page's scope
-# waits for the owner (vstack#51).
+# Off by default: the service's tests need no WASM build. The release builds it in: the box's own
+# settings page, the fallback when dcontroller has a problem (owner 7.12.2026, vstack#51).
 ui = ["dep:rust-embed"]
 
 [dependencies]
