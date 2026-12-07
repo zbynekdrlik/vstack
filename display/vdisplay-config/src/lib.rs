@@ -3,6 +3,8 @@
 //! camera-box #1574 designed for its display service (version, video, audio, output), with the
 //! fbdev device replaced by a KMS card. Read at start, replaced live over `PUT /api/config`.
 
+pub mod form;
+
 use serde::{Deserialize, Serialize};
 
 /// The config format this build reads.
