@@ -96,6 +96,58 @@ jobs:
       - name: Run doctests
         run: cargo test --locked --workspace --all-features --doc
 
+  page-e2e:
+    name: The vdisplay page in a real browser (Playwright)
+    # vstack#51 (owner 7.12.2026): the box's own settings page, the fallback when dcontroller has a
+    # problem. Trunk builds it, the service embeds it (`ui`), Playwright drives it in Chromium:
+    # edit and save, a refused value, a change made elsewhere meanwhile (412), zero console lines.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm libasound2-dev
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: trunk@0.22.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: page-e2e
+          workspaces: |
+            . -> target
+            display/vdisplay-ui -> target
+      # The page is its own workspace, so the workspace lint never compiles it.
+      - name: Lint the page (rustfmt, clippy on wasm32)
+        working-directory: display/vdisplay-ui
+        run: |
+          cargo fmt -- --check
+          cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
+      - name: Build the page (Trunk)
+        working-directory: display/vdisplay-ui
+        run: trunk build --release --locked
+      - name: Build the service with the page
+        run: cargo build --locked -p vdisplay --features ui
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: display/vdisplay-ui/e2e/package-lock.json
+      - name: Install Playwright and Chromium
+        working-directory: display/vdisplay-ui/e2e
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Run the page tests
+        working-directory: display/vdisplay-ui/e2e
+        run: npx playwright test
+
   coverage:
     name: Code Coverage
     runs-on: ubuntu-latest
@@ -209,6 +261,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: scripts/test-release-version.sh
+      # The page is its own workspace (display/vdisplay-ui) with its own lock: a bump must move both,
+      # or the page's `trunk build --locked` fails in page-e2e and the release.
+      - name: The page's manifest and lock carry the workspace version
+        run: |
+          set -euo pipefail
+          ver="$(scripts/release-version.sh read Cargo.toml)"
+          ui="$(sed -n 's/^version = "\(.*\)"$/\1/p' display/vdisplay-ui/Cargo.toml | head -1)"
+          bad=0
+          [ "$ui" = "$ver" ] || { echo "::error::display/vdisplay-ui/Cargo.toml is ${ui}, the workspace ${ver}"; bad=1; }
+          for crate in vdisplay-ui vdisplay-config; do
+            got="$(awk -v n="$crate" '$0 == "name = \"" n "\"" { getline; gsub(/version = |"/, ""); print }' display/vdisplay-ui/Cargo.lock)"
+            [ "$got" = "$ver" ] || { echo "::error::display/vdisplay-ui/Cargo.lock has ${crate} ${got:-<none>}, the workspace ${ver}: run cargo update -p vdisplay-ui -p vdisplay-config --offline in display/vdisplay-ui"; bad=1; }
+          done
+          exit "$bad"
 
   version-check:
     name: Version is above main (dev only)
@@ -236,7 +302,7 @@ jobs:
     # Apps pin vstack by this tag. Idempotent on a re-run; a tag never moves to another commit.
     # A main commit whose version already has a tag on another commit fails red on purpose: the
     # dev version-check should have caught the missing bump.
-    needs: [lint, test, coverage, mutants, fresh-deps, version-rules]
+    needs: [lint, test, page-e2e, coverage, mutants, fresh-deps, version-rules]
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -295,12 +361,30 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-unknown-unknown
       - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y nasm libasound2-dev
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: trunk@0.22.1
+      # The box's own settings page (owner 7.12.2026), embedded in the binary.
+      - name: Build the page (Trunk)
+        working-directory: display/vdisplay-ui
+        run: trunk build --release --locked
       - name: Build
-        run: cargo build --locked --release -p vdisplay
+        run: cargo build --locked --release -p vdisplay --features ui
+      - name: The binary serves its page
+        run: |
+          set -euo pipefail
+          target/release/vdisplay --listen 127.0.0.1:18790 --config "$RUNNER_TEMP/vdisplay.json" &
+          pid=$!
+          for _ in $(seq 1 50); do curl -sf http://127.0.0.1:18790/api/status >/dev/null && break; sleep 0.2; done
+          page="$(curl -sf http://127.0.0.1:18790/)"
+          kill "$pid"
+          echo "$page" | grep -q '<title>vdisplay</title>' || { echo "::error::the release binary serves no page"; exit 1; }
+          echo "$page" | grep -q '\.wasm' || { echo "::error::the page names no wasm"; exit 1; }
       - name: The binary runs on glibc 2.39 (the boxes' noble)
         run: |
           set -euo pipefail

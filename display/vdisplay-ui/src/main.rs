@@ -1,5 +1,6 @@
-//! vdisplay's page (vstack#51): the version and source state, the live health counters, and the
-//! config form. All logic is vdisplay-config's (`form`), tested there; this file only binds it to
+//! vdisplay's page (vstack#51): the version, health and problems, the live counters, and the
+//! config form: the box's own settings page, the fallback when dcontroller has a problem (owner
+//! 7.12.2026). It saves with If-Match, so a change dcontroller made meanwhile is never overwritten. All logic is vdisplay-config's (`form`), tested there; this file only binds it to
 //! the page and the service's API.
 
 use futures::StreamExt;
@@ -7,8 +8,11 @@ use gloo_net::http::Request;
 use gloo_net::websocket::{futures::WebSocket, Message};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use vdisplay_config::form::{rate, Form};
-use vdisplay_config::{Config, Status};
+use vdisplay_config::form::{picks, rate, saved, Form, Saved};
+use vdisplay_config::{Config, Health, Sources, Status};
+
+/// How long the page waits before it connects to the status again.
+const RECONNECT: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn main() {
     console_error_panic_hook::set_once();
@@ -33,34 +37,63 @@ fn App() -> impl IntoView {
     let form = RwSignal::new(Form::default());
     let message = RwSignal::new(String::new());
     let failed = RwSignal::new(false);
+    // the revision the form was read at (the config's ETag), sent back as If-Match
+    let etag = RwSignal::new(None::<String>);
+    let sources = RwSignal::new(Sources::default());
+    let sources_read = RwSignal::new(false);
+    // one save at a time: a second one would carry the first one's old revision (a false 412)
+    let saving = RwSignal::new(false);
 
-    // the saved config fills the form once
-    spawn_local(async move {
-        match Request::get("/api/config").send().await {
-            Ok(r) => match r.json::<Config>().await {
-                Ok(c) => {
-                    form.set(Form::from_config(&c));
-                    base.set(c);
+    // the saved config fills the form (at the start, and after another editor's change)
+    let load = move || {
+        spawn_local(async move {
+            match Request::get("/api/config").send().await {
+                Ok(r) => {
+                    let tag = r.headers().get("etag");
+                    match r.json::<Config>().await {
+                        Ok(c) => {
+                            form.set(Form::from_config(&c));
+                            base.set(c);
+                            etag.set(tag);
+                        }
+                        Err(e) => message.set(format!("reading the config: {e}")),
+                    }
                 }
                 Err(e) => message.set(format!("reading the config: {e}")),
-            },
-            Err(e) => message.set(format!("reading the config: {e}")),
-        }
-    });
-    // the live status, once a second
-    spawn_local(async move {
-        let Ok(mut ws) = WebSocket::open(&ws_url()) else {
-            return;
-        };
-        while let Some(Ok(Message::Text(text))) = ws.next().await {
-            if let Ok(s) = serde_json::from_str::<Status>(&text) {
-                status.set(Some(s));
             }
+        })
+    };
+    load();
+    // what the box can show and play from, as suggestions for the fields
+    spawn_local(async move {
+        if let Ok(r) = Request::get("/api/sources").send().await {
+            if let Ok(s) = r.json::<Sources>().await {
+                sources.set(s);
+            }
+        }
+        sources_read.set(true);
+    });
+    // the live status, once a second. A closed socket (the service restarted) clears it, so the
+    // page never shows a stale verdict, and the page connects again.
+    spawn_local(async move {
+        loop {
+            if let Ok(mut ws) = WebSocket::open(&ws_url()) {
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    if let Ok(s) = serde_json::from_str::<Status>(&text) {
+                        status.set(Some(s));
+                    }
+                }
+            }
+            status.set(None);
+            gloo_timers::future::sleep(RECONNECT).await;
         }
     });
 
     let save = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
+        if saving.get_untracked() {
+            return;
+        }
         let cfg = match form.get_untracked().to_config(&base.get_untracked()) {
             Ok(c) => c,
             Err(e) => {
@@ -69,35 +102,47 @@ fn App() -> impl IntoView {
                 return;
             }
         };
+        failed.set(false);
+        message.set("Saving…".into());
+        saving.set(true);
         spawn_local(async move {
             let body = serde_json::to_string(&cfg).expect("a config serializes");
-            let sent = Request::put("/api/config")
-                .header("content-type", "application/json")
-                .body(body);
-            let reply = match sent {
+            let mut req = Request::put("/api/config").header("content-type", "application/json");
+            if let Some(tag) = etag.get_untracked() {
+                req = req.header("if-match", &tag);
+            }
+            let reply = match req.body(body) {
                 Ok(req) => req.send().await,
                 Err(e) => Err(e),
             };
             match reply {
-                Ok(r) if r.ok() => {
-                    base.set(cfg);
-                    failed.set(false);
-                    message.set("Saved and applied.".into());
-                }
                 Ok(r) => {
+                    let (code, tag) = (r.status(), r.headers().get("etag"));
                     let text = r.text().await.unwrap_or_default();
-                    let error = serde_json::from_str::<serde_json::Value>(&text)
-                        .ok()
-                        .and_then(|v| v["error"].as_str().map(str::to_string))
-                        .unwrap_or(text);
-                    failed.set(true);
-                    message.set(error);
+                    match saved(code, &text) {
+                        Saved::Applied => {
+                            base.set(cfg);
+                            etag.set(tag);
+                            failed.set(false);
+                            message.set("Saved and applied.".into());
+                        }
+                        Saved::Stale(m) => {
+                            failed.set(true);
+                            message.set(m);
+                            load();
+                        }
+                        Saved::Refused(m) => {
+                            failed.set(true);
+                            message.set(m);
+                        }
+                    }
                 }
                 Err(e) => {
                     failed.set(true);
                     message.set(format!("not saved: {e}"));
                 }
             }
+            saving.set(false);
         });
     };
 
@@ -114,6 +159,31 @@ fn App() -> impl IntoView {
                     prop:value=move || form.with(get)
                     on:input=move |ev| form.update(|f| set(f, event_target_value(&ev)))
                 />
+            </label>
+        }
+    };
+    // the suggestions for the form as it reads now
+    let offered =
+        Memo::new(move |_| form.with(|f| sources.with(|s| picks(s, &f.card, &f.connector))));
+    // a text field with the box's own values offered as suggestions (any text still goes)
+    let picked = move |label: &'static str,
+                       name: &'static str,
+                       get: fn(&Form) -> String,
+                       set: fn(&mut Form, String),
+                       options: fn(&vdisplay_config::form::Picks) -> Vec<String>| {
+        let list = format!("{name}-options");
+        view! {
+            <label>
+                <span class="muted">{label}</span>
+                <input
+                    name=name
+                    list=list.clone()
+                    prop:value=move || form.with(get)
+                    on:input=move |ev| form.update(|f| set(f, event_target_value(&ev)))
+                />
+                <datalist id=list>
+                    {move || offered.with(options).into_iter().map(|v| view! { <option value=v></option> }).collect_view()}
+                </datalist>
             </label>
         }
     };
@@ -145,7 +215,30 @@ fn App() -> impl IntoView {
             <section class="bad">"The config file was refused: " {e}</section>
         })}
         <section>
-            <h2>"Health"</h2>
+            <h2>
+                "Health "
+                <span id="health" class=move || status.with(|s| match s.as_ref().map(|s| s.health) {
+                    Some(Health::Ok) => "ok",
+                    Some(Health::Bad) => "bad",
+                    Some(Health::Warn) => "warn",
+                    None => "muted",
+                })>
+                    {move || status.with(|s| match s.as_ref().map(|s| s.health) {
+                        Some(Health::Ok) => "ok",
+                        Some(Health::Warn) => "warn",
+                        Some(Health::Bad) => "bad",
+                        None => "-",
+                    })}
+                </span>
+            </h2>
+            <ul id="problems">
+                {move || status.with(|s| s.as_ref().map(|s| s.problems.clone()).unwrap_or_default())
+                    .into_iter().map(|p| view! { <li>{p}</li> }).collect_view()}
+            </ul>
+            <p class="muted" id="source">
+                {move || status.with(|s| s.as_ref().and_then(|s| s.ndi_source_name.clone()))
+                    .map(|n| format!("Source: {n}")).unwrap_or_default()}
+            </p>
             <div class="grid">
                 {figure("Presented fps", |s| rate(s.rates.video_presented_fps))}
                 {figure("Received fps", |s| rate(s.rates.video_received_fps))}
@@ -158,8 +251,8 @@ fn App() -> impl IntoView {
         </section>
         <section>
             <h2>"Config"</h2>
-            <form on:submit=save>
-                {field("NDI source (blank = fleet default)", "ndi_source", |f| f.ndi_source.clone(), |f, v| f.ndi_source = v)}
+            <form on:submit=save data-sources=move || if sources_read.get() { "read" } else { "reading" }>
+                {picked("NDI source (blank = fleet default)", "ndi_source", |f| f.ndi_source.clone(), |f, v| f.ndi_source = v, |p| p.ndi.clone())}
                 <label>
                     <span class="muted">"Sound source"</span>
                     <select
@@ -171,14 +264,14 @@ fn App() -> impl IntoView {
                         <option value="off">"Off"</option>
                     </select>
                 </label>
-                {field("ALSA device", "pcm", |f| f.pcm.clone(), |f, v| f.pcm = v)}
+                {picked("ALSA device", "pcm", |f| f.pcm.clone(), |f, v| f.pcm = v, |p| p.pcms.clone())}
                 {field("Sound latency ms", "latency_ms", |f| f.latency_ms.clone(), |f, v| f.latency_ms = v)}
                 {field("Gain dB", "gain_db", |f| f.gain_db.clone(), |f, v| f.gain_db = v)}
                 {field("Limiter ceiling dBFS (blank = off)", "limiter_ceiling_dbfs", |f| f.limiter_ceiling_dbfs.clone(), |f, v| f.limiter_ceiling_dbfs = v)}
-                {field("DRM card", "card", |f| f.card.clone(), |f, v| f.card = v)}
-                {field("Connector", "connector", |f| f.connector.clone(), |f, v| f.connector = v)}
-                {field("Mode (auto or WxH@Hz)", "mode", |f| f.mode.clone(), |f, v| f.mode = v)}
-                <button type="submit">"Save"</button>
+                {picked("DRM card", "card", |f| f.card.clone(), |f, v| f.card = v, |p| p.cards.clone())}
+                {picked("Connector", "connector", |f| f.connector.clone(), |f, v| f.connector = v, |p| p.connectors.clone())}
+                {picked("Mode (auto or WxH@Hz)", "mode", |f| f.mode.clone(), |f, v| f.mode = v, |p| p.modes.clone())}
+                <button type="submit" prop:disabled=move || saving.get()>"Save"</button>
                 <div id="message" class="message" class:bad=move || failed.get() class:ok=move || !failed.get()>
                     {move || message.get()}
                 </div>
