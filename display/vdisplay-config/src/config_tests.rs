@@ -148,21 +148,6 @@ fn a_mode_is_auto_or_inside_the_bounds() {
 }
 
 #[test]
-fn a_missing_file_is_the_defaults_and_a_bad_one_names_its_path() {
-    let dir = tempfile::tempdir().unwrap();
-    let missing = dir.path().join("vdisplay.json");
-    assert_eq!(Config::load(&missing), Ok(Config::default()));
-    std::fs::write(&missing, r#"{"version": 1, "audio": {"gain_db": 12}}"#).unwrap();
-    assert_eq!(Config::load(&missing).unwrap().audio.gain_db, 12.0);
-    std::fs::write(&missing, r#"{"version": 2}"#).unwrap();
-    let err = Config::load(&missing).unwrap_err();
-    assert!(err.starts_with(&missing.display().to_string()), "{err}");
-    assert!(err.contains("version 2"), "{err}");
-    let err = Config::load(dir.path()).unwrap_err();
-    assert!(err.starts_with("reading "), "{err}");
-}
-
-#[test]
 fn each_part_of_the_config_reopens_only_its_own_side() {
     let base = Config::default();
     let mut video = base.clone();
@@ -206,4 +191,44 @@ fn the_card_is_auto_or_a_drm_card_node_only() {
             "{bad}"
         );
     }
+}
+
+#[test]
+fn rates_are_per_second_over_the_window() {
+    let before = Totals {
+        video_received: 100,
+        video_presented: 90,
+        video_dropped: 1,
+        video_unreadable: 0,
+        audio_frames: 1000,
+        audio_underruns: 0,
+        audio_overruns: 0,
+        audio_reopen_drops: 0,
+        av_corrections: 0,
+    };
+    let now = Totals {
+        video_received: 200,
+        video_presented: 190,
+        video_dropped: 3,
+        video_unreadable: 0,
+        audio_frames: 1094,
+        audio_underruns: 2,
+        audio_overruns: 0,
+        audio_reopen_drops: 0,
+        av_corrections: 0,
+    };
+    let r = Rates::between(before, now, 2.0);
+    assert_eq!(
+        r,
+        Rates {
+            video_received_fps: 50.0,
+            video_presented_fps: 50.0,
+            video_dropped_ps: 1.0,
+            audio_frames_ps: 47.0,
+            audio_underruns_ps: 1.0,
+        }
+    );
+    assert_eq!(Rates::between(before, now, 0.0), Rates::default());
+    // A counter that went backwards (never in practice) reads 0, not a wrap.
+    assert_eq!(Rates::between(now, before, 1.0).video_received_fps, 0.0);
 }

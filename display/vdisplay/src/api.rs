@@ -2,8 +2,8 @@
 //! (validated, saved, applied live through a watch channel), and `/api/ws`, the status once a
 //! second for a live view. dcontroller picks sources through it.
 
-use crate::config::Config;
-use crate::counters::{Counters, Rates, Totals};
+use crate::config::{Config, Status};
+use crate::counters::{Counters, Rates};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -36,25 +36,12 @@ pub struct AppState {
     pub running: Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct Status {
-    pub app: &'static str,
-    pub version: &'static str,
-    pub config: Config,
-    pub config_error: Option<String>,
-    pub ndi_connected: bool,
-    pub totals: Totals,
-    pub rates: Rates,
-    pub av_offset_ms: f64,
-    pub limiter_reduction_db: f64,
-}
-
 impl AppState {
     pub fn status(&self) -> Status {
         let c = &self.counters;
         Status {
-            app: "vdisplay",
-            version: env!("CARGO_PKG_VERSION"),
+            app: "vdisplay".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
             config: self.config.borrow().clone(),
             config_error: self
                 .config_error

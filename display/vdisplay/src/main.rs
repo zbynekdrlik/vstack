@@ -36,7 +36,7 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     // A refused file does not stop the service: it runs on the defaults, the status names the
     // error and a valid PUT replaces it (a crash loop would leave nothing to PUT to).
-    let (config, config_error) = match Config::load(&args.config) {
+    let (config, config_error) = match vdisplay::config::load(&args.config) {
         Ok(c) => (c, None),
         Err(e) => {
             tracing::error!("{e}; running on the defaults until a valid config is PUT");

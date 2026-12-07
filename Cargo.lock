@@ -1865,6 +1865,15 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "vdisplay-config",
+]
+
+[[package]]
+name = "vdisplay-config"
+version = "0.1.32"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

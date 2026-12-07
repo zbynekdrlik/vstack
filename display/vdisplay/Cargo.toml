@@ -23,6 +23,7 @@ drm = "0.15.0"
 drm-ffi = "0.9.1"
 libc = "0.2"
 av-ndi = { path = "../../av/ndi" }
+vdisplay-config = { path = "../vdisplay-config" }
 clap = { version = "4", features = ["derive"] }
 # The config file is JSON, the shape camera-box #1574 designed (its DisplayServiceConfig).
 # The house service stack (airuleset house-stack, reviewed 21.11.2026: axum 0.8.9, tokio 1.54).
