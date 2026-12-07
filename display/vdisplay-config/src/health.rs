@@ -68,7 +68,8 @@ impl WindowRing {
             self.source = source.map(str::to_string);
         }
         self.readings.push_back((at_s, totals, av_offset_us));
-        while self.readings.len() > HEALTH_WINDOW_READINGS + 1 {
+        // one reading in, at most one out: an `if`, never a loop a mutant could make endless
+        if self.readings.len() > HEALTH_WINDOW_READINGS + 1 {
             self.readings.pop_front();
         }
         if self.readings.len() < HEALTH_WINDOW_READINGS + 1 {
