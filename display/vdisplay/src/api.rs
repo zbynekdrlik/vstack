@@ -78,6 +78,12 @@ impl AppState {
         let c = &self.counters;
         // one read: connected and the source's name always agree
         let source = c.source();
+        // one reading: the rates and the window are of the same tick (run_rates' lock order)
+        let (rates, window) = {
+            let r = self.rates.lock().unwrap_or_else(|e| e.into_inner());
+            let w = self.window.lock().unwrap_or_else(|e| e.into_inner());
+            (*r, *w)
+        };
         let mut s = Status {
             app: "vdisplay".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -93,7 +99,7 @@ impl AppState {
             ndi_connected: source.is_some(),
             ndi_source_name: source,
             totals: c.totals(),
-            rates: *self.rates.lock().unwrap_or_else(|e| e.into_inner()),
+            rates,
             av_offset_ms: c.av_offset_us.load(Ordering::Relaxed) as f64 / 1000.0,
             limiter_reduction_db: c.limiter_reduction_mdb.load(Ordering::Relaxed) as f64 / 1000.0,
             listing_busy_s: self
@@ -101,7 +107,7 @@ impl AppState {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .map(|t| t.elapsed().as_secs_f64()),
-            window: *self.window.lock().unwrap_or_else(|e| e.into_inner()),
+            window,
         };
         (s.health, s.problems) = crate::config::judge(&s);
         s
@@ -437,18 +443,27 @@ pub async fn run_rates(
     let mut before = (start, counters.totals());
     let mut ring = crate::config::WindowRing::default();
     let av = || counters.av_offset_us.load(Ordering::Relaxed);
-    ring.push(0.0, before.1, av());
+    ring.push(0.0, before.1, av(), counters.source().as_deref());
     loop {
         tick.tick().await;
         let now = (Instant::now(), counters.totals());
-        let w = ring.push(now.0.duration_since(start).as_secs_f64(), now.1, av());
-        *window.lock().unwrap_or_else(|e| e.into_inner()) = w;
+        let source = counters.source();
+        let w = ring.push(
+            now.0.duration_since(start).as_secs_f64(),
+            now.1,
+            av(),
+            source.as_deref(),
+        );
         let r = Rates::between(
             before.1,
             now.1,
             now.0.duration_since(before.0).as_secs_f64(),
         );
-        *rates.lock().unwrap_or_else(|e| e.into_inner()) = r;
+        // both under the rates lock (taken first, as status() does): a status never pairs one
+        // reading's rates with the next one's window
+        let mut rates = rates.lock().unwrap_or_else(|e| e.into_inner());
+        *rates = r;
+        *window.lock().unwrap_or_else(|e| e.into_inner()) = w;
         before = now;
     }
 }

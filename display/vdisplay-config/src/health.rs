@@ -38,21 +38,35 @@ pub struct HealthWindow {
     pub secs: f64,
     /// The rates over the whole window.
     pub rates: Rates,
-    /// The A/V offset that held through the window: of the readings, the one nearest 0 (ms), so
-    /// one sample taken mid-alignment never reads as out of sync.
+    /// The A/V offset that held through the window (ms): the readings' median by size, so one
+    /// or two samples taken mid-alignment never read as out of sync, and an offset swinging
+    /// across zero is judged by how far it swings, not by its one pass through 0.
     pub av_offset_ms: f64,
 }
 
-/// The last readings (s since any fixed start, totals, A/V offset µs), oldest first.
+/// The last readings (s since any fixed start, totals, A/V offset µs), oldest first, all of
+/// one NDI source.
 #[derive(Debug, Clone, Default)]
 pub struct WindowRing {
     readings: VecDeque<(f64, Totals, i64)>,
+    source: Option<String>,
 }
 
 impl WindowRing {
     /// Take a reading; the window once it spans [`HEALTH_WINDOW_READINGS`] periods (`None`
     /// before: a service just started has no verdict on its rates yet).
-    pub fn push(&mut self, at_s: f64, totals: Totals, av_offset_us: i64) -> Option<HealthWindow> {
+    /// A new source starts a new window: the old one's drops never judge it.
+    pub fn push(
+        &mut self,
+        at_s: f64,
+        totals: Totals,
+        av_offset_us: i64,
+        source: Option<&str>,
+    ) -> Option<HealthWindow> {
+        if self.source.as_deref() != source {
+            self.readings.clear();
+            self.source = source.map(str::to_string);
+        }
         self.readings.push_back((at_s, totals, av_offset_us));
         while self.readings.len() > HEALTH_WINDOW_READINGS + 1 {
             self.readings.pop_front();
@@ -62,11 +76,9 @@ impl WindowRing {
         }
         let (first, last) = (self.readings.front()?, self.readings.back()?);
         let secs = last.0 - first.0;
-        let held = self
-            .readings
-            .iter()
-            .map(|r| r.2)
-            .min_by_key(|o| o.unsigned_abs())?;
+        let mut offsets: Vec<i64> = self.readings.iter().map(|r| r.2).collect();
+        offsets.sort_by_key(|o| o.unsigned_abs());
+        let held = offsets[offsets.len() / 2];
         Some(HealthWindow {
             secs,
             rates: Rates::between(first.1, last.1, secs),
@@ -370,34 +382,66 @@ mod tests {
     #[test]
     fn the_window_spans_five_readings_and_slides() {
         let mut ring = WindowRing::default();
+        let a = Some("A");
         for i in 0..HEALTH_WINDOW_READINGS {
             assert_eq!(
-                ring.push(i as f64, totals(50 * i as u64, 0), 0),
+                ring.push(i as f64, totals(50 * i as u64, 0), 0, a),
                 None,
                 "{i}"
             );
         }
-        let got = ring.push(5.0, totals(250, 1), 0).unwrap();
+        let got = ring.push(5.0, totals(250, 1), 0, a).unwrap();
         assert_eq!(got.secs, 5.0);
         assert_eq!(got.rates.video_presented_fps, 50.0);
         assert_eq!(got.rates.audio_underruns_ps, 0.2);
         // the oldest reading leaves: the window is the last five seconds
-        let got = ring.push(6.0, totals(250, 1), 0).unwrap();
+        let got = ring.push(6.0, totals(250, 1), 0, a).unwrap();
         assert_eq!((got.secs, got.rates.video_presented_fps), (5.0, 40.0));
     }
 
-    #[test]
-    fn the_window_offset_is_the_one_that_held() {
+    fn window_of(offsets: &[i64]) -> f64 {
         let mut ring = WindowRing::default();
-        let offsets = [60_000, -50_000, 70_000, 48_000, -46_000, 90_000];
         let mut last = None;
         for (i, o) in offsets.iter().enumerate() {
-            last = ring.push(i as f64, totals(0, 0), *o);
+            last = ring.push(i as f64, totals(0, 0), *o, Some("A"));
         }
-        // nearest 0 of the six: -46 ms, held through the window
-        assert_eq!(last.unwrap().av_offset_ms, -46.0);
-        // one sample in step: the offset did not hold
-        let got = ring.push(6.0, totals(0, 0), 1_000).unwrap();
-        assert_eq!(got.av_offset_ms, 1.0);
+        last.unwrap().av_offset_ms
+    }
+
+    #[test]
+    fn the_window_offset_is_the_median_by_size() {
+        // one or two samples mid-alignment never count
+        assert_eq!(
+            window_of(&[3_000, 3_000, 3_000, 3_000, 60_000, -90_000]),
+            3.0
+        );
+        // three of six far out: out of sync
+        assert_eq!(
+            window_of(&[60_000, -50_000, 70_000, 48_000, -46_000, 90_000]),
+            60.0
+        );
+        // swinging across zero is judged by the swing, not its pass through 0
+        assert_eq!(
+            window_of(&[-60_000, 5_000, -60_000, 5_000, -60_000, 5_000]),
+            -60.0
+        );
+    }
+
+    #[test]
+    fn a_new_source_starts_a_new_window() {
+        let mut ring = WindowRing::default();
+        for i in 0..=HEALTH_WINDOW_READINGS {
+            ring.push(i as f64, totals(0, 0), 0, Some("A"));
+        }
+        assert!(ring.push(6.0, totals(0, 0), 0, Some("A")).is_some());
+        // the new source's first readings have no window yet: the old one's never judge it
+        assert_eq!(ring.push(7.0, totals(0, 0), 0, Some("B")), None);
+        for i in 8..=11 {
+            assert_eq!(ring.push(i as f64, totals(0, 0), 0, Some("B")), None, "{i}");
+        }
+        let w = ring.push(12.0, totals(250, 0), 0, Some("B")).unwrap();
+        assert_eq!(w.secs, 5.0);
+        // a lost connection (None) is a change too
+        assert_eq!(ring.push(13.0, totals(250, 0), 0, None), None);
     }
 }

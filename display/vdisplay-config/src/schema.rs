@@ -33,7 +33,7 @@ pub fn config_schema() -> Value {
                         "title": "NDI source",
                         "description": "An NDI source's exact name; null = the fleet default source.",
                         "type": ["string", "null"],
-                        "pattern": "\\S",
+                        "pattern": "[^\\s\\u0085]",
                         "default": d.video.ndi_source,
                         "x-options": "ndi",
                         "x-option-value": "name"
@@ -111,7 +111,7 @@ pub fn config_schema() -> Value {
                         "title": "Output",
                         "description": "auto = the first connected one, or a name such as HDMI-A-1 (the card's connectors in /api/sources).",
                         "type": "string",
-                        "pattern": "\\S",
+                        "pattern": "[^\\s\\u0085]",
                         "default": d.output.connector,
                         "x-options-in": "cards[path = output.card].connectors[].name"
                     },
@@ -305,8 +305,8 @@ mod tests {
     #[test]
     fn what_the_patterns_refuse_validate_refuses_too() {
         let s = config_schema();
-        assert_eq!(field(&s, "video.ndi_source")["pattern"], "\\S");
-        assert_eq!(field(&s, "output.connector")["pattern"], "\\S");
+        assert_eq!(field(&s, "video.ndi_source")["pattern"], "[^\\s\\u0085]");
+        assert_eq!(field(&s, "output.connector")["pattern"], "[^\\s\\u0085]");
         assert_eq!(
             field(&s, "output.card")["pattern"],
             "^(auto|/dev/dri/card[0-9]+)$"
@@ -318,6 +318,8 @@ mod tests {
         };
         assert!(refused(&|c| c.video.ndi_source = Some("  ".into())));
         assert!(refused(&|c| c.output.connector = " ".into()));
+        // NEL is no ECMA \\s, but trim() takes it: the pattern names it
+        assert!(refused(&|c| c.video.ndi_source = Some("\u{85}".into())));
         assert!(refused(&|c| c.output.card = "/etc/passwd".into()));
         assert!(!refused(&|c| c.output.card = "/dev/dri/card1".into()));
         // pcm may be empty with the sound off (the schema does not require it)
