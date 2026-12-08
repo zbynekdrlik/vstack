@@ -312,7 +312,12 @@ fn a_permitted_link_probes_runs_8972_and_the_receiver_needs_no_setting() {
             let r = unsafe { cbjxs_send_frame(tx, &pic) };
             assert!(r == 0 || r == 1, "frame {k}: {r}");
             k += r as i64;
-            next_send = Instant::now() + Duration::from_millis(if r == 1 { 70 } else { 5 });
+            // 150 ms apart, not the 1472 test's 70: this thread also decodes, and a test box under
+            // load (8 copies at once, or CI's coverage build) starves it long enough to overflow
+            // the socket buffer (counted in /proc/net/udp drops). On lo a paced 2 x 8972 send is
+            // one skb of ~32 KB truesize for 18 KB, and a jumbo frame carries ~1.4x the parity
+            // bytes, so the same frame takes ~1.8x the buffer of a 1472 one (vstack#58).
+            next_send = Instant::now() + Duration::from_millis(if r == 1 { 150 } else { 5 });
         }
         let mut f = CbjxsFrame::default();
         if unsafe { cbjxs_next_frame(rx, 20, &mut f) } == 1 {
