@@ -25,8 +25,17 @@ pub struct Counters {
     /// The sound's delay (queued + the device's) minus the picture's measured arrival-to-flip
     /// delay (µs, + = the sound is late); 0 while no picture is shown or no device plays.
     pub av_offset_us: AtomicI64,
+    /// The sound's own delay: a frame's arrival to its last sample at the device's output (the
+    /// queue + the device, µs); 0 while no device plays (a playing one always has a delay).
+    pub sound_delay_us: AtomicI64,
+    /// The picture's arrival to its flip (its path + the hold, µs); 0 until a frame is shown.
+    pub picture_delay_us: AtomicI64,
+    /// How long the picture waits for the sound (µs).
+    pub picture_hold_us: AtomicI64,
     /// The limiter's deepest gain reduction over the last window (milli-dB, 0 or negative).
     pub limiter_reduction_mdb: AtomicI64,
+    /// Why the console could not be put in graphics mode (`None` = hidden, or no console).
+    pub console_error: std::sync::Mutex<Option<String>>,
     /// The NDI source connected now (`None` while not connected).
     pub ndi_source_name: std::sync::Mutex<Option<String>>,
 }

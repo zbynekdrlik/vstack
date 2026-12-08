@@ -72,6 +72,25 @@ async fn the_status_carries_the_version_config_and_counters() {
     assert_eq!(v["rates"]["video_presented_fps"], 50.0);
     assert_eq!(v["av_offset_ms"], -1.5);
     assert_eq!(v["limiter_reduction_db"], -3.25);
+    // nothing measured yet: no sound or picture delay, no wait, no console problem
+    assert_eq!(v["sound_delay_ms"], serde_json::Value::Null);
+    assert_eq!(v["picture_delay_ms"], serde_json::Value::Null);
+    assert_eq!(v["picture_hold_ms"], 0.0);
+    assert_eq!(v["console_error"], serde_json::Value::Null);
+    s.counters.sound_delay_us.store(123_500, Ordering::Relaxed);
+    s.counters.picture_delay_us.store(97_250, Ordering::Relaxed);
+    s.counters.picture_hold_us.store(72_500, Ordering::Relaxed);
+    *s.counters.console_error.lock().unwrap() = Some("KDSETMODE: EPERM".into());
+    let (_, v) = call(&s, "GET", "/api/status", "").await;
+    assert_eq!(v["sound_delay_ms"], 123.5);
+    assert_eq!(v["picture_delay_ms"], 97.25);
+    assert_eq!(v["picture_hold_ms"], 72.5);
+    assert_eq!(v["console_error"], "KDSETMODE: EPERM");
+    assert!(v["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p.as_str().unwrap().contains("KDSETMODE: EPERM")));
 }
 
 #[tokio::test]

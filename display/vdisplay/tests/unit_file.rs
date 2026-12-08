@@ -11,6 +11,20 @@ fn values(key: &str) -> Vec<String> {
 }
 
 #[test]
+fn the_unit_starts_after_getty_and_may_reach_the_console() {
+    // getty's TTYReset=yes switches its VT back to text mode when it starts: vdisplay must come
+    // after it, or the console it put in graphics mode shows text again (vstack#51).
+    assert!(values("After").iter().any(|u| u == "getty@tty1.service"));
+    assert!(values("Conflicts").is_empty(), "the tty1 login stays");
+    // /dev/tty0 is opened read-write for KDSETMODE: no private /dev, /dev writable.
+    assert!(values("PrivateDevices").is_empty());
+    assert!(values("ReadWritePaths").iter().any(|p| p == "/dev"));
+    // root (CAP_SYS_TTY_CONFIG for KDSETMODE on a VT it does not own): no User=, no TTYPath
+    // (which would make the VT vdisplay's own and reset it on start)
+    assert!(values("User").is_empty() && values("TTYPath").is_empty());
+}
+
+#[test]
 fn the_unit_lets_the_service_save_its_config() {
     // ProtectSystem=strict makes /etc read-only: PUT /api/config saves to /etc/vstack, so that
     // directory must be listed writable.

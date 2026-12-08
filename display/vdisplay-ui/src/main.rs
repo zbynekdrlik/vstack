@@ -246,6 +246,9 @@ fn App() -> impl IntoView {
                 {figure("Audio frames / s", |s| rate(s.rates.audio_frames_ps))}
                 {figure("Underruns / s", |s| rate(s.rates.audio_underruns_ps))}
                 {figure("A/V offset ms", |s| rate(s.av_offset_ms))}
+                {figure("Sound delay ms", |s| s.sound_delay_ms.map(rate).unwrap_or_else(|| "-".into()))}
+                {figure("Picture delay ms", |s| s.picture_delay_ms.map(rate).unwrap_or_else(|| "-".into()))}
+                {figure("Picture waits ms", |s| rate(s.picture_hold_ms))}
                 {figure("Limiter dB", |s| rate(s.limiter_reduction_db))}
             </div>
         </section>
@@ -262,6 +265,17 @@ fn App() -> impl IntoView {
                     >
                         <option value="ndi">"NDI (the same source)"</option>
                         <option value="off">"Off"</option>
+                    </select>
+                </label>
+                <label>
+                    <span class="muted">"Sound and picture"</span>
+                    <select
+                        name="sync"
+                        prop:value=move || form.with(|f| f.sync.clone())
+                        on:change=move |ev| form.update(|f| f.sync = event_target_value(&ev))
+                    >
+                        <option value="lowest_latency">"Lowest sound latency (never padded)"</option>
+                        <option value="lip_sync">"Lip sync (the sound waits for the picture)"</option>
                     </select>
                 </label>
                 {picked("ALSA device", "pcm", |f| f.pcm.clone(), |f, v| f.pcm = v, |p| p.pcms.clone())}

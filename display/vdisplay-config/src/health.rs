@@ -2,7 +2,7 @@
 //! in `GET /api/status`, so dcontroller never guesses thresholds). Pure: the status in, the
 //! verdict out.
 
-use crate::{AudioSource, Rates, Status, Totals};
+use crate::{AudioSource, AudioSync, Rates, Status, Totals};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -107,6 +107,12 @@ pub fn judge(s: &Status) -> (Health, Vec<String>) {
     } else if let Some(w) = &s.window {
         judge_window(s, w, &mut out);
     }
+    if let Some(e) = &s.console_error {
+        out.push((
+            Health::Warn,
+            format!("console not hidden, its text may show while no picture is out: {e}"),
+        ));
+    }
     if let Some(busy) = s.listing_busy_s.filter(|b| *b >= LISTING_WAIT_S as f64) {
         out.push((
             Health::Warn,
@@ -140,7 +146,12 @@ fn judge_window(s: &Status, w: &HealthWindow, out: &mut Vec<(Health, String)>) {
         if s.config.audio.source == AudioSource::Ndi {
             if r.audio_frames_ps <= 0.0 {
                 out.push((Health::Warn, "the NDI source sends no sound".to_string()));
-            } else if w.av_offset_ms.abs() >= AV_OFFSET_WARN_MS {
+            } else if w.av_offset_ms >= AV_OFFSET_WARN_MS
+                // lowest_latency never pads: an earlier sound than the picture is the chosen
+                // trade (owner 8.12.2026), reported in av_offset_ms, never a problem
+                || (s.config.audio.sync == AudioSync::LipSync
+                    && w.av_offset_ms <= -AV_OFFSET_WARN_MS)
+            {
                 out.push((
                     Health::Warn,
                     format!("sound {:+.0} ms against the picture", w.av_offset_ms),
@@ -174,6 +185,7 @@ mod tests {
             problems: vec![],
             config: Config::default(),
             config_error: None,
+            console_error: None,
             ndi_connected: true,
             ndi_source_name: Some("STRIH-SNV (program)".into()),
             totals: Default::default(),
@@ -185,6 +197,9 @@ mod tests {
                 audio_underruns_ps: 0.0,
             },
             av_offset_ms: 3.0,
+            sound_delay_ms: Some(80.0),
+            picture_delay_ms: Some(77.0),
+            picture_hold_ms: 50.0,
             limiter_reduction_db: 0.0,
             listing_busy_s: None,
             window: Some(HealthWindow {
@@ -278,10 +293,14 @@ mod tests {
     }
 
     #[test]
-    fn an_av_offset_warns_from_45_ms_either_side() {
-        assert_eq!(verdict(|s| w(s).av_offset_ms = 44.9).0, Health::Ok);
-        assert_eq!(verdict(|s| w(s).av_offset_ms = -44.9).0, Health::Ok);
-        let (h, p) = verdict(|s| w(s).av_offset_ms = -45.0);
+    fn an_av_offset_warns_from_45_ms_either_side_with_lip_sync() {
+        let lip = |s: &mut Status, ms: f64| {
+            s.config.audio.sync = AudioSync::LipSync;
+            w(s).av_offset_ms = ms;
+        };
+        assert_eq!(verdict(|s| lip(s, 44.9)).0, Health::Ok);
+        assert_eq!(verdict(|s| lip(s, -44.9)).0, Health::Ok);
+        let (h, p) = verdict(|s| lip(s, -45.0));
         assert_eq!(
             (h, p),
             (
@@ -289,7 +308,30 @@ mod tests {
                 vec!["sound -45 ms against the picture".into()]
             )
         );
-        assert_eq!(verdict(|s| w(s).av_offset_ms = 45.0).0, Health::Warn);
+        assert_eq!(verdict(|s| lip(s, 45.0)).0, Health::Warn);
+    }
+
+    #[test]
+    fn with_the_lowest_latency_only_a_late_sound_warns() {
+        // the default: the sound is never padded, so an earlier one is the choice, not a fault
+        assert_eq!(s_default_sync(), AudioSync::LowestLatency);
+        assert_eq!(
+            verdict(|s| w(s).av_offset_ms = -300.0),
+            (Health::Ok, vec![])
+        );
+        assert_eq!(verdict(|s| w(s).av_offset_ms = 44.9).0, Health::Ok);
+        let (h, p) = verdict(|s| w(s).av_offset_ms = 45.0);
+        assert_eq!(
+            (h, p),
+            (
+                Health::Warn,
+                vec!["sound +45 ms against the picture".into()]
+            )
+        );
+    }
+
+    fn s_default_sync() -> AudioSync {
+        Config::default().audio.sync
     }
 
     #[test]
@@ -307,6 +349,22 @@ mod tests {
             s.config.audio.source = AudioSource::Off;
         });
         assert_eq!(off, (Health::Ok, vec![]));
+    }
+
+    #[test]
+    fn a_console_left_in_text_mode_warns() {
+        let (h, p) = verdict(|s| s.console_error = Some("KDSETMODE KD_GRAPHICS: EPERM".into()));
+        assert_eq!(
+            (h, p),
+            (
+                Health::Warn,
+                vec![
+                    "console not hidden, its text may show while no picture is out: \
+                     KDSETMODE KD_GRAPHICS: EPERM"
+                        .into()
+                ]
+            )
+        );
     }
 
     #[test]

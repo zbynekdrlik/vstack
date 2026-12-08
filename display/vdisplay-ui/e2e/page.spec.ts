@@ -145,3 +145,19 @@ test("a lost status connection clears the health and connects again", async ({ p
   expect(sockets.length).toBe(2);
   expect(consoleLines).toEqual([]);
 });
+
+test("the sound and picture choice is saved, lowest latency by default", async ({ page, request }) => {
+  // owner 8.12.2026 (vstack#51): the sound is never padded unless lip_sync is chosen
+  await open(page);
+  await expect(page.locator("select[name=sync]")).toHaveValue("lowest_latency");
+  await page.locator("select[name=sync]").selectOption("lip_sync");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.locator("#message")).toHaveText("Saved and applied.");
+  expect((await config(request)).audio.sync).toBe("lip_sync");
+  await page.reload();
+  await expect(page.locator("select[name=sync]")).toHaveValue("lip_sync");
+  // the status figures the choice is measured by are on the page (none measured without a box)
+  await expect(page.getByText("Sound delay ms")).toBeVisible();
+  await expect(page.getByText("Picture waits ms")).toBeVisible();
+  expect(consoleLines).toEqual([]);
+});

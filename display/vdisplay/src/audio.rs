@@ -8,7 +8,7 @@ use crate::counters::Counters;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -18,6 +18,9 @@ pub const QUEUE_MAX_MS: u32 = 1000;
 /// The sound may sit this far from the picture before it is moved back (lip-sync stays inside
 /// ±20 ms).
 pub const ALIGN_TOLERANCE_US: i64 = 20_000;
+/// What a drop leaves in the queue above the largest source frame and the largest device
+/// callback: room for a frame that arrives late (NDI audio comes in bursts of a frame or two).
+pub const FLOOR_MARGIN: Duration = Duration::from_millis(20);
 /// How often a missing device or a failed stream is retried.
 pub const RETRY: Duration = Duration::from_secs(2);
 /// A stream that fails sooner than this after opening is retried after [`RETRY`], not at once.
@@ -52,19 +55,6 @@ pub enum Align {
     Pad(Duration),
 }
 
-/// `audio_delay_us` (queued + the device's own delay) against `video_delay_us` (a frame's
-/// arrival to its flip): within the tolerance keep, else move by the whole difference.
-pub fn align(audio_delay_us: i64, video_delay_us: i64) -> Align {
-    let diff = audio_delay_us - video_delay_us;
-    if diff > ALIGN_TOLERANCE_US {
-        Align::Drop(Duration::from_micros(diff as u64))
-    } else if diff < -ALIGN_TOLERANCE_US {
-        Align::Pad(Duration::from_micros((-diff) as u64))
-    } else {
-        Align::Keep
-    }
-}
-
 /// The sound between the NDI input and the device: interleaved samples at the device's channel
 /// count and the source's rate, and what the device reports about its own delay.
 #[derive(Debug, Default)]
@@ -82,6 +72,42 @@ pub struct Queue {
     pub priority_set: AtomicBool,
     /// That `setpriority` result: 0 = done, else the errno.
     pub priority_result: AtomicI64,
+    /// What the queue must last between two pushes: the larger of a frame and the sound the
+    /// device took since the push before (a burst's gap), over the last windows (samples, all
+    /// channels). Only the input thread touches it.
+    between: Mutex<WindowMax>,
+    /// The sound the device took since the last push (samples, all channels).
+    since_push: AtomicUsize,
+    /// The largest device callback since the queue was cleared (samples, all channels).
+    largest_chunk: AtomicUsize,
+}
+
+/// How many pushes one window of [`WindowMax`] spans (~10 s of 33 ms NDI audio frames).
+pub const SIZE_WINDOW: u32 = 300;
+
+/// A maximum over the current and the previous window of [`SIZE_WINDOW`] values: a one-off
+/// value (a network hiccup's long gap) ages out instead of holding the floor up for good.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WindowMax {
+    cur: usize,
+    prev: usize,
+    n: u32,
+}
+
+impl WindowMax {
+    pub fn note(&mut self, v: usize) {
+        self.cur = self.cur.max(v);
+        self.n += 1;
+        if self.n == SIZE_WINDOW {
+            self.prev = self.cur;
+            self.cur = 0;
+            self.n = 0;
+        }
+    }
+
+    pub fn get(&self) -> usize {
+        self.cur.max(self.prev)
+    }
 }
 
 impl Queue {
@@ -149,6 +175,9 @@ impl Queue {
         // lock, whatever the frame's length): the oldest sound goes, then a frame longer than the
         // whole bound keeps only its newest part.
         let max = Self::max_samples(rate, ch);
+        let took = self.since_push.swap(0, Ordering::Relaxed);
+        // a frame past the bound is cut to it below: it never holds the floor above the bound
+        self.between_lock().note(mapped.len().min(max).max(took));
         let mut mapped = mapped;
         let over = (q.len() + mapped.len()).saturating_sub(max);
         let from_queue = over.min(q.len());
@@ -204,7 +233,9 @@ impl Queue {
         match a {
             Align::Keep => false,
             Align::Drop(d) => {
-                let n = samples(d).min(q.len());
+                // Never below the floor: the queue must last until the next frame arrives and
+                // one callback more, or the move itself causes an underrun (vstack#51, cam1).
+                let n = samples(d).min(q.len().saturating_sub(self.floor_samples(rate as u32, ch)));
                 q.drain(..n);
                 n > 0
             }
@@ -251,8 +282,29 @@ impl Queue {
         n > 0
     }
 
+    fn between_lock(&self) -> std::sync::MutexGuard<'_, WindowMax> {
+        self.between.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The least a drop leaves queued at `rate` and `ch` channels: what the queue must last
+    /// between two pushes (the largest frame or burst gap of the last windows), the largest
+    /// callback, and [`FLOOR_MARGIN`].
+    pub fn floor_samples(&self, rate: u32, ch: usize) -> usize {
+        let margin = (rate as u64 * FLOOR_MARGIN.as_micros() as u64 / 1_000_000) as usize * ch;
+        self.between_lock().get() + self.largest_chunk.load(Ordering::Relaxed) + margin
+    }
+
+    /// Forget the sizes the floor is built from (a new source sends its own frame sizes).
+    pub fn forget_sizes(&self) {
+        *self.between_lock() = WindowMax::default();
+        self.since_push.store(0, Ordering::Relaxed);
+        self.largest_chunk.store(0, Ordering::Relaxed);
+    }
+
     /// Fill `out` from the queue; silence where it ran short. `true` = it ran short.
     pub fn fill<T: SizedSample + FromSample<f32>>(&self, out: &mut [T]) -> bool {
+        self.largest_chunk.fetch_max(out.len(), Ordering::Relaxed);
+        self.since_push.fetch_add(out.len(), Ordering::Relaxed);
         let mut q = self.lock();
         let mut short = false;
         for o in out.iter_mut() {
@@ -285,8 +337,10 @@ impl Queue {
         }
     }
 
+    /// Empty the queue for a new stream; the floor's sizes start over with it.
     pub fn clear(&self) {
         self.lock().clear();
+        self.forget_sizes();
     }
 }
 

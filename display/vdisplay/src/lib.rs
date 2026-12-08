@@ -5,6 +5,7 @@
 pub mod api;
 pub mod audio;
 pub mod config;
+pub mod console;
 pub mod counters;
 pub mod kms;
 pub mod limiter;

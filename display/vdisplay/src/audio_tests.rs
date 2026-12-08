@@ -20,21 +20,6 @@ fn channels_map_one_to_one_mono_to_both_and_the_rest_silent() {
     assert!(out.is_empty());
 }
 
-#[test]
-fn the_sound_moves_only_outside_the_tolerance() {
-    assert_eq!(align(60_000, 50_000), Align::Keep);
-    assert_eq!(align(70_000, 50_000), Align::Keep);
-    assert_eq!(align(30_000, 50_000), Align::Keep);
-    assert_eq!(
-        align(70_001, 50_000),
-        Align::Drop(Duration::from_micros(20_001))
-    );
-    assert_eq!(
-        align(29_999, 50_000),
-        Align::Pad(Duration::from_micros(20_001))
-    );
-}
-
 fn queue(channels: u16) -> Queue {
     let q = Queue::default();
     q.channels.store(channels, Ordering::Relaxed);
@@ -51,12 +36,14 @@ fn the_queue_measures_moves_and_fills() {
     assert_eq!(q.queued(), Duration::from_millis(10));
     q.apply(Align::Pad(Duration::from_millis(5)));
     assert_eq!(q.queued(), Duration::from_millis(15));
-    q.apply(Align::Drop(Duration::from_millis(5)));
-    assert_eq!(q.queued(), Duration::from_millis(10));
     q.apply(Align::Keep);
-    assert_eq!(q.queued(), Duration::from_millis(10));
-    // The padding went in front and came out first; the drop took it again.
-    let mut out = [0f32; 4];
+    assert_eq!(q.queued(), Duration::from_millis(15));
+    // The padding went in front and comes out first.
+    let mut out = [9f32; 4];
+    assert!(!q.fill(&mut out));
+    assert_eq!(out, [0.0; 4]);
+    q.clear();
+    q.push(&src, 2, 48_000, &c);
     assert!(!q.fill(&mut out));
     assert_eq!(out, [0.0, 1.0, 2.0, 3.0]);
     // Draining past the end fills silence and reports it.
@@ -67,10 +54,45 @@ fn the_queue_measures_moves_and_fills() {
     let mut ints = [7i16; 2];
     assert!(q.fill(&mut ints));
     assert_eq!(ints, [0, 0]);
-    // A drop longer than the queue empties it.
-    q.push(&src, 2, 48_000, &c);
+}
+
+#[test]
+fn a_drop_stops_at_the_floor() {
+    // The floor: the largest source frame queued + the largest device callback + FLOOR_MARGIN.
+    // Right after a push the queue must last until the next push and one callback more, so
+    // moving the sound never empties it (vstack#51, cam1: drained to nothing, 5 underruns/s).
+    let c = Counters::default();
+    let q = queue(2);
+    let ten_ms = vec![0f32; 960];
+    for _ in 0..20 {
+        q.push(&ten_ms, 2, 48_000, &c);
+    }
+    let mut chunk = vec![0f32; 480]; // a 5 ms callback
+    q.fill(&mut chunk);
+    assert_eq!(q.queued(), Duration::from_millis(195));
+    assert!(q.apply(Align::Drop(Duration::from_secs(1))));
+    assert_eq!(q.queued(), Duration::from_millis(10 + 5) + FLOOR_MARGIN);
+    assert!(
+        !q.apply(Align::Drop(Duration::from_millis(5))),
+        "at the floor nothing moves"
+    );
+    // A shorter drop above the floor takes exactly what it asks for.
+    for _ in 0..5 {
+        q.push(&ten_ms, 2, 48_000, &c);
+    }
+    assert!(q.apply(Align::Drop(Duration::from_millis(30))));
+    assert_eq!(
+        q.queued(),
+        Duration::from_millis(10 + 5 + 20) + FLOOR_MARGIN
+    );
+    // A new stream (clear) forgets the old sizes: a 1 s frame no longer holds the floor up.
+    q.push(&vec![0f32; 96_000], 2, 48_000, &c);
+    q.clear();
+    for _ in 0..20 {
+        q.push(&ten_ms, 2, 48_000, &c);
+    }
     q.apply(Align::Drop(Duration::from_secs(1)));
-    assert_eq!(q.queued(), Duration::ZERO);
+    assert_eq!(q.queued(), Duration::from_millis(10) + FLOOR_MARGIN);
 }
 
 #[test]
@@ -271,7 +293,9 @@ fn a_move_reports_whether_anything_moved() {
         "nothing queued to drop"
     );
     assert!(!q.apply(Align::Keep));
-    q.push(&[0.0; 960], 2, 48_000, &c);
+    for _ in 0..10 {
+        q.push(&[0.0; 960], 2, 48_000, &c);
+    }
     assert!(q.apply(Align::Drop(Duration::from_millis(5))));
     assert!(q.apply(Align::Pad(Duration::from_millis(5))));
     q.push(&vec![0.0; 96_000], 2, 48_000, &c);
@@ -325,4 +349,38 @@ fn a_stream_opens_the_queue_only_at_the_current_rate() {
     assert_eq!(q.channels.load(Ordering::Relaxed), 0);
     assert!(q.open_at(48_000, 2));
     assert_eq!(q.channels.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn a_window_max_forgets_a_value_two_windows_old() {
+    let mut w = WindowMax::default();
+    w.note(500);
+    for _ in 1..SIZE_WINDOW {
+        w.note(10);
+    }
+    // a whole window: 500 is now the previous window's, still counted
+    assert_eq!(w.get(), 500);
+    for _ in 0..SIZE_WINDOW - 1 {
+        w.note(20);
+    }
+    assert_eq!(w.get(), 500, "one short of the second window");
+    w.note(20);
+    assert_eq!(w.get(), 20);
+}
+
+#[test]
+fn the_floor_follows_the_gap_and_a_frame_past_the_bound_is_cut() {
+    let c = Counters::default();
+    let q = queue(1);
+    q.push(&[0.0; 480], 1, 48_000, &c); // a 10 ms frame
+    let mut out = [0f32; 480];
+    for _ in 0..3 {
+        q.fill(&mut out); // 30 ms taken before the next push
+    }
+    q.push(&[0.0; 480], 1, 48_000, &c);
+    assert_eq!(q.floor_samples(48_000, 1), 1_440 + 480 + 960);
+    // a 2 s frame counts only as the 1 s the queue can hold
+    q.clear();
+    q.push(&vec![0.0; 96_000], 1, 48_000, &c);
+    assert_eq!(q.floor_samples(48_000, 1), 48_000 + 960);
 }

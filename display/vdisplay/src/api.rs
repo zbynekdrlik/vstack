@@ -73,6 +73,14 @@ pub fn ndi_wait_ms(new_finder: bool) -> u32 {
     }
 }
 
+/// A delay counter as the status shows it: `None` while nothing is measured (0).
+pub fn measured_ms(us: &std::sync::atomic::AtomicI64) -> Option<f64> {
+    match us.load(Ordering::Relaxed) {
+        0 => None,
+        v => Some(v as f64 / 1000.0),
+    }
+}
+
 impl AppState {
     pub fn status(&self) -> Status {
         let c = &self.counters;
@@ -96,11 +104,19 @@ impl AppState {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
+            console_error: c
+                .console_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             ndi_connected: source.is_some(),
             ndi_source_name: source,
             totals: c.totals(),
             rates,
             av_offset_ms: c.av_offset_us.load(Ordering::Relaxed) as f64 / 1000.0,
+            sound_delay_ms: measured_ms(&c.sound_delay_us),
+            picture_delay_ms: measured_ms(&c.picture_delay_us),
+            picture_hold_ms: c.picture_hold_us.load(Ordering::Relaxed) as f64 / 1000.0,
             limiter_reduction_db: c.limiter_reduction_mdb.load(Ordering::Relaxed) as f64 / 1000.0,
             listing_busy_s: self
                 .listing_since

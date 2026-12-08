@@ -52,6 +52,13 @@ pub fn config_schema() -> Value {
                         "enum": ["ndi", "off"],
                         "default": d.audio.source
                     },
+                    "sync": {
+                        "title": "Sound and picture",
+                        "description": "When the picture is slower than the sound: lowest_latency = the sound is never padded (as early as it plays cleanly; the offset is only reported); lip_sync = the sound is padded to the picture. A later sound is always met by the picture waiting (up to 300 ms).",
+                        "type": "string",
+                        "enum": ["lowest_latency", "lip_sync"],
+                        "default": d.audio.sync
+                    },
                     "dante_channel": {
                         "title": "Dante channel",
                         "description": "<device>:<channel>, for the Dante source (not built yet).",
@@ -232,6 +239,33 @@ mod tests {
         c.audio.latency_ms = LATENCY_MAX_MS + 1;
         assert!(c.validate().is_err());
         assert_eq!(field(&s, "version")["const"], CONFIG_VERSION);
+    }
+
+    #[test]
+    fn every_sync_listed_is_a_sync_and_every_sync_is_listed() {
+        let s = config_schema();
+        let listed: Vec<Value> = field(&s, "audio.sync")["enum"].as_array().unwrap().clone();
+        let all = [AudioSync::LowestLatency, AudioSync::LipSync];
+        assert_eq!(
+            listed,
+            all.iter()
+                .map(|v| serde_json::to_value(v).unwrap())
+                .collect::<Vec<_>>()
+        );
+        for v in listed {
+            let mut c = serde_json::to_value(Config::default()).unwrap();
+            c["audio"]["sync"] = v.clone();
+            let c: Config = serde_json::from_value(c).unwrap();
+            assert_eq!(c.validate(), Ok(()), "{v}");
+        }
+        // a file from before audio.sync still loads, on the default
+        let mut old = serde_json::to_value(Config::default()).unwrap();
+        old["audio"].as_object_mut().unwrap().remove("sync");
+        let c: Config = serde_json::from_value(old).unwrap();
+        assert_eq!(c.audio.sync, AudioSync::LowestLatency);
+        let mut odd = serde_json::to_value(Config::default()).unwrap();
+        odd["audio"]["sync"] = "fast".into();
+        assert!(serde_json::from_value::<Config>(odd).is_err());
     }
 
     #[test]
