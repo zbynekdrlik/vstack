@@ -5,11 +5,14 @@
 //! on vblank and measures each frame's arrival-to-screen delay, which the sound is aligned to.
 
 use crate::audio::{self, Queue};
-use crate::config::{AudioSettings, AudioSource, AudioSync, Config};
+use crate::config::{AudioSettings, AudioSource, AudioSync, Config, VideoBandwidth, VideoSettings};
 use crate::counters::Counters;
-use crate::kms::{drawable, KmsOutput, Picture};
+use crate::kms::{drawable, KmsOutput, Picture, FOURCC_UYVY};
 use crate::limiter::Processor;
-use av_ndi::ndi::{Held, HeldVideo, NdiReceiver, ReceivedAudio, ReceivedFrame};
+use av_ndi::ndi::{
+    Held, HeldVideo, NdiReceiver, ReceivedAudio, ReceivedFrame, RecvBandwidth, RecvColor,
+    RecvOptions,
+};
 use av_ndi::preview_source::{
     pick_preview_source, resolve_followed_preview_source, DiscoveredSource, DEFAULT_PREVIEW_SOURCE,
     STRIH_DNS_NAME,
@@ -331,6 +334,9 @@ pub struct Shared<F = HeldVideo> {
     pub hold_us: AtomicI64,
     /// The wait the alignment asks for (µs, 0..=MAX_PICTURE_HOLD).
     pub hold_target_us: AtomicI64,
+    /// The last output opened scans out packed YUV (vstack#51): the input then asks the SDK for
+    /// UYVY. Kept while the output is down, so a flapping sink does not reconnect the input.
+    pub yuv_out: AtomicBool,
 }
 
 impl<F> Default for Shared<F> {
@@ -341,6 +347,7 @@ impl<F> Default for Shared<F> {
             video_delay_us: AtomicI64::new(NO_DELAY),
             hold_us: AtomicI64::new(0),
             hold_target_us: AtomicI64::new(0),
+            yuv_out: AtomicBool::new(false),
         }
     }
 }
@@ -517,7 +524,24 @@ fn strih_ip() -> Option<IpAddr> {
     rx.recv_timeout(DNS_TIMEOUT).ok().flatten()
 }
 
-fn connect(configured: Option<&str>) -> anyhow::Result<NdiReceiver> {
+/// What the NDI receiver asks for (vstack#51): UYVY while the output scans out packed YUV (no
+/// conversion in the SDK, half the bytes), else BGRX as before; the stream `video.bandwidth`
+/// picks.
+pub fn recv_options(video: &VideoSettings, yuv_out: bool) -> RecvOptions {
+    RecvOptions {
+        color: if yuv_out {
+            RecvColor::UyvyBgra
+        } else {
+            RecvColor::BgrxBgra
+        },
+        bandwidth: match video.bandwidth {
+            VideoBandwidth::Full => RecvBandwidth::Highest,
+            VideoBandwidth::Preview => RecvBandwidth::Lowest,
+        },
+    }
+}
+
+fn connect(configured: Option<&str>, options: RecvOptions) -> anyhow::Result<NdiReceiver> {
     let ip = if configured.is_none() {
         strih_ip()
     } else {
@@ -530,7 +554,7 @@ fn connect(configured: Option<&str>) -> anyhow::Result<NdiReceiver> {
             format!("the fleet default ({DEFAULT_PREVIEW_SOURCE})"),
         ),
     };
-    NdiReceiver::connect_with(secs, &label, |found, elapsed| {
+    NdiReceiver::connect_with_options(secs, &label, options, |found, elapsed| {
         pick_source(configured, found, ip, elapsed)
     })
 }
@@ -547,7 +571,8 @@ pub fn run_input(
     while running.load(Ordering::Relaxed) {
         let cfg = config.borrow_and_update().clone();
         let source = cfg.video.ndi_source.clone();
-        let mut rx = match connect(source.as_deref()) {
+        let options = recv_options(&cfg.video, shared.yuv_out.load(Ordering::Relaxed));
+        let mut rx = match connect(source.as_deref(), options) {
             Ok(rx) => rx,
             Err(e) => {
                 let msg = format!("{e:#}");
@@ -560,7 +585,13 @@ pub fn run_input(
             }
         };
         warned = None;
-        tracing::info!("input: connected to {}", rx.source_name());
+        tracing::info!(
+            "input: connected to {} ({}, {} stream)",
+            rx.source_name(),
+            options.color.name(),
+            cfg.video.bandwidth.name()
+        );
+        counters.set_receive(Some((options.color.name(), cfg.video.bandwidth)));
         counters.set_source(Some(rx.source_name().to_string()));
         // a new source sends its own frame sizes: the floor is built from its own
         queue.forget_sizes();
@@ -582,6 +613,15 @@ pub fn run_input(
                     audio_path.set_config(now.audio.clone());
                 }
                 current = now;
+            }
+            let want = recv_options(&cfg.video, shared.yuv_out.load(Ordering::Relaxed));
+            if want != rx.options() {
+                // the output opened in another format: ask the SDK for the one it scans out
+                tracing::info!(
+                    "input: the output now takes {}, reconnecting",
+                    want.color.name()
+                );
+                break;
             }
             if silent(last_audio, Instant::now()) {
                 // pictures but no sound: nothing for the picture to wait for
@@ -622,6 +662,7 @@ pub fn run_input(
             }
         }
         counters.set_source(None);
+        counters.set_receive(None);
         // the old source's frames (SDK buffers holding its receiver open) go with it
         shared.clear();
         // Nothing is measured without a source: the status shows no stale offset or reduction,
@@ -680,7 +721,12 @@ pub fn run_video(
             }
         };
         warned = None;
+        let format = out.format();
+        shared.yuv_out.store(format.is_yuv(), Ordering::Relaxed);
+        counters.set_output_format(Some(format.name()));
         let mut warned_fourcc: Option<u32> = None;
+        // a BGRA frame (a source with alpha) on a YUV output is converted per frame: said once
+        let mut noted_conversion = false;
         while running.load(Ordering::Relaxed) && !want.reconfigures_picture(&config.borrow()) {
             if last_console.elapsed() >= CONSOLE_CHECK {
                 // getty's restart (a logout on tty1) puts its VT back in text mode meanwhile
@@ -690,19 +736,29 @@ pub fn run_video(
             let Some((frame, at, due)) = shared.take(Duration::from_millis(200), &counters) else {
                 continue;
             };
-            if !drawable(frame.fourcc()) {
-                // The receiver asks for BGRX/BGRA; anything else cannot be drawn as it is.
+            if !drawable(frame.fourcc(), format) {
+                // UYVY on an XRGB8888 output (the input reconnects for BGRX), or a FourCC the
+                // receiver never asks for.
                 Counters::add(&counters.video_unreadable, 1);
                 if warned_fourcc != Some(frame.fourcc()) {
                     tracing::warn!(
-                        "video: frames in FourCC {:#010x} cannot be drawn (BGRX/BGRA only)",
-                        frame.fourcc()
+                        "video: frames in FourCC {:#010x} cannot be drawn on a {} output",
+                        frame.fourcc(),
+                        format.name()
                     );
                     warned_fourcc = Some(frame.fourcc());
                 }
                 continue;
             }
-            let drawn = out.draw(frame.picture());
+            if format.is_yuv() && frame.fourcc() != FOURCC_UYVY && !noted_conversion {
+                tracing::info!(
+                    "video: frames in FourCC {:#010x} (alpha) are converted to {} per frame",
+                    frame.fourcc(),
+                    format.name()
+                );
+                noted_conversion = true;
+            }
+            let drawn = out.draw(frame.fourcc(), frame.picture());
             // the SDK's buffer goes back once drawn, before the flip waits a vblank
             drop(frame);
             let Some(draw) = drawn else {
@@ -725,6 +781,7 @@ pub fn run_video(
         // Reopened (a failure, a picture change) or stopping: the old output's delay no longer
         // holds until a frame is shown on the new one.
         shared.picture_lost(&counters);
+        counters.set_output_format(None);
     }
 }
 

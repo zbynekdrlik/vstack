@@ -261,15 +261,6 @@ fn a_cea_mode_carries_positive_syncs_and_is_user_defined() {
 }
 
 #[test]
-fn only_bgrx_and_bgra_frames_are_drawn() {
-    assert!(drawable(u32::from_le_bytes(*b"BGRX")));
-    assert!(drawable(u32::from_le_bytes(*b"BGRA")));
-    for other in [*b"UYVY", *b"RGBA", *b"NV12", [0; 4]] {
-        assert!(!drawable(u32::from_le_bytes(other)), "{other:?}");
-    }
-}
-
-#[test]
 fn the_column_map_is_kept_and_rebuilt_only_for_new_sizes() {
     let src = picture(4, 2, 16);
     let pic = Picture {

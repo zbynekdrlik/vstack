@@ -900,3 +900,36 @@ fn clear_lets_every_held_frame_go() {
     assert_eq!(f.data[0], 3);
     assert_eq!(c.totals().video_dropped, 0, "cleared frames are not drops");
 }
+
+/// vstack#51: the receiver asks for UYVY only while the output scans out packed YUV, and takes
+/// the stream `video.bandwidth` names; the input starts on BGRX until an output says otherwise.
+#[test]
+fn the_receiver_asks_for_what_the_output_scans_out_and_the_stream_configured() {
+    let mut v = VideoSettings::default();
+    assert_eq!(recv_options(&v, false), RecvOptions::default());
+    assert_eq!(
+        recv_options(&v, true),
+        RecvOptions {
+            color: RecvColor::UyvyBgra,
+            bandwidth: RecvBandwidth::Highest,
+        }
+    );
+    v.bandwidth = VideoBandwidth::Preview;
+    assert_eq!(
+        recv_options(&v, false),
+        RecvOptions {
+            color: RecvColor::BgrxBgra,
+            bandwidth: RecvBandwidth::Lowest,
+        }
+    );
+    assert_eq!(
+        recv_options(&v, true),
+        RecvOptions {
+            color: RecvColor::UyvyBgra,
+            bandwidth: RecvBandwidth::Lowest,
+        }
+    );
+    assert!(!Shared::<ReceivedFrame>::default()
+        .yuv_out
+        .load(Ordering::Relaxed));
+}

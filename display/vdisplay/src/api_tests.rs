@@ -77,6 +77,14 @@ async fn the_status_carries_the_version_config_and_counters() {
     assert_eq!(v["picture_delay_ms"], serde_json::Value::Null);
     assert_eq!(v["picture_hold_ms"], 0.0);
     assert_eq!(v["console_error"], serde_json::Value::Null);
+    // vstack#51: no receiver, no output yet
+    assert_eq!(v["ndi_color"], serde_json::Value::Null);
+    assert_eq!(v["ndi_bandwidth"], serde_json::Value::Null);
+    assert_eq!(v["output_format"], serde_json::Value::Null);
+    assert!(v["totals"]["cpu_us"].as_u64().unwrap() > 0);
+    s.counters
+        .set_receive(Some(("UYVY_BGRA", crate::config::VideoBandwidth::Preview)));
+    s.counters.set_output_format(Some("YUYV"));
     s.counters.sound_delay_us.store(123_500, Ordering::Relaxed);
     s.counters.picture_delay_us.store(97_250, Ordering::Relaxed);
     s.counters.picture_hold_us.store(72_500, Ordering::Relaxed);
@@ -86,6 +94,9 @@ async fn the_status_carries_the_version_config_and_counters() {
     assert_eq!(v["picture_delay_ms"], 97.25);
     assert_eq!(v["picture_hold_ms"], 72.5);
     assert_eq!(v["console_error"], "KDSETMODE: EPERM");
+    assert_eq!(v["ndi_color"], "UYVY_BGRA");
+    assert_eq!(v["ndi_bandwidth"], "preview");
+    assert_eq!(v["output_format"], "YUYV");
     assert!(v["problems"]
         .as_array()
         .unwrap()

@@ -13,9 +13,12 @@ exclude_globs = ["jxs/sys/csrc/**", "jxs/link/src/jxs_resend_bench.rs", "jxs/lin
 exclude_re = [
   # vstack#51 vdisplay, device-bound plumbing (not equivalent: CI has no DRM card, ALSA device or
   # NDI source). Each function's decisions live in pure, tested code (pick_connector, pick_mode,
-  # draw, cea_timing, Mapping, Queue, buffer_frames, AudioPath, plan, silent, Shared, config::load, sources_from, card_nodes); what is left
+  # draw, draw_frame, choose_format, format_attempts, cea_timing, Mapping, Queue, buffer_frames, AudioPath, plan, silent, Shared, config::load, sources_from, card_nodes); what is left
   # opens the device, loops and retries.
-  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: .* in KmsOutput::(open|open_card|draw|flip|wait_flip)$',
+  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: .* in KmsOutput::(open|open_card|draw|flip|wait_flip|make_buffers|free_buffers|set_yuv_properties)$',
+  # The primary plane's formats and the ADDFB2 view of a dumb buffer (vstack#51): ioctls on a
+  # DRM card; the format decision on them is draw::choose_format / format_attempts, tested.
+  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: (replace (primary_plane|<impl [a-z:]*PlanarBuffer for Packed<[^>]*>>::[a-z]+) -> .*|.* in primary_plane)$',
   '^display/vdisplay/src/audio\.rs:[0-9]+:[0-9]+: .* in (run_output|open_stream)$',
   '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: .* in (run_input|run_video)$',
   # The console's ioctls (KDGETMODE / VT_GETSTATE / KDSETMODE on /dev/tty0): its decisions are
@@ -38,16 +41,16 @@ exclude_re = [
   '^display/vdisplay/src/api\.rs:[0-9]+:[0-9]+: replace page_file -> .*$',
   # The same functions' whole-body replacements, plus the KMS teardown and the strih.lan lookup
   # (a DNS read on the box's network).
-  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: replace (KmsOutput::(draw|flip|wait_flip) -> .*|<impl Drop for KmsOutput>::drop with \(\))$',
+  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: replace (KmsOutput::(draw|flip|wait_flip|make_buffers|format) -> .*|(<impl Drop for KmsOutput>::drop|KmsOutput::(free_buffers|set_yuv_properties)) with \(\))$',
   '^display/vdisplay/src/audio\.rs:[0-9]+:[0-9]+: replace run_output with \(\)$',
   '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: replace ((run_input|run_video) with \(\)|strih_ip -> .*)$',
   '^display/vdisplay/src/main\.rs:[0-9]+:[0-9]+: replace main -> .*$',
   # vstack#51 equivalents, pinned to line:col. cea_mode: PHSYNC (1) and PVSYNC (4) share no bit,
   # so `|` and `^` give the same 5.
-  '^display/vdisplay/src/kms\.rs:117:46: replace \| with \^ in cea_mode$',
+  '^display/vdisplay/src/kms\.rs:120:46: replace \| with \^ in cea_mode$',
   # Mapping's Drop: munmap of the range mmap gave never fails; `==` only logs a warning on the
   # success, the range is unmapped either way (a_mapping_is_unmapped_when_dropped).
-  '^display/vdisplay/src/kms\.rs:326:72: replace != with == in <impl Drop for Mapping>::drop$',
+  '^display/vdisplay/src/kms\.rs:263:72: replace != with == in <impl Drop for Mapping>::drop$',
   # Processor::process: at peak == ceiling the target ceiling / peak is 1.0 either way; at
   # target == env the attack sets env = target and the release step lands on it (next == env).
   '^display/vdisplay/src/limiter\.rs:60:34: replace > with >= in Processor::process$',
