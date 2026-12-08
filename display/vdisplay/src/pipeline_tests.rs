@@ -126,30 +126,56 @@ fn the_bytes_held_are_bounded_and_the_newest_frame_stays() {
     let s = Shared::default();
     let c = Counters::default();
     s.hold_us.store(300_000, Ordering::Relaxed);
-    let big = |tag: u8| ReceivedFrame {
-        data: vec![tag; MAX_HELD_BYTES / 3],
+    let sized = |tag: u8, len: usize| ReceivedFrame {
+        data: vec![tag; len],
         ..frame(tag)
     };
     let t = Instant::now() + Duration::from_secs(60);
-    for i in 0..3u8 {
-        s.offer(big(i), t, &c);
+    for i in 0..4u8 {
+        s.offer(sized(i, MAX_HELD_BYTES / 4), t, &c);
     }
     assert_eq!(
         c.video_dropped.load(Ordering::Relaxed),
         0,
         "exactly the bound"
     );
-    s.offer(big(3), t, &c);
-    assert_eq!(c.video_dropped.load(Ordering::Relaxed), 1);
+    // half the bound more: the two oldest go, the bound holds again
+    s.offer(sized(4, MAX_HELD_BYTES / 2), t, &c);
+    assert_eq!(c.video_dropped.load(Ordering::Relaxed), 2);
     // one frame larger than the whole bound is still shown
-    let huge = ReceivedFrame {
-        data: vec![9; MAX_HELD_BYTES + 1],
-        ..frame(9)
-    };
     s.hold_us.store(0, Ordering::Relaxed);
-    s.offer(huge, Instant::now(), &c);
+    s.offer(sized(9, MAX_HELD_BYTES + 1), Instant::now(), &c);
     let (got, _, _) = s.take(Duration::ZERO, &c).unwrap();
     assert_eq!(got.data[0], 9);
+}
+
+/// CPU time of the calling thread.
+fn thread_cpu() -> Duration {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) },
+        0
+    );
+    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+}
+
+#[test]
+fn waiting_for_a_held_frame_sleeps_until_it_is_due() {
+    let s = Shared::default();
+    let c = Counters::default();
+    s.hold_us.store(150_000, Ordering::Relaxed);
+    let t = Instant::now();
+    s.offer(frame(1), t, &c);
+    let cpu = thread_cpu();
+    let (got, _, due) = s.take(Duration::from_secs(1), &c).unwrap();
+    let spent = thread_cpu() - cpu;
+    assert_eq!((got.data[0], due), (1, t + Duration::from_millis(150)));
+    assert!(Instant::now() >= due);
+    // a wait, never a spin until the due time
+    assert!(spent < Duration::from_millis(30), "{spent:?} of CPU");
 }
 
 #[test]
@@ -789,4 +815,46 @@ fn a_streak_is_on_one_side_of_the_held_picture() {
         path.on_audio(sound(48_000, vec![0.0; 960]), t, &q, &c, &held());
     }
     assert_eq!(c.av_corrections.load(Ordering::Relaxed), 1);
+}
+
+/// lowest_latency: a frame whose move is a drop (the sound earlier) and one whose move is a
+/// shorter wait (the picture earlier, so the sound later against it) lie on opposite sides:
+/// alternating, they never make a streak.
+#[test]
+fn a_drop_and_a_shorter_wait_are_opposite_sides() {
+    let t = Instant::now();
+    let mut path = AudioPath::new(AudioSettings::default(), t);
+    let q = stereo_queue();
+    let c = Counters::default();
+    let waiting = |path_us: i64, hold_ms: u64| {
+        let p = pic(path_us);
+        p.set_hold(Duration::from_millis(hold_ms));
+        p
+    };
+    for i in 0..40 {
+        q.clear();
+        if i % 2 == 0 {
+            // 110 ms queued, its floor 30 ms, the picture 30 ms: 80 ms to drop, nothing else
+            for _ in 0..10 {
+                q.push(&[0.0; 960], 2, 48_000, &c);
+            }
+            path.on_audio(
+                sound(48_000, vec![0.0; 960]),
+                t,
+                &q,
+                &c,
+                &waiting(30_000, 0),
+            );
+        } else {
+            // 10 ms of sound against a 10 ms path waiting 50 ms: the wait goes
+            path.on_audio(
+                sound(48_000, vec![0.0; 960]),
+                t,
+                &q,
+                &c,
+                &waiting(10_000, 50),
+            );
+        }
+    }
+    assert_eq!(c.av_corrections.load(Ordering::Relaxed), 0);
 }

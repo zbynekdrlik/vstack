@@ -248,7 +248,9 @@ pub fn plan(
     } else {
         hold_us
     };
-    let early = path_us + hold - audio_us;
+    // Padded only with no wait left: a kept wait leaves the sound inside the tolerance, a
+    // maximal one means the sound is later than the picture.
+    let early = path_us - audio_us;
     let pad_us = if sync == AudioSync::LipSync && early > tol {
         early
     } else {

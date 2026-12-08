@@ -21,6 +21,7 @@ exclude_re = [
   # The console's ioctls (KDGETMODE / VT_GETSTATE / KDSETMODE on /dev/tty0): its decisions are
   # console::plan and Console::report, tested; this account cannot open a VT.
   '^display/vdisplay/src/console\.rs:[0-9]+:[0-9]+: (replace hide -> .*|.* in hide)$',
+  '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: replace keep_console_hidden with \(\)$',
   '^display/vdisplay/src/main\.rs:[0-9]+:[0-9]+: .* in main$',
   # The device scans behind GET /api/sources (DRM cards, ALSA devices, the NDI finder's first
   # wait): device-bound; their shape is vdisplay-config's (mode_text) and the API test's.
