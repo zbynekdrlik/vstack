@@ -13,11 +13,14 @@ exclude_globs = ["jxs/sys/csrc/**", "jxs/link/src/jxs_resend_bench.rs", "jxs/lin
 exclude_re = [
   # vstack#51 vdisplay, device-bound plumbing (not equivalent: CI has no DRM card, ALSA device or
   # NDI source). Each function's decisions live in pure, tested code (pick_connector, pick_mode,
-  # draw, cea_timing, Queue, buffer_frames, AudioPath, silent, Shared, config::load, sources_from, card_nodes); what is left
+  # draw, cea_timing, Queue, buffer_frames, AudioPath, plan, silent, Shared, config::load, sources_from, card_nodes); what is left
   # opens the device, loops and retries.
   '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: .* in KmsOutput::(open|open_card|present|wait_flip)$',
   '^display/vdisplay/src/audio\.rs:[0-9]+:[0-9]+: .* in (run_output|open_stream)$',
   '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: .* in (run_input|run_video)$',
+  # The console's ioctls (KDGETMODE / VT_GETSTATE / KDSETMODE on /dev/tty0): its decisions are
+  # console::plan and Console::report, tested; this account cannot open a VT.
+  '^display/vdisplay/src/console\.rs:[0-9]+:[0-9]+: (replace hide -> .*|.* in hide)$',
   '^display/vdisplay/src/main\.rs:[0-9]+:[0-9]+: .* in main$',
   # The device scans behind GET /api/sources (DRM cards, ALSA devices, the NDI finder's first
   # wait): device-bound; their shape is vdisplay-config's (mode_text) and the API test's.

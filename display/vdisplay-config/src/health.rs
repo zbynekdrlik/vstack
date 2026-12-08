@@ -107,6 +107,12 @@ pub fn judge(s: &Status) -> (Health, Vec<String>) {
     } else if let Some(w) = &s.window {
         judge_window(s, w, &mut out);
     }
+    if let Some(e) = &s.console_error {
+        out.push((
+            Health::Warn,
+            format!("console not hidden, its text may show while no picture is out: {e}"),
+        ));
+    }
     if let Some(busy) = s.listing_busy_s.filter(|b| *b >= LISTING_WAIT_S as f64) {
         out.push((
             Health::Warn,
@@ -179,6 +185,7 @@ mod tests {
             problems: vec![],
             config: Config::default(),
             config_error: None,
+            console_error: None,
             ndi_connected: true,
             ndi_source_name: Some("STRIH-SNV (program)".into()),
             totals: Default::default(),
@@ -342,6 +349,22 @@ mod tests {
             s.config.audio.source = AudioSource::Off;
         });
         assert_eq!(off, (Health::Ok, vec![]));
+    }
+
+    #[test]
+    fn a_console_left_in_text_mode_warns() {
+        let (h, p) = verdict(|s| s.console_error = Some("KDSETMODE KD_GRAPHICS: EPERM".into()));
+        assert_eq!(
+            (h, p),
+            (
+                Health::Warn,
+                vec![
+                    "console not hidden, its text may show while no picture is out: \
+                     KDSETMODE KD_GRAPHICS: EPERM"
+                        .into()
+                ]
+            )
+        );
     }
 
     #[test]

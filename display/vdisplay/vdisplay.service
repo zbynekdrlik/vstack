@@ -1,7 +1,10 @@
 [Unit]
 Description=vstack vdisplay - program display (one NDI source to HDMI + ALSA)
 Documentation=https://github.com/zbynekdrlik/vstack/issues/51
-After=network-online.target avahi-daemon.service
+# After getty@tty1: getty's TTYReset=yes puts its VT back in text mode when it starts, so
+# vdisplay comes after it and switches the console to graphics (no fbcon text, vstack#51).
+# Ordering only, never Conflicts: the console login on tty1 stays.
+After=network-online.target avahi-daemon.service getty@tty1.service
 Wants=network-online.target
 StartLimitIntervalSec=0
 # Its own service (camera-box #1574, owner 5.12.2026): never tied to a capture service, so a

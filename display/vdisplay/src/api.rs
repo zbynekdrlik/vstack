@@ -104,6 +104,11 @@ impl AppState {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
+            console_error: c
+                .console_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             ndi_connected: source.is_some(),
             ndi_source_name: source,
             totals: c.totals(),

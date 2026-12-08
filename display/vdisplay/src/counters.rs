@@ -34,6 +34,8 @@ pub struct Counters {
     pub picture_hold_us: AtomicI64,
     /// The limiter's deepest gain reduction over the last window (milli-dB, 0 or negative).
     pub limiter_reduction_mdb: AtomicI64,
+    /// Why the console could not be put in graphics mode (`None` = hidden, or no console).
+    pub console_error: std::sync::Mutex<Option<String>>,
     /// The NDI source connected now (`None` while not connected).
     pub ndi_source_name: std::sync::Mutex<Option<String>>,
 }

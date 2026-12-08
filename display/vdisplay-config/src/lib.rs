@@ -391,6 +391,10 @@ pub struct Status {
     pub config: Config,
     /// Why the config file was refused at start (the service then runs on the defaults).
     pub config_error: Option<String>,
+    /// Why the box's text console could not be hidden (its VT put in graphics mode): fbcon text
+    /// and its cursor may then show whenever no picture is out. `None` = hidden, or no console.
+    #[serde(default)]
+    pub console_error: Option<String>,
     pub ndi_connected: bool,
     /// The NDI source actually connected (also when `video.ndi_source` is null, the fleet
     /// default); `None` while not connected.

@@ -554,7 +554,20 @@ pub fn run_video(
     running: Arc<AtomicBool>,
 ) {
     let mut warned: Option<String> = None;
+    let mut console = crate::console::Console::default();
     while running.load(Ordering::Relaxed) {
+        // Before every open (the start, a reopen, each retry): the console never shows while
+        // no picture is out, also after this process is gone.
+        let (line, error) = console.report(crate::console::hide());
+        match line {
+            Some((true, l)) => tracing::warn!("{l}"),
+            Some((false, l)) => tracing::info!("{l}"),
+            None => {}
+        }
+        *counters
+            .console_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = error;
         let want: Config = config.borrow().clone();
         let mut out = match KmsOutput::open(&want.output) {
             Ok(o) => o,
