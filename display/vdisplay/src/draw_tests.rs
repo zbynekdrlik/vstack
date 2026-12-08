@@ -646,6 +646,11 @@ fn a_change_of_height_or_width_alone_scales() {
         &mut xs
     ));
     assert_eq!(dst, [row, row].concat());
+    assert_eq!(
+        xs.len(),
+        3 + 2,
+        "the key and one source column per output pixel"
+    );
     let two = [
         &red[..],
         &blue[..],
@@ -669,4 +674,72 @@ fn a_change_of_height_or_width_alone_scales() {
     assert_eq!(dst[..4], [luma709(&red), u, luma709(&blue), v]);
     assert_eq!(dst[4..6], [0, 0], "pitch padding untouched");
     assert_eq!(dst[6..10], [luma709(&blue), u2, luma709(&red), v2]);
+}
+
+/// The pair's chroma is the ROUNDED average (half up): blue and red 1 and 2 average to 2, which
+/// tips U and V over to 129; a truncated average (1) leaves both at 128.
+#[test]
+fn the_pairs_chroma_averages_rounding_half_up() {
+    assert_eq!(chroma709(&[1, 0, 2, 0], &[2, 0, 1, 0]), (129, 129));
+    assert_eq!(chroma709(&[1, 0, 1, 0], &[1, 0, 1, 0]), (128, 128));
+}
+
+/// The same size, wider than one pair: every pair of every row is converted, the pitch's
+/// padding left alone (the row slice is the width's 2 bytes per pixel, not more or less).
+#[test]
+fn an_unscaled_rgb_frame_converts_every_pair_of_a_row() {
+    let (red, blue) = ([0u8, 0, 255, 0], [255u8, 0, 0, 0]);
+    let src = [red, blue, blue, red].concat();
+    let mut dst = vec![0xAAu8; 10];
+    let mut xs = Vec::new();
+    assert!(draw_rgb_as_yuv(
+        pic(&src, 4, 1, 16),
+        &mut dst,
+        4,
+        1,
+        10,
+        false,
+        &mut xs
+    ));
+    let (u1, v1) = chroma709(&red, &blue);
+    let (u2, v2) = chroma709(&blue, &red);
+    assert_eq!(
+        dst,
+        [
+            u1,
+            luma709(&red),
+            v1,
+            luma709(&blue),
+            u2,
+            luma709(&blue),
+            v2,
+            luma709(&red),
+            0xAA,
+            0xAA
+        ]
+    );
+    assert!(xs.is_empty(), "no column map at the same size");
+}
+
+/// Scaled, the output row comes from the source row it lands on: 2 rows to 4 gives each twice.
+#[test]
+fn a_scaled_rgb_frame_takes_each_output_row_from_its_source_row() {
+    let (red, blue) = ([0u8, 0, 255, 0], [255u8, 0, 0, 0]);
+    let src = [red, blue, blue, red].concat();
+    let mut dst = vec![0u8; 16];
+    let mut xs = Vec::new();
+    assert!(draw_rgb_as_yuv(
+        pic(&src, 2, 2, 8),
+        &mut dst,
+        2,
+        4,
+        4,
+        false,
+        &mut xs
+    ));
+    let (u1, v1) = chroma709(&red, &blue);
+    let (u2, v2) = chroma709(&blue, &red);
+    let first = [u1, luma709(&red), v1, luma709(&blue)];
+    let second = [u2, luma709(&blue), v2, luma709(&red)];
+    assert_eq!(dst, [first, first, second, second].concat());
 }

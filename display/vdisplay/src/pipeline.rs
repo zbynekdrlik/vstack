@@ -488,13 +488,14 @@ impl<F: VideoFrame> Shared<F> {
     /// The output's format once known, waiting up to `timeout` for the first open (or failure).
     pub fn wait_output(&self, timeout: Duration) -> OutputKind {
         let deadline = Instant::now() + timeout;
-        loop {
+        while Instant::now() < deadline {
             let k = self.output();
-            if k != OutputKind::Unknown || Instant::now() >= deadline {
+            if k != OutputKind::Unknown {
                 return k;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        self.output()
     }
 
     /// No wait at all, at once (no source: nothing to slew across).

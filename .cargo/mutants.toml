@@ -51,6 +51,9 @@ exclude_re = [
   # Mapping's Drop: munmap of the range mmap gave never fails; `==` only logs a warning on the
   # success, the range is unmapped either way (a_mapping_is_unmapped_when_dropped).
   '^display/vdisplay/src/kms\.rs:263:72: replace != with == in <impl Drop for Mapping>::drop$',
+  # swap_pairs: the two shifted halves are masked to disjoint bits (0xff00ff00 and 0x00ff00ff),
+  # so `|` and `^` give the same word.
+  '^display/vdisplay/src/draw\.rs:248:30: replace \| with \^ in swap_pairs$',
   # Processor::process: at peak == ceiling the target ceiling / peak is 1.0 either way; at
   # target == env the attack sets env = target and the release step lands on it (next == env).
   '^display/vdisplay/src/limiter\.rs:60:34: replace > with >= in Processor::process$',
