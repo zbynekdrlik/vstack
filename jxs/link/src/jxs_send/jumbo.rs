@@ -91,25 +91,29 @@ impl LinkSize {
         self.ctl.window()
     }
 
-    fn log(&self, e: Option<JumboEvent>) {
+    /// Log a switch (INFO up, WARN down); the line logged, for the tests.
+    fn log(&self, e: Option<JumboEvent>) -> Option<String> {
         let c = self.ctl.counts();
-        match e {
-            Some(JumboEvent::Up) => tracing::info!(
+        let line = match e? {
+            JumboEvent::Up => format!(
                 "jxs send: datagram 1472 -> 8972 (probe passed; ups={} downs={}) (vstack#58)",
-                c.ups,
-                c.downs
+                c.ups, c.downs
             ),
-            Some(JumboEvent::Down(r)) => tracing::warn!(
+            JumboEvent::Down(r) => format!(
                 "jxs send: datagram 8972 -> 1472 ({r}; ups={} downs={}) (vstack#58)",
-                c.ups,
-                c.downs
+                c.ups, c.downs
             ),
-            None => {}
+        };
+        if matches!(e, Some(JumboEvent::Up)) {
+            tracing::info!("{line}");
+        } else {
+            tracing::warn!("{line}");
         }
+        Some(line)
     }
 }
 
-#[cfg(all(test, feature = "jxs"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::jxs_link::datagram::PACED_BURST_WIRE;
@@ -277,6 +281,23 @@ mod tests {
             "no back channel, no jumbo"
         );
         assert_eq!(link.window().counts.probes_answered, 0);
+    }
+
+    #[test]
+    fn every_switch_is_logged_with_its_reason_and_counts() {
+        let (_rx, to) = receiver();
+        let tx = JxsSocket::connect(&to).unwrap();
+        let link = LinkSize::new(DatagramSize::DEFAULT, &tx);
+        assert_eq!(link.log(None), None);
+        assert_eq!(
+            link.log(Some(JumboEvent::Up)).as_deref(),
+            Some("jxs send: datagram 1472 -> 8972 (probe passed; ups=0 downs=0) (vstack#58)")
+        );
+        assert_eq!(
+            link.log(Some(JumboEvent::Down(crate::jxs_link::DownReason::Loss)))
+                .as_deref(),
+            Some("jxs send: datagram 8972 -> 1472 (loss; ups=0 downs=0) (vstack#58)")
+        );
     }
 
     #[test]

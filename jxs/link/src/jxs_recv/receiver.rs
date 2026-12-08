@@ -853,6 +853,32 @@ impl JxsReceiver {
 mod tests {
     use super::*;
 
+    /// vstack#58: a probe answer the socket refuses is a counted report error with its reason,
+    /// and an answer that leaves counts in the window's `probes`.
+    #[test]
+    fn a_refused_probe_answer_is_counted_and_named() {
+        let mut rx =
+            JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let ack = jxs_link::ProbeAck {
+            camera_id: 4,
+            seq: 1,
+            len: 8972,
+        };
+        // broadcast without SO_BROADCAST: the kernel refuses the send (EACCES)
+        rx.acks.push(("255.255.255.255:9".parse().unwrap(), ack));
+        rx.answer_probes();
+        assert_eq!((rx.totals().report_errors, rx.totals().probes), (1, 0));
+        let err = rx.take_last_error().expect("the refusal is named");
+        assert!(
+            err.contains("jumbo probe answer to 255.255.255.255:9"),
+            "{err}"
+        );
+        rx.acks.push(("127.0.0.1:9".parse().unwrap(), ack));
+        rx.acks.push(("127.0.0.1:9".parse().unwrap(), ack));
+        rx.answer_probes();
+        assert_eq!((rx.totals().report_errors, rx.totals().probes), (1, 2));
+    }
+
     #[test]
     fn neither_an_opened_nor_a_joined_frame_is_a_codec_sample() {
         // vstack#52: a joined frame's decode time and lateness are the receiver's start

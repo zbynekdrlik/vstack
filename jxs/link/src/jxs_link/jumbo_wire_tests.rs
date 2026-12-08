@@ -276,6 +276,45 @@ fn a_cut_or_off_grid_jumbo_parity_is_refused() {
         f.on_parity(&moved, &mut out).is_err(),
         "not a group's first offset"
     );
+    // index 3 of a long slice: on its grid, but no group starts there
+    build_slice_datagrams_sized(J, base(3, 2, 69), &slice(60_000, 2), &mut data).unwrap();
+    build_parity_sized(J, &data, &mut par);
+    let mut third = par[..J.bytes()].to_vec();
+    third[12..14].copy_from_slice(&((3 * 8956) as u16).to_le_bytes());
+    assert!(
+        f.on_parity(&third, &mut out).is_err(),
+        "a parity off a group's first datagram"
+    );
+}
+
+/// A datagram of the other grid in a slice's group is refused, not folded into it: it would mark
+/// a 1472 datagram as received and the group could never rebuild the one really lost.
+#[test]
+fn fec_refuses_a_datagram_of_the_other_grid_in_a_group() {
+    let s = slice(20_000, 3);
+    let small = built(D, base(5, 0, 1), &s);
+    let big = built(J, base(5, 0, 1), &s);
+    let mut par = Vec::new();
+    let mut data = Vec::new();
+    build_slice_datagrams_sized(D, base(5, 0, 1), &s, &mut data).unwrap();
+    build_parity_sized(D, &data, &mut par);
+    let mut f = FecRepair::default();
+    let mut out = Vec::new();
+    let feed = |f: &mut FecRepair, d: &[u8], out: &mut Vec<u8>| {
+        let h = PacketHeader::decode(d).unwrap();
+        f.on_data(&h, &d[HEADER_LEN..], out)
+    };
+    assert!(!feed(&mut f, &small[0], &mut out));
+    // the jumbo datagram at 8956 sits at index 1 of group 0 on its own grid
+    assert!(
+        !feed(&mut f, &big[1], &mut out),
+        "the other grid is refused"
+    );
+    for d in &small[2..FEC_GROUP] {
+        assert!(!feed(&mut f, d, &mut out));
+    }
+    assert!(f.on_parity(&par[..D.bytes()], &mut out).unwrap());
+    assert_eq!(out, small[1], "the lost 1472 datagram is rebuilt");
 }
 
 /// Dante shares the link (owner 8.12.2026): no send carries more wire bytes than one of today's.

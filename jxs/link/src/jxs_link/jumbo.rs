@@ -292,8 +292,8 @@ impl JumboControl {
     pub fn on_frame(&mut self, tc: u64) {
         // a timecode stepped back below the first jumbo frame restarts the mark, or no report
         // would ever count as jumbo-only again
-        if self.size.is_jumbo() && self.first_jumbo_tc.is_none_or(|f| tc < f) {
-            self.first_jumbo_tc = Some(tc);
+        if self.size.is_jumbo() {
+            self.first_jumbo_tc = Some(self.first_jumbo_tc.map_or(tc, |f| f.min(tc)));
         }
     }
 

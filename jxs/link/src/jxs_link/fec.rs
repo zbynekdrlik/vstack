@@ -163,10 +163,8 @@ impl FecRepair {
         }
         let key = (h.timecode_100ns, h.slice_index, g as u16);
         let group = self.groups.entry(key).or_insert_with(|| Group {
-            header: PacketHeader {
-                offset: (g * FEC_GROUP * seg) as u16,
-                ..*h
-            },
+            // the rebuild writes the lost datagram's own offset; only the slice fields are kept
+            header: *h,
             seg,
             xor: vec![0; seg],
             have: 0,

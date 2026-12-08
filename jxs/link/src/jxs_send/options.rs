@@ -266,6 +266,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_datagram_permission_is_kept_beside_the_other_options() {
+        use crate::jxs_link::DatagramSize;
+        let o = SenderOptions::new(BppMode::Fixed(8), None).with_pace(700);
+        assert_eq!(o.datagram, DatagramSize::DEFAULT, "1472 only by default");
+        let j = o.with_datagram(DatagramSize::JUMBO);
+        assert_eq!((j.datagram, j.pace_mbps), (DatagramSize::JUMBO, 700));
+    }
+
+    #[test]
     fn resends_keep_the_receivers_held_frames_plus_one() {
         let o = SenderOptions::new(BppMode::Fixed(8), None);
         assert_eq!((o.resend_frames, o.resend_cap), (0, 0), "off by default");

@@ -407,6 +407,27 @@ mod tests {
         assert_eq!(r.counts.resent, 0);
     }
 
+    /// vstack#58: after a size switch a frame kept at the other size is missed, never resent
+    /// (its datagrams would not fit the socket's new cut).
+    #[test]
+    fn a_frame_of_the_other_size_is_missed_after_a_switch() {
+        let mut r = Resender::new(2);
+        r.record(100, 0, 3, &slice(100, 0, 2 * SEG));
+        r.set_size(DatagramSize::JUMBO);
+        let mut out = Vec::new();
+        let want = vec![Want {
+            slice_index: 0,
+            whole: false,
+            mask: 0b11,
+        }];
+        r.gather(&req(100, want.clone()), Instant::now(), None, &mut out);
+        assert!(out.is_empty());
+        assert_eq!((r.counts.missed, r.counts.resent), (2, 0));
+        r.set_size(DatagramSize::DEFAULT);
+        r.gather(&req(100, want), Instant::now(), None, &mut out);
+        assert_eq!(r.counts.resent, 2, "back at its own size it is resent");
+    }
+
     #[test]
     fn the_caps_hold_per_frame_and_per_second() {
         let mut r = Resender::new(2);

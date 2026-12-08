@@ -26,9 +26,8 @@ pub struct JxsSocket {
     read_errors: AtomicU64,
     /// The link's datagram size (vstack#58): the GSO segment size and the per-datagram fallback.
     size: DatagramSize,
-    /// vstack#58: the newest jumbo probe answer read with the reports (`1 << 63 | seq << 16 |
-    /// len`, 0 = none since the last take).
-    probe_ack: AtomicU64,
+    /// vstack#58: the newest jumbo probe answer read with the reports, none since the last take.
+    probe_ack: std::sync::Mutex<Option<jxs_link::ProbeAck>>,
     /// vstack#58: the kernel refused a jumbo send (`EMSGSIZE` / `EINVAL`) since the last take.
     size_refused: AtomicBool,
 }
@@ -86,7 +85,7 @@ impl JxsSocket {
             mark_asked: egress_mark,
             read_errors: AtomicU64::new(0),
             size,
-            probe_ack: AtomicU64::new(0),
+            probe_ack: std::sync::Mutex::new(None),
             size_refused: AtomicBool::new(false),
         })
     }
@@ -135,12 +134,10 @@ impl JxsSocket {
 
     /// vstack#58: the newest jumbo probe answer about `camera_id` read since the last call.
     pub fn take_probe_ack(&self) -> Option<jxs_link::ProbeAck> {
-        let v = self.probe_ack.swap(0, Ordering::Relaxed);
-        (v >> 63 == 1).then_some(jxs_link::ProbeAck {
-            camera_id: (v >> 48) as u8,
-            seq: (v >> 16) as u32,
-            len: v as u16,
-        })
+        self.probe_ack
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// vstack#58: whether the kernel refused a jumbo send since the last call.
@@ -149,8 +146,10 @@ impl JxsSocket {
     }
 
     fn note_ack(&self, a: jxs_link::ProbeAck) {
-        let v = 1u64 << 63 | (a.camera_id as u64) << 48 | (a.seq as u64) << 16 | a.len as u64;
-        self.probe_ack.store(v, Ordering::Relaxed);
+        *self
+            .probe_ack
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(a);
     }
 
     /// A send error: on a jumbo link `EMSGSIZE` / `EINVAL` mean the route cannot carry the size.
@@ -623,6 +622,98 @@ mod tests {
                 "SO_MARK attempted and refused"
             );
         }
+    }
+
+    /// vstack#58: the don't-fragment discipline really lands on the socket.
+    #[test]
+    fn forbidding_fragments_sets_pmtudisc_do() {
+        let tx = JxsSocket::connect("127.0.0.1:9").unwrap();
+        let fd = tx.sock.as_raw_fd();
+        assert_ne!(
+            get_int_opt(fd, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER),
+            libc::IP_PMTUDISC_DO as i64
+        );
+        assert!(tx.forbid_fragments());
+        assert_eq!(
+            get_int_opt(fd, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER),
+            libc::IP_PMTUDISC_DO as i64
+        );
+    }
+
+    /// vstack#58: a size switch and a probe keep GSO on, cut at the link's size.
+    #[test]
+    fn a_size_switch_and_a_probe_keep_gso_at_the_links_size() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut tx = JxsSocket::connect(&rx.local_addr().unwrap().to_string()).unwrap();
+        let fd = tx.sock.as_raw_fd();
+        assert!(tx.gso());
+        let seg = |fd| get_int_opt(fd, libc::SOL_UDP, UDP_SEGMENT);
+        assert_eq!(tx.datagram(), DatagramSize::DEFAULT);
+        tx.set_datagram(DatagramSize::JUMBO);
+        assert_eq!(tx.datagram(), DatagramSize::JUMBO);
+        assert!(tx.gso(), "8972 is a segment size the kernel takes");
+        assert_eq!(seg(fd), 8972);
+        let mut probe = Vec::new();
+        jxs_link::jumbo::encode_probe(4, 1, &mut probe);
+        tx.send_probe(&probe).unwrap();
+        assert!(tx.gso());
+        assert_eq!(seg(fd), 8972, "restored after the probe");
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let mut b = vec![0u8; 65536];
+        assert_eq!(
+            rx.recv(&mut b).unwrap(),
+            8972,
+            "the probe left as one datagram"
+        );
+        tx.set_datagram(DatagramSize::DEFAULT);
+        assert_eq!((tx.gso(), seg(fd)), (true, 1472));
+    }
+
+    /// vstack#58: only an answer about this link's camera is taken.
+    #[test]
+    fn a_probe_answer_about_another_camera_is_not_taken() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tx = JxsSocket::connect(&rx.local_addr().unwrap().to_string()).unwrap();
+        let back = tx.sock.local_addr().unwrap();
+        let ack = |camera_id| jxs_link::ProbeAck {
+            camera_id,
+            seq: 0x0102_0304,
+            len: 8972,
+        };
+        rx.send_to(&ack(7).encode(), back).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(tx.take_report(4).is_none());
+        assert_eq!(tx.take_probe_ack(), None, "camera 7 is not this link's");
+        rx.send_to(&ack(4).encode(), back).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        tx.take_report(4);
+        assert_eq!(tx.take_probe_ack(), Some(ack(4)));
+        assert_eq!(tx.take_probe_ack(), None, "taken once");
+    }
+
+    /// vstack#58: a jumbo GSO send the kernel refuses (here EINVAL: more than 64 segments of the
+    /// socket's segment size) is counted and flagged and leaves GSO on; the same refusal at 1472
+    /// is today's fallback, one send per datagram, with no flag.
+    #[test]
+    fn a_refused_jumbo_gso_send_flags_the_size_and_keeps_gso() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut tx = JxsSocket::connect(&rx.local_addr().unwrap().to_string()).unwrap();
+        let fd = tx.sock.as_raw_fd();
+        tx.set_datagram(DatagramSize::JUMBO);
+        assert!(set_int_opt(fd, libc::SOL_UDP, UDP_SEGMENT, 100));
+        let two = vec![0x4Au8; 2 * 8972];
+        let sent = tx.send_in_groups(&two, None, 2);
+        assert_eq!(sent.errors, 1);
+        assert!(tx.take_size_refused());
+        assert!(tx.gso(), "the size, not the offload, was refused");
+        tx.set_datagram(DatagramSize::DEFAULT);
+        assert!(set_int_opt(fd, libc::SOL_UDP, UDP_SEGMENT, 10));
+        let forty = vec![0x4Au8; 40 * DATAGRAM_LEN];
+        let sent = tx.send_in_groups(&forty, None, 40);
+        assert_eq!(sent.errors, 0, "resent one datagram at a time");
+        assert!(!tx.take_size_refused());
+        assert!(!tx.gso(), "today's fallback");
     }
 
     #[test]
