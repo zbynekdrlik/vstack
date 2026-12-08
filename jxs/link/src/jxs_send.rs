@@ -624,6 +624,7 @@ mod probe;
 #[cfg(feature = "jxs")]
 mod resend;
 // vstack#58: the jumbo probe, its answers and the size switches
+#[cfg(feature = "jxs")]
 mod jumbo;
 #[cfg(feature = "jxs")]
 pub use resend::{ResendCounts, MAX_RESEND_PER_FRAME, RESEND_SHARE_PCT};
