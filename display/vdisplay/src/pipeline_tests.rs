@@ -175,7 +175,8 @@ fn waiting_for_a_held_frame_sleeps_until_it_is_due() {
     assert_eq!((got.data[0], due), (1, t + Duration::from_millis(150)));
     assert!(Instant::now() >= due);
     // a wait, never a spin until the due time
-    assert!(spent < Duration::from_millis(30), "{spent:?} of CPU");
+    // (~30 µs on dev1; a loop re-checking until due burns ~13 ms over these 150 ms)
+    assert!(spent < Duration::from_millis(3), "{spent:?} of CPU");
 }
 
 #[test]
