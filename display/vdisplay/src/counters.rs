@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
-pub use vdisplay_config::{Rates, Totals};
+pub use vdisplay_config::{Rates, Totals, VideoBandwidth};
 
 /// The most draw times kept per rate period (a second holds 60 at 60 fps): later ones in the
 /// same period are not counted.
@@ -54,11 +54,23 @@ pub fn thread_minor_faults() -> u64 {
 }
 
 fn minflt(who: libc::c_int) -> u64 {
+    rusage(who).map_or(0, |u| u.ru_minflt as u64)
+}
+
+fn rusage(who: libc::c_int) -> Option<libc::rusage> {
     let mut u: libc::rusage = unsafe { std::mem::zeroed() };
-    if unsafe { libc::getrusage(who, &mut u) } != 0 {
-        return 0;
-    }
-    u.ru_minflt as u64
+    (unsafe { libc::getrusage(who, &mut u) } == 0).then_some(u)
+}
+
+/// A `timeval` as µs (a negative field, never from the kernel, reads as 0).
+fn timeval_us(t: libc::timeval) -> u64 {
+    u64::try_from(t.tv_sec).unwrap_or(0) * 1_000_000 + u64::try_from(t.tv_usec).unwrap_or(0)
+}
+
+/// This process's CPU time since it started, user + system, every thread (µs, getrusage,
+/// vstack#51); 0 if unreadable.
+pub fn cpu_us() -> u64 {
+    rusage(libc::RUSAGE_SELF).map_or(0, |u| timeval_us(u.ru_utime) + timeval_us(u.ru_stime))
 }
 
 #[derive(Debug, Default)]
@@ -97,6 +109,11 @@ pub struct Counters {
     pub ndi_source_name: std::sync::Mutex<Option<String>>,
     /// The copies into the output's back buffer since the last rate reading.
     pub draws: std::sync::Mutex<DrawSamples>,
+    /// What the connected NDI receiver takes: its pixel format (the SDK's name) and stream
+    /// (`None` while not connected, vstack#51).
+    pub receive: std::sync::Mutex<Option<(&'static str, VideoBandwidth)>>,
+    /// The open HDMI output's buffer format (`None` while no output is open, vstack#51).
+    pub output_format: std::sync::Mutex<Option<&'static str>>,
 }
 
 impl Counters {
@@ -106,6 +123,24 @@ impl Counters {
             .ndi_source_name
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = name;
+    }
+
+    /// Note what the connected receiver takes (`None` = disconnected).
+    pub fn set_receive(&self, r: Option<(&'static str, VideoBandwidth)>) {
+        *self.receive.lock().unwrap_or_else(|e| e.into_inner()) = r;
+    }
+
+    pub fn receive(&self) -> Option<(&'static str, VideoBandwidth)> {
+        *self.receive.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Note the open output's buffer format (`None` = no output).
+    pub fn set_output_format(&self, f: Option<&'static str>) {
+        *self.output_format.lock().unwrap_or_else(|e| e.into_inner()) = f;
+    }
+
+    pub fn output_format(&self) -> Option<&'static str> {
+        *self.output_format.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn source(&self) -> Option<String> {
@@ -142,6 +177,7 @@ impl Counters {
             audio_reopen_drops: r(&self.audio_reopen_drops),
             av_corrections: r(&self.av_corrections),
             minor_faults: minor_faults(),
+            cpu_us: cpu_us(),
         }
     }
 
@@ -183,6 +219,7 @@ mod tests {
                 audio_reopen_drops: 9,
                 av_corrections: 7,
                 minor_faults: got.minor_faults,
+                cpu_us: got.cpu_us,
             }
         );
     }
@@ -216,6 +253,67 @@ mod tests {
         );
         // the process counts every thread's faults, never fewer than this one's
         assert!(after >= thread_after);
+    }
+
+    /// vstack#51: the process's CPU time grows by at least what a busy thread spent (the
+    /// thread's own CPU time, so a loaded machine taking the thread off the CPU changes nothing),
+    /// and a timeval reads as µs.
+    #[test]
+    fn cpu_time_counts_a_busy_thread() {
+        let thread_us = || {
+            let u = rusage(libc::RUSAGE_THREAD).unwrap();
+            timeval_us(u.ru_utime) + timeval_us(u.ru_stime)
+        };
+        let (before, thread_before) = (cpu_us(), thread_us());
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut x = 0u64;
+        while thread_us() - thread_before < 100_000 {
+            assert!(std::time::Instant::now() < deadline, "no CPU in 30 s");
+            for _ in 0..10_000 {
+                x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+            }
+        }
+        let spent = thread_us() - thread_before;
+        let after = cpu_us();
+        assert!(
+            after - before >= spent,
+            "{before} -> {after}, thread {spent}"
+        );
+        // the sum of user and system time, read between two raw readings of the same
+        let self_us = || {
+            let u = rusage(libc::RUSAGE_SELF).unwrap();
+            timeval_us(u.ru_utime) + timeval_us(u.ru_stime)
+        };
+        let (lo, now, hi) = (self_us(), cpu_us(), self_us());
+        assert!(lo <= now && now <= hi, "{lo} <= {now} <= {hi}");
+        assert!(Counters::default().totals().cpu_us >= after);
+        assert_eq!(
+            timeval_us(libc::timeval {
+                tv_sec: 2,
+                tv_usec: 345_678
+            }),
+            2_345_678
+        );
+        assert_eq!(
+            timeval_us(libc::timeval {
+                tv_sec: -1,
+                tv_usec: -5
+            }),
+            0
+        );
+    }
+
+    #[test]
+    fn the_receive_and_the_output_format_are_noted() {
+        let c = Counters::default();
+        assert_eq!((c.receive(), c.output_format()), (None, None));
+        c.set_receive(Some(("UYVY_BGRA", VideoBandwidth::Preview)));
+        c.set_output_format(Some("UYVY"));
+        assert_eq!(c.receive(), Some(("UYVY_BGRA", VideoBandwidth::Preview)));
+        assert_eq!(c.output_format(), Some("UYVY"));
+        c.set_receive(None);
+        c.set_output_format(None);
+        assert_eq!((c.receive(), c.output_format()), (None, None));
     }
 
     #[test]

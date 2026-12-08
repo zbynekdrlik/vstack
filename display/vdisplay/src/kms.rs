@@ -5,12 +5,14 @@
 //! cambox (camera-box #1574), and it cannot set a mode without a kernel cmdline and a reboot.
 
 use crate::config::{parse_output_mode, OutputMode, OutputSettings};
+pub use crate::draw::*;
 use anyhow::{anyhow, bail, Context, Result};
 use drm::buffer::{Buffer as _, DrmFourcc};
 use drm::control::{
-    connector, crtc, dumbbuffer::DumbBuffer, framebuffer, Device as ControlDevice, Event, Mode,
-    PageFlipFlags,
+    connector, crtc, dumbbuffer::DumbBuffer, framebuffer, plane, property, Device as ControlDevice,
+    Event, FbCmd2Flags, Mode, PageFlipFlags,
 };
+use drm::Device as _;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
@@ -119,71 +121,6 @@ fn cea_mode(m: OutputMode) -> Option<Mode> {
         type_: drm_ffi::DRM_MODE_TYPE_USERDEF,
         name,
     }))
-}
-
-/// A frame in this FourCC can be drawn: BGRX or BGRA (what the receiver asks the SDK for), whose
-/// bytes are XRGB8888 in memory.
-pub fn drawable(fourcc: u32) -> bool {
-    fourcc == u32::from_le_bytes(*b"BGRX") || fourcc == u32::from_le_bytes(*b"BGRA")
-}
-
-/// A BGRX/BGRA picture (4 bytes a pixel) to draw.
-#[derive(Debug, Clone, Copy)]
-pub struct Picture<'a> {
-    pub data: &'a [u8],
-    pub width: usize,
-    pub height: usize,
-    pub stride: usize,
-}
-
-/// Draw `src` over the whole `dst` (XRGB8888, `pitch` bytes a row): a straight row copy when the
-/// sizes match, else nearest-neighbour scaling. NDI's BGRX bytes are XRGB8888 in memory, so no
-/// pixel conversion. A picture too short for its claimed size draws nothing (returns false).
-pub fn draw(src: Picture<'_>, dst: &mut [u8], width: usize, height: usize, pitch: usize) -> bool {
-    draw_with(src, dst, width, height, pitch, &mut Vec::new())
-}
-
-/// [`draw`] with the scaling's column map kept in `xs` across calls: rebuilt only when the sizes
-/// change, never allocated per frame.
-pub fn draw_with(
-    src: Picture<'_>,
-    dst: &mut [u8],
-    width: usize,
-    height: usize,
-    pitch: usize,
-    xs: &mut Vec<usize>,
-) -> bool {
-    let row = src.width * 4;
-    if src.width == 0
-        || src.height == 0
-        || src.stride < row
-        || src.data.len() < src.stride * (src.height - 1) + row
-        || pitch < width * 4
-        || dst.len() < pitch * height
-    {
-        return false;
-    }
-    if src.width == width && src.height == height {
-        for y in 0..height {
-            dst[y * pitch..y * pitch + row]
-                .copy_from_slice(&src.data[y * src.stride..y * src.stride + row]);
-        }
-        return true;
-    }
-    // The map is keyed by both widths: its first entry holds the source width it was built for.
-    if xs.len() != width + 1 || xs[0] != src.width {
-        xs.clear();
-        xs.push(src.width);
-        xs.extend((0..width).map(|x| x * src.width / width * 4));
-    }
-    for y in 0..height {
-        let s = &src.data[(y * src.height / height) * src.stride..];
-        let d = &mut dst[y * pitch..y * pitch + width * 4];
-        for (px, &sx) in d.as_chunks_mut::<4>().0.iter_mut().zip(xs[1..].iter()) {
-            px.copy_from_slice(&s[sx..sx + 4]);
-        }
-    }
-    true
 }
 
 /// The DRM card nodes among `names` (a directory's entries): `card<N>` only, in number order.
@@ -353,10 +290,70 @@ pub struct KmsOutput {
     height: usize,
     /// What the log and the status name it by: `card path / connector / WxH@Hz`.
     pub label: String,
+    /// The buffers' pixel format (vstack#51).
+    format: OutFormat,
     /// This process set the CRTC's mode (only then does Drop turn it off).
     mode_set: bool,
-    /// The scaling's column map, kept across frames.
-    xs: Vec<usize>,
+    /// The scaling's column maps, kept across frames.
+    maps: ColumnMaps,
+}
+
+/// A dumb buffer as ADDFB2 takes it: one plane in the buffer's FourCC (drm 0.15 implements
+/// `PlanarBuffer` only for its GBM-like types).
+struct Packed<'a>(&'a DumbBuffer);
+
+impl drm::buffer::PlanarBuffer for Packed<'_> {
+    fn size(&self) -> (u32, u32) {
+        self.0.size()
+    }
+    fn format(&self) -> DrmFourcc {
+        self.0.format()
+    }
+    fn modifier(&self) -> Option<drm::buffer::DrmModifier> {
+        None
+    }
+    fn pitches(&self) -> [u32; 4] {
+        [self.0.pitch(), 0, 0, 0]
+    }
+    fn handles(&self) -> [Option<drm::buffer::Handle>; 4] {
+        [Some(self.0.handle()), None, None, None]
+    }
+    fn offsets(&self) -> [u32; 4] {
+        [0; 4]
+    }
+}
+
+/// `DRM_PLANE_TYPE_PRIMARY`, the value of a plane's `type` property.
+const PLANE_TYPE_PRIMARY: u64 = 1;
+
+/// The primary plane `crtc` scans out through, and the FourCCs it takes (vstack#51). Needs the
+/// universal-planes client cap: without it the kernel lists overlay planes only.
+fn primary_plane(
+    card: &Card,
+    res: &drm::control::ResourceHandles,
+    crtc: crtc::Handle,
+) -> Result<(plane::Handle, Vec<u32>)> {
+    card.set_client_capability(drm::ClientCapability::UniversalPlanes, true)
+        .context("asking for universal planes")?;
+    for h in card.plane_handles().context("listing the planes")? {
+        let info = card.get_plane(h).context("reading a plane")?;
+        if !res.filter_crtcs(info.possible_crtcs()).contains(&crtc) {
+            continue;
+        }
+        let props = card
+            .get_properties(h)
+            .context("reading a plane's properties")?;
+        let primary = props.iter().any(|(p, v)| {
+            *v == PLANE_TYPE_PRIMARY
+                && card
+                    .get_property(*p)
+                    .is_ok_and(|i| i.name().to_bytes() == b"type")
+        });
+        if primary {
+            return Ok((h, info.formats().to_vec()));
+        }
+    }
+    bail!("no primary plane for the CRTC")
 }
 
 impl KmsOutput {
@@ -458,6 +455,15 @@ impl KmsOutput {
             .ok_or_else(|| anyhow!("{}: no CRTC can drive it", views[ci].name))?;
         let (w, h) = mode.size();
         let label = format!("{path} {} {w}x{h}@{}", views[ci].name, mode.vrefresh());
+        // The primary plane's formats decide the buffers' (vstack#51); unreadable = XRGB8888.
+        // Every note is logged once the output is set: a failing open is retried every RETRY,
+        // and only its final error is logged (deduplicated by the caller).
+        let mut notes: Vec<String> = Vec::new();
+        let plane = primary_plane(&card, &res, crtc)
+            .inspect_err(|e| notes.push(format!("{e:#}; drawing XRGB8888")))
+            .ok();
+        let formats = plane.as_ref().map_or(&[][..], |p| &p.1[..]);
+        let chosen = choose_format(formats, w.into());
         // Owned from here on: an error below drops it, and Drop frees whatever was made.
         let mut out = Self {
             card,
@@ -466,67 +472,164 @@ impl KmsOutput {
             back: 1,
             width: w.into(),
             height: h.into(),
+            format: chosen,
             label,
             mode_set: false,
-            xs: Vec::new(),
+            maps: ColumnMaps::default(),
         };
+        let mut failed: Option<anyhow::Error> = None;
+        for format in format_attempts(chosen) {
+            if let Some(e) = failed.take() {
+                notes.push(format!("{e:#}; falling back to {}", format.name()));
+                out.free_buffers();
+            }
+            out.format = format;
+            let set = out.make_buffers(format).and_then(|()| {
+                out.card
+                    .set_crtc(
+                        crtc,
+                        Some(out.buffers[0].1),
+                        (0, 0),
+                        &[conn.handle()],
+                        Some(mode),
+                    )
+                    .context("setting the mode (is another process the DRM master?)")
+            });
+            match set {
+                Ok(()) => break,
+                Err(e) => failed = Some(e.context(format.name())),
+            }
+        }
+        if let Some(e) = failed {
+            // the refused YUV attempt goes with the final error
+            return Err(notes.into_iter().fold(e, |e, n| e.context(n)));
+        }
+        for n in &notes {
+            tracing::warn!("kms: {}: {n}", out.label);
+        }
+        out.mode_set = true;
+        if let (true, Some((plane, _))) = (out.format.is_yuv(), &plane) {
+            out.set_yuv_properties(*plane);
+        }
+        tracing::info!(
+            "kms: output {} set, {} buffers (the primary plane takes {})",
+            out.label,
+            out.format.name(),
+            formats
+                .iter()
+                .map(|f| DrmFourcc::try_from(*f)
+                    .map_or_else(|_| format!("{f:#010x}"), |f| f.to_string()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        Ok(out)
+    }
+
+    /// The two dumb buffers in `format`, each mapped once for its life and cleared (black: Y 16,
+    /// U/V 128 for YUV), with their framebuffers. A failure leaves what was made in `buffers`.
+    fn make_buffers(&mut self, format: OutFormat) -> Result<()> {
+        let (w, h) = (self.width as u32, self.height as u32);
         for _ in 0..2 {
-            let db = out
+            let db = self
                 .card
-                .create_dumb_buffer((w.into(), h.into()), DrmFourcc::Xrgb8888, 32)
+                .create_dumb_buffer((w, h), format.fourcc(), format.bpp())
                 .context("creating a dumb buffer")?;
             // DRM_IOCTL_MODE_MAP_DUMB gives the offset to mmap; the kernel sized the buffer at
             // least pitch x height (its pitch, our height).
-            let len = db.pitch() as usize * usize::from(h);
-            let made = drm_ffi::mode::dumbbuffer::map(out.card.as_fd(), db.handle().into(), 0, 0)
-                .and_then(|m| unsafe { Mapping::new(out.card.as_fd(), m.offset, len) })
+            let len = db.pitch() as usize * self.height;
+            let made = drm_ffi::mode::dumbbuffer::map(self.card.as_fd(), db.handle().into(), 0, 0)
+                .and_then(|m| unsafe { Mapping::new(self.card.as_fd(), m.offset, len) })
                 .map(|mut map| {
-                    map.bytes().fill(0);
+                    clear(map.bytes(), format);
                     map
                 })
                 .context("mapping a dumb buffer")
                 .and_then(|map| {
-                    out.card
-                        .add_framebuffer(&db, 24, 32)
+                    // ADDFB2 with the buffer's own FourCC (legacy ADDFB knows RGB depths only)
+                    self.card
+                        .add_planar_framebuffer(&Packed(&db), FbCmd2Flags::empty())
                         .map(|fb| (fb, map))
                         .context("adding a framebuffer")
                 });
             match made {
-                Ok((fb, map)) => out.buffers.push((db, fb, map)),
+                Ok((fb, map)) => self.buffers.push((db, fb, map)),
                 Err(e) => {
-                    let _ = out.card.destroy_dumb_buffer(db);
+                    let _ = self.card.destroy_dumb_buffer(db);
                     return Err(e);
                 }
             }
         }
-        out.card
-            .set_crtc(
-                crtc,
-                Some(out.buffers[0].1),
-                (0, 0),
-                &[conn.handle()],
-                Some(mode),
-            )
-            .context("setting the mode (is another process the DRM master?)")?;
-        out.mode_set = true;
-        tracing::info!("kms: output {} set", out.label);
-        Ok(out)
+        Ok(())
     }
 
-    /// Draw `pic` into the back buffer (mapped since open). `Some(took)` = drawn; `None` = the
-    /// picture was unreadable and nothing changed. The picture is not needed after this: its
-    /// buffer can go back before [`Self::flip`] waits a vblank.
-    pub fn draw(&mut self, pic: Picture<'_>) -> Option<Duration> {
+    fn free_buffers(&mut self) {
+        for (db, fb, map) in self.buffers.drain(..) {
+            drop(map);
+            let _ = self.card.destroy_framebuffer(fb);
+            let _ = self.card.destroy_dumb_buffer(db);
+        }
+    }
+
+    /// BT.709 limited range on the plane ([`YUV_PROPERTIES`]), where it has the property; a
+    /// failure only warns (i915's defaults are these).
+    fn set_yuv_properties(&self, plane: plane::Handle) {
+        let props = match self.card.get_properties(plane) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("kms: reading the plane's properties: {e}");
+                return;
+            }
+        };
+        for (name, want) in YUV_PROPERTIES {
+            let found = props.iter().find_map(|(h, _)| {
+                let info = self.card.get_property(*h).ok()?;
+                (info.name().to_bytes() == name.as_bytes()).then_some((*h, info))
+            });
+            let Some((h, info)) = found else {
+                tracing::info!("kms: the plane has no {name}");
+                continue;
+            };
+            let value = match info.value_type() {
+                property::ValueType::Enum(e) => {
+                    let (_, values) = e.values();
+                    enum_value(
+                        values
+                            .iter()
+                            .filter_map(|v| Some((v.value(), v.name().to_str().ok()?))),
+                        want,
+                    )
+                }
+                _ => None,
+            };
+            match value.map(|v| self.card.set_property(plane, h, v)) {
+                Some(Ok(())) => tracing::info!("kms: plane {name} = {want}"),
+                Some(Err(e)) => tracing::warn!("kms: setting {name} = {want}: {e}"),
+                None => tracing::warn!("kms: the plane's {name} has no {want:?}"),
+            }
+        }
+    }
+
+    /// The output buffers' format.
+    pub fn format(&self) -> OutFormat {
+        self.format
+    }
+
+    /// Draw a frame in `fourcc` into the back buffer (mapped since open). `Some(took)` = drawn;
+    /// `None` = the picture was unreadable and nothing changed. The picture is not needed after
+    /// this: its buffer can go back before [`Self::flip`] waits a vblank.
+    pub fn draw(&mut self, fourcc: u32, pic: Picture<'_>) -> Option<Duration> {
         let (db, _, map) = &mut self.buffers[self.back];
         let pitch = db.pitch() as usize;
         let started = Instant::now();
-        draw_with(
+        draw_frame(
+            fourcc,
             pic,
+            self.format,
             map.bytes(),
             self.width,
             self.height,
             pitch,
-            &mut self.xs,
+            &mut self.maps,
         )
         .then(|| started.elapsed())
     }
@@ -588,11 +691,7 @@ impl Drop for KmsOutput {
         if self.mode_set {
             let _ = self.card.set_crtc(self.crtc, None, (0, 0), &[], None);
         }
-        for (db, fb, map) in self.buffers.drain(..) {
-            drop(map);
-            let _ = self.card.destroy_framebuffer(fb);
-            let _ = self.card.destroy_dumb_buffer(db);
-        }
+        self.free_buffers();
     }
 }
 

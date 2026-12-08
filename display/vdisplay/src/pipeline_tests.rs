@@ -900,3 +900,82 @@ fn clear_lets_every_held_frame_go() {
     assert_eq!(f.data[0], 3);
     assert_eq!(c.totals().video_dropped, 0, "cleared frames are not drops");
 }
+
+/// vstack#51: the receiver asks for UYVY only while the output scans out packed YUV, and takes
+/// the stream `video.bandwidth` names; the input starts on BGRX until an output says otherwise.
+#[test]
+fn the_receiver_asks_for_what_the_output_scans_out_and_the_stream_configured() {
+    let mut v = VideoSettings::default();
+    assert_eq!(recv_options(&v, false), RecvOptions::default());
+    assert_eq!(
+        recv_options(&v, true),
+        RecvOptions {
+            color: RecvColor::UyvyBgra,
+            bandwidth: RecvBandwidth::Highest,
+        }
+    );
+    v.bandwidth = VideoBandwidth::Preview;
+    assert_eq!(
+        recv_options(&v, false),
+        RecvOptions {
+            color: RecvColor::BgrxBgra,
+            bandwidth: RecvBandwidth::Lowest,
+        }
+    );
+    assert_eq!(
+        recv_options(&v, true),
+        RecvOptions {
+            color: RecvColor::UyvyBgra,
+            bandwidth: RecvBandwidth::Lowest,
+        }
+    );
+}
+
+/// vstack#51: the input learns the screen's format once, at the first open or failure; a
+/// failure never forgets a known format (a flapping sink does not reconnect the input).
+#[test]
+fn the_output_kind_is_unknown_until_an_open_and_kept_across_failures() {
+    let s = Shared::<ReceivedFrame>::default();
+    assert_eq!(s.output(), OutputKind::Unknown);
+    let t = Instant::now();
+    assert_eq!(
+        s.wait_output(Duration::from_millis(60)),
+        OutputKind::Unknown
+    );
+    assert!(
+        t.elapsed() >= Duration::from_millis(60),
+        "waited the whole time"
+    );
+    // no output at all: the input asks for BGRX as before, and stops waiting
+    s.output_failed();
+    assert_eq!(s.output(), OutputKind::Rgb);
+    s.output_opened(true);
+    assert_eq!(s.output(), OutputKind::Yuv);
+    s.output_failed();
+    assert_eq!(
+        s.output(),
+        OutputKind::Yuv,
+        "a failure keeps the known format"
+    );
+    s.output_opened(false);
+    assert_eq!(s.output(), OutputKind::Rgb);
+    let t = Instant::now();
+    assert_eq!(s.wait_output(Duration::from_secs(30)), OutputKind::Rgb);
+    assert!(
+        t.elapsed() < Duration::from_secs(1),
+        "a known format is returned at once"
+    );
+    // an open on another thread ends the wait
+    let s = Arc::new(Shared::<ReceivedFrame>::default());
+    let opener = {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            s.output_opened(true);
+        })
+    };
+    let t = Instant::now();
+    assert_eq!(s.wait_output(Duration::from_secs(30)), OutputKind::Yuv);
+    assert!(t.elapsed() < Duration::from_secs(10));
+    opener.join().unwrap();
+}

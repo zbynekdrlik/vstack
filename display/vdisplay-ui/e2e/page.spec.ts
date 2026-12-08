@@ -173,3 +173,54 @@ test("the output's cost is on the page: page faults per second and the draw time
   await expect(figure("Draw µs (p99)")).toHaveText("-");
   expect(consoleLines).toEqual([]);
 });
+
+test("the NDI stream choice is saved and applied, the full picture by default", async ({ page, request }) => {
+  // vstack#51: preview = NDI's low-bandwidth proxy stream (a lighter decode)
+  await open(page);
+  await expect(page.locator("select[name=bandwidth]")).toHaveValue("full");
+  await page.locator("select[name=bandwidth]").selectOption("preview");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.locator("#message")).toHaveText("Saved and applied.");
+  const cfg = await config(request);
+  expect(cfg.video.bandwidth).toBe("preview");
+  // the status echoes the applied config (no NDI source here: no receiver to report its stream)
+  const status = await (await request.get("/api/status")).json();
+  expect(status.config.video.bandwidth).toBe("preview");
+  await page.reload();
+  await expect(page.locator("select[name=bandwidth]")).toHaveValue("preview");
+  // and back
+  await page.locator("select[name=bandwidth]").selectOption("full");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.locator("#message")).toHaveText("Saved and applied.");
+  expect((await config(request)).video.bandwidth).toBe("full");
+  expect(consoleLines).toEqual([]);
+});
+
+test("the service's own CPU use is on the page beside the page faults", async ({ page, request }) => {
+  // vstack#51: the A/B beside camera-box's capture reads it (process utime + stime per period)
+  await open(page);
+  const figure = (label: string) =>
+    page.locator(".figure", { has: page.getByText(label, { exact: true }) }).locator("b");
+  await expect(figure("CPU %")).toHaveText(/^\d+\.\d$/);
+  const first = (await (await request.get("/api/status")).json()).totals.cpu_us;
+  expect(first).toBeGreaterThan(0);
+  // the process keeps spending CPU (its status loop, the page's socket): the total grows
+  await expect
+    .poll(async () => (await (await request.get("/api/status")).json()).totals.cpu_us)
+    .toBeGreaterThan(first);
+  expect(consoleLines).toEqual([]);
+});
+
+test("the formats line is empty while nothing is connected or open", async ({ page, request }) => {
+  // vstack#51: "NDI <colour>, <stream> stream · output <format>" shows only what is known; pinned
+  // to a source no network has and with no DRM card this account can open, neither is
+  const cfg = await config(request);
+  cfg.video.ndi_source = "NO-SUCH-BOX (e2e)";
+  expect((await request.put("/api/config", { data: cfg })).ok()).toBeTruthy();
+  await open(page);
+  await expect(page.locator("#health")).toHaveText("bad");
+  const status = await (await request.get("/api/status")).json();
+  expect([status.ndi_color, status.ndi_bandwidth, status.output_format]).toEqual([null, null, null]);
+  await expect(page.locator("#formats")).toHaveText("");
+  expect(consoleLines).toEqual([]);
+});

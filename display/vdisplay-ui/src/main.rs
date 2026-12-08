@@ -8,7 +8,7 @@ use gloo_net::http::Request;
 use gloo_net::websocket::{futures::WebSocket, Message};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use vdisplay_config::form::{picks, rate, saved, Form, Saved};
+use vdisplay_config::form::{formats, picks, rate, saved, Form, Saved};
 use vdisplay_config::{Config, Health, Sources, Status};
 
 /// How long the page waits before it connects to the status again.
@@ -239,6 +239,9 @@ fn App() -> impl IntoView {
                 {move || status.with(|s| s.as_ref().and_then(|s| s.ndi_source_name.clone()))
                     .map(|n| format!("Source: {n}")).unwrap_or_default()}
             </p>
+            <p class="muted" id="formats">
+                {move || status.with(|s| s.as_ref().map(formats)).unwrap_or_default()}
+            </p>
             <div class="grid">
                 {figure("Presented fps", |s| rate(s.rates.video_presented_fps))}
                 {figure("Received fps", |s| rate(s.rates.video_received_fps))}
@@ -250,6 +253,7 @@ fn App() -> impl IntoView {
                 {figure("Picture delay ms", |s| s.picture_delay_ms.map(rate).unwrap_or_else(|| "-".into()))}
                 {figure("Picture waits ms", |s| rate(s.picture_hold_ms))}
                 {figure("Limiter dB", |s| rate(s.limiter_reduction_db))}
+                {figure("CPU %", |s| rate(s.rates.cpu_pct))}
                 {figure("Page faults / s", |s| rate(s.rates.minor_faults_ps))}
                 {figure("Draw µs (median)", |s| s.rates.draw_median_us.map(rate).unwrap_or_else(|| "-".into()))}
                 {figure("Draw µs (p99)", |s| s.rates.draw_p99_us.map(rate).unwrap_or_else(|| "-".into()))}
@@ -259,6 +263,17 @@ fn App() -> impl IntoView {
             <h2>"Config"</h2>
             <form on:submit=save data-sources=move || if sources_read.get() { "read" } else { "reading" }>
                 {picked("NDI source (blank = fleet default)", "ndi_source", |f| f.ndi_source.clone(), |f, v| f.ndi_source = v, |p| p.ndi.clone())}
+                <label>
+                    <span class="muted">"NDI stream"</span>
+                    <select
+                        name="bandwidth"
+                        prop:value=move || form.with(|f| f.bandwidth.clone())
+                        on:change=move |ev| form.update(|f| f.bandwidth = event_target_value(&ev))
+                    >
+                        <option value="full">"Full picture"</option>
+                        <option value="preview">"Preview (low-bandwidth proxy)"</option>
+                    </select>
+                </label>
                 <label>
                     <span class="muted">"Sound source"</span>
                     <select

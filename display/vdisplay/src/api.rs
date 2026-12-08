@@ -86,6 +86,7 @@ impl AppState {
         let c = &self.counters;
         // one read: connected and the source's name always agree
         let source = c.source();
+        let receive = c.receive();
         // one reading: the rates and the window are of the same tick (run_rates' lock order)
         let (rates, window) = {
             let r = self.rates.lock().unwrap_or_else(|e| e.into_inner());
@@ -111,6 +112,9 @@ impl AppState {
                 .clone(),
             ndi_connected: source.is_some(),
             ndi_source_name: source,
+            ndi_color: receive.map(|r| r.0.to_string()),
+            ndi_bandwidth: receive.map(|r| r.1),
+            output_format: c.output_format().map(str::to_string),
             totals: c.totals(),
             rates,
             av_offset_ms: c.av_offset_us.load(Ordering::Relaxed) as f64 / 1000.0,

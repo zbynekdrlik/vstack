@@ -18,7 +18,12 @@ paths:
 - A missed mutant that no test can catch is excluded in `.cargo/mutants.toml` with an anchored
   `exclude_re` and a comment proving it is equivalent. Pin it to `line:col` when the same function
   has caught mutants, and diff `--list` with and without `--no-config` to prove only it is gone.
-  Otherwise write the test.
+  Otherwise write the test. A trait impl's mutant name is the full path
+  (`<impl drm::buffer::PlanarBuffer for Packed<'_>>::pitches`): match it with
+  `<impl [a-z:]*Trait for Name<[^>]*>>` inside a TOML literal string, never a literal `'_`
+  (it ends the string). Line:col pins move with every edit above them: re-pin after a split.
+- `git diff origin/main...HEAD > d.diff` leaves out untracked files: commit (or `git add -N`) a
+  new source file before a local `--in-diff` run, or its mutants are silently not tested.
 - cargo-mutants builds in copies of the tree with a cold target dir: `Swatinem/rust-cache` does
   nothing in a mutants job.
 - `--baseline=skip` only where a job before it proved the tree green (`needs: [test]`). The

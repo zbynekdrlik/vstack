@@ -1,13 +1,15 @@
 //! The UI's config form (vstack#51), as plain text fields: built from a [`Config`], turned back
 //! into one with each field's own error. Pure, so `cargo test` covers what the page does.
 
-use crate::{AudioSource, AudioSync, Config, Sources};
+use crate::{AudioSource, AudioSync, Config, Sources, VideoBandwidth};
 
 /// The form's fields, as the page edits them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Form {
     /// Empty = the fleet default source.
     pub ndi_source: String,
+    /// `full` or `preview` (vstack#51).
+    pub bandwidth: String,
     /// `ndi`, `off` (or `dante`, which the service refuses until it is built).
     pub audio_source: String,
     /// `lowest_latency` or `lip_sync`.
@@ -26,6 +28,7 @@ impl Form {
     pub fn from_config(c: &Config) -> Self {
         Self {
             ndi_source: c.video.ndi_source.clone().unwrap_or_default(),
+            bandwidth: c.video.bandwidth.name().to_string(),
             audio_source: match c.audio.source {
                 AudioSource::Ndi => "ndi",
                 AudioSource::Dante => "dante",
@@ -57,6 +60,15 @@ impl Form {
         let mut c = base.clone();
         let source = self.ndi_source.trim();
         c.video.ndi_source = (!source.is_empty()).then(|| source.to_string());
+        c.video.bandwidth = match self.bandwidth.trim() {
+            "full" => VideoBandwidth::Full,
+            "preview" => VideoBandwidth::Preview,
+            other => {
+                return Err(format!(
+                    "video.bandwidth {other:?}: expected full or preview"
+                ))
+            }
+        };
         c.audio.source = match self.audio_source.trim() {
             "ndi" => AudioSource::Ndi,
             "dante" => AudioSource::Dante,
@@ -175,6 +187,22 @@ pub fn saved(status: u16, body: &str) -> Saved {
     }
 }
 
+/// What the picture travels as (vstack#51): the receiver's pixel format and stream, and the
+/// output's buffer format; each part only while it is known, empty when neither is.
+pub fn formats(s: &crate::Status) -> String {
+    let ndi = s
+        .ndi_color
+        .as_deref()
+        .zip(s.ndi_bandwidth)
+        .map(|(c, b)| format!("NDI {c}, {} stream", b.name()));
+    let out = s.output_format.as_deref().map(|f| format!("output {f}"));
+    [ndi, out]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 /// One health figure as the page shows it: `-` while nothing is measured.
 pub fn rate(v: f64) -> String {
     if v.is_finite() {
@@ -196,9 +224,11 @@ mod tests {
         c.audio.gain_db = 24.5;
         c.audio.limiter_ceiling_dbfs = None;
         c.audio.sync = AudioSync::LipSync;
+        c.video.bandwidth = VideoBandwidth::Preview;
         c.output.mode = "1920x1080@50".into();
         let f = Form::from_config(&c);
         assert_eq!(f.sync, "lip_sync");
+        assert_eq!(f.bandwidth, "preview");
         assert_eq!(f.ndi_source, "STRIH-SNV (program)");
         assert_eq!(f.audio_source, "off");
         assert_eq!(f.gain_db, "24.5");
@@ -212,6 +242,7 @@ mod tests {
         );
         assert_eq!(f.limiter_ceiling_dbfs, "-1");
         assert_eq!(f.sync, "lowest_latency");
+        assert_eq!(f.bandwidth, "full");
         assert_eq!(f.to_config(&d), Ok(d));
         let mut dante = Config::default();
         dante.audio.source = AudioSource::Dante;
@@ -231,7 +262,9 @@ mod tests {
         f.latency_ms = " 80 ".into();
         f.audio_source = " off ".into();
         f.sync = " lip_sync ".into();
+        f.bandwidth = " preview ".into();
         let c = f.to_config(&Config::default()).unwrap();
+        assert_eq!(c.video.bandwidth, VideoBandwidth::Preview);
         assert_eq!(c.audio.sync, AudioSync::LipSync);
         assert_eq!(c.video.ndi_source, None);
         assert_eq!(c.audio.limiter_ceiling_dbfs, None);
@@ -250,10 +283,34 @@ mod tests {
     }
 
     #[test]
+    fn the_formats_line_names_what_is_known() {
+        let mut s: crate::Status = serde_json::from_value(serde_json::json!({
+            "app": "vdisplay", "version": "0", "run_id": "r", "health": "ok", "problems": [],
+            "config": Config::default(), "config_error": null, "ndi_connected": false,
+            "ndi_source_name": null, "totals": crate::Totals::default(),
+            "rates": crate::Rates::default(), "av_offset_ms": 0.0,
+            "limiter_reduction_db": 0.0, "listing_busy_s": null, "window": null
+        }))
+        .unwrap();
+        // a status from before v0.1.39 has none of the three
+        assert_eq!(formats(&s), "");
+        s.output_format = Some("UYVY".into());
+        assert_eq!(formats(&s), "output UYVY");
+        s.ndi_color = Some("UYVY_BGRA".into());
+        // a colour without its stream is not shown half
+        assert_eq!(formats(&s), "output UYVY");
+        s.ndi_bandwidth = Some(VideoBandwidth::Preview);
+        assert_eq!(formats(&s), "NDI UYVY_BGRA, preview stream · output UYVY");
+        s.output_format = None;
+        assert_eq!(formats(&s), "NDI UYVY_BGRA, preview stream");
+    }
+
+    #[test]
     fn each_bad_field_is_named() {
         let base = Config::default();
         type Break = fn(&mut Form);
-        let cases: [(&str, Break); 8] = [
+        let cases: [(&str, Break); 9] = [
+            ("video.bandwidth", |f| f.bandwidth = "lowest".into()),
             ("audio.source", |f| f.audio_source = "loud".into()),
             ("audio.sync", |f| f.sync = "fast".into()),
             ("audio.latency_ms", |f| f.latency_ms = "fast".into()),

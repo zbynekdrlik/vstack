@@ -5,14 +5,21 @@
 //! - per-frame (v0.1.37): the NDI frame copied into a fresh 8 MB Vec, the buffer mapped,
 //!   drawn and unmapped each frame;
 //! - held: the frame drawn straight from the source buffer into a mapping held for its life;
-//! - map only / copy only: each half of the per-frame cost alone.
+//! - map only / copy only: each half of the per-frame cost alone;
+//! - formats (v0.1.39): one frame drawn into a held buffer per output format: BGRX into
+//!   XRGB8888 (8 MB), UYVY into UYVY (4 MB, a row copy), UYVY into YUYV (4 MB, byte pairs
+//!   swapped), BGRA into UYVY (the per-frame fallback for a frame with alpha), with the bytes a
+//!   frame moves through the draw and the scanout.
 //!
 //! `cargo run --release -p vdisplay --example present_cost [frames]`
 
 use std::os::fd::{AsFd, FromRawFd};
 use std::time::Instant;
 use vdisplay::counters::minor_faults;
-use vdisplay::kms::{draw_with, Mapping, Picture};
+use vdisplay::kms::{
+    draw_frame, draw_with, ColumnMaps, Mapping, OutFormat, Picture, FOURCC_BGRA, FOURCC_BGRX,
+    FOURCC_UYVY,
+};
 
 const W: usize = 1920;
 const H: usize = 1080;
@@ -87,5 +94,42 @@ fn main() -> anyhow::Result<()> {
         };
         assert!(draw_with(pic, held.bytes(), W, H, W * 4, &mut xs));
     });
+
+    // v0.1.39: the output formats, each drawn from the SDK's buffer into the held mapping
+    let uyvy: Vec<u8> = (0..W * 2 * H).map(|i| i as u8).collect();
+    let mut maps = ColumnMaps::default();
+    for (name, fourcc, src, bpp, out) in [
+        ("BGRX->XRGB", FOURCC_BGRX, &sdk, 4, OutFormat::Xrgb8888),
+        ("UYVY->UYVY", FOURCC_UYVY, &uyvy, 2, OutFormat::Uyvy),
+        ("UYVY->YUYV", FOURCC_UYVY, &uyvy, 2, OutFormat::Yuyv),
+        ("BGRA->UYVY", FOURCC_BGRA, &sdk, 4, OutFormat::Uyvy),
+    ] {
+        let pitch = W * out.bpp() as usize / 8;
+        let pic = Picture {
+            data: src,
+            width: W,
+            height: H,
+            stride: W * bpp,
+        };
+        run(name, &mut || {
+            assert!(draw_frame(
+                fourcc,
+                pic,
+                out,
+                held.bytes(),
+                W,
+                H,
+                pitch,
+                &mut maps
+            ));
+        });
+        println!(
+            "{:>10}  {:.1} MB read + {:.1} MB written per frame; scanout {:.0} MB/s at 60 Hz",
+            "",
+            (W * bpp * H) as f64 / 1e6,
+            (pitch * H) as f64 / 1e6,
+            (pitch * H * 60) as f64 / 1e6
+        );
+    }
     Ok(())
 }

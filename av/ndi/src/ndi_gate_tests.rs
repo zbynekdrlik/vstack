@@ -423,6 +423,7 @@ fn fake_receiver(handle: usize) -> NdiReceiver {
             ptr: handle as *mut c_void,
         }),
         source_name: "STRIH (program)".to_string(),
+        options: RecvOptions::default(),
         audio_dropped: 0,
     }
 }
@@ -1971,6 +1972,74 @@ fn connect_lists_the_named_sources_and_connects_to_the_exact_pick() {
             Call::FindDestroy(FINDER),
         ]
     );
+}
+
+/// vstack#51: the receiver is created with the asked pixel format and stream (the SDK's values:
+/// UYVY_BGRA = 1, lowest = 0; Processing.NDI.Recv.h), and says what it was created with.
+#[test]
+fn connect_with_options_creates_the_receiver_with_them() {
+    for (options, color_format, bandwidth) in [
+        (
+            RecvOptions::default(),
+            NDILIB_RECV_COLOR_FORMAT_BGRX_BGRA,
+            NDILIB_RECV_BANDWIDTH_HIGHEST,
+        ),
+        (
+            RecvOptions {
+                color: RecvColor::UyvyBgra,
+                bandwidth: RecvBandwidth::Highest,
+            },
+            1,
+            100,
+        ),
+        (
+            RecvOptions {
+                color: RecvColor::BgrxBgra,
+                bandwidth: RecvBandwidth::Lowest,
+            },
+            0,
+            0,
+        ),
+        (
+            RecvOptions {
+                color: RecvColor::UyvyBgra,
+                bandwidth: RecvBandwidth::Lowest,
+            },
+            1,
+            0,
+        ),
+    ] {
+        with_fake(|f| {
+            f.find_result = FINDER;
+            f.recv_result = RECEIVER;
+            f.sources = vec![source(Some("CAM1 (usb)"), None)];
+        });
+        let r = NdiReceiver::connect_with_lib_options(
+            Arc::new(fake_lib()),
+            5,
+            "cam1",
+            options,
+            |_, _| Some("CAM1 (usb)".to_string()),
+        )
+        .unwrap();
+        assert_eq!(r.options(), options);
+        let created: Vec<(c_int, c_int)> = take_calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                Call::RecvCreate {
+                    color_format,
+                    bandwidth,
+                    ..
+                } => Some((color_format, bandwidth)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(created, [(color_format, bandwidth)], "{options:?}");
+        drop(r);
+        take_calls();
+    }
+    assert_eq!(RecvColor::BgrxBgra.name(), "BGRX_BGRA");
+    assert_eq!(RecvColor::UyvyBgra.name(), "UYVY_BGRA");
 }
 
 #[test]
