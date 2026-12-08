@@ -8,7 +8,7 @@ use crate::counters::Counters;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -85,6 +85,10 @@ pub struct Queue {
     pub priority_set: AtomicBool,
     /// That `setpriority` result: 0 = done, else the errno.
     pub priority_result: AtomicI64,
+    /// The largest source frame queued since the queue was cleared (samples, all channels).
+    largest_frame: AtomicUsize,
+    /// The largest device callback since the queue was cleared (samples, all channels).
+    largest_chunk: AtomicUsize,
 }
 
 impl Queue {
@@ -152,6 +156,8 @@ impl Queue {
         // lock, whatever the frame's length): the oldest sound goes, then a frame longer than the
         // whole bound keeps only its newest part.
         let max = Self::max_samples(rate, ch);
+        self.largest_frame
+            .fetch_max(mapped.len(), Ordering::Relaxed);
         let mut mapped = mapped;
         let over = (q.len() + mapped.len()).saturating_sub(max);
         let from_queue = over.min(q.len());
@@ -207,7 +213,9 @@ impl Queue {
         match a {
             Align::Keep => false,
             Align::Drop(d) => {
-                let n = samples(d).min(q.len());
+                // Never below the floor: the queue must last until the next frame arrives and
+                // one callback more, or the move itself causes an underrun (vstack#51, cam1).
+                let n = samples(d).min(q.len().saturating_sub(self.floor_samples(rate as u32, ch)));
                 q.drain(..n);
                 n > 0
             }
@@ -254,8 +262,18 @@ impl Queue {
         n > 0
     }
 
+    /// The least a drop leaves queued at `rate` and `ch` channels: the largest source frame and
+    /// the largest callback seen since the queue was cleared, plus [`FLOOR_MARGIN`].
+    pub fn floor_samples(&self, rate: u32, ch: usize) -> usize {
+        let margin = (rate as u64 * FLOOR_MARGIN.as_micros() as u64 / 1_000_000) as usize * ch;
+        self.largest_frame.load(Ordering::Relaxed)
+            + self.largest_chunk.load(Ordering::Relaxed)
+            + margin
+    }
+
     /// Fill `out` from the queue; silence where it ran short. `true` = it ran short.
     pub fn fill<T: SizedSample + FromSample<f32>>(&self, out: &mut [T]) -> bool {
+        self.largest_chunk.fetch_max(out.len(), Ordering::Relaxed);
         let mut q = self.lock();
         let mut short = false;
         for o in out.iter_mut() {
@@ -288,8 +306,12 @@ impl Queue {
         }
     }
 
+    /// Empty the queue for a new stream; the floor's sizes start over with it.
     pub fn clear(&self) {
-        self.lock().clear();
+        let mut q = self.lock();
+        q.clear();
+        self.largest_frame.store(0, Ordering::Relaxed);
+        self.largest_chunk.store(0, Ordering::Relaxed);
     }
 }
 
