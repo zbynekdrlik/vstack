@@ -1417,7 +1417,12 @@ impl NdiReceiver {
     /// [`Self::connect_with`] over an already loaded `lib` (vstack#8: a test passes a stand-in
     /// function table).
     #[cfg(test)]
-    fn connect_with_lib<F>(lib: Arc<NdiLib>, timeout_secs: u32, label: &str, pick: F) -> Result<Self>
+    fn connect_with_lib<F>(
+        lib: Arc<NdiLib>,
+        timeout_secs: u32,
+        label: &str,
+        pick: F,
+    ) -> Result<Self>
     where
         F: FnMut(&[crate::preview_source::DiscoveredSource], bool) -> Option<String>,
     {
