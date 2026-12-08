@@ -21,8 +21,8 @@ fn the_newest_frame_wins_and_a_replaced_one_is_counted() {
     assert_eq!(dropped(), 0);
     s.offer(frame(2), t, &c);
     assert_eq!(dropped(), 1, "frame 1 was never shown");
-    let (got, due) = s.take(Duration::ZERO, &c).unwrap();
-    assert_eq!((got.data[0], due), (2, t));
+    let (got, at, due) = s.take(Duration::ZERO, &c).unwrap();
+    assert_eq!((got.data[0], at, due), (2, t, t));
     assert!(s.take(Duration::from_millis(1), &c).is_none());
     s.offer(frame(3), t, &c);
     assert_eq!(dropped(), 1, "nothing was waiting");
@@ -49,6 +49,8 @@ fn a_held_picture_waits_for_its_due_time_and_keeps_its_order() {
     let c = Counters::default();
     assert!(s.set_hold(Duration::from_millis(60)));
     assert!(!s.set_hold(Duration::from_millis(60)), "no change");
+    // the wait is slewed: here it is already there
+    s.hold_us.store(60_000, Ordering::Relaxed);
     let t = Instant::now();
     // Three frames 20 ms apart, all inside the hold: none dropped, none due yet.
     for i in 0..3u8 {
@@ -57,15 +59,48 @@ fn a_held_picture_waits_for_its_due_time_and_keeps_its_order() {
     assert_eq!(c.video_dropped.load(Ordering::Relaxed), 0);
     // The first one comes out 60 ms after it arrived, not before.
     let started = Instant::now();
-    let (got, due) = s.take(Duration::from_secs(1), &c).unwrap();
-    assert_eq!((got.data[0], due), (0, t + Duration::from_millis(60)));
+    let (got, at, due) = s.take(Duration::from_secs(1), &c).unwrap();
+    assert_eq!(
+        (got.data[0], at, due),
+        (0, t, t + Duration::from_millis(60))
+    );
     assert!(Instant::now() >= t + Duration::from_millis(60));
     assert!(started.elapsed() < Duration::from_millis(500));
-    // A shorter hold makes the newest due: the one before it is dropped.
-    s.set_hold(Duration::ZERO);
-    let (got, _) = s.take(Duration::ZERO, &c).unwrap();
+    // A shorter wait makes the newest due: the one before it is dropped.
+    s.hold_us.store(0, Ordering::Relaxed);
+    let (got, _, _) = s.take(Duration::ZERO, &c).unwrap();
     assert_eq!(got.data[0], 2);
     assert_eq!(c.video_dropped.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn the_wait_moves_one_step_per_frame_shown() {
+    assert_eq!(slew(0, 95_000), HOLD_STEP_US);
+    assert_eq!(slew(93_000, 95_000), 95_000);
+    assert_eq!(slew(95_000, 0), 95_000 - HOLD_STEP_US);
+    assert_eq!(slew(2_000, 0), 0);
+    assert_eq!(slew(7, 7), 7);
+    let s = Shared::default();
+    let c = Counters::default();
+    s.set_hold(Duration::from_millis(10));
+    let t = Instant::now() - Duration::from_secs(1); // every frame due at once
+    for n in 1..=4i64 {
+        s.offer(frame(n as u8), t, &c);
+        let (_, _, due) = s.take(Duration::ZERO, &c).unwrap();
+        // shown with the wait before its step, then the step
+        assert_eq!(
+            due,
+            t + Duration::from_micros(((n - 1) * HOLD_STEP_US).min(10_000) as u64)
+        );
+        let now = (n * HOLD_STEP_US).min(10_000);
+        assert_eq!(s.hold_us.load(Ordering::Relaxed), now);
+        assert_eq!(c.picture_hold_us.load(Ordering::Relaxed), now);
+    }
+    // no source: no wait at once
+    s.reset_hold(&c);
+    assert_eq!(s.hold_us.load(Ordering::Relaxed), 0);
+    assert_eq!(s.hold_target_us.load(Ordering::Relaxed), 0);
+    assert_eq!(c.picture_hold_us.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -74,15 +109,47 @@ fn the_hold_and_the_frames_held_are_bounded() {
     let c = Counters::default();
     s.set_hold(Duration::from_secs(5));
     assert_eq!(
-        s.hold_us.load(Ordering::Relaxed),
+        s.hold_target_us.load(Ordering::Relaxed),
         MAX_PICTURE_HOLD.as_micros() as i64
     );
+    s.hold_us.store(300_000, Ordering::Relaxed);
     let t = Instant::now() + Duration::from_secs(60); // none due during the test
     for i in 0..MAX_HELD_FRAMES + 3 {
         s.offer(frame(i as u8), t, &c);
     }
     assert_eq!(c.video_dropped.load(Ordering::Relaxed), 3);
     assert!(s.take(Duration::from_millis(5), &c).is_none());
+}
+
+#[test]
+fn the_bytes_held_are_bounded_and_the_newest_frame_stays() {
+    let s = Shared::default();
+    let c = Counters::default();
+    s.hold_us.store(300_000, Ordering::Relaxed);
+    let big = |tag: u8| ReceivedFrame {
+        data: vec![tag; MAX_HELD_BYTES / 3],
+        ..frame(tag)
+    };
+    let t = Instant::now() + Duration::from_secs(60);
+    for i in 0..3u8 {
+        s.offer(big(i), t, &c);
+    }
+    assert_eq!(
+        c.video_dropped.load(Ordering::Relaxed),
+        0,
+        "exactly the bound"
+    );
+    s.offer(big(3), t, &c);
+    assert_eq!(c.video_dropped.load(Ordering::Relaxed), 1);
+    // one frame larger than the whole bound is still shown
+    let huge = ReceivedFrame {
+        data: vec![9; MAX_HELD_BYTES + 1],
+        ..frame(9)
+    };
+    s.hold_us.store(0, Ordering::Relaxed);
+    s.offer(huge, Instant::now(), &c);
+    let (got, _, _) = s.take(Duration::ZERO, &c).unwrap();
+    assert_eq!(got.data[0], 9);
 }
 
 #[test]
@@ -166,7 +233,7 @@ fn a_presented_frame_counts_and_feeds_the_delay() {
     let s = Shared::default();
     let c = Counters::default();
     let t = Instant::now();
-    s.presented(t, t + Duration::from_millis(33), &c);
+    s.presented(t, t, t + Duration::from_millis(33), &c);
     assert_eq!(c.video_presented.load(Ordering::Relaxed), 1);
     assert_eq!(s.video_delay_us.load(Ordering::Relaxed), 33_000);
 }
@@ -548,6 +615,11 @@ fn on_cam1_the_picture_waits_and_they_play_together() {
     for ms in 0..10_000u64 {
         while next_frame <= ms * 1000 {
             path.on_audio(sound(48_000, vec![0.0; 3_200]), t, &q, &c, &picture);
+            // one picture shown per frame: its wait takes one step (what Shared::take does)
+            let now = picture.hold_us.load(Ordering::Relaxed);
+            let step = slew(now, picture.hold_target_us.load(Ordering::Relaxed));
+            picture.hold_us.store(step, Ordering::Relaxed);
+            c.picture_hold_us.store(step, Ordering::Relaxed);
             frames += 1;
             next_frame = frames * 100_000 / 3;
         }
@@ -573,9 +645,14 @@ fn on_cam1_the_picture_waits_and_they_play_together() {
 fn a_held_picture_reports_its_whole_delay_and_a_lost_one_none() {
     let s = Shared::default();
     let c = Counters::default();
-    s.set_hold(Duration::from_millis(40));
     let t = Instant::now();
-    s.presented(t, t + Duration::from_millis(15), &c);
+    // arrived at t, due 40 ms later (its wait), flipped 15 ms after that
+    s.presented(
+        t,
+        t + Duration::from_millis(40),
+        t + Duration::from_millis(55),
+        &c,
+    );
     assert_eq!(s.video_delay_us.load(Ordering::Relaxed), 15_000);
     assert_eq!(c.picture_delay_us.load(Ordering::Relaxed), 55_000);
     s.picture_lost(&c);
@@ -587,16 +664,29 @@ fn without_ndi_sound_or_a_device_the_picture_waits_for_nothing() {
     let t = Instant::now();
     let c = Counters::default();
     let picture = pic(25_000);
-    // a device stopped (0 channels): the wait goes, and no sound delay is reported
-    let q = Queue::default();
-    picture.set_hold(Duration::from_millis(90));
-    c.sound_delay_us.store(5, Ordering::Relaxed);
+    let waiting = |c: &Counters| {
+        picture.set_hold(Duration::from_millis(90));
+        c.sound_delay_us.store(5, Ordering::Relaxed);
+        c.av_offset_us.store(7, Ordering::Relaxed);
+    };
+    let nothing = |c: &Counters| {
+        assert_eq!(picture.hold_target_us.load(Ordering::Relaxed), 0);
+        assert_eq!(c.sound_delay_us.load(Ordering::Relaxed), 0);
+        assert_eq!(c.av_offset_us.load(Ordering::Relaxed), 0);
+    };
+    // a device stopped (0 channels)
+    waiting(&c);
     let mut path = AudioPath::new(AudioSettings::default(), t);
-    path.on_audio(sound(48_000, vec![0.0; 960]), t, &q, &c, &picture);
-    assert_eq!(picture.hold_us.load(Ordering::Relaxed), 0);
-    assert_eq!(c.sound_delay_us.load(Ordering::Relaxed), 0);
-    // the sound off: the same
-    picture.set_hold(Duration::from_millis(90));
+    path.on_audio(
+        sound(48_000, vec![0.0; 960]),
+        t,
+        &Queue::default(),
+        &c,
+        &picture,
+    );
+    nothing(&c);
+    // the sound off
+    waiting(&c);
     let off = AudioSettings {
         source: AudioSource::Off,
         ..Default::default()
@@ -609,6 +699,94 @@ fn without_ndi_sound_or_a_device_the_picture_waits_for_nothing() {
         &c,
         &picture,
     );
-    assert_eq!(picture.hold_us.load(Ordering::Relaxed), 0);
-    assert_eq!(c.picture_hold_us.load(Ordering::Relaxed), 0);
+    nothing(&c);
+}
+
+/// NDI audio in bursts (two 33.3 ms frames together every 66.7 ms): the floor follows the
+/// measured gap between pushes, so a drop right after a burst never runs the queue dry.
+#[test]
+fn bursts_of_two_frames_never_underrun() {
+    let t = Instant::now();
+    let mut path = AudioPath::new(AudioSettings::default(), t);
+    let q = stereo_queue();
+    q.device_delay_us.store(60_000, Ordering::Relaxed);
+    let c = Counters::default();
+    let picture = pic(25_000);
+    let mut out = vec![0f32; 960];
+    let mut bursts = 0u64;
+    let mut next = 0u64;
+    for ms in 0..10_000u64 {
+        if ms * 1000 >= next {
+            for _ in 0..2 {
+                path.on_audio(sound(48_000, vec![0.0; 3_200]), t, &q, &c, &picture);
+            }
+            bursts += 1;
+            next = bursts * 200_000 / 3;
+        }
+        if ms >= 70 && (ms - 70) % 10 == 0 {
+            let short = q.fill(&mut out);
+            q.note_fill(short, &c);
+        }
+    }
+    assert_eq!(c.audio_underruns.load(Ordering::Relaxed), 0);
+    // the floor holds a whole burst's gap (66.7 ms, in whole callbacks: 70 ms) + a callback + margin
+    assert_eq!(q.floor_samples(48_000, 2), (6_720 + 960 + 1_920));
+}
+
+#[test]
+fn a_new_source_forgets_the_old_sizes() {
+    let c = Counters::default();
+    let q = stereo_queue();
+    q.push(&vec![0.0; 9_600], 2, 48_000, &c); // a 100 ms frame
+    let mut out = vec![0f32; 960];
+    q.fill(&mut out);
+    assert_eq!(q.floor_samples(48_000, 2), 9_600 + 960 + 1_920);
+    q.forget_sizes();
+    assert_eq!(q.floor_samples(48_000, 2), 1_920);
+    // the sound the device took before the forget is not a gap of the new source
+    q.fill(&mut out);
+    q.forget_sizes();
+    q.push(&vec![0.0; 960], 2, 48_000, &c);
+    assert_eq!(q.floor_samples(48_000, 2), 960 + 1_920);
+}
+
+#[test]
+fn samples_without_a_rate_or_channels_are_no_time() {
+    assert_eq!(samples_us(96_000, 48_000, 2), 1_000_000);
+    assert_eq!(samples_us(96_000, 0, 2), 0);
+    assert_eq!(samples_us(96_000, 48_000, 0), 0);
+}
+
+/// A picture that waits 30 ms already: frames alternating late and early against path + hold
+/// (both needing a move) never make a streak; ten on one side do.
+#[test]
+fn a_streak_is_on_one_side_of_the_held_picture() {
+    let t = Instant::now();
+    let cfg = AudioSettings {
+        sync: AudioSync::LipSync,
+        ..Default::default()
+    };
+    let mut path = AudioPath::new(cfg, t);
+    let q = stereo_queue();
+    let c = Counters::default();
+    let held = || {
+        let p = pic(10_000);
+        p.set_hold(Duration::from_millis(30));
+        p
+    };
+    for i in 0..40 {
+        q.clear();
+        if i % 2 == 0 {
+            // 110 ms queued against 40 ms: late
+            q.push(&vec![0.0; 9_600], 2, 48_000, &c);
+        }
+        // else 10 ms against 40 ms: early
+        path.on_audio(sound(48_000, vec![0.0; 960]), t, &q, &c, &held());
+    }
+    assert_eq!(c.av_corrections.load(Ordering::Relaxed), 0);
+    for _ in 0..ALIGN_CONFIRM {
+        q.clear();
+        path.on_audio(sound(48_000, vec![0.0; 960]), t, &q, &c, &held());
+    }
+    assert_eq!(c.av_corrections.load(Ordering::Relaxed), 1);
 }

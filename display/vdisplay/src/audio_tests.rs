@@ -350,3 +350,37 @@ fn a_stream_opens_the_queue_only_at_the_current_rate() {
     assert!(q.open_at(48_000, 2));
     assert_eq!(q.channels.load(Ordering::Relaxed), 2);
 }
+
+#[test]
+fn a_window_max_forgets_a_value_two_windows_old() {
+    let mut w = WindowMax::default();
+    w.note(500);
+    for _ in 1..SIZE_WINDOW {
+        w.note(10);
+    }
+    // a whole window: 500 is now the previous window's, still counted
+    assert_eq!(w.get(), 500);
+    for _ in 0..SIZE_WINDOW - 1 {
+        w.note(20);
+    }
+    assert_eq!(w.get(), 500, "one short of the second window");
+    w.note(20);
+    assert_eq!(w.get(), 20);
+}
+
+#[test]
+fn the_floor_follows_the_gap_and_a_frame_past_the_bound_is_cut() {
+    let c = Counters::default();
+    let q = queue(1);
+    q.push(&[0.0; 480], 1, 48_000, &c); // a 10 ms frame
+    let mut out = [0f32; 480];
+    for _ in 0..3 {
+        q.fill(&mut out); // 30 ms taken before the next push
+    }
+    q.push(&[0.0; 480], 1, 48_000, &c);
+    assert_eq!(q.floor_samples(48_000, 1), 1_440 + 480 + 960);
+    // a 2 s frame counts only as the 1 s the queue can hold
+    q.clear();
+    q.push(&vec![0.0; 96_000], 1, 48_000, &c);
+    assert_eq!(q.floor_samples(48_000, 1), 48_000 + 960);
+}

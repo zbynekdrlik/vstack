@@ -72,10 +72,42 @@ pub struct Queue {
     pub priority_set: AtomicBool,
     /// That `setpriority` result: 0 = done, else the errno.
     pub priority_result: AtomicI64,
-    /// The largest source frame queued since the queue was cleared (samples, all channels).
-    largest_frame: AtomicUsize,
+    /// What the queue must last between two pushes: the larger of a frame and the sound the
+    /// device took since the push before (a burst's gap), over the last windows (samples, all
+    /// channels). Only the input thread touches it.
+    between: Mutex<WindowMax>,
+    /// The sound the device took since the last push (samples, all channels).
+    since_push: AtomicUsize,
     /// The largest device callback since the queue was cleared (samples, all channels).
     largest_chunk: AtomicUsize,
+}
+
+/// How many pushes one window of [`WindowMax`] spans (~10 s of 33 ms NDI audio frames).
+pub const SIZE_WINDOW: u32 = 300;
+
+/// A maximum over the current and the previous window of [`SIZE_WINDOW`] values: a one-off
+/// value (a network hiccup's long gap) ages out instead of holding the floor up for good.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WindowMax {
+    cur: usize,
+    prev: usize,
+    n: u32,
+}
+
+impl WindowMax {
+    pub fn note(&mut self, v: usize) {
+        self.cur = self.cur.max(v);
+        self.n += 1;
+        if self.n == SIZE_WINDOW {
+            self.prev = self.cur;
+            self.cur = 0;
+            self.n = 0;
+        }
+    }
+
+    pub fn get(&self) -> usize {
+        self.cur.max(self.prev)
+    }
 }
 
 impl Queue {
@@ -143,8 +175,9 @@ impl Queue {
         // lock, whatever the frame's length): the oldest sound goes, then a frame longer than the
         // whole bound keeps only its newest part.
         let max = Self::max_samples(rate, ch);
-        self.largest_frame
-            .fetch_max(mapped.len(), Ordering::Relaxed);
+        let took = self.since_push.swap(0, Ordering::Relaxed);
+        // a frame past the bound is cut to it below: it never holds the floor above the bound
+        self.between_lock().note(mapped.len().min(max).max(took));
         let mut mapped = mapped;
         let over = (q.len() + mapped.len()).saturating_sub(max);
         let from_queue = over.min(q.len());
@@ -249,18 +282,29 @@ impl Queue {
         n > 0
     }
 
-    /// The least a drop leaves queued at `rate` and `ch` channels: the largest source frame and
-    /// the largest callback seen since the queue was cleared, plus [`FLOOR_MARGIN`].
+    fn between_lock(&self) -> std::sync::MutexGuard<'_, WindowMax> {
+        self.between.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The least a drop leaves queued at `rate` and `ch` channels: what the queue must last
+    /// between two pushes (the largest frame or burst gap of the last windows), the largest
+    /// callback, and [`FLOOR_MARGIN`].
     pub fn floor_samples(&self, rate: u32, ch: usize) -> usize {
         let margin = (rate as u64 * FLOOR_MARGIN.as_micros() as u64 / 1_000_000) as usize * ch;
-        self.largest_frame.load(Ordering::Relaxed)
-            + self.largest_chunk.load(Ordering::Relaxed)
-            + margin
+        self.between_lock().get() + self.largest_chunk.load(Ordering::Relaxed) + margin
+    }
+
+    /// Forget the sizes the floor is built from (a new source sends its own frame sizes).
+    pub fn forget_sizes(&self) {
+        *self.between_lock() = WindowMax::default();
+        self.since_push.store(0, Ordering::Relaxed);
+        self.largest_chunk.store(0, Ordering::Relaxed);
     }
 
     /// Fill `out` from the queue; silence where it ran short. `true` = it ran short.
     pub fn fill<T: SizedSample + FromSample<f32>>(&self, out: &mut [T]) -> bool {
         self.largest_chunk.fetch_max(out.len(), Ordering::Relaxed);
+        self.since_push.fetch_add(out.len(), Ordering::Relaxed);
         let mut q = self.lock();
         let mut short = false;
         for o in out.iter_mut() {
@@ -295,10 +339,8 @@ impl Queue {
 
     /// Empty the queue for a new stream; the floor's sizes start over with it.
     pub fn clear(&self) {
-        let mut q = self.lock();
-        q.clear();
-        self.largest_frame.store(0, Ordering::Relaxed);
-        self.largest_chunk.store(0, Ordering::Relaxed);
+        self.lock().clear();
+        self.forget_sizes();
     }
 }
 
