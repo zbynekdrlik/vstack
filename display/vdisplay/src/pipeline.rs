@@ -425,6 +425,12 @@ impl<F: VideoFrame> Shared<F> {
         self.hold_target_us.swap(us, Ordering::Relaxed) != us
     }
 
+    /// Let every held frame go (the source is gone: a lent SDK frame would keep its receiver
+    /// connected while no screen takes it); the deque keeps its room.
+    pub fn clear(&self) {
+        self.held.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
     /// No wait at all, at once (no source: nothing to slew across).
     pub fn reset_hold(&self, counters: &Counters) {
         self.hold_target_us.store(0, Ordering::Relaxed);
@@ -616,6 +622,8 @@ pub fn run_input(
             }
         }
         counters.set_source(None);
+        // the old source's frames (SDK buffers holding its receiver open) go with it
+        shared.clear();
         // Nothing is measured without a source: the status shows no stale offset or reduction,
         // and the picture of the next source waits for nothing until its sound is measured.
         shared.reset_hold(&counters);
@@ -694,15 +702,18 @@ pub fn run_video(
                 }
                 continue;
             }
-            let shown = out.present(frame.picture());
-            // the SDK's buffer goes back at once, before the bookkeeping
+            let drawn = out.draw(frame.picture());
+            // the SDK's buffer goes back once drawn, before the flip waits a vblank
             drop(frame);
-            match shown {
-                Ok(Some(draw)) => {
+            let Some(draw) = drawn else {
+                Counters::add(&counters.video_unreadable, 1);
+                continue;
+            };
+            match out.flip() {
+                Ok(()) => {
                     counters.note_draw(draw);
                     shared.presented(at, due, Instant::now(), &counters)
                 }
-                Ok(None) => Counters::add(&counters.video_unreadable, 1),
                 Err(e) => {
                     Counters::add(&counters.video_dropped, 1);
                     tracing::warn!("video: {}: {e:#}; reopening in {RETRY:?}", out.label);

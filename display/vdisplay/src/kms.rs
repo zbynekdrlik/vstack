@@ -513,31 +513,33 @@ impl KmsOutput {
         Ok(out)
     }
 
-    /// Draw `pic` into the back buffer (mapped since open), flip it in on the next vblank and
-    /// wait for the flip. `Ok(Some(draw))` = presented, the copy into the buffer took `draw`;
-    /// `Ok(None)` = the picture was unreadable and nothing changed.
-    pub fn present(&mut self, pic: Picture<'_>) -> Result<Option<Duration>> {
-        let (db, fb, map) = &mut self.buffers[self.back];
+    /// Draw `pic` into the back buffer (mapped since open). `Some(took)` = drawn; `None` = the
+    /// picture was unreadable and nothing changed. The picture is not needed after this: its
+    /// buffer can go back before [`Self::flip`] waits a vblank.
+    pub fn draw(&mut self, pic: Picture<'_>) -> Option<Duration> {
+        let (db, _, map) = &mut self.buffers[self.back];
         let pitch = db.pitch() as usize;
         let started = Instant::now();
-        if !draw_with(
+        draw_with(
             pic,
             map.bytes(),
             self.width,
             self.height,
             pitch,
             &mut self.xs,
-        ) {
-            return Ok(None);
-        }
-        let drawn = started.elapsed();
-        let fb = *fb;
+        )
+        .then(|| started.elapsed())
+    }
+
+    /// Flip the drawn back buffer in on the next vblank and wait for the flip (presented).
+    pub fn flip(&mut self) -> Result<()> {
+        let fb = self.buffers[self.back].1;
         self.card
             .page_flip(self.crtc, fb, PageFlipFlags::EVENT, None)
             .context("queueing a page flip")?;
         self.wait_flip()?;
         self.back ^= 1;
-        Ok(Some(drawn))
+        Ok(())
     }
 
     fn wait_flip(&self) -> Result<()> {

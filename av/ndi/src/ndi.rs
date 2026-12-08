@@ -1307,8 +1307,7 @@ pub struct NdiReceiver {
     audio_dropped: u64,
 }
 
-// SAFETY: NdiReceiver uses thread-safe NDI operations
-unsafe impl Send for NdiReceiver {}
+// Send + Sync come from its parts: the instance is `Arc<RecvInstance>` (ndi_held.rs).
 
 impl NdiReceiver {
     /// Find and connect to an NDI source by name (the first discovered name CONTAINING

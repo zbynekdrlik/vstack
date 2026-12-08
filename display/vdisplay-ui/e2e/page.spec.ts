@@ -167,8 +167,8 @@ test("the output's cost is on the page: page faults per second and the draw time
   await open(page);
   const figure = (label: string) =>
     page.locator(".figure", { has: page.getByText(label, { exact: true }) }).locator("b");
-  // the process faults while it runs, so a rate period gives a number, never "-"
-  await expect(figure("Page faults / s")).toHaveText(/^\d+(\.\d+)?$/);
+  // the process faults while it runs: once a rate period has passed the rate is above 0
+  await expect(figure("Page faults / s")).toHaveText(/^(0\.\d*[1-9]\d*|[1-9]\d*(\.\d+)?)$/);
   await expect(figure("Draw µs (median)")).toHaveText("-");
   await expect(figure("Draw µs (p99)")).toHaveText("-");
   expect(consoleLines).toEqual([]);

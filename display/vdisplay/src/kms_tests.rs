@@ -420,7 +420,8 @@ fn an_empty_or_failed_mapping_is_an_error() {
 /// page faults after the first touch, where a map + unmap per frame faulted on every page.
 #[test]
 fn drawing_into_a_held_mapping_takes_no_faults() {
-    use crate::counters::minor_faults;
+    // this thread's faults: other test threads (a plain `cargo test`) cannot disturb the count
+    use crate::counters::thread_minor_faults as minor_faults;
     const W: usize = 1920;
     const H: usize = 1080;
     let len = W * 4 * H;

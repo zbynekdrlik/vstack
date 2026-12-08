@@ -45,8 +45,17 @@ impl DrawSamples {
 
 /// This process's minor page faults since it started (getrusage `ru_minflt`); 0 if unreadable.
 pub fn minor_faults() -> u64 {
+    minflt(libc::RUSAGE_SELF)
+}
+
+/// The calling thread's minor page faults (a measurement other threads cannot disturb).
+pub fn thread_minor_faults() -> u64 {
+    minflt(libc::RUSAGE_THREAD)
+}
+
+fn minflt(who: libc::c_int) -> u64 {
     let mut u: libc::rusage = unsafe { std::mem::zeroed() };
-    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) } != 0 {
+    if unsafe { libc::getrusage(who, &mut u) } != 0 {
         return 0;
     }
     u.ru_minflt as u64
@@ -178,12 +187,12 @@ mod tests {
         );
     }
 
-    /// Touching fresh pages counts their faults: the reader is the process's own counter.
+    /// Touching fresh pages counts their faults, in the process's and in the thread's counter.
     #[test]
     fn minor_faults_count_touched_fresh_pages() {
         const PAGES: usize = 64;
         let len = PAGES * 4096;
-        let before = minor_faults();
+        let (before, thread_before) = (minor_faults(), thread_minor_faults());
         let p = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -198,9 +207,15 @@ mod tests {
         for i in 0..PAGES {
             unsafe { p.cast::<u8>().add(i * 4096).write_volatile(1) };
         }
-        let after = minor_faults();
+        let (after, thread_after) = (minor_faults(), thread_minor_faults());
         unsafe { libc::munmap(p, len) };
         assert!(after - before >= PAGES as u64, "{before} -> {after}");
+        assert!(
+            thread_after - thread_before >= PAGES as u64,
+            "{thread_before} -> {thread_after}"
+        );
+        // the process counts every thread's faults, never fewer than this one's
+        assert!(after >= thread_after);
     }
 
     #[test]

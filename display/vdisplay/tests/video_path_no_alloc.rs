@@ -2,7 +2,9 @@
 //! thread's allocations while frames go through the delay line (`Shared::offer` / `take`), are
 //! drawn into a held mapping and counted (`note_draw`, `presented`). The frames stand in for the
 //! SDK's lent buffers (`HeldVideo` holds no heap memory of its own); they are built before the
-//! count starts.
+//! count starts. The capture side is not in this test: that the input thread hands over the SDK's
+//! own buffer (no 8 MB copy) rests on `run_input` taking `Shared<HeldVideo>` and av-ndi's
+//! `a_held_frame_is_the_sdks_buffer_freed_once_when_dropped` (pointer equality).
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

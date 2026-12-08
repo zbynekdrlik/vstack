@@ -15,14 +15,15 @@ exclude_re = [
   # NDI source). Each function's decisions live in pure, tested code (pick_connector, pick_mode,
   # draw, cea_timing, Mapping, Queue, buffer_frames, AudioPath, plan, silent, Shared, config::load, sources_from, card_nodes); what is left
   # opens the device, loops and retries.
-  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: .* in KmsOutput::(open|open_card|present|wait_flip)$',
+  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: .* in KmsOutput::(open|open_card|draw|flip|wait_flip)$',
   '^display/vdisplay/src/audio\.rs:[0-9]+:[0-9]+: .* in (run_output|open_stream)$',
   '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: .* in (run_input|run_video)$',
   # The console's ioctls (KDGETMODE / VT_GETSTATE / KDSETMODE on /dev/tty0): its decisions are
   # console::plan and Console::report, tested; this account cannot open a VT.
-  # The SDK's lent frame as a picture (vstack#51): a HeldVideo comes only from a real NDI capture
-  # (the fake SDK is av-ndi's own test code); its accessors are tested there, the delay line and
-  # the draw over the same trait with copied frames.
+  # The SDK's lent frame as a picture (vstack#51), device-bound, not equivalent: a HeldVideo
+  # comes only from a real NDI capture (the fake SDK is av-ndi's private test code). Its
+  # accessors are tested there and the delay line and draw over the same trait with copied
+  # frames; this two-line field mapping itself is verified only on a box (the picture shows).
   '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: replace <impl VideoFrame for HeldVideo>::(fourcc|picture) -> .*$',
   '^display/vdisplay/src/console\.rs:[0-9]+:[0-9]+: (replace hide -> .*|.* in hide)$',
   '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: replace keep_console_hidden with \(\)$',
@@ -37,7 +38,7 @@ exclude_re = [
   '^display/vdisplay/src/api\.rs:[0-9]+:[0-9]+: replace page_file -> .*$',
   # The same functions' whole-body replacements, plus the KMS teardown and the strih.lan lookup
   # (a DNS read on the box's network).
-  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: replace (KmsOutput::(present|wait_flip) -> .*|<impl Drop for KmsOutput>::drop with \(\))$',
+  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: replace (KmsOutput::(draw|flip|wait_flip) -> .*|<impl Drop for KmsOutput>::drop with \(\))$',
   '^display/vdisplay/src/audio\.rs:[0-9]+:[0-9]+: replace run_output with \(\)$',
   '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: replace ((run_input|run_video) with \(\)|strih_ip -> .*)$',
   '^display/vdisplay/src/main\.rs:[0-9]+:[0-9]+: replace main -> .*$',

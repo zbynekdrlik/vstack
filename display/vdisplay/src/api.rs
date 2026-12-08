@@ -457,6 +457,8 @@ pub async fn run_rates(
     tick.tick().await;
     let start = Instant::now();
     let mut before = (start, counters.totals());
+    // draws before the start reading belong to no period
+    counters.take_draws();
     let mut ring = crate::config::WindowRing::default();
     let av = || counters.av_offset_us.load(Ordering::Relaxed);
     ring.push(0.0, before.1, av(), counters.source().as_deref());

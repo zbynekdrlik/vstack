@@ -877,3 +877,26 @@ fn a_copied_frame_is_drawn_as_it_is() {
     assert_eq!((p.width, p.height, p.stride), (3, 2, 16));
     assert_eq!(p.data, &[9; 32][..]);
 }
+
+/// vstack#51: a source that goes lets its held frames go (each lent SDK frame keeps its receiver
+/// connected); the delay line works on after.
+#[test]
+fn clear_lets_every_held_frame_go() {
+    let s = Shared::<ReceivedFrame>::default();
+    let c = Counters::default();
+    s.set_hold(Duration::from_millis(100));
+    s.hold_us.store(100_000, Ordering::Relaxed);
+    let t = Instant::now();
+    s.offer(frame(1), t, &c);
+    s.offer(frame(2), t, &c);
+    s.clear();
+    // with no wait left a held frame would be due at once: none is
+    s.reset_hold(&c);
+    assert!(s.take(Duration::from_millis(1), &c).is_none());
+    s.offer(frame(3), Instant::now(), &c);
+    let (f, _, _) = s
+        .take(Duration::from_millis(50), &c)
+        .expect("a frame after clear");
+    assert_eq!(f.data[0], 3);
+    assert_eq!(c.totals().video_dropped, 0, "cleared frames are not drops");
+}
