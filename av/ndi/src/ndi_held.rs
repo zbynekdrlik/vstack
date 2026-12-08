@@ -1,0 +1,145 @@
+//! Video frames the SDK lends out (vstack#51): a consumer draws straight from the SDK's buffer and
+//! frees it when done, instead of an 8 MB copy and allocation per 1080p frame. The SDK receiver
+//! instance is shared (`Arc`) by the receiver and every frame it lent out, so it is destroyed only
+//! after the last held frame is freed: a reconnect while another thread still draws a frame stays
+//! sound. The NDI docs (docs.ndi.video, recv) sanction both sides: capture "can safely be called
+//! across many threads at once", and frames may be freed "on another thread".
+
+use super::{
+    bytes_per_pixel, NDIlib_video_frame_v2_recv_t, NdiLib, ReceivedFrame, MAX_VIDEO_HEIGHT,
+    MAX_VIDEO_STRIDE,
+};
+use std::ffi::c_void;
+use std::sync::Arc;
+
+/// One SDK receiver instance: `recv_destroy`ed when the receiver and every frame it lent out are
+/// gone.
+pub(super) struct RecvInstance {
+    pub(super) lib: Arc<NdiLib>,
+    pub(super) ptr: *mut c_void,
+}
+
+// SAFETY: the SDK's receive calls take the instance from any thread (see the module doc).
+unsafe impl Send for RecvInstance {}
+unsafe impl Sync for RecvInstance {}
+
+impl Drop for RecvInstance {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { (self.lib.recv_destroy)(self.ptr) };
+        }
+    }
+}
+
+/// The bytes a captured video frame's header lets a reader take from `p_data` (stride x rows), or
+/// 0 when it is unreadable: no data, a width, stride or height that is not positive, a row of
+/// pixels wider than the stride ([`bytes_per_pixel`]: a consumer indexes by the width), or a
+/// stride or height past the 8K limits ([`MAX_VIDEO_STRIDE`], [`MAX_VIDEO_HEIGHT`]). A corrupt
+/// header must never send a read past the SDK's buffer.
+fn readable_len(f: &NDIlib_video_frame_v2_recv_t) -> usize {
+    let size = usize::try_from(f.line_stride_in_bytes)
+        .ok()
+        .zip(usize::try_from(f.yres).ok())
+        .filter(|&(stride, rows)| stride <= MAX_VIDEO_STRIDE && rows <= MAX_VIDEO_HEIGHT)
+        .map_or(0, |(stride, rows)| stride * rows);
+    let row_fits = usize::try_from(f.xres)
+        .ok()
+        .zip(bytes_per_pixel(f.fourcc))
+        .zip(usize::try_from(f.line_stride_in_bytes).ok())
+        .is_some_and(|((w, bpp), stride)| w > 0 && w * bpp <= stride);
+    if f.p_data.is_null() || !row_fits {
+        0
+    } else {
+        size
+    }
+}
+
+/// A video frame still in the SDK's buffer, freed (`recv_free_video_v2`) when dropped.
+pub struct HeldVideo {
+    recv: Arc<RecvInstance>,
+    frame: NDIlib_video_frame_v2_recv_t,
+    len: usize,
+}
+
+// SAFETY: the frame's buffer is the SDK's until the free in Drop, which may run on any thread
+// (module doc); nothing writes it while it is lent out, so shared reads are sound.
+unsafe impl Send for HeldVideo {}
+unsafe impl Sync for HeldVideo {}
+
+impl HeldVideo {
+    /// Hold `frame` from `recv`'s capture; an unreadable one ([`readable_len`]) is freed at once.
+    pub(super) fn hold(
+        recv: &Arc<RecvInstance>,
+        frame: NDIlib_video_frame_v2_recv_t,
+    ) -> Option<Self> {
+        let len = readable_len(&frame);
+        let held = Self {
+            recv: Arc::clone(recv),
+            frame,
+            len,
+        };
+        if len == 0 {
+            // freed by Drop, an empty frame too
+            return None;
+        }
+        Some(held)
+    }
+
+    pub fn width(&self) -> u32 {
+        self.frame.xres as u32
+    }
+
+    pub fn height(&self) -> u32 {
+        self.frame.yres as u32
+    }
+
+    pub fn fourcc(&self) -> u32 {
+        self.frame.fourcc
+    }
+
+    pub fn stride(&self) -> u32 {
+        self.frame.line_stride_in_bytes as u32
+    }
+
+    /// The NDI frame `timecode` (see [`ReceivedFrame::timecode_100ns`]).
+    pub fn timecode_100ns(&self) -> i64 {
+        self.frame.timecode
+    }
+
+    /// The picture's bytes: stride x height, in the SDK's buffer.
+    pub fn data(&self) -> &[u8] {
+        // SAFETY: `hold` checked the header (non-null, sizes within the limits) and the buffer
+        // stays the SDK's, unwritten, until Drop frees it.
+        unsafe { std::slice::from_raw_parts(self.frame.p_data, self.len) }
+    }
+
+    /// A copy that outlives the SDK's buffer.
+    pub fn to_frame(&self) -> ReceivedFrame {
+        ReceivedFrame {
+            width: self.width(),
+            height: self.height(),
+            fourcc: self.fourcc(),
+            stride: self.stride(),
+            data: self.data().to_vec(),
+            timecode_100ns: self.timecode_100ns(),
+        }
+    }
+}
+
+impl std::fmt::Debug for HeldVideo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldVideo")
+            .field("width", &self.width())
+            .field("height", &self.height())
+            .field("fourcc", &self.fourcc())
+            .field("stride", &self.stride())
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+impl Drop for HeldVideo {
+    fn drop(&mut self) {
+        unsafe { (self.recv.lib.recv_free_video_v2)(self.recv.ptr, &self.frame) };
+    }
+}

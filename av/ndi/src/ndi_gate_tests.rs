@@ -418,8 +418,10 @@ fn fake_sender(numerator: u32, denominator: u32, has_avx2: bool) -> NdiSender {
 
 fn fake_receiver(handle: usize) -> NdiReceiver {
     NdiReceiver {
-        lib: Arc::new(fake_lib()),
-        receiver: handle as *mut c_void,
+        recv: Arc::new(RecvInstance {
+            lib: Arc::new(fake_lib()),
+            ptr: handle as *mut c_void,
+        }),
         source_name: "STRIH (program)".to_string(),
         audio_dropped: 0,
     }
@@ -1947,7 +1949,7 @@ fn connect_lists_the_named_sources_and_connects_to_the_exact_pick() {
         )]
     );
     assert_eq!(r.source_name(), "STRIH (program) 2");
-    assert_eq!(r.receiver as usize, RECEIVER);
+    assert_eq!(r.recv.ptr as usize, RECEIVER);
     assert_eq!(
         take_calls(),
         [
@@ -2080,4 +2082,141 @@ fn wait_for_next_boundary_sleeps_until_the_boundary_it_returns() {
         );
         std::thread::sleep(Duration::from_millis(7));
     }
+}
+
+/// A 3x2 BGRA frame (stride 16) whose bytes are `bytes`.
+fn bgra_script(bytes: Vec<u8>) -> CaptureScript {
+    CaptureScript {
+        frame_type: NDILIB_FRAME_TYPE_VIDEO,
+        xres: 3,
+        yres: 2,
+        fourcc: NDILIBD_FOURCC_BGRA,
+        line_stride: 16,
+        timecode: 16_000_000_000_321,
+        data: Some(bytes),
+    }
+}
+
+/// vstack#51: `capture_held` lends the SDK's own buffer (no copy) and frees it only when the
+/// frame drops, exactly once, with the pointer the SDK handed out.
+#[test]
+fn a_held_frame_is_the_sdks_buffer_freed_once_when_dropped() {
+    let mut r = fake_receiver(RECEIVER);
+    let bytes = pattern(32, 7, 3);
+    with_fake(|f| f.capture = Some(bgra_script(bytes.clone())));
+    let Some(Held::Video(v)) = r.capture_held(40).unwrap() else {
+        panic!("a held video frame");
+    };
+    let sdk_ptr = with_fake(|f| f.capture_buffer.as_ptr() as usize);
+    assert_eq!(
+        v.data().as_ptr() as usize,
+        sdk_ptr,
+        "drawn from the SDK's buffer"
+    );
+    assert_eq!(v.data(), &bytes[..]);
+    assert_eq!(
+        (
+            v.width(),
+            v.height(),
+            v.fourcc(),
+            v.stride(),
+            v.timecode_100ns()
+        ),
+        (3, 2, NDILIBD_FOURCC_BGRA, 16, 16_000_000_000_321)
+    );
+    assert_eq!(v.to_frame().data, bytes);
+    assert_eq!(take_calls(), [capture_av_call()], "not freed while held");
+    drop(v);
+    assert_eq!(
+        take_calls(),
+        [Call::RecvFree {
+            recv: RECEIVER,
+            xres: 3,
+            data: sdk_ptr
+        }]
+    );
+    drop(r);
+    assert_eq!(
+        take_calls(),
+        [Call::RecvDestroy(RECEIVER), Call::LibDestroy]
+    );
+}
+
+/// The receiver dropped (a reconnect) while a frame is still drawn: the SDK instance lives until
+/// that frame is freed, then goes.
+#[test]
+fn the_receiver_outlives_its_held_frames() {
+    let mut r = fake_receiver(RECEIVER);
+    with_fake(|f| f.capture = Some(bgra_script(pattern(32, 1, 0))));
+    let Some(Held::Video(v)) = r.capture_held(40).unwrap() else {
+        panic!("a held video frame");
+    };
+    take_calls();
+    drop(r);
+    assert_eq!(take_calls(), [], "a held frame keeps the instance");
+    drop(v);
+    let calls = take_calls();
+    assert!(
+        matches!(
+            calls.as_slice(),
+            [
+                Call::RecvFree { recv: RECEIVER, .. },
+                Call::RecvDestroy(RECEIVER),
+                Call::LibDestroy
+            ]
+        ),
+        "{calls:?}"
+    );
+}
+
+/// A held frame may be freed on another thread (the NDI docs' own advice).
+#[test]
+fn a_held_frame_is_freed_on_the_thread_that_drops_it() {
+    let mut r = fake_receiver(RECEIVER);
+    with_fake(|f| f.capture = Some(bgra_script(pattern(32, 2, 1))));
+    let Some(Held::Video(v)) = r.capture_held(40).unwrap() else {
+        panic!("a held video frame");
+    };
+    take_calls();
+    let there = std::thread::spawn(move || {
+        drop(v);
+        take_calls()
+    })
+    .join()
+    .unwrap();
+    assert!(
+        matches!(there.as_slice(), [Call::RecvFree { recv: RECEIVER, .. }]),
+        "{there:?}"
+    );
+    assert_eq!(take_calls(), []);
+}
+
+/// An unreadable frame is freed inside `capture_held`, as in `capture`; audio comes through as is.
+#[test]
+fn capture_held_frees_an_unreadable_frame_at_once_and_passes_audio() {
+    let mut r = fake_receiver(RECEIVER);
+    let mut wide = bgra_script(pattern(32, 1, 0));
+    wide.xres = 5; // 5 x 4 bytes > the 16-byte stride
+    with_fake(|f| f.capture = Some(wide));
+    assert!(r.capture_held(40).unwrap().is_none());
+    let calls = take_calls();
+    assert!(
+        matches!(
+            calls.as_slice(),
+            [
+                _,
+                Call::RecvFree {
+                    recv: RECEIVER,
+                    xres: 5,
+                    ..
+                }
+            ]
+        ),
+        "{calls:?}"
+    );
+    with_fake(|f| f.audio = Some(fltp(1, 2, 8, Some(fltp_planes(1, 2, 8)))));
+    let Some(Held::Audio(a)) = r.capture_held(40).unwrap() else {
+        panic!("an audio frame");
+    };
+    assert_eq!(a.interleaved_f32, [0.0, 1.0]);
 }
