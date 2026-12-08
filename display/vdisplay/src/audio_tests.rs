@@ -20,21 +20,6 @@ fn channels_map_one_to_one_mono_to_both_and_the_rest_silent() {
     assert!(out.is_empty());
 }
 
-#[test]
-fn the_sound_moves_only_outside_the_tolerance() {
-    assert_eq!(align(60_000, 50_000), Align::Keep);
-    assert_eq!(align(70_000, 50_000), Align::Keep);
-    assert_eq!(align(30_000, 50_000), Align::Keep);
-    assert_eq!(
-        align(70_001, 50_000),
-        Align::Drop(Duration::from_micros(20_001))
-    );
-    assert_eq!(
-        align(29_999, 50_000),
-        Align::Pad(Duration::from_micros(20_001))
-    );
-}
-
 fn queue(channels: u16) -> Queue {
     let q = Queue::default();
     q.channels.store(channels, Ordering::Relaxed);

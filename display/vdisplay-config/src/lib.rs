@@ -86,11 +86,28 @@ pub enum AudioSource {
     Off,
 }
 
+/// What gives way when the picture is slower than the sound (owner 8.12.2026, vstack#51). A
+/// later sound is always met by the picture waiting (bounded): the sound sets the pace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioSync {
+    /// The sound is never padded: it plays as early as it cleanly can, and an earlier sound
+    /// than the picture is only reported (the PP vestibule, where the PA meets the hall's own
+    /// sound).
+    #[default]
+    LowestLatency,
+    /// The sound is padded to a slower picture.
+    LipSync,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioSettings {
     #[serde(default)]
     pub source: AudioSource,
+    /// What gives way when the picture is slower than the sound.
+    #[serde(default)]
+    pub sync: AudioSync,
     /// `<device>:<channel>` for the Dante source (kept for camera-box #1574's schema).
     #[serde(default)]
     pub dante_channel: Option<String>,
@@ -111,6 +128,7 @@ impl Default for AudioSettings {
     fn default() -> Self {
         Self {
             source: AudioSource::default(),
+            sync: AudioSync::default(),
             dante_channel: None,
             pcm: default_pcm(),
             latency_ms: default_latency_ms(),
@@ -379,7 +397,19 @@ pub struct Status {
     pub ndi_source_name: Option<String>,
     pub totals: Totals,
     pub rates: Rates,
+    /// The sound against the picture as they play now (ms, + = the sound is late): the sound's
+    /// delay minus the picture's (its path + the hold).
     pub av_offset_ms: f64,
+    /// The sound's own end-to-end delay: an NDI audio frame's arrival to its last sample at the
+    /// device's output (the queue + the device's buffer, ms); `None` while no device plays.
+    #[serde(default)]
+    pub sound_delay_ms: Option<f64>,
+    /// The picture's arrival to its flip (ms), the hold included; `None` until a frame is shown.
+    #[serde(default)]
+    pub picture_delay_ms: Option<f64>,
+    /// How long the picture waits for a later sound (ms, 0 = not at all).
+    #[serde(default)]
+    pub picture_hold_ms: f64,
     pub limiter_reduction_db: f64,
     /// How long the running `GET /api/sources` listing has held its turn (s, from taking it,
     /// a wait for a blocking thread included), `None` when none runs: a large value is a wedged

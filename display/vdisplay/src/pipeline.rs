@@ -5,7 +5,7 @@
 //! on vblank and measures each frame's arrival-to-screen delay, which the sound is aligned to.
 
 use crate::audio::{self, Queue};
-use crate::config::{AudioSettings, AudioSource, Config};
+use crate::config::{AudioSettings, AudioSource, AudioSync, Config};
 use crate::counters::Counters;
 use crate::kms::{drawable, KmsOutput, Picture};
 use crate::limiter::Processor;
@@ -71,17 +71,18 @@ impl AudioPath {
         self.processor = None;
     }
 
-    /// Take one NDI audio frame: nothing unless the sound's source is NDI. `video_delay_us` is
-    /// the picture's measured delay, or [`NO_DELAY`].
+    /// Take one NDI audio frame: nothing unless the sound's source is NDI. `picture` carries
+    /// the picture's measured path and its hold, which the alignment moves.
     pub fn on_audio(
         &mut self,
         mut a: ReceivedAudio,
         now: Instant,
         queue: &Queue,
         counters: &Counters,
-        video_delay_us: i64,
+        picture: &Shared,
     ) {
         if self.cfg.source != AudioSource::Ndi {
+            set_hold(picture, counters, Duration::ZERO);
             return;
         }
         let cfg = &self.cfg;
@@ -107,32 +108,154 @@ impl AudioPath {
             counters,
         );
         Counters::add(&counters.audio_frames, 1);
-        if video_delay_us == NO_DELAY || queue.channels.load(Ordering::Relaxed) == 0 {
-            // No picture on screen, or no device playing: nothing to align, the sound (if any)
-            // plays as it comes, and the offset reads 0 (nothing to compare).
+        let ch = queue.channels.load(Ordering::Relaxed) as usize;
+        if ch == 0 {
+            // No device playing: no sound to wait for, nothing to align.
+            counters.sound_delay_us.store(0, Ordering::Relaxed);
+            counters.av_offset_us.store(0, Ordering::Relaxed);
+            set_hold(picture, counters, Duration::ZERO);
+            self.streak = None;
+            return;
+        }
+        let audio_us = audio::audio_delay_us(queue);
+        counters.sound_delay_us.store(audio_us, Ordering::Relaxed);
+        let path_us = picture.video_delay_us.load(Ordering::Relaxed);
+        if path_us == NO_DELAY {
+            // No picture on screen: nothing to compare, the sound plays as it comes.
             counters.av_offset_us.store(0, Ordering::Relaxed);
             self.streak = None;
             return;
         }
-        let a = audio::align(audio::audio_delay_us(queue), video_delay_us);
-        let late = matches!(a, audio::Align::Drop(_));
-        self.streak = match (a, self.streak) {
-            (audio::Align::Keep, _) => None,
-            (_, Some((side, n))) if side == late => Some((side, n + 1)),
-            _ => Some((late, 1)),
+        let hold_us = picture.hold_us.load(Ordering::Relaxed);
+        let rate = queue.rate.load(Ordering::Relaxed);
+        let floor_us = samples_us(queue.floor_samples(rate, ch), rate, ch);
+        let m = plan(
+            cfg.sync,
+            audio_us,
+            queue.queued().as_micros() as i64,
+            floor_us,
+            path_us,
+            hold_us,
+        );
+        let late = audio_us >= path_us + hold_us;
+        self.streak = if m.is_keep(hold_us) {
+            None
+        } else {
+            match self.streak {
+                Some((side, n)) if side == late => Some((side, n + 1)),
+                _ => Some((late, 1)),
+            }
         };
         if matches!(self.streak, Some((_, n)) if n >= ALIGN_CONFIRM) {
-            // Counted only when something moved: a late sound with nothing queued (the device's
-            // own buffer is the delay) cannot be pulled earlier, and av_offset_ms shows that.
-            if queue.apply(a) {
+            // Counted only when something moved: at the floor with the hold at its bound there
+            // is nothing left to move, and av_offset_ms shows what remains.
+            let mut moved = false;
+            if !m.drop.is_zero() {
+                moved |= queue.apply(audio::Align::Drop(m.drop));
+            }
+            if !m.pad.is_zero() {
+                moved |= queue.apply(audio::Align::Pad(m.pad));
+            }
+            if set_hold(picture, counters, Duration::from_micros(m.hold_us as u64)) {
+                moved = true;
+                tracing::info!(
+                    "sync: the picture waits {} -> {} ms (sound {} ms, picture path {} ms, {:?})",
+                    hold_us / 1000,
+                    picture.hold_us.load(Ordering::Relaxed) / 1000,
+                    audio_us / 1000,
+                    path_us / 1000,
+                    cfg.sync
+                );
+            }
+            if moved {
                 Counters::add(&counters.av_corrections, 1);
             }
             self.streak = None;
         }
+        let audio_us = audio::audio_delay_us(queue);
+        counters.sound_delay_us.store(audio_us, Ordering::Relaxed);
         counters.av_offset_us.store(
-            audio::audio_delay_us(queue) - video_delay_us,
+            audio_us - path_us - picture.hold_us.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
+    }
+}
+
+/// `n` interleaved samples of `ch` channels at `rate` as µs.
+fn samples_us(n: usize, rate: u32, ch: usize) -> i64 {
+    if rate == 0 || ch == 0 {
+        return 0;
+    }
+    (n as u64 / ch as u64 * 1_000_000 / rate as u64) as i64
+}
+
+/// Set the picture's hold and mirror it into the status; `true` when it changed.
+fn set_hold(picture: &Shared, counters: &Counters, hold: Duration) -> bool {
+    let changed = picture.set_hold(hold);
+    counters
+        .picture_hold_us
+        .store(picture.hold_us.load(Ordering::Relaxed), Ordering::Relaxed);
+    changed
+}
+
+/// One alignment step: what to drop from or pad before the queued sound, and the picture's new
+/// hold (µs, 0..=MAX_PICTURE_HOLD).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Move {
+    pub drop: Duration,
+    pub pad: Duration,
+    pub hold_us: i64,
+}
+
+impl Move {
+    /// Nothing to do against the current hold `hold_us`.
+    pub fn is_keep(&self, hold_us: i64) -> bool {
+        self.drop.is_zero() && self.pad.is_zero() && self.hold_us == hold_us
+    }
+}
+
+/// How to bring the sound (`audio_us`: queued + device; `queued_us` of it in the queue, which
+/// never goes below `floor_us`) and the picture (`path_us` its own path, `hold_us` its wait)
+/// together (vstack#51, owner 8.12.2026: the sound sets the pace).
+/// - The sound is never held back for the picture to catch up: a later sound is met by the
+///   picture waiting, bounded by [`MAX_PICTURE_HOLD`].
+/// - `lowest_latency` keeps the queue at its floor (anything above it beyond the tolerance goes)
+///   and never pads: an earlier sound than a slower picture is only reported.
+/// - `lip_sync` drops a late sound only down to the floor, and pads an early one once the
+///   picture no longer waits.
+pub fn plan(
+    sync: AudioSync,
+    audio_us: i64,
+    queued_us: i64,
+    floor_us: i64,
+    path_us: i64,
+    hold_us: i64,
+) -> Move {
+    let tol = audio::ALIGN_TOLERANCE_US;
+    let excess = (queued_us - floor_us).max(0);
+    let offset = audio_us - (path_us + hold_us);
+    let drop_us = match sync {
+        AudioSync::LowestLatency if excess > tol => excess,
+        _ if offset > tol => offset.min(excess),
+        _ => 0,
+    };
+    let audio_us = audio_us - drop_us;
+    let max = MAX_PICTURE_HOLD.as_micros() as i64;
+    let hold = if (audio_us - (path_us + hold_us)).abs() > tol {
+        (audio_us - path_us).clamp(0, max)
+    } else {
+        hold_us
+    };
+    let early = path_us + hold - audio_us;
+    let pad_us = if sync == AudioSync::LipSync && early > tol {
+        early
+    } else {
+        0
+    };
+    Move {
+        drop: Duration::from_micros(drop_us as u64),
+        pad: Duration::from_micros(pad_us as u64),
+        hold_us: hold,
     }
 }
 
@@ -239,8 +362,9 @@ impl Shared {
     }
 
     /// The output is gone (closed or failing): the delay is unknown until a frame is shown again.
-    pub fn picture_lost(&self) {
+    pub fn picture_lost(&self, counters: &Counters) {
         self.video_delay_us.store(NO_DELAY, Ordering::Relaxed);
+        counters.picture_delay_us.store(0, Ordering::Relaxed);
     }
 
     /// A frame due `due` (arrival + hold) is on screen at `now`: count it, fold in its path's
@@ -248,6 +372,10 @@ impl Shared {
     pub fn presented(&self, due: Instant, now: Instant, counters: &Counters) {
         Counters::add(&counters.video_presented, 1);
         self.note_delay(now.saturating_duration_since(due));
+        counters.picture_delay_us.store(
+            self.video_delay_us.load(Ordering::Relaxed) + self.hold_us.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
     }
 
     /// Fold one frame's delay into the smoothed one (the first frame sets it).
@@ -402,14 +530,16 @@ pub fn run_input(
                 }
                 Some(Received::Audio(a)) => {
                     last_frame = Instant::now();
-                    let video = shared.video_delay_us.load(Ordering::Relaxed);
-                    audio_path.on_audio(a, last_frame, &queue, &counters, video);
+                    audio_path.on_audio(a, last_frame, &queue, &counters, &shared);
                 }
                 None => {}
             }
         }
         counters.set_source(None);
-        // Nothing is measured without a source: the status shows no stale offset or reduction.
+        // Nothing is measured without a source: the status shows no stale offset or reduction,
+        // and the picture of the next source waits for nothing until its sound is measured.
+        set_hold(&shared, &counters, Duration::ZERO);
+        counters.sound_delay_us.store(0, Ordering::Relaxed);
         counters.av_offset_us.store(0, Ordering::Relaxed);
         counters.limiter_reduction_mdb.store(0, Ordering::Relaxed);
     }
@@ -429,7 +559,7 @@ pub fn run_video(
         let mut out = match KmsOutput::open(&want.output) {
             Ok(o) => o,
             Err(e) => {
-                shared.picture_lost();
+                shared.picture_lost(&counters);
                 let msg = format!("{e:#}");
                 if warned.as_deref() != Some(msg.as_str()) {
                     tracing::warn!("video: {msg}; retrying every {RETRY:?}");
@@ -476,7 +606,7 @@ pub fn run_video(
         }
         // Reopened (a failure, a picture change) or stopping: the old output's delay no longer
         // holds until a frame is shown on the new one.
-        shared.picture_lost();
+        shared.picture_lost(&counters);
     }
 }
 

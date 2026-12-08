@@ -55,19 +55,6 @@ pub enum Align {
     Pad(Duration),
 }
 
-/// `audio_delay_us` (queued + the device's own delay) against `video_delay_us` (a frame's
-/// arrival to its flip): within the tolerance keep, else move by the whole difference.
-pub fn align(audio_delay_us: i64, video_delay_us: i64) -> Align {
-    let diff = audio_delay_us - video_delay_us;
-    if diff > ALIGN_TOLERANCE_US {
-        Align::Drop(Duration::from_micros(diff as u64))
-    } else if diff < -ALIGN_TOLERANCE_US {
-        Align::Pad(Duration::from_micros((-diff) as u64))
-    } else {
-        Align::Keep
-    }
-}
-
 /// The sound between the NDI input and the device: interleaved samples at the device's channel
 /// count and the source's rate, and what the device reports about its own delay.
 #[derive(Debug, Default)]

@@ -171,6 +171,13 @@ fn a_presented_frame_counts_and_feeds_the_delay() {
     assert_eq!(s.video_delay_us.load(Ordering::Relaxed), 33_000);
 }
 
+/// A picture whose own path takes `path_us` (or none shown: NO_DELAY), not held.
+fn pic(path_us: i64) -> Shared {
+    let s = Shared::default();
+    s.video_delay_us.store(path_us, Ordering::Relaxed);
+    s
+}
+
 fn sound(rate: u32, samples: Vec<f32>) -> ReceivedAudio {
     ReceivedAudio {
         sample_rate: rate,
@@ -198,6 +205,7 @@ fn first(q: &Queue) -> f32 {
 fn ndi_sound_is_gained_queued_counted_and_aligned() {
     let t = Instant::now();
     let mut cfg = AudioSettings {
+        sync: AudioSync::LipSync,
         gain_db: 20.0,
         limiter_ceiling_dbfs: None,
         ..Default::default()
@@ -206,20 +214,20 @@ fn ndi_sound_is_gained_queued_counted_and_aligned() {
     let q = stereo_queue();
     let c = Counters::default();
     // 10 ms of sound against a 10 ms picture delay: kept as it is.
-    path.on_audio(sound(48_000, vec![0.01; 960]), t, &q, &c, 10_000);
+    path.on_audio(sound(48_000, vec![0.01; 960]), t, &q, &c, &pic(10_000));
     assert_eq!(c.audio_frames.load(Ordering::Relaxed), 1);
     assert_eq!(q.queued(), Duration::from_millis(10));
     assert_eq!(c.av_offset_us.load(Ordering::Relaxed), 0);
     assert!((first(&q) - 0.1).abs() < 1e-6, "+20 dB");
-    // A picture 200 ms late: the sound is padded to it once ALIGN_CONFIRM frames in a row lay
+    // A picture 200 ms late (lip_sync): the sound is padded to it once ALIGN_CONFIRM frames in a row lay
     // early (10 x 10 ms queued, still far under 200 ms), not on the first one.
     q.clear();
     for n in 1..ALIGN_CONFIRM {
-        path.on_audio(sound(48_000, vec![0.01; 960]), t, &q, &c, 200_000);
+        path.on_audio(sound(48_000, vec![0.01; 960]), t, &q, &c, &pic(200_000));
         assert_eq!(q.queued(), Duration::from_millis(10 * n as u64));
     }
     assert_eq!(c.av_corrections.load(Ordering::Relaxed), 0);
-    path.on_audio(sound(48_000, vec![0.01; 960]), t, &q, &c, 200_000);
+    path.on_audio(sound(48_000, vec![0.01; 960]), t, &q, &c, &pic(200_000));
     assert_eq!(q.queued(), Duration::from_millis(200));
     assert_eq!(c.av_corrections.load(Ordering::Relaxed), 1);
     assert_eq!(c.av_offset_us.load(Ordering::Relaxed), 0);
@@ -227,13 +235,13 @@ fn ndi_sound_is_gained_queued_counted_and_aligned() {
     q.clear();
     cfg.gain_db = 0.0;
     path.set_config(cfg.clone());
-    path.on_audio(sound(48_000, vec![0.01; 960]), t, &q, &c, 10_000);
+    path.on_audio(sound(48_000, vec![0.01; 960]), t, &q, &c, &pic(10_000));
     assert!((first(&q) - 0.01).abs() < 1e-7, "unity gain now");
     // The sound off: nothing reaches the queue.
     q.clear();
     cfg.source = AudioSource::Off;
     path.set_config(cfg);
-    path.on_audio(sound(48_000, vec![0.01; 960]), t, &q, &c, 10_000);
+    path.on_audio(sound(48_000, vec![0.01; 960]), t, &q, &c, &pic(10_000));
     assert_eq!(q.queued(), Duration::ZERO);
     assert_eq!(
         c.audio_frames.load(Ordering::Relaxed),
@@ -249,7 +257,7 @@ fn the_limiter_reduction_is_published_once_a_period() {
     let q = stereo_queue();
     let c = Counters::default();
     // A full-scale burst: ~1 dB of reduction, not yet published.
-    path.on_audio(sound(48_000, vec![1.0; 96]), t, &q, &c, 0);
+    path.on_audio(sound(48_000, vec![1.0; 96]), t, &q, &c, &pic(0));
     assert_eq!(c.limiter_reduction_mdb.load(Ordering::Relaxed), 0);
     // One period later it is.
     path.on_audio(
@@ -257,7 +265,7 @@ fn the_limiter_reduction_is_published_once_a_period() {
         t + REDUCTION_PERIOD,
         &q,
         &c,
-        0,
+        &pic(0),
     );
     assert_eq!(c.limiter_reduction_mdb.load(Ordering::Relaxed), -1000);
 }
@@ -270,14 +278,14 @@ fn a_new_rate_builds_a_new_processor() {
     let q = stereo_queue();
     let c = Counters::default();
     // A burst drives the 48 kHz limiter down ...
-    path.on_audio(sound(48_000, vec![1.0; 96]), t, &q, &c, 0);
+    path.on_audio(sound(48_000, vec![1.0; 96]), t, &q, &c, &pic(0));
     // ... a 44.1 kHz frame starts a fresh one (that frame closes the queue until the output
     // reopens at the new rate, as run_output does) ...
-    path.on_audio(sound(44_100, vec![0.5; 96]), t, &q, &c, 0);
+    path.on_audio(sound(44_100, vec![0.5; 96]), t, &q, &c, &pic(0));
     assert_eq!(q.channels.load(Ordering::Relaxed), 0);
     q.channels.store(2, Ordering::Relaxed);
     // ... so a quiet sample passes untouched: the 48 kHz one would still hold ~-1 dB.
-    path.on_audio(sound(44_100, vec![0.5; 96]), t, &q, &c, 0);
+    path.on_audio(sound(44_100, vec![0.5; 96]), t, &q, &c, &pic(0));
     assert_eq!(first(&q), 0.5);
 }
 
@@ -292,7 +300,7 @@ fn without_a_presented_picture_the_sound_is_never_cut() {
     let c = Counters::default();
     for _ in 0..10 {
         let video = shared.video_delay_us.load(Ordering::Relaxed);
-        path.on_audio(sound(48_000, vec![0.0; 960]), t, &q, &c, video);
+        path.on_audio(sound(48_000, vec![0.0; 960]), t, &q, &c, &pic(video));
     }
     assert_eq!(q.queued(), Duration::from_millis(100));
 }
@@ -301,7 +309,7 @@ fn without_a_presented_picture_the_sound_is_never_cut() {
 fn a_lost_picture_forgets_its_delay() {
     let s = Shared::default();
     s.note_delay(Duration::from_millis(30));
-    s.picture_lost();
+    s.picture_lost(&Counters::default());
     assert_eq!(s.video_delay_us.load(Ordering::Relaxed), NO_DELAY);
     // The next shown frame starts the measure afresh, not smoothed against the lost one.
     s.note_delay(Duration::from_millis(50));
@@ -319,29 +327,29 @@ fn a_streak_on_one_side_moves_the_sound_and_jitter_does_not() {
     for i in 0..40 {
         q.clear();
         let video = if i % 2 == 0 { 100_000 } else { 10_000 };
-        path.on_audio(frame(), t, &q, &c, video);
+        path.on_audio(frame(), t, &q, &c, &pic(video));
     }
     assert_eq!(c.av_corrections.load(Ordering::Relaxed), 0);
     // Alternating early / late: a side change restarts the streak too.
     for i in 0..40 {
         q.clear();
         if i % 2 == 0 {
-            path.on_audio(frame(), t, &q, &c, 100_000);
+            path.on_audio(frame(), t, &q, &c, &pic(100_000));
         } else {
             q.push(&vec![0.0; 9_600], 2, 48_000, &c);
-            path.on_audio(frame(), t, &q, &c, 10_000);
+            path.on_audio(frame(), t, &q, &c, &pic(10_000));
         }
     }
     assert_eq!(c.av_corrections.load(Ordering::Relaxed), 0);
     // Late on ALIGN_CONFIRM frames in a row: the sound is dropped back to the picture. (A frame
     // with no picture first: the last loop left a streak of one.)
-    path.on_audio(frame(), t, &q, &c, NO_DELAY);
+    path.on_audio(frame(), t, &q, &c, &pic(NO_DELAY));
     q.clear();
     for _ in 0..100 {
         q.push(&vec![0.0; 960], 2, 48_000, &c); // 1 s queued in 10 ms frames
     }
     for _ in 0..ALIGN_CONFIRM {
-        path.on_audio(frame(), t, &q, &c, 10_000);
+        path.on_audio(frame(), t, &q, &c, &pic(10_000));
     }
     assert_eq!(c.av_corrections.load(Ordering::Relaxed), 1);
     // Down to the floor (one 10 ms frame + the margin), never to nothing.
@@ -351,10 +359,10 @@ fn a_streak_on_one_side_moves_the_sound_and_jitter_does_not() {
         q.push(&vec![0.0; 960], 2, 48_000, &c);
     }
     for _ in 0..ALIGN_CONFIRM - 1 {
-        path.on_audio(frame(), t, &q, &c, 10_000);
+        path.on_audio(frame(), t, &q, &c, &pic(10_000));
     }
-    path.on_audio(frame(), t, &q, &c, NO_DELAY);
-    path.on_audio(frame(), t, &q, &c, 10_000);
+    path.on_audio(frame(), t, &q, &c, &pic(NO_DELAY));
+    path.on_audio(frame(), t, &q, &c, &pic(10_000));
     assert_eq!(c.av_corrections.load(Ordering::Relaxed), 1);
 }
 
@@ -366,7 +374,7 @@ fn without_a_playing_device_the_sound_is_never_moved() {
     q.device_delay_us.store(500_000, Ordering::Relaxed);
     let c = Counters::default();
     for _ in 0..2 * ALIGN_CONFIRM {
-        path.on_audio(sound(48_000, vec![0.0; 960]), t, &q, &c, 10_000);
+        path.on_audio(sound(48_000, vec![0.0; 960]), t, &q, &c, &pic(10_000));
     }
     assert_eq!(c.av_corrections.load(Ordering::Relaxed), 0);
     assert_eq!(c.av_offset_us.load(Ordering::Relaxed), 0);
@@ -393,6 +401,7 @@ fn late_sound_on_a_box_never_underruns() {
     let q = stereo_queue();
     q.device_delay_us.store(60_000, Ordering::Relaxed);
     let c = Counters::default();
+    let picture = pic(25_000);
     let mut out = vec![0f32; 960];
     // 10 s on a 1 ms grid: a frame every 33.3 ms from 0, a callback every 10 ms from 35 ms.
     let mut next_frame = 0u64;
@@ -400,7 +409,7 @@ fn late_sound_on_a_box_never_underruns() {
     for ms in 0..10_000u64 {
         let now_us = ms * 1000;
         while next_frame <= now_us {
-            path.on_audio(sound(48_000, vec![0.0; 3_200]), t, &q, &c, 25_000);
+            path.on_audio(sound(48_000, vec![0.0; 3_200]), t, &q, &c, &picture);
             frames += 1;
             next_frame = frames * 100_000 / 3;
         }
@@ -415,4 +424,191 @@ fn late_sound_on_a_box_never_underruns() {
         "{} corrections: the sound keeps being moved",
         c.av_corrections.load(Ordering::Relaxed)
     );
+}
+
+fn mv(drop_ms: u64, pad_ms: u64, hold_us: i64) -> Move {
+    Move {
+        drop: Duration::from_micros(drop_ms * 1000),
+        pad: Duration::from_micros(pad_ms * 1000),
+        hold_us,
+    }
+}
+
+#[test]
+fn the_plan_keeps_what_is_inside_the_tolerance() {
+    use AudioSync::*;
+    for sync in [LowestLatency, LipSync] {
+        // sound 20 ms late, 20 ms above its floor: both exactly the tolerance, kept
+        assert_eq!(plan(sync, 45_000, 50_000, 30_000, 25_000, 0), mv(0, 0, 0));
+        // 20 ms early with the picture waiting 30 ms: kept too
+        assert_eq!(
+            plan(sync, 35_000, 30_000, 30_000, 25_000, 30_000),
+            mv(0, 0, 30_000)
+        );
+    }
+    assert!(mv(0, 0, 5).is_keep(5));
+    assert!(!mv(0, 0, 5).is_keep(6));
+    assert!(!mv(1, 0, 5).is_keep(5));
+    assert!(!mv(0, 1, 5).is_keep(5));
+}
+
+#[test]
+fn a_late_sound_at_its_floor_makes_the_picture_wait() {
+    use AudioSync::*;
+    for sync in [LowestLatency, LipSync] {
+        // cam1: 60 ms queued at the floor + 60 ms device, picture path 25 ms
+        assert_eq!(
+            plan(sync, 120_000, 60_000, 60_000, 25_000, 0),
+            mv(0, 0, 95_000)
+        );
+        // 1 µs past the tolerance moves
+        assert_eq!(
+            plan(sync, 45_001, 30_000, 30_000, 25_000, 0),
+            mv(0, 0, 20_001)
+        );
+        // never past MAX_PICTURE_HOLD
+        assert_eq!(
+            plan(sync, 600_000, 60_000, 60_000, 25_000, 0),
+            mv(0, 0, MAX_PICTURE_HOLD.as_micros() as i64)
+        );
+    }
+}
+
+#[test]
+fn the_lowest_latency_keeps_the_queue_at_its_floor_and_never_pads() {
+    use AudioSync::*;
+    // 80 ms above the floor, already in sync through a 95 ms wait: the excess goes and the
+    // picture waits less with it
+    assert_eq!(
+        plan(LowestLatency, 200_000, 140_000, 60_000, 25_000, 175_000),
+        mv(80, 0, 95_000)
+    );
+    // 20 ms above it: kept; 20.001 ms: trimmed
+    assert_eq!(
+        plan(LowestLatency, 80_000, 80_000, 60_000, 80_000, 0),
+        mv(0, 0, 0)
+    );
+    assert_eq!(
+        plan(LowestLatency, 80_001, 80_001, 60_000, 60_001, 0),
+        Move {
+            drop: Duration::from_micros(20_001),
+            pad: Duration::ZERO,
+            hold_us: 0,
+        }
+    );
+    // a slower picture (200 ms path): the sound is never padded, a wait is dropped
+    assert_eq!(
+        plan(LowestLatency, 80_000, 20_000, 20_000, 200_000, 0),
+        mv(0, 0, 0)
+    );
+    assert_eq!(
+        plan(LowestLatency, 80_000, 20_000, 20_000, 200_000, 50_000),
+        mv(0, 0, 0)
+    );
+}
+
+#[test]
+fn lip_sync_drops_only_to_the_floor_and_pads_a_slower_picture() {
+    use AudioSync::*;
+    // 175 ms late, 80 ms above the floor: those 80 go, the picture waits for the rest
+    assert_eq!(
+        plan(LipSync, 200_000, 140_000, 60_000, 25_000, 0),
+        mv(80, 0, 95_000)
+    );
+    // in sync above the floor: kept (lip_sync does not chase the lowest latency)
+    assert_eq!(
+        plan(LipSync, 200_000, 140_000, 60_000, 25_000, 175_000),
+        mv(0, 0, 175_000)
+    );
+    // a slower picture: its wait goes first, then the sound is padded to it
+    assert_eq!(
+        plan(LipSync, 80_000, 20_000, 20_000, 200_000, 50_000),
+        mv(0, 120, 0)
+    );
+    // early by exactly the tolerance once the wait is gone: not padded
+    assert_eq!(
+        plan(LipSync, 80_000, 20_000, 20_000, 100_000, 50_000),
+        mv(0, 0, 0)
+    );
+}
+
+/// The cam1 replay with the picture as one: the sound stays at its floor and the picture waits
+/// for it, so they play together and the status reports both delays.
+#[test]
+fn on_cam1_the_picture_waits_and_they_play_together() {
+    let t = Instant::now();
+    let mut path = AudioPath::new(AudioSettings::default(), t);
+    let q = stereo_queue();
+    q.device_delay_us.store(60_000, Ordering::Relaxed);
+    let c = Counters::default();
+    let picture = pic(25_000);
+    let mut out = vec![0f32; 960];
+    let mut next_frame = 0u64;
+    let mut frames = 0u64;
+    for ms in 0..10_000u64 {
+        while next_frame <= ms * 1000 {
+            path.on_audio(sound(48_000, vec![0.0; 3_200]), t, &q, &c, &picture);
+            frames += 1;
+            next_frame = frames * 100_000 / 3;
+        }
+        if ms >= 35 && (ms - 35) % 10 == 0 {
+            let short = q.fill(&mut out);
+            q.note_fill(short, &c);
+        }
+    }
+    assert_eq!(c.audio_underruns.load(Ordering::Relaxed), 0);
+    let hold = picture.hold_us.load(Ordering::Relaxed);
+    assert!((50_000..=150_000).contains(&hold), "hold {hold}");
+    assert_eq!(c.picture_hold_us.load(Ordering::Relaxed), hold);
+    let offset = c.av_offset_us.load(Ordering::Relaxed);
+    assert!(offset.abs() <= audio::ALIGN_TOLERANCE_US, "offset {offset}");
+    let sound = c.sound_delay_us.load(Ordering::Relaxed);
+    assert_eq!(offset, sound - 25_000 - hold);
+    // the queue at its floor (63.3 ms) at most a frame above, plus the 60 ms device
+    assert!((60_000..=160_000).contains(&sound), "sound {sound}");
+    assert!(c.av_corrections.load(Ordering::Relaxed) <= 3);
+}
+
+#[test]
+fn a_held_picture_reports_its_whole_delay_and_a_lost_one_none() {
+    let s = Shared::default();
+    let c = Counters::default();
+    s.set_hold(Duration::from_millis(40));
+    let t = Instant::now();
+    s.presented(t, t + Duration::from_millis(15), &c);
+    assert_eq!(s.video_delay_us.load(Ordering::Relaxed), 15_000);
+    assert_eq!(c.picture_delay_us.load(Ordering::Relaxed), 55_000);
+    s.picture_lost(&c);
+    assert_eq!(c.picture_delay_us.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn without_ndi_sound_or_a_device_the_picture_waits_for_nothing() {
+    let t = Instant::now();
+    let c = Counters::default();
+    let picture = pic(25_000);
+    // a device stopped (0 channels): the wait goes, and no sound delay is reported
+    let q = Queue::default();
+    picture.set_hold(Duration::from_millis(90));
+    c.sound_delay_us.store(5, Ordering::Relaxed);
+    let mut path = AudioPath::new(AudioSettings::default(), t);
+    path.on_audio(sound(48_000, vec![0.0; 960]), t, &q, &c, &picture);
+    assert_eq!(picture.hold_us.load(Ordering::Relaxed), 0);
+    assert_eq!(c.sound_delay_us.load(Ordering::Relaxed), 0);
+    // the sound off: the same
+    picture.set_hold(Duration::from_millis(90));
+    let off = AudioSettings {
+        source: AudioSource::Off,
+        ..Default::default()
+    };
+    let mut path = AudioPath::new(off, t);
+    path.on_audio(
+        sound(48_000, vec![0.0; 960]),
+        t,
+        &stereo_queue(),
+        &c,
+        &picture,
+    );
+    assert_eq!(picture.hold_us.load(Ordering::Relaxed), 0);
+    assert_eq!(c.picture_hold_us.load(Ordering::Relaxed), 0);
 }

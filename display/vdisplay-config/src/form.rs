@@ -1,7 +1,7 @@
 //! The UI's config form (vstack#51), as plain text fields: built from a [`Config`], turned back
 //! into one with each field's own error. Pure, so `cargo test` covers what the page does.
 
-use crate::{AudioSource, Config, Sources};
+use crate::{AudioSource, AudioSync, Config, Sources};
 
 /// The form's fields, as the page edits them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -10,6 +10,8 @@ pub struct Form {
     pub ndi_source: String,
     /// `ndi`, `off` (or `dante`, which the service refuses until it is built).
     pub audio_source: String,
+    /// `lowest_latency` or `lip_sync`.
+    pub sync: String,
     pub pcm: String,
     pub latency_ms: String,
     pub gain_db: String,
@@ -28,6 +30,11 @@ impl Form {
                 AudioSource::Ndi => "ndi",
                 AudioSource::Dante => "dante",
                 AudioSource::Off => "off",
+            }
+            .to_string(),
+            sync: match c.audio.sync {
+                AudioSync::LowestLatency => "lowest_latency",
+                AudioSync::LipSync => "lip_sync",
             }
             .to_string(),
             pcm: c.audio.pcm.clone(),
@@ -55,6 +62,15 @@ impl Form {
             "dante" => AudioSource::Dante,
             "off" => AudioSource::Off,
             other => return Err(format!("audio.source {other:?}: expected ndi or off")),
+        };
+        c.audio.sync = match self.sync.trim() {
+            "lowest_latency" => AudioSync::LowestLatency,
+            "lip_sync" => AudioSync::LipSync,
+            other => {
+                return Err(format!(
+                    "audio.sync {other:?}: expected lowest_latency or lip_sync"
+                ))
+            }
         };
         c.audio.pcm = self.pcm.trim().to_string();
         c.audio.latency_ms = number("audio.latency_ms", &self.latency_ms)?;
@@ -179,8 +195,10 @@ mod tests {
         c.audio.source = AudioSource::Off;
         c.audio.gain_db = 24.5;
         c.audio.limiter_ceiling_dbfs = None;
+        c.audio.sync = AudioSync::LipSync;
         c.output.mode = "1920x1080@50".into();
         let f = Form::from_config(&c);
+        assert_eq!(f.sync, "lip_sync");
         assert_eq!(f.ndi_source, "STRIH-SNV (program)");
         assert_eq!(f.audio_source, "off");
         assert_eq!(f.gain_db, "24.5");
@@ -193,6 +211,7 @@ mod tests {
             ("", "ndi")
         );
         assert_eq!(f.limiter_ceiling_dbfs, "-1");
+        assert_eq!(f.sync, "lowest_latency");
         assert_eq!(f.to_config(&d), Ok(d));
         let mut dante = Config::default();
         dante.audio.source = AudioSource::Dante;
@@ -211,7 +230,9 @@ mod tests {
         f.connector = " HDMI-A-2 ".into();
         f.latency_ms = " 80 ".into();
         f.audio_source = " off ".into();
+        f.sync = " lip_sync ".into();
         let c = f.to_config(&Config::default()).unwrap();
+        assert_eq!(c.audio.sync, AudioSync::LipSync);
         assert_eq!(c.video.ndi_source, None);
         assert_eq!(c.audio.limiter_ceiling_dbfs, None);
         assert_eq!(c.audio.gain_db, 6.0);
@@ -232,8 +253,9 @@ mod tests {
     fn each_bad_field_is_named() {
         let base = Config::default();
         type Break = fn(&mut Form);
-        let cases: [(&str, Break); 7] = [
+        let cases: [(&str, Break); 8] = [
             ("audio.source", |f| f.audio_source = "loud".into()),
+            ("audio.sync", |f| f.sync = "fast".into()),
             ("audio.latency_ms", |f| f.latency_ms = "fast".into()),
             ("audio.gain_db", |f| f.gain_db = "x".into()),
             ("audio.limiter_ceiling_dbfs", |f| {
