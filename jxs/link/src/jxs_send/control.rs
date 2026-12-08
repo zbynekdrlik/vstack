@@ -1,7 +1,7 @@
 //! Issue 1387: the packet thread's control of the link (the auto bpp's side on `jxs-send`; the
 //! parent module doc). Built only with the `jxs` feature.
 
-use super::{jxs_link, BppMode, JxsSocket, PaceControl, SenderOptions, Stats};
+use super::{jxs_link, BppMode, PaceControl, SenderOptions, Stats};
 use crate::jxs_auto_bpp::{AutoBpp, AutoBppConfig, Decision, Second};
 use crate::jxs_link::SendWindow;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -108,12 +108,8 @@ impl BppControl {
         );
     }
 
-    /// Every loop turn: read the receiver's reports; once a second, tick the controller.
-    pub(super) fn poll(&mut self, socket: &JxsSocket, camera_id: u8, stats: &Stats) {
-        self.poll_report(socket.take_report(camera_id), stats);
-    }
-
-    /// [`Self::poll`] with the report already read (vstack#38: the resends read the socket).
+    /// Every loop turn, with the receiver's report just read (if any): once a second, tick the
+    /// controller.
     pub(super) fn poll_report(&mut self, report: Option<jxs_link::ReceiverReport>, stats: &Stats) {
         if let Some(r) = report {
             let now = Instant::now();

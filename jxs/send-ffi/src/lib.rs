@@ -27,7 +27,7 @@ use camera_box_jxs::jxs_send::{
 };
 
 /// `CBJXS_SEND_ABI_VERSION` of `include/camera_box_jxs_send.h`.
-pub const CBJXS_SEND_ABI_VERSION: u32 = 5;
+pub const CBJXS_SEND_ABI_VERSION: u32 = 6;
 
 /// `cbjxs_send_stats.pace_source` (`CBJXS_SEND_PACE_*`).
 pub const CBJXS_SEND_PACE_LINE_RATE: u32 = 0;
@@ -95,7 +95,11 @@ pub struct CbjxsSendConfig {
     pub send_fifo_prio: u8,
     /// ABI 5 (vstack#45): `jxs-send`'s nice, 0 = unchanged, -20..=19.
     pub send_nice: i8,
-    pub reserved: [u8; 6],
+    /// ABI 6 (vstack#58, was `reserved[0..2]`): the permission to try jumbo: 0 or 1472 = 1472
+    /// only, 8972 = 8972 while a probe of the path passes; anything else fails the open. The
+    /// receiver needs no setting.
+    pub datagram_len: u16,
+    pub reserved: [u8; 4],
 }
 
 /// `cbjxs_send_picture`.
@@ -152,6 +156,45 @@ pub struct CbjxsSendStats {
     /// ABI 3: FEC parity datagrams sent, datagrams the receiver rebuilt (its reports).
     pub fec_sent: u64,
     pub fec_repaired: u64,
+    /// ABI 6 (vstack#58): the datagram size in force at the window's end (bytes), the jumbo
+    /// state (`CBJXS_SEND_JUMBO_*`), and since the link opened: switches to 8972 and back,
+    /// probes sent and answered, and the newest down's reason (`CBJXS_SEND_JUMBO_DOWN_*`).
+    pub datagram_len: u32,
+    pub jumbo_state: u32,
+    pub jumbo_ups: u64,
+    pub jumbo_downs: u64,
+    pub probes_sent: u64,
+    pub probes_answered: u64,
+    pub jumbo_down_reason: u32,
+    pub reserved4: u32,
+}
+
+/// `cbjxs_send_stats.jumbo_state`: not permitted, permitted at 1472, at 8972.
+pub const CBJXS_SEND_JUMBO_OFF: u32 = 0;
+pub const CBJXS_SEND_JUMBO_TRY: u32 = 1;
+pub const CBJXS_SEND_JUMBO_ON: u32 = 2;
+/// `cbjxs_send_stats.jumbo_down_reason`.
+pub const CBJXS_SEND_JUMBO_DOWN_NONE: u32 = 0;
+pub const CBJXS_SEND_JUMBO_DOWN_PROBE_LOST: u32 = 1;
+pub const CBJXS_SEND_JUMBO_DOWN_SEND_REFUSED: u32 = 2;
+pub const CBJXS_SEND_JUMBO_DOWN_LOSS: u32 = 3;
+
+fn jumbo_state_code(j: &camera_box_jxs::jxs_link::JumboWindow) -> u32 {
+    match (j.permitted, j.size.is_jumbo()) {
+        (false, _) => CBJXS_SEND_JUMBO_OFF,
+        (true, false) => CBJXS_SEND_JUMBO_TRY,
+        (true, true) => CBJXS_SEND_JUMBO_ON,
+    }
+}
+
+fn jumbo_down_code(r: Option<camera_box_jxs::jxs_link::DownReason>) -> u32 {
+    use camera_box_jxs::jxs_link::DownReason as D;
+    match r {
+        None => CBJXS_SEND_JUMBO_DOWN_NONE,
+        Some(D::ProbeLost) => CBJXS_SEND_JUMBO_DOWN_PROBE_LOST,
+        Some(D::SendRefused) => CBJXS_SEND_JUMBO_DOWN_SEND_REFUSED,
+        Some(D::Loss) => CBJXS_SEND_JUMBO_DOWN_LOSS,
+    }
 }
 
 fn avg(sum: f64, n: u64) -> f64 {
@@ -195,6 +238,14 @@ impl CbjxsSendStats {
             reserved3: 0,
             fec_sent: w.fec_sent,
             fec_repaired: w.fec_repaired,
+            datagram_len: w.jumbo.size.bytes() as u32,
+            jumbo_state: jumbo_state_code(&w.jumbo),
+            jumbo_ups: w.jumbo.counts.ups,
+            jumbo_downs: w.jumbo.counts.downs,
+            probes_sent: w.jumbo.counts.probes_sent,
+            probes_answered: w.jumbo.counts.probes_answered,
+            jumbo_down_reason: jumbo_down_code(w.jumbo.counts.last_down),
+            reserved4: 0,
         }
     }
 }
@@ -334,7 +385,11 @@ unsafe fn link_config(c: &CbjxsSendConfig) -> Result<LinkConfig, String> {
             check_resend_cap(c.resend_cap)?,
         )
         .with_send_slice_us(c.send_slice_100us as u32 * 100)
-        .with_send_nice(check_nice(c.send_nice)?),
+        .with_send_nice(check_nice(c.send_nice)?)
+        .with_datagram(
+            camera_box_jxs::jxs_link::DatagramSize::from_abi(c.datagram_len as u32)
+                .map_err(|e| format!("datagram_len: {e}"))?,
+        ),
         egress_mark: false,
     })
 }
@@ -703,7 +758,8 @@ mod tests {
                 resend_cap: 0,
                 send_fifo_prio: 0,
                 send_nice: 0,
-                reserved: [0; 6],
+                datagram_len: 0,
+                reserved: [0; 4],
             };
             let mut err = [0 as c_char; 128];
             let tx = unsafe { cbjxs_send_open(&c, err.as_mut_ptr(), err.len()) };
@@ -734,7 +790,8 @@ mod tests {
             resend_cap: 0,
             send_fifo_prio: 0,
             send_nice: 0,
-            reserved: [0; 6],
+            datagram_len: 0,
+            reserved: [0; 4],
         }
     }
 
@@ -814,6 +871,34 @@ mod tests {
         }
     }
 
+    /// vstack#58: the config's datagram size reaches the sender options; 0 = 1472, out of
+    /// 1472..=8972 fails the open with the field's name.
+    #[test]
+    fn the_config_datagram_size_reaches_the_sender_options() {
+        use camera_box_jxs::jxs_link::DatagramSize;
+        let mut c = cfg_with_pace(0);
+        let l = unsafe { link_config(&c) }.unwrap();
+        assert_eq!(
+            l.opts.datagram,
+            DatagramSize::DEFAULT,
+            "as before by default"
+        );
+        c.datagram_len = 8972;
+        let l = unsafe { link_config(&c) }.unwrap();
+        assert_eq!(l.opts.datagram, DatagramSize::JUMBO);
+        c.datagram_len = 1472;
+        let l = unsafe { link_config(&c) }.unwrap();
+        assert_eq!(l.opts.datagram, DatagramSize::DEFAULT);
+        for bad in [1u16, 1471, 4000, 8971, 8973, 9000, u16::MAX] {
+            c.datagram_len = bad;
+            let e = unsafe { link_config(&c) }.unwrap_err();
+            assert!(
+                e.contains("datagram_len") && e.contains(&bad.to_string()),
+                "{e}"
+            );
+        }
+    }
+
     #[test]
     fn the_window_maps_onto_the_c_stats() {
         let w = SendWindow {
@@ -886,5 +971,50 @@ mod tests {
         );
         assert_eq!((s.encode_ms_avg, s.copy_ms_avg), (10.0, 0.5));
         assert_eq!(s.report_age_s, -1.0, "never a report");
+        let none = CbjxsSendStats::from_window(1, &SendWindow::default());
+        assert_eq!(
+            (none.datagram_len, none.jumbo_state, none.jumbo_down_reason),
+            (1472, CBJXS_SEND_JUMBO_OFF, CBJXS_SEND_JUMBO_DOWN_NONE)
+        );
+    }
+
+    #[test]
+    fn the_jumbo_window_maps_onto_the_c_stats() {
+        use camera_box_jxs::jxs_link::{DatagramSize, DownReason, JumboCounts, JumboWindow};
+        let w = SendWindow {
+            jumbo: JumboWindow {
+                size: DatagramSize::JUMBO,
+                permitted: true,
+                counts: JumboCounts {
+                    probes_sent: 9,
+                    probes_answered: 7,
+                    ups: 3,
+                    downs: 2,
+                    last_down: Some(DownReason::Loss),
+                    ..JumboCounts::default()
+                },
+            },
+            ..SendWindow::default()
+        };
+        let s = CbjxsSendStats::from_window(2, &w);
+        assert_eq!(
+            (s.datagram_len, s.jumbo_state, s.jumbo_ups, s.jumbo_downs),
+            (8972, CBJXS_SEND_JUMBO_ON, 3, 2)
+        );
+        assert_eq!((s.probes_sent, s.probes_answered), (9, 7));
+        assert_eq!(s.jumbo_down_reason, CBJXS_SEND_JUMBO_DOWN_LOSS);
+        let mut j = w.jumbo;
+        j.size = DatagramSize::DEFAULT;
+        assert_eq!(jumbo_state_code(&j), CBJXS_SEND_JUMBO_TRY);
+        assert_eq!(
+            [
+                None,
+                Some(DownReason::ProbeLost),
+                Some(DownReason::SendRefused),
+                Some(DownReason::Loss)
+            ]
+            .map(jumbo_down_code),
+            [0, 1, 2, 3]
+        );
     }
 }

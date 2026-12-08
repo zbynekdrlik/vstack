@@ -371,10 +371,21 @@ impl JxsSender {
             tracing::warn!("jxs send: {e} -- sending at line rate (issue 1387)");
             0
         });
+        // vstack#58: a size the receiver does not run would lose every frame, so a refused one
+        // keeps the link off rather than guessing a size
+        let datagram = match jxs_link::parse_datagram_size(env(jxs_link::DATAGRAM_ENV).as_deref()) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::error!("{e} -- the JPEG XS link stays off (vstack#58)");
+                return None;
+            }
+        };
         Self::start_retrying(
             value.as_deref(),
             hostname,
-            SenderOptions::new(bpp, fifo).with_pace(pace),
+            SenderOptions::new(bpp, fifo)
+                .with_pace(pace)
+                .with_datagram(datagram),
             JxsSocket::connect,
             CONNECT_RETRY,
         )
@@ -580,12 +591,13 @@ fn start_with_socket(
         );
     }
     tracing::info!(
-        "jxs send: link ON to {} (camera id {camera_id}, UDP GSO {}, egress mark {}, send buffer {} bytes) -- JPEG XS {} at {} fps (the strih grid, NDI stays at its emit rate), latency profile, {} frames in flight, encoder on cores {cores:?} with {} slice threads ({}) (capture core {capture:?}, capture-IRQ core {reserved:?} untouched), send {}, beside NDI (issue 1387)",
+        "jxs send: link ON to {} (camera id {camera_id}, UDP GSO {}, datagram 1472{}, egress mark {}, send buffer {} bytes) -- JPEG XS {} at {} fps (the strih grid, NDI stays at its emit rate), latency profile, {} frames in flight, encoder on cores {cores:?} with {} slice threads ({}) (capture core {capture:?}, capture-IRQ core {reserved:?} untouched), send {}, beside NDI (issue 1387)",
         socket
             .peer()
             .map(|a| a.to_string())
             .unwrap_or_else(|_| target.to_string()),
         if socket.gso() { "on" } else { "OFF: one send per datagram" },
+        if opts.datagram.is_jumbo() { " (8972 permitted once a probe passes)" } else { "" },
         socket.egress_text(),
         socket.send_buffer(),
         bpp_mode_text(opts.bpp),
@@ -611,6 +623,8 @@ mod handoff;
 mod probe;
 #[cfg(feature = "jxs")]
 mod resend;
+// vstack#58: the jumbo probe, its answers and the size switches
+mod jumbo;
 #[cfg(feature = "jxs")]
 pub use resend::{ResendCounts, MAX_RESEND_PER_FRAME, RESEND_SHARE_PCT};
 #[cfg(feature = "jxs")]

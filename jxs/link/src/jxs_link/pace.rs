@@ -29,7 +29,7 @@
 //!   half a burst more follow it back to back: the switch never sees more than 1.5 groups
 //!   (~37 KB) arrive faster than the pace.
 
-use super::{DATAGRAM_LEN, GSO_SEGMENTS_PER_SEND};
+use super::{DatagramSize, DATAGRAM_LEN, GSO_SEGMENTS_PER_SEND};
 
 /// Wire bytes per datagram beyond its UDP payload: UDP 8 + IPv4 20 + Ethernet 14 + FCS 4 +
 /// preamble/SFD 8 + inter-frame gap 12.
@@ -46,9 +46,10 @@ pub const PACE_MBPS_MIN: u32 = 100;
 pub const PACE_MBPS_MAX: u32 = 100_000;
 
 /// The wire bytes of one send of `payload_len` bytes of consecutive datagrams (built by
-/// `build_slice_datagrams`: every datagram [`DATAGRAM_LEN`] long except the last).
+/// `build_slice_datagrams`: every datagram [`DATAGRAM_LEN`] long except the last); a link of
+/// another size uses [`DatagramSize::wire_bytes`].
 pub fn wire_bytes(payload_len: usize) -> u64 {
-    payload_len as u64 + payload_len.div_ceil(DATAGRAM_LEN) as u64 * WIRE_OVERHEAD_BYTES
+    DatagramSize::DEFAULT.wire_bytes(payload_len)
 }
 
 /// Nanoseconds `wire_bytes` occupy at `mbps`, rounded up (`mbps` > 0).
@@ -69,24 +70,19 @@ pub fn check_pace_mbps(mbps: u32) -> Result<u32, String> {
 }
 
 /// The byte ranges of one slice buffer for successive sends of at most `segments` datagrams
-/// (each range starts on a datagram boundary, so the kernel's GSO cut lines up with the headers).
+/// (each range starts on a datagram boundary, so the kernel's GSO cut lines up with the headers),
+/// datagrams of the default size ([`DatagramSize::send_ranges`] for another).
 pub fn send_ranges(
     buf_len: usize,
     segments: usize,
 ) -> impl Iterator<Item = std::ops::Range<usize>> {
-    let step = segments.max(1) * DATAGRAM_LEN;
-    (0..buf_len)
-        .step_by(step)
-        .map(move |start| start..(start + step).min(buf_len))
+    DatagramSize::DEFAULT.send_ranges(buf_len, segments)
 }
 
-/// Datagrams per send: [`PACE_BURST_SEGMENTS`] while pacing, else [`GSO_SEGMENTS_PER_SEND`].
+/// Datagrams per send at the default size: [`PACE_BURST_SEGMENTS`] while pacing, else
+/// [`GSO_SEGMENTS_PER_SEND`] ([`DatagramSize::segments_per_send`] for another).
 pub fn segments_per_send(pacing: bool) -> usize {
-    if pacing {
-        PACE_BURST_SEGMENTS
-    } else {
-        GSO_SEGMENTS_PER_SEND
-    }
+    DatagramSize::DEFAULT.segments_per_send(pacing)
 }
 
 /// The auto bpp's encode time of a frame: submit -> last packet sent (`encode_ms`) minus what the

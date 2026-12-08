@@ -25,14 +25,27 @@ extern "C" {
 #endif
 
 /* Bumped on any change of a struct or a signature below. */
-#define CBJXS_SEND_ABI_VERSION 5u /* 2: cbjxs_send_config.pace_mbps, the stats' pace + wire time;
+#define CBJXS_SEND_ABI_VERSION 6u /* 2: cbjxs_send_config.pace_mbps, the stats' pace + wire time;
                                    * 3: pace_mbps 0 = AUTOMATIC from the receiver's link, the stats'
                                    * pace_source + both links;
                                    * 4: cbjxs_send_config.resend_hold_ms + resend_cap (vstack#38,
                                    * were reserved2; 0 = off, the size is unchanged);
                                    * 5: cbjxs_send_config.send_slice_100us (vstack#45, was
                                    * reserved; 0 = the kernel's own), send_fifo_prio, send_nice
-                                   * and reserved[6] at the end (0 = as before): 32 -> 40 bytes */
+                                   * and reserved[6] at the end (0 = as before): 32 -> 40 bytes;
+                                   * 6: cbjxs_send_config.datagram_len (vstack#58, was
+                                   * reserved[0..2]; 0 = 1472 as before), the config's size
+                                   * unchanged; cbjxs_send_stats' jumbo fields at the end */
+
+/* cbjxs_send_stats.jumbo_state (vstack#58): jumbo not permitted, permitted but at 1472, at 8972. */
+#define CBJXS_SEND_JUMBO_OFF 0u
+#define CBJXS_SEND_JUMBO_TRY 1u
+#define CBJXS_SEND_JUMBO_ON 2u
+/* cbjxs_send_stats.jumbo_down_reason (vstack#58): why the link last went back to 1472. */
+#define CBJXS_SEND_JUMBO_DOWN_NONE 0u
+#define CBJXS_SEND_JUMBO_DOWN_PROBE_LOST 1u    /* a probe got no answer within 1 s */
+#define CBJXS_SEND_JUMBO_DOWN_SEND_REFUSED 2u  /* the kernel refused a jumbo send (EMSGSIZE) */
+#define CBJXS_SEND_JUMBO_DOWN_LOSS 3u          /* more lost slices than at 1472 */
 
 /* cbjxs_send_stats.pace_source: where the window's pace came from (issue 1387). */
 #define CBJXS_SEND_PACE_LINE_RATE 0u     /* the receiver's link is as fast as the sender's */
@@ -108,7 +121,17 @@ typedef struct cbjxs_send_config {
 	 * (outside fails the open). Lowering it needs RLIMIT_NICE or CAP_SYS_NICE on the process (the
 	 * box grants it); refused = one WARN, the link still opens. Set before the slice. */
 	int8_t send_nice;
-	uint8_t reserved[6];
+	/* ABI 6 (vstack#58, was reserved[0..2]): the PERMISSION to try jumbo datagrams. 0 or 1472 =
+	 * 1472 only (a 1500-byte MTU, as before; no probe is ever sent). 8972 = the link may run
+	 * 8972-byte datagrams (a 9000-byte MTU) but only while a probe of that size, sent with the
+	 * don't-fragment bit, reaches the receiver and is answered: at the start, every 10 s on
+	 * jumbo; it drops back to 1472 on its own on an unanswered probe, a refused send (EMSGSIZE)
+	 * or more loss than at 1472 (cbjxs_send_stats.jumbo_*). Anything else fails the open. The
+	 * receiver needs no setting: it takes both sizes at any time. One back-to-back send never
+	 * carries more wire bytes than at 1472 (Dante shares the link). Fewer, bigger datagrams cut
+	 * the packet rate a receiver NIC takes (camera-box#1543). */
+	uint16_t datagram_len;
+	uint8_t reserved[4];
 } cbjxs_send_config;
 
 typedef struct cbjxs_send_picture {
@@ -157,6 +180,17 @@ typedef struct cbjxs_send_stats {
 	uint32_t reserved3;
 	uint64_t fec_sent;     /* ABI 3: FEC parity datagrams sent (one per 12 of a slice) */
 	uint64_t fec_repaired; /* ABI 3: datagrams the receiver's reports say its FEC rebuilt */
+	/* ABI 6 (vstack#58): the datagram size in force at the window's end (1472 or 8972), the
+	 * jumbo state (CBJXS_SEND_JUMBO_*), and since the link opened: switches to 8972 and back,
+	 * probes sent and answered, the newest down's reason (CBJXS_SEND_JUMBO_DOWN_*). */
+	uint32_t datagram_len;
+	uint32_t jumbo_state;
+	uint64_t jumbo_ups;
+	uint64_t jumbo_downs;
+	uint64_t probes_sent;
+	uint64_t probes_answered;
+	uint32_t jumbo_down_reason;
+	uint32_t reserved4;
 } cbjxs_send_stats;
 
 typedef void (*cbjxs_send_log_fn)(int level, const char *message);

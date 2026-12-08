@@ -9,7 +9,7 @@ use super::{
     monotonic_ns, sleep_until_monotonic_ns, JXS_IP_TOS, JXS_SOCKET_MARK, SEND_BUFFER_BYTES,
     UDP_SEGMENT,
 };
-use crate::jxs_link::{self, DATAGRAM_LEN};
+use crate::jxs_link::{self, DatagramSize};
 
 /// A connected UDP socket that sends whole slices with GSO.
 pub struct JxsSocket {
@@ -24,6 +24,13 @@ pub struct JxsSocket {
     /// Socket errors (a receiver that is not listening: ECONNREFUSED) [`Self::take_report`]
     /// consumed instead of the next send.
     read_errors: AtomicU64,
+    /// The link's datagram size (vstack#58): the GSO segment size and the per-datagram fallback.
+    size: DatagramSize,
+    /// vstack#58: the newest jumbo probe answer read with the reports (`1 << 63 | seq << 16 |
+    /// len`, 0 = none since the last take).
+    probe_ack: AtomicU64,
+    /// vstack#58: the kernel refused a jumbo send (`EMSGSIZE` / `EINVAL`) since the last take.
+    size_refused: AtomicBool,
 }
 
 impl JxsSocket {
@@ -41,8 +48,8 @@ impl JxsSocket {
                 format!("{target}: no address"),
             )
         })?;
-        // The 1472-byte datagram is the IPv4 budget of a 1500-byte MTU; over IPv6 it would be
-        // fragmented (and GSO refuses it), so the link is IPv4 only.
+        // The datagram size is the IPv4 budget of the path's MTU (1472 of 1500, 8972 of 9000); over
+        // IPv6 it would be fragmented (and GSO refuses it), so the link is IPv4 only.
         if !addr.is_ipv4() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
@@ -53,7 +60,8 @@ impl JxsSocket {
         sock.connect(addr)?;
         let fd = sock.as_raw_fd();
         set_int_opt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, SEND_BUFFER_BYTES);
-        let gso = set_int_opt(fd, libc::SOL_UDP, UDP_SEGMENT, DATAGRAM_LEN as libc::c_int);
+        let size = DatagramSize::DEFAULT;
+        let gso = set_int_opt(fd, libc::SOL_UDP, UDP_SEGMENT, size.bytes() as libc::c_int);
         // DSCP AF41 on every datagram (issue 1387, `JXS_IP_TOS`); an unprivileged socket may set
         // it, a refusal leaves the default (best effort) and `tos()` shows it
         set_int_opt(fd, libc::IPPROTO_IP, libc::IP_TOS, JXS_IP_TOS);
@@ -77,7 +85,99 @@ impl JxsSocket {
             mark_error,
             mark_asked: egress_mark,
             read_errors: AtomicU64::new(0),
+            size,
+            probe_ack: AtomicU64::new(0),
+            size_refused: AtomicBool::new(false),
         })
+    }
+
+    /// vstack#58: the link may try jumbo: set the don't-fragment discipline (`IP_PMTUDISC_DO`), so
+    /// a datagram the route cannot carry is refused (`EMSGSIZE`) instead of fragmented, and a hop
+    /// that cannot carry it drops the probe. A link without the permission never calls it and
+    /// keeps today's socket. `false` (logged by the caller) = refused.
+    pub fn forbid_fragments(&self) -> bool {
+        set_int_opt(
+            self.sock.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_MTU_DISCOVER,
+            libc::IP_PMTUDISC_DO,
+        )
+    }
+
+    /// vstack#58: send one jumbo probe (`jxs_link::jumbo::encode_probe`) as ONE datagram: the GSO
+    /// segment size is lifted for the call (a probe longer than it would be cut), then put back.
+    pub fn send_probe(&self, probe: &[u8]) -> std::io::Result<()> {
+        let fd = self.sock.as_raw_fd();
+        let gso = self.gso();
+        if gso {
+            set_int_opt(fd, libc::SOL_UDP, UDP_SEGMENT, 0);
+        }
+        let sent = self.sock.send(probe).map(|_| ());
+        if gso {
+            set_int_opt(
+                fd,
+                libc::SOL_UDP,
+                UDP_SEGMENT,
+                self.size.bytes() as libc::c_int,
+            );
+        }
+        sent
+    }
+
+    /// vstack#58: the newest jumbo probe answer about `camera_id` read since the last call.
+    pub fn take_probe_ack(&self) -> Option<jxs_link::ProbeAck> {
+        let v = self.probe_ack.swap(0, Ordering::Relaxed);
+        (v >> 63 == 1).then_some(jxs_link::ProbeAck {
+            camera_id: (v >> 48) as u8,
+            seq: (v >> 16) as u32,
+            len: v as u16,
+        })
+    }
+
+    /// vstack#58: whether the kernel refused a jumbo send since the last call.
+    pub fn take_size_refused(&self) -> bool {
+        self.size_refused.swap(false, Ordering::Relaxed)
+    }
+
+    fn note_ack(&self, a: jxs_link::ProbeAck) {
+        let v = 1u64 << 63 | (a.camera_id as u64) << 48 | (a.seq as u64) << 16 | a.len as u64;
+        self.probe_ack.store(v, Ordering::Relaxed);
+    }
+
+    /// A send error: on a jumbo link `EMSGSIZE` / `EINVAL` mean the route cannot carry the size.
+    pub(super) fn note_send_error(&self, e: &std::io::Error) {
+        if self.size.is_jumbo()
+            && matches!(e.raw_os_error(), Some(libc::EMSGSIZE) | Some(libc::EINVAL))
+        {
+            self.size_refused.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// vstack#58: send datagrams of `size` (the link's; the socket connects at the default). GSO
+    /// cuts at it from now on; a kernel that refuses the new segment size turns GSO off for good
+    /// (one send per datagram), said once, like a failed GSO send.
+    pub fn set_datagram(&mut self, size: DatagramSize) {
+        self.size = size;
+        if self.gso()
+            && !set_int_opt(
+                self.sock.as_raw_fd(),
+                libc::SOL_UDP,
+                UDP_SEGMENT,
+                size.bytes() as libc::c_int,
+            )
+        {
+            self.gso.store(false, Ordering::Relaxed);
+            set_int_opt(self.sock.as_raw_fd(), libc::SOL_UDP, UDP_SEGMENT, 0);
+            tracing::warn!(
+                "jxs send: UDP_SEGMENT {size} refused ({}) -- one send per datagram (vstack#58)",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+
+    /// The link's datagram size.
+    pub fn datagram(&self) -> DatagramSize {
+        self.size
     }
 
     /// The socket errors [`Self::take_report`] consumed since the last call (they belong in
@@ -169,10 +269,18 @@ impl JxsSocket {
                 // ECONNREFUSED & co: the queued ICMP error a send would have reported is consumed
                 // here, so it is counted for the status line's send_errors ([`Self::take_read_errors`])
                 self.read_errors.fetch_add(1, Ordering::Relaxed);
+                // vstack#58: a hop's "fragmentation needed" on a jumbo send comes back here
+                if errno == Some(libc::EMSGSIZE) {
+                    self.note_send_error(&std::io::Error::from_raw_os_error(libc::EMSGSIZE));
+                }
                 continue;
             }
             let d = &buf[..n as usize];
-            if let Ok(r) = jxs_link::ReceiverReport::decode(d) {
+            if let Some(a) = jxs_link::ProbeAck::decode(d) {
+                if a.camera_id == camera_id {
+                    self.note_ack(a);
+                }
+            } else if let Ok(r) = jxs_link::ReceiverReport::decode(d) {
                 if r.camera_id == camera_id {
                     newest = Some(r);
                 }
@@ -203,18 +311,19 @@ impl JxsSocket {
         datagrams: &[u8],
         pace: Option<&mut jxs_link::pace::PaceSchedule>,
     ) -> SliceSent {
-        let segments = jxs_link::pace::segments_per_send(pace.is_some());
+        let segments = self.size.segments_per_send(pace.is_some());
         self.send_in_groups(datagrams, pace, segments)
     }
 
-    /// Resent datagrams (vstack#38): groups of at most [`RESEND_BURST_SEGMENTS`], each on `pace`
+    /// Resent datagrams (vstack#38): groups of at most [`DatagramSize::resend_segments`] (4 at
+    /// 1472), each on `pace`
     /// when there is one, so a resend never adds a long line-rate train at the receiver.
     pub fn send_resend(
         &self,
         datagrams: &[u8],
         pace: Option<&mut jxs_link::pace::PaceSchedule>,
     ) -> SliceSent {
-        self.send_in_groups(datagrams, pace, RESEND_BURST_SEGMENTS)
+        self.send_in_groups(datagrams, pace, self.size.resend_segments())
     }
 
     fn send_in_groups(
@@ -224,10 +333,10 @@ impl JxsSocket {
         segments: usize,
     ) -> SliceSent {
         let mut out = SliceSent::default();
-        for r in jxs_link::pace::send_ranges(datagrams.len(), segments) {
+        for r in self.size.send_ranges(datagrams.len(), segments) {
             if let Some(p) = pace.as_deref_mut() {
                 let now = monotonic_ns();
-                let at = p.depart(now, jxs_link::pace::wire_bytes(r.len()));
+                let at = p.depart(now, self.size.wire_bytes(r.len()));
                 out.paced_ns += at.saturating_sub(now);
                 sleep_until_monotonic_ns(at);
             }
@@ -236,6 +345,19 @@ impl JxsSocket {
             if self.gso() {
                 match self.sock.send(batch) {
                     Ok(_) => continue,
+                    // vstack#58: a jumbo send the route cannot carry: counted, the link drops to
+                    // 1472 at the next frame; GSO stays on (it is the size, not the offload)
+                    Err(e)
+                        if self.size.is_jumbo()
+                            && matches!(
+                                e.raw_os_error(),
+                                Some(libc::EMSGSIZE) | Some(libc::EINVAL)
+                            ) =>
+                    {
+                        self.note_send_error(&e);
+                        out.errors += 1;
+                        continue;
+                    }
                     // A NIC without checksum offload (EIO) or a path the kernel cannot segment
                     // (EINVAL): fall back to one send per datagram for good, said once.
                     Err(e) if matches!(e.raw_os_error(), Some(libc::EIO) | Some(libc::EINVAL)) => {
@@ -253,8 +375,9 @@ impl JxsSocket {
                     }
                 }
             }
-            for d in batch.chunks(DATAGRAM_LEN) {
-                if self.sock.send(d).is_err() {
+            for d in batch.chunks(self.size.bytes()) {
+                if let Err(e) = self.sock.send(d) {
+                    self.note_send_error(&e);
                     out.errors += 1;
                 }
             }
@@ -278,7 +401,7 @@ impl JxsSocket {
             if pace.due_ns().is_some_and(|due| due > now_ns) {
                 break;
             }
-            pace.depart(now_ns, jxs_link::pace::wire_bytes(r.len()));
+            pace.depart(now_ns, self.size.wire_bytes(r.len()));
             out.add(self.send_slice_paced(&queue.bytes[r], None));
             queue.sends.pop_front();
         }
@@ -310,7 +433,7 @@ impl JxsSocket {
                 break;
             };
             let now = monotonic_ns();
-            let at = pace.depart(now, jxs_link::pace::wire_bytes(r.len()));
+            let at = pace.depart(now, self.size.wire_bytes(r.len()));
             out.paced_ns += at.saturating_sub(now);
             sleep_until_monotonic_ns(at);
             out.add(self.send_slice_paced(&queue.bytes[r], None));
@@ -318,9 +441,6 @@ impl JxsSocket {
         out
     }
 }
-
-/// Datagrams per resend group (vstack#38): a quarter of a live burst.
-pub const RESEND_BURST_SEGMENTS: usize = 4;
 
 /// The longest a paced sender waits between two looks at the encoder (vstack#27): far under
 /// one burst's wire time at the spread (16 datagrams, ~270 us at 721 Mb/s).
@@ -330,14 +450,31 @@ pub const PACED_POLL_NS: u64 = 50_000;
 /// parity, cut into the pace's bursts. The packet thread fills it while it reads the frame's
 /// packets, so the picture goes back to the pool once the frame is coded, not once its last
 /// packet has left on the schedule. Reused frame after frame (no allocation once grown).
+/// `Default` = a link of the default datagram size.
 #[derive(Debug, Default)]
 pub struct PacedQueue {
     bytes: Vec<u8>,
     /// The bursts still to go, as ranges of `bytes`.
     sends: std::collections::VecDeque<std::ops::Range<usize>>,
+    /// The link's datagram size (vstack#58): a burst is its `paced_segments` datagrams.
+    size: DatagramSize,
 }
 
 impl PacedQueue {
+    /// The queue of a link of `size` (vstack#58).
+    pub fn new(size: DatagramSize) -> Self {
+        Self {
+            size,
+            ..Self::default()
+        }
+    }
+
+    /// vstack#58: the size of the next frame's datagrams (the link switches between frames, when
+    /// the queue is empty).
+    pub fn set_size(&mut self, size: DatagramSize) {
+        self.size = size;
+    }
+
     /// Empty it for the next frame (keeps the memory).
     pub fn clear(&mut self) {
         self.bytes.clear();
@@ -348,8 +485,9 @@ impl PacedQueue {
     pub fn push(&mut self, datagrams: &[u8]) {
         let base = self.bytes.len();
         self.bytes.extend_from_slice(datagrams);
-        let bursts =
-            jxs_link::pace::send_ranges(datagrams.len(), jxs_link::pace::segments_per_send(true));
+        let bursts = self
+            .size
+            .send_ranges(datagrams.len(), self.size.paced_segments());
         self.sends
             .extend(bursts.map(|r| base + r.start..base + r.end));
     }
@@ -439,6 +577,7 @@ pub(crate) fn get_int_opt(fd: libc::c_int, level: libc::c_int, name: libc::c_int
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jxs_link::DATAGRAM_LEN;
 
     /// Whether this process may set SO_MARK: CAP_NET_ADMIN (bit 12) or CAP_NET_RAW (bit 13) in its
     /// effective set, read from /proc/self/status (the kernel's own check, never the euid).

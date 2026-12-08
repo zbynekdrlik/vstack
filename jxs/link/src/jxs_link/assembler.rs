@@ -33,7 +33,7 @@
 //! hold mode; the slot count bounds the frames held. `R` never changes while running.
 
 use super::resend::{ResendRequest, Want};
-use super::{PacketHeader, SEGMENT_DATA_LEN};
+use super::{DatagramSize, PacketHeader};
 
 /// A timecode this far BEHIND the last finished frame is a clock step back (the nightly
 /// dantesync date step is ~200 ms, a sender restart on another clock), never a late datagram:
@@ -80,7 +80,8 @@ pub enum PushOutcome {
     Duplicate,
     /// Belongs to a frame already finished or given up.
     Stale,
-    /// Inconsistent with its own header or with its frame.
+    /// Inconsistent with its own header or with its frame (vstack#58: on neither datagram size's
+    /// grid, or on another grid than its slice's other datagrams).
     Malformed,
     /// A clock step back: the state was reset and the datagram accepted into a fresh frame.
     Resync,
@@ -93,6 +94,8 @@ struct Slice {
     mask: u64,
     need: u64,
     seen: bool,
+    /// vstack#58: the segment length of the grid the slice was cut on (its first datagram's).
+    seg: usize,
     /// Hold mode: the datagrams asked for (or the whole slice), how often, and when last.
     asked: u64,
     asked_whole: bool,
@@ -269,8 +272,8 @@ impl Default for FrameAssembler {
     }
 }
 
-fn segment_mask(len: usize) -> u64 {
-    let n = len.div_ceil(SEGMENT_DATA_LEN).max(1);
+fn segment_mask(size: DatagramSize, len: usize) -> u64 {
+    let n = size.datagrams_of(len);
     if n >= 64 {
         u64::MAX
     } else {
@@ -447,16 +450,11 @@ impl FrameAssembler {
         self.now_ns = self.now_ns.max(now_ns);
         let offset = h.offset as usize;
         let slice_len = h.slice_len as usize;
-        let valid = if slice_len == 0 {
-            offset == 0 && payload.is_empty()
-        } else {
-            offset.is_multiple_of(SEGMENT_DATA_LEN)
-                && offset < slice_len
-                && payload.len() == SEGMENT_DATA_LEN.min(slice_len - offset)
-        };
-        if !valid {
+        // vstack#58: the datagram's own size, read from its offset and length
+        let Some(grid) = DatagramSize::grid_of(offset, payload.len(), slice_len) else {
             return PushOutcome::Malformed;
-        }
+        };
+        let seg = grid.segment_data();
 
         let mut outcome = PushOutcome::Accepted;
         if let Some(done) = self.last_done {
@@ -497,14 +495,17 @@ impl FrameAssembler {
         if !s.seen {
             s.seen = true;
             s.len = slice_len;
-            s.need = segment_mask(slice_len);
+            s.seg = seg;
+            s.need = segment_mask(grid, slice_len);
             s.mask = 0;
             s.data.clear();
             s.data.resize(slice_len, 0);
-        } else if s.len != slice_len {
+        } else if s.len != slice_len || s.seg != seg {
+            // another length, or the other grid (a slice of up to 1456 bytes always reads as
+            // 1472: the same single datagram on both)
             return PushOutcome::Malformed;
         }
-        let bit = 1u64 << (offset / SEGMENT_DATA_LEN);
+        let bit = 1u64 << (offset / seg);
         if s.mask & bit != 0 {
             return PushOutcome::Duplicate;
         }
@@ -655,7 +656,9 @@ impl FrameAssembler {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{build_slice_datagrams, split_gro, PacketHeader, DATAGRAM_LEN, HEADER_LEN};
+    use super::super::{
+        build_slice_datagrams, split_gro, PacketHeader, DATAGRAM_LEN, HEADER_LEN, SEGMENT_DATA_LEN,
+    };
     use super::*;
 
     #[derive(Default)]

@@ -690,7 +690,7 @@ fn feed(
 #[allow(clippy::too_many_arguments)]
 fn send(
     job_rx: Receiver<Job>,
-    socket: JxsSocket,
+    mut socket: JxsSocket,
     camera_id: u8,
     free_tx: SyncSender<Picture>,
     stats: Arc<Stats>,
@@ -711,7 +711,9 @@ fn send(
     let mut last_status = Instant::now();
     let mut datagrams: Vec<u8> = Vec::with_capacity(70_000);
     // the FEC parity of each slice (issue 1387 item 3), sent right after it
-    let mut parity: Vec<u8> = Vec::with_capacity(8 * jxs_link::DATAGRAM_LEN);
+    let mut parity: Vec<u8> = Vec::with_capacity(8 * jxs_link::DATAGRAM_MAX_LEN);
+    // vstack#58: the datagram size, 1472 until a jumbo probe passes (only when permitted)
+    let mut link_size = super::jumbo::LinkSize::new(opts.datagram, &socket);
     let mut warned_format = false;
     let mut warned_encode = false;
     // the send pacing (issue 1387): this thread waits for each send's departure time, never the
@@ -724,10 +726,15 @@ fn send(
     let wall_steps = jxs_link::congestion_meter::WallSteps::default();
     let mut slack_tightened = false;
     // a paced frame's sends not yet on the wire (vstack#27), reused frame after frame
-    let mut queue = PacedQueue::default();
+    let mut queue = PacedQueue::new(socket.datagram());
     // vstack#38: the resends of a link that opted in (off: nothing of it runs)
-    let mut resender = (opts.resend_frames > 0)
-        .then(|| super::resend::Resender::with_cap(opts.resend_frames as usize, opts.resend_cap));
+    let mut resender = (opts.resend_frames > 0).then(|| {
+        super::resend::Resender::with_cap(
+            opts.resend_frames as usize,
+            opts.resend_cap,
+            socket.datagram(),
+        )
+    });
     // off: today's 100 ms wait for a job; on: a request is served within ~1 ms between frames
     let job_wait = Duration::from_millis(if resender.is_some() { 1 } else { 100 });
     // vstack#37: what the pace did this window, across pace changes (`None` = never paced)
@@ -737,6 +744,7 @@ fn send(
             stats.drain_into(&mut window);
             window.window_s = last_status.elapsed().as_secs_f64();
             bpp.fill(&mut window);
+            window.jumbo = link_size.window();
             if let Some(r) = resender.as_mut() {
                 window.resend = Some(std::mem::take(&mut r.counts).into());
             }
@@ -759,14 +767,16 @@ fn send(
             last_status = Instant::now();
         }
         stats.progress_ms.store(monotonic_ms(), Ordering::Relaxed);
-        match resender.as_mut() {
+        let report = match resender.as_mut() {
             Some(r) => {
                 // the loop's turn already counts as progress (the wedge alarm)
                 r.service(&socket, camera_id, pace.as_mut(), true);
-                bpp.poll_report(r.take_report(), &stats);
+                r.take_report()
             }
-            None => bpp.poll(&socket, camera_id, &stats),
-        }
+            None => socket.take_report(camera_id),
+        };
+        link_size.poll(&socket, camera_id, report.as_ref(), monotonic_ns());
+        bpp.poll_report(report, &stats);
         let job = match job_rx.recv_timeout(job_wait) {
             Ok(j) => j,
             Err(RecvTimeoutError::Timeout) => continue,
@@ -798,6 +808,17 @@ fn send(
             continue;
         };
         bpp.on_frame(timecode);
+        // vstack#58: a size switch takes effect here, between frames (nothing of the last frame
+        // is queued any more: its paced rest left before its picture was handed back)
+        let size = link_size.frame(timecode.max(0) as u64);
+        if size != socket.datagram() {
+            socket.set_datagram(size);
+            queue.set_size(size);
+            bpp.pace.set_datagram(size);
+            if let Some(r) = resender.as_mut() {
+                r.set_size(size);
+            }
+        }
         bpp.pace
             .on_frames(out.width(), out.height(), bpp.session_bpp());
         if let Some(d) = bpp.pace.changed() {
@@ -860,7 +881,7 @@ fn send(
                 offset: 0,
                 slice_len: 0,
             };
-            match jxs_link::build_slice_datagrams(base, packet, &mut datagrams) {
+            match jxs_link::build_slice_datagrams_sized(size, base, packet, &mut datagrams) {
                 Ok(_) => {
                     if let Some(r) = resender.as_mut() {
                         r.record(
@@ -871,7 +892,7 @@ fn send(
                         );
                     }
                     frame.add(send_now(&socket, &mut queue, &mut pace, &datagrams));
-                    let groups = jxs_link::fec::build_parity(&datagrams, &mut parity);
+                    let groups = jxs_link::fec::build_parity_sized(size, &datagrams, &mut parity);
                     frame.add(send_now(&socket, &mut queue, &mut pace, &parity));
                     window.fec_sent += groups as u64;
                     last_sent = Some(Instant::now());

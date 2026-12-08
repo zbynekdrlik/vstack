@@ -3,7 +3,7 @@
 //! The packet thread keeps the datagrams of the last `resend_frames` frames (a ring, copied once
 //! per slice as it is sent, allocated once grown), reads the receiver's requests at most every
 //! [`SERVICE_PERIOD_NS`] while it works, and resends what they name: the original datagrams,
-//! byte for byte, in groups of [`super::socket::RESEND_BURST_SEGMENTS`] on the same pace schedule
+//! byte for byte, in groups of [`DatagramSize::resend_segments`] on the same pace schedule
 //! as the live sends, ahead of the live sends still queued. Capped: at most
 //! [`MAX_RESEND_PER_FRAME`] datagrams per frame and [`RESEND_SHARE_PCT`] % of the pace per
 //! second; a request past a cap, or for a frame no longer kept, is counted and left (the receiver
@@ -12,9 +12,9 @@
 use std::time::Instant;
 
 use super::{JxsSocket, SliceSent};
-use crate::jxs_link::pace::{wire_bytes, PaceSchedule};
+use crate::jxs_link::pace::PaceSchedule;
 use crate::jxs_link::resend::ResendRequest;
-use crate::jxs_link::{ReceiverReport, DATAGRAM_LEN};
+use crate::jxs_link::{DatagramSize, ReceiverReport};
 
 /// The longest a request waits on the socket while the packet thread works.
 pub(super) const SERVICE_PERIOD_NS: u64 = 500_000;
@@ -32,6 +32,8 @@ struct Kept {
     /// Each slice's datagrams as sent (empty = not sent).
     slices: Vec<Vec<u8>>,
     resent: u32,
+    /// vstack#58: the datagram size the frame went at (a link switches only between frames).
+    size: DatagramSize,
 }
 
 /// What the resends did, per status window.
@@ -79,16 +81,20 @@ pub(super) struct Resender {
     /// A report read while serving, kept for the bpp control.
     pending_report: Option<ReceiverReport>,
     pub(super) counts: ResendCounts,
+    /// The link's datagram size now (vstack#58): the socket's GSO segment. A kept frame of the
+    /// other size is not resent (counted missed): the socket would cut it on the wrong size.
+    size: DatagramSize,
 }
 
 impl Resender {
     #[cfg(test)]
     pub(super) fn new(frames: usize) -> Self {
-        Self::with_cap(frames, MAX_RESEND_PER_FRAME)
+        Self::with_cap(frames, MAX_RESEND_PER_FRAME, DatagramSize::DEFAULT)
     }
 
-    /// A resender that resends at most `cap` datagrams of one frame (0 = the default).
-    pub(super) fn with_cap(frames: usize, cap: u32) -> Self {
+    /// A resender that resends at most `cap` datagrams of one frame (0 = the default), of a link
+    /// of `size`.
+    pub(super) fn with_cap(frames: usize, cap: u32, size: DatagramSize) -> Self {
         let cap = if cap == 0 { MAX_RESEND_PER_FRAME } else { cap };
         Self {
             cap,
@@ -96,14 +102,20 @@ impl Resender {
             head: 0,
             requests: Vec::new(),
             // grown on demand past the default cap
-            out: Vec::with_capacity(MAX_RESEND_PER_FRAME as usize * DATAGRAM_LEN),
+            out: Vec::with_capacity(MAX_RESEND_PER_FRAME as usize * size.bytes()),
             ends: Vec::with_capacity(MAX_RESEND_PER_FRAME as usize),
             last_service: None,
             second: None,
             spent: 0,
             pending_report: None,
             counts: ResendCounts::default(),
+            size,
         }
+    }
+
+    /// vstack#58: the link's datagram size from the next frame on (the socket's).
+    pub(super) fn set_size(&mut self, size: DatagramSize) {
+        self.size = size;
     }
 
     /// Keep one slice's datagrams as they are sent.
@@ -115,6 +127,7 @@ impl Resender {
             k.used = true;
             k.timecode = timecode;
             k.resent = 0;
+            k.size = self.size;
             k.slices.iter_mut().for_each(Vec::clear);
             if k.slices.len() < count {
                 k.slices.resize_with(count, Vec::new);
@@ -166,7 +179,7 @@ impl Resender {
         self.requests = reqs;
         let mut pace = pace;
         let mut sent = SliceSent::default();
-        for g in groups(&self.ends) {
+        for g in groups(&self.ends, self.size) {
             sent.add(socket.send_resend(&out[g], pace.as_deref_mut()));
         }
         self.counts.send_errors += sent.errors;
@@ -191,6 +204,11 @@ impl Resender {
             self.counts.missed += r.wants.iter().map(wanted).sum::<u64>();
             return;
         };
+        if k.size != self.size {
+            // a frame of the other size (vstack#58): its datagrams no longer fit the socket's cut
+            self.counts.missed += r.wants.iter().map(wanted).sum::<u64>();
+            return;
+        }
         for w in &r.wants {
             let Some(slice) = k
                 .slices
@@ -200,13 +218,14 @@ impl Resender {
                 self.counts.missed += wanted(w);
                 continue;
             };
-            let n = slice.len().div_ceil(DATAGRAM_LEN);
+            let full = self.size.bytes();
+            let n = slice.len().div_ceil(full);
             for d in 0..n {
                 if !w.whole && (d >= 64 || w.mask & (1u64 << d) == 0) {
                     continue;
                 }
-                let bytes = &slice[d * DATAGRAM_LEN..((d + 1) * DATAGRAM_LEN).min(slice.len())];
-                let wire = wire_bytes(bytes.len());
+                let bytes = &slice[d * full..((d + 1) * full).min(slice.len())];
+                let wire = self.size.wire_bytes(bytes.len());
                 if k.resent >= self.cap || budget.is_some_and(|b| self.spent + wire > b) {
                     self.counts.capped += 1;
                     continue;
@@ -225,16 +244,18 @@ impl Resender {
     }
 }
 
-/// The sends of the datagrams ending at `ends`: at most `RESEND_BURST_SEGMENTS` each, and a
-/// datagram shorter than a full one ends its send (GSO cuts every send at the full size).
-fn groups(ends: &[usize]) -> Vec<std::ops::Range<usize>> {
+/// The sends of the datagrams of `size` ending at `ends`: at most `size.resend_segments()` each
+/// (4 at 1472, vstack#58), and a datagram shorter than a full one ends its send (GSO cuts every
+/// send at the full size).
+fn groups(ends: &[usize], size: DatagramSize) -> Vec<std::ops::Range<usize>> {
+    let (full, most) = (size.bytes(), size.resend_segments());
     let mut out = Vec::new();
     let (mut start, mut n, mut prev) = (0, 0, 0);
     for &e in ends {
         n += 1;
-        let short = e - prev < DATAGRAM_LEN;
+        let short = e - prev < full;
         prev = e;
-        if n == super::socket::RESEND_BURST_SEGMENTS || short {
+        if n == most || short {
             out.push(start..e);
             start = e;
             n = 0;
@@ -264,7 +285,7 @@ fn wanted(w: &crate::jxs_link::resend::Want) -> u64 {
 mod tests {
     use super::*;
     use crate::jxs_link::resend::Want;
-    use crate::jxs_link::{build_slice_datagrams, PacketHeader};
+    use crate::jxs_link::{build_slice_datagrams, PacketHeader, DATAGRAM_LEN};
 
     fn slice(tc: u64, index: u8, len: usize) -> Vec<u8> {
         let mut buf = Vec::new();
@@ -431,8 +452,8 @@ mod tests {
     #[test]
     fn the_per_frame_cap_is_a_setting_with_64_by_default() {
         assert_eq!(Resender::new(1).cap, 64);
-        assert_eq!(Resender::with_cap(1, 0).cap, 64);
-        let mut r = Resender::with_cap(1, 5);
+        assert_eq!(Resender::with_cap(1, 0, DatagramSize::DEFAULT).cap, 64);
+        let mut r = Resender::with_cap(1, 5, DatagramSize::DEFAULT);
         assert_eq!(r.cap, 5);
         r.record(100, 0, 1, &slice(100, 0, 8 * SEG));
         let mut out = Vec::new();
@@ -496,7 +517,7 @@ mod tests {
             at += len;
             ends.push(at);
         }
-        let g = groups(&ends);
+        let g = groups(&ends, DatagramSize::DEFAULT);
         assert_eq!(
             g,
             vec![
@@ -510,8 +531,16 @@ mod tests {
         assert_eq!(g.last().unwrap().end, at);
         assert!(g.windows(2).all(|w| w[0].end == w[1].start));
         // a full run ends on its own
-        assert_eq!(groups(&[full, 2 * full]), vec![0..2 * full]);
-        assert!(groups(&[]).is_empty());
+        let d = DatagramSize::DEFAULT;
+        assert_eq!(groups(&[full, 2 * full], d), vec![0..2 * full]);
+        assert!(groups(&[], d).is_empty());
+        // vstack#58: a jumbo resend is one datagram per send (4 would pass a paced send's bytes)
+        let j = DatagramSize::JUMBO;
+        let jf = j.bytes();
+        assert_eq!(
+            groups(&[jf, 2 * jf, 2 * jf + 10], j),
+            vec![0..jf, jf..2 * jf, 2 * jf..2 * jf + 10]
+        );
     }
 
     #[test]

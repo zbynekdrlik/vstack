@@ -37,7 +37,7 @@
 
 use super::fec::FEC_GROUP;
 use super::pace::{PACE_MBPS_MAX, PACE_MBPS_MIN, WIRE_OVERHEAD_BYTES};
-use super::{HEADER_LEN, SEGMENT_DATA_LEN};
+use super::{DatagramSize, HEADER_LEN};
 
 /// The share of the receiver's link the JPEG XS flow is paced to; the rest is headroom for the
 /// port's other traffic (NDI, control).
@@ -106,21 +106,28 @@ fn clamp(mbps: u64) -> u32 {
 
 /// The wire bytes of one frame of `width` x `height` at `bpp`: the codestream (`w x h x bpp / 8`
 /// bytes, what SVT-JPEG-XS's rate control codes every frame to) cut per 16-line slice into
-/// datagrams of [`SEGMENT_DATA_LEN`], plus the header packet, the FEC parity datagrams (one per
+/// datagrams of `SEGMENT_DATA_LEN`, plus the header packet, the FEC parity datagrams (one per
 /// [`FEC_GROUP`] of a slice, `super::fec`, each a full payload), the 16-byte header and the
 /// Ethernet overhead of every datagram. An estimate from the geometry (slices of equal size).
+/// [`frame_wire_bytes_sized`] at the default datagram size.
 pub fn frame_wire_bytes(width: u32, height: u32, bpp: u32) -> u64 {
+    frame_wire_bytes_sized(DatagramSize::DEFAULT, width, height, bpp)
+}
+
+/// [`frame_wire_bytes`] for a link of `size` (vstack#58): its datagrams and its parity carry up to
+/// `size.segment_data()` each.
+pub fn frame_wire_bytes_sized(size: DatagramSize, width: u32, height: u32, bpp: u32) -> u64 {
+    let seg = size.segment_data() as u64;
     let code = width as u64 * height as u64 * bpp as u64 / 8;
     if code == 0 {
         return 0;
     }
     let slices = (height as u64).div_ceil(super::SLICE_HEIGHT_LINES as u64);
     let per_slice = code.div_ceil(slices);
-    let datagrams = per_slice.div_ceil(SEGMENT_DATA_LEN as u64).max(1);
+    let datagrams = per_slice.div_ceil(seg).max(1);
     let data = slices * datagrams + 1;
     let parity = slices * datagrams.div_ceil(FEC_GROUP as u64) + 1;
-    code + parity * SEGMENT_DATA_LEN as u64
-        + (data + parity) * (HEADER_LEN as u64 + WIRE_OVERHEAD_BYTES)
+    code + parity * seg + (data + parity) * (HEADER_LEN as u64 + WIRE_OVERHEAD_BYTES)
 }
 
 /// The safe start's rate: `frame_wire_bytes` over 1 / [`START_SPREAD_DIVISOR`] of the interval of

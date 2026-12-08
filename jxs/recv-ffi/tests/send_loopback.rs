@@ -61,6 +61,10 @@ fn nv12(p: &Pic420) -> (Vec<u8>, Vec<u8>) {
 }
 
 fn open_sender(port: u16) -> *mut CbjxsSender {
+    open_sender_with(port, 0)
+}
+
+fn open_sender_with(port: u16, datagram_len: u16) -> *mut CbjxsSender {
     let target = CString::new(format!("127.0.0.1:{port}")).unwrap();
     let cfg = CbjxsSendConfig {
         target: target.as_ptr(),
@@ -79,7 +83,8 @@ fn open_sender(port: u16) -> *mut CbjxsSender {
         resend_cap: 0,
         send_fifo_prio: 0,
         send_nice: 0,
-        reserved: [0; 6],
+        datagram_len,
+        reserved: [0; 4],
     };
     let mut err = [0 as c_char; 160];
     let tx = unsafe { cbjxs_send_open(&cfg, err.as_mut_ptr(), err.len()) };
@@ -273,4 +278,86 @@ fn a_picture_the_format_cannot_take_is_refused_and_named() {
     assert_eq!(unsafe { cbjxs_send_frame(tx, std::ptr::null()) }, -2);
     unsafe { cbjxs_send_close(tx) };
     unsafe { cbjxs_send_close(std::ptr::null_mut()) };
+}
+
+/// vstack#58: a sender permitted jumbo probes the path, switches to 8972 on the answer, and the
+/// receiver -- with no setting -- decodes every frame, counting the jumbo datagrams and the probe;
+/// both ends' stats show it.
+#[test]
+fn a_permitted_link_probes_runs_8972_and_the_receiver_needs_no_setting() {
+    let mut err = [0 as c_char; 128];
+    let rx = unsafe { cbjxs_open(0, 100, 0, err.as_mut_ptr(), err.len()) };
+    assert!(!rx.is_null());
+    let tx = open_sender_with(unsafe { cbjxs_local_port(rx) }, 8972);
+    let base: i64 = 1_761_730_000 * 10_000_000;
+    let tc = |k: i64| base + k * 10_000_000 / 30;
+    const N: i64 = 16;
+    let originals: Vec<Pic420> = (0..N as u32).map(pic420).collect();
+    let mut got = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (mut k, mut next_send) = (0i64, Instant::now());
+    while got.len() < N as usize && Instant::now() < deadline {
+        if k < N && Instant::now() >= next_send {
+            let p = &originals[k as usize];
+            let pic = CbjxsSendPicture {
+                format: CBJXS_SEND_I420,
+                width: W,
+                height: H,
+                reserved: 0,
+                planes: [p.y.as_ptr(), p.u.as_ptr(), p.v.as_ptr()],
+                strides: [W, W / 2, W / 2],
+                reserved2: 0,
+                timecode_100ns: tc(k),
+            };
+            let r = unsafe { cbjxs_send_frame(tx, &pic) };
+            assert!(r == 0 || r == 1, "frame {k}: {r}");
+            k += r as i64;
+            next_send = Instant::now() + Duration::from_millis(if r == 1 { 70 } else { 5 });
+        }
+        let mut f = CbjxsFrame::default();
+        if unsafe { cbjxs_next_frame(rx, 20, &mut f) } == 1 {
+            let i = (((f.timecode_100ns - base) * 30 + 5_000_000) / 10_000_000) as usize;
+            let y = unsafe { std::slice::from_raw_parts(f.y, (W * H) as usize) };
+            got.push((i, f.lost_slices, psnr(&originals[i].y, y)));
+        }
+    }
+    assert_eq!(got.len(), N as usize, "every picture arrived: {got:?}");
+    for (i, lost, py) in &got {
+        assert_eq!(*lost, 0, "frame {i}");
+        assert!(*py >= 40.0, "frame {i}: PSNR y {py:.1}");
+    }
+    let mut s = CbjxsStats::default();
+    assert_eq!(unsafe { cbjxs_get_stats(rx, &mut s) }, 0);
+    assert!(s.probes >= 1, "the receiver answered the probe: {s:?}");
+    assert!(
+        s.jumbo_dgrams > 0 && s.jumbo_dgrams < s.datagrams,
+        "jumbo datagrams beside the short ones: {s:?}"
+    );
+    assert_eq!((s.lost_slices, s.malformed), (0, 0), "{s:?}");
+    // the sender's next status window names the size in force and the switch
+    let mut st = CbjxsSendStats::default();
+    let wait = Instant::now() + Duration::from_secs(12);
+    let mut seen = false;
+    while Instant::now() < wait && !seen {
+        let mut f = CbjxsFrame::default();
+        unsafe { cbjxs_next_frame(rx, 100, &mut f) };
+        seen = unsafe { cbjxs_send_get_stats(tx, &mut st) } == 1;
+    }
+    assert!(seen, "a status window");
+    assert_eq!(
+        (
+            st.datagram_len,
+            st.jumbo_state,
+            st.jumbo_ups,
+            st.jumbo_downs
+        ),
+        (8972, CBJXS_SEND_JUMBO_ON, 1, 0),
+        "{st:?}"
+    );
+    assert!(st.probes_sent >= 1 && st.probes_answered >= 1, "{st:?}");
+    assert_eq!(st.jumbo_down_reason, CBJXS_SEND_JUMBO_DOWN_NONE);
+    unsafe {
+        cbjxs_send_close(tx);
+        cbjxs_close(rx);
+    }
 }

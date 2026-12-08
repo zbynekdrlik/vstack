@@ -51,7 +51,7 @@ const FRAME_FIELDS: [&str; 15] = [
     "reserved",
 ];
 
-const STATS_FIELDS: [&str; 21] = [
+const STATS_FIELDS: [&str; 23] = [
     "frames",
     "concealed_frames",
     "lost_slices",
@@ -73,6 +73,8 @@ const STATS_FIELDS: [&str; 21] = [
     "decoder_opens",
     "fec_repaired",
     "foreign_sender",
+    "jumbo_dgrams",
+    "probes",
 ];
 
 const HOLD_FIELDS: &[&str] = &[
@@ -146,6 +148,8 @@ fn rust_stats_offset(f: &str) -> usize {
         "decoder_opens" => offset_of!(CbjxsStats, decoder_opens),
         "fec_repaired" => offset_of!(CbjxsStats, fec_repaired),
         "foreign_sender" => offset_of!(CbjxsStats, foreign_sender),
+        "jumbo_dgrams" => offset_of!(CbjxsStats, jumbo_dgrams),
+        "probes" => offset_of!(CbjxsStats, probes),
         other => panic!("unknown stats field {other}"),
     }
 }
