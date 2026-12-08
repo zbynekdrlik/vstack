@@ -19,7 +19,7 @@ use av_ndi::preview_source::{
 };
 use std::collections::VecDeque;
 use std::net::{IpAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -334,10 +334,27 @@ pub struct Shared<F = HeldVideo> {
     pub hold_us: AtomicI64,
     /// The wait the alignment asks for (µs, 0..=MAX_PICTURE_HOLD).
     pub hold_target_us: AtomicI64,
-    /// The last output opened scans out packed YUV (vstack#51): the input then asks the SDK for
-    /// UYVY. Kept while the output is down, so a flapping sink does not reconnect the input.
-    pub yuv_out: AtomicBool,
+    /// What the last output opened scans out ([`OutputKind`] as u8, vstack#51): the input asks
+    /// the SDK for UYVY while it is YUV. Kept while the output is down, so a flapping sink does
+    /// not reconnect the input.
+    out_kind: AtomicU8,
 }
+
+/// What the screen takes, as the input sees it (vstack#51).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OutputKind {
+    /// No output open yet, and none failed: the first connect waits a moment for one.
+    Unknown = 0,
+    /// XRGB8888, or no output at all: the receiver asks for BGRX.
+    Rgb = 1,
+    /// Packed 4:2:2: the receiver asks for UYVY.
+    Yuv = 2,
+}
+
+/// How long the input's first connect waits for the output's format (an open takes
+/// milliseconds): so a start connects once, in the format the screen takes.
+pub const OUTPUT_WAIT: Duration = Duration::from_secs(2);
 
 impl<F> Default for Shared<F> {
     fn default() -> Self {
@@ -347,7 +364,7 @@ impl<F> Default for Shared<F> {
             video_delay_us: AtomicI64::new(NO_DELAY),
             hold_us: AtomicI64::new(0),
             hold_target_us: AtomicI64::new(0),
-            yuv_out: AtomicBool::new(false),
+            out_kind: AtomicU8::new(OutputKind::Unknown as u8),
         }
     }
 }
@@ -436,6 +453,48 @@ impl<F: VideoFrame> Shared<F> {
     /// connected while no screen takes it); the deque keeps its room.
     pub fn clear(&self) {
         self.held.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// What the last output opened scans out.
+    pub fn output(&self) -> OutputKind {
+        match self.out_kind.load(Ordering::Acquire) {
+            1 => OutputKind::Rgb,
+            2 => OutputKind::Yuv,
+            _ => OutputKind::Unknown,
+        }
+    }
+
+    /// An output opened scanning out `yuv` or not.
+    pub fn output_opened(&self, yuv: bool) {
+        let k = if yuv {
+            OutputKind::Yuv
+        } else {
+            OutputKind::Rgb
+        };
+        self.out_kind.store(k as u8, Ordering::Release);
+    }
+
+    /// An output failed to open: with none known yet the input stops waiting (no screen takes
+    /// anything, BGRX as before); a known format is kept.
+    pub fn output_failed(&self) {
+        let _ = self.out_kind.compare_exchange(
+            OutputKind::Unknown as u8,
+            OutputKind::Rgb as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// The output's format once known, waiting up to `timeout` for the first open (or failure).
+    pub fn wait_output(&self, timeout: Duration) -> OutputKind {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let k = self.output();
+            if k != OutputKind::Unknown || Instant::now() >= deadline {
+                return k;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// No wait at all, at once (no source: nothing to slew across).
@@ -571,7 +630,9 @@ pub fn run_input(
     while running.load(Ordering::Relaxed) {
         let cfg = config.borrow_and_update().clone();
         let source = cfg.video.ndi_source.clone();
-        let options = recv_options(&cfg.video, shared.yuv_out.load(Ordering::Relaxed));
+        // the first connect waits for the screen's format, so a start connects once
+        let yuv = shared.wait_output(OUTPUT_WAIT) == OutputKind::Yuv;
+        let options = recv_options(&cfg.video, yuv);
         let mut rx = match connect(source.as_deref(), options) {
             Ok(rx) => rx,
             Err(e) => {
@@ -614,7 +675,7 @@ pub fn run_input(
                 }
                 current = now;
             }
-            let want = recv_options(&cfg.video, shared.yuv_out.load(Ordering::Relaxed));
+            let want = recv_options(&cfg.video, shared.output() == OutputKind::Yuv);
             if want != rx.options() {
                 // the output opened in another format: ask the SDK for the one it scans out
                 tracing::info!(
@@ -711,6 +772,7 @@ pub fn run_video(
             Ok(o) => o,
             Err(e) => {
                 shared.picture_lost(&counters);
+                shared.output_failed();
                 let msg = format!("{e:#}");
                 if warned.as_deref() != Some(msg.as_str()) {
                     tracing::warn!("video: {msg}; retrying every {RETRY:?}");
@@ -722,7 +784,7 @@ pub fn run_video(
         };
         warned = None;
         let format = out.format();
-        shared.yuv_out.store(format.is_yuv(), Ordering::Relaxed);
+        shared.output_opened(format.is_yuv());
         counters.set_output_format(Some(format.name()));
         let mut warned_fourcc: Option<u32> = None;
         // a BGRA frame (a source with alpha) on a YUV output is converted per frame: said once

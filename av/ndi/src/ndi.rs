@@ -230,62 +230,9 @@ const NDILIB_RECV_COLOR_FORMAT_UYVY_BGRA: c_int = 1;
 const NDILIB_RECV_BANDWIDTH_HIGHEST: c_int = 100;
 const NDILIB_RECV_BANDWIDTH_LOWEST: c_int = 0;
 
-/// The pixel format a receiver asks the SDK for (vstack#51).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum RecvColor {
-    /// BGRX, or BGRA for a frame with alpha: 4 bytes a pixel (what camera-box and obs take).
-    #[default]
-    BgrxBgra,
-    /// UYVY (4:2:2, 2 bytes a pixel, NDI's codec's own output: no conversion in the SDK), or
-    /// BGRA for a frame with alpha.
-    UyvyBgra,
-}
-
-impl RecvColor {
-    /// The SDK's `NDIlib_recv_color_format_e` value.
-    fn sdk(self) -> c_int {
-        match self {
-            Self::BgrxBgra => NDILIB_RECV_COLOR_FORMAT_BGRX_BGRA,
-            Self::UyvyBgra => NDILIB_RECV_COLOR_FORMAT_UYVY_BGRA,
-        }
-    }
-
-    /// The SDK's name for it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::BgrxBgra => "BGRX_BGRA",
-            Self::UyvyBgra => "UYVY_BGRA",
-        }
-    }
-}
-
-/// Which of a source's streams a receiver takes (vstack#51).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum RecvBandwidth {
-    /// The full picture.
-    #[default]
-    Highest,
-    /// The source's low-bandwidth proxy (preview) stream: a smaller picture, a lighter decode.
-    Lowest,
-}
-
-impl RecvBandwidth {
-    /// The SDK's `NDIlib_recv_bandwidth_e` value.
-    fn sdk(self) -> c_int {
-        match self {
-            Self::Highest => NDILIB_RECV_BANDWIDTH_HIGHEST,
-            Self::Lowest => NDILIB_RECV_BANDWIDTH_LOWEST,
-        }
-    }
-}
-
-/// How a receiver is created: [`NdiReceiver::connect_with_options`]. The default is what
-/// [`NdiReceiver::connect_with`] has always asked for (BGRX/BGRA, the full stream).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RecvOptions {
-    pub color: RecvColor,
-    pub bandwidth: RecvBandwidth,
-}
+#[path = "ndi_recv_options.rs"]
+mod recv_options;
+pub use recv_options::{RecvBandwidth, RecvColor, RecvOptions};
 
 #[allow(non_camel_case_types)]
 type NDIlib_initialize_fn = unsafe extern "C" fn() -> bool;
@@ -1660,12 +1607,12 @@ impl NdiReceiver {
         }
     }
 
-    /// The exact name of the NDI source this receiver connected to.
     /// The pixel format and stream this receiver was created with.
     pub fn options(&self) -> RecvOptions {
         self.options
     }
 
+    /// The exact name of the NDI source this receiver connected to.
     pub fn source_name(&self) -> &str {
         &self.source_name
     }

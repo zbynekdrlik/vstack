@@ -456,8 +456,11 @@ impl KmsOutput {
         let (w, h) = mode.size();
         let label = format!("{path} {} {w}x{h}@{}", views[ci].name, mode.vrefresh());
         // The primary plane's formats decide the buffers' (vstack#51); unreadable = XRGB8888.
+        // Every note is logged once the output is set: a failing open is retried every RETRY,
+        // and only its final error is logged (deduplicated by the caller).
+        let mut notes: Vec<String> = Vec::new();
         let plane = primary_plane(&card, &res, crtc)
-            .inspect_err(|e| tracing::warn!("kms: {label}: {e:#}; drawing XRGB8888"))
+            .inspect_err(|e| notes.push(format!("{e:#}; drawing XRGB8888")))
             .ok();
         let formats = plane.as_ref().map_or(&[][..], |p| &p.1[..]);
         let chosen = choose_format(formats, w.into());
@@ -474,14 +477,10 @@ impl KmsOutput {
             mode_set: false,
             maps: ColumnMaps::default(),
         };
-        let mut failed = None;
+        let mut failed: Option<anyhow::Error> = None;
         for format in format_attempts(chosen) {
             if let Some(e) = failed.take() {
-                tracing::warn!(
-                    "kms: {}: {e:#}; falling back to {}",
-                    out.label,
-                    format.name()
-                );
+                notes.push(format!("{e:#}; falling back to {}", format.name()));
                 out.free_buffers();
             }
             out.format = format;
@@ -502,7 +501,11 @@ impl KmsOutput {
             }
         }
         if let Some(e) = failed {
-            return Err(e);
+            // the refused YUV attempt goes with the final error
+            return Err(notes.into_iter().fold(e, |e, n| e.context(n)));
+        }
+        for n in &notes {
+            tracing::warn!("kms: {}: {n}", out.label);
         }
         out.mode_set = true;
         if let (true, Some((plane, _))) = (out.format.is_yuv(), &plane) {

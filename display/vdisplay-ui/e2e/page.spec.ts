@@ -183,7 +183,7 @@ test("the NDI stream choice is saved and applied, the full picture by default", 
   await expect(page.locator("#message")).toHaveText("Saved and applied.");
   const cfg = await config(request);
   expect(cfg.video.bandwidth).toBe("preview");
-  // the service runs on it: its status carries the saved stream
+  // the status echoes the applied config (no NDI source here: no receiver to report its stream)
   const status = await (await request.get("/api/status")).json();
   expect(status.config.video.bandwidth).toBe("preview");
   await page.reload();
@@ -208,5 +208,19 @@ test("the service's own CPU use is on the page beside the page faults", async ({
   await expect
     .poll(async () => (await (await request.get("/api/status")).json()).totals.cpu_us)
     .toBeGreaterThan(first);
+  expect(consoleLines).toEqual([]);
+});
+
+test("the formats line is empty while nothing is connected or open", async ({ page, request }) => {
+  // vstack#51: "NDI <colour>, <stream> stream · output <format>" shows only what is known; pinned
+  // to a source no network has and with no DRM card this account can open, neither is
+  const cfg = await config(request);
+  cfg.video.ndi_source = "NO-SUCH-BOX (e2e)";
+  expect((await request.put("/api/config", { data: cfg })).ok()).toBeTruthy();
+  await open(page);
+  await expect(page.locator("#health")).toHaveText("bad");
+  const status = await (await request.get("/api/status")).json();
+  expect([status.ndi_color, status.ndi_bandwidth, status.output_format]).toEqual([null, null, null]);
+  await expect(page.locator("#formats")).toHaveText("");
   expect(consoleLines).toEqual([]);
 });

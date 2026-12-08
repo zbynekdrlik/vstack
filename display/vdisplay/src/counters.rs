@@ -279,6 +279,13 @@ mod tests {
             after - before >= spent,
             "{before} -> {after}, thread {spent}"
         );
+        // the sum of user and system time, read between two raw readings of the same
+        let self_us = || {
+            let u = rusage(libc::RUSAGE_SELF).unwrap();
+            timeval_us(u.ru_utime) + timeval_us(u.ru_stime)
+        };
+        let (lo, now, hi) = (self_us(), cpu_us(), self_us());
+        assert!(lo <= now && now <= hi, "{lo} <= {now} <= {hi}");
         assert!(Counters::default().totals().cpu_us >= after);
         assert_eq!(
             timeval_us(libc::timeval {
