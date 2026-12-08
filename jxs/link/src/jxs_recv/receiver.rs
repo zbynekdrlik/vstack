@@ -853,6 +853,40 @@ impl JxsReceiver {
 mod tests {
     use super::*;
 
+    /// vstack#58: only a datagram longer than 1472 counts as jumbo (a full 1472 one does not).
+    #[test]
+    fn a_full_1472_datagram_is_not_counted_jumbo() {
+        use crate::jxs_link::{build_slice_datagrams_sized, DatagramSize, PacketHeader};
+        let mut rx =
+            JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = rx.local_addr().unwrap();
+        let slice = vec![7u8; 20_000];
+        for (index, size) in [(0u8, DatagramSize::DEFAULT), (1, DatagramSize::JUMBO)] {
+            let h = PacketHeader {
+                camera_id: 4,
+                timecode_100ns: 1,
+                slice_index: index,
+                slice_count: 69,
+                offset: 0,
+                slice_len: 0,
+            };
+            let mut d = Vec::new();
+            build_slice_datagrams_sized(size, h, &slice, &mut d).unwrap();
+            tx.send_to(&d[..size.bytes()], to).unwrap();
+        }
+        let end = Instant::now() + Duration::from_secs(2);
+        while rx.totals().datagrams < 2 && Instant::now() < end {
+            let _ = rx.poll(Duration::from_millis(10));
+        }
+        let t = rx.totals();
+        assert_eq!(
+            (t.datagrams, t.jumbo_dgrams, t.malformed),
+            (2, 1, 0),
+            "{t:?}"
+        );
+    }
+
     /// vstack#58: a probe answer the socket refuses is a counted report error with its reason,
     /// and an answer that leaves counts in the window's `probes`.
     #[test]
