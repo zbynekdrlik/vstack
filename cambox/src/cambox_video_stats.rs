@@ -21,12 +21,19 @@
 //! open are recorded in the slice-2 design comment (7126682640). Burn (probe/E2E) mode moves the
 //! JPEG XS link to the burn thread, where the capture loop cannot read its windows: the `jxs`
 //! record then stays `connected: false` (probe builds only).
+//!
+//! Issue 1543 adds the vstack#58 jumbo state to the `jxs` record (`datagram`, `jumbo_state`
+//! `off|try|on`, `jumbo_ups`, `jumbo_downs`, `jumbo_down_last`, `probes_sent`, `probes_answered`).
+//! vstack keeps those cumulative since the link opened, so each fold STORES the newest window's
+//! values instead of adding them.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value};
 
-/// The contract's schema number; any field change moves it.
+/// The contract's schema number; a renamed or removed field, or a changed meaning, moves it. An
+/// added key does not (issue 1543 added the jumbo keys to the `jxs` record under schema 1: a
+/// reader ignores a key it does not know).
 pub const SCHEMA: u32 = 1;
 
 /// The port the endpoint listens on unless `CAMERA_BOX_VIDEO_STATS_PORT` says otherwise.
@@ -86,6 +93,9 @@ pub struct JxsWindow {
     pub pace_mbps: u32,
     /// Picture handed to the encoder -> its last packet sent, summed over the window's frames.
     pub encode_ms_sum: f64,
+    /// Issue 1543 / vstack#58: the link's datagram size and its jumbo probes and switches,
+    /// CUMULATIVE since the link opened (stored, never summed).
+    pub jumbo: crate::jxs_link::JumboWindow,
 }
 
 impl JxsWindow {
@@ -104,6 +114,7 @@ impl JxsWindow {
             bpp: w.bpp,
             pace_mbps: w.pace_mbps,
             encode_ms_sum: w.encode_ms_sum,
+            jumbo: w.jumbo,
         }
     }
 
@@ -142,6 +153,13 @@ pub struct CamboxVideoCounters {
     jxs_bpp: AtomicU64,
     jxs_pace_mbps: AtomicU64,
     jxs_latency_us: AtomicU64,
+    jxs_datagram: AtomicU64,
+    jxs_jumbo_state: AtomicU64,
+    jxs_jumbo_ups: AtomicU64,
+    jxs_jumbo_downs: AtomicU64,
+    jxs_jumbo_down_last: AtomicU64,
+    jxs_probes_sent: AtomicU64,
+    jxs_probes_answered: AtomicU64,
 }
 
 impl Default for CamboxVideoCounters {
@@ -171,6 +189,13 @@ impl Default for CamboxVideoCounters {
             jxs_bpp: AtomicU64::new(NONE),
             jxs_pace_mbps: AtomicU64::new(NONE),
             jxs_latency_us: AtomicU64::new(NONE),
+            jxs_datagram: AtomicU64::new(NONE),
+            jxs_jumbo_state: AtomicU64::new(NONE),
+            jxs_jumbo_ups: z(),
+            jxs_jumbo_downs: z(),
+            jxs_jumbo_down_last: AtomicU64::new(NONE),
+            jxs_probes_sent: z(),
+            jxs_probes_answered: z(),
         }
     }
 }
@@ -185,6 +210,35 @@ fn get(a: &AtomicU64) -> u64 {
 
 fn opt(a: &AtomicU64) -> Option<u64> {
     Some(get(a)).filter(|v| *v != NONE)
+}
+
+/// The jumbo state words of the vstack sender status line (`jumbo=off|try|on`): `off` = the link
+/// may not try jumbo (no `CAMERA_BOX_JXS_DATAGRAM=8972`), `try` = permitted but on 1472 (no probe
+/// passed yet, or fallen back), `on` = sending 8972.
+pub const JUMBO_STATES: [&str; 3] = ["off", "try", "on"];
+
+/// The reasons a link fell back to 1472 (vstack `DownReason` display words).
+pub const JUMBO_DOWN_REASONS: [&str; 3] = ["probe-lost", "send-refused", "loss"];
+
+fn jumbo_state_code(j: &crate::jxs_link::JumboWindow) -> u64 {
+    match (j.permitted, j.size.is_jumbo()) {
+        (false, _) => 0,
+        (true, false) => 1,
+        (true, true) => 2,
+    }
+}
+
+fn jumbo_down_code(r: crate::jxs_link::DownReason) -> u64 {
+    use crate::jxs_link::DownReason;
+    match r {
+        DownReason::ProbeLost => 0,
+        DownReason::SendRefused => 1,
+        DownReason::Loss => 2,
+    }
+}
+
+fn word(a: &AtomicU64, words: &[&'static str]) -> Option<&'static str> {
+    opt(a).and_then(|c| words.get(c as usize).copied())
 }
 
 impl CamboxVideoCounters {
@@ -238,6 +292,23 @@ impl CamboxVideoCounters {
         if let Some(us) = w.latency_us() {
             self.jxs_latency_us.store(us, Ordering::Relaxed);
         }
+        // issue 1543: the jumbo facts are cumulative since the link opened -- the newest value
+        let j = &w.jumbo;
+        self.jxs_datagram
+            .store(j.size.bytes() as u64, Ordering::Relaxed);
+        self.jxs_jumbo_state
+            .store(jumbo_state_code(j), Ordering::Relaxed);
+        self.jxs_jumbo_ups.store(j.counts.ups, Ordering::Relaxed);
+        self.jxs_jumbo_downs
+            .store(j.counts.downs, Ordering::Relaxed);
+        self.jxs_jumbo_down_last.store(
+            j.counts.last_down.map_or(NONE, jumbo_down_code),
+            Ordering::Relaxed,
+        );
+        self.jxs_probes_sent
+            .store(j.counts.probes_sent, Ordering::Relaxed);
+        self.jxs_probes_answered
+            .store(j.counts.probes_answered, Ordering::Relaxed);
     }
 
     /// One poll of the JPEG XS link while it is up: the link counts as connected from now, and a
@@ -274,6 +345,13 @@ impl CamboxVideoCounters {
             jxs_bpp: opt(&self.jxs_bpp),
             jxs_pace_mbps: opt(&self.jxs_pace_mbps),
             jxs_latency_us: opt(&self.jxs_latency_us),
+            jxs_datagram: opt(&self.jxs_datagram),
+            jxs_jumbo_state: word(&self.jxs_jumbo_state, &JUMBO_STATES),
+            jxs_jumbo_ups: get(&self.jxs_jumbo_ups),
+            jxs_jumbo_downs: get(&self.jxs_jumbo_downs),
+            jxs_jumbo_down_last: word(&self.jxs_jumbo_down_last, &JUMBO_DOWN_REASONS),
+            jxs_probes_sent: get(&self.jxs_probes_sent),
+            jxs_probes_answered: get(&self.jxs_probes_answered),
         }
     }
 }
@@ -303,6 +381,16 @@ pub struct CounterSnapshot {
     pub jxs_bpp: Option<u64>,
     pub jxs_pace_mbps: Option<u64>,
     pub jxs_latency_us: Option<u64>,
+    /// Issue 1543: the datagram size in force at the newest window (`None` before one).
+    pub jxs_datagram: Option<u64>,
+    /// [`JUMBO_STATES`] word at the newest window (`None` before one).
+    pub jxs_jumbo_state: Option<&'static str>,
+    pub jxs_jumbo_ups: u64,
+    pub jxs_jumbo_downs: u64,
+    /// [`JUMBO_DOWN_REASONS`] word of the newest fallback (`None` = never fell back).
+    pub jxs_jumbo_down_last: Option<&'static str>,
+    pub jxs_probes_sent: u64,
+    pub jxs_probes_answered: u64,
 }
 
 /// What a node is: fixed for the process lifetime.
@@ -456,6 +544,13 @@ pub fn render_json(meta: &NodeMeta, s: &CounterSnapshot, read_at_unix_ms: u64) -
             "pace_mbps": s.jxs_pace_mbps,
             "windows": s.jxs_windows,
             "windows_unread": s.jxs_windows_unread,
+            "datagram": s.jxs_datagram,
+            "jumbo_state": s.jxs_jumbo_state,
+            "jumbo_ups": s.jxs_jumbo_ups,
+            "jumbo_downs": s.jxs_jumbo_downs,
+            "jumbo_down_last": s.jxs_jumbo_down_last,
+            "probes_sent": s.jxs_probes_sent,
+            "probes_answered": s.jxs_probes_answered,
             "counters_since": s.jxs_connected_at_ms.map(ts),
         }));
     }
