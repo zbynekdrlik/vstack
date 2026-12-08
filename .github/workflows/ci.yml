@@ -32,6 +32,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y nasm libasound2-dev
+          # the 16 MB receive buffer a JPEG XS receiver box sets (RECV_BUFFER_BYTES); the
+          # runner's ~208 KB default loses loopback slices under load (vstack#51)
+          sudo sysctl -w net.core.rmem_max=16777216
       - uses: Swatinem/rust-cache@v2
         with:
           key: lint
@@ -62,6 +65,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y nasm libasound2-dev
+          # the 16 MB receive buffer a JPEG XS receiver box sets (RECV_BUFFER_BYTES); the
+          # runner's ~208 KB default loses loopback slices under load (vstack#51)
+          sudo sysctl -w net.core.rmem_max=16777216
       - uses: taiki-e/install-action@cargo-nextest
       - uses: Swatinem/rust-cache@v2
         with:
@@ -114,6 +120,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y nasm libasound2-dev
+          # the 16 MB receive buffer a JPEG XS receiver box sets (RECV_BUFFER_BYTES); the
+          # runner's ~208 KB default loses loopback slices under load (vstack#51)
+          sudo sysctl -w net.core.rmem_max=16777216
       - uses: taiki-e/install-action@v2
         with:
           tool: trunk@0.22.1
@@ -162,6 +171,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y nasm libasound2-dev
+          # the 16 MB receive buffer a JPEG XS receiver box sets (RECV_BUFFER_BYTES); the
+          # runner's ~208 KB default loses loopback slices under load (vstack#51)
+          sudo sysctl -w net.core.rmem_max=16777216
       - uses: taiki-e/install-action@cargo-llvm-cov
       - uses: taiki-e/install-action@cargo-nextest
       - uses: Swatinem/rust-cache@v2
@@ -197,6 +209,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y nasm libasound2-dev
+          # the 16 MB receive buffer a JPEG XS receiver box sets (RECV_BUFFER_BYTES); the
+          # runner's ~208 KB default loses loopback slices under load (vstack#51)
+          sudo sysctl -w net.core.rmem_max=16777216
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants@27.1.0,cargo-nextest
@@ -249,6 +264,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y nasm libasound2-dev
+          # the 16 MB receive buffer a JPEG XS receiver box sets (RECV_BUFFER_BYTES); the
+          # runner's ~208 KB default loses loopback slices under load (vstack#51)
+          sudo sysctl -w net.core.rmem_max=16777216
       - name: Resolve the newest compatible dependencies
         run: cargo update
       - name: Check every crate and target
@@ -366,6 +384,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y nasm libasound2-dev
+          # the 16 MB receive buffer a JPEG XS receiver box sets (RECV_BUFFER_BYTES); the
+          # runner's ~208 KB default loses loopback slices under load (vstack#51)
+          sudo sysctl -w net.core.rmem_max=16777216
       - uses: taiki-e/install-action@v2
         with:
           tool: trunk@0.22.1

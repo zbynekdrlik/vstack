@@ -34,6 +34,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y nasm libasound2-dev
+          # the 16 MB receive buffer a JPEG XS receiver box sets (RECV_BUFFER_BYTES); the
+          # runner's ~208 KB default loses loopback slices under load (vstack#51)
+          sudo sysctl -w net.core.rmem_max=16777216
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants@27.1.0,cargo-nextest
