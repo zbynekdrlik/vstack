@@ -113,12 +113,21 @@ impl JxsSocket {
             set_int_opt(fd, libc::SOL_UDP, UDP_SEGMENT, 0);
         }
         let sent = self.sock.send(probe).map(|_| ());
-        if gso {
-            set_int_opt(
+        if gso
+            && !set_int_opt(
                 fd,
                 libc::SOL_UDP,
                 UDP_SEGMENT,
                 self.size.bytes() as libc::c_int,
+            )
+        {
+            // a GSO send with no segment size would go out as one oversized datagram: one send
+            // per datagram from here on, as `set_datagram` does on a refusal
+            self.gso.store(false, Ordering::Relaxed);
+            tracing::warn!(
+                "jxs send: UDP_SEGMENT {} not restored after a probe ({}) -- one send per datagram (vstack#58)",
+                self.size,
+                std::io::Error::last_os_error()
             );
         }
         sent

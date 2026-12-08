@@ -167,6 +167,10 @@ pub struct CbjxsSendStats {
     pub probes_answered: u64,
     pub jumbo_down_reason: u32,
     pub reserved4: u32,
+    /// ABI 6: the downs per reason since the link opened (`jumbo_downs` is their sum).
+    pub jumbo_down_probe_lost: u64,
+    pub jumbo_down_send_refused: u64,
+    pub jumbo_down_loss: u64,
 }
 
 /// `cbjxs_send_stats.jumbo_state`: not permitted, permitted at 1472, at 8972.
@@ -246,6 +250,9 @@ impl CbjxsSendStats {
             probes_answered: w.jumbo.counts.probes_answered,
             jumbo_down_reason: jumbo_down_code(w.jumbo.counts.last_down),
             reserved4: 0,
+            jumbo_down_probe_lost: w.jumbo.counts.down_probe,
+            jumbo_down_send_refused: w.jumbo.counts.down_refused,
+            jumbo_down_loss: w.jumbo.counts.down_loss,
         }
     }
 }
@@ -872,7 +879,7 @@ mod tests {
     }
 
     /// vstack#58: the config's datagram size reaches the sender options; 0 = 1472, out of
-    /// 1472..=8972 fails the open with the field's name.
+    /// anything but 0, 1472 and 8972 fails the open with the field's name.
     #[test]
     fn the_config_datagram_size_reaches_the_sender_options() {
         use camera_box_jxs::jxs_link::DatagramSize;
@@ -991,7 +998,9 @@ mod tests {
                     ups: 3,
                     downs: 2,
                     last_down: Some(DownReason::Loss),
-                    ..JumboCounts::default()
+                    down_probe: 1,
+                    down_refused: 0,
+                    down_loss: 1,
                 },
             },
             ..SendWindow::default()
@@ -1003,6 +1012,14 @@ mod tests {
         );
         assert_eq!((s.probes_sent, s.probes_answered), (9, 7));
         assert_eq!(s.jumbo_down_reason, CBJXS_SEND_JUMBO_DOWN_LOSS);
+        assert_eq!(
+            (
+                s.jumbo_down_probe_lost,
+                s.jumbo_down_send_refused,
+                s.jumbo_down_loss
+            ),
+            (1, 0, 1)
+        );
         let mut j = w.jumbo;
         j.size = DatagramSize::DEFAULT;
         assert_eq!(jumbo_state_code(&j), CBJXS_SEND_JUMBO_TRY);

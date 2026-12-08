@@ -775,7 +775,13 @@ fn send(
             }
             None => socket.take_report(camera_id),
         };
-        link_size.poll(&socket, camera_id, report.as_ref(), monotonic_ns());
+        link_size.poll(
+            &socket,
+            camera_id,
+            report.as_ref(),
+            pace.as_mut(),
+            monotonic_ns(),
+        );
         bpp.poll_report(report, &stats);
         let job = match job_rx.recv_timeout(job_wait) {
             Ok(j) => j,

@@ -268,7 +268,7 @@ fn a_cut_or_off_grid_jumbo_parity_is_refused() {
     let mut out = Vec::new();
     assert!(
         f.on_parity(&par[..1000], &mut out).is_err(),
-        "longer than its group's longest"
+        "shorter than its group's longest"
     );
     let mut moved = par.clone();
     moved[12..14].copy_from_slice(&8956u16.to_le_bytes());

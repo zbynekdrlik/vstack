@@ -701,6 +701,12 @@ impl JxsReceiver {
 
     /// vstack#58: answer the jumbo probes of the last batch over the back channel.
     fn answer_probes(&mut self) {
+        // no back channel, no jumbo: a sender without reports could never see loss on jumbo and
+        // fall back, so it gets no answer and stays at 1472
+        if !self.cfg.send_reports {
+            self.acks.clear();
+            return;
+        }
         for (to, ack) in self.acks.drain(..) {
             match self.sock.send_datagram(to, &ack.encode()) {
                 Ok(()) => self.window.probes += 1,

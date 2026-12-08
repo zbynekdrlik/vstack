@@ -44,7 +44,7 @@ extern "C" {
 /* cbjxs_send_stats.jumbo_down_reason (vstack#58): why the link last went back to 1472. */
 #define CBJXS_SEND_JUMBO_DOWN_NONE 0u
 #define CBJXS_SEND_JUMBO_DOWN_PROBE_LOST 1u    /* a probe got no answer within 1 s */
-#define CBJXS_SEND_JUMBO_DOWN_SEND_REFUSED 2u  /* the kernel refused a jumbo send (EMSGSIZE) */
+#define CBJXS_SEND_JUMBO_DOWN_SEND_REFUSED 2u  /* the kernel refused a jumbo send (EMSGSIZE/EINVAL) */
 #define CBJXS_SEND_JUMBO_DOWN_LOSS 3u          /* more lost slices than at 1472 */
 
 /* cbjxs_send_stats.pace_source: where the window's pace came from (issue 1387). */
@@ -191,6 +191,9 @@ typedef struct cbjxs_send_stats {
 	uint64_t probes_answered;
 	uint32_t jumbo_down_reason;
 	uint32_t reserved4;
+	uint64_t jumbo_down_probe_lost;   /* ABI 6: downs per reason since the link opened */
+	uint64_t jumbo_down_send_refused; /* (jumbo_downs is their sum) */
+	uint64_t jumbo_down_loss;
 } cbjxs_send_stats;
 
 typedef void (*cbjxs_send_log_fn)(int level, const char *message);

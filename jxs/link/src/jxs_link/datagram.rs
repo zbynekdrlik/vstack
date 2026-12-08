@@ -37,6 +37,11 @@ const RESEND_BURST_WIRE: u64 = 4 * (DATAGRAM_LEN as u64 + WIRE_OVERHEAD_BYTES);
 // A slice's datagrams fit the assembler's 64-bit mask on either size.
 const _: () = assert!(MAX_SLICE_LEN.div_ceil(DATAGRAM_LEN - HEADER_LEN) <= 64);
 const _: () = assert!(GSO_SEGMENTS_PER_SEND * DATAGRAM_LEN <= GSO_MAX_BYTES);
+// the wire budget, not the GSO payload, bounds a send of either size
+const _: () =
+    assert!(DatagramSize::DEFAULT.gso_segments() * DatagramSize::DEFAULT.bytes() <= GSO_MAX_BYTES);
+const _: () =
+    assert!(DatagramSize::JUMBO.gso_segments() * DatagramSize::JUMBO.bytes() <= GSO_MAX_BYTES);
 
 /// A link's datagram size (the UDP payload, header included): 1472 or 8972.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -115,16 +120,10 @@ impl DatagramSize {
         self.0 as u64 + WIRE_OVERHEAD_BYTES
     }
 
-    /// Datagrams in one line-rate GSO send: as many as fit today's [`LINE_RATE_BURST_WIRE`] and
-    /// the GSO payload (40 at 1472, 6 at 8972).
+    /// Datagrams in one line-rate GSO send: as many as fit today's [`LINE_RATE_BURST_WIRE`] (40 at
+    /// 1472, 6 at 8972; both inside the GSO payload, asserted below).
     pub const fn gso_segments(self) -> usize {
-        let fit = GSO_MAX_BYTES / self.0 as usize;
-        let wire = (LINE_RATE_BURST_WIRE / self.wire()) as usize;
-        if fit < wire {
-            fit
-        } else {
-            wire
-        }
+        (LINE_RATE_BURST_WIRE / self.wire()) as usize
     }
 
     /// Datagrams in one paced send: as many as fit today's [`PACED_BURST_WIRE`] (16 at 1472, 2 at

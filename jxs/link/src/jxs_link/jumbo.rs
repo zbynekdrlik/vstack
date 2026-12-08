@@ -25,10 +25,11 @@
 //! - Probe at start; while on jumbo, again every [`JUMBO_REPROBE_NS`]; on 1472, again every
 //!   [`RETRY_NS`].
 //! - Back to 1472 when a probe gets no answer within [`PROBE_TIMEOUT_NS`], when a jumbo send is
-//!   refused (`EMSGSIZE`), or when a receiver report that covers only jumbo frames counts more
-//!   lost slices than the most any of the last [`BASELINE_REPORTS`] 1472 reports did. After a
-//!   refusal or a loss the next probe waits [`BACKOFF_MIN_NS`], doubling to [`BACKOFF_MAX_NS`],
-//!   so a network that cannot carry it is not tried every few seconds.
+//!   refused (`EMSGSIZE` / `EINVAL`), or when a receiver report that covers only jumbo frames
+//!   counts more lost slices than the most any of the last [`BASELINE_REPORTS`] 1472 reports did.
+//!   After a down the next probe waits [`BACKOFF_MIN_NS`], doubling to [`BACKOFF_MAX_NS`] (reset
+//!   by a jumbo run that long), so a network that cannot carry it is not tried every few seconds.
+//!   On 1472 an unanswered probe is retried after [`RETRY_NS`]; its late answer still counts.
 //! - Every switch is counted ([`JumboCounts`]) and returned as a [`JumboEvent`] for the log.
 
 use std::collections::VecDeque;
@@ -289,7 +290,9 @@ impl JumboControl {
 
     /// A frame of timecode `tc` is about to go at [`Self::size`].
     pub fn on_frame(&mut self, tc: u64) {
-        if self.size.is_jumbo() && self.first_jumbo_tc.is_none() {
+        // a timecode stepped back below the first jumbo frame restarts the mark, or no report
+        // would ever count as jumbo-only again
+        if self.size.is_jumbo() && self.first_jumbo_tc.is_none_or(|f| tc < f) {
             self.first_jumbo_tc = Some(tc);
         }
     }
@@ -324,24 +327,18 @@ impl JumboControl {
         self.counts.downs += 1;
         self.counts.last_down = Some(reason);
         match reason {
-            DownReason::ProbeLost => {
-                self.counts.down_probe += 1;
-                self.next_probe_ns = now_ns + RETRY_NS;
-            }
-            DownReason::SendRefused | DownReason::Loss => {
-                if reason == DownReason::Loss {
-                    self.counts.down_loss += 1;
-                } else {
-                    self.counts.down_refused += 1;
-                }
-                // a long clean run forgets the earlier failures
-                if now_ns.saturating_sub(self.up_since_ns) >= BACKOFF_MAX_NS {
-                    self.backoff_ns = BACKOFF_MIN_NS;
-                }
-                self.next_probe_ns = now_ns + self.backoff_ns;
-                self.backoff_ns = (self.backoff_ns * 2).min(BACKOFF_MAX_NS);
-            }
+            DownReason::ProbeLost => self.counts.down_probe += 1,
+            DownReason::SendRefused => self.counts.down_refused += 1,
+            DownReason::Loss => self.counts.down_loss += 1,
         }
+        // every down waits, doubling, so a path that keeps failing (or a receiver whose loop
+        // keeps stalling past the probe timeout) is not switched every few seconds; a long clean
+        // run forgets the earlier failures
+        if now_ns.saturating_sub(self.up_since_ns) >= BACKOFF_MAX_NS {
+            self.backoff_ns = BACKOFF_MIN_NS;
+        }
+        self.next_probe_ns = now_ns + self.backoff_ns;
+        self.backoff_ns = (self.backoff_ns * 2).min(BACKOFF_MAX_NS);
         JumboEvent::Down(reason)
     }
 }
@@ -494,8 +491,8 @@ mod tests {
             (c.downs, c.down_probe, c.last_down),
             (1, 1, Some(DownReason::ProbeLost))
         );
-        assert_eq!(j.probe_due(late + RETRY_NS - 1), None);
-        assert!(j.probe_due(late + RETRY_NS).is_some());
+        assert_eq!(j.probe_due(late + BACKOFF_MIN_NS - 1), None, "a down waits");
+        assert!(j.probe_due(late + BACKOFF_MIN_NS).is_some());
     }
 
     #[test]
@@ -605,6 +602,22 @@ mod tests {
         let mut j = JumboControl::new(DatagramSize::JUMBO);
         j.on_frame(10);
         assert_eq!(j.first_jumbo_tc, None);
+    }
+
+    #[test]
+    fn a_timecode_stepped_back_restarts_the_jumbo_mark() {
+        let mut j = up_at(0);
+        j.on_frame(5000);
+        j.on_frame(6000);
+        assert_eq!(j.first_jumbo_tc, Some(5000));
+        j.on_frame(100);
+        assert_eq!(j.first_jumbo_tc, Some(100));
+        // a report past the new mark judges jumbo again
+        j.on_report(0, 150, S);
+        assert_eq!(
+            j.on_report(1, 300, 2 * S),
+            Some(JumboEvent::Down(DownReason::Loss))
+        );
     }
 
     #[test]

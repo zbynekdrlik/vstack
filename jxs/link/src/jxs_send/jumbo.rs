@@ -4,6 +4,7 @@
 //! [`LinkSize::frame`] before a frame's first slice).
 
 use super::JxsSocket;
+use crate::jxs_link::pace::PaceSchedule;
 use crate::jxs_link::{DatagramSize, JumboControl, JumboEvent, JumboWindow, ReceiverReport};
 
 pub(super) struct LinkSize {
@@ -37,12 +38,15 @@ impl LinkSize {
     }
 
     /// Every loop turn: the refusals and answers read since the last turn, the report just read,
-    /// a probe overdue or due.
+    /// a probe overdue or due. `now_ns` is `monotonic_ns`; a paced link's probe waits for its
+    /// departure on `pace` like any send (a probe right after a paced burst would otherwise make
+    /// the burst longer than the pace allows, vstack#58 Dante).
     pub(super) fn poll(
         &mut self,
         socket: &JxsSocket,
         camera_id: u8,
         report: Option<&ReceiverReport>,
+        pace: Option<&mut PaceSchedule>,
         now_ns: u64,
     ) {
         if !self.ctl.permitted() {
@@ -66,6 +70,9 @@ impl LinkSize {
         self.log(e);
         if let Some(seq) = self.ctl.probe_due(now_ns) {
             crate::jxs_link::jumbo::encode_probe(camera_id, seq, &mut self.probe);
+            if let Some(p) = pace {
+                super::sleep_until_monotonic_ns(p.depart(now_ns, DatagramSize::JUMBO.wire()));
+            }
             // a refused probe (EMSGSIZE: the route's MTU is under 9000) gets no answer: the
             // control's timeout handles it like a probe a switch dropped
             if let Err(e) = socket.send_probe(&self.probe) {
@@ -105,6 +112,7 @@ impl LinkSize {
 #[cfg(all(test, feature = "jxs"))]
 mod tests {
     use super::*;
+    use crate::jxs_link::datagram::PACED_BURST_WIRE;
     use crate::jxs_link::{build_slice_datagrams_sized, PacketHeader};
     use crate::jxs_recv::{JxsReceiver, ReceiverConfig};
     use std::time::{Duration, Instant};
@@ -129,7 +137,7 @@ mod tests {
         while !done(link, rx) && Instant::now() < end {
             let _ = rx.poll(Duration::from_millis(5));
             let report = tx.take_report(4);
-            link.poll(tx, 4, report.as_ref(), now);
+            link.poll(tx, 4, report.as_ref(), None, now);
         }
         assert!(done(link, rx), "{:?} {:?}", link.window(), rx.totals());
     }
@@ -203,25 +211,72 @@ mod tests {
         let to = silent.local_addr().unwrap().to_string();
         let tx = JxsSocket::connect(&to).unwrap();
         let mut link = LinkSize::new(DatagramSize::JUMBO, &tx);
-        link.poll(&tx, 4, None, 0);
+        link.poll(&tx, 4, None, None, 0);
         let mut b = vec![0u8; 9000];
         assert_eq!(silent.recv(&mut b).unwrap(), 8972, "the probe left whole");
         assert_eq!(b[0], crate::jxs_link::jumbo::PROBE_MAGIC);
-        link.poll(&tx, 4, None, S);
+        link.poll(&tx, 4, None, None, S);
         assert_eq!(link.frame(1), DatagramSize::DEFAULT);
         let c = link.window().counts;
         assert_eq!((c.probes_sent, c.probes_answered, c.ups), (1, 0, 0));
         // retried later, not every turn
-        link.poll(&tx, 4, None, 2 * S);
+        link.poll(&tx, 4, None, None, 2 * S);
         assert!(silent.recv(&mut b).is_err());
-        link.poll(&tx, 4, None, 32 * S);
+        link.poll(&tx, 4, None, None, 32 * S);
         assert_eq!(silent.recv(&mut b).unwrap(), 8972);
         // the default never probes
         let tx = JxsSocket::connect(&to).unwrap();
         let mut off = LinkSize::new(DatagramSize::DEFAULT, &tx);
-        off.poll(&tx, 4, None, 0);
+        off.poll(&tx, 4, None, None, 0);
         assert!(silent.recv(&mut b).is_err());
         assert!(!off.window().permitted);
+    }
+
+    #[test]
+    fn a_paced_links_probe_waits_for_its_turn_after_a_burst() {
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tx = JxsSocket::connect(&silent.local_addr().unwrap().to_string()).unwrap();
+        let mut link = LinkSize::new(DatagramSize::JUMBO, &tx);
+        // 10 Mb/s: a paced burst of today's 24 608 wire bytes holds the schedule ~19.7 ms
+        let mut pace = PaceSchedule::new(10).unwrap();
+        let now = super::super::monotonic_ns();
+        assert_eq!(pace.depart(now, PACED_BURST_WIRE), now);
+        let due = pace.due_ns().unwrap();
+        assert!(due >= now + 19_000_000);
+        link.poll(&tx, 4, None, Some(&mut pace), now);
+        assert!(
+            super::super::monotonic_ns() >= due,
+            "the probe left on the schedule, not on the burst's heels"
+        );
+        assert_eq!(link.window().counts.probes_sent, 1);
+        assert!(
+            pace.due_ns().unwrap() > due,
+            "and the schedule counts its bytes"
+        );
+    }
+
+    #[test]
+    fn a_receiver_without_reports_answers_no_probe() {
+        let mut cfg = ReceiverConfig::new("127.0.0.1:0".parse().unwrap());
+        cfg.send_reports = false;
+        let mut rx = JxsReceiver::bind(cfg).unwrap();
+        let to = format!("127.0.0.1:{}", rx.local_addr().unwrap().port());
+        let tx = JxsSocket::connect(&to).unwrap();
+        let mut link = LinkSize::new(DatagramSize::JUMBO, &tx);
+        link.poll(&tx, 4, None, None, 0);
+        let end = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < end {
+            let _ = rx.poll(Duration::from_millis(5));
+            let r = tx.take_report(4);
+            link.poll(&tx, 4, r.as_ref(), None, 1);
+        }
+        assert_eq!(rx.totals().probes, 0);
+        assert_eq!(
+            link.frame(1),
+            DatagramSize::DEFAULT,
+            "no back channel, no jumbo"
+        );
+        assert_eq!(link.window().counts.probes_answered, 0);
     }
 
     #[test]

@@ -27,8 +27,9 @@
 //! A slice sent at 8972 (vstack#58) groups its own datagrams the same way: 12 of a slice per
 //! parity, the parity as long as the group's longest payload. The receiver reads a datagram's and
 //! a parity's grid from its offset and length (`DatagramSize::grid_of`), so both sizes repair at
-//! any time. At 8972 a 1080p slice is 2-6 datagrams, so each slice carries one parity (the overhead
-//! is measured on vstack#58).
+//! any time. At 8972 a 1080p slice is 1-6 datagrams, so each slice carries one parity: measured on
+//! real 1080p slices (vstack#58) the parity adds 100/78/59/39/29 % at 2/3/4/6/8 bpp (19/13/10/13/
+//! 10 % at 1472).
 
 use std::collections::{HashMap, VecDeque};
 

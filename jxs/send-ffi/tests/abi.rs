@@ -175,7 +175,10 @@ fn pins() -> Vec<(String, usize)> {
         probes_sent,
         probes_answered,
         jumbo_down_reason,
-        reserved4
+        reserved4,
+        jumbo_down_probe_lost,
+        jumbo_down_send_refused,
+        jumbo_down_loss
     );
     assert_eq!(
         CBJXS_SEND_ABI_VERSION, 6,
