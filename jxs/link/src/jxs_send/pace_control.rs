@@ -70,9 +70,28 @@ pub struct PaceControl {
     last_report_epoch: Option<u64>,
     /// The controller asked for a bpp step down not yet handed to the auto bpp.
     bpp_down: bool,
+    /// The link's datagram size (vstack#58): a frame's wire bytes follow from it.
+    datagram: crate::jxs_link::DatagramSize,
 }
 
 impl PaceControl {
+    /// vstack#58: the link's datagram size from the next frame on (a frame's wire bytes follow).
+    pub fn set_datagram(&mut self, size: crate::jxs_link::DatagramSize) {
+        self.datagram = size;
+    }
+
+    /// The least time (us) one frame takes on this sender's own link, `None` = its speed unknown.
+    fn wire_floor_us(&self) -> Option<u32> {
+        self.own_link_mbps
+            .filter(|m| *m > 0)
+            .map(|m| (self.frame_wire_bytes() * 8 / m as u64) as u32)
+    }
+
+    /// One frame's wire bytes at the current geometry and bpp on this link's datagram size.
+    fn frame_wire_bytes(&self) -> u64 {
+        pace_auto::frame_wire_bytes_sized(self.datagram, self.width, self.height, self.bpp)
+    }
+
     /// `setting_mbps` 0 = automatic; `own_iface` = the socket's interface
     /// (`JxsSocket::local_iface`), read for its speed at once.
     pub fn new(setting_mbps: u32, own_iface: Option<String>) -> Self {
@@ -97,6 +116,7 @@ impl PaceControl {
             last_report_seq: None,
             last_report_epoch: None,
             bpp_down: false,
+            datagram: crate::jxs_link::DatagramSize::DEFAULT,
         };
         p.refresh_own_link();
         p
@@ -136,9 +156,7 @@ impl PaceControl {
         // the send span is when send() returned; the wire may be slower: a sender on its own
         // slower NIC (a 1 GbE cambox at 8 bpp: ~18 ms of wire for a ~14 ms encode) is never read as
         // a stretched path (review round 1)
-        let wire_floor_us = self.own_link_mbps.filter(|m| *m > 0).map(|m| {
-            (pace_auto::frame_wire_bytes(self.width, self.height, self.bpp) * 8 / m as u64) as u32
-        });
+        let wire_floor_us = self.wire_floor_us();
         // a sender at LINE RATE has its own NIC as the bottleneck by construction (and on a cambox
         // NDI goes out ahead of JPEG XS in the egress tree's priority band): no stretch is judged
         // there, the queuing delay still covers the path (review round 2)
@@ -263,7 +281,7 @@ impl PaceControl {
             setting_mbps: self.setting_mbps,
             own_link_mbps: self.own_link_mbps,
             receiver_link_mbps: self.receiver_link_mbps,
-            frame_wire_bytes: pace_auto::frame_wire_bytes(self.width, self.height, self.bpp),
+            frame_wire_bytes: self.frame_wire_bytes(),
             fps: self.fps,
             congestion_pct: self.congestion_pct,
         })
@@ -400,6 +418,28 @@ mod tests {
                 mbps: 700,
                 source: PaceSource::Fixed
             })
+        );
+    }
+
+    /// vstack#58: the own link's floor under a frame's send span follows the link's datagram size
+    /// (a jumbo frame carries more parity bytes); an unknown or zero-speed link has none.
+    #[test]
+    fn the_wire_floor_is_the_frames_wire_bytes_on_the_own_link() {
+        use crate::jxs_link::DatagramSize;
+        let mut p = PaceControl::new(0, None);
+        p.on_frames(1920, 1080, 4);
+        assert_eq!(p.wire_floor_us(), None);
+        p.set_own_link(Some(0));
+        assert_eq!(p.wire_floor_us(), None, "a link of speed 0 is unknown");
+        p.set_own_link(Some(1000));
+        for size in [DatagramSize::DEFAULT, DatagramSize::JUMBO] {
+            p.set_datagram(size);
+            let bytes = pace_auto::frame_wire_bytes_sized(size, 1920, 1080, 4);
+            assert_eq!(p.wire_floor_us(), Some((bytes * 8 / 1000) as u32), "{size}");
+        }
+        assert!(
+            p.wire_floor_us() > Some(8 * 1920 * 1080 * 4 / 8 / 1000),
+            "more than the code alone"
         );
     }
 

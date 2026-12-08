@@ -55,13 +55,14 @@ fn start_link_worker(target: String, cfg: LinkConfig) -> Result<JxsHandoff, Stri
         ),
     }
     tracing::info!(
-        "jxs send: link ON to {} (stream id {}, UDP GSO {}, egress mark {}, send buffer {} bytes) -- JPEG XS {} at up to {} fps, latency profile, {} frames in flight, encoder on cores {cores:?} with {} slice threads, send {} (issue 1387)",
+        "jxs send: link ON to {} (stream id {}, UDP GSO {}, datagram 1472{}, egress mark {}, send buffer {} bytes) -- JPEG XS {} at up to {} fps, latency profile, {} frames in flight, encoder on cores {cores:?} with {} slice threads, send {} (issue 1387)",
         socket
             .peer()
             .map(|a| a.to_string())
             .unwrap_or_else(|_| target.clone()),
         cfg.camera_id,
         if socket.gso() { "on" } else { "OFF: one send per datagram" },
+        if cfg.opts.datagram.is_jumbo() { " (8972 permitted once a probe passes)" } else { "" },
         socket.egress_text(),
         socket.send_buffer(),
         bpp_mode_text(cfg.opts.bpp),

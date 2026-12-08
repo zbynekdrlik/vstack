@@ -9,8 +9,9 @@
 //! data payloads, each zero-padded to the longest of them. An old receiver drops it as malformed
 //! (bad magic) and loses nothing else; an old sender sends none.
 //!
-//! The group of a datagram follows from its own header: datagram `i = offset / SEGMENT_DATA_LEN`
-//! of the slice is in group `i / FEC_GROUP`. The group's datagram count and each payload length
+//! The group of a datagram follows from its own header: datagram `i = offset / segment_data` of
+//! the slice (the link's [`DatagramSize::segment_data`], `SEGMENT_DATA_LEN` by default) is in group
+//! `i / FEC_GROUP`. The group's datagram count and each payload length
 //! follow from `slice_len`, so a datagram the group misses can be rebuilt WHOLE, header and all.
 //!
 //! # No added latency
@@ -22,10 +23,17 @@
 //! datagrams in one group stay lost (concealed as before): an isolated loss is repaired, a burst
 //! is not. Overhead: 1 datagram per 12 -- 9.1 % at 4 bpp 1080p (11 datagrams per slice), 9.5 % at
 //! 8 bpp (21), 9.4 % at 12 (32).
+//!
+//! A slice sent at 8972 (vstack#58) groups its own datagrams the same way: 12 of a slice per
+//! parity, the parity as long as the group's longest payload. The receiver reads a datagram's and
+//! a parity's grid from its offset and length (`DatagramSize::grid_of`), so both sizes repair at
+//! any time. At 8972 a 1080p slice is 1-6 datagrams, so each slice carries one parity: measured on
+//! real 1080p slices (vstack#58) the parity adds 100/78/59/39/29 % at 2/3/4/6/8 bpp (19/13/10/13/
+//! 10 % at 1472).
 
 use std::collections::{HashMap, VecDeque};
 
-use super::{PacketHeader, DATAGRAM_LEN, HEADER_LEN, SEGMENT_DATA_LEN};
+use super::{DatagramSize, PacketHeader, HEADER_LEN};
 
 /// The parity datagram's magic byte (`'F'`), never a slice's `0x4A` or a report's `0x52`.
 pub const FEC_MAGIC: u8 = 0x46;
@@ -38,18 +46,25 @@ const KEEP_FRAMES: usize = 3;
 const BACKWARD_STEP_100NS: u64 = super::assembler::RESYNC_BACKWARD_100NS;
 const _: () = assert!(FEC_GROUP <= 16, "the received mask is a u16");
 
-/// Datagrams of a slice of `slice_len` bytes (an empty slice is one header-only datagram).
+/// Datagrams of a slice of `slice_len` bytes at the default size (an empty slice is one
+/// header-only datagram; [`DatagramSize::datagrams_of`] for another size).
 pub fn datagrams_of(slice_len: usize) -> usize {
-    slice_len.div_ceil(SEGMENT_DATA_LEN).max(1)
+    DatagramSize::DEFAULT.datagrams_of(slice_len)
 }
 
 /// The parity datagrams of ONE slice whose datagrams `data` holds (as built by
-/// `build_slice_datagrams`, every datagram [`DATAGRAM_LEN`] long but the last) into `out`; returns
-/// how many. Every parity is [`DATAGRAM_LEN`] long but possibly the last, so `out` goes out as one
-/// GSO send.
+/// `build_slice_datagrams`, every datagram [`super::DATAGRAM_LEN`] long but the last) into `out`; returns
+/// how many. Every parity is [`super::DATAGRAM_LEN`] long but possibly the last, so `out` goes out as one
+/// GSO send. [`build_parity_sized`] at the default size.
 pub fn build_parity(data: &[u8], out: &mut Vec<u8>) -> usize {
+    build_parity_sized(DatagramSize::DEFAULT, data, out)
+}
+
+/// [`build_parity`] for a link of `size` (vstack#58): `data` cut into datagrams of `size`, every
+/// parity `size` long but possibly the last.
+pub fn build_parity_sized(size: DatagramSize, data: &[u8], out: &mut Vec<u8>) -> usize {
     out.clear();
-    let datagrams: Vec<&[u8]> = data.chunks(DATAGRAM_LEN).collect();
+    let datagrams: Vec<&[u8]> = data.chunks(size.bytes()).collect();
     let mut n = 0;
     for group in datagrams.chunks(FEC_GROUP) {
         let Some(first) = group.first() else { continue };
@@ -83,6 +98,8 @@ pub struct BadParity;
 #[derive(Debug)]
 struct Group {
     header: PacketHeader,
+    /// vstack#58: the grid of the slice (its segment length).
+    seg: usize,
     xor: Vec<u8>,
     have: u16,
     expected: usize,
@@ -131,10 +148,11 @@ impl FecRepair {
         true
     }
 
-    fn group(&mut self, h: &PacketHeader) -> Option<&mut Group> {
+    fn group(&mut self, h: &PacketHeader, grid: DatagramSize) -> Option<&mut Group> {
         let slice_len = h.slice_len as usize;
-        let index = h.offset as usize / SEGMENT_DATA_LEN;
-        let total = datagrams_of(slice_len);
+        let seg = grid.segment_data();
+        let index = h.offset as usize / seg;
+        let total = grid.datagrams_of(slice_len);
         if index >= total {
             return None;
         }
@@ -145,17 +163,17 @@ impl FecRepair {
         }
         let key = (h.timecode_100ns, h.slice_index, g as u16);
         let group = self.groups.entry(key).or_insert_with(|| Group {
-            header: PacketHeader {
-                offset: (g * FEC_GROUP * SEGMENT_DATA_LEN) as u16,
-                ..*h
-            },
-            xor: vec![0; SEGMENT_DATA_LEN],
+            // the rebuild writes the lost datagram's own offset; only the slice fields are kept
+            header: *h,
+            seg,
+            xor: vec![0; seg],
             have: 0,
             expected,
             parity: false,
             done: false,
         });
         (group.header.slice_len == h.slice_len
+            && group.seg == seg
             && group.header.slice_count == h.slice_count
             && group.header.camera_id == h.camera_id)
             .then_some(group)
@@ -170,8 +188,13 @@ impl FecRepair {
     /// One received data datagram (its decoded header + payload). `out` = the rebuilt datagram
     /// when this one completed a repair.
     pub fn on_data(&mut self, h: &PacketHeader, payload: &[u8], out: &mut Vec<u8>) -> bool {
-        let pos = (h.offset as usize / SEGMENT_DATA_LEN) % FEC_GROUP;
-        let Some(g) = self.group(h) else {
+        let Some(grid) =
+            DatagramSize::grid_of(h.offset as usize, payload.len(), h.slice_len as usize)
+        else {
+            return false;
+        };
+        let pos = (h.offset as usize / grid.segment_data()) % FEC_GROUP;
+        let Some(g) = self.group(h, grid) else {
             return false;
         };
         if g.have & (1 << pos) != 0 || g.done {
@@ -181,7 +204,7 @@ impl FecRepair {
         for (x, b) in g.xor.iter_mut().zip(payload) {
             *x ^= b;
         }
-        self.try_repair(h, out)
+        self.try_repair(h, grid, out)
     }
 
     /// One parity datagram (whole, header included). `Err` = not a valid parity datagram.
@@ -193,16 +216,15 @@ impl FecRepair {
         copy.copy_from_slice(&datagram[..HEADER_LEN]);
         copy[0] = super::MAGIC;
         let h = PacketHeader::decode(&copy).map_err(|_| BadParity)?;
-        let index = h.offset as usize / SEGMENT_DATA_LEN;
-        if !(h.offset as usize).is_multiple_of(SEGMENT_DATA_LEN) || !index.is_multiple_of(FEC_GROUP)
-        {
-            return Err(BadParity);
-        }
         let payload = &datagram[HEADER_LEN..];
-        if payload.len() > SEGMENT_DATA_LEN {
+        // the group's longest payload names its grid like a data datagram (vstack#58)
+        let grid = DatagramSize::grid_of(h.offset as usize, payload.len(), h.slice_len as usize)
+            .ok_or(BadParity)?;
+        let index = h.offset as usize / grid.segment_data();
+        if !index.is_multiple_of(FEC_GROUP) {
             return Err(BadParity);
         }
-        let Some(g) = self.group(&h) else {
+        let Some(g) = self.group(&h, grid) else {
             return Err(BadParity);
         };
         if g.parity || g.done {
@@ -212,11 +234,12 @@ impl FecRepair {
         for (x, b) in g.xor.iter_mut().zip(payload) {
             *x ^= b;
         }
-        Ok(self.try_repair(&h, out))
+        Ok(self.try_repair(&h, grid, out))
     }
 
-    fn try_repair(&mut self, h: &PacketHeader, out: &mut Vec<u8>) -> bool {
-        let index = h.offset as usize / SEGMENT_DATA_LEN;
+    fn try_repair(&mut self, h: &PacketHeader, grid: DatagramSize, out: &mut Vec<u8>) -> bool {
+        let seg = grid.segment_data();
+        let index = h.offset as usize / seg;
         let gi = index / FEC_GROUP;
         let key = (h.timecode_100ns, h.slice_index, gi as u16);
         let Some(g) = self.groups.get_mut(&key) else {
@@ -232,9 +255,9 @@ impl FecRepair {
         let pos = (0..g.expected)
             .find(|p| g.have & (1 << p) == 0)
             .expect("one missing");
-        let offset = (gi * FEC_GROUP + pos) * SEGMENT_DATA_LEN;
+        let offset = (gi * FEC_GROUP + pos) * seg;
         let slice_len = g.header.slice_len as usize;
-        let len = slice_len.saturating_sub(offset).min(SEGMENT_DATA_LEN);
+        let len = slice_len.saturating_sub(offset).min(seg);
         let rebuilt = PacketHeader {
             offset: offset as u16,
             ..g.header
@@ -253,7 +276,7 @@ impl FecRepair {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jxs_link::build_slice_datagrams;
+    use crate::jxs_link::{build_slice_datagrams, DATAGRAM_LEN, SEGMENT_DATA_LEN};
 
     fn slice(len: usize, seed: u32) -> Vec<u8> {
         (0..len as u32)

@@ -120,6 +120,9 @@ pub struct ReceiverTotals {
     pub malformed: u64,
     pub resyncs: u64,
     pub foreign: u64,
+    /// vstack#58: datagrams longer than 1472 (the sender runs jumbo), and jumbo probes answered.
+    pub jumbo_dgrams: u64,
+    pub probes: u64,
     pub reports_sent: u64,
     pub report_errors: u64,
     /// Picture header changes (sender bpp changes; a header seen before reuses its decoder,
@@ -151,6 +154,8 @@ impl ReceiverTotals {
         self.reports_sent += w.reports_sent;
         self.fec_repaired += w.fec_repaired;
         self.foreign_sender += w.foreign_sender;
+        self.jumbo_dgrams += w.jumbo_dgrams;
+        self.probes += w.probes;
     }
 }
 
@@ -259,6 +264,9 @@ pub struct JxsReceiver {
     /// The FEC repair state and its rebuilt-datagram buffer (issue 1387 item 3).
     fec: FecRepair,
     rebuilt: Vec<u8>,
+    /// vstack#58: jumbo probes received in this batch, answered after it (the socket is busy
+    /// receiving while the batch is read).
+    acks: Vec<(SocketAddr, jxs_link::ProbeAck)>,
     /// vstack#38 hold: the monotonic origin of the assembler's clock, the requests due, their
     /// bytes, the counts at the window's start and the requests sent in it.
     origin: Instant,
@@ -321,6 +329,14 @@ fn push_one(
     }
 }
 
+/// The assembler of `cfg`: its hold.
+fn assembler_for(cfg: &ReceiverConfig) -> FrameAssembler {
+    FrameAssembler::with_hold(jxs_link::HoldConfig::new(
+        cfg.hold_ms,
+        jxs_link::JXS_FPS as u32,
+    ))
+}
+
 impl JxsReceiver {
     /// Bind the listening socket. Nothing is received until the first [`Self::poll`].
     pub fn bind(mut cfg: ReceiverConfig) -> std::io::Result<Self> {
@@ -340,10 +356,7 @@ impl JxsReceiver {
         Ok(Self {
             cfg,
             sock,
-            assembler: FrameAssembler::with_hold(jxs_link::HoldConfig::new(
-                cfg.hold_ms,
-                jxs_link::JXS_FPS as u32,
-            )),
+            assembler: assembler_for(&cfg),
             sink: DecodeSink::new(callback),
             out,
             camera: cfg.camera,
@@ -362,7 +375,8 @@ impl JxsReceiver {
             meter: CongestionMeter::default(),
             wall_steps: WallSteps::default(),
             fec: FecRepair::default(),
-            rebuilt: Vec::with_capacity(jxs_link::DATAGRAM_LEN),
+            rebuilt: Vec::with_capacity(jxs_link::DATAGRAM_MAX_LEN),
+            acks: Vec::new(),
             origin: now,
             requests: Vec::new(),
             request_bytes: Vec::with_capacity(jxs_link::resend::MAX_RESEND_LEN),
@@ -382,10 +396,7 @@ impl JxsReceiver {
             return Err("the reserve is fixed once the first datagram has come");
         }
         self.cfg.hold_ms = hold_ms.min(jxs_link::assembler::MAX_HOLD_MS);
-        self.assembler = FrameAssembler::with_hold(jxs_link::HoldConfig::new(
-            self.cfg.hold_ms,
-            jxs_link::JXS_FPS as u32,
-        ));
+        self.assembler = assembler_for(&self.cfg);
         Ok(())
     }
 
@@ -587,6 +598,7 @@ impl JxsReceiver {
             rebuilt,
             report,
             origin,
+            acks,
             ..
         } = self;
         let origin = *origin;
@@ -598,9 +610,32 @@ impl JxsReceiver {
                 window.foreign_sender += 1;
                 return;
             }
+            if d.first() == Some(&jxs_link::jumbo::PROBE_MAGIC) {
+                // vstack#58: a jumbo probe of the taken camera (or any before one is taken) is
+                // answered to where it came from; it is no slice datagram
+                if let (Some((cam, seq)), Some(to)) = (jxs_link::jumbo::decode_probe(d), from) {
+                    if camera.is_none_or(|k| k == cam) {
+                        let len = d.len() as u16;
+                        acks.push((
+                            to,
+                            jxs_link::ProbeAck {
+                                camera_id: cam,
+                                seq,
+                                len,
+                            },
+                        ));
+                        return;
+                    }
+                }
+                window.malformed += 1;
+                return;
+            }
             *started = true;
             let now_ns = origin.elapsed().as_nanos() as u64;
             window.datagrams += 1;
+            if d.len() > jxs_link::DATAGRAM_LEN {
+                window.jumbo_dgrams += 1;
+            }
             if d.first() == Some(&FEC_MAGIC) {
                 // a parity datagram of the taken camera: it may rebuild one lost datagram
                 if d.get(2).is_some_and(|c| camera.is_some_and(|k| k != *c)) {
@@ -646,6 +681,7 @@ impl JxsReceiver {
                 }
             }
         })?;
+        self.answer_probes();
         self.hold_step();
         self.note_frames();
         self.maybe_report();
@@ -661,6 +697,25 @@ impl JxsReceiver {
                 .assembler
                 .hold()
                 .map_or(0.0, |h| (h.span_ns + h.reserve_ns) as f64 / 1e6)
+    }
+
+    /// vstack#58: answer the jumbo probes of the last batch over the back channel.
+    fn answer_probes(&mut self) {
+        // no back channel, no jumbo: a sender without reports could never see loss on jumbo and
+        // fall back, so it gets no answer and stays at 1472
+        if !self.cfg.send_reports {
+            self.acks.clear();
+            return;
+        }
+        for (to, ack) in self.acks.drain(..) {
+            match self.sock.send_datagram(to, &ack.encode()) {
+                Ok(()) => self.window.probes += 1,
+                Err(e) => {
+                    self.totals.report_errors += 1;
+                    self.report_error = Some(format!("jumbo probe answer to {to}: {e}"));
+                }
+            }
+        }
     }
 
     /// vstack#38: finish the held frames past their deadline and send the requests due.
@@ -797,6 +852,66 @@ impl JxsReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// vstack#58: only a datagram longer than 1472 counts as jumbo (a full 1472 one does not).
+    #[test]
+    fn a_full_1472_datagram_is_not_counted_jumbo() {
+        use crate::jxs_link::{build_slice_datagrams_sized, DatagramSize, PacketHeader};
+        let mut rx =
+            JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = rx.local_addr().unwrap();
+        let slice = vec![7u8; 20_000];
+        for (index, size) in [(0u8, DatagramSize::DEFAULT), (1, DatagramSize::JUMBO)] {
+            let h = PacketHeader {
+                camera_id: 4,
+                timecode_100ns: 1,
+                slice_index: index,
+                slice_count: 69,
+                offset: 0,
+                slice_len: 0,
+            };
+            let mut d = Vec::new();
+            build_slice_datagrams_sized(size, h, &slice, &mut d).unwrap();
+            tx.send_to(&d[..size.bytes()], to).unwrap();
+        }
+        let end = Instant::now() + Duration::from_secs(2);
+        while rx.totals().datagrams < 2 && Instant::now() < end {
+            let _ = rx.poll(Duration::from_millis(10));
+        }
+        let t = rx.totals();
+        assert_eq!(
+            (t.datagrams, t.jumbo_dgrams, t.malformed),
+            (2, 1, 0),
+            "{t:?}"
+        );
+    }
+
+    /// vstack#58: a probe answer the socket refuses is a counted report error with its reason,
+    /// and an answer that leaves counts in the window's `probes`.
+    #[test]
+    fn a_refused_probe_answer_is_counted_and_named() {
+        let mut rx =
+            JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let ack = jxs_link::ProbeAck {
+            camera_id: 4,
+            seq: 1,
+            len: 8972,
+        };
+        // broadcast without SO_BROADCAST: the kernel refuses the send (EACCES)
+        rx.acks.push(("255.255.255.255:9".parse().unwrap(), ack));
+        rx.answer_probes();
+        assert_eq!((rx.totals().report_errors, rx.totals().probes), (1, 0));
+        let err = rx.take_last_error().expect("the refusal is named");
+        assert!(
+            err.contains("jumbo probe answer to 255.255.255.255:9"),
+            "{err}"
+        );
+        rx.acks.push(("127.0.0.1:9".parse().unwrap(), ack));
+        rx.acks.push(("127.0.0.1:9".parse().unwrap(), ack));
+        rx.answer_probes();
+        assert_eq!((rx.totals().report_errors, rx.totals().probes), (1, 2));
+    }
 
     #[test]
     fn neither_an_opened_nor_a_joined_frame_is_a_codec_sample() {
@@ -1112,7 +1227,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains(" foreign_sender=6 (issue 1387)")),
+                .any(|l| l.contains(" foreign_sender=6 jumbo_dgrams=0 probes=0 (issue 1387)")),
             "{lines:?}"
         );
         for d in frame(2_000) {

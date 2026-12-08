@@ -371,10 +371,21 @@ impl JxsSender {
             tracing::warn!("jxs send: {e} -- sending at line rate (issue 1387)");
             0
         });
+        // vstack#58: a size the receiver does not run would lose every frame, so a refused one
+        // keeps the link off rather than guessing a size
+        let datagram = match jxs_link::parse_datagram_size(env(jxs_link::DATAGRAM_ENV).as_deref()) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::error!("{e} -- the JPEG XS link stays off (vstack#58)");
+                return None;
+            }
+        };
         Self::start_retrying(
             value.as_deref(),
             hostname,
-            SenderOptions::new(bpp, fifo).with_pace(pace),
+            SenderOptions::new(bpp, fifo)
+                .with_pace(pace)
+                .with_datagram(datagram),
             JxsSocket::connect,
             CONNECT_RETRY,
         )
@@ -580,12 +591,13 @@ fn start_with_socket(
         );
     }
     tracing::info!(
-        "jxs send: link ON to {} (camera id {camera_id}, UDP GSO {}, egress mark {}, send buffer {} bytes) -- JPEG XS {} at {} fps (the strih grid, NDI stays at its emit rate), latency profile, {} frames in flight, encoder on cores {cores:?} with {} slice threads ({}) (capture core {capture:?}, capture-IRQ core {reserved:?} untouched), send {}, beside NDI (issue 1387)",
+        "jxs send: link ON to {} (camera id {camera_id}, UDP GSO {}, datagram 1472{}, egress mark {}, send buffer {} bytes) -- JPEG XS {} at {} fps (the strih grid, NDI stays at its emit rate), latency profile, {} frames in flight, encoder on cores {cores:?} with {} slice threads ({}) (capture core {capture:?}, capture-IRQ core {reserved:?} untouched), send {}, beside NDI (issue 1387)",
         socket
             .peer()
             .map(|a| a.to_string())
             .unwrap_or_else(|_| target.to_string()),
         if socket.gso() { "on" } else { "OFF: one send per datagram" },
+        if opts.datagram.is_jumbo() { " (8972 permitted once a probe passes)" } else { "" },
         socket.egress_text(),
         socket.send_buffer(),
         bpp_mode_text(opts.bpp),
@@ -611,6 +623,9 @@ mod handoff;
 mod probe;
 #[cfg(feature = "jxs")]
 mod resend;
+// vstack#58: the jumbo probe, its answers and the size switches
+#[cfg(feature = "jxs")]
+mod jumbo;
 #[cfg(feature = "jxs")]
 pub use resend::{ResendCounts, MAX_RESEND_PER_FRAME, RESEND_SHARE_PCT};
 #[cfg(feature = "jxs")]
@@ -1318,6 +1333,60 @@ mod tests {
             link.handoff().is_some(),
             "the link comes up once the target connects"
         );
+    }
+
+    /// vstack#58: a permitted link probes, switches its next frame to 8972 (socket, cut and
+    /// receiver all follow) and the receiver reads it whole with no setting.
+    #[cfg(feature = "jxs")]
+    #[test]
+    fn a_permitted_link_switches_to_8972_and_the_receiver_reads_it_whole() {
+        use crate::jxs_recv::{JxsReceiver, ReceiverConfig};
+        let mut rx =
+            JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let to = rx.local_addr().unwrap().to_string();
+        let (mut h, ready_rx) = JxsHandoff::unstarted();
+        let socket = JxsSocket::connect(&to).unwrap();
+        let opts = SenderOptions::new(BppMode::Fixed(4), None)
+            .with_datagram(crate::jxs_link::DatagramSize::JUMBO);
+        assert!(h.start_threads(ready_rx, socket, 4, vec![], opts));
+        let (w, ht) = (1920u32, 1080u32);
+        let frame: Vec<u8> = (0..(w * ht * 2) as u64)
+            .map(|i| ((i % 3840) / 15 + (i / 3840) / 9) as u8 ^ ((i * 7919) % 31) as u8)
+            .collect();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut k = 0;
+        while rx.totals().jumbo_dgrams < 100 && std::time::Instant::now() < end {
+            h.offer(&jf(&frame, w, ht, tc(2 * k), true));
+            k += 1;
+            let turn = std::time::Instant::now() + std::time::Duration::from_millis(60);
+            while std::time::Instant::now() < turn {
+                let _ = rx.poll(std::time::Duration::from_millis(5));
+            }
+        }
+        let t = rx.totals();
+        assert!(t.jumbo_dgrams >= 100, "{t:?}");
+        assert_eq!(t.malformed, 0, "every datagram on its grid: {t:?}");
+        assert!(t.probes >= 1, "{t:?}");
+    }
+
+    /// vstack#58: the env permission reaches the link: a size that is neither 1472 nor 8972 keeps
+    /// it off, 8972 starts it. nextest runs each test in its own process, so the env is this
+    /// test's alone (the only reader is `start_from_env`).
+    #[cfg(feature = "jxs")]
+    #[test]
+    fn the_env_datagram_permission_starts_the_link_or_keeps_it_off() {
+        std::env::set_var(TARGET_ENV, "127.0.0.1:9");
+        std::env::set_var(jxs_link::DATAGRAM_ENV, "1500");
+        assert!(JxsSender::start_from_env("CAM5").is_none());
+        std::env::set_var(jxs_link::DATAGRAM_ENV, "8972");
+        let link = JxsSender::start_from_env("CAM5").expect("8972 is a valid permission");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while link.handoff().is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(link.handoff().is_some(), "the permitted link comes up");
+        std::env::remove_var(TARGET_ENV);
+        std::env::remove_var(jxs_link::DATAGRAM_ENV);
     }
 
     /// A target the link can never use (IPv6: `Unsupported`) is not retried: one try, off.

@@ -56,6 +56,25 @@ fn pins() -> Vec<(String, usize)> {
             "CBJXS_SEND_PACE_FRAME_SPREAD".into(),
             CBJXS_SEND_PACE_FRAME_SPREAD as usize,
         ),
+        ("CBJXS_SEND_JUMBO_OFF".into(), CBJXS_SEND_JUMBO_OFF as usize),
+        ("CBJXS_SEND_JUMBO_TRY".into(), CBJXS_SEND_JUMBO_TRY as usize),
+        ("CBJXS_SEND_JUMBO_ON".into(), CBJXS_SEND_JUMBO_ON as usize),
+        (
+            "CBJXS_SEND_JUMBO_DOWN_NONE".into(),
+            CBJXS_SEND_JUMBO_DOWN_NONE as usize,
+        ),
+        (
+            "CBJXS_SEND_JUMBO_DOWN_PROBE_LOST".into(),
+            CBJXS_SEND_JUMBO_DOWN_PROBE_LOST as usize,
+        ),
+        (
+            "CBJXS_SEND_JUMBO_DOWN_SEND_REFUSED".into(),
+            CBJXS_SEND_JUMBO_DOWN_SEND_REFUSED as usize,
+        ),
+        (
+            "CBJXS_SEND_JUMBO_DOWN_LOSS".into(),
+            CBJXS_SEND_JUMBO_DOWN_LOSS as usize,
+        ),
         (
             "CBJXS_SEND_PATH_UNKNOWN".into(),
             CBJXS_SEND_PATH_UNKNOWN as usize,
@@ -102,6 +121,7 @@ fn pins() -> Vec<(String, usize)> {
         resend_cap,
         send_fifo_prio,
         send_nice,
+        datagram_len,
         reserved
     );
     off!(
@@ -147,11 +167,22 @@ fn pins() -> Vec<(String, usize)> {
         queue_delay_us,
         reserved3,
         fec_sent,
-        fec_repaired
+        fec_repaired,
+        datagram_len,
+        jumbo_state,
+        jumbo_ups,
+        jumbo_downs,
+        probes_sent,
+        probes_answered,
+        jumbo_down_reason,
+        reserved4,
+        jumbo_down_probe_lost,
+        jumbo_down_send_refused,
+        jumbo_down_loss
     );
     assert_eq!(
-        CBJXS_SEND_ABI_VERSION, 5,
-        "ABI 5: the packet thread's EEVDF slice and the sender threads' FIFO priority (vstack#45)"
+        CBJXS_SEND_ABI_VERSION, 6,
+        "ABI 6: the link's jumbo permission and its stats (vstack#58)"
     );
     v
 }

@@ -188,6 +188,11 @@ pub struct SenderOptions {
     /// vstack#45: the packet thread's nice, 0 = unchanged (lowering it needs RLIMIT_NICE or
     /// CAP_SYS_NICE).
     pub send_nice: i32,
+    /// vstack#58: the permission to try jumbo (`CAMERA_BOX_JXS_DATAGRAM`): the default (1472)
+    /// never probes and sends 1472 only; [`DatagramSize::JUMBO`](crate::jxs_link::DatagramSize)
+    /// sends 8972 only while a probe of the path passes (`jxs_link::jumbo`). The receiver needs
+    /// no setting.
+    pub datagram: crate::jxs_link::DatagramSize,
 }
 
 impl SenderOptions {
@@ -201,7 +206,13 @@ impl SenderOptions {
             resend_cap: 0,
             send_slice_us: 0,
             send_nice: 0,
+            datagram: crate::jxs_link::DatagramSize::DEFAULT,
         }
+    }
+
+    /// vstack#58: the permission to try jumbo (see the field).
+    pub fn with_datagram(self, datagram: crate::jxs_link::DatagramSize) -> Self {
+        Self { datagram, ..self }
     }
 
     /// vstack#45: the packet thread's nice (0 = unchanged).
@@ -253,6 +264,15 @@ pub fn bpp_mode_text(m: BppMode) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_datagram_permission_is_kept_beside_the_other_options() {
+        use crate::jxs_link::DatagramSize;
+        let o = SenderOptions::new(BppMode::Fixed(8), None).with_pace(700);
+        assert_eq!(o.datagram, DatagramSize::DEFAULT, "1472 only by default");
+        let j = o.with_datagram(DatagramSize::JUMBO);
+        assert_eq!((j.datagram, j.pace_mbps), (DatagramSize::JUMBO, 700));
+    }
 
     #[test]
     fn resends_keep_the_receivers_held_frames_plus_one() {

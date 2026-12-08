@@ -25,8 +25,10 @@
 //! genlock timecode, `docs/genlock-sender-contract.md`), so the receiver can pair a frame with its
 //! NDI twin and measure capture-to-decoded latency on the dantesync-disciplined wall clock.
 //!
-//! A datagram is at most [`DATAGRAM_LEN`] (1472) bytes: a 1500-byte Ethernet MTU minus the IPv4
-//! and UDP headers, so no datagram is ever IP-fragmented. With GSO the kernel (or the NIC) cuts a
+//! A datagram is at most [`DATAGRAM_LEN`] (1472) bytes by default: a 1500-byte Ethernet MTU minus
+//! the IPv4 and UDP headers, so no datagram is ever IP-fragmented. A link on a jumbo (9000) MTU
+//! path may run 8972 ([`DatagramSize`], vstack#58) once a probe of the path passed (`jumbo`); the
+//! receiver reads each datagram's size from its offsets, so it needs no setting. With GSO the kernel (or the NIC) cuts a
 //! whole slice into those datagrams, so the sender builds the slice as consecutive
 //! `[header][chunk]` pairs and hands it over in one call (see [`build_slice_datagrams`]).
 //!
@@ -76,7 +78,11 @@
 
 pub mod assembler;
 pub mod congestion_meter;
+pub mod datagram;
 pub mod fec;
+pub mod jumbo;
+#[cfg(test)]
+mod jumbo_wire_tests;
 pub mod link_speed;
 pub mod pace;
 pub mod pace_auto;
@@ -87,6 +93,10 @@ pub mod report;
 pub mod resend;
 
 pub use assembler::{FrameAssembler, FrameReport, HoldConfig, HoldCounts, PushOutcome, SliceSink};
+pub use datagram::{
+    parse_datagram_size, BadDatagramSize, DatagramSize, DATAGRAM_ENV, DATAGRAM_MAX_LEN,
+};
+pub use jumbo::{DownReason, JumboControl, JumboCounts, JumboEvent, JumboWindow, ProbeAck};
 pub use planar::{copy_plane, planar422_to_rgb, psnr, split_interleaved, yuyv_to_planar422};
 pub use recv_stats::RecvWindow;
 pub use report::{
@@ -100,9 +110,10 @@ pub const MAGIC: u8 = 0x4A;
 pub const VERSION: u8 = 1;
 /// Header length in bytes.
 pub const HEADER_LEN: usize = 16;
-/// The largest datagram: a 1500-byte MTU minus 20 (IPv4) and 8 (UDP).
+/// The default datagram: a 1500-byte MTU minus 20 (IPv4) and 8 (UDP). A link may run 8972 on a
+/// jumbo path ([`DatagramSize`], vstack#58).
 pub const DATAGRAM_LEN: usize = 1472;
-/// Codestream bytes per full datagram.
+/// Codestream bytes per full datagram of the default size.
 pub const SEGMENT_DATA_LEN: usize = DATAGRAM_LEN - HEADER_LEN;
 /// The timecode field is 56 bits wide.
 pub const MAX_TIMECODE_100NS: u64 = (1u64 << 56) - 1;
@@ -113,7 +124,8 @@ pub const MAX_SLICE_LEN: usize = u16::MAX as usize;
 /// Datagrams per slice are tracked in a 64-bit mask (a 65535-byte slice needs 46).
 pub const MAX_SEGMENTS_PER_SLICE: usize = MAX_SLICE_LEN.div_ceil(SEGMENT_DATA_LEN);
 const _: () = assert!(MAX_SEGMENTS_PER_SLICE <= 64);
-/// Datagrams handed to the kernel in one GSO send. Linux accepts up to 64 segments (`UDP_MAX_SEGMENTS`
+/// Datagrams handed to the kernel in one GSO send at the default size ([`DatagramSize::gso_segments`]
+/// for another). Linux accepts up to 64 segments (`UDP_MAX_SEGMENTS`
 /// before 6.9) and a 65507-byte payload; 40 x 1472 = 58880 stays under both.
 pub const GSO_SEGMENTS_PER_SEND: usize = 40;
 const _: () = assert!(GSO_SEGMENTS_PER_SEND * DATAGRAM_LEN <= 65507);
@@ -264,8 +276,19 @@ pub enum SliceError {
 /// Build one slice as consecutive datagrams (`[header][chunk]`, every datagram [`DATAGRAM_LEN`]
 /// bytes except the last) into `out` (cleared, its capacity reused: no allocation once warm).
 /// Returns the number of datagrams. `base` carries the camera id, timecode, index and count; its
-/// offset and length are filled per datagram.
+/// offset and length are filled per datagram. [`build_slice_datagrams_sized`] at the default size.
 pub fn build_slice_datagrams(
+    base: PacketHeader,
+    slice: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<usize, SliceError> {
+    build_slice_datagrams_sized(DatagramSize::DEFAULT, base, slice, out)
+}
+
+/// [`build_slice_datagrams`] for a link of `size` (vstack#58): every datagram `size` bytes except
+/// the last.
+pub fn build_slice_datagrams_sized(
+    size: DatagramSize,
     base: PacketHeader,
     slice: &[u8],
     out: &mut Vec<u8>,
@@ -276,8 +299,9 @@ pub fn build_slice_datagrams(
     out.clear();
     let mut hdr = [0u8; HEADER_LEN];
     let mut n = 0;
+    let seg = size.segment_data();
     // An empty packet still goes out as one header-only datagram, so the receiver sees the index.
-    let chunks = slice.chunks(SEGMENT_DATA_LEN);
+    let chunks = slice.chunks(seg);
     let empty = slice.is_empty();
     let mut push = |offset: usize, chunk: &[u8]| {
         let h = PacketHeader {
@@ -294,7 +318,7 @@ pub fn build_slice_datagrams(
         n = 1;
     } else {
         for (i, chunk) in chunks.enumerate() {
-            push(i * SEGMENT_DATA_LEN, chunk);
+            push(i * seg, chunk);
             n += 1;
         }
     }
@@ -304,7 +328,8 @@ pub fn build_slice_datagrams(
 /// The byte ranges of `buf` (built by [`build_slice_datagrams`]) for successive GSO sends of at
 /// most [`GSO_SEGMENTS_PER_SEND`] datagrams each. Each range starts on a datagram boundary, so the
 /// kernel's `gso_size` cut lines up with the headers.
-/// The line-rate case of [`pace::send_ranges`] (one cut, one implementation).
+/// The line-rate case of [`pace::send_ranges`] (one cut, one implementation); a link of another
+/// size uses [`DatagramSize::send_ranges`] with [`DatagramSize::gso_segments`].
 pub fn gso_send_ranges(buf_len: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
     pace::send_ranges(buf_len, GSO_SEGMENTS_PER_SEND)
 }
@@ -425,6 +450,8 @@ pub struct SendWindow {
     pub resend: Option<ResendWindow>,
     /// vstack#37: what the pace did with its sends (`None` = no paced send in the window).
     pub pace_stats: Option<pace::PaceStats>,
+    /// vstack#58: the link's datagram size and its jumbo probes and switches.
+    pub jumbo: JumboWindow,
 }
 
 /// One window's resends on the sender (vstack#38).
@@ -658,7 +685,7 @@ impl SendWindow {
     /// there is none.
     pub fn status_line(&self) -> String {
         format!(
-            "jxs send: fps={:.1} bpp={} auto={} bpp_reason={} frames={} slices={} bytes={} dropped_busy={} in_flight={}/{} convert_ms_avg/max={:.2}/{:.2} handoff_age_ms_avg/min/max={} capture_age_ms_avg/min/max={} first_slice_ms_avg/max={:.2}/{:.2} encode_ms_avg/max={:.2}/{:.2} send_errors={} encode_errors={} report_age_s={} reports={} pace_mbps={} wire_ms_avg/max={:.2}/{:.2} pace_src={} rx_link_mbps={} tx_link_mbps={} path={} cong_pct={} queue_ms={} fec_sent={} fec_repaired={} slot_fills={} {} {} {} (issue 1387)",
+            "jxs send: fps={:.1} bpp={} auto={} bpp_reason={} frames={} slices={} bytes={} dropped_busy={} in_flight={}/{} convert_ms_avg/max={:.2}/{:.2} handoff_age_ms_avg/min/max={} capture_age_ms_avg/min/max={} first_slice_ms_avg/max={:.2}/{:.2} encode_ms_avg/max={:.2}/{:.2} send_errors={} encode_errors={} report_age_s={} reports={} pace_mbps={} wire_ms_avg/max={:.2}/{:.2} pace_src={} rx_link_mbps={} tx_link_mbps={} path={} cong_pct={} queue_ms={} fec_sent={} fec_repaired={} slot_fills={} {} {} {} {} (issue 1387)",
             if self.window_s > 0.0 {
                 self.frames as f64 / self.window_s
             } else {
@@ -702,6 +729,7 @@ impl SendWindow {
             self.split_text(),
             self.resend_text(),
             self.pace_stats_text(),
+            self.jumbo.text(),
         )
     }
 }
@@ -1005,7 +1033,7 @@ mod tests {
         w.note_wire(20.1);
         assert_eq!(
             w.status_line(),
-            "jxs send: fps=4.0 bpp=6 auto=on bpp_reason=clean-10s frames=2 slices=138 bytes=2000000 dropped_busy=3 in_flight=2/2 convert_ms_avg/max=0.50/0.75 handoff_age_ms_avg/min/max=25.00/21.00/29.00 capture_age_ms_avg/min/max=-/-/- first_slice_ms_avg/max=0.50/0.60 encode_ms_avg/max=15.00/16.00 send_errors=0 encode_errors=0 report_age_s=0.4 reports=5 pace_mbps=900 wire_ms_avg/max=19.80/20.10 pace_src=receiver-link rx_link_mbps=1000 tx_link_mbps=10000 path=clean cong_pct=100 queue_ms=0.5 fec_sent=300 fec_repaired=2 slot_fills=1 enc_threads=- slow_wait_ms=- slow_coded_ms=- slow_enc_cpu_ms=- slow_send_minflt/majflt/nivcsw=-/-/- slow_wholeproc_minflt/majflt/nivcsw=-/-/- probe_us_avg/max=-/- resend_requests=- resent=- resend_missed=- resend_capped=- resend_fails=- pace_credit_sends=- pace_restarts=- pace_late_us_max=- pace_train_bytes_max=- (issue 1387)"
+            "jxs send: fps=4.0 bpp=6 auto=on bpp_reason=clean-10s frames=2 slices=138 bytes=2000000 dropped_busy=3 in_flight=2/2 convert_ms_avg/max=0.50/0.75 handoff_age_ms_avg/min/max=25.00/21.00/29.00 capture_age_ms_avg/min/max=-/-/- first_slice_ms_avg/max=0.50/0.60 encode_ms_avg/max=15.00/16.00 send_errors=0 encode_errors=0 report_age_s=0.4 reports=5 pace_mbps=900 wire_ms_avg/max=19.80/20.10 pace_src=receiver-link rx_link_mbps=1000 tx_link_mbps=10000 path=clean cong_pct=100 queue_ms=0.5 fec_sent=300 fec_repaired=2 slot_fills=1 enc_threads=- slow_wait_ms=- slow_coded_ms=- slow_enc_cpu_ms=- slow_send_minflt/majflt/nivcsw=-/-/- slow_wholeproc_minflt/majflt/nivcsw=-/-/- probe_us_avg/max=-/- resend_requests=- resent=- resend_missed=- resend_capped=- resend_fails=- pace_credit_sends=- pace_restarts=- pace_late_us_max=- pace_train_bytes_max=- datagram=1472 jumbo=off jumbo_ups=0 jumbo_downs=0 jumbo_down=- probes=0/0 (issue 1387)"
         );
         let empty = SendWindow::default().status_line();
         assert!(empty.contains("convert_ms_avg/max=0.00/0.00"), "{empty}");
@@ -1061,6 +1089,12 @@ mod tests {
             "pace_restarts=",
             "pace_late_us_max=",
             "pace_train_bytes_max=",
+            "datagram=",
+            "jumbo=",
+            "jumbo_ups=",
+            "jumbo_downs=",
+            "jumbo_down=",
+            "probes=",
         ];
         assert!(
             empty.contains(
@@ -1138,7 +1172,7 @@ mod tests {
         let line = w.status_line();
         assert!(
             line.ends_with(
-                " slot_fills=0 enc_threads=7 slow_wait_ms=10.30 slow_coded_ms=102.00 slow_enc_cpu_ms=12.25 slow_send_minflt/majflt/nivcsw=1/0/2 slow_wholeproc_minflt/majflt/nivcsw=-/-/- probe_us_avg/max=4.0/5.0 resend_requests=- resent=- resend_missed=- resend_capped=- resend_fails=- pace_credit_sends=- pace_restarts=- pace_late_us_max=- pace_train_bytes_max=- (issue 1387)"
+                " slot_fills=0 enc_threads=7 slow_wait_ms=10.30 slow_coded_ms=102.00 slow_enc_cpu_ms=12.25 slow_send_minflt/majflt/nivcsw=1/0/2 slow_wholeproc_minflt/majflt/nivcsw=-/-/- probe_us_avg/max=4.0/5.0 resend_requests=- resent=- resend_missed=- resend_capped=- resend_fails=- pace_credit_sends=- pace_restarts=- pace_late_us_max=- pace_train_bytes_max=- datagram=1472 jumbo=off jumbo_ups=0 jumbo_downs=0 jumbo_down=- probes=0/0 (issue 1387)"
             ),
             "the first frame at the max is kept: {line}"
         );
@@ -1158,7 +1192,7 @@ mod tests {
         });
         assert!(
             w.status_line().ends_with(
-                " resend_requests=3 resent=17 resend_missed=1 resend_capped=2 resend_fails=4 pace_credit_sends=- pace_restarts=- pace_late_us_max=- pace_train_bytes_max=- (issue 1387)"
+                " resend_requests=3 resent=17 resend_missed=1 resend_capped=2 resend_fails=4 pace_credit_sends=- pace_restarts=- pace_late_us_max=- pace_train_bytes_max=- datagram=1472 jumbo=off jumbo_ups=0 jumbo_downs=0 jumbo_down=- probes=0/0 (issue 1387)"
             ),
             "{}",
             w.status_line()

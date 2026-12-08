@@ -25,7 +25,7 @@ use svt_jpegxs_sys::ChromaFormat;
 pub use jxs_send_ffi;
 
 /// `CBJXS_ABI_VERSION` of `include/camera_box_jxs.h`.
-pub const CBJXS_ABI_VERSION: u32 = 8;
+pub const CBJXS_ABI_VERSION: u32 = 9;
 
 /// `cbjxs_frame.chroma` (`CBJXS_CHROMA_*`; the same numbers as the sender's `CBJXS_SEND_I420` /
 /// `_I422` / `_I444`).
@@ -135,6 +135,10 @@ pub struct CbjxsStats {
     pub fec_repaired: u64,
     /// ABI 8 (vstack#47): datagrams from another address than the declared sender, dropped.
     pub foreign_sender: u64,
+    /// ABI 9 (vstack#58): datagrams longer than 1472 (the sender runs jumbo), and the sender's
+    /// jumbo probes answered.
+    pub jumbo_dgrams: u64,
+    pub probes: u64,
 }
 
 /// `cbjxs_receiver`: opaque to C.
@@ -498,6 +502,8 @@ pub unsafe extern "C" fn cbjxs_get_stats(rx: *const CbjxsReceiver, out: *mut Cbj
         decoder_opens: t.decoder_opens.min(u32::MAX as u64) as u32,
         fec_repaired: t.fec_repaired,
         foreign_sender: t.foreign_sender,
+        jumbo_dgrams: t.jumbo_dgrams,
+        probes: t.probes,
     };
     0
 }

@@ -21,11 +21,12 @@ extern "C" {
 #endif
 
 /* Bumped on any change of a struct or a signature below. */
-#define CBJXS_ABI_VERSION 8u /* 3: cbjxs_stats.link_mbps + fec_repaired; 4: cbjxs_set_late_ms (issue 1387);
+#define CBJXS_ABI_VERSION 9u /* 3: cbjxs_stats.link_mbps + fec_repaired; 4: cbjxs_set_late_ms (issue 1387);
                               * 5: cbjxs_stats.decoder_opens (was reserved2, vstack #20);
                               * 6: cbjxs_set_decoder_cores (vstack#30);
                               * 7: cbjxs_set_hold_ms, cbjxs_take_hold_stats (vstack#38);
-                              * 8: cbjxs_set_sender, cbjxs_stats.foreign_sender (vstack#47) */
+                              * 8: cbjxs_set_sender, cbjxs_stats.foreign_sender (vstack#47);
+                              * 9: cbjxs_stats.jumbo_dgrams + probes (vstack#58) */
 
 /* cbjxs_frame.chroma (ABI 2, issue 1387 slice 3: the strih program reaches the stream as 4:2:0).
  * The same numbers as the sender's CBJXS_SEND_I420 / _I422 / _I444. */
@@ -86,6 +87,11 @@ typedef struct cbjxs_stats {
 	uint64_t fec_repaired; /* ABI 3: datagrams the FEC parity rebuilt (issue 1387) */
 	uint64_t foreign_sender; /* ABI 8 (vstack#47): datagrams from another address than the one
 	                          * cbjxs_set_sender declared, dropped before anything else reads them */
+	/* ABI 9 (vstack#58): the receiver takes 1472- and 8972-byte datagrams at any time with no
+	 * setting (it reads each datagram's size from its offsets); the sender runs 8972 only after a
+	 * jumbo probe this receiver answered (cbjxs_send_config.datagram_len of the sender). */
+	uint64_t jumbo_dgrams; /* datagrams longer than 1472: the sender runs jumbo */
+	uint64_t probes;       /* the sender's jumbo probes answered */
 } cbjxs_stats;
 
 /* ABI 7 (vstack#38): what the receiver's hold did. */

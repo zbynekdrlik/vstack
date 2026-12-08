@@ -38,7 +38,8 @@ fn the_sender_log_lines_reach_the_callback_and_null_stops_them() {
         resend_cap: 0,
         send_fifo_prio: 0,
         send_nice: 0,
-        reserved: [0; 6],
+        datagram_len: 0,
+        reserved: [0; 4],
     };
     let tx = unsafe { cbjxs_send_open(&cfg, std::ptr::null_mut(), 0) };
     assert!(!tx.is_null());
