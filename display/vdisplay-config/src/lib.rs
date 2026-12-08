@@ -71,6 +71,31 @@ pub struct VideoSettings {
     /// fleet default through av-ndi's preview resolver (camera-box #1362/#1431).
     #[serde(default)]
     pub ndi_source: Option<String>,
+    /// Which of the source's streams to take (vstack#51).
+    #[serde(default)]
+    pub bandwidth: VideoBandwidth,
+}
+
+/// Which of an NDI source's streams the picture comes from (vstack#51).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoBandwidth {
+    /// The full picture.
+    #[default]
+    Full,
+    /// NDI's low-bandwidth proxy stream (`recv_bandwidth_lowest`): a smaller picture and a
+    /// lighter decode, enough for a cameraman's monitor.
+    Preview,
+}
+
+impl VideoBandwidth {
+    /// The config's word for it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Preview => "preview",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -352,6 +377,10 @@ pub struct Totals {
     /// kernel work behind mapping memory, which a cambox's USB capture shares the CPUs with.
     #[serde(default)]
     pub minor_faults: u64,
+    /// The process's CPU time since it started (µs, getrusage user + system, every thread: the
+    /// NDI SDK's decode threads too, vstack#51).
+    #[serde(default)]
+    pub cpu_us: u64,
 }
 
 /// Per-second rates between two readings.
@@ -365,6 +394,9 @@ pub struct Rates {
     /// The process's minor page faults per second (vstack#51).
     #[serde(default)]
     pub minor_faults_ps: f64,
+    /// The process's CPU use (%, 100 = one core busy the whole period, vstack#51).
+    #[serde(default)]
+    pub cpu_pct: f64,
     /// The copy of a frame into the output's back buffer (µs): the median and the 99th
     /// percentile of the frames drawn in the period; `None` when none was drawn, and in the
     /// health window (its rates are totals' differences).
@@ -388,6 +420,8 @@ impl Rates {
             audio_frames_ps: r(before.audio_frames, now.audio_frames),
             audio_underruns_ps: r(before.audio_underruns, now.audio_underruns),
             minor_faults_ps: r(before.minor_faults, now.minor_faults),
+            // µs of CPU per s of wall time = per 1e6; as % of one core
+            cpu_pct: r(before.cpu_us, now.cpu_us) / 10_000.0,
             draw_median_us: None,
             draw_p99_us: None,
         }
@@ -416,6 +450,17 @@ pub struct Status {
     /// The NDI source actually connected (also when `video.ndi_source` is null, the fleet
     /// default); `None` while not connected.
     pub ndi_source_name: Option<String>,
+    /// The pixel format the connected receiver asked the SDK for (`BGRX_BGRA` or `UYVY_BGRA`,
+    /// vstack#51); `None` while not connected.
+    #[serde(default)]
+    pub ndi_color: Option<String>,
+    /// The stream the connected receiver takes; `None` while not connected.
+    #[serde(default)]
+    pub ndi_bandwidth: Option<VideoBandwidth>,
+    /// The HDMI output's buffer format (`XRGB8888`, `UYVY` or `YUYV`, vstack#51); `None` while
+    /// no output is open.
+    #[serde(default)]
+    pub output_format: Option<String>,
     pub totals: Totals,
     pub rates: Rates,
     /// The sound against the picture as they play now (ms, + = the sound is late): the sound's

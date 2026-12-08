@@ -37,6 +37,13 @@ pub fn config_schema() -> Value {
                         "default": d.video.ndi_source,
                         "x-options": "ndi",
                         "x-option-value": "name"
+                    },
+                    "bandwidth": {
+                        "title": "NDI stream",
+                        "description": "full = the full picture; preview = the source's low-bandwidth proxy stream (a smaller picture, a lighter decode, e.g. for a cameraman's monitor). A change reconnects the input.",
+                        "type": "string",
+                        "enum": ["full", "preview"],
+                        "default": d.video.bandwidth
                     }
                 }
             },
@@ -265,6 +272,33 @@ mod tests {
         assert_eq!(c.audio.sync, AudioSync::LowestLatency);
         let mut odd = serde_json::to_value(Config::default()).unwrap();
         odd["audio"]["sync"] = "fast".into();
+        assert!(serde_json::from_value::<Config>(odd).is_err());
+    }
+
+    /// vstack#51: the stream choices are exactly the config's, each one taken.
+    #[test]
+    fn every_bandwidth_listed_is_a_bandwidth_and_every_bandwidth_is_listed() {
+        let s = config_schema();
+        let listed: Vec<Value> = field(&s, "video.bandwidth")["enum"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let all = [VideoBandwidth::Full, VideoBandwidth::Preview];
+        assert_eq!(
+            listed,
+            all.iter()
+                .map(|v| serde_json::to_value(v).unwrap())
+                .collect::<Vec<_>>()
+        );
+        for (v, want) in listed.iter().zip(all) {
+            let mut c = serde_json::to_value(Config::default()).unwrap();
+            c["video"]["bandwidth"] = v.clone();
+            let c: Config = serde_json::from_value(c).unwrap();
+            assert_eq!(c.validate(), Ok(()), "{v}");
+            assert_eq!(c.video.bandwidth, want);
+        }
+        let mut odd = serde_json::to_value(Config::default()).unwrap();
+        odd["video"]["bandwidth"] = "lowest".into();
         assert!(serde_json::from_value::<Config>(odd).is_err());
     }
 

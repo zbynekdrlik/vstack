@@ -188,6 +188,9 @@ mod tests {
             console_error: None,
             ndi_connected: true,
             ndi_source_name: Some("STRIH-SNV (program)".into()),
+            ndi_color: Some("UYVY_BGRA".into()),
+            ndi_bandwidth: Some(crate::VideoBandwidth::Full),
+            output_format: Some("UYVY".into()),
             totals: Default::default(),
             rates: Rates {
                 video_received_fps: 50.0,

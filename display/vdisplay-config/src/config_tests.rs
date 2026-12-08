@@ -156,6 +156,9 @@ fn each_part_of_the_config_reopens_only_its_own_side() {
     sound.audio.gain_db = 6.0;
     let mut picture = base.clone();
     picture.output.mode = "1920x1080@50".into();
+    // vstack#51: the stream taken is the input's alone
+    let mut bandwidth = base.clone();
+    bandwidth.video.bandwidth = VideoBandwidth::Preview;
     let flags = |new: &Config| {
         (
             base.reconnects(new),
@@ -165,6 +168,7 @@ fn each_part_of_the_config_reopens_only_its_own_side() {
     };
     assert_eq!(flags(&base), (false, false, false));
     assert_eq!(flags(&video), (true, false, false));
+    assert_eq!(flags(&bandwidth), (true, false, false));
     assert_eq!(flags(&sound), (false, true, false));
     assert_eq!(flags(&picture), (false, false, true));
 }
@@ -206,6 +210,7 @@ fn rates_are_per_second_over_the_window() {
         audio_reopen_drops: 0,
         av_corrections: 0,
         minor_faults: 1_000,
+        cpu_us: 3_000_000,
     };
     let now = Totals {
         video_received: 200,
@@ -218,6 +223,8 @@ fn rates_are_per_second_over_the_window() {
         audio_reopen_drops: 0,
         av_corrections: 0,
         minor_faults: 5_000,
+        // 0.7 s of CPU over the 2 s: 35 % of one core
+        cpu_us: 3_700_000,
     };
     let r = Rates::between(before, now, 2.0);
     assert_eq!(
@@ -229,6 +236,7 @@ fn rates_are_per_second_over_the_window() {
             audio_frames_ps: 47.0,
             audio_underruns_ps: 1.0,
             minor_faults_ps: 2_000.0,
+            cpu_pct: 35.0,
             draw_median_us: None,
             draw_p99_us: None,
         }
@@ -259,7 +267,8 @@ fn the_default_configs_etag_is_pinned() {
     // A changed hash, or a changed JSON shape (field order, pretty print), changes every tag a
     // client holds: that must be a deliberate change. (Also what the live service sent on dev1.)
     // v0.1.36 added audio.sync (vstack#51): the default's tag moved from "252a8d5241f6f686".
-    assert_eq!(Config::default().etag(), "\"3d1a26ddd36e2a86\"");
+    // v0.1.39 added video.bandwidth (vstack#51): it moved from "3d1a26ddd36e2a86".
+    assert_eq!(Config::default().etag(), "\"fb29d5ad2e0e6e78\"");
 }
 
 #[test]
@@ -325,4 +334,38 @@ fn a_listings_failures_are_named_and_the_rest_kept() {
     let (ok, errors) = split_read(items, "alsa");
     assert_eq!(ok, [1, 2]);
     assert_eq!(errors, ["alsa: busy", "alsa: gone"]);
+}
+
+/// vstack#51: `video.bandwidth` is `full` or `preview`, `full` when a file leaves it out (a file
+/// from before it still loads), anything else refused with the field named.
+#[test]
+fn the_bandwidth_is_full_or_preview_and_full_by_default() {
+    assert_eq!(Config::default().video.bandwidth, VideoBandwidth::Full);
+    let c = Config::from_json(r#"{"version": 1, "video": {"ndi_source": null}}"#).unwrap();
+    assert_eq!(c.video.bandwidth, VideoBandwidth::Full);
+    let c = Config::from_json(r#"{"version": 1, "video": {"bandwidth": "preview"}}"#).unwrap();
+    assert_eq!(c.video.bandwidth, VideoBandwidth::Preview);
+    assert!(
+        c.to_json().contains("\"bandwidth\": \"preview\""),
+        "{}",
+        c.to_json()
+    );
+    for b in [VideoBandwidth::Full, VideoBandwidth::Preview] {
+        let mut c = Config::default();
+        c.video.bandwidth = b;
+        assert_eq!(Config::from_json(&c.to_json()).unwrap(), c);
+        assert_eq!(
+            serde_json::to_value(b).unwrap(),
+            serde_json::Value::from(b.name())
+        );
+    }
+    for bad in [r#""lowest""#, r#""Full""#, "100", "null"] {
+        let text = format!(r#"{{"version": 1, "video": {{"bandwidth": {bad}}}}}"#);
+        let err = Config::from_json(&text).unwrap_err();
+        // serde names a wrong word's variant; a number or null is refused as no enum value
+        assert!(
+            err.contains("unknown variant") || err.contains("expected value"),
+            "{bad}: {err}"
+        );
+    }
 }
