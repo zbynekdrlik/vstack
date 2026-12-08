@@ -288,14 +288,19 @@ fn a_streak_on_one_side_moves_the_sound_and_jitter_does_not() {
     // with no picture first: the last loop left a streak of one.)
     path.on_audio(frame(), t, &q, &c, NO_DELAY);
     q.clear();
-    q.push(&vec![0.0; 96_000], 2, 48_000, &c); // 1 s queued
+    for _ in 0..100 {
+        q.push(&vec![0.0; 960], 2, 48_000, &c); // 1 s queued in 10 ms frames
+    }
     for _ in 0..ALIGN_CONFIRM {
         path.on_audio(frame(), t, &q, &c, 10_000);
     }
     assert_eq!(c.av_corrections.load(Ordering::Relaxed), 1);
-    assert_eq!(q.queued(), Duration::from_millis(10));
+    // Down to the floor (one 10 ms frame + the margin), never to nothing.
+    assert_eq!(q.queued(), Duration::from_millis(10) + audio::FLOOR_MARGIN);
     // No picture: the streak is forgotten.
-    q.push(&vec![0.0; 96_000], 2, 48_000, &c);
+    for _ in 0..100 {
+        q.push(&vec![0.0; 960], 2, 48_000, &c);
+    }
     for _ in 0..ALIGN_CONFIRM - 1 {
         path.on_audio(frame(), t, &q, &c, 10_000);
     }
@@ -326,4 +331,39 @@ fn the_connected_source_is_named_and_cleared() {
     assert_eq!(c.source().as_deref(), Some("CAM-2 (usb)"));
     c.set_source(None);
     assert_eq!(c.source(), None);
+}
+
+/// cam1's shape (vstack#51 finding "first box run"): Resolume sends 1600-sample (33.3 ms) stereo
+/// frames at 30/s, the device takes 480-frame (10 ms) callbacks, its own delay is 60 ms, the
+/// picture's arrival-to-flip 25 ms. The sound is late by the device alone, so the aligner asks
+/// for a drop on every streak; it must never drain the queue into an underrun.
+#[test]
+fn late_sound_on_a_box_never_underruns() {
+    let t = Instant::now();
+    let mut path = AudioPath::new(AudioSettings::default(), t);
+    let q = stereo_queue();
+    q.device_delay_us.store(60_000, Ordering::Relaxed);
+    let c = Counters::default();
+    let mut out = vec![0f32; 960];
+    // 10 s on a 1 ms grid: a frame every 33.3 ms from 0, a callback every 10 ms from 35 ms.
+    let mut next_frame = 0u64;
+    let mut frames = 0u64;
+    for ms in 0..10_000u64 {
+        let now_us = ms * 1000;
+        while next_frame <= now_us {
+            path.on_audio(sound(48_000, vec![0.0; 3_200]), t, &q, &c, 25_000);
+            frames += 1;
+            next_frame = frames * 100_000 / 3;
+        }
+        if ms >= 35 && (ms - 35) % 10 == 0 {
+            let short = q.fill(&mut out);
+            q.note_fill(short, &c);
+        }
+    }
+    assert_eq!(c.audio_underruns.load(Ordering::Relaxed), 0);
+    assert!(
+        c.av_corrections.load(Ordering::Relaxed) <= 2,
+        "{} corrections: the sound keeps being moved",
+        c.av_corrections.load(Ordering::Relaxed)
+    );
 }

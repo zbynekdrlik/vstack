@@ -18,6 +18,9 @@ pub const QUEUE_MAX_MS: u32 = 1000;
 /// The sound may sit this far from the picture before it is moved back (lip-sync stays inside
 /// ±20 ms).
 pub const ALIGN_TOLERANCE_US: i64 = 20_000;
+/// What a drop leaves in the queue above the largest source frame and the largest device
+/// callback: room for a frame that arrives late (NDI audio comes in bursts of a frame or two).
+pub const FLOOR_MARGIN: Duration = Duration::from_millis(20);
 /// How often a missing device or a failed stream is retried.
 pub const RETRY: Duration = Duration::from_secs(2);
 /// A stream that fails sooner than this after opening is retried after [`RETRY`], not at once.
