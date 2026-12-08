@@ -14,6 +14,7 @@ use av_ndi::preview_source::{
     pick_preview_source, resolve_followed_preview_source, DiscoveredSource, DEFAULT_PREVIEW_SOURCE,
     STRIH_DNS_NAME,
 };
+use std::collections::VecDeque;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -139,43 +140,102 @@ impl AudioPath {
 /// delay measured, so the sound is never moved to it.
 pub const NO_DELAY: i64 = i64::MIN;
 
-/// The picture waiting for the screen, and the measured video delay.
+/// The longest the picture waits for a later sound (vstack#51): past it the offset stays and
+/// the health says so.
+pub const MAX_PICTURE_HOLD: Duration = Duration::from_millis(300);
+/// The most frames held for that wait (300 ms at 60 fps is 18; ~8 MB each at 1080p BGRX).
+pub const MAX_HELD_FRAMES: usize = 20;
+
+/// The pictures waiting for the screen, the picture's hold (how long it waits for the sound)
+/// and its measured delay.
 pub struct Shared {
-    latest: Mutex<Option<(ReceivedFrame, Instant)>>,
+    /// Frames by arrival, oldest first. A frame is due at its arrival + the hold; the screen
+    /// takes the newest due one and the older due ones are dropped (newest wins). With no hold
+    /// at most one waits.
+    held: Mutex<VecDeque<(ReceivedFrame, Instant)>>,
     ready: Condvar,
-    /// A frame's arrival to its flip, smoothed (µs); [`NO_DELAY`] until one is measured.
+    /// A frame's own path, from its due time (arrival + hold) to its flip, smoothed (µs);
+    /// [`NO_DELAY`] until one is measured. The hold is not in it: the picture's whole delay is
+    /// this + `hold_us`.
     pub video_delay_us: AtomicI64,
+    /// How long a frame waits for the sound before it may be shown (µs, 0..=MAX_PICTURE_HOLD).
+    pub hold_us: AtomicI64,
 }
 
 impl Default for Shared {
     fn default() -> Self {
         Self {
-            latest: Mutex::default(),
+            held: Mutex::default(),
             ready: Condvar::default(),
             video_delay_us: AtomicI64::new(NO_DELAY),
+            hold_us: AtomicI64::new(0),
         }
     }
 }
 
 impl Shared {
-    /// Offer a new frame; `true` when it replaced one never shown.
-    pub fn offer(&self, frame: ReceivedFrame, at: Instant) -> bool {
-        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
-        let old = latest.replace((frame, at));
-        drop(latest);
-        self.ready.notify_one();
-        // the replaced frame is freed outside the lock
-        old.is_some()
+    fn hold(&self) -> Duration {
+        Duration::from_micros(self.hold_us.load(Ordering::Relaxed).max(0) as u64)
     }
 
-    /// Take the waiting frame, waiting up to `timeout` for one.
-    pub fn take(&self, timeout: Duration) -> Option<(ReceivedFrame, Instant)> {
-        let guard = self.latest.lock().unwrap_or_else(|e| e.into_inner());
-        let (mut guard, _) = self
-            .ready
-            .wait_timeout_while(guard, timeout, |f| f.is_none())
-            .unwrap_or_else(|e| e.into_inner());
-        guard.take()
+    /// Drop every held frame a newer due one replaces at `now`, and the oldest past
+    /// [`MAX_HELD_FRAMES`]. Returns how many went.
+    fn prune(held: &mut VecDeque<(ReceivedFrame, Instant)>, hold: Duration, now: Instant) -> u64 {
+        let mut gone = 0;
+        while held.len() > MAX_HELD_FRAMES || (held.len() > 1 && held[1].1 + hold <= now) {
+            held.pop_front();
+            gone += 1;
+        }
+        gone
+    }
+
+    /// Offer a new frame that arrived `at`; frames it replaces count as dropped.
+    pub fn offer(&self, frame: ReceivedFrame, at: Instant, counters: &Counters) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.push_back((frame, at));
+        let gone = Self::prune(&mut held, self.hold(), at);
+        drop(held);
+        self.ready.notify_one();
+        Counters::add(&counters.video_dropped, gone);
+    }
+
+    /// Take the newest due frame and its due time (arrival + hold), waiting up to `timeout` for
+    /// one; older due frames count as dropped.
+    pub fn take(&self, timeout: Duration, counters: &Counters) -> Option<(ReceivedFrame, Instant)> {
+        let deadline = Instant::now() + timeout;
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let now = Instant::now();
+            let hold = self.hold();
+            Counters::add(&counters.video_dropped, Self::prune(&mut held, hold, now));
+            let wake = match held.front() {
+                Some((_, at)) if *at + hold <= now => {
+                    let (frame, at) = held.pop_front().expect("front checked");
+                    return Some((frame, at + hold));
+                }
+                Some((_, at)) => (*at + hold).min(deadline),
+                None => deadline,
+            };
+            if now >= deadline {
+                return None;
+            }
+            held = self
+                .ready
+                .wait_timeout(held, wake.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    /// Hold the picture `hold` (clamped to [`MAX_PICTURE_HOLD`]); `true` when it changed.
+    pub fn set_hold(&self, hold: Duration) -> bool {
+        let us = hold.min(MAX_PICTURE_HOLD).as_micros() as i64;
+        let old = self.hold_us.swap(us, Ordering::Relaxed);
+        if old != us {
+            // a shorter hold may make a waiting frame due now
+            self.ready.notify_one();
+        }
+        old != us
     }
 
     /// The output is gone (closed or failing): the delay is unknown until a frame is shown again.
@@ -183,10 +243,11 @@ impl Shared {
         self.video_delay_us.store(NO_DELAY, Ordering::Relaxed);
     }
 
-    /// A frame that arrived `at` is on screen at `now`: count it, fold in its delay.
-    pub fn presented(&self, at: Instant, now: Instant, counters: &Counters) {
+    /// A frame due `due` (arrival + hold) is on screen at `now`: count it, fold in its path's
+    /// delay.
+    pub fn presented(&self, due: Instant, now: Instant, counters: &Counters) {
         Counters::add(&counters.video_presented, 1);
-        self.note_delay(now.saturating_duration_since(at));
+        self.note_delay(now.saturating_duration_since(due));
     }
 
     /// Fold one frame's delay into the smoothed one (the first frame sets it).
@@ -337,9 +398,7 @@ pub fn run_input(
                 Some(Received::Video(frame)) => {
                     last_frame = Instant::now();
                     Counters::add(&counters.video_received, 1);
-                    if shared.offer(frame, last_frame) {
-                        Counters::add(&counters.video_dropped, 1);
-                    }
+                    shared.offer(frame, last_frame, &counters);
                 }
                 Some(Received::Audio(a)) => {
                     last_frame = Instant::now();
@@ -383,7 +442,7 @@ pub fn run_video(
         warned = None;
         let mut warned_fourcc: Option<u32> = None;
         while running.load(Ordering::Relaxed) && !want.reconfigures_picture(&config.borrow()) {
-            let Some((frame, at)) = shared.take(Duration::from_millis(200)) else {
+            let Some((frame, due)) = shared.take(Duration::from_millis(200), &counters) else {
                 continue;
             };
             if !drawable(frame.fourcc) {
@@ -405,7 +464,7 @@ pub fn run_video(
                 stride: frame.stride as usize,
             };
             match out.present(pic) {
-                Ok(true) => shared.presented(at, Instant::now(), &counters),
+                Ok(true) => shared.presented(due, Instant::now(), &counters),
                 Ok(false) => Counters::add(&counters.video_unreadable, 1),
                 Err(e) => {
                     Counters::add(&counters.video_dropped, 1);

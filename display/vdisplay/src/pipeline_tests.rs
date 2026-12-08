@@ -12,15 +12,20 @@ fn frame(tag: u8) -> ReceivedFrame {
 }
 
 #[test]
-fn the_newest_frame_wins_and_a_replaced_one_is_reported() {
+fn the_newest_frame_wins_and_a_replaced_one_is_counted() {
     let s = Shared::default();
+    let c = Counters::default();
     let t = Instant::now();
-    assert!(!s.offer(frame(1), t));
-    assert!(s.offer(frame(2), t), "frame 1 was never shown");
-    let (got, at) = s.take(Duration::ZERO).unwrap();
-    assert_eq!((got.data[0], at), (2, t));
-    assert!(s.take(Duration::from_millis(1)).is_none());
-    assert!(!s.offer(frame(3), t), "the slot was empty again");
+    let dropped = || c.video_dropped.load(Ordering::Relaxed);
+    s.offer(frame(1), t, &c);
+    assert_eq!(dropped(), 0);
+    s.offer(frame(2), t, &c);
+    assert_eq!(dropped(), 1, "frame 1 was never shown");
+    let (got, due) = s.take(Duration::ZERO, &c).unwrap();
+    assert_eq!((got.data[0], due), (2, t));
+    assert!(s.take(Duration::from_millis(1), &c).is_none());
+    s.offer(frame(3), t, &c);
+    assert_eq!(dropped(), 1, "nothing was waiting");
 }
 
 #[test]
@@ -29,11 +34,55 @@ fn take_wakes_when_a_frame_is_offered() {
     let s2 = s.clone();
     let offer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(20));
-        s2.offer(frame(9), Instant::now());
+        s2.offer(frame(9), Instant::now(), &Counters::default());
     });
-    let got = s.take(Duration::from_secs(5)).expect("woken by the offer");
+    let got = s
+        .take(Duration::from_secs(5), &Counters::default())
+        .expect("woken by the offer");
     assert_eq!(got.0.data[0], 9);
     offer.join().unwrap();
+}
+
+#[test]
+fn a_held_picture_waits_for_its_due_time_and_keeps_its_order() {
+    let s = Shared::default();
+    let c = Counters::default();
+    assert!(s.set_hold(Duration::from_millis(60)));
+    assert!(!s.set_hold(Duration::from_millis(60)), "no change");
+    let t = Instant::now();
+    // Three frames 20 ms apart, all inside the hold: none dropped, none due yet.
+    for i in 0..3u8 {
+        s.offer(frame(i), t + Duration::from_millis(20 * i as u64), &c);
+    }
+    assert_eq!(c.video_dropped.load(Ordering::Relaxed), 0);
+    // The first one comes out 60 ms after it arrived, not before.
+    let started = Instant::now();
+    let (got, due) = s.take(Duration::from_secs(1), &c).unwrap();
+    assert_eq!((got.data[0], due), (0, t + Duration::from_millis(60)));
+    assert!(Instant::now() >= t + Duration::from_millis(60));
+    assert!(started.elapsed() < Duration::from_millis(500));
+    // A shorter hold makes the newest due: the one before it is dropped.
+    s.set_hold(Duration::ZERO);
+    let (got, _) = s.take(Duration::ZERO, &c).unwrap();
+    assert_eq!(got.data[0], 2);
+    assert_eq!(c.video_dropped.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn the_hold_and_the_frames_held_are_bounded() {
+    let s = Shared::default();
+    let c = Counters::default();
+    s.set_hold(Duration::from_secs(5));
+    assert_eq!(
+        s.hold_us.load(Ordering::Relaxed),
+        MAX_PICTURE_HOLD.as_micros() as i64
+    );
+    let t = Instant::now() + Duration::from_secs(60); // none due during the test
+    for i in 0..MAX_HELD_FRAMES + 3 {
+        s.offer(frame(i as u8), t, &c);
+    }
+    assert_eq!(c.video_dropped.load(Ordering::Relaxed), 3);
+    assert!(s.take(Duration::from_millis(5), &c).is_none());
 }
 
 #[test]
