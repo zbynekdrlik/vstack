@@ -12,7 +12,8 @@ use drm::control::{
     PageFlipFlags,
 };
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
-use std::time::Duration;
+use std::ptr::NonNull;
+use std::time::{Duration, Instant};
 
 /// How long a page flip may take before the output counts as stuck (a vblank is at most ~42 ms).
 pub const FLIP_TIMEOUT: Duration = Duration::from_millis(250);
@@ -267,6 +268,70 @@ fn read_card(path: &str) -> std::io::Result<(vdisplay_config::CardInfo, Vec<Stri
     ))
 }
 
+/// A shared read-write mapping of `len` bytes of a file at `offset`, unmapped on drop (vstack#51).
+/// Each dumb buffer is mapped once for its whole life: mapping it per frame (drm 0.15's
+/// `map_dumb_buffer`, whose `DumbMapping` borrows its buffer and so cannot be held beside it)
+/// cost an mmap + munmap, ~2000 first-touch page faults and a TLB shootdown on every CPU per
+/// 1080p frame, kernel work that took frames from camera-box's USB capture on a cambox.
+pub struct Mapping {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: the mapping is plain memory owned by this value; `&mut` access is exclusive.
+unsafe impl Send for Mapping {}
+
+impl Mapping {
+    /// Map `len` bytes of `fd` at `offset` (shared, read-write).
+    ///
+    /// # Safety
+    /// `fd` must back at least `len` bytes at `offset` for the mapping's whole life: a touch past
+    /// the object's end is a SIGBUS, not an error.
+    pub unsafe fn new(fd: BorrowedFd<'_>, offset: u64, len: usize) -> std::io::Result<Self> {
+        if len == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "an empty mapping",
+            ));
+        }
+        let off = libc::off_t::try_from(offset)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset"))?;
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                off,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        let ptr = NonNull::new(p.cast::<u8>()).ok_or_else(std::io::Error::last_os_error)?;
+        Ok(Self { ptr, len })
+    }
+
+    /// The mapped bytes.
+    pub fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: `new` mapped `len` bytes read-write; they stay mapped until Drop.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: exactly the range `new` mapped, unmapped once.
+        if unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.len) } != 0 {
+            tracing::warn!(
+                "kms: unmapping a buffer: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+}
+
 struct Card(std::fs::File);
 
 impl AsFd for Card {
@@ -278,11 +343,11 @@ impl drm::Device for Card {}
 impl ControlDevice for Card {}
 
 /// The HDMI output: a card, its CRTC driving the picked connector in the picked mode, and two
-/// dumb buffers flipped in turn.
+/// dumb buffers flipped in turn, each mapped once for its life.
 pub struct KmsOutput {
     card: Card,
     crtc: crtc::Handle,
-    buffers: Vec<(DumbBuffer, framebuffer::Handle)>,
+    buffers: Vec<(DumbBuffer, framebuffer::Handle, Mapping)>,
     back: usize,
     width: usize,
     height: usize,
@@ -406,22 +471,28 @@ impl KmsOutput {
             xs: Vec::new(),
         };
         for _ in 0..2 {
-            let mut db = out
+            let db = out
                 .card
                 .create_dumb_buffer((w.into(), h.into()), DrmFourcc::Xrgb8888, 32)
                 .context("creating a dumb buffer")?;
-            let made = out
-                .card
-                .map_dumb_buffer(&mut db)
-                .map(|mut m| m.fill(0))
+            // DRM_IOCTL_MODE_MAP_DUMB gives the offset to mmap; the kernel sized the buffer at
+            // least pitch x height (its pitch, our height).
+            let len = db.pitch() as usize * usize::from(h);
+            let made = drm_ffi::mode::dumbbuffer::map(out.card.as_fd(), db.handle().into(), 0, 0)
+                .and_then(|m| unsafe { Mapping::new(out.card.as_fd(), m.offset, len) })
+                .map(|mut map| {
+                    map.bytes().fill(0);
+                    map
+                })
                 .context("mapping a dumb buffer")
-                .and_then(|()| {
+                .and_then(|map| {
                     out.card
                         .add_framebuffer(&db, 24, 32)
+                        .map(|fb| (fb, map))
                         .context("adding a framebuffer")
                 });
             match made {
-                Ok(fb) => out.buffers.push((db, fb)),
+                Ok((fb, map)) => out.buffers.push((db, fb, map)),
                 Err(e) => {
                     let _ = out.card.destroy_dumb_buffer(db);
                     return Err(e);
@@ -442,34 +513,31 @@ impl KmsOutput {
         Ok(out)
     }
 
-    /// Draw `pic` into the back buffer, flip it in on the next vblank and wait for the flip.
-    /// `Ok(true)` = presented; `Ok(false)` = the picture was unreadable and nothing changed.
-    pub fn present(&mut self, pic: Picture<'_>) -> Result<bool> {
-        let (db, fb) = &mut self.buffers[self.back];
+    /// Draw `pic` into the back buffer (mapped since open), flip it in on the next vblank and
+    /// wait for the flip. `Ok(Some(draw))` = presented, the copy into the buffer took `draw`;
+    /// `Ok(None)` = the picture was unreadable and nothing changed.
+    pub fn present(&mut self, pic: Picture<'_>) -> Result<Option<Duration>> {
+        let (db, fb, map) = &mut self.buffers[self.back];
         let pitch = db.pitch() as usize;
-        {
-            let mut map = self
-                .card
-                .map_dumb_buffer(db)
-                .context("mapping the back buffer")?;
-            if !draw_with(
-                pic,
-                &mut map[..],
-                self.width,
-                self.height,
-                pitch,
-                &mut self.xs,
-            ) {
-                return Ok(false);
-            }
+        let started = Instant::now();
+        if !draw_with(
+            pic,
+            map.bytes(),
+            self.width,
+            self.height,
+            pitch,
+            &mut self.xs,
+        ) {
+            return Ok(None);
         }
+        let drawn = started.elapsed();
         let fb = *fb;
         self.card
             .page_flip(self.crtc, fb, PageFlipFlags::EVENT, None)
             .context("queueing a page flip")?;
         self.wait_flip()?;
         self.back ^= 1;
-        Ok(true)
+        Ok(Some(drawn))
     }
 
     fn wait_flip(&self) -> Result<()> {
@@ -518,7 +586,8 @@ impl Drop for KmsOutput {
         if self.mode_set {
             let _ = self.card.set_crtc(self.crtc, None, (0, 0), &[], None);
         }
-        for (db, fb) in self.buffers.drain(..) {
+        for (db, fb, map) in self.buffers.drain(..) {
+            drop(map);
             let _ = self.card.destroy_framebuffer(fb);
             let _ = self.card.destroy_dumb_buffer(db);
         }

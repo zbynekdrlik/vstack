@@ -195,6 +195,7 @@ mod tests {
                 video_dropped_ps: 0.0,
                 audio_frames_ps: 50.0,
                 audio_underruns_ps: 0.0,
+                ..Default::default()
             },
             av_offset_ms: 3.0,
             sound_delay_ms: Some(80.0),
@@ -210,6 +211,7 @@ mod tests {
                     video_dropped_ps: 0.0,
                     audio_frames_ps: 50.0,
                     audio_underruns_ps: 0.0,
+                    ..Default::default()
                 },
                 av_offset_ms: 3.0,
             }),

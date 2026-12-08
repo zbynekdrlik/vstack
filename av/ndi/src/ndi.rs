@@ -1285,7 +1285,6 @@ pub use held::HeldVideo;
 use held::RecvInstance;
 
 /// What [`NdiReceiver::capture_held`] got: the video still in the SDK's buffer.
-#[derive(Debug)]
 pub enum Held {
     Video(HeldVideo),
     Audio(ReceivedAudio),

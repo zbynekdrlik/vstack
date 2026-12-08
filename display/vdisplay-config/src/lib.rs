@@ -348,6 +348,10 @@ pub struct Totals {
     pub audio_overruns: u64,
     pub audio_reopen_drops: u64,
     pub av_corrections: u64,
+    /// The process's minor page faults since it started (getrusage `ru_minflt`, vstack#51): the
+    /// kernel work behind mapping memory, which a cambox's USB capture shares the CPUs with.
+    #[serde(default)]
+    pub minor_faults: u64,
 }
 
 /// Per-second rates between two readings.
@@ -358,6 +362,16 @@ pub struct Rates {
     pub video_dropped_ps: f64,
     pub audio_frames_ps: f64,
     pub audio_underruns_ps: f64,
+    /// The process's minor page faults per second (vstack#51).
+    #[serde(default)]
+    pub minor_faults_ps: f64,
+    /// The copy of a frame into the output's back buffer (µs): the median and the 99th
+    /// percentile of the frames drawn in the period; `None` when none was drawn, and in the
+    /// health window (its rates are totals' differences).
+    #[serde(default)]
+    pub draw_median_us: Option<f64>,
+    #[serde(default)]
+    pub draw_p99_us: Option<f64>,
 }
 
 impl Rates {
@@ -373,6 +387,9 @@ impl Rates {
             video_dropped_ps: r(before.video_dropped, now.video_dropped),
             audio_frames_ps: r(before.audio_frames, now.audio_frames),
             audio_underruns_ps: r(before.audio_underruns, now.audio_underruns),
+            minor_faults_ps: r(before.minor_faults, now.minor_faults),
+            draw_median_us: None,
+            draw_p99_us: None,
         }
     }
 }

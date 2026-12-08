@@ -176,6 +176,36 @@ async fn the_rates_follow_the_counters() {
     task.abort();
 }
 
+/// vstack#51: each period carries the draws noted in it (median, p99) and the process's page
+/// faults per second; a period without a draw reads none.
+#[tokio::test(start_paused = true)]
+async fn the_rates_carry_the_draws_and_the_page_faults() {
+    let counters = Arc::new(Counters::default());
+    let rates = Arc::new(Mutex::new(Rates::default()));
+    let window = Arc::new(Mutex::new(None));
+    let task = tokio::spawn(run_rates(counters.clone(), rates.clone(), window.clone()));
+    tokio::task::yield_now().await;
+    for us in [900, 1100, 1000] {
+        counters.note_draw(Duration::from_micros(us));
+    }
+    // fresh pages touched in the period: the fault rate cannot read 0
+    let touched: Vec<u8> = vec![1; 64 * 4096];
+    std::hint::black_box(&touched);
+    tokio::time::advance(STATUS_PERIOD).await;
+    tokio::task::yield_now().await;
+    let r = *rates.lock().unwrap();
+    assert_eq!(
+        (r.draw_median_us, r.draw_p99_us),
+        (Some(1000.0), Some(1100.0))
+    );
+    assert!(r.minor_faults_ps > 0.0, "{r:?}");
+    tokio::time::advance(STATUS_PERIOD).await;
+    tokio::task::yield_now().await;
+    let r = *rates.lock().unwrap();
+    assert_eq!((r.draw_median_us, r.draw_p99_us), (None, None));
+    task.abort();
+}
+
 #[tokio::test]
 async fn the_websocket_sends_the_status() {
     use futures_util::StreamExt;
@@ -692,6 +722,7 @@ async fn the_status_carries_the_run_and_the_services_own_verdict() {
         video_dropped_ps: 0.0,
         audio_frames_ps: 50.0,
         audio_underruns_ps: 0.0,
+        ..Default::default()
     };
     *s.window.lock().unwrap() = Some(crate::config::HealthWindow {
         secs: 5.0,

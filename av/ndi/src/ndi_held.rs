@@ -126,18 +126,6 @@ impl HeldVideo {
     }
 }
 
-impl std::fmt::Debug for HeldVideo {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HeldVideo")
-            .field("width", &self.width())
-            .field("height", &self.height())
-            .field("fourcc", &self.fourcc())
-            .field("stride", &self.stride())
-            .field("len", &self.len)
-            .finish()
-    }
-}
-
 impl Drop for HeldVideo {
     fn drop(&mut self) {
         unsafe { (self.recv.lib.recv_free_video_v2)(self.recv.ptr, &self.frame) };
