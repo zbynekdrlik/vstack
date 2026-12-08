@@ -1,0 +1,3 @@
+# Autopilot log
+
+- vstack#58 (jumbo datagrams on a probed path, camera-box#1543): 5204f3e bump 0.1.35; 0ee5c1a feature; 059c351 review fixes; 8a14e5e no-feature clippy; 28e19eb mutant kills; eed9076 loopback spacing. Tests: jumbo_wire_tests, jxs_send::jumbo::tests, the socket jumbo tests, recv-ffi a_permitted_link_probes_runs_8972_and_the_receiver_needs_no_setting. Decisions: two sizes only; the sender env is a permission; DF probe answered over the report channel; the receiver reads each datagram's grid from its offset; FEC kept one parity per 12 datagrams of a slice (measured +13..60 % wire per frame). PR dev->main "JPEG XS jumbo datagrams on a probed path".
