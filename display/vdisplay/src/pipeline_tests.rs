@@ -859,3 +859,21 @@ fn a_drop_and_a_shorter_wait_are_opposite_sides() {
     }
     assert_eq!(c.av_corrections.load(Ordering::Relaxed), 0);
 }
+
+/// vstack#51: a copied frame is drawn as what it carries (the trait the delay line and the
+/// screen read every frame through).
+#[test]
+fn a_copied_frame_is_drawn_as_it_is() {
+    let f = ReceivedFrame {
+        width: 3,
+        height: 2,
+        fourcc: u32::from_le_bytes(*b"BGRX"),
+        stride: 16,
+        data: vec![9; 32],
+        timecode_100ns: 0,
+    };
+    assert_eq!(VideoFrame::fourcc(&f), u32::from_le_bytes(*b"BGRX"));
+    let p = f.picture();
+    assert_eq!((p.width, p.height, p.stride), (3, 2, 16));
+    assert_eq!(p.data, &[9; 32][..]);
+}

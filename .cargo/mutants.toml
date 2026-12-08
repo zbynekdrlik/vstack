@@ -44,6 +44,9 @@ exclude_re = [
   # vstack#51 equivalents, pinned to line:col. cea_mode: PHSYNC (1) and PVSYNC (4) share no bit,
   # so `|` and `^` give the same 5.
   '^display/vdisplay/src/kms\.rs:117:46: replace \| with \^ in cea_mode$',
+  # Mapping's Drop: munmap of the range mmap gave never fails; `==` only logs a warning on the
+  # success, the range is unmapped either way (a_mapping_is_unmapped_when_dropped).
+  '^display/vdisplay/src/kms\.rs:326:72: replace != with == in <impl Drop for Mapping>::drop$',
   # Processor::process: at peak == ceiling the target ceiling / peak is 1.0 either way; at
   # target == env the attack sets env = target and the release step lands on it (next == env).
   '^display/vdisplay/src/limiter\.rs:60:34: replace > with >= in Processor::process$',
