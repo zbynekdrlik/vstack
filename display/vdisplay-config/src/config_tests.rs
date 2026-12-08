@@ -205,6 +205,7 @@ fn rates_are_per_second_over_the_window() {
         audio_overruns: 0,
         audio_reopen_drops: 0,
         av_corrections: 0,
+        minor_faults: 1_000,
     };
     let now = Totals {
         video_received: 200,
@@ -216,6 +217,7 @@ fn rates_are_per_second_over_the_window() {
         audio_overruns: 0,
         audio_reopen_drops: 0,
         av_corrections: 0,
+        minor_faults: 5_000,
     };
     let r = Rates::between(before, now, 2.0);
     assert_eq!(
@@ -226,6 +228,9 @@ fn rates_are_per_second_over_the_window() {
             video_dropped_ps: 1.0,
             audio_frames_ps: 47.0,
             audio_underruns_ps: 1.0,
+            minor_faults_ps: 2_000.0,
+            draw_median_us: None,
+            draw_p99_us: None,
         }
     );
     assert_eq!(Rates::between(before, now, 0.0), Rates::default());

@@ -13,7 +13,7 @@ fn frame(tag: u8) -> ReceivedFrame {
 
 #[test]
 fn the_newest_frame_wins_and_a_replaced_one_is_counted() {
-    let s = Shared::default();
+    let s = Shared::<ReceivedFrame>::default();
     let c = Counters::default();
     let t = Instant::now();
     let dropped = || c.video_dropped.load(Ordering::Relaxed);
@@ -30,7 +30,7 @@ fn the_newest_frame_wins_and_a_replaced_one_is_counted() {
 
 #[test]
 fn take_wakes_when_a_frame_is_offered() {
-    let s = Arc::new(Shared::default());
+    let s = Arc::new(Shared::<ReceivedFrame>::default());
     let s2 = s.clone();
     let offer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(20));
@@ -45,7 +45,7 @@ fn take_wakes_when_a_frame_is_offered() {
 
 #[test]
 fn a_held_picture_waits_for_its_due_time_and_keeps_its_order() {
-    let s = Shared::default();
+    let s = Shared::<ReceivedFrame>::default();
     let c = Counters::default();
     assert!(s.set_hold(Duration::from_millis(60)));
     assert!(!s.set_hold(Duration::from_millis(60)), "no change");
@@ -80,7 +80,7 @@ fn the_wait_moves_one_step_per_frame_shown() {
     assert_eq!(slew(95_000, 0), 95_000 - HOLD_STEP_US);
     assert_eq!(slew(2_000, 0), 0);
     assert_eq!(slew(7, 7), 7);
-    let s = Shared::default();
+    let s = Shared::<ReceivedFrame>::default();
     let c = Counters::default();
     s.set_hold(Duration::from_millis(10));
     let t = Instant::now() - Duration::from_secs(1); // every frame due at once
@@ -105,7 +105,7 @@ fn the_wait_moves_one_step_per_frame_shown() {
 
 #[test]
 fn the_hold_and_the_frames_held_are_bounded() {
-    let s = Shared::default();
+    let s = Shared::<ReceivedFrame>::default();
     let c = Counters::default();
     s.set_hold(Duration::from_secs(5));
     assert_eq!(
@@ -123,7 +123,7 @@ fn the_hold_and_the_frames_held_are_bounded() {
 
 #[test]
 fn the_bytes_held_are_bounded_and_the_newest_frame_stays() {
-    let s = Shared::default();
+    let s = Shared::<ReceivedFrame>::default();
     let c = Counters::default();
     s.hold_us.store(300_000, Ordering::Relaxed);
     let sized = |tag: u8, len: usize| ReceivedFrame {
@@ -164,7 +164,7 @@ fn thread_cpu() -> Duration {
 
 #[test]
 fn waiting_for_a_held_frame_sleeps_until_it_is_due() {
-    let s = Shared::default();
+    let s = Shared::<ReceivedFrame>::default();
     let c = Counters::default();
     s.hold_us.store(150_000, Ordering::Relaxed);
     let t = Instant::now();
@@ -181,7 +181,7 @@ fn waiting_for_a_held_frame_sleeps_until_it_is_due() {
 
 #[test]
 fn the_video_delay_starts_at_the_first_frame_then_smooths() {
-    let s = Shared::default();
+    let s = Shared::<ReceivedFrame>::default();
     s.note_delay(Duration::from_millis(30));
     assert_eq!(s.video_delay_us.load(Ordering::Relaxed), 30_000);
     s.note_delay(Duration::from_millis(40));
@@ -257,7 +257,7 @@ fn silence_is_longer_than_the_limit() {
 
 #[test]
 fn a_presented_frame_counts_and_feeds_the_delay() {
-    let s = Shared::default();
+    let s = Shared::<ReceivedFrame>::default();
     let c = Counters::default();
     let t = Instant::now();
     s.presented(t, t, t + Duration::from_millis(33), &c);
@@ -266,8 +266,8 @@ fn a_presented_frame_counts_and_feeds_the_delay() {
 }
 
 /// A picture whose own path takes `path_us` (or none shown: NO_DELAY), not held.
-fn pic(path_us: i64) -> Shared {
-    let s = Shared::default();
+fn pic(path_us: i64) -> Shared<ReceivedFrame> {
+    let s = Shared::<ReceivedFrame>::default();
     s.video_delay_us.store(path_us, Ordering::Relaxed);
     s
 }
@@ -387,7 +387,7 @@ fn a_new_rate_builds_a_new_processor() {
 fn without_a_presented_picture_the_sound_is_never_cut() {
     // No frame reached the screen yet (no HDMI sink, KMS still retrying): nothing is measured,
     // so the sound must play as it comes, never trimmed to a zero picture delay.
-    let shared = Shared::default();
+    let shared = Shared::<ReceivedFrame>::default();
     let t = Instant::now();
     let mut path = AudioPath::new(AudioSettings::default(), t);
     let q = stereo_queue();
@@ -401,7 +401,7 @@ fn without_a_presented_picture_the_sound_is_never_cut() {
 
 #[test]
 fn a_lost_picture_forgets_its_delay() {
-    let s = Shared::default();
+    let s = Shared::<ReceivedFrame>::default();
     s.note_delay(Duration::from_millis(30));
     s.picture_lost(&Counters::default());
     assert_eq!(s.video_delay_us.load(Ordering::Relaxed), NO_DELAY);
@@ -670,7 +670,7 @@ fn on_cam1_the_picture_waits_and_they_play_together() {
 
 #[test]
 fn a_held_picture_reports_its_whole_delay_and_a_lost_one_none() {
-    let s = Shared::default();
+    let s = Shared::<ReceivedFrame>::default();
     let c = Counters::default();
     let t = Instant::now();
     // arrived at t, due 40 ms later (its wait), flipped 15 ms after that
@@ -858,4 +858,45 @@ fn a_drop_and_a_shorter_wait_are_opposite_sides() {
         }
     }
     assert_eq!(c.av_corrections.load(Ordering::Relaxed), 0);
+}
+
+/// vstack#51: a copied frame is drawn as what it carries (the trait the delay line and the
+/// screen read every frame through).
+#[test]
+fn a_copied_frame_is_drawn_as_it_is() {
+    let f = ReceivedFrame {
+        width: 3,
+        height: 2,
+        fourcc: u32::from_le_bytes(*b"BGRX"),
+        stride: 16,
+        data: vec![9; 32],
+        timecode_100ns: 0,
+    };
+    assert_eq!(VideoFrame::fourcc(&f), u32::from_le_bytes(*b"BGRX"));
+    let p = f.picture();
+    assert_eq!((p.width, p.height, p.stride), (3, 2, 16));
+    assert_eq!(p.data, &[9; 32][..]);
+}
+
+/// vstack#51: a source that goes lets its held frames go (each lent SDK frame keeps its receiver
+/// connected); the delay line works on after.
+#[test]
+fn clear_lets_every_held_frame_go() {
+    let s = Shared::<ReceivedFrame>::default();
+    let c = Counters::default();
+    s.set_hold(Duration::from_millis(100));
+    s.hold_us.store(100_000, Ordering::Relaxed);
+    let t = Instant::now();
+    s.offer(frame(1), t, &c);
+    s.offer(frame(2), t, &c);
+    s.clear();
+    // with no wait left a held frame would be due at once: none is
+    s.reset_hold(&c);
+    assert!(s.take(Duration::from_millis(1), &c).is_none());
+    s.offer(frame(3), Instant::now(), &c);
+    let (f, _, _) = s
+        .take(Duration::from_millis(50), &c)
+        .expect("a frame after clear");
+    assert_eq!(f.data[0], 3);
+    assert_eq!(c.totals().video_dropped, 0, "cleared frames are not drops");
 }

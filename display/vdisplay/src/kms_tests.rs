@@ -354,3 +354,107 @@ fn only_card_nodes_are_taken_in_number_order() {
         ["/dev/dri/card0", "/dev/dri/card1", "/dev/dri/card10"]
     );
 }
+
+/// A memfd of `len` bytes: shared memory standing in for a dumb buffer (no DRM card here).
+fn memfd(len: usize) -> std::fs::File {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::memfd_create(c"vdisplay-test".as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+    let f = unsafe { std::fs::File::from_raw_fd(fd) };
+    f.set_len(len as u64).unwrap();
+    f
+}
+
+fn mapped(addr: usize) -> bool {
+    std::fs::read_to_string("/proc/self/maps")
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.split(' ').next()?.split_once('-'))
+        .any(|(a, b)| {
+            let (a, b) = (
+                usize::from_str_radix(a, 16).unwrap(),
+                usize::from_str_radix(b, 16).unwrap(),
+            );
+            (a..b).contains(&addr)
+        })
+}
+
+/// vstack#51: the mapping is the file's memory, both ways, at the offset asked for.
+#[test]
+fn a_mapping_is_the_files_memory_at_its_offset() {
+    use std::os::unix::fs::FileExt;
+    let f = memfd(3 * 4096);
+    let mut m = unsafe { Mapping::new(f.as_fd(), 4096, 2 * 4096) }.unwrap();
+    assert_eq!(m.bytes().len(), 2 * 4096);
+    m.bytes()[0] = 0xAB;
+    m.bytes()[2 * 4096 - 1] = 0xCD;
+    let mut b = [0u8; 1];
+    f.read_exact_at(&mut b, 4096).unwrap();
+    assert_eq!(b, [0xAB]);
+    f.read_exact_at(&mut b, 3 * 4096 - 1).unwrap();
+    assert_eq!(b, [0xCD]);
+    f.write_all_at(&[0x11], 4097).unwrap();
+    assert_eq!(m.bytes()[1], 0x11);
+}
+
+#[test]
+fn a_mapping_is_unmapped_when_dropped() {
+    let f = memfd(4096);
+    let mut m = unsafe { Mapping::new(f.as_fd(), 0, 4096) }.unwrap();
+    let addr = m.bytes().as_ptr() as usize;
+    assert!(mapped(addr));
+    drop(m);
+    assert!(!mapped(addr), "unmapped on drop");
+}
+
+#[test]
+fn an_empty_or_failed_mapping_is_an_error() {
+    let f = memfd(4096);
+    assert!(unsafe { Mapping::new(f.as_fd(), 0, 0) }.is_err());
+    // an offset that is not page aligned: mmap refuses it
+    assert!(unsafe { Mapping::new(f.as_fd(), 1, 4096) }.is_err());
+    assert!(unsafe { Mapping::new(f.as_fd(), u64::MAX, 4096) }.is_err());
+}
+
+/// vstack#51, the point of mapping once: drawing frame after frame into a held mapping takes no
+/// page faults after the first touch, where a map + unmap per frame faulted on every page.
+#[test]
+fn drawing_into_a_held_mapping_takes_no_faults() {
+    // this thread's faults: other test threads (a plain `cargo test`) cannot disturb the count
+    use crate::counters::thread_minor_faults as minor_faults;
+    const W: usize = 1920;
+    const H: usize = 1080;
+    let len = W * 4 * H;
+    let f = memfd(len);
+    let src = vec![7u8; len];
+    let pic = Picture {
+        data: &src,
+        width: W,
+        height: H,
+        stride: W * 4,
+    };
+    let mut xs = Vec::new();
+    let mut held = unsafe { Mapping::new(f.as_fd(), 0, len) }.unwrap();
+    assert!(draw_with(pic, held.bytes(), W, H, W * 4, &mut xs));
+    let before = minor_faults();
+    for _ in 0..10 {
+        assert!(draw_with(pic, held.bytes(), W, H, W * 4, &mut xs));
+    }
+    let held_faults = minor_faults() - before;
+    drop(held);
+    let before = minor_faults();
+    for _ in 0..10 {
+        let mut m = unsafe { Mapping::new(f.as_fd(), 0, len) }.unwrap();
+        assert!(draw_with(pic, m.bytes(), W, H, W * 4, &mut xs));
+    }
+    let per_frame_faults = minor_faults() - before;
+    // 10 frames of 2025 pages each, mapped per frame (fault-around may map a few at once)
+    assert!(
+        per_frame_faults >= 10 * 100,
+        "per-frame map: {per_frame_faults}"
+    );
+    assert!(
+        held_faults < 10,
+        "held map: {held_faults} faults in 10 frames"
+    );
+}

@@ -161,3 +161,15 @@ test("the sound and picture choice is saved, lowest latency by default", async (
   await expect(page.getByText("Picture waits ms")).toBeVisible();
   expect(consoleLines).toEqual([]);
 });
+
+test("the output's cost is on the page: page faults per second and the draw time", async ({ page }) => {
+  // vstack#51: the A/B beside camera-box's capture reads these (no HDMI output here: no draw)
+  await open(page);
+  const figure = (label: string) =>
+    page.locator(".figure", { has: page.getByText(label, { exact: true }) }).locator("b");
+  // the process faults while it runs: once a rate period has passed the rate is above 0
+  await expect(figure("Page faults / s")).toHaveText(/^(0\.\d*[1-9]\d*|[1-9]\d*(\.\d+)?)$/);
+  await expect(figure("Draw µs (median)")).toHaveText("-");
+  await expect(figure("Draw µs (p99)")).toHaveText("-");
+  expect(consoleLines).toEqual([]);
+});

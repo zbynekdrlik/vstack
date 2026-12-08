@@ -26,7 +26,8 @@ anyhow = "1"
 # The sound output on ALSA: the crate and version dstack's dlisten uses (house consistency).
 cpal = { version = "=0.18.2", default-features = false }
 drm = "0.15.0"
-# The raw mode struct, for a CEA mode the sink does not list (drm 0.15 builds on drm-ffi 0.9).
+# The raw mode struct, for a CEA mode the sink does not list, and MAP_DUMB, for the dumb buffers
+# mapped once (vstack#51) (drm 0.15 builds on drm-ffi 0.9).
 drm-ffi = "0.9.1"
 libc = "0.2"
 av-ndi = { path = "../../av/ndi" }

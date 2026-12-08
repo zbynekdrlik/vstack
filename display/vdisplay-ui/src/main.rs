@@ -250,6 +250,9 @@ fn App() -> impl IntoView {
                 {figure("Picture delay ms", |s| s.picture_delay_ms.map(rate).unwrap_or_else(|| "-".into()))}
                 {figure("Picture waits ms", |s| rate(s.picture_hold_ms))}
                 {figure("Limiter dB", |s| rate(s.limiter_reduction_db))}
+                {figure("Page faults / s", |s| rate(s.rates.minor_faults_ps))}
+                {figure("Draw µs (median)", |s| s.rates.draw_median_us.map(rate).unwrap_or_else(|| "-".into()))}
+                {figure("Draw µs (p99)", |s| s.rates.draw_p99_us.map(rate).unwrap_or_else(|| "-".into()))}
             </div>
         </section>
         <section>

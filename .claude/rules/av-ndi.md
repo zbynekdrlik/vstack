@@ -2,6 +2,7 @@
 paths:
   - "av/ndi/src/ndi.rs"
   - "av/ndi/src/ndi_gate_tests.rs"
+  - "av/ndi/src/ndi_held.rs"
 ---
 
 # av-ndi (the NDI SDK over dlopen)
@@ -10,3 +11,4 @@ paths:
 - **Every frame `recv_capture_v3` returns must be freed**, an empty or unreadable one too (`recv_free_video_v2` / `recv_free_audio_v3`). Copy out what you need before the free.
 - **Audio only reaches a receiver that passes an audio frame pointer** (vstack#49). `capture` passes one and returns `Received::{Video, Audio}`; `capture_frame` passes null, so the SDK hands it no audio frames. Audio arrives as planar float `FLTp` with `channel_stride_in_bytes` between planes; `capture` interleaves it. A frame's sizes come from the SDK header: check every one (positive width and sample rate, `MAX_VIDEO_*`, the `MAX_AUDIO_*` limits incl. the plane stride's padding: the stride decides where the next read starts) before any `from_raw_parts`, and rate-limit a per-frame WARN (first five, then every hundredth). A limit test holds one dimension at its maximum and the others small: a whole 8K frame is 141 MB.
 - `ndi_gate_tests.rs` drives the real code over a stand-in function table (`fake_lib`). A new SDK function needs a `fake_*` stand-in that records a `Call`.
+- **`capture_held` lends the SDK's video buffer** (vstack#51, `ndi_held.rs`): `HeldVideo` frees it (`recv_free_video_v2`) on drop, on any thread (the NDI docs sanction both). The SDK instance is `Arc<RecvInstance>`, shared by the receiver and every lent frame, so `recv_destroy` runs after the last one: a frame outliving a reconnect is sound, but it keeps the OLD receiver connected, so a consumer drops lent frames once drawn and clears them when the source goes. `capture` / `capture_frame` copy through the same header checks (`readable_len`).

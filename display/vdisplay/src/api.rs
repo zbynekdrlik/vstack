@@ -457,6 +457,8 @@ pub async fn run_rates(
     tick.tick().await;
     let start = Instant::now();
     let mut before = (start, counters.totals());
+    // draws before the start reading belong to no period
+    counters.take_draws();
     let mut ring = crate::config::WindowRing::default();
     let av = || counters.av_offset_us.load(Ordering::Relaxed);
     ring.push(0.0, before.1, av(), counters.source().as_deref());
@@ -472,11 +474,13 @@ pub async fn run_rates(
             av(),
             source.as_deref(),
         );
-        let r = Rates::between(
+        let mut r = Rates::between(
             before.1,
             now.1,
             now.0.duration_since(before.0).as_secs_f64(),
         );
+        // the draws of this period (vstack#51: what the A/V cost reads beside the faults)
+        (r.draw_median_us, r.draw_p99_us) = counters.take_draws().unzip();
         // both under the rates lock (taken first, as status() does): a status never pairs one
         // reading's rates with the next one's window
         let mut rates = rates.lock().unwrap_or_else(|e| e.into_inner());

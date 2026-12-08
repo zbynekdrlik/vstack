@@ -1279,6 +1279,17 @@ pub struct ReceivedAudio {
     pub interleaved_f32: Vec<f32>,
 }
 
+#[path = "ndi_held.rs"]
+mod held;
+pub use held::HeldVideo;
+use held::RecvInstance;
+
+/// What [`NdiReceiver::capture_held`] got: the video still in the SDK's buffer.
+pub enum Held {
+    Video(HeldVideo),
+    Audio(ReceivedAudio),
+}
+
 /// What [`NdiReceiver::capture`] got.
 #[derive(Debug, PartialEq)]
 pub enum Received {
@@ -1289,15 +1300,14 @@ pub enum Received {
 /// NDI receiver wrapper - receives video (and, through [`NdiReceiver::capture`], audio) from an
 /// NDI source
 pub struct NdiReceiver {
-    lib: Arc<NdiLib>,
-    receiver: *mut c_void,
+    /// The SDK instance, shared with every [`HeldVideo`] it lent out (destroyed after the last).
+    recv: Arc<RecvInstance>,
     source_name: String,
     /// Audio frames [`Self::capture`] could not read, for the rate-limited WARN.
     audio_dropped: u64,
 }
 
-// SAFETY: NdiReceiver uses thread-safe NDI operations
-unsafe impl Send for NdiReceiver {}
+// Send + Sync come from its parts: the instance is `Arc<RecvInstance>` (ndi_held.rs).
 
 impl NdiReceiver {
     /// Find and connect to an NDI source by name (the first discovered name CONTAINING
@@ -1439,8 +1449,7 @@ impl NdiReceiver {
         tracing::info!("NDI receiver connected to source");
 
         Ok(Self {
-            lib,
-            receiver,
+            recv: Arc::new(RecvInstance { lib, ptr: receiver }),
             source_name: found_name,
             audio_dropped: 0,
         })
@@ -1457,7 +1466,7 @@ impl NdiReceiver {
             timecode: 0,
             p_data: c.as_ptr(),
         };
-        unsafe { (self.lib.recv_send_metadata)(self.receiver, &frame) };
+        unsafe { (self.recv.lib.recv_send_metadata)(self.recv.ptr, &frame) };
         Ok(())
     }
 
@@ -1465,8 +1474,8 @@ impl NdiReceiver {
         let mut video_frame: NDIlib_video_frame_v2_recv_t = unsafe { std::mem::zeroed() };
 
         let frame_type = unsafe {
-            (self.lib.recv_capture_v3)(
-                self.receiver,
+            (self.recv.lib.recv_capture_v3)(
+                self.recv.ptr,
                 &mut video_frame,
                 ptr::null_mut(), // no audio
                 ptr::null_mut(), // no metadata
@@ -1489,7 +1498,7 @@ impl NdiReceiver {
         if frame_type != NDILIB_FRAME_TYPE_VIDEO {
             return Ok(None);
         }
-        Ok(self.take_video(&video_frame))
+        Ok(HeldVideo::hold(&self.recv, video_frame).map(|h| h.to_frame()))
     }
 
     /// Capture the next video OR audio frame (blocking with timeout, vstack#49). `None` when
@@ -1498,12 +1507,23 @@ impl NdiReceiver {
     /// call again. Both kinds are copied out and freed inside the call. A video-only consumer
     /// keeps [`Self::capture_frame`]: it asks the SDK for no audio at all.
     pub fn capture(&mut self, timeout_ms: u32) -> Result<Option<Received>> {
+        Ok(self.capture_held(timeout_ms)?.map(|h| match h {
+            Held::Video(v) => Received::Video(v.to_frame()),
+            Held::Audio(a) => Received::Audio(a),
+        }))
+    }
+
+    /// [`Self::capture`] without the video copy (vstack#51): the frame stays in the SDK's buffer
+    /// and is freed when the [`HeldVideo`] drops, on any thread, the receiver dropped or not. An
+    /// unreadable one is freed inside the call, as in [`Self::capture`]. A consumer that holds
+    /// frames holds the SDK's buffers: drop each once drawn.
+    pub fn capture_held(&mut self, timeout_ms: u32) -> Result<Option<Held>> {
         let mut video_frame: NDIlib_video_frame_v2_recv_t = unsafe { std::mem::zeroed() };
         let mut audio_frame: NDIlib_audio_frame_v3_t = unsafe { std::mem::zeroed() };
 
         let frame_type = unsafe {
-            (self.lib.recv_capture_v3)(
-                self.receiver,
+            (self.recv.lib.recv_capture_v3)(
+                self.recv.ptr,
                 &mut video_frame,
                 &mut audio_frame,
                 ptr::null_mut(), // no metadata
@@ -1512,14 +1532,14 @@ impl NdiReceiver {
         };
 
         Ok(match frame_type {
-            NDILIB_FRAME_TYPE_VIDEO => self.take_video(&video_frame).map(Received::Video),
+            NDILIB_FRAME_TYPE_VIDEO => HeldVideo::hold(&self.recv, video_frame).map(Held::Video),
             NDILIB_FRAME_TYPE_AUDIO => {
                 let audio = interleave_fltp(&audio_frame);
                 if audio.is_none() {
                     self.note_audio_dropped(&audio_frame);
                 }
-                unsafe { (self.lib.recv_free_audio_v3)(self.receiver, &audio_frame) };
-                audio.map(Received::Audio)
+                unsafe { (self.recv.lib.recv_free_audio_v3)(self.recv.ptr, &audio_frame) };
+                audio.map(Held::Audio)
             }
             _ => None,
         })
@@ -1540,43 +1560,6 @@ impl NdiReceiver {
                 "NDI audio frame dropped: not readable planar float"
             );
         }
-    }
-
-    /// Copy a captured video frame out of the SDK's buffer and free it. `None` (the frame still
-    /// freed) when it carries no data, a width, stride or height that is not positive, a row of
-    /// pixels wider than the stride ([`bytes_per_pixel`]: a consumer indexes by the width), or a stride
-    /// or height past the 8K limits ([`MAX_VIDEO_STRIDE`], [`MAX_VIDEO_HEIGHT`]): a corrupt
-    /// header must never send the copy past the SDK's buffer.
-    fn take_video(&self, video_frame: &NDIlib_video_frame_v2_recv_t) -> Option<ReceivedFrame> {
-        // Copy frame data (receiver may reuse buffer). A negative stride or height reads nothing.
-        let data_size = usize::try_from(video_frame.line_stride_in_bytes)
-            .ok()
-            .zip(usize::try_from(video_frame.yres).ok())
-            .filter(|&(stride, rows)| stride <= MAX_VIDEO_STRIDE && rows <= MAX_VIDEO_HEIGHT)
-            .map_or(0, |(stride, rows)| stride * rows);
-        let row_fits = usize::try_from(video_frame.xres)
-            .ok()
-            .zip(bytes_per_pixel(video_frame.fourcc))
-            .zip(usize::try_from(video_frame.line_stride_in_bytes).ok())
-            .is_some_and(|((w, bpp), stride)| w > 0 && w * bpp <= stride);
-        let readable = !video_frame.p_data.is_null() && data_size > 0 && row_fits;
-        let frame = readable.then(|| ReceivedFrame {
-            width: video_frame.xres as u32,
-            height: video_frame.yres as u32,
-            fourcc: video_frame.fourcc,
-            stride: video_frame.line_stride_in_bytes as u32,
-            data: unsafe { std::slice::from_raw_parts(video_frame.p_data, data_size).to_vec() },
-            // Per-node EMIT time stamped by the source (100ns since epoch). Read
-            // BEFORE recv_free_video_v2 frees the frame below.
-            timecode_100ns: video_frame.timecode,
-        });
-
-        // Free the NDI frame, an empty one too
-        unsafe {
-            (self.lib.recv_free_video_v2)(self.receiver, video_frame);
-        }
-
-        frame
     }
 
     /// The exact name of the NDI source this receiver connected to.
@@ -1645,16 +1628,6 @@ impl NdiFinder {
 impl Drop for NdiFinder {
     fn drop(&mut self) {
         unsafe { (self.lib.find_destroy)(self.finder) };
-    }
-}
-
-impl Drop for NdiReceiver {
-    fn drop(&mut self) {
-        if !self.receiver.is_null() {
-            unsafe {
-                (self.lib.recv_destroy)(self.receiver);
-            }
-        }
     }
 }
 

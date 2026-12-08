@@ -2,7 +2,64 @@
 //! atomics the threads bump; the status reports them and their rate over the last window.
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::Duration;
 pub use vdisplay_config::{Rates, Totals};
+
+/// The most draw times kept per rate period (a second holds 60 at 60 fps): later ones in the
+/// same period are not counted.
+pub const DRAW_SAMPLES: usize = 256;
+
+/// The draw times (µs) since the last read: a fixed array, no allocation per frame (vstack#51).
+#[derive(Debug)]
+pub struct DrawSamples {
+    us: [u32; DRAW_SAMPLES],
+    n: usize,
+}
+
+impl Default for DrawSamples {
+    fn default() -> Self {
+        Self {
+            us: [0; DRAW_SAMPLES],
+            n: 0,
+        }
+    }
+}
+
+impl DrawSamples {
+    pub fn push(&mut self, us: u32) {
+        if let Some(slot) = self.us.get_mut(self.n) {
+            *slot = us;
+            self.n += 1;
+        }
+    }
+
+    /// The median (the upper one of an even count) and the 99th percentile (nearest rank) of
+    /// the draws since the last take, which are then forgotten; `None` with none.
+    pub fn take(&mut self) -> Option<(f64, f64)> {
+        let n = std::mem::take(&mut self.n);
+        let s = self.us.get_mut(..n).filter(|s| !s.is_empty())?;
+        s.sort_unstable();
+        Some((s[n / 2] as f64, s[(n * 99).div_ceil(100) - 1] as f64))
+    }
+}
+
+/// This process's minor page faults since it started (getrusage `ru_minflt`); 0 if unreadable.
+pub fn minor_faults() -> u64 {
+    minflt(libc::RUSAGE_SELF)
+}
+
+/// The calling thread's minor page faults (a measurement other threads cannot disturb).
+pub fn thread_minor_faults() -> u64 {
+    minflt(libc::RUSAGE_THREAD)
+}
+
+fn minflt(who: libc::c_int) -> u64 {
+    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrusage(who, &mut u) } != 0 {
+        return 0;
+    }
+    u.ru_minflt as u64
+}
 
 #[derive(Debug, Default)]
 pub struct Counters {
@@ -38,6 +95,8 @@ pub struct Counters {
     pub console_error: std::sync::Mutex<Option<String>>,
     /// The NDI source connected now (`None` while not connected).
     pub ndi_source_name: std::sync::Mutex<Option<String>>,
+    /// The copies into the output's back buffer since the last rate reading.
+    pub draws: std::sync::Mutex<DrawSamples>,
 }
 
 impl Counters {
@@ -56,6 +115,20 @@ impl Counters {
             .clone()
     }
 
+    /// One frame's draw (its copy into the back buffer) took `d`.
+    pub fn note_draw(&self, d: Duration) {
+        let us = u32::try_from(d.as_micros()).unwrap_or(u32::MAX);
+        self.draws
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(us);
+    }
+
+    /// The draws since the last call as (median, p99) µs, forgotten after.
+    pub fn take_draws(&self) -> Option<(f64, f64)> {
+        self.draws.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
     pub fn totals(&self) -> Totals {
         let r = |a: &AtomicU64| a.load(Ordering::Relaxed);
         Totals {
@@ -68,6 +141,7 @@ impl Counters {
             audio_overruns: r(&self.audio_overruns),
             audio_reopen_drops: r(&self.audio_reopen_drops),
             av_corrections: r(&self.av_corrections),
+            minor_faults: minor_faults(),
         }
     }
 
@@ -92,8 +166,12 @@ mod tests {
         Counters::add(&c.audio_overruns, 6);
         Counters::add(&c.audio_reopen_drops, 9);
         Counters::add(&c.av_corrections, 7);
+        let got = c.totals();
+        // the process's own faults: some by now, never fewer on the next read
+        assert!(got.minor_faults > 0);
+        assert!(c.totals().minor_faults >= got.minor_faults);
         assert_eq!(
-            c.totals(),
+            got,
             Totals {
                 video_received: 1,
                 video_presented: 2,
@@ -104,7 +182,80 @@ mod tests {
                 audio_overruns: 6,
                 audio_reopen_drops: 9,
                 av_corrections: 7,
+                minor_faults: got.minor_faults,
             }
         );
+    }
+
+    /// Touching fresh pages counts their faults, in the process's and in the thread's counter.
+    #[test]
+    fn minor_faults_count_touched_fresh_pages() {
+        const PAGES: usize = 64;
+        let len = PAGES * 4096;
+        let (before, thread_before) = (minor_faults(), thread_minor_faults());
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(p, libc::MAP_FAILED);
+        for i in 0..PAGES {
+            unsafe { p.cast::<u8>().add(i * 4096).write_volatile(1) };
+        }
+        let (after, thread_after) = (minor_faults(), thread_minor_faults());
+        unsafe { libc::munmap(p, len) };
+        assert!(after - before >= PAGES as u64, "{before} -> {after}");
+        assert!(
+            thread_after - thread_before >= PAGES as u64,
+            "{thread_before} -> {thread_after}"
+        );
+        // the process counts every thread's faults, never fewer than this one's
+        assert!(after >= thread_after);
+    }
+
+    #[test]
+    fn draws_give_median_and_p99_then_start_over() {
+        let mut d = DrawSamples::default();
+        assert_eq!(d.take(), None);
+        for us in [50, 10, 40, 20, 30] {
+            d.push(us);
+        }
+        // sorted 10 20 30 40 50: median the 3rd, p99 = rank ceil(4.95) = 5
+        assert_eq!(d.take(), Some((30.0, 50.0)));
+        assert_eq!(d.take(), None, "forgotten after a take");
+        // 100 draws: rank 99 of 1..=100 is 99, the median the upper one (51)
+        for us in (1..=100).rev() {
+            d.push(us);
+        }
+        assert_eq!(d.take(), Some((51.0, 99.0)));
+        // two: the upper median, p99 the larger
+        d.push(7);
+        d.push(3);
+        assert_eq!(d.take(), Some((7.0, 7.0)));
+    }
+
+    #[test]
+    fn draws_past_the_bound_are_not_kept() {
+        let mut d = DrawSamples::default();
+        for _ in 0..DRAW_SAMPLES {
+            d.push(1);
+        }
+        d.push(1_000_000);
+        assert_eq!(d.take(), Some((1.0, 1.0)));
+    }
+
+    #[test]
+    fn counters_take_the_draws_noted() {
+        let c = Counters::default();
+        c.note_draw(Duration::from_micros(1500));
+        c.note_draw(Duration::from_micros(500));
+        c.note_draw(Duration::from_secs(10_000));
+        assert_eq!(c.take_draws(), Some((1500.0, u32::MAX as f64)));
+        assert_eq!(c.take_draws(), None);
     }
 }

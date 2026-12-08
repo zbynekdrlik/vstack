@@ -9,7 +9,7 @@ use crate::config::{AudioSettings, AudioSource, AudioSync, Config};
 use crate::counters::Counters;
 use crate::kms::{drawable, KmsOutput, Picture};
 use crate::limiter::Processor;
-use av_ndi::ndi::{NdiReceiver, Received, ReceivedAudio, ReceivedFrame};
+use av_ndi::ndi::{Held, HeldVideo, NdiReceiver, ReceivedAudio, ReceivedFrame};
 use av_ndi::preview_source::{
     pick_preview_source, resolve_followed_preview_source, DiscoveredSource, DEFAULT_PREVIEW_SOURCE,
     STRIH_DNS_NAME,
@@ -74,13 +74,13 @@ impl AudioPath {
 
     /// Take one NDI audio frame: nothing unless the sound's source is NDI. `picture` carries
     /// the picture's measured path and its hold, which the alignment moves.
-    pub fn on_audio(
+    pub fn on_audio<F: VideoFrame>(
         &mut self,
         mut a: ReceivedAudio,
         now: Instant,
         queue: &Queue,
         counters: &Counters,
-        picture: &Shared,
+        picture: &Shared<F>,
     ) {
         if self.cfg.source != AudioSource::Ndi {
             no_sound(picture, counters);
@@ -194,7 +194,7 @@ fn samples_us(n: usize, rate: u32, ch: usize) -> i64 {
 
 /// No sound plays (off, no device, gone silent): the picture waits for nothing (slewed back),
 /// and the status shows no sound delay or offset.
-fn no_sound(picture: &Shared, counters: &Counters) {
+fn no_sound<F: VideoFrame>(picture: &Shared<F>, counters: &Counters) {
     picture.set_hold(Duration::ZERO);
     counters.sound_delay_us.store(0, Ordering::Relaxed);
     counters.av_offset_us.store(0, Ordering::Relaxed);
@@ -279,12 +279,48 @@ pub const MAX_HELD_BYTES: usize = 256 << 20;
 /// (4 ms per frame: 95 ms in ~0.8 s at 30 fps).
 pub const HOLD_STEP_US: i64 = 4_000;
 
+/// A picture the screen can draw: the SDK's own buffer ([`HeldVideo`], drawn without a copy and
+/// freed when dropped, vstack#51) or a copied frame.
+pub trait VideoFrame {
+    fn fourcc(&self) -> u32;
+    fn picture(&self) -> Picture<'_>;
+}
+
+impl VideoFrame for HeldVideo {
+    fn fourcc(&self) -> u32 {
+        HeldVideo::fourcc(self)
+    }
+    fn picture(&self) -> Picture<'_> {
+        Picture {
+            data: self.data(),
+            width: self.width() as usize,
+            height: self.height() as usize,
+            stride: self.stride() as usize,
+        }
+    }
+}
+
+impl VideoFrame for ReceivedFrame {
+    fn fourcc(&self) -> u32 {
+        self.fourcc
+    }
+    fn picture(&self) -> Picture<'_> {
+        Picture {
+            data: &self.data,
+            width: self.width as usize,
+            height: self.height as usize,
+            stride: self.stride as usize,
+        }
+    }
+}
+
 /// The pictures waiting for the screen, the picture's wait for the sound and its measured delay.
-pub struct Shared {
+pub struct Shared<F = HeldVideo> {
     /// Frames by arrival, oldest first. A frame is due at its arrival + the hold; the screen
     /// takes the newest due one and the older due ones are dropped (newest wins). With no hold
-    /// at most one waits.
-    held: Mutex<VecDeque<(ReceivedFrame, Instant)>>,
+    /// at most one waits. Its room for [`MAX_HELD_FRAMES`] + 1 is reserved at creation: no
+    /// allocation per frame.
+    held: Mutex<VecDeque<(F, Instant)>>,
     ready: Condvar,
     /// A frame's own path, from its due time (arrival + hold) to its flip, smoothed (µs);
     /// [`NO_DELAY`] until one is measured. The hold is not in it: the picture's whole delay is
@@ -297,10 +333,10 @@ pub struct Shared {
     pub hold_target_us: AtomicI64,
 }
 
-impl Default for Shared {
+impl<F> Default for Shared<F> {
     fn default() -> Self {
         Self {
-            held: Mutex::default(),
+            held: Mutex::new(VecDeque::with_capacity(MAX_HELD_FRAMES + 1)),
             ready: Condvar::default(),
             video_delay_us: AtomicI64::new(NO_DELAY),
             hold_us: AtomicI64::new(0),
@@ -314,21 +350,21 @@ pub fn slew(now: i64, target: i64) -> i64 {
     now + (target - now).clamp(-HOLD_STEP_US, HOLD_STEP_US)
 }
 
-impl Shared {
+impl<F: VideoFrame> Shared<F> {
     fn hold(&self) -> Duration {
         Duration::from_micros(self.hold_us.load(Ordering::Relaxed).max(0) as u64)
     }
 
     /// Drop every held frame a newer due one replaces at `now`, and the oldest past
     /// [`MAX_HELD_FRAMES`] or [`MAX_HELD_BYTES`] (the newest always stays). Returns how many went.
-    fn prune(held: &mut VecDeque<(ReceivedFrame, Instant)>, hold: Duration, now: Instant) -> u64 {
-        let mut bytes: usize = held.iter().map(|(f, _)| f.data.len()).sum();
+    fn prune(held: &mut VecDeque<(F, Instant)>, hold: Duration, now: Instant) -> u64 {
+        let mut bytes: usize = held.iter().map(|(f, _)| f.picture().data.len()).sum();
         let mut gone = 0;
         while held.len() > 1
             && (held.len() > MAX_HELD_FRAMES || bytes > MAX_HELD_BYTES || held[1].1 + hold <= now)
         {
             if let Some((f, _)) = held.pop_front() {
-                bytes -= f.data.len();
+                bytes -= f.picture().data.len();
             }
             gone += 1;
         }
@@ -336,7 +372,7 @@ impl Shared {
     }
 
     /// Offer a new frame that arrived `at`; frames it replaces count as dropped.
-    pub fn offer(&self, frame: ReceivedFrame, at: Instant, counters: &Counters) {
+    pub fn offer(&self, frame: F, at: Instant, counters: &Counters) {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         held.push_back((frame, at));
         let gone = Self::prune(&mut held, self.hold(), at);
@@ -348,11 +384,7 @@ impl Shared {
     /// Take the newest due frame, its arrival and its due time (arrival + hold), waiting up to
     /// `timeout` for one; older due frames count as dropped. Each frame taken moves the hold one
     /// step toward its target.
-    pub fn take(
-        &self,
-        timeout: Duration,
-        counters: &Counters,
-    ) -> Option<(ReceivedFrame, Instant, Instant)> {
+    pub fn take(&self, timeout: Duration, counters: &Counters) -> Option<(F, Instant, Instant)> {
         let deadline = Instant::now() + timeout;
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -391,6 +423,12 @@ impl Shared {
     pub fn set_hold(&self, hold: Duration) -> bool {
         let us = hold.min(MAX_PICTURE_HOLD).as_micros() as i64;
         self.hold_target_us.swap(us, Ordering::Relaxed) != us
+    }
+
+    /// Let every held frame go (the source is gone: a lent SDK frame would keep its receiver
+    /// connected while no screen takes it); the deque keeps its room.
+    pub fn clear(&self) {
+        self.held.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// No wait at all, at once (no source: nothing to slew across).
@@ -556,7 +594,8 @@ pub fn run_input(
                 );
                 break;
             }
-            let got = match rx.capture(40) {
+            // held: the picture is drawn from the SDK's buffer, no copy (vstack#51)
+            let got = match rx.capture_held(40) {
                 Ok(g) => g,
                 Err(e) => {
                     tracing::warn!("input: capture failed: {e:#}, reconnecting");
@@ -569,12 +608,12 @@ pub fn run_input(
                 }
             };
             match got {
-                Some(Received::Video(frame)) => {
+                Some(Held::Video(frame)) => {
                     last_frame = Instant::now();
                     Counters::add(&counters.video_received, 1);
                     shared.offer(frame, last_frame, &counters);
                 }
-                Some(Received::Audio(a)) => {
+                Some(Held::Audio(a)) => {
                     last_frame = Instant::now();
                     last_audio = last_frame;
                     audio_path.on_audio(a, last_frame, &queue, &counters, &shared);
@@ -583,6 +622,8 @@ pub fn run_input(
             }
         }
         counters.set_source(None);
+        // the old source's frames (SDK buffers holding its receiver open) go with it
+        shared.clear();
         // Nothing is measured without a source: the status shows no stale offset or reduction,
         // and the picture of the next source waits for nothing until its sound is measured.
         shared.reset_hold(&counters);
@@ -649,27 +690,30 @@ pub fn run_video(
             let Some((frame, at, due)) = shared.take(Duration::from_millis(200), &counters) else {
                 continue;
             };
-            if !drawable(frame.fourcc) {
+            if !drawable(frame.fourcc()) {
                 // The receiver asks for BGRX/BGRA; anything else cannot be drawn as it is.
                 Counters::add(&counters.video_unreadable, 1);
-                if warned_fourcc != Some(frame.fourcc) {
+                if warned_fourcc != Some(frame.fourcc()) {
                     tracing::warn!(
                         "video: frames in FourCC {:#010x} cannot be drawn (BGRX/BGRA only)",
-                        frame.fourcc
+                        frame.fourcc()
                     );
-                    warned_fourcc = Some(frame.fourcc);
+                    warned_fourcc = Some(frame.fourcc());
                 }
                 continue;
             }
-            let pic = Picture {
-                data: &frame.data,
-                width: frame.width as usize,
-                height: frame.height as usize,
-                stride: frame.stride as usize,
+            let drawn = out.draw(frame.picture());
+            // the SDK's buffer goes back once drawn, before the flip waits a vblank
+            drop(frame);
+            let Some(draw) = drawn else {
+                Counters::add(&counters.video_unreadable, 1);
+                continue;
             };
-            match out.present(pic) {
-                Ok(true) => shared.presented(at, due, Instant::now(), &counters),
-                Ok(false) => Counters::add(&counters.video_unreadable, 1),
+            match out.flip() {
+                Ok(()) => {
+                    counters.note_draw(draw);
+                    shared.presented(at, due, Instant::now(), &counters)
+                }
                 Err(e) => {
                     Counters::add(&counters.video_dropped, 1);
                     tracing::warn!("video: {}: {e:#}; reopening in {RETRY:?}", out.label);
