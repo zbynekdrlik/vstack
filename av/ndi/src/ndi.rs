@@ -224,11 +224,68 @@ const NDILIB_FRAME_TYPE_ERROR: c_int = 4;
 // UYVY_BGRA = 1 (the two names were historically swapped here; value 0 = BGRX/BGRA is what
 // this receiver has always requested and handles — label-only fix, behavior unchanged).
 const NDILIB_RECV_COLOR_FORMAT_BGRX_BGRA: c_int = 0;
-#[allow(dead_code)]
 const NDILIB_RECV_COLOR_FORMAT_UYVY_BGRA: c_int = 1;
 
-// Bandwidth
+// Bandwidth (Processing.NDI.Recv.h): lowest = the source's low-bandwidth proxy stream.
 const NDILIB_RECV_BANDWIDTH_HIGHEST: c_int = 100;
+const NDILIB_RECV_BANDWIDTH_LOWEST: c_int = 0;
+
+/// The pixel format a receiver asks the SDK for (vstack#51).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RecvColor {
+    /// BGRX, or BGRA for a frame with alpha: 4 bytes a pixel (what camera-box and obs take).
+    #[default]
+    BgrxBgra,
+    /// UYVY (4:2:2, 2 bytes a pixel, NDI's codec's own output: no conversion in the SDK), or
+    /// BGRA for a frame with alpha.
+    UyvyBgra,
+}
+
+impl RecvColor {
+    /// The SDK's `NDIlib_recv_color_format_e` value.
+    fn sdk(self) -> c_int {
+        match self {
+            Self::BgrxBgra => NDILIB_RECV_COLOR_FORMAT_BGRX_BGRA,
+            Self::UyvyBgra => NDILIB_RECV_COLOR_FORMAT_UYVY_BGRA,
+        }
+    }
+
+    /// The SDK's name for it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::BgrxBgra => "BGRX_BGRA",
+            Self::UyvyBgra => "UYVY_BGRA",
+        }
+    }
+}
+
+/// Which of a source's streams a receiver takes (vstack#51).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RecvBandwidth {
+    /// The full picture.
+    #[default]
+    Highest,
+    /// The source's low-bandwidth proxy (preview) stream: a smaller picture, a lighter decode.
+    Lowest,
+}
+
+impl RecvBandwidth {
+    /// The SDK's `NDIlib_recv_bandwidth_e` value.
+    fn sdk(self) -> c_int {
+        match self {
+            Self::Highest => NDILIB_RECV_BANDWIDTH_HIGHEST,
+            Self::Lowest => NDILIB_RECV_BANDWIDTH_LOWEST,
+        }
+    }
+}
+
+/// How a receiver is created: [`NdiReceiver::connect_with_options`]. The default is what
+/// [`NdiReceiver::connect_with`] has always asked for (BGRX/BGRA, the full stream).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecvOptions {
+    pub color: RecvColor,
+    pub bandwidth: RecvBandwidth,
+}
 
 #[allow(non_camel_case_types)]
 type NDIlib_initialize_fn = unsafe extern "C" fn() -> bool;
@@ -1303,6 +1360,8 @@ pub struct NdiReceiver {
     /// The SDK instance, shared with every [`HeldVideo`] it lent out (destroyed after the last).
     recv: Arc<RecvInstance>,
     source_name: String,
+    /// What the SDK receiver was created with.
+    options: RecvOptions,
     /// Audio frames [`Self::capture`] could not read, for the rate-limited WARN.
     audio_dropped: u64,
 }
@@ -1332,15 +1391,44 @@ impl NdiReceiver {
     where
         F: FnMut(&[crate::preview_source::DiscoveredSource], bool) -> Option<String>,
     {
-        Self::connect_with_lib(Arc::new(NdiLib::load()?), timeout_secs, label, pick)
+        Self::connect_with_options(timeout_secs, label, RecvOptions::default(), pick)
+    }
+
+    /// [`Self::connect_with`], the receiver created with `options` (its pixel format and stream,
+    /// vstack#51).
+    pub fn connect_with_options<F>(
+        timeout_secs: u32,
+        label: &str,
+        options: RecvOptions,
+        pick: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(&[crate::preview_source::DiscoveredSource], bool) -> Option<String>,
+    {
+        Self::connect_with_lib_options(
+            Arc::new(NdiLib::load()?),
+            timeout_secs,
+            label,
+            options,
+            pick,
+        )
     }
 
     /// [`Self::connect_with`] over an already loaded `lib` (vstack#8: a test passes a stand-in
     /// function table).
-    fn connect_with_lib<F>(
+    #[cfg(test)]
+    fn connect_with_lib<F>(lib: Arc<NdiLib>, timeout_secs: u32, label: &str, pick: F) -> Result<Self>
+    where
+        F: FnMut(&[crate::preview_source::DiscoveredSource], bool) -> Option<String>,
+    {
+        Self::connect_with_lib_options(lib, timeout_secs, label, RecvOptions::default(), pick)
+    }
+
+    fn connect_with_lib_options<F>(
         lib: Arc<NdiLib>,
         timeout_secs: u32,
         label: &str,
+        options: RecvOptions,
         mut pick: F,
     ) -> Result<Self>
     where
@@ -1430,8 +1518,8 @@ impl NdiReceiver {
         let recv_name = CString::new("camera-box-display").unwrap();
         let recv_create = NDIlib_recv_create_v3_t {
             source_to_connect_to: source,
-            color_format: NDILIB_RECV_COLOR_FORMAT_BGRX_BGRA,
-            bandwidth: NDILIB_RECV_BANDWIDTH_HIGHEST,
+            color_format: options.color.sdk(),
+            bandwidth: options.bandwidth.sdk(),
             allow_video_fields: false,
             p_ndi_recv_name: recv_name.as_ptr(),
         };
@@ -1446,11 +1534,16 @@ impl NdiReceiver {
         // NOW we can cleanup finder - receiver has copied the source info
         unsafe { (lib.find_destroy)(finder) };
 
-        tracing::info!("NDI receiver connected to source");
+        tracing::info!(
+            "NDI receiver connected to source ({}, {:?})",
+            options.color.name(),
+            options.bandwidth
+        );
 
         Ok(Self {
             recv: Arc::new(RecvInstance { lib, ptr: receiver }),
             source_name: found_name,
+            options,
             audio_dropped: 0,
         })
     }
@@ -1563,6 +1656,11 @@ impl NdiReceiver {
     }
 
     /// The exact name of the NDI source this receiver connected to.
+    /// The pixel format and stream this receiver was created with.
+    pub fn options(&self) -> RecvOptions {
+        self.options
+    }
+
     pub fn source_name(&self) -> &str {
         &self.source_name
     }
