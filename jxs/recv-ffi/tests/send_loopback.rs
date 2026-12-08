@@ -96,13 +96,31 @@ fn open_sender_with(port: u16, datagram_len: u16) -> *mut CbjxsSender {
     tx
 }
 
-#[test]
-fn program_pictures_in_420_cross_both_c_abis_with_their_timecode_and_nothing_lost() {
-    assert_eq!(cbjxs_send_abi_version(), CBJXS_SEND_ABI_VERSION);
+/// The receive buffer these tests need: two ~1 MB frames at a jumbo send's ~1.8x truesize on lo.
+const ROOM_BYTES: i64 = 4 << 20;
+
+/// Open the program receiver and require a socket buffer that holds two frames. A smaller one
+/// (a box's default `net.core.rmem_max`, ~208 KB) loses slices whenever this thread, which also
+/// decodes, is starved for a frame's wire time: a box-setting failure, so it is named here and
+/// never reads as a random loss (vstack#51: CI's coverage run, 42 lost slices, then 2 frames).
+fn open_receiver() -> *mut CbjxsReceiver {
     let mut err = [0 as c_char; 128];
     // the program stream's id, 100: outside the CAM range
     let rx = unsafe { cbjxs_open(0, 100, 0, err.as_mut_ptr(), err.len()) };
     assert!(!rx.is_null());
+    let room = unsafe { cbjxs_recv_buffer_bytes(rx) };
+    assert!(
+        room >= ROOM_BYTES,
+        "the receive buffer is {room} bytes, these tests need {ROOM_BYTES}: \
+         sudo sysctl -w net.core.rmem_max=16777216 (what a receiver box sets)"
+    );
+    rx
+}
+
+#[test]
+fn program_pictures_in_420_cross_both_c_abis_with_their_timecode_and_nothing_lost() {
+    assert_eq!(cbjxs_send_abi_version(), CBJXS_SEND_ABI_VERSION);
+    let rx = open_receiver();
     let port = unsafe { cbjxs_local_port(rx) };
     let tx = open_sender(port);
 
@@ -285,9 +303,7 @@ fn a_picture_the_format_cannot_take_is_refused_and_named() {
 /// both ends' stats show it.
 #[test]
 fn a_permitted_link_probes_runs_8972_and_the_receiver_needs_no_setting() {
-    let mut err = [0 as c_char; 128];
-    let rx = unsafe { cbjxs_open(0, 100, 0, err.as_mut_ptr(), err.len()) };
-    assert!(!rx.is_null());
+    let rx = open_receiver();
     let tx = open_sender_with(unsafe { cbjxs_local_port(rx) }, 8972);
     let base: i64 = 1_761_730_000 * 10_000_000;
     let tc = |k: i64| base + k * 10_000_000 / 30;
