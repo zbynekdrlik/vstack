@@ -152,6 +152,17 @@ impl JxsSocket {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(a);
     }
 
+    /// A queued error read back instead of a datagram. ECONNREFUSED & co: the ICMP error a send
+    /// would have reported is consumed here, so it is counted for the status line's send_errors
+    /// ([`Self::take_read_errors`]); vstack#58: a hop's "fragmentation needed" on a jumbo send
+    /// comes back here as `EMSGSIZE`.
+    fn note_read_error(&self, errno: Option<i32>) {
+        self.read_errors.fetch_add(1, Ordering::Relaxed);
+        if errno == Some(libc::EMSGSIZE) {
+            self.note_send_error(&std::io::Error::from_raw_os_error(libc::EMSGSIZE));
+        }
+    }
+
     /// A send error: on a jumbo link `EMSGSIZE` / `EINVAL` mean the route cannot carry the size.
     pub(super) fn note_send_error(&self, e: &std::io::Error) {
         if self.size.is_jumbo()
@@ -274,13 +285,7 @@ impl JxsSocket {
                 if errno == Some(libc::EAGAIN) || errno == Some(libc::EWOULDBLOCK) {
                     break;
                 }
-                // ECONNREFUSED & co: the queued ICMP error a send would have reported is consumed
-                // here, so it is counted for the status line's send_errors ([`Self::take_read_errors`])
-                self.read_errors.fetch_add(1, Ordering::Relaxed);
-                // vstack#58: a hop's "fragmentation needed" on a jumbo send comes back here
-                if errno == Some(libc::EMSGSIZE) {
-                    self.note_send_error(&std::io::Error::from_raw_os_error(libc::EMSGSIZE));
-                }
+                self.note_read_error(errno);
                 continue;
             }
             let d = &buf[..n as usize];
@@ -714,6 +719,31 @@ mod tests {
         assert_eq!(sent.errors, 0, "resent one datagram at a time");
         assert!(!tx.take_size_refused());
         assert!(!tx.gso(), "today's fallback");
+    }
+
+    /// vstack#58: a queued "fragmentation needed" read back on a jumbo link flags the size; any
+    /// other queued error only counts.
+    #[test]
+    fn a_queued_emsgsize_on_a_jumbo_link_flags_the_size() {
+        let mut tx = JxsSocket::connect("127.0.0.1:9").unwrap();
+        tx.set_datagram(DatagramSize::JUMBO);
+        tx.note_read_error(Some(libc::ECONNREFUSED));
+        assert!(!tx.take_size_refused());
+        tx.note_read_error(Some(libc::EMSGSIZE));
+        assert!(tx.take_size_refused());
+        assert_eq!(tx.take_read_errors(), 2);
+    }
+
+    /// vstack#58: after a switch the paced queue cuts its bursts at the new size.
+    #[test]
+    fn the_paced_queue_cuts_bursts_at_the_links_size() {
+        let mut q = PacedQueue::default();
+        q.push(&vec![0u8; 4 * 8972]);
+        assert_eq!(q.front(), Some(0..16 * DATAGRAM_LEN), "1472: 16 per burst");
+        q.clear();
+        q.set_size(DatagramSize::JUMBO);
+        q.push(&vec![0u8; 4 * 8972]);
+        assert_eq!((q.front(), q.pending()), (Some(0..2 * 8972), 2));
     }
 
     #[test]
