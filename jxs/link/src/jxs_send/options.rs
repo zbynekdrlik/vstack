@@ -176,26 +176,51 @@ pub const MAX_RESEND_CAP: u32 = 4096;
 /// Datagrams resent for one frame at most, by default (`SenderOptions::resend_cap`).
 pub const MAX_RESEND_PER_FRAME: u32 = 64;
 
-/// The resend `(hold_ms, cap)` from [`RESEND_HOLD_ENV`] / [`RESEND_CAP_ENV`]: whole numbers,
-/// the hold at most `MAX_HOLD_MS`, the cap at most [`MAX_RESEND_CAP`]. Anything else is refused
-/// (the caller logs it and keeps resends off: a guessed hold would keep the wrong frames).
-pub fn parse_resend(hold: Option<&str>, cap: Option<&str>) -> Result<(u32, u32), String> {
-    let num = |name: &str, value: Option<&str>, max: u32| {
-        let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
-            return Ok(0);
-        };
-        match v.parse::<u32>() {
-            Ok(n) if n <= max => Ok(n),
-            _ => Err(format!("{name}='{v}' is not a whole number 0..={max}")),
-        }
+/// The resend `(hold_ms, cap)` from [`RESEND_HOLD_ENV`] / [`RESEND_CAP_ENV`], plus a warning
+/// per value it could not take as given. A hold over `MAX_HOLD_MS` is cut to it, as the receiver
+/// cuts its own (`jxs_recv::Receiver`), so one setting means the same reserve on both sides; a
+/// hold that is not a whole number keeps resends off (a guessed hold would keep the wrong
+/// frames); a cap that is not a whole number 0..=[`MAX_RESEND_CAP`] keeps the default (64).
+pub fn parse_resend(hold: Option<&str>, cap: Option<&str>) -> (u32, u32, Vec<String>) {
+    let max_hold = crate::jxs_link::assembler::MAX_HOLD_MS;
+    let given = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
     };
-    let hold_ms = num(
-        RESEND_HOLD_ENV,
-        hold,
-        crate::jxs_link::assembler::MAX_HOLD_MS,
-    )?;
-    let cap = num(RESEND_CAP_ENV, cap, MAX_RESEND_CAP)?;
-    Ok((hold_ms, cap))
+    let mut warnings = Vec::new();
+    let hold_ms = match given(hold) {
+        None => 0,
+        Some(v) => match v.parse::<u32>() {
+            Ok(n) if n > max_hold => {
+                warnings.push(format!(
+                    "{RESEND_HOLD_ENV}={n} is over {max_hold} ms -- cut to {max_hold}, as the receiver does"
+                ));
+                max_hold
+            }
+            Ok(n) => n,
+            Err(_) => {
+                warnings.push(format!(
+                    "{RESEND_HOLD_ENV}='{v}' is not a whole number of ms -- resends stay off"
+                ));
+                0
+            }
+        },
+    };
+    let cap = match given(cap) {
+        None => 0,
+        Some(v) => match v.parse::<u32>() {
+            Ok(n) if n <= MAX_RESEND_CAP => n,
+            _ => {
+                warnings.push(format!(
+                    "{RESEND_CAP_ENV}='{v}' is not a whole number 0..={MAX_RESEND_CAP} -- the default cap ({MAX_RESEND_PER_FRAME})"
+                ));
+                0
+            }
+        },
+    };
+    (hold_ms, cap, warnings)
 }
 
 /// The "link ON" line's resend words.
@@ -376,23 +401,37 @@ mod tests {
 
     #[test]
     fn the_cambox_resend_is_off_unless_a_hold_is_named() {
-        assert_eq!(parse_resend(None, None), Ok((0, 0)));
-        assert_eq!(parse_resend(Some(" "), Some("")), Ok((0, 0)));
-        assert_eq!(parse_resend(Some(" 70\n"), None), Ok((70, 0)));
-        assert_eq!(parse_resend(Some("1000"), Some("4096")), Ok((1000, 4096)));
-        assert_eq!(parse_resend(Some("33"), Some("200")), Ok((33, 200)));
-        for bad in ["1001", "-1", "x", "7.5"] {
-            let e = parse_resend(Some(bad), None).unwrap_err();
-            assert!(
-                e.contains(RESEND_HOLD_ENV) && e.contains("0..=1000"),
-                "{bad}: {e}"
+        let quiet = |h, c| {
+            let (hold, cap, w) = parse_resend(h, c);
+            assert!(w.is_empty(), "{w:?}");
+            (hold, cap)
+        };
+        assert_eq!(quiet(None, None), (0, 0));
+        assert_eq!(quiet(Some(" "), Some("")), (0, 0));
+        assert_eq!(quiet(Some(" 70\n"), None), (70, 0));
+        assert_eq!(quiet(Some("1000"), Some("4096")), (1000, 4096));
+        assert_eq!(quiet(Some("33"), Some("200")), (33, 200));
+        // over the receiver's bound: cut as the receiver cuts, so both keep the same reserve
+        let (hold, cap, w) = parse_resend(Some("2000"), Some("10"));
+        assert_eq!((hold, cap), (1000, 10));
+        assert_eq!(
+            w,
+            ["CAMERA_BOX_JXS_RESEND_HOLD_MS=2000 is over 1000 ms -- cut to 1000, as the receiver does"]
+        );
+        for bad in ["-1", "x", "7.5"] {
+            let (hold, cap, w) = parse_resend(Some(bad), Some("10"));
+            assert_eq!((hold, cap), (0, 10), "{bad}");
+            assert_eq!(
+                w,
+                [format!("CAMERA_BOX_JXS_RESEND_HOLD_MS='{bad}' is not a whole number of ms -- resends stay off")]
             );
         }
         for bad in ["4097", "-1", "x"] {
-            let e = parse_resend(Some("70"), Some(bad)).unwrap_err();
-            assert!(
-                e.contains(RESEND_CAP_ENV) && e.contains("0..=4096"),
-                "{bad}: {e}"
+            let (hold, cap, w) = parse_resend(Some("70"), Some(bad));
+            assert_eq!((hold, cap), (70, 0), "{bad}");
+            assert_eq!(
+                w,
+                [format!("CAMERA_BOX_JXS_RESEND_CAP='{bad}' is not a whole number 0..=4096 -- the default cap (64)")]
             );
         }
         let o = SenderOptions::new(BppMode::Fixed(4), None);

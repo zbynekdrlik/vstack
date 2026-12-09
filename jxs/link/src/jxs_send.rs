@@ -371,14 +371,13 @@ impl JxsSender {
             tracing::warn!("jxs send: {e} -- sending at line rate (issue 1387)");
             0
         });
-        let (resend_hold_ms, resend_cap) = parse_resend(
+        let (resend_hold_ms, resend_cap, warnings) = parse_resend(
             env(RESEND_HOLD_ENV).as_deref(),
             env(RESEND_CAP_ENV).as_deref(),
-        )
-        .unwrap_or_else(|e| {
-            tracing::warn!("jxs send: {e} -- resends stay off (vstack#64)");
-            (0, 0)
-        });
+        );
+        for w in warnings {
+            tracing::warn!("jxs send: {w} (vstack#64)");
+        }
         // vstack#58: a size the receiver does not run would lose every frame, so a refused one
         // keeps the link off rather than guessing a size
         let datagram = match jxs_link::parse_datagram_size(env(jxs_link::DATAGRAM_ENV).as_deref()) {
