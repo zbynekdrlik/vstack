@@ -743,3 +743,99 @@ fn a_scaled_rgb_frame_takes_each_output_row_from_its_source_row() {
     let second = [u2, luma709(&blue), v2, luma709(&red)];
     assert_eq!(dst, [first, first, second, second].concat());
 }
+
+/// vstack#51 draw on arrival: a frame drawn strip by strip (the paced copy) is the frame drawn
+/// at once, byte for byte, for every source/output pair, at the same size and scaled; a strip
+/// touches only its own rows.
+#[test]
+fn a_frame_drawn_in_strips_is_the_frame_drawn_at_once() {
+    let cases: [(u32, OutFormat, usize); 4] = [
+        (FOURCC_BGRX, OutFormat::Xrgb8888, 4),
+        (FOURCC_UYVY, OutFormat::Uyvy, 2),
+        (FOURCC_UYVY, OutFormat::Yuyv, 2),
+        (FOURCC_BGRA, OutFormat::Uyvy, 4),
+    ];
+    for (fourcc, out, src_bpp) in cases {
+        for (sw, sh) in [(16usize, 9usize), (10, 7)] {
+            let (w, h) = (16usize, 9usize);
+            let stride = sw * src_bpp + 8;
+            let data: Vec<u8> = (0..stride * sh).map(|i| (i * 7 + 3) as u8).collect();
+            let src = pic(&data, sw, sh, stride);
+            let pitch = w * out.bpp() as usize / 8 + 4;
+            let mut whole = vec![0u8; pitch * h];
+            let mut maps = ColumnMaps::default();
+            assert!(draw_frame(
+                fourcc, src, out, &mut whole, w, h, pitch, &mut maps
+            ));
+            let mut striped = vec![0u8; pitch * h];
+            let mut maps = ColumnMaps::default();
+            for rows in [0..2, 2..5, 5..9] {
+                let mut before = striped.clone();
+                assert!(draw_frame_rows(
+                    fourcc,
+                    src,
+                    out,
+                    &mut striped,
+                    w,
+                    h,
+                    pitch,
+                    &mut maps,
+                    rows.clone()
+                ));
+                // only this strip's rows changed
+                before[rows.start * pitch..rows.end * pitch]
+                    .copy_from_slice(&striped[rows.start * pitch..rows.end * pitch]);
+                assert_eq!(before, striped, "{fourcc:#x} {out:?} {sw}x{sh} {rows:?}");
+            }
+            assert_eq!(whole, striped, "{fourcc:#x} {out:?} {sw}x{sh}");
+        }
+    }
+}
+
+#[test]
+fn rows_past_the_height_draw_nothing_more() {
+    let (w, h) = (4usize, 3usize);
+    let data = vec![0x55u8; w * 4 * h];
+    let src = pic(&data, w, h, w * 4);
+    let mut dst = vec![0u8; w * 4 * h + 16];
+    let mut maps = ColumnMaps::default();
+    assert!(draw_frame_rows(
+        FOURCC_BGRX,
+        src,
+        OutFormat::Xrgb8888,
+        &mut dst,
+        w,
+        h,
+        w * 4,
+        &mut maps,
+        2..10
+    ));
+    assert!(dst[..2 * w * 4].iter().all(|b| *b == 0));
+    assert!(dst[2 * w * 4..3 * w * 4].iter().all(|b| *b == 0x55));
+    assert!(dst[3 * w * 4..].iter().all(|b| *b == 0));
+    // an empty range draws nothing yet still answers whether the frame is drawable
+    let mut dst2 = vec![0u8; w * 4 * h];
+    assert!(draw_frame_rows(
+        FOURCC_BGRX,
+        src,
+        OutFormat::Xrgb8888,
+        &mut dst2,
+        w,
+        h,
+        w * 4,
+        &mut maps,
+        5..9
+    ));
+    assert!(dst2.iter().all(|b| *b == 0));
+    assert!(!draw_frame_rows(
+        FOURCC_BGRX,
+        pic(&data[..4], w, h, w * 4),
+        OutFormat::Xrgb8888,
+        &mut dst2,
+        w,
+        h,
+        w * 4,
+        &mut maps,
+        0..1
+    ));
+}

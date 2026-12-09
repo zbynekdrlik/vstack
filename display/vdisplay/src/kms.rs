@@ -1,11 +1,13 @@
 //! The picture on the HDMI output through KMS (vstack#51). The decisions (which connector, which
 //! mode, how a frame lands in the buffer) are pure and tested; `KmsOutput` is the glue over the
-//! `drm` crate: the mode is set at run time, two dumb buffers are flipped on vblank, and a frame
-//! counts as presented when its flip completed. Never fbdev: a mapped fbdev ran at ~10 fps on a
+//! `drm` crate: the mode is set at run time, dumb buffers (two at open, more as the picture's wait
+//! needs, vstack#51) are drawn on a frame's arrival and flipped on vblank when it is due, and a
+//! frame counts as presented when its flip completed. Never fbdev: a mapped fbdev ran at ~10 fps on a
 //! cambox (camera-box #1574), and it cannot set a mode without a kernel cmdline and a reboot.
 
 use crate::config::{parse_output_mode, OutputMode, OutputSettings};
 pub use crate::draw::*;
+use crate::present::Canvas;
 use anyhow::{anyhow, bail, Context, Result};
 use drm::buffer::{Buffer as _, DrmFourcc};
 use drm::control::{
@@ -13,9 +15,11 @@ use drm::control::{
     Event, FbCmd2Flags, Mode, PageFlipFlags,
 };
 use drm::Device as _;
+use std::ops::Range;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::ptr::NonNull;
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, RwLock};
+use std::time::Duration;
 
 /// How long a page flip may take before the output counts as stuck (a vblank is at most ~42 ms).
 pub const FLIP_TIMEOUT: Duration = Duration::from_millis(250);
@@ -284,8 +288,10 @@ impl ControlDevice for Card {}
 pub struct KmsOutput {
     card: Card,
     crtc: crtc::Handle,
-    buffers: Vec<(DumbBuffer, framebuffer::Handle, Mapping)>,
-    back: usize,
+    /// The dumb buffers by index, each with its framebuffer and its mapping (held for its life).
+    /// The drawer draws only into a buffer the pool gave it and the flip thread reads only a
+    /// framebuffer handle, so the lock is held for moments; a new buffer takes the write lock.
+    buffers: RwLock<Vec<OutBuffer>>,
     width: usize,
     height: usize,
     /// What the log and the status name it by: `card path / connector / WxH@Hz`.
@@ -294,8 +300,13 @@ pub struct KmsOutput {
     format: OutFormat,
     /// This process set the CRTC's mode (only then does Drop turn it off).
     mode_set: bool,
-    /// The scaling's column maps, kept across frames.
-    maps: ColumnMaps,
+}
+
+/// One output buffer: the dumb buffer, its framebuffer, its mapping (drawn under its own lock).
+struct OutBuffer {
+    db: DumbBuffer,
+    fb: framebuffer::Handle,
+    map: Mutex<Mapping>,
 }
 
 /// A dumb buffer as ADDFB2 takes it: one plane in the buffer's FourCC (drm 0.15 implements
@@ -468,14 +479,12 @@ impl KmsOutput {
         let mut out = Self {
             card,
             crtc,
-            buffers: Vec::new(),
-            back: 1,
+            buffers: RwLock::new(Vec::new()),
             width: w.into(),
             height: h.into(),
             format: chosen,
             label,
             mode_set: false,
-            maps: ColumnMaps::default(),
         };
         let mut failed: Option<anyhow::Error> = None;
         for format in format_attempts(chosen) {
@@ -486,13 +495,7 @@ impl KmsOutput {
             out.format = format;
             let set = out.make_buffers(format).and_then(|()| {
                 out.card
-                    .set_crtc(
-                        crtc,
-                        Some(out.buffers[0].1),
-                        (0, 0),
-                        &[conn.handle()],
-                        Some(mode),
-                    )
+                    .set_crtc(crtc, Some(out.fb(0)?), (0, 0), &[conn.handle()], Some(mode))
                     .context("setting the mode (is another process the DRM master?)")
             });
             match set {
@@ -525,49 +528,78 @@ impl KmsOutput {
         Ok(out)
     }
 
-    /// The two dumb buffers in `format`, each mapped once for its life and cleared (black: Y 16,
-    /// U/V 128 for YUV), with their framebuffers. A failure leaves what was made in `buffers`.
+    /// The two dumb buffers the open sets (index 0 is scanned out first), in `format`. A failure
+    /// leaves what was made in `buffers`.
     fn make_buffers(&mut self, format: OutFormat) -> Result<()> {
-        let (w, h) = (self.width as u32, self.height as u32);
+        self.format = format;
         for _ in 0..2 {
-            let db = self
-                .card
-                .create_dumb_buffer((w, h), format.fourcc(), format.bpp())
-                .context("creating a dumb buffer")?;
-            // DRM_IOCTL_MODE_MAP_DUMB gives the offset to mmap; the kernel sized the buffer at
-            // least pitch x height (its pitch, our height).
-            let len = db.pitch() as usize * self.height;
-            let made = drm_ffi::mode::dumbbuffer::map(self.card.as_fd(), db.handle().into(), 0, 0)
-                .and_then(|m| unsafe { Mapping::new(self.card.as_fd(), m.offset, len) })
-                .map(|mut map| {
-                    clear(map.bytes(), format);
-                    map
-                })
-                .context("mapping a dumb buffer")
-                .and_then(|map| {
-                    // ADDFB2 with the buffer's own FourCC (legacy ADDFB knows RGB depths only)
-                    self.card
-                        .add_planar_framebuffer(&Packed(&db), FbCmd2Flags::empty())
-                        .map(|fb| (fb, map))
-                        .context("adding a framebuffer")
-                });
-            match made {
-                Ok((fb, map)) => self.buffers.push((db, fb, map)),
-                Err(e) => {
-                    let _ = self.card.destroy_dumb_buffer(db);
-                    return Err(e);
-                }
-            }
+            self.add_buffer()?;
         }
         Ok(())
     }
 
-    fn free_buffers(&mut self) {
-        for (db, fb, map) in self.buffers.drain(..) {
-            drop(map);
-            let _ = self.card.destroy_framebuffer(fb);
-            let _ = self.card.destroy_dumb_buffer(db);
+    /// One more dumb buffer in the output's format, mapped once for its life and cleared (black:
+    /// Y 16, U/V 128 for YUV), with its framebuffer; its index. vstack#51: the picture's wait for
+    /// the sound holds drawn buffers, so the drawer adds one when none is free (up to its pool's
+    /// bound).
+    pub fn add_buffer(&self) -> Result<usize> {
+        let (w, h) = (self.width as u32, self.height as u32);
+        let format = self.format;
+        let db = self
+            .card
+            .create_dumb_buffer((w, h), format.fourcc(), format.bpp())
+            .context("creating a dumb buffer")?;
+        // DRM_IOCTL_MODE_MAP_DUMB gives the offset to mmap; the kernel sized the buffer at
+        // least pitch x height (its pitch, our height).
+        let len = db.pitch() as usize * self.height;
+        let made = drm_ffi::mode::dumbbuffer::map(self.card.as_fd(), db.handle().into(), 0, 0)
+            .and_then(|m| unsafe { Mapping::new(self.card.as_fd(), m.offset, len) })
+            .map(|mut map| {
+                clear(map.bytes(), format);
+                map
+            })
+            .context("mapping a dumb buffer")
+            .and_then(|map| {
+                // ADDFB2 with the buffer's own FourCC (legacy ADDFB knows RGB depths only)
+                self.card
+                    .add_planar_framebuffer(&Packed(&db), FbCmd2Flags::empty())
+                    .map(|fb| (fb, map))
+                    .context("adding a framebuffer")
+            });
+        match made {
+            Ok((fb, map)) => {
+                let mut buffers = self.buffers.write().unwrap_or_else(|e| e.into_inner());
+                buffers.push(OutBuffer {
+                    db,
+                    fb,
+                    map: Mutex::new(map),
+                });
+                Ok(buffers.len() - 1)
+            }
+            Err(e) => {
+                let _ = self.card.destroy_dumb_buffer(db);
+                Err(e)
+            }
         }
+    }
+
+    fn free_buffers(&mut self) {
+        let buffers = self.buffers.get_mut().unwrap_or_else(|e| e.into_inner());
+        for b in buffers.drain(..) {
+            drop(b.map);
+            let _ = self.card.destroy_framebuffer(b.fb);
+            let _ = self.card.destroy_dumb_buffer(b.db);
+        }
+    }
+
+    /// Buffer `idx`'s framebuffer.
+    fn fb(&self, idx: usize) -> Result<framebuffer::Handle> {
+        self.buffers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(idx)
+            .map(|b| b.fb)
+            .ok_or_else(|| anyhow!("no output buffer {idx}"))
     }
 
     /// BT.709 limited range on the plane ([`YUV_PROPERTIES`]), where it has the property; a
@@ -614,14 +646,43 @@ impl KmsOutput {
         self.format
     }
 
-    /// Draw a frame in `fourcc` into the back buffer (mapped since open). `Some(took)` = drawn;
-    /// `None` = the picture was unreadable and nothing changed. The picture is not needed after
-    /// this: its buffer can go back before [`Self::flip`] waits a vblank.
-    pub fn draw(&mut self, fourcc: u32, pic: Picture<'_>) -> Option<Duration> {
-        let (db, _, map) = &mut self.buffers[self.back];
-        let pitch = db.pitch() as usize;
-        let started = Instant::now();
-        draw_frame(
+    /// How many buffers exist.
+    pub fn buffer_count(&self) -> usize {
+        self.buffers.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// One buffer's size (pitch x height).
+    pub fn buffer_bytes(&self) -> usize {
+        self.buffers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .first()
+            .map_or(0, |b| b.db.pitch() as usize * self.height)
+    }
+
+    /// The output's height in rows.
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// Draw the output rows `rows` of a frame in `fourcc` into buffer `idx` (mapped since it was
+    /// made); `false` = the picture was unreadable (or no such buffer). Only the drawer draws, and
+    /// only into a buffer nothing scans out.
+    pub fn draw_rows(
+        &self,
+        idx: usize,
+        fourcc: u32,
+        pic: Picture<'_>,
+        rows: Range<usize>,
+        maps: &mut ColumnMaps,
+    ) -> bool {
+        let buffers = self.buffers.read().unwrap_or_else(|e| e.into_inner());
+        let Some(b) = buffers.get(idx) else {
+            return false;
+        };
+        let pitch = b.db.pitch() as usize;
+        let mut map = b.map.lock().unwrap_or_else(|e| e.into_inner());
+        draw_frame_rows(
             fourcc,
             pic,
             self.format,
@@ -629,20 +690,18 @@ impl KmsOutput {
             self.width,
             self.height,
             pitch,
-            &mut self.maps,
+            maps,
+            rows,
         )
-        .then(|| started.elapsed())
     }
 
-    /// Flip the drawn back buffer in on the next vblank and wait for the flip (presented).
-    pub fn flip(&mut self) -> Result<()> {
-        let fb = self.buffers[self.back].1;
+    /// Flip buffer `idx` in on the next vblank and wait for the flip (presented).
+    pub fn flip_to(&self, idx: usize) -> Result<()> {
+        let fb = self.fb(idx)?;
         self.card
             .page_flip(self.crtc, fb, PageFlipFlags::EVENT, None)
             .context("queueing a page flip")?;
-        self.wait_flip()?;
-        self.back ^= 1;
-        Ok(())
+        self.wait_flip()
     }
 
     fn wait_flip(&self) -> Result<()> {
@@ -680,6 +739,31 @@ impl KmsOutput {
                 }
             }
         }
+    }
+}
+
+impl Canvas for KmsOutput {
+    fn format(&self) -> OutFormat {
+        KmsOutput::format(self)
+    }
+    fn height(&self) -> usize {
+        KmsOutput::height(self)
+    }
+    fn buffer_bytes(&self) -> usize {
+        KmsOutput::buffer_bytes(self)
+    }
+    fn add_buffer(&self) -> Result<usize> {
+        KmsOutput::add_buffer(self)
+    }
+    fn draw_rows(
+        &self,
+        idx: usize,
+        fourcc: u32,
+        pic: Picture<'_>,
+        rows: Range<usize>,
+        maps: &mut ColumnMaps,
+    ) -> bool {
+        KmsOutput::draw_rows(self, idx, fourcc, pic, rows, maps)
     }
 }
 

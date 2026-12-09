@@ -1,10 +1,12 @@
 //! vstack#51: the video path allocates nothing per frame. A counting allocator counts this
-//! thread's allocations while frames go through the delay line (`Shared::offer` / `take`), are
-//! drawn into a held mapping and counted (`note_draw`, `presented`). The frames stand in for the
-//! SDK's lent buffers (`HeldVideo` holds no heap memory of its own); they are built before the
-//! count starts. The capture side is not in this test: that the input thread hands over the SDK's
-//! own buffer (no 8 MB copy) rests on `run_input` taking `Shared<HeldVideo>` and av-ndi's
-//! `a_held_frame_is_the_sdks_buffer_freed_once_when_dropped` (pointer equality).
+//! thread's allocations while frames go the draw-on-arrival way: into the arrival `Mailbox`
+//! (`put` / `take`), drawn strip by strip (`draw_paced`) into a held mapping of a buffer the
+//! `Pool` hands out, the `Drawn` token through the delay line (`Shared::offer` / `take`), counted
+//! (`note_draw`, `presented`) and given back when the next one is on screen. The frames stand in
+//! for the SDK's lent buffers (`HeldVideo` holds no heap memory of its own); they are built before
+//! the count starts. The capture side is not in this test: that the input thread hands over the
+//! SDK's own buffer (no 8 MB copy) rests on `run_input` putting `HeldVideo` in the mailbox and
+//! av-ndi's `a_held_frame_is_the_sdks_buffer_freed_once_when_dropped` (pointer equality).
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -13,8 +15,9 @@ use std::time::{Duration, Instant};
 
 use av_ndi::ndi::ReceivedFrame;
 use vdisplay::counters::Counters;
-use vdisplay::kms::{draw_with, Mapping};
+use vdisplay::kms::{draw_with_rows, Mapping};
 use vdisplay::pipeline::{Shared, VideoFrame};
+use vdisplay::present::{draw_paced, Acquire, Drawn, Mailbox, Pool};
 
 thread_local! {
     static ALLOCS: Cell<u64> = const { Cell::new(0) };
@@ -65,31 +68,53 @@ fn frames_go_through_the_video_path_without_an_allocation() {
     let file = unsafe { std::fs::File::from_raw_fd(fd) };
     file.set_len(len as u64).unwrap();
     let mut out = unsafe { Mapping::new(file.as_fd(), 0, len) }.unwrap();
-    let shared = Shared::<ReceivedFrame>::default();
+    let shared = Shared::<Drawn>::default();
+    let arrivals = Mailbox::<ReceivedFrame>::default();
+    // one mapping stands in for every buffer: the pool's bookkeeping is what is counted
+    let pool = Pool::new(2, 6);
+    let mut on_screen = Some(Drawn::on_screen(len, &pool));
     let counters = Counters::default();
     let mut xs = Vec::new();
-    // a newest-wins run with drops: two frames offered per one taken
+    // a newest-wins run with drops: two frames put per one drawn
     let mut frames: Vec<ReceivedFrame> = (0..40).map(|i| frame(i as u8)).collect();
-    let mut shown = Vec::with_capacity(frames.len());
+    let mut last_tag = 0;
     let before = allocs();
     while let Some(a) = frames.pop() {
         let at = Instant::now();
-        shared.offer(a, at, &counters);
+        arrivals.put(a, at, &counters);
         if let Some(b) = frames.pop() {
-            shared.offer(b, at, &counters);
+            arrivals.put(b, at, &counters);
         }
-        let (f, at, due) = shared
+        let (f, at) = arrivals
+            .take(Duration::from_millis(10))
+            .expect("an arrival");
+        let idx = match pool.acquire() {
+            Acquire::Free(i) => i,
+            other => panic!("a buffer is free: {other:?}"),
+        };
+        let mut drawn = Drawn::new(idx, len, &pool);
+        let copy = draw_paced(
+            H,
+            Duration::from_micros(200),
+            |rows| draw_with_rows(f.picture(), out.bytes(), W, H, W * 4, &mut xs, rows),
+            std::thread::sleep,
+        );
+        last_tag = f.data[0];
+        drop(f);
+        drawn.draw = copy.expect("drawn");
+        shared.offer(drawn, at, &counters);
+        let (d, at, due) = shared
             .take(Duration::from_millis(10), &counters)
             .expect("a due frame");
-        let started = Instant::now();
-        assert!(draw_with(f.picture(), out.bytes(), W, H, W * 4, &mut xs));
-        counters.note_draw(started.elapsed());
+        counters.note_draw(d.draw);
         shared.presented(at, due, Instant::now(), &counters);
-        shown.push(f);
+        on_screen = Some(d);
     }
     let made = allocs() - before;
     assert_eq!(made, 0, "allocations on the video path");
     let t = counters.totals();
     assert_eq!((t.video_presented, t.video_dropped), (20, 20));
-    assert_eq!(out.bytes()[0], shown.last().unwrap().data[0]);
+    assert_eq!(out.bytes()[0], last_tag);
+    drop(on_screen);
+    assert_eq!(pool.free_count(), 2);
 }

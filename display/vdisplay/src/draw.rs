@@ -4,6 +4,7 @@
 //! scaling. Pure and device-free: `kms` opens the card and calls these.
 
 use drm::buffer::DrmFourcc;
+use std::ops::Range;
 
 /// The NDI FourCCs a frame comes in (the receiver asks for BGRX_BGRA or UYVY_BGRA).
 pub const FOURCC_BGRX: u32 = u32::from_le_bytes(*b"BGRX");
@@ -131,6 +132,21 @@ pub fn draw_with(
     pitch: usize,
     xs: &mut Vec<usize>,
 ) -> bool {
+    draw_with_rows(src, dst, width, height, pitch, xs, 0..height)
+}
+
+/// [`draw_with`] over the output rows `rows` only (cut to the height): a paced draw fills a
+/// buffer strip by strip (vstack#51). The checks are the whole picture's, whichever rows.
+pub fn draw_with_rows(
+    src: Picture<'_>,
+    dst: &mut [u8],
+    width: usize,
+    height: usize,
+    pitch: usize,
+    xs: &mut Vec<usize>,
+    rows: Range<usize>,
+) -> bool {
+    let rows = rows.start.min(height)..rows.end.min(height);
     let row = src.width * 4;
     if src.width == 0
         || src.height == 0
@@ -142,7 +158,7 @@ pub fn draw_with(
         return false;
     }
     if src.width == width && src.height == height {
-        for y in 0..height {
+        for y in rows.clone() {
             dst[y * pitch..y * pitch + row]
                 .copy_from_slice(&src.data[y * src.stride..y * src.stride + row]);
         }
@@ -154,7 +170,7 @@ pub fn draw_with(
         xs.push(src.width);
         xs.extend((0..width).map(|x| x * src.width / width * 4));
     }
-    for y in 0..height {
+    for y in rows.clone() {
         let s = &src.data[(y * src.height / height) * src.stride..];
         let d = &mut dst[y * pitch..y * pitch + width * 4];
         for (px, &sx) in d.as_chunks_mut::<4>().0.iter_mut().zip(xs[1..].iter()) {
@@ -178,16 +194,32 @@ pub fn draw_frame(
     pitch: usize,
     maps: &mut ColumnMaps,
 ) -> bool {
+    draw_frame_rows(fourcc, src, out, dst, width, height, pitch, maps, 0..height)
+}
+
+/// [`draw_frame`] over the output rows `rows` only (vstack#51: the paced draw's strips).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_frame_rows(
+    fourcc: u32,
+    src: Picture<'_>,
+    out: OutFormat,
+    dst: &mut [u8],
+    width: usize,
+    height: usize,
+    pitch: usize,
+    maps: &mut ColumnMaps,
+    rows: Range<usize>,
+) -> bool {
     let swap = out == OutFormat::Yuyv;
     match (fourcc, out) {
         (FOURCC_BGRX | FOURCC_BGRA, OutFormat::Xrgb8888) => {
-            draw_with(src, dst, width, height, pitch, &mut maps.rgb)
+            draw_with_rows(src, dst, width, height, pitch, &mut maps.rgb, rows)
         }
         (FOURCC_UYVY, OutFormat::Uyvy | OutFormat::Yuyv) => {
-            draw_packed(src, dst, width, height, pitch, swap, &mut maps.yuv)
+            draw_packed_rows(src, dst, width, height, pitch, swap, &mut maps.yuv, rows)
         }
         (FOURCC_BGRX | FOURCC_BGRA, OutFormat::Uyvy | OutFormat::Yuyv) => {
-            draw_rgb_as_yuv(src, dst, width, height, pitch, swap, &mut maps.yuv)
+            draw_rgb_as_yuv_rows(src, dst, width, height, pitch, swap, &mut maps.yuv, rows)
         }
         _ => false,
     }
@@ -261,12 +293,28 @@ pub fn draw_packed(
     swap: bool,
     xs: &mut Vec<usize>,
 ) -> bool {
+    draw_packed_rows(src, dst, width, height, pitch, swap, xs, 0..height)
+}
+
+/// [`draw_packed`] over the output rows `rows` only (cut to the height; vstack#51).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_packed_rows(
+    src: Picture<'_>,
+    dst: &mut [u8],
+    width: usize,
+    height: usize,
+    pitch: usize,
+    swap: bool,
+    xs: &mut Vec<usize>,
+    rows: Range<usize>,
+) -> bool {
+    let rows = rows.start.min(height)..rows.end.min(height);
     if width % 2 == 1 || !fits(&src, 2, dst, width, height, pitch, 2) {
         return false;
     }
     let pairs = width / 2;
     if src.width == width && src.height == height {
-        for y in 0..height {
+        for y in rows.clone() {
             let s = &src.data[y * src.stride..y * src.stride + width * 2];
             let d = &mut dst[y * pitch..y * pitch + width * 2];
             if swap {
@@ -291,7 +339,7 @@ pub fn draw_packed(
             m.extend([(x0 / 2).min(last_macro) * 4, luma_at(x0), luma_at(x1)]);
         }
     });
-    for y in 0..height {
+    for y in rows.clone() {
         let s = &src.data[(y * src.height / height) * src.stride..];
         let d = &mut dst[y * pitch..y * pitch + width * 2];
         for (px, m) in d
@@ -335,6 +383,22 @@ pub fn draw_rgb_as_yuv(
     swap: bool,
     xs: &mut Vec<usize>,
 ) -> bool {
+    draw_rgb_as_yuv_rows(src, dst, width, height, pitch, swap, xs, 0..height)
+}
+
+/// [`draw_rgb_as_yuv`] over the output rows `rows` only (cut to the height; vstack#51).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_rgb_as_yuv_rows(
+    src: Picture<'_>,
+    dst: &mut [u8],
+    width: usize,
+    height: usize,
+    pitch: usize,
+    swap: bool,
+    xs: &mut Vec<usize>,
+    rows: Range<usize>,
+) -> bool {
+    let rows = rows.start.min(height)..rows.end.min(height);
     if width % 2 == 1 || !fits(&src, 4, dst, width, height, pitch, 2) {
         return false;
     }
@@ -349,7 +413,7 @@ pub fn draw_rgb_as_yuv(
     };
     if src.width == width && src.height == height {
         // the same size: pixel pairs straight from each row (no column map)
-        for y in 0..height {
+        for y in rows.clone() {
             let s = &src.data[y * src.stride..y * src.stride + width * 4];
             let d = &mut dst[y * pitch..y * pitch + width * 2];
             for (px, ab) in d
@@ -373,7 +437,7 @@ pub fn draw_rgb_as_yuv(
         }
     });
     let px4 = |s: &[u8], at: usize| -> [u8; 4] { s[at..at + 4].try_into().unwrap() };
-    for y in 0..height {
+    for y in rows.clone() {
         let s = &src.data[(y * src.height / height) * src.stride..];
         let d = &mut dst[y * pitch..y * pitch + width * 2];
         for (px, m) in d

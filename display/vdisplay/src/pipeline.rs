@@ -7,8 +7,9 @@
 use crate::audio::{self, Queue};
 use crate::config::{AudioSettings, AudioSource, AudioSync, Config, VideoBandwidth, VideoSettings};
 use crate::counters::Counters;
-use crate::kms::{drawable, KmsOutput, Picture, FOURCC_UYVY};
+use crate::kms::{KmsOutput, Picture};
 use crate::limiter::Processor;
+use crate::present::{pool_max, Drawer, Drawn, Mailbox, Pool};
 use av_ndi::ndi::{
     Held, HeldVideo, NdiReceiver, ReceivedAudio, ReceivedFrame, RecvBandwidth, RecvColor,
     RecvOptions,
@@ -77,7 +78,7 @@ impl AudioPath {
 
     /// Take one NDI audio frame: nothing unless the sound's source is NDI. `picture` carries
     /// the picture's measured path and its hold, which the alignment moves.
-    pub fn on_audio<F: VideoFrame>(
+    pub fn on_audio<F: DelayItem>(
         &mut self,
         mut a: ReceivedAudio,
         now: Instant,
@@ -197,7 +198,7 @@ fn samples_us(n: usize, rate: u32, ch: usize) -> i64 {
 
 /// No sound plays (off, no device, gone silent): the picture waits for nothing (slewed back),
 /// and the status shows no sound delay or offset.
-fn no_sound<F: VideoFrame>(picture: &Shared<F>, counters: &Counters) {
+fn no_sound<F: DelayItem>(picture: &Shared<F>, counters: &Counters) {
     picture.set_hold(Duration::ZERO);
     counters.sound_delay_us.store(0, Ordering::Relaxed);
     counters.av_offset_us.store(0, Ordering::Relaxed);
@@ -282,6 +283,18 @@ pub const MAX_HELD_BYTES: usize = 256 << 20;
 /// (4 ms per frame: 95 ms in ~0.8 s at 30 fps).
 pub const HOLD_STEP_US: i64 = 4_000;
 
+/// What the delay line holds: its size counts against [`MAX_HELD_BYTES`]. Since vstack#51's draw
+/// on arrival these are drawn output buffers ([`Drawn`]); a copied frame works too (tests).
+pub trait DelayItem {
+    fn bytes(&self) -> usize;
+}
+
+impl DelayItem for ReceivedFrame {
+    fn bytes(&self) -> usize {
+        self.data.len()
+    }
+}
+
 /// A picture the screen can draw: the SDK's own buffer ([`HeldVideo`], drawn without a copy and
 /// freed when dropped, vstack#51) or a copied frame.
 pub trait VideoFrame {
@@ -317,8 +330,9 @@ impl VideoFrame for ReceivedFrame {
     }
 }
 
-/// The pictures waiting for the screen, the picture's wait for the sound and its measured delay.
-pub struct Shared<F = HeldVideo> {
+/// The pictures waiting for the screen (drawn output buffers, vstack#51), the picture's wait for
+/// the sound and its measured delay.
+pub struct Shared<F = Drawn> {
     /// Frames by arrival, oldest first. A frame is due at its arrival + the hold; the screen
     /// takes the newest due one and the older due ones are dropped (newest wins). With no hold
     /// at most one waits. Its room for [`MAX_HELD_FRAMES`] + 1 is reserved at creation: no
@@ -374,21 +388,22 @@ pub fn slew(now: i64, target: i64) -> i64 {
     now + (target - now).clamp(-HOLD_STEP_US, HOLD_STEP_US)
 }
 
-impl<F: VideoFrame> Shared<F> {
-    fn hold(&self) -> Duration {
+impl<F: DelayItem> Shared<F> {
+    /// How long a frame waits for the sound now.
+    pub fn hold(&self) -> Duration {
         Duration::from_micros(self.hold_us.load(Ordering::Relaxed).max(0) as u64)
     }
 
     /// Drop every held frame a newer due one replaces at `now`, and the oldest past
     /// [`MAX_HELD_FRAMES`] or [`MAX_HELD_BYTES`] (the newest always stays). Returns how many went.
     fn prune(held: &mut VecDeque<(F, Instant)>, hold: Duration, now: Instant) -> u64 {
-        let mut bytes: usize = held.iter().map(|(f, _)| f.picture().data.len()).sum();
+        let mut bytes: usize = held.iter().map(|(f, _)| f.bytes()).sum();
         let mut gone = 0;
         while held.len() > 1
             && (held.len() > MAX_HELD_FRAMES || bytes > MAX_HELD_BYTES || held[1].1 + hold <= now)
         {
             if let Some((f, _)) = held.pop_front() {
-                bytes -= f.picture().data.len();
+                bytes -= f.bytes();
             }
             gone += 1;
         }
@@ -619,10 +634,12 @@ fn connect(configured: Option<&str>, options: RecvOptions) -> anyhow::Result<Ndi
     })
 }
 
-/// The input thread: connect, capture, hand out; reconnect on a source change or silence.
+/// The input thread: connect, capture, hand out (a picture to the drawer's [`Mailbox`], the
+/// sound to the queue); reconnect on a source change or silence.
 pub fn run_input(
     mut config: watch::Receiver<Config>,
     shared: Arc<Shared>,
+    arrivals: Arc<Mailbox<HeldVideo>>,
     queue: Arc<Queue>,
     counters: Arc<Counters>,
     running: Arc<AtomicBool>,
@@ -713,7 +730,8 @@ pub fn run_input(
                 Some(Held::Video(frame)) => {
                     last_frame = Instant::now();
                     Counters::add(&counters.video_received, 1);
-                    shared.offer(frame, last_frame, &counters);
+                    // drawn on arrival (vstack#51): the drawer gives the SDK's buffer back at once
+                    arrivals.put(frame, last_frame, &counters);
                 }
                 Some(Held::Audio(a)) => {
                     last_frame = Instant::now();
@@ -725,7 +743,8 @@ pub fn run_input(
         }
         counters.set_source(None);
         counters.set_receive(None);
-        // the old source's frames (SDK buffers holding its receiver open) go with it
+        // the old source's frames go with it (an SDK buffer holds its receiver open)
+        arrivals.clear();
         shared.clear();
         // Nothing is measured without a source: the status shows no stale offset or reduction,
         // and the picture of the next source waits for nothing until its sound is measured.
@@ -753,11 +772,13 @@ fn keep_console_hidden(console: &mut crate::console::Console, counters: &Counter
         .unwrap_or_else(|e| e.into_inner()) = error;
 }
 
-/// The video thread: open the configured output, present each newest frame, reopen on an output
-/// change or a failure.
+/// The video thread: open the configured output; per open a drawer thread draws each arriving
+/// frame into a free output buffer and hands it to the delay line ([`draw_frames`], vstack#51),
+/// and this thread flips the newest due one in on vblank; reopen on an output change or a failure.
 pub fn run_video(
     config: watch::Receiver<Config>,
     shared: Arc<Shared>,
+    arrivals: Arc<Mailbox<HeldVideo>>,
     counters: Arc<Counters>,
     running: Arc<AtomicBool>,
 ) {
@@ -767,9 +788,8 @@ pub fn run_video(
         // Before every open (the start, a reopen, each retry) and every CONSOLE_CHECK while
         // showing: the console never shows while no picture is out, also after this process.
         keep_console_hidden(&mut console, &counters);
-        let mut last_console = Instant::now();
         let want: Config = config.borrow().clone();
-        let mut out = match KmsOutput::open(&want.output) {
+        let out = match KmsOutput::open(&want.output) {
             Ok(o) => o,
             Err(e) => {
                 shared.picture_lost(&counters);
@@ -787,64 +807,114 @@ pub fn run_video(
         let format = out.format();
         shared.output_opened(format.is_yuv());
         counters.set_output_format(Some(format.name()));
-        let mut warned_fourcc: Option<u32> = None;
-        // a BGRA frame (a source with alpha) on a YUV output is converted per frame: said once
-        let mut noted_conversion = false;
-        while running.load(Ordering::Relaxed) && !want.reconfigures_picture(&config.borrow()) {
-            if last_console.elapsed() >= CONSOLE_CHECK {
-                // getty's restart (a logout on tty1) puts its VT back in text mode meanwhile
-                keep_console_hidden(&mut console, &counters);
-                last_console = Instant::now();
+        let pool = Pool::new(out.buffer_count(), pool_max(out.buffer_bytes()));
+        tracing::info!(
+            "video: drawing on arrival into up to {} buffers of {} bytes",
+            pool.max(),
+            out.buffer_bytes()
+        );
+        // a drawn buffer left from the last output is not this one's
+        shared.clear();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let drawer = std::thread::Builder::new()
+                .name("vdisplay-draw".into())
+                .spawn_scoped(s, || {
+                    draw_frames(&out, &pool, &arrivals, &shared, &counters, &stop);
+                });
+            if let Err(e) = drawer {
+                tracing::warn!("video: starting the drawer: {e}; reopening in {RETRY:?}");
+                std::thread::sleep(RETRY);
+                return;
             }
-            let Some((frame, at, due)) = shared.take(Duration::from_millis(200), &counters) else {
-                continue;
-            };
-            if !drawable(frame.fourcc(), format) {
-                // UYVY on an XRGB8888 output (the input reconnects for BGRX), or a FourCC the
-                // receiver never asks for.
-                Counters::add(&counters.video_unreadable, 1);
-                if warned_fourcc != Some(frame.fourcc()) {
-                    tracing::warn!(
-                        "video: frames in FourCC {:#010x} cannot be drawn on a {} output",
-                        frame.fourcc(),
-                        format.name()
-                    );
-                    warned_fourcc = Some(frame.fourcc());
-                }
-                continue;
-            }
-            if format.is_yuv() && frame.fourcc() != FOURCC_UYVY && !noted_conversion {
-                tracing::info!(
-                    "video: frames in FourCC {:#010x} (alpha) are converted to {} per frame",
-                    frame.fourcc(),
-                    format.name()
-                );
-                noted_conversion = true;
-            }
-            let drawn = out.draw(frame.fourcc(), frame.picture());
-            // the SDK's buffer goes back once drawn, before the flip waits a vblank
-            drop(frame);
-            let Some(draw) = drawn else {
-                Counters::add(&counters.video_unreadable, 1);
-                continue;
-            };
-            match out.flip() {
-                Ok(()) => {
-                    counters.note_draw(draw);
-                    shared.presented(at, due, Instant::now(), &counters)
-                }
-                Err(e) => {
-                    Counters::add(&counters.video_dropped, 1);
-                    tracing::warn!("video: {}: {e:#}; reopening in {RETRY:?}", out.label);
-                    std::thread::sleep(RETRY);
-                    break;
-                }
-            }
-        }
+            flip_frames(
+                &out,
+                &pool,
+                &want,
+                &config,
+                &shared,
+                &counters,
+                &running,
+                &mut console,
+            );
+            stop.store(true, Ordering::Relaxed);
+            arrivals.wake();
+        });
+        // the drawer is joined: what it drew for this output goes before the output does
+        shared.clear();
         // Reopened (a failure, a picture change) or stopping: the old output's delay no longer
         // holds until a frame is shown on the new one.
         shared.picture_lost(&counters);
         counters.set_output_format(None);
+    }
+}
+
+/// The flip side of one open: take the newest due drawn buffer, flip it in, count it presented;
+/// the buffer it replaces on screen goes back to the pool. Returns on a stop, a picture change
+/// or a failed flip.
+#[allow(clippy::too_many_arguments)]
+fn flip_frames(
+    out: &KmsOutput,
+    pool: &Arc<Pool>,
+    want: &Config,
+    config: &watch::Receiver<Config>,
+    shared: &Shared,
+    counters: &Counters,
+    running: &AtomicBool,
+    console: &mut crate::console::Console,
+) {
+    let mut last_console = Instant::now();
+    // the open scans buffer 0 out (cleared): it is free once another is on screen
+    let mut on_screen = Some(Drawn::on_screen(out.buffer_bytes(), pool));
+    while running.load(Ordering::Relaxed) && !want.reconfigures_picture(&config.borrow()) {
+        if last_console.elapsed() >= CONSOLE_CHECK {
+            // getty's restart (a logout on tty1) puts its VT back in text mode meanwhile
+            keep_console_hidden(console, counters);
+            last_console = Instant::now();
+        }
+        let Some((drawn, at, due)) = shared.take(Duration::from_millis(200), counters) else {
+            continue;
+        };
+        if !drawn.is_of(pool) {
+            continue;
+        }
+        match out.flip_to(drawn.idx) {
+            Ok(()) => {
+                counters.note_draw(drawn.draw);
+                shared.presented(at, due, Instant::now(), counters);
+                // the one it replaced is no longer scanned out: back to the pool
+                on_screen = Some(drawn);
+            }
+            Err(e) => {
+                Counters::add(&counters.video_dropped, 1);
+                tracing::warn!("video: {}: {e:#}; reopening in {RETRY:?}", out.label);
+                std::thread::sleep(RETRY);
+                break;
+            }
+        }
+    }
+    drop(on_screen);
+}
+
+/// The drawer of one open: each arriving frame drawn into a free output buffer ([`Drawer`]),
+/// its SDK buffer given back at once, the drawn buffer handed to the delay line. Returns on
+/// `stop`.
+fn draw_frames(
+    out: &KmsOutput,
+    pool: &Arc<Pool>,
+    arrivals: &Mailbox<HeldVideo>,
+    shared: &Shared,
+    counters: &Counters,
+    stop: &AtomicBool,
+) {
+    let mut drawer = Drawer::default();
+    while !stop.load(Ordering::Relaxed) {
+        let Some((frame, at)) = arrivals.take(Duration::from_millis(200)) else {
+            continue;
+        };
+        if let Some(drawn) = drawer.draw(out, pool, frame, shared.hold(), counters) {
+            shared.offer(drawn, at, counters);
+        }
     }
 }
 
