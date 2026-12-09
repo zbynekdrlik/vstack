@@ -125,31 +125,20 @@ fn a_registry_opens_a_path_once_while_used_and_again_after_its_last_user() {
     assert_eq!(R.count(), 0);
 }
 
-fn plane(handle: u32, only_this: bool, on_this: bool) -> PlaneView<u32> {
-    PlaneView {
-        handle,
-        only_this,
-        on_this,
-    }
+fn plane(handle: u32, only_this: bool) -> PlaneView<u32> {
+    PlaneView { handle, only_this }
 }
 
 #[test]
 fn a_crtc_leases_its_own_primary_never_one_another_screen_holds() {
-    // i915: each pipe's primary drives that pipe alone
-    let planes = [
-        plane(41, false, false),
-        plane(42, true, false),
-        plane(43, false, true),
-    ];
+    // i915: each pipe's primary drives that pipe alone; 43 is the one on this CRTC now
+    let planes = [plane(41, false), plane(42, true), plane(43, false)];
     assert_eq!(pick_plane(&planes, &[]), Some(42), "its own primary");
     // vstack#67 review: the kernel lets a lessee set a mode and flip only through
     // crtc->primary, so a plane that drives other CRTCs too (even the one on it now) would
     // fail at set_crtc while it takes a plane from another screen: none at all
     assert_eq!(pick_plane(&planes, &[42]), None, "never another primary");
-    assert_eq!(
-        pick_plane(&[plane(41, false, false), plane(43, false, true)], &[]),
-        None
-    );
+    assert_eq!(pick_plane(&[plane(41, false), plane(43, false)], &[]), None);
     assert_eq!(pick_plane::<u32>(&[], &[]), None);
 }
 

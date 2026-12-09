@@ -561,8 +561,6 @@ pub struct PlaneView<P> {
     pub handle: P,
     /// It can drive this CRTC and no other (the CRTC's own primary).
     pub only_this: bool,
-    /// It scans out on this CRTC now.
-    pub on_this: bool,
 }
 
 /// The primary plane to lease with a CRTC (vstack#67): the kernel lets a lessee set a mode and
@@ -643,7 +641,6 @@ fn primary_plane(
             views.push(PlaneView {
                 handle: h,
                 only_this: crtcs.len() == 1,
-                on_this: info.crtc() == Some(crtc),
             });
             formats.push((h, info.formats().to_vec()));
         }
