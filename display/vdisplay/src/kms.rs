@@ -509,6 +509,25 @@ impl std::fmt::Display for HeldElsewhere {
 
 impl std::error::Error for HeldElsewhere {}
 
+/// The open's refusal of a connector another screen drives.
+pub fn refuse_held(view: &ConnectorView) -> Result<()> {
+    if view.held {
+        bail!("{} is driven by another screen of this process", view.name);
+    }
+    Ok(())
+}
+
+/// The card's connectors that could be read, by handle.
+pub fn read_connectors<H: Copy, I>(
+    handles: &[H],
+    get: impl Fn(H, bool) -> Option<I>,
+) -> Vec<(H, I)> {
+    handles
+        .iter()
+        .filter_map(|h| get(*h, true).map(|i| (*h, i)))
+        .collect()
+}
+
 /// The cards an `auto` open tried (vstack#67): the error it ends with is the first "driven by
 /// another screen" (it says more than a later card's "not found"), else the last card's.
 #[derive(Default)]

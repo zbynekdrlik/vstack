@@ -141,24 +141,47 @@ fn a_crtc_leases_its_own_primary_never_one_another_screen_holds() {
         plane(42, true, false),
         plane(43, false, true),
     ];
-    assert_eq!(pick_plane(&planes, &[]), Some(42), "its own primary first");
-    assert_eq!(
-        pick_plane(&planes, &[42]),
-        Some(43),
-        "then the one on it now"
-    );
-    assert_eq!(
-        pick_plane(&planes, &[42, 43]),
-        Some(41),
-        "then any it can drive"
-    );
-    assert_eq!(pick_plane(&planes, &[41, 42, 43]), None);
-    assert_eq!(pick_plane::<u32>(&[], &[]), None);
-    // on this CRTC beats a plain one listed first
+    assert_eq!(pick_plane(&planes, &[]), Some(42), "its own primary");
+    // vstack#67 review: the kernel lets a lessee set a mode and flip only through
+    // crtc->primary, so a plane that drives other CRTCs too (even the one on it now) would
+    // fail at set_crtc while it takes a plane from another screen: none at all
+    assert_eq!(pick_plane(&planes, &[42]), None, "never another primary");
     assert_eq!(
         pick_plane(&[plane(41, false, false), plane(43, false, true)], &[]),
-        Some(43)
+        None
     );
+    assert_eq!(pick_plane::<u32>(&[], &[]), None);
+}
+
+#[test]
+fn a_held_pin_is_refused_as_held_so_an_auto_open_keeps_that_error() {
+    // vstack#67 review: the open must fail with HeldElsewhere itself, or Failures cannot
+    // prefer it over a later card's "not found"
+    let mut v = conn("HDMI-A-1", true);
+    assert!(refuse_held(&v).is_ok());
+    v.held = true;
+    let e = refuse_held(&v).unwrap_err();
+    assert!(e.downcast_ref::<HeldElsewhere>().is_some(), "{e:#}");
+    let mut f = Failures::default();
+    f.note(e.context("/dev/dri/card0"));
+    f.note(anyhow!("/dev/dri/card1: connector \"HDMI-A-1\" not found"));
+    assert_eq!(
+        format!("{:#}", f.error()),
+        "/dev/dri/card0: HDMI-A-1 is driven by another screen of this process"
+    );
+}
+
+#[test]
+fn listing_the_connectors_never_force_probes_them() {
+    // vstack#67 review: a forced probe on every open (and every 2 s retry of a failing one)
+    // would probe the connectors other screens are showing on; only the chosen one is forced
+    let calls = std::cell::RefCell::new(Vec::new());
+    let got = read_connectors(&[1u32, 2, 3], |h, force| {
+        calls.borrow_mut().push((h, force));
+        (h != 2).then_some(h * 10)
+    });
+    assert_eq!(got, vec![(1, 10), (3, 30)], "an unreadable one is left out");
+    assert_eq!(*calls.borrow(), vec![(1, false), (2, false), (3, false)]);
 }
 
 #[test]
