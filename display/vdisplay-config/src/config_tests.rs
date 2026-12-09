@@ -2,26 +2,37 @@ use super::*;
 
 #[test]
 fn a_minimal_config_takes_the_defaults() {
-    let cfg = Config::from_json(r#"{"version": 1}"#).unwrap();
-    assert_eq!(cfg, Config::default());
-    assert_eq!(cfg.video.ndi_source, None);
-    assert_eq!(cfg.audio.source, AudioSource::Ndi);
-    assert_eq!(cfg.audio.pcm, "default");
-    assert_eq!(cfg.audio.latency_ms, 60);
-    assert_eq!(cfg.audio.gain_db, 0.0);
-    assert_eq!(cfg.audio.limiter_ceiling_dbfs, Some(-1.0));
+    // a v1 file of nothing but its version is the default: one screen on the first connector
+    for text in [
+        r#"{"version": 1}"#,
+        r#"{"version": 2, "screens": {"auto": {}}}"#,
+    ] {
+        let cfg = Config::from_json(text).unwrap();
+        assert_eq!(cfg, Config::default(), "{text}");
+    }
+    let cfg = Config::default();
+    assert_eq!(cfg.version, 2);
+    assert_eq!(cfg.screens.keys().collect::<Vec<_>>(), ["auto"]);
+    let s = &cfg.screens["auto"];
+    assert!(s.enabled);
+    assert_eq!(s.video.ndi_source, None);
+    assert_eq!(s.audio.source, AudioSource::Ndi);
+    assert_eq!(s.audio.pcm, "default");
+    assert_eq!(s.audio.latency_ms, 60);
+    assert_eq!(s.audio.gain_db, 0.0);
+    assert_eq!(s.audio.limiter_ceiling_dbfs, Some(-1.0));
     assert_eq!(
-        (
-            cfg.output.card.as_str(),
-            cfg.output.connector.as_str(),
-            cfg.output.mode.as_str()
-        ),
-        ("auto", "auto", "auto")
+        (s.output.card.as_str(), s.output.mode.as_str()),
+        ("auto", "auto")
     );
+    // a v2 file with no screens shows nothing (every port dark)
+    let none = Config::from_json(r#"{"version": 2}"#).unwrap();
+    assert!(none.screens.is_empty());
+    assert_eq!(none.enabled().count(), 0);
 }
 
 #[test]
-fn a_full_config_round_trips() {
+fn a_full_v1_config_loads_as_the_screen_of_its_connector() {
     let text = r#"{
         "version": 1,
         "video": {"ndi_source": "STRIH (program)"},
@@ -30,14 +41,116 @@ fn a_full_config_round_trips() {
         "output": {"card": "/dev/dri/card1", "connector": "HDMI-A-1", "mode": "1920x1080@50"}
     }"#;
     let cfg = Config::from_json(text).unwrap();
-    assert_eq!(cfg.video.ndi_source.as_deref(), Some("STRIH (program)"));
-    assert_eq!(cfg.audio.source, AudioSource::Off);
-    assert_eq!(cfg.audio.dante_channel.as_deref(), Some("strih:1"));
-    assert_eq!(cfg.audio.gain_db, 24.5);
-    assert_eq!(cfg.audio.limiter_ceiling_dbfs, None);
-    assert_eq!(cfg.output.mode, "1920x1080@50");
+    assert_eq!(cfg.version, CONFIG_VERSION);
+    assert_eq!(cfg.screens.keys().collect::<Vec<_>>(), ["HDMI-A-1"]);
+    let s = &cfg.screens["HDMI-A-1"];
+    assert!(s.enabled);
+    assert_eq!(s.video.ndi_source.as_deref(), Some("STRIH (program)"));
+    assert_eq!(s.audio.source, AudioSource::Off);
+    assert_eq!(s.audio.dante_channel.as_deref(), Some("strih:1"));
+    assert_eq!(s.audio.gain_db, 24.5);
+    assert_eq!(s.audio.limiter_ceiling_dbfs, None);
+    assert_eq!(
+        s.output,
+        OutputSettings {
+            card: "/dev/dri/card1".into(),
+            mode: "1920x1080@50".into()
+        }
+    );
+    // saved as version 2, which reads back the same
+    let saved = cfg.to_json();
+    assert!(saved.contains("\"version\": 2"), "{saved}");
+    assert!(!saved.contains("connector"), "{saved}");
+    assert_eq!(Config::from_json(&saved).unwrap(), cfg);
+    assert!(saved.ends_with("}\n"));
+    // a v1 file is checked by the same rules, on its one screen
+    let err = Config::from_json(r#"{"version": 1, "audio": {"gain_db": 99}}"#).unwrap_err();
+    assert!(err.starts_with("screens.auto.audio.gain_db 99"), "{err}");
+}
+
+/// vstack#67: the screens of a v2 file, each its own, keyed by connector.
+#[test]
+fn a_v2_config_holds_a_screen_per_connector() {
+    let text = r#"{"version": 2, "screens": {
+        "HDMI-A-2": {"video": {"ndi_source": "B"}, "audio": {"pcm": "hdmi:CARD=PCH,DEV=1"}},
+        "HDMI-A-1": {"video": {"ndi_source": "A"}},
+        "HDMI-A-3": {"enabled": false}
+    }}"#;
+    let cfg = Config::from_json(text).unwrap();
+    // in key order whatever the file's order (a stable ETag)
+    assert_eq!(
+        cfg.screens.keys().collect::<Vec<_>>(),
+        ["HDMI-A-1", "HDMI-A-2", "HDMI-A-3"]
+    );
+    assert_eq!(cfg.screens["HDMI-A-2"].audio.pcm, "hdmi:CARD=PCH,DEV=1");
+    assert_eq!(
+        cfg.enabled().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        ["HDMI-A-1", "HDMI-A-2"]
+    );
     assert_eq!(Config::from_json(&cfg.to_json()).unwrap(), cfg);
-    assert!(cfg.to_json().ends_with("}\n"));
+    let err =
+        Config::from_json(r#"{"version": 2, "screens": {"A": {"output": {"connector": "x"}}}}"#)
+            .unwrap_err();
+    assert!(err.contains("connector"), "{err}");
+}
+
+#[test]
+fn the_screens_are_checked_by_key_and_each_by_its_rules() {
+    let with = |keys: &[&str]| Config {
+        version: CONFIG_VERSION,
+        screens: keys
+            .iter()
+            .map(|k| (k.to_string(), ScreenConfig::default()))
+            .collect(),
+    };
+    assert_eq!(with(&["HDMI-A-1", "HDMI-A-2", "auto"]).validate(), Ok(()));
+    assert_eq!(
+        with(&["HDMI-A-1", "hdmi-a-1"]).validate().unwrap_err(),
+        "screens.hdmi-a-1: a second screen on the same connector"
+    );
+    assert!(with(&[" "])
+        .validate()
+        .unwrap_err()
+        .starts_with("screens: an empty key"));
+    assert!(with(&[""])
+        .validate()
+        .unwrap_err()
+        .starts_with("screens: an empty key"));
+    let eight: Vec<String> = (1..=MAX_SCREENS).map(|i| format!("HDMI-A-{i}")).collect();
+    let eight: Vec<&str> = eight.iter().map(String::as_str).collect();
+    assert_eq!(with(&eight).validate(), Ok(()));
+    let mut nine = eight.clone();
+    nine.push("DP-1");
+    assert_eq!(
+        with(&nine).validate().unwrap_err(),
+        format!("screens: 9 screens, at most {MAX_SCREENS}")
+    );
+    let mut cfg = with(&["HDMI-A-1", "HDMI-A-2"]);
+    cfg.screens.get_mut("HDMI-A-2").unwrap().audio.gain_db = 41.0;
+    assert!(
+        cfg.validate()
+            .unwrap_err()
+            .starts_with("screens.HDMI-A-2.audio.gain_db 41"),
+        "{:?}",
+        cfg.validate()
+    );
+    // a dark screen is checked too: it can be switched on any moment
+    cfg.screens.get_mut("HDMI-A-2").unwrap().enabled = false;
+    assert!(cfg.validate().is_err());
+    for v in [0, 3] {
+        let c = Config {
+            version: v,
+            ..Config::default()
+        };
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .starts_with(&format!("version {v}")),
+            "{v}"
+        );
+    }
+    let err = Config::from_json(r#"{"version": 3}"#).unwrap_err();
+    assert!(err.starts_with("version 3"), "{err}");
 }
 
 #[test]
@@ -49,9 +162,8 @@ fn an_unknown_field_is_refused_not_ignored() {
 
 #[test]
 fn each_rule_names_its_field() {
-    type Break = fn(&mut Config);
-    let cases: [(&str, Break); 12] = [
-        ("version 2", |c| c.version = 2),
+    type Break = fn(&mut ScreenConfig);
+    let cases: [(&str, Break); 10] = [
         ("video.ndi_source", |c| {
             c.video.ndi_source = Some("  ".into())
         }),
@@ -71,34 +183,33 @@ fn each_rule_names_its_field() {
             c.audio.limiter_ceiling_dbfs = Some(0.5)
         }),
         ("output.card", |c| c.output.card = "".into()),
-        ("output.connector", |c| c.output.connector = " ".into()),
     ];
     for (field, break_it) in cases {
-        let mut cfg = Config::default();
+        let mut cfg = ScreenConfig::default();
         break_it(&mut cfg);
-        let err = cfg.validate().unwrap_err();
+        let err = cfg.validate("").unwrap_err();
         assert!(err.starts_with(field), "{field}: {err}");
     }
-    let mut cfg = Config::default();
+    let mut cfg = ScreenConfig::default();
     cfg.output.mode = "1920x1080".into();
-    assert!(cfg.validate().unwrap_err().starts_with("output.mode"));
+    assert!(cfg.validate("").unwrap_err().starts_with("output.mode"));
 }
 
 #[test]
 fn each_bound_itself_is_allowed() {
-    let mut cfg = Config::default();
+    let mut cfg = ScreenConfig::default();
     cfg.audio.latency_ms = LATENCY_MIN_MS;
     cfg.audio.gain_db = GAIN_MIN_DB;
     cfg.audio.limiter_ceiling_dbfs = Some(CEILING_MIN_DBFS);
-    cfg.validate().unwrap();
+    cfg.validate("").unwrap();
     cfg.audio.latency_ms = LATENCY_MAX_MS;
     cfg.audio.gain_db = GAIN_MAX_DB;
     cfg.audio.limiter_ceiling_dbfs = Some(CEILING_MAX_DBFS);
-    cfg.validate().unwrap();
+    cfg.validate("").unwrap();
     // Audio off needs no device.
     cfg.audio.source = AudioSource::Off;
     cfg.audio.pcm = String::new();
-    cfg.validate().unwrap();
+    cfg.validate("").unwrap();
 }
 
 #[test]
@@ -149,7 +260,7 @@ fn a_mode_is_auto_or_inside_the_bounds() {
 
 #[test]
 fn each_part_of_the_config_reopens_only_its_own_side() {
-    let base = Config::default();
+    let base = ScreenConfig::default();
     let mut video = base.clone();
     video.video.ndi_source = Some("STRIH-SNV (program)".into());
     let mut sound = base.clone();
@@ -159,7 +270,7 @@ fn each_part_of_the_config_reopens_only_its_own_side() {
     // vstack#51: the stream taken is the input's alone
     let mut bandwidth = base.clone();
     bandwidth.video.bandwidth = VideoBandwidth::Preview;
-    let flags = |new: &Config| {
+    let flags = |new: &ScreenConfig| {
         (
             base.reconnects(new),
             base.reconfigures_sound(new),
@@ -188,10 +299,10 @@ fn the_card_is_auto_or_a_drm_card_node_only() {
         "AUTO",
     ] {
         assert!(!is_card(bad), "{bad}");
-        let mut cfg = Config::default();
+        let mut cfg = ScreenConfig::default();
         cfg.output.card = bad.into();
         assert!(
-            cfg.validate().unwrap_err().starts_with("output.card"),
+            cfg.validate("").unwrap_err().starts_with("output.card"),
             "{bad}"
         );
     }
@@ -251,7 +362,7 @@ fn the_etag_follows_the_content() {
     let a = Config::default();
     let mut b = Config::default();
     assert_eq!(a.etag(), b.etag(), "equal configs, equal tags");
-    b.audio.gain_db = 6.0;
+    b.screens.get_mut("auto").unwrap().audio.gain_db = 6.0;
     assert_ne!(a.etag(), b.etag());
     let t = a.etag();
     assert!(
@@ -268,7 +379,8 @@ fn the_default_configs_etag_is_pinned() {
     // client holds: that must be a deliberate change. (Also what the live service sent on dev1.)
     // v0.1.36 added audio.sync (vstack#51): the default's tag moved from "252a8d5241f6f686".
     // v0.1.39 added video.bandwidth (vstack#51): it moved from "3d1a26ddd36e2a86".
-    assert_eq!(Config::default().etag(), "\"fb29d5ad2e0e6e78\"");
+    // v0.1.41 config version 2, screens keyed by connector (vstack#67): from "fb29d5ad2e0e6e78".
+    assert_eq!(Config::default().etag(), "\"08b9d1c2c8cf6bc8\"");
 }
 
 #[test]
@@ -340,11 +452,14 @@ fn a_listings_failures_are_named_and_the_rest_kept() {
 /// from before it still loads), anything else refused with the field named.
 #[test]
 fn the_bandwidth_is_full_or_preview_and_full_by_default() {
-    assert_eq!(Config::default().video.bandwidth, VideoBandwidth::Full);
+    assert_eq!(
+        ScreenConfig::default().video.bandwidth,
+        VideoBandwidth::Full
+    );
     let c = Config::from_json(r#"{"version": 1, "video": {"ndi_source": null}}"#).unwrap();
-    assert_eq!(c.video.bandwidth, VideoBandwidth::Full);
+    assert_eq!(c.screens["auto"].video.bandwidth, VideoBandwidth::Full);
     let c = Config::from_json(r#"{"version": 1, "video": {"bandwidth": "preview"}}"#).unwrap();
-    assert_eq!(c.video.bandwidth, VideoBandwidth::Preview);
+    assert_eq!(c.screens["auto"].video.bandwidth, VideoBandwidth::Preview);
     assert!(
         c.to_json().contains("\"bandwidth\": \"preview\""),
         "{}",
@@ -352,7 +467,7 @@ fn the_bandwidth_is_full_or_preview_and_full_by_default() {
     );
     for b in [VideoBandwidth::Full, VideoBandwidth::Preview] {
         let mut c = Config::default();
-        c.video.bandwidth = b;
+        c.screens.get_mut("auto").unwrap().video.bandwidth = b;
         assert_eq!(Config::from_json(&c.to_json()).unwrap(), c);
         assert_eq!(
             serde_json::to_value(b).unwrap(),
@@ -362,10 +477,27 @@ fn the_bandwidth_is_full_or_preview_and_full_by_default() {
     for bad in [r#""lowest""#, r#""Full""#, "100", "null"] {
         let text = format!(r#"{{"version": 1, "video": {{"bandwidth": {bad}}}}}"#);
         let err = Config::from_json(&text).unwrap_err();
-        // serde names a wrong word's variant; a number or null is refused as no enum value
+        // serde names a wrong word's variant; a number or null is refused as no enum value (a
+        // parsed value says "invalid type" where text says "expected value")
         assert!(
-            err.contains("unknown variant") || err.contains("expected value"),
+            err.contains("unknown variant") || err.contains("invalid type"),
             "{bad}: {err}"
+        );
+    }
+}
+
+#[test]
+fn auto_is_a_key_only_in_lower_case() {
+    // vstack#67 review: the open takes `auto` exactly, so "AUTO" would be looked up as a
+    // connector name and retried as not found for ever; validate refuses it by name
+    for k in ["Auto", "AUTO", "aUTO"] {
+        let cfg = Config {
+            version: CONFIG_VERSION,
+            screens: [(k.to_string(), ScreenConfig::default())].into(),
+        };
+        assert_eq!(
+            cfg.validate().unwrap_err(),
+            format!("screens.{k}: write auto in lower case (or name a DRM connector)")
         );
     }
 }

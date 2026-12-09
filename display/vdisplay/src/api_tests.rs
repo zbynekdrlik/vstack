@@ -5,15 +5,23 @@ use axum::http::Request;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
+/// Screens without threads: the API reads what the tests set in their counters.
+struct NoThreads;
+
+impl crate::screens::Launch for NoThreads {
+    fn screen(&self, _: &Arc<crate::screens::Screen>) {}
+    fn feed(&self, _: &Arc<crate::screens::Feeder>) {}
+}
+
 fn state(dir: &tempfile::TempDir) -> (AppState, watch::Receiver<Config>) {
     let (tx, rx) = watch::channel(Config::default());
+    let screens = crate::screens::Screens::new(Arc::new(NoThreads));
+    screens.apply(&Config::default());
     let s = AppState {
         run_id: run_id(0x18f, 7),
         config: tx,
         config_path: dir.path().join("vdisplay.json"),
-        counters: Arc::new(Counters::default()),
-        rates: Arc::new(Mutex::new(Rates::default())),
-        window: Arc::default(),
+        screens,
         put_lock: Arc::default(),
         config_error: Arc::default(),
         running: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -29,8 +37,23 @@ fn state(dir: &tempfile::TempDir) -> (AppState, watch::Receiver<Config>) {
             cards: vec![],
             errors: vec![],
         }),
+        connectors: Arc::new(|| vec!["HDMI-A-1".into(), "HDMI-A-2".into()]),
     };
     (s, rx)
+}
+
+/// The default config's one screen, running.
+fn screen(s: &AppState) -> Arc<crate::screens::Screen> {
+    s.screens.screen("auto").expect("the default screen runs")
+}
+
+fn counters(s: &AppState) -> Arc<Counters> {
+    screen(s).sink.counters.clone()
+}
+
+/// The default config's one screen, to change.
+fn auto(c: &mut Config) -> &mut crate::config::ScreenConfig {
+    c.screens.get_mut("auto").expect("the default screen")
 }
 
 async fn call(
@@ -54,49 +77,69 @@ async fn call(
 async fn the_status_carries_the_version_config_and_counters() {
     let dir = tempfile::tempdir().unwrap();
     let (s, _rx) = state(&dir);
-    Counters::add(&s.counters.video_presented, 7);
-    s.counters.set_source(Some("STRIH-SNV (interkom)".into()));
-    s.counters.av_offset_us.store(-1500, Ordering::Relaxed);
-    s.counters
+    Counters::add(&counters(&s).video_presented, 7);
+    counters(&s).set_source(Some("STRIH-SNV (interkom)".into()));
+    counters(&s).av_offset_us.store(-1500, Ordering::Relaxed);
+    counters(&s)
         .limiter_reduction_mdb
         .store(-3250, Ordering::Relaxed);
-    s.rates.lock().unwrap().video_presented_fps = 50.0;
+    screen(&s).rates.lock().unwrap().video_presented_fps = 50.0;
     let (code, v) = call(&s, "GET", "/api/status", "").await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(v["app"], "vdisplay");
     assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(v["config"]["output"]["mode"], "auto");
-    assert_eq!(v["ndi_connected"], true);
-    assert_eq!(v["ndi_source_name"], "STRIH-SNV (interkom)");
-    assert_eq!(v["totals"]["video_presented"], 7);
-    assert_eq!(v["rates"]["video_presented_fps"], 50.0);
-    assert_eq!(v["av_offset_ms"], -1.5);
-    assert_eq!(v["limiter_reduction_db"], -3.25);
+    assert_eq!(v["config"]["screens"]["auto"]["output"]["mode"], "auto");
+    assert_eq!(v["screens"]["auto"]["ndi_connected"], true);
+    assert_eq!(
+        v["screens"]["auto"]["ndi_source_name"],
+        "STRIH-SNV (interkom)"
+    );
+    assert_eq!(v["screens"]["auto"]["totals"]["video_presented"], 7);
+    assert_eq!(v["screens"]["auto"]["rates"]["video_presented_fps"], 50.0);
+    assert_eq!(v["screens"]["auto"]["av_offset_ms"], -1.5);
+    assert_eq!(v["screens"]["auto"]["limiter_reduction_db"], -3.25);
     // nothing measured yet: no sound or picture delay, no wait, no console problem
-    assert_eq!(v["sound_delay_ms"], serde_json::Value::Null);
-    assert_eq!(v["picture_delay_ms"], serde_json::Value::Null);
-    assert_eq!(v["picture_hold_ms"], 0.0);
+    assert_eq!(
+        v["screens"]["auto"]["sound_delay_ms"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        v["screens"]["auto"]["picture_delay_ms"],
+        serde_json::Value::Null
+    );
+    assert_eq!(v["screens"]["auto"]["picture_hold_ms"], 0.0);
     assert_eq!(v["console_error"], serde_json::Value::Null);
     // vstack#51: no receiver, no output yet
-    assert_eq!(v["ndi_color"], serde_json::Value::Null);
-    assert_eq!(v["ndi_bandwidth"], serde_json::Value::Null);
-    assert_eq!(v["output_format"], serde_json::Value::Null);
-    assert!(v["totals"]["cpu_us"].as_u64().unwrap() > 0);
-    s.counters
-        .set_receive(Some(("UYVY_BGRA", crate::config::VideoBandwidth::Preview)));
-    s.counters.set_output_format(Some("YUYV"));
-    s.counters.sound_delay_us.store(123_500, Ordering::Relaxed);
-    s.counters.picture_delay_us.store(97_250, Ordering::Relaxed);
-    s.counters.picture_hold_us.store(72_500, Ordering::Relaxed);
-    *s.counters.console_error.lock().unwrap() = Some("KDSETMODE: EPERM".into());
+    assert_eq!(v["screens"]["auto"]["ndi_color"], serde_json::Value::Null);
+    assert_eq!(
+        v["screens"]["auto"]["ndi_bandwidth"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        v["screens"]["auto"]["output_format"],
+        serde_json::Value::Null
+    );
+    assert!(v["screens"]["auto"]["totals"]["cpu_us"].as_u64().unwrap() > 0);
+    counters(&s).set_receive(Some(("UYVY_BGRA", crate::config::VideoBandwidth::Preview)));
+    counters(&s).set_output_format(Some("YUYV"));
+    counters(&s)
+        .sound_delay_us
+        .store(123_500, Ordering::Relaxed);
+    counters(&s)
+        .picture_delay_us
+        .store(97_250, Ordering::Relaxed);
+    counters(&s)
+        .picture_hold_us
+        .store(72_500, Ordering::Relaxed);
+    *counters(&s).console_error.lock().unwrap() = Some("KDSETMODE: EPERM".into());
     let (_, v) = call(&s, "GET", "/api/status", "").await;
-    assert_eq!(v["sound_delay_ms"], 123.5);
-    assert_eq!(v["picture_delay_ms"], 97.25);
-    assert_eq!(v["picture_hold_ms"], 72.5);
+    assert_eq!(v["screens"]["auto"]["sound_delay_ms"], 123.5);
+    assert_eq!(v["screens"]["auto"]["picture_delay_ms"], 97.25);
+    assert_eq!(v["screens"]["auto"]["picture_hold_ms"], 72.5);
     assert_eq!(v["console_error"], "KDSETMODE: EPERM");
-    assert_eq!(v["ndi_color"], "UYVY_BGRA");
-    assert_eq!(v["ndi_bandwidth"], "preview");
-    assert_eq!(v["output_format"], "YUYV");
+    assert_eq!(v["screens"]["auto"]["ndi_color"], "UYVY_BGRA");
+    assert_eq!(v["screens"]["auto"]["ndi_bandwidth"], "preview");
+    assert_eq!(v["screens"]["auto"]["output_format"], "YUYV");
     assert!(v["problems"]
         .as_array()
         .unwrap()
@@ -109,11 +152,11 @@ async fn a_valid_config_is_saved_and_applied_live() {
     let dir = tempfile::tempdir().unwrap();
     let (s, mut rx) = state(&dir);
     let mut cfg = Config::default();
-    cfg.output.mode = "1920x1080@50".into();
-    cfg.audio.gain_db = 24.0;
+    auto(&mut cfg).output.mode = "1920x1080@50".into();
+    auto(&mut cfg).audio.gain_db = 24.0;
     let (code, v) = call(&s, "PUT", "/api/config", &cfg.to_json()).await;
     assert_eq!(code, StatusCode::OK);
-    assert_eq!(v["output"]["mode"], "1920x1080@50");
+    assert_eq!(v["screens"]["auto"]["output"]["mode"], "1920x1080@50");
     assert!(rx.has_changed().unwrap(), "the pipelines are told");
     assert_eq!(*rx.borrow_and_update(), cfg);
     let saved = std::fs::read_to_string(dir.path().join("vdisplay.json")).unwrap();
@@ -121,7 +164,7 @@ async fn a_valid_config_is_saved_and_applied_live() {
     assert!(!dir.path().join("vdisplay.json.tmp").exists());
     let (code, v) = call(&s, "GET", "/api/config", "").await;
     assert_eq!(code, StatusCode::OK);
-    assert_eq!(v["audio"]["gain_db"], 24.0);
+    assert_eq!(v["screens"]["auto"]["audio"]["gain_db"], 24.0);
 }
 
 #[tokio::test]
@@ -137,7 +180,10 @@ async fn a_refused_config_changes_nothing() {
     .await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
     assert!(
-        v["error"].as_str().unwrap().starts_with("output.mode"),
+        v["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("screens.auto.output.mode"),
         "{v}"
     );
     assert!(!rx.has_changed().unwrap());
@@ -160,7 +206,12 @@ async fn the_rates_follow_the_counters() {
     let counters = Arc::new(Counters::default());
     let rates = Arc::new(Mutex::new(Rates::default()));
     let window = Arc::new(Mutex::new(None));
-    let task = tokio::spawn(run_rates(counters.clone(), rates.clone(), window.clone()));
+    let task = tokio::spawn(run_rates(
+        counters.clone(),
+        rates.clone(),
+        window.clone(),
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    ));
     tokio::task::yield_now().await;
     // a frame right after start never reads as a rate over a microsecond window
     Counters::add(&counters.video_dropped, 1);
@@ -194,7 +245,12 @@ async fn the_rates_carry_the_draws_and_the_page_faults() {
     let counters = Arc::new(Counters::default());
     let rates = Arc::new(Mutex::new(Rates::default()));
     let window = Arc::new(Mutex::new(None));
-    let task = tokio::spawn(run_rates(counters.clone(), rates.clone(), window.clone()));
+    let task = tokio::spawn(run_rates(
+        counters.clone(),
+        rates.clone(),
+        window.clone(),
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    ));
     tokio::task::yield_now().await;
     for us in [900, 1100, 1000] {
         counters.note_draw(Duration::from_micros(us));
@@ -222,7 +278,7 @@ async fn the_websocket_sends_the_status() {
     use futures_util::StreamExt;
     let dir = tempfile::tempdir().unwrap();
     let (s, _rx) = state(&dir);
-    Counters::add(&s.counters.video_presented, 3);
+    Counters::add(&counters(&s).video_presented, 3);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, router(s)).await });
@@ -236,7 +292,7 @@ async fn the_websocket_sends_the_status() {
         .unwrap();
     let v: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
     assert_eq!(v["app"], "vdisplay");
-    assert_eq!(v["totals"]["video_presented"], 3);
+    assert_eq!(v["screens"]["auto"]["totals"]["video_presented"], 3);
     server.abort();
 }
 
@@ -247,7 +303,7 @@ async fn concurrent_puts_leave_the_file_and_the_live_config_the_same() {
     let puts = (0..8).map(|i| {
         let s = s.clone();
         let mut cfg = Config::default();
-        cfg.audio.gain_db = i as f32;
+        auto(&mut cfg).audio.gain_db = i as f32;
         tokio::spawn(async move { call(&s, "PUT", "/api/config", &cfg.to_json()).await })
     });
     for p in puts.collect::<Vec<_>>() {
@@ -261,14 +317,14 @@ async fn concurrent_puts_leave_the_file_and_the_live_config_the_same() {
 async fn a_refused_start_config_shows_in_the_status_until_a_valid_put() {
     let dir = tempfile::tempdir().unwrap();
     let (s, _rx) = state(&dir);
-    *s.config_error.lock().unwrap() = Some("vdisplay.json: version 2".into());
+    *s.config_error.lock().unwrap() = Some("vdisplay.json: version 3".into());
     let (_, v) = call(&s, "GET", "/api/status", "").await;
-    assert_eq!(v["config_error"], "vdisplay.json: version 2");
-    let (code, _) = call(&s, "PUT", "/api/config", r#"{"version": 2}"#).await;
+    assert_eq!(v["config_error"], "vdisplay.json: version 3");
+    let (code, _) = call(&s, "PUT", "/api/config", r#"{"version": 3}"#).await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
     let (_, v) = call(&s, "GET", "/api/status", "").await;
     assert_eq!(
-        v["config_error"], "vdisplay.json: version 2",
+        v["config_error"], "vdisplay.json: version 3",
         "a refused PUT keeps it"
     );
     call(&s, "PUT", "/api/config", &Config::default().to_json()).await;
@@ -411,7 +467,7 @@ async fn a_write_against_a_stale_revision_is_refused() {
     let tag = tag.expect("GET /api/config carries an ETag");
     assert_eq!(tag, Config::default().etag());
     let mut first = Config::default();
-    first.audio.gain_db = 6.0;
+    auto(&mut first).audio.gain_db = 6.0;
     let (code, new_tag, _) =
         call_with(&s, "PUT", "/api/config", &first.to_json(), Some(&tag)).await;
     assert_eq!(code, StatusCode::OK);
@@ -422,18 +478,18 @@ async fn a_write_against_a_stale_revision_is_refused() {
     );
     // the second editor's write names the old revision: refused, nothing changes
     let mut second = Config::default();
-    second.audio.gain_db = -6.0;
+    auto(&mut second).audio.gain_db = -6.0;
     let (code, _, v) = call_with(&s, "PUT", "/api/config", &second.to_json(), Some(&tag)).await;
     assert_eq!(code, StatusCode::PRECONDITION_FAILED);
     assert!(
         v["error"].as_str().unwrap().starts_with("config changed"),
         "{v}"
     );
-    assert_eq!(rx.borrow().audio.gain_db, 6.0);
+    assert_eq!(rx.borrow().screens["auto"].audio.gain_db, 6.0);
     // without If-Match a write is taken as is
     let (code, _, _) = call_with(&s, "PUT", "/api/config", &second.to_json(), None).await;
     assert_eq!(code, StatusCode::OK);
-    assert_eq!(rx.borrow().audio.gain_db, -6.0);
+    assert_eq!(rx.borrow().screens["auto"].audio.gain_db, -6.0);
 }
 
 #[tokio::test]
@@ -455,7 +511,7 @@ async fn if_match_star_passes_and_a_weak_tag_is_stale() {
     let (s, rx) = state(&dir);
     let tag = Config::default().etag();
     let mut c = Config::default();
-    c.audio.gain_db = 3.0;
+    auto(&mut c).audio.gain_db = 3.0;
     let (code, _, _) = call_with(
         &s,
         "PUT",
@@ -471,14 +527,14 @@ async fn if_match_star_passes_and_a_weak_tag_is_stale() {
     assert_eq!(code, StatusCode::PRECONDITION_FAILED);
     let list = format!("\"0000000000000000\", {tag}");
     let mut d = Config::default();
-    d.audio.gain_db = 1.0;
+    auto(&mut d).audio.gain_db = 1.0;
     let (code, _, _) = call_with(&s, "PUT", "/api/config", &d.to_json(), Some(&list)).await;
     assert_eq!(code, StatusCode::OK);
-    assert_eq!(rx.borrow().audio.gain_db, 1.0);
+    assert_eq!(rx.borrow().screens["auto"].audio.gain_db, 1.0);
     let (code, _, _) = call_with(&s, "PUT", "/api/config", &c.to_json(), Some("*")).await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(
-        rx.borrow().audio.gain_db,
+        rx.borrow().screens["auto"].audio.gain_db,
         3.0,
         "* takes whatever is current"
     );
@@ -524,7 +580,7 @@ async fn repeated_if_match_lines_are_one_list() {
     let (s, rx) = state(&dir);
     let tag = Config::default().etag();
     let mut c = Config::default();
-    c.audio.gain_db = 2.0;
+    auto(&mut c).audio.gain_db = 2.0;
     let req = Request::builder()
         .method("PUT")
         .uri("/api/config")
@@ -538,7 +594,7 @@ async fn repeated_if_match_lines_are_one_list() {
         StatusCode::OK,
         "the second line names the current tag"
     );
-    assert_eq!(rx.borrow().audio.gain_db, 2.0);
+    assert_eq!(rx.borrow().screens["auto"].audio.gain_db, 2.0);
 }
 
 #[tokio::test]
@@ -724,9 +780,9 @@ async fn the_status_carries_the_run_and_the_services_own_verdict() {
     assert_eq!(v["health"], "bad");
     assert_eq!(
         v["problems"],
-        serde_json::json!(["no NDI source connected (fleet default): nothing on the screen"])
+        serde_json::json!(["auto: no NDI source connected (fleet default): nothing on the screen"])
     );
-    s.counters.set_source(Some("STRIH-SNV (program)".into()));
+    counters(&s).set_source(Some("STRIH-SNV (program)".into()));
     let fine = Rates {
         video_received_fps: 50.0,
         video_presented_fps: 50.0,
@@ -735,7 +791,7 @@ async fn the_status_carries_the_run_and_the_services_own_verdict() {
         audio_underruns_ps: 0.0,
         ..Default::default()
     };
-    *s.window.lock().unwrap() = Some(crate::config::HealthWindow {
+    *screen(&s).window.lock().unwrap() = Some(crate::config::HealthWindow {
         secs: 5.0,
         rates: fine,
         av_offset_ms: 0.0,
@@ -760,18 +816,22 @@ async fn the_schema_is_the_configs() {
     let (s, _rx) = state(&dir);
     let (code, v) = call(&s, "GET", "/api/schema", "").await;
     assert_eq!(code, StatusCode::OK);
-    assert_eq!(v, crate::config::config_schema());
+    // the box's connectors are its screens (vstack#67)
+    let names = ["HDMI-A-1".to_string(), "HDMI-A-2".to_string()];
+    assert_eq!(v, crate::config::config_schema(&names));
+    let item = &v["properties"]["screens"]["additionalProperties"];
     assert_eq!(
-        v["properties"]["audio"]["properties"]["pcm"]["x-options"],
+        item["properties"]["audio"]["properties"]["pcm"]["x-options"],
         "pcms"
     );
+    assert_eq!(v["properties"]["screens"]["properties"]["HDMI-A-2"], *item);
 }
 
 #[test]
 fn a_change_line_names_who_before_and_after() {
     let before = Config::default();
     let mut after = Config::default();
-    after.audio.gain_db = 6.0;
+    auto(&mut after).audio.gain_db = 6.0;
     let p = std::path::Path::new("/etc/vstack/vdisplay.json");
     let line = change_line("10.77.8.5:51000 (dcontroller)", &before, &after, p);
     assert!(
@@ -831,7 +891,7 @@ async fn a_put_is_applied_through_the_server_that_keeps_the_peer() {
     let app = router(s).into_make_service_with_connect_info::<std::net::SocketAddr>();
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     let mut cfg = Config::default();
-    cfg.audio.gain_db = 3.0;
+    auto(&mut cfg).audio.gain_db = 3.0;
     let body = cfg.to_json();
     let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -847,6 +907,6 @@ async fn a_put_is_applied_through_the_server_that_keeps_the_peer() {
     let mut out = String::new();
     conn.read_to_string(&mut out).await.unwrap();
     assert!(out.starts_with("HTTP/1.1 200"), "{out}");
-    assert_eq!(rx.borrow().audio.gain_db, 3.0);
+    assert_eq!(rx.borrow().screens["auto"].audio.gain_db, 3.0);
     server.abort();
 }

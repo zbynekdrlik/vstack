@@ -4,6 +4,7 @@ fn conn(name: &str, connected: bool) -> ConnectorView {
     ConnectorView {
         name: name.into(),
         connected,
+        held: false,
     }
 }
 
@@ -21,6 +22,187 @@ fn auto_takes_the_first_connected_connector_and_a_name_is_a_pin() {
     assert_eq!(pick_connector(&conns, "eDP-1"), Some(0));
     assert_eq!(pick_connector(&conns, "DP-1"), None, "never another");
     assert_eq!(pick_connector(&[conn("HDMI-A-1", false)], "auto"), None);
+}
+
+#[test]
+fn auto_skips_a_connector_another_screen_drives_and_a_pin_still_names_it() {
+    // vstack#67: the N100's three HDMI ports, the first driven by another screen.
+    let mut conns = [
+        conn("HDMI-A-1", true),
+        conn("HDMI-A-2", true),
+        conn("HDMI-A-3", true),
+    ];
+    conns[0].held = true;
+    assert_eq!(pick_connector(&conns, "auto"), Some(1));
+    // the open refuses a held pin by name, so the pick must name it, never move on
+    assert_eq!(pick_connector(&conns, "HDMI-A-1"), Some(0));
+    conns[1].held = true;
+    conns[2].held = true;
+    assert_eq!(pick_connector(&conns, "auto"), None, "every port held");
+}
+
+#[test]
+fn two_outputs_never_share_a_crtc() {
+    // a connector's possible CRTCs in the kernel's order; the first ones taken by other screens
+    assert_eq!(pick_free([31u32, 32, 33], &[]), Some(31));
+    assert_eq!(pick_free([31u32, 32, 33], &[31]), Some(32));
+    assert_eq!(pick_free([31u32, 32, 33], &[32, 31]), Some(33));
+    assert_eq!(pick_free([31u32, 32, 33], &[31, 32, 33]), None);
+    assert_eq!(
+        pick_free([31u32, 32], &[33]),
+        Some(31),
+        "a held CRTC it cannot use"
+    );
+}
+
+#[test]
+fn holds_free_only_the_screens_own_and_list_what_is_taken() {
+    let mut h: Holds<u32, u32, u32> = Holds::default();
+    assert!(h.is_empty());
+    h.take((1, 31, 41));
+    h.take((2, 32, 42));
+    assert!(!h.is_empty());
+    assert_eq!(h.len(), 2);
+    assert!(h.connector_held(1) && h.connector_held(2) && !h.connector_held(3));
+    assert_eq!((h.crtcs(), h.planes()), (vec![31, 32], vec![41, 42]));
+    // another screen's triple is never freed by a near match
+    h.free((1, 32, 41));
+    h.free((1, 31, 42));
+    assert_eq!(h.len(), 2);
+    h.free((1, 31, 41));
+    assert_eq!((h.len(), h.crtcs()), (1, vec![32]));
+    assert!(!h.connector_held(1));
+    h.free((2, 32, 42));
+    assert!(h.is_empty());
+    h.free((2, 32, 42));
+    assert!(h.is_empty(), "freeing twice is harmless");
+}
+
+#[test]
+fn a_dropped_claim_frees_its_hold_for_another_screen() {
+    let holds: Arc<Mutex<Holds<u32, u32, u32>>> = Arc::default();
+    let a = {
+        let mut g = holds.lock().unwrap();
+        Claim::take(&holds, &mut g, (1, 31, 41))
+    };
+    let b = {
+        let mut g = holds.lock().unwrap();
+        Claim::take(&holds, &mut g, (2, 32, 42))
+    };
+    assert_eq!(holds.lock().unwrap().len(), 2);
+    drop(a);
+    let g = holds.lock().unwrap();
+    assert_eq!((g.len(), g.crtcs()), (1, vec![32]));
+    drop(g);
+    drop(b);
+    assert!(holds.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_registry_opens_a_path_once_while_used_and_again_after_its_last_user() {
+    static R: Registry<u32> = Registry::new();
+    let opens = std::sync::atomic::AtomicU32::new(0);
+    let open = || Ok(opens.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
+    let a = R.get("/dev/dri/card0", open).unwrap();
+    let b = R.get("/dev/dri/card0", open).unwrap();
+    let c = R.get("/dev/dri/card1", open).unwrap();
+    assert_eq!((*a, *b, *c), (1, 1, 2), "card0 once, card1 its own");
+    assert_eq!(R.count(), 2);
+    let a2 = a.clone();
+    drop(a);
+    drop(b);
+    assert_eq!(*a2, 1, "a clone holds it");
+    assert_eq!(R.count(), 2);
+    drop(a2);
+    assert_eq!(R.count(), 1, "the last user closed card0");
+    let again = R.get("/dev/dri/card0", open).unwrap();
+    assert_eq!(*again, 3, "opened fresh");
+    drop(c);
+    drop(again);
+    assert_eq!(R.count(), 0);
+    // a failed open leaves nothing behind
+    assert!(R.get("/dev/dri/card9", || Err(anyhow!("no card"))).is_err());
+    assert_eq!(R.count(), 0);
+}
+
+fn plane(handle: u32, only_this: bool) -> PlaneView<u32> {
+    PlaneView { handle, only_this }
+}
+
+#[test]
+fn a_crtc_leases_its_own_primary_never_one_another_screen_holds() {
+    // i915: each pipe's primary drives that pipe alone; 43 is the one on this CRTC now
+    let planes = [plane(41, false), plane(42, true), plane(43, false)];
+    assert_eq!(pick_plane(&planes, &[]), Some(42), "its own primary");
+    // vstack#67 review: the kernel lets a lessee set a mode and flip only through
+    // crtc->primary, so a plane that drives other CRTCs too (even the one on it now) would
+    // fail at set_crtc while it takes a plane from another screen: none at all
+    assert_eq!(pick_plane(&planes, &[42]), None, "never another primary");
+    assert_eq!(pick_plane(&[plane(41, false), plane(43, false)], &[]), None);
+    assert_eq!(pick_plane::<u32>(&[], &[]), None);
+}
+
+#[test]
+fn a_held_pin_is_refused_as_held_so_an_auto_open_keeps_that_error() {
+    // vstack#67 review: the open must fail with HeldElsewhere itself, or Failures cannot
+    // prefer it over a later card's "not found"
+    let mut v = conn("HDMI-A-1", true);
+    assert!(refuse_held(&v).is_ok());
+    v.held = true;
+    let e = refuse_held(&v).unwrap_err();
+    assert!(e.downcast_ref::<HeldElsewhere>().is_some(), "{e:#}");
+    let mut f = Failures::default();
+    f.note(e.context("/dev/dri/card0"));
+    f.note(anyhow!("/dev/dri/card1: connector \"HDMI-A-1\" not found"));
+    assert_eq!(
+        format!("{:#}", f.error()),
+        "/dev/dri/card0: HDMI-A-1 is driven by another screen of this process"
+    );
+}
+
+#[test]
+fn listing_the_connectors_never_force_probes_them() {
+    // vstack#67 review: a forced probe on every open (and every 2 s retry of a failing one)
+    // would probe the connectors other screens are showing on; only the chosen one is forced
+    let calls = std::cell::RefCell::new(Vec::new());
+    let got = read_connectors(&[1u32, 2, 3], |h, force| {
+        calls.borrow_mut().push((h, force));
+        (h != 2).then_some(h * 10)
+    });
+    assert_eq!(got, vec![(1, 10), (3, 30)], "an unreadable one is left out");
+    assert_eq!(*calls.borrow(), vec![(1, false), (2, false), (3, false)]);
+}
+
+#[test]
+fn an_auto_open_ends_with_the_connector_another_screen_drives() {
+    assert_eq!(Failures::default().error().to_string(), "no DRM card found");
+    let mut f = Failures::default();
+    f.note(anyhow!("card0: no connector HDMI-A-1"));
+    f.note(anyhow!("card1: no connector HDMI-A-1"));
+    assert_eq!(
+        f.error().to_string(),
+        "card1: no connector HDMI-A-1",
+        "the last card's"
+    );
+    let mut f = Failures::default();
+    f.note(anyhow::Error::from(HeldElsewhere("HDMI-A-1".into())).context("card0"));
+    f.note(anyhow!("card1: no connector HDMI-A-1"));
+    f.note(anyhow::Error::from(HeldElsewhere("HDMI-A-1".into())).context("card2"));
+    assert_eq!(
+        f.error().to_string(),
+        "card0",
+        "the first held, never a later card's"
+    );
+}
+
+#[test]
+fn a_connector_driven_by_another_screen_names_itself() {
+    let e: anyhow::Error = HeldElsewhere("HDMI-A-1".into()).into();
+    assert!(e.downcast_ref::<HeldElsewhere>().is_some());
+    assert_eq!(
+        e.to_string(),
+        "HDMI-A-1 is driven by another screen of this process"
+    );
 }
 
 fn mode(width: u32, height: u32, refresh_hz: u32, preferred: bool, interlaced: bool) -> ModeView {

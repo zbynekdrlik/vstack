@@ -18,7 +18,7 @@ use drm::Device as _;
 use std::ops::Range;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::ptr::NonNull;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 /// How long a page flip may take before the output counts as stuck (a vblank is at most ~42 ms).
@@ -30,15 +30,27 @@ pub struct ConnectorView {
     /// The kernel's name, e.g. `HDMI-A-1`.
     pub name: String,
     pub connected: bool,
+    /// Another screen of this process drives it (vstack#67).
+    pub held: bool,
 }
 
-/// The connector to drive: `auto` = the first connected one; a name = that connector (any case),
-/// connected or not, since an HDMI->SDI converter may not report a sink. A pin: never another.
+/// The connector to drive: `auto` = the first connected one no other screen holds; a name = that
+/// connector (any case), connected or not, since an HDMI->SDI converter may not report a sink. A
+/// pin: never another (a held pin is still picked, and the open refuses it by name).
 pub fn pick_connector(conns: &[ConnectorView], want: &str) -> Option<usize> {
     if want == "auto" {
-        return conns.iter().position(|c| c.connected);
+        return conns.iter().position(|c| c.connected && !c.held);
     }
     conns.iter().position(|c| c.name.eq_ignore_ascii_case(want))
+}
+
+/// The first of `candidates` (a connector's possible CRTCs, in the kernel's order) that no other
+/// screen holds (vstack#67: two outputs on one card must not share a CRTC).
+pub fn pick_free<T: PartialEq + Copy>(
+    candidates: impl IntoIterator<Item = T>,
+    held: &[T],
+) -> Option<T> {
+    candidates.into_iter().find(|c| !held.contains(c))
 }
 
 /// A mode as the decisions see it.
@@ -300,6 +312,266 @@ pub struct KmsOutput {
     format: OutFormat,
     /// This process set the CRTC's mode (only then does Drop turn it off).
     mode_set: bool,
+    /// The connector and CRTC this output leased from its card's master (vstack#67). Declared
+    /// last: it frees them for another screen only after `card` (the lease's fd) has closed.
+    _lease: Lease,
+}
+
+/// What one card's screens hold (vstack#67): per screen, its connector, the CRTC driving it and
+/// that CRTC's primary plane. Two screens never share any of the three.
+#[derive(Debug)]
+pub struct Holds<C, R, P> {
+    held: Vec<(C, R, P)>,
+}
+
+impl<C, R, P> Default for Holds<C, R, P> {
+    fn default() -> Self {
+        Self { held: Vec::new() }
+    }
+}
+
+impl<C: PartialEq + Copy, R: PartialEq + Copy, P: PartialEq + Copy> Holds<C, R, P> {
+    pub fn connector_held(&self, c: C) -> bool {
+        self.held.iter().any(|h| h.0 == c)
+    }
+
+    pub fn crtcs(&self) -> Vec<R> {
+        self.held.iter().map(|h| h.1).collect()
+    }
+
+    pub fn planes(&self) -> Vec<P> {
+        self.held.iter().map(|h| h.2).collect()
+    }
+
+    pub fn take(&mut self, t: (C, R, P)) {
+        self.held.push(t);
+    }
+
+    /// Free one hold of `t` (a screen's own; another's is never touched).
+    pub fn free(&mut self, t: (C, R, P)) {
+        if let Some(i) = self.held.iter().position(|h| *h == t) {
+            self.held.remove(i);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.held.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty()
+    }
+}
+
+/// A screen's hold on a card: freed when dropped, for another screen to take.
+pub struct Claim<C: PartialEq + Copy, R: PartialEq + Copy, P: PartialEq + Copy> {
+    holds: Arc<Mutex<Holds<C, R, P>>>,
+    held: (C, R, P),
+}
+
+impl<C: PartialEq + Copy, R: PartialEq + Copy, P: PartialEq + Copy> Claim<C, R, P> {
+    /// Take `t` in `holds` (whose lock the caller holds as `guard`: the pick and the take are
+    /// one step).
+    pub fn take(
+        holds: &Arc<Mutex<Holds<C, R, P>>>,
+        guard: &mut Holds<C, R, P>,
+        t: (C, R, P),
+    ) -> Self {
+        guard.take(t);
+        Self {
+            holds: holds.clone(),
+            held: t,
+        }
+    }
+}
+
+impl<C: PartialEq + Copy, R: PartialEq + Copy, P: PartialEq + Copy> Drop for Claim<C, R, P> {
+    fn drop(&mut self) {
+        self.holds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .free(self.held);
+    }
+}
+
+/// Things open by path while anything uses them (vstack#67: the cards held as DRM master). A
+/// card closes when its last user is gone, as a lone output's card did before, so a master
+/// another process held meanwhile is retried fresh.
+pub struct Registry<T> {
+    open: Mutex<Vec<(String, Weak<T>)>>,
+}
+
+impl<T> Default for Registry<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> Registry<T> {
+    pub const fn new() -> Self {
+        Self {
+            open: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// `path` as open now, or `open()` it.
+    pub fn get(&'static self, path: &str, open: impl FnOnce() -> Result<T>) -> Result<Opened<T>> {
+        let mut list = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = list
+            .iter()
+            .find(|(p, _)| p == path)
+            .and_then(|(_, w)| w.upgrade())
+        {
+            return Ok(Opened {
+                it: Some(t),
+                from: self,
+            });
+        }
+        let t = Arc::new(open()?);
+        list.push((path.to_string(), Arc::downgrade(&t)));
+        Ok(Opened {
+            it: Some(t),
+            from: self,
+        })
+    }
+
+    /// How many paths are open now.
+    pub fn count(&self) -> usize {
+        self.open.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Drop a user under the lock: the last one closes the thing and leaves the list before any
+    /// `get` can look, so a concurrent open never makes a second (non-master) fd beside a
+    /// closing one.
+    fn release(&self, it: Option<Arc<T>>) {
+        let mut list = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        drop(it);
+        list.retain(|(_, w)| w.strong_count() > 0);
+    }
+}
+
+/// A user of a [`Registry`] entry.
+pub struct Opened<T: 'static> {
+    it: Option<Arc<T>>,
+    from: &'static Registry<T>,
+}
+
+impl<T> std::ops::Deref for Opened<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.it.as_ref().expect("held until dropped")
+    }
+}
+
+impl<T> Clone for Opened<T> {
+    fn clone(&self) -> Self {
+        Self {
+            it: self.it.clone(),
+            from: self.from,
+        }
+    }
+}
+
+impl<T> Drop for Opened<T> {
+    fn drop(&mut self) {
+        self.from.release(self.it.take());
+    }
+}
+
+/// A card this process holds as the DRM master while any screen's output leases from it
+/// (vstack#67). Only the master may set a mode, and only one fd is the master, so every screen
+/// of the process takes a DRM lease of {connector, CRTC, primary plane} from this one fd: the
+/// lease fd is that screen's own master, with its own page-flip events.
+struct MasterCard {
+    card: Card,
+    holds: Arc<Mutex<Holds<connector::Handle, crtc::Handle, plane::Handle>>>,
+}
+
+static MASTERS: Registry<MasterCard> = Registry::new();
+
+/// A screen's lease of a card's connector, CRTC and plane (the lessee fd is the output's own
+/// card). Declared in this order: the hold is freed, then the master card released.
+struct Lease {
+    _claim: Claim<connector::Handle, crtc::Handle, plane::Handle>,
+    _master: Opened<MasterCard>,
+}
+
+/// A connector another screen of this process drives (vstack#67): the error `open` prefers over
+/// another card's "not found".
+#[derive(Debug)]
+pub struct HeldElsewhere(pub String);
+
+impl std::fmt::Display for HeldElsewhere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is driven by another screen of this process", self.0)
+    }
+}
+
+impl std::error::Error for HeldElsewhere {}
+
+/// The open's refusal of a connector another screen drives: a [`HeldElsewhere`], so an `auto`
+/// open keeps it over a later card's "not found" ([`Failures`]).
+pub fn refuse_held(view: &ConnectorView) -> Result<()> {
+    if view.held {
+        return Err(HeldElsewhere(view.name.clone()).into());
+    }
+    Ok(())
+}
+
+/// The card's connectors that could be read, by handle, as last probed (`get(handle, force)`
+/// with force off): a forced probe of a connector another screen shows on may retrain its
+/// link, so only the chosen one is probed afresh (vstack#67 review).
+pub fn read_connectors<H: Copy, I>(
+    handles: &[H],
+    get: impl Fn(H, bool) -> Option<I>,
+) -> Vec<(H, I)> {
+    handles
+        .iter()
+        .filter_map(|h| get(*h, false).map(|i| (*h, i)))
+        .collect()
+}
+
+/// The cards an `auto` open tried (vstack#67): the error it ends with is the first "driven by
+/// another screen" (it says more than a later card's "not found"), else the last card's.
+#[derive(Default)]
+pub struct Failures {
+    held: Option<anyhow::Error>,
+    last: Option<anyhow::Error>,
+}
+
+impl Failures {
+    pub fn note(&mut self, e: anyhow::Error) {
+        if self.held.is_none() && e.downcast_ref::<HeldElsewhere>().is_some() {
+            self.held = Some(e);
+        } else {
+            self.last = Some(e);
+        }
+    }
+
+    pub fn error(self) -> anyhow::Error {
+        self.held
+            .or(self.last)
+            .unwrap_or_else(|| anyhow!("no DRM card found"))
+    }
+}
+
+/// A primary plane a CRTC could scan out through, as the pick sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaneView<P> {
+    pub handle: P,
+    /// It can drive this CRTC and no other (the CRTC's own primary).
+    pub only_this: bool,
+}
+
+/// The primary plane to lease with a CRTC (vstack#67): the kernel lets a lessee set a mode and
+/// flip only through `crtc->primary`, so only the CRTC's own plane (a primary that drives it
+/// alone), never one another screen holds; none = the open fails (vstack#67 review: any other
+/// plane fails at `set_crtc` while it takes a plane from another screen).
+pub fn pick_plane<P: PartialEq + Copy>(planes: &[PlaneView<P>], held: &[P]) -> Option<P> {
+    planes
+        .iter()
+        .find(|p| p.only_this && !held.contains(&p.handle))
+        .map(|p| p.handle)
 }
 
 /// One output buffer: the dumb buffer, its framebuffer, its mapping (drawn under its own lock).
@@ -337,18 +609,23 @@ impl drm::buffer::PlanarBuffer for Packed<'_> {
 /// `DRM_PLANE_TYPE_PRIMARY`, the value of a plane's `type` property.
 const PLANE_TYPE_PRIMARY: u64 = 1;
 
-/// The primary plane `crtc` scans out through, and the FourCCs it takes (vstack#51). Needs the
-/// universal-planes client cap: without it the kernel lists overlay planes only.
+/// The primary plane `crtc` scans out through ([`pick_plane`], never one in `held`), and the
+/// FourCCs it takes (vstack#51). Needs the universal-planes client cap: without it the kernel
+/// lists overlay planes only.
 fn primary_plane(
     card: &Card,
     res: &drm::control::ResourceHandles,
     crtc: crtc::Handle,
+    held: &[plane::Handle],
 ) -> Result<(plane::Handle, Vec<u32>)> {
     card.set_client_capability(drm::ClientCapability::UniversalPlanes, true)
         .context("asking for universal planes")?;
+    let mut views = Vec::new();
+    let mut formats = Vec::new();
     for h in card.plane_handles().context("listing the planes")? {
         let info = card.get_plane(h).context("reading a plane")?;
-        if !res.filter_crtcs(info.possible_crtcs()).contains(&crtc) {
+        let crtcs = res.filter_crtcs(info.possible_crtcs());
+        if !crtcs.contains(&crtc) {
             continue;
         }
         let props = card
@@ -361,15 +638,27 @@ fn primary_plane(
                     .is_ok_and(|i| i.name().to_bytes() == b"type")
         });
         if primary {
-            return Ok((h, info.formats().to_vec()));
+            views.push(PlaneView {
+                handle: h,
+                only_this: crtcs.len() == 1,
+            });
+            formats.push((h, info.formats().to_vec()));
         }
     }
-    bail!("no primary plane for the CRTC")
+    let pick =
+        pick_plane(&views, held).ok_or_else(|| anyhow!("no free primary plane for the CRTC"))?;
+    let f = formats
+        .into_iter()
+        .find(|(h, _)| *h == pick)
+        .map(|(_, f)| f)
+        .unwrap_or_default();
+    Ok((pick, f))
 }
 
 impl KmsOutput {
     /// Open the configured output and set its mode (a blank picture until the first frame).
-    pub fn open(cfg: &OutputSettings) -> Result<Self> {
+    /// `connector`: the screen's key, a connector name or `auto` (vstack#67).
+    pub fn open(cfg: &OutputSettings, connector: &str) -> Result<Self> {
         let want_mode = parse_output_mode(&cfg.mode).map_err(|e| anyhow!(e))?;
         let paths: Vec<String> = if cfg.card == "auto" {
             let (paths, errors) = card_paths();
@@ -383,7 +672,7 @@ impl KmsOutput {
         } else {
             vec![cfg.card.clone()]
         };
-        let mut last = anyhow!("no DRM card found");
+        let mut failed = Failures::default();
         for path in paths {
             if !std::path::Path::new(&path).exists() {
                 if cfg.card != "auto" {
@@ -391,38 +680,53 @@ impl KmsOutput {
                 }
                 continue;
             }
-            match Self::open_card(&path, &cfg.connector, want_mode) {
+            match Self::open_card(&path, connector, want_mode) {
                 Ok(o) => return Ok(o),
-                Err(e) => last = e.context(path),
+                Err(e) => failed.note(e.context(path)),
             }
         }
-        Err(last)
+        Err(failed.error())
     }
 
     fn open_card(path: &str, want_conn: &str, want_mode: Option<OutputMode>) -> Result<Self> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .context("opening the card")?;
-        let card = Card(file);
+        let master = MASTERS.get(path, || {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .context("opening the card")?;
+            Ok(MasterCard {
+                card: Card(file),
+                holds: Arc::default(),
+            })
+        })?;
+        let card = &master.card;
+        // Held from the pick to the lease: two screens opening at once never pick one CRTC.
+        let mut held = master.holds.lock().unwrap_or_else(|e| e.into_inner());
         let res = card
             .resource_handles()
             .context("reading the card's resources")?;
-        let infos: Vec<connector::Info> = res
-            .connectors()
-            .iter()
-            .filter_map(|h| card.get_connector(*h, true).ok())
-            .collect();
+        let mut infos: Vec<connector::Info> = read_connectors(res.connectors(), |h, force| {
+            card.get_connector(h, force).ok()
+        })
+        .into_iter()
+        .map(|(_, i)| i)
+        .collect();
         let views: Vec<ConnectorView> = infos
             .iter()
             .map(|i| ConnectorView {
                 name: i.to_string(),
                 connected: i.state() == connector::State::Connected,
+                held: held.connector_held(i.handle()),
             })
             .collect();
         let ci = pick_connector(&views, want_conn)
             .ok_or_else(|| anyhow!("connector {want_conn:?} not found among {views:?}"))?;
+        refuse_held(&views[ci])?;
+        // only the chosen connector is probed afresh: its sink and modes as they are now
+        if let Ok(fresh) = card.get_connector(infos[ci].handle(), true) {
+            infos[ci] = fresh;
+        }
         let conn = &infos[ci];
         let modes: Vec<ModeView> = conn
             .modes()
@@ -457,27 +761,47 @@ impl KmsOutput {
                 views[ci].name
             ),
         };
-        let crtc = conn
-            .encoders()
-            .iter()
-            .filter_map(|e| card.get_encoder(*e).ok())
-            .flat_map(|e| res.filter_crtcs(e.possible_crtcs()))
-            .next()
-            .ok_or_else(|| anyhow!("{}: no CRTC can drive it", views[ci].name))?;
+        let held_crtcs = held.crtcs();
+        let crtc = pick_free(
+            conn.encoders()
+                .iter()
+                .filter_map(|e| card.get_encoder(*e).ok())
+                .flat_map(|e| res.filter_crtcs(e.possible_crtcs())),
+            &held_crtcs,
+        )
+        .ok_or_else(|| anyhow!("{}: no free CRTC can drive it", views[ci].name))?;
         let (w, h) = mode.size();
         let label = format!("{path} {} {w}x{h}@{}", views[ci].name, mode.vrefresh());
         // The primary plane's formats decide the buffers' (vstack#51); unreadable = XRGB8888.
         // Every note is logged once the output is set: a failing open is retried every RETRY,
         // and only its final error is logged (deduplicated by the caller).
         let mut notes: Vec<String> = Vec::new();
-        let plane = primary_plane(&card, &res, crtc)
-            .inspect_err(|e| notes.push(format!("{e:#}; drawing XRGB8888")))
-            .ok();
+        // The lease needs the CRTC's primary plane (the master asked for universal planes).
+        let plane = primary_plane(card, &res, crtc, &held.planes())?;
+        let chosen = choose_format(&plane.1, w.into());
+        let (_, lease_fd) = card
+            .create_lease(
+                &[conn.handle().into(), crtc.into(), plane.0.into()],
+                libc::O_CLOEXEC as u32,
+            )
+            .context(
+                "leasing the connector from the card's master (is another process the DRM master?)",
+            )?;
+        let claim = Claim::take(&master.holds, &mut held, (conn.handle(), crtc, plane.0));
+        drop(held);
+        let lease = Lease {
+            _claim: claim,
+            _master: master.clone(),
+        };
+        let lessee = Card(std::fs::File::from(lease_fd));
+        lessee
+            .set_client_capability(drm::ClientCapability::UniversalPlanes, true)
+            .context("asking the lease for universal planes")?;
+        let plane = Some(plane);
         let formats = plane.as_ref().map_or(&[][..], |p| &p.1[..]);
-        let chosen = choose_format(formats, w.into());
         // Owned from here on: an error below drops it, and Drop frees whatever was made.
         let mut out = Self {
-            card,
+            card: lessee,
             crtc,
             buffers: RwLock::new(Vec::new()),
             width: w.into(),
@@ -485,6 +809,7 @@ impl KmsOutput {
             format: chosen,
             label,
             mode_set: false,
+            _lease: lease,
         };
         let mut failed: Option<anyhow::Error> = None;
         for format in format_attempts(chosen) {

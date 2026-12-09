@@ -103,7 +103,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "av-capture"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "anyhow",
  "rig-core",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "av-ndi"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "anyhow",
  "av-capture",
@@ -255,7 +255,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "burn-geom"
-version = "0.1.40"
+version = "0.1.41"
 
 [[package]]
 name = "bytemuck"
@@ -285,7 +285,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "camera-box-jxs"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "libc",
  "rig-core",
@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "jxs-recv-ffi"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "camera-box-jxs",
  "jxs-send-ffi",
@@ -904,7 +904,7 @@ dependencies = [
 
 [[package]]
 name = "jxs-send-ffi"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "camera-box-jxs",
  "rig-core",
@@ -1280,7 +1280,7 @@ dependencies = [
 
 [[package]]
 name = "qpsk-marker"
-version = "0.1.40"
+version = "0.1.41"
 
 [[package]]
 name = "quote"
@@ -1363,7 +1363,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "rig-core"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "libc",
  "tracing",
@@ -1638,7 +1638,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "svt-jpegxs-sys"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "cmake",
  "libc",
@@ -1961,7 +1961,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vdisplay"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "anyhow",
  "av-ndi",
@@ -1987,7 +1987,7 @@ dependencies = [
 
 [[package]]
 name = "vdisplay-config"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "serde",
  "serde_json",

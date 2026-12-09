@@ -1589,7 +1589,7 @@ dependencies = [
 
 [[package]]
 name = "vdisplay-config"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "serde",
  "serde_json",
@@ -1597,7 +1597,7 @@ dependencies = [
 
 [[package]]
 name = "vdisplay-ui"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "console_error_panic_hook",
  "futures",

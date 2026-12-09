@@ -1,11 +1,17 @@
 //! The UI's config form (vstack#51), as plain text fields: built from a [`Config`], turned back
 //! into one with each field's own error. Pure, so `cargo test` covers what the page does.
 
-use crate::{AudioSource, AudioSync, Config, Sources, VideoBandwidth};
+use crate::{AudioSource, AudioSync, Config, ScreenConfig, Sources, VideoBandwidth};
 
-/// The form's fields, as the page edits them.
+/// The form's fields for one screen, as the page edits them (vstack#67: the page edits one
+/// screen at a time, picked by its key).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Form {
+    /// The screen's key: its DRM connector (e.g. `HDMI-A-1`) or `auto`. Changing it moves the
+    /// screen to that connector.
+    pub screen: String,
+    /// `false` = the port stays dark.
+    pub enabled: bool,
     /// Empty = the fleet default source.
     pub ndi_source: String,
     /// `full` or `preview` (vstack#51).
@@ -20,13 +26,17 @@ pub struct Form {
     /// Empty = no limiter.
     pub limiter_ceiling_dbfs: String,
     pub card: String,
-    pub connector: String,
     pub mode: String,
 }
 
 impl Form {
-    pub fn from_config(c: &Config) -> Self {
+    /// The fields of screen `key` (a key the config lacks reads as a new default screen).
+    pub fn from_config(cfg: &Config, key: &str) -> Self {
+        let default = ScreenConfig::default();
+        let c = cfg.screens.get(key).unwrap_or(&default);
         Self {
+            screen: key.to_string(),
+            enabled: c.enabled,
             ndi_source: c.video.ndi_source.clone().unwrap_or_default(),
             bandwidth: c.video.bandwidth.name().to_string(),
             audio_source: match c.audio.source {
@@ -49,15 +59,19 @@ impl Form {
                 .map(|v| v.to_string())
                 .unwrap_or_default(),
             card: c.output.card.clone(),
-            connector: c.output.connector.clone(),
             mode: c.output.mode.clone(),
         }
     }
 
-    /// The config these fields describe, on top of `base` (what the form does not show stays as
-    /// it was), checked by the service's own rules. The error names the field.
-    pub fn to_config(&self, base: &Config) -> Result<Config, String> {
-        let mut c = base.clone();
+    /// The config with these fields as the screen read from key `editing` (in `base`), checked
+    /// by the service's own rules: what the form does not show stays as it was, the other
+    /// screens are untouched, and a new key moves the screen there. The error names the field.
+    pub fn to_config(&self, base: &Config, editing: &str) -> Result<Config, String> {
+        let key = self.screen.trim().to_string();
+        let at = format!("screens.{key}.");
+        let mut cfg = base.clone();
+        let mut c = cfg.screens.remove(editing).unwrap_or_default();
+        c.enabled = self.enabled;
         let source = self.ndi_source.trim();
         c.video.ndi_source = (!source.is_empty()).then(|| source.to_string());
         c.video.bandwidth = match self.bandwidth.trim() {
@@ -65,7 +79,7 @@ impl Form {
             "preview" => VideoBandwidth::Preview,
             other => {
                 return Err(format!(
-                    "video.bandwidth {other:?}: expected full or preview"
+                    "{at}video.bandwidth {other:?}: expected full or preview"
                 ))
             }
         };
@@ -73,32 +87,79 @@ impl Form {
             "ndi" => AudioSource::Ndi,
             "dante" => AudioSource::Dante,
             "off" => AudioSource::Off,
-            other => return Err(format!("audio.source {other:?}: expected ndi or off")),
+            other => return Err(format!("{at}audio.source {other:?}: expected ndi or off")),
         };
         c.audio.sync = match self.sync.trim() {
             "lowest_latency" => AudioSync::LowestLatency,
             "lip_sync" => AudioSync::LipSync,
             other => {
                 return Err(format!(
-                    "audio.sync {other:?}: expected lowest_latency or lip_sync"
+                    "{at}audio.sync {other:?}: expected lowest_latency or lip_sync"
                 ))
             }
         };
         c.audio.pcm = self.pcm.trim().to_string();
-        c.audio.latency_ms = number("audio.latency_ms", &self.latency_ms)?;
-        c.audio.gain_db = number("audio.gain_db", &self.gain_db)?;
+        c.audio.latency_ms = number(&format!("{at}audio.latency_ms"), &self.latency_ms)?;
+        c.audio.gain_db = number(&format!("{at}audio.gain_db"), &self.gain_db)?;
         let ceiling = self.limiter_ceiling_dbfs.trim();
         c.audio.limiter_ceiling_dbfs = if ceiling.is_empty() {
             None
         } else {
-            Some(number("audio.limiter_ceiling_dbfs", ceiling)?)
+            Some(number(&format!("{at}audio.limiter_ceiling_dbfs"), ceiling)?)
         };
         c.output.card = self.card.trim().to_string();
-        c.output.connector = self.connector.trim().to_string();
         c.output.mode = self.mode.trim().to_string();
-        c.validate()?;
-        Ok(c)
+        // the screen edited is out of `cfg` here: any key left is another screen's
+        if cfg.screens.keys().any(|k| k.eq_ignore_ascii_case(&key)) {
+            return Err(format!(
+                "screens.{key}: a second screen on the same connector"
+            ));
+        }
+        cfg.screens.insert(key, c);
+        cfg.validate()?;
+        Ok(cfg)
     }
+}
+
+/// The screen the page shows first: the config's first key (`auto` for an empty config).
+pub fn first_screen(cfg: &Config) -> String {
+    cfg.screens
+        .keys()
+        .next()
+        .cloned()
+        .unwrap_or_else(|| crate::AUTO.to_string())
+}
+
+/// The key for a screen the page adds: the first connector the box lists that no screen has,
+/// else `None` (every port has its screen).
+pub fn new_screen(cfg: &Config, sources: &Sources) -> Option<String> {
+    sources
+        .cards
+        .iter()
+        .flat_map(|c| &c.connectors)
+        .map(|k| &k.name)
+        .find(|n| !cfg.screens.keys().any(|k| k.eq_ignore_ascii_case(n)))
+        .cloned()
+}
+
+/// The config without screen `key` (its port goes dark and is free for a new screen).
+pub fn without_screen(cfg: &Config, key: &str) -> Result<Config, String> {
+    let mut out = cfg.clone();
+    if out.screens.remove(key).is_none() {
+        return Err(format!("screens.{key}: no such screen"));
+    }
+    out.validate()?;
+    Ok(out)
+}
+
+/// The screens the page offers to edit: the config's keys, then `editing` when it is a new one
+/// not saved yet.
+pub fn screen_keys(cfg: &Config, editing: &str) -> Vec<String> {
+    let mut keys: Vec<String> = cfg.screens.keys().cloned().collect();
+    if !keys.iter().any(|k| k == editing) {
+        keys.push(editing.to_string());
+    }
+    keys
 }
 
 fn number<T: std::str::FromStr>(field: &str, text: &str) -> Result<T, String> {
@@ -189,7 +250,7 @@ pub fn saved(status: u16, body: &str) -> Saved {
 
 /// What the picture travels as (vstack#51): the receiver's pixel format and stream, and the
 /// output's buffer format; each part only while it is known, empty when neither is.
-pub fn formats(s: &crate::Status) -> String {
+pub fn formats(s: &crate::ScreenStatus) -> String {
     let ndi = s
         .ndi_color
         .as_deref()
@@ -216,54 +277,164 @@ pub fn rate(v: f64) -> String {
 mod tests {
     use super::*;
 
+    /// A config of the one screen `key`, changed by `f`.
+    fn one(key: &str, f: impl FnOnce(&mut ScreenConfig)) -> Config {
+        let mut c = ScreenConfig::default();
+        f(&mut c);
+        Config {
+            version: crate::CONFIG_VERSION,
+            screens: [(key.to_string(), c)].into(),
+        }
+    }
+
     #[test]
     fn a_config_round_trips_through_the_form() {
-        let mut c = Config::default();
-        c.video.ndi_source = Some("STRIH-SNV (program)".into());
-        c.audio.source = AudioSource::Off;
-        c.audio.gain_db = 24.5;
-        c.audio.limiter_ceiling_dbfs = None;
-        c.audio.sync = AudioSync::LipSync;
-        c.video.bandwidth = VideoBandwidth::Preview;
-        c.output.mode = "1920x1080@50".into();
-        let f = Form::from_config(&c);
+        let c = one("HDMI-A-1", |c| {
+            c.video.ndi_source = Some("STRIH-SNV (program)".into());
+            c.audio.source = AudioSource::Off;
+            c.audio.gain_db = 24.5;
+            c.audio.limiter_ceiling_dbfs = None;
+            c.audio.sync = AudioSync::LipSync;
+            c.video.bandwidth = VideoBandwidth::Preview;
+            c.output.mode = "1920x1080@50".into();
+            c.enabled = false;
+        });
+        let f = Form::from_config(&c, "HDMI-A-1");
+        assert_eq!(f.screen, "HDMI-A-1");
+        assert!(!f.enabled);
         assert_eq!(f.sync, "lip_sync");
         assert_eq!(f.bandwidth, "preview");
         assert_eq!(f.ndi_source, "STRIH-SNV (program)");
         assert_eq!(f.audio_source, "off");
         assert_eq!(f.gain_db, "24.5");
         assert_eq!(f.limiter_ceiling_dbfs, "");
-        assert_eq!(f.to_config(&Config::default()), Ok(c));
+        assert_eq!(f.to_config(&c, "HDMI-A-1"), Ok(c));
         let d = Config::default();
-        let f = Form::from_config(&d);
+        let f = Form::from_config(&d, "auto");
         assert_eq!(
             (f.ndi_source.as_str(), f.audio_source.as_str()),
             ("", "ndi")
         );
+        assert!(f.enabled);
         assert_eq!(f.limiter_ceiling_dbfs, "-1");
         assert_eq!(f.sync, "lowest_latency");
         assert_eq!(f.bandwidth, "full");
-        assert_eq!(f.to_config(&d), Ok(d));
-        let mut dante = Config::default();
-        dante.audio.source = AudioSource::Dante;
-        assert_eq!(Form::from_config(&dante).audio_source, "dante");
+        assert_eq!(f.to_config(&d, "auto"), Ok(d));
+        let dante = one("auto", |c| c.audio.source = AudioSource::Dante);
+        assert_eq!(Form::from_config(&dante, "auto").audio_source, "dante");
+    }
+
+    /// vstack#67: the form edits one screen; the others stay, a new key moves it, and a key
+    /// the config lacks is a new screen.
+    #[test]
+    fn the_form_edits_one_screen_and_leaves_the_others() {
+        let mut base = one("HDMI-A-1", |c| c.video.ndi_source = Some("A".into()));
+        base.screens.insert("HDMI-A-2".into(), {
+            let mut c = ScreenConfig::default();
+            c.video.ndi_source = Some("B".into());
+            c
+        });
+        let mut f = Form::from_config(&base, "HDMI-A-2");
+        assert_eq!(f.ndi_source, "B");
+        f.ndi_source = "C".into();
+        let got = f.to_config(&base, "HDMI-A-2").unwrap();
+        assert_eq!(got.screens["HDMI-A-1"], base.screens["HDMI-A-1"]);
+        assert_eq!(
+            got.screens["HDMI-A-2"].video.ndi_source.as_deref(),
+            Some("C")
+        );
+        // a new key moves the screen
+        f.screen = " HDMI-A-3 ".into();
+        let moved = f.to_config(&base, "HDMI-A-2").unwrap();
+        assert_eq!(
+            moved.screens.keys().collect::<Vec<_>>(),
+            ["HDMI-A-1", "HDMI-A-3"]
+        );
+        assert_eq!(
+            moved.screens["HDMI-A-3"].video.ndi_source.as_deref(),
+            Some("C")
+        );
+        // never onto another screen's connector, in any case
+        f.screen = "hdmi-a-1".into();
+        assert_eq!(
+            f.to_config(&base, "HDMI-A-2").unwrap_err(),
+            "screens.hdmi-a-1: a second screen on the same connector"
+        );
+        // the exact key is never a silent overwrite of the other screen
+        f.screen = "HDMI-A-1".into();
+        assert_eq!(
+            f.to_config(&base, "HDMI-A-2").unwrap_err(),
+            "screens.HDMI-A-1: a second screen on the same connector"
+        );
+        // a key the config lacks reads as a new default screen, and saves as one more
+        let new = Form::from_config(&base, "HDMI-A-3");
+        assert_eq!(
+            (new.screen.as_str(), new.ndi_source.as_str()),
+            ("HDMI-A-3", "")
+        );
+        let added = new.to_config(&base, "HDMI-A-3").unwrap();
+        assert_eq!(added.screens.len(), 3);
+        assert_eq!(added.screens["HDMI-A-3"], ScreenConfig::default());
+        assert_eq!(first_screen(&base), "HDMI-A-1");
+        assert_eq!(
+            first_screen(&Config {
+                version: 2,
+                screens: Default::default()
+            }),
+            "auto"
+        );
+    }
+
+    #[test]
+    fn a_new_screen_takes_the_first_connector_no_screen_has() {
+        let s = sources();
+        let base = one("hdmi-a-1", |_| {});
+        assert_eq!(new_screen(&base, &s).as_deref(), Some("DP-1"));
+        let mut all = base.clone();
+        for k in ["DP-1", "HDMI-A-2"] {
+            all.screens.insert(k.into(), ScreenConfig::default());
+        }
+        assert_eq!(new_screen(&all, &s), None);
+        assert_eq!(new_screen(&base, &Sources::default()), None);
+    }
+
+    #[test]
+    fn a_screen_is_removed_by_key_and_a_new_one_is_offered_until_saved() {
+        let mut two = one("HDMI-A-1", |_| {});
+        two.screens
+            .insert("HDMI-A-2".into(), ScreenConfig::default());
+        let left = without_screen(&two, "HDMI-A-1").unwrap();
+        assert_eq!(left.screens.keys().collect::<Vec<_>>(), ["HDMI-A-2"]);
+        assert_eq!(
+            without_screen(&two, "DP-9").unwrap_err(),
+            "screens.DP-9: no such screen"
+        );
+        let none = without_screen(&left, "HDMI-A-2").unwrap();
+        assert!(none.screens.is_empty(), "every port dark is a valid config");
+        assert_eq!(screen_keys(&two, "HDMI-A-2"), ["HDMI-A-1", "HDMI-A-2"]);
+        assert_eq!(screen_keys(&two, "DP-1"), ["HDMI-A-1", "HDMI-A-2", "DP-1"]);
+        assert_eq!(first_screen(&none), "auto");
+        assert_eq!(first_screen(&two), "HDMI-A-1");
     }
 
     #[test]
     fn the_fields_are_trimmed_and_blank_means_default_or_none() {
-        let mut f = Form::from_config(&Config::default());
+        let base = Config::default();
+        let mut f = Form::from_config(&base, "auto");
         f.ndi_source = "  ".into();
         f.limiter_ceiling_dbfs = " ".into();
         f.gain_db = " 6 ".into();
         f.mode = " 1280x720@50 ".into();
         f.pcm = " hdmi:CARD=PCH,DEV=0 ".into();
         f.card = " /dev/dri/card1 ".into();
-        f.connector = " HDMI-A-2 ".into();
+        f.screen = " HDMI-A-2 ".into();
         f.latency_ms = " 80 ".into();
         f.audio_source = " off ".into();
         f.sync = " lip_sync ".into();
         f.bandwidth = " preview ".into();
-        let c = f.to_config(&Config::default()).unwrap();
+        let cfg = f.to_config(&base, "auto").unwrap();
+        assert_eq!(cfg.screens.keys().collect::<Vec<_>>(), ["HDMI-A-2"]);
+        let c = &cfg.screens["HDMI-A-2"];
         assert_eq!(c.video.bandwidth, VideoBandwidth::Preview);
         assert_eq!(c.audio.sync, AudioSync::LipSync);
         assert_eq!(c.video.ndi_source, None);
@@ -273,25 +444,14 @@ mod tests {
         assert_eq!(c.audio.source, AudioSource::Off);
         assert_eq!(c.audio.pcm, "hdmi:CARD=PCH,DEV=0");
         assert_eq!(
-            (
-                c.output.card.as_str(),
-                c.output.connector.as_str(),
-                c.output.mode.as_str()
-            ),
-            ("/dev/dri/card1", "HDMI-A-2", "1280x720@50")
+            (c.output.card.as_str(), c.output.mode.as_str()),
+            ("/dev/dri/card1", "1280x720@50")
         );
     }
 
     #[test]
     fn the_formats_line_names_what_is_known() {
-        let mut s: crate::Status = serde_json::from_value(serde_json::json!({
-            "app": "vdisplay", "version": "0", "run_id": "r", "health": "ok", "problems": [],
-            "config": Config::default(), "config_error": null, "ndi_connected": false,
-            "ndi_source_name": null, "totals": crate::Totals::default(),
-            "rates": crate::Rates::default(), "av_offset_ms": 0.0,
-            "limiter_reduction_db": 0.0, "listing_busy_s": null, "window": null
-        }))
-        .unwrap();
+        let mut s = crate::ScreenStatus::default();
         // a status from before v0.1.39 has none of the three
         assert_eq!(formats(&s), "");
         s.output_format = Some("UYVY".into());
@@ -323,10 +483,11 @@ mod tests {
             ("audio.source dante", |f| f.audio_source = "dante".into()),
         ];
         for (field, break_it) in cases {
-            let mut f = Form::from_config(&base);
+            let mut f = Form::from_config(&base, "auto");
             break_it(&mut f);
-            let err = f.to_config(&base).unwrap_err();
-            assert!(err.starts_with(field), "{field}: {err}");
+            let err = f.to_config(&base, "auto").unwrap_err();
+            let want = format!("screens.auto.{field}");
+            assert!(err.starts_with(&want), "{want}: {err}");
         }
     }
 

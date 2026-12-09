@@ -1019,8 +1019,8 @@ fn fake_screen(fail_idx: Option<usize>, stop_after: usize) -> FakeScreen {
 fn run_flip(
     screen: &FakeScreen,
     pool: &Arc<Pool>,
-    want: &Config,
-    config: Config,
+    want: &ScreenConfig,
+    config: ScreenConfig,
     shared: &Shared,
     c: &Counters,
 ) -> bool {
@@ -1036,8 +1036,8 @@ fn run_flip(
         }
         if !d.load(Ordering::Relaxed) {
             running.store(false, Ordering::Relaxed);
-            let mut changed = Config::default();
-            changed.output.connector = "watchdog".into();
+            let mut changed = ScreenConfig::default();
+            changed.output.card = "watchdog".into();
             let _ = tx.send(changed);
         }
     });
@@ -1076,14 +1076,14 @@ fn the_flip_thread_presents_each_due_buffer_and_frees_the_one_it_replaces() {
     assert_eq!(pool.acquire(), crate::present::Acquire::Free(2));
     let shared = Arc::new(Shared::default());
     let c = Arc::new(Counters::default());
-    let want = Config::default();
+    let want = ScreenConfig::default();
     let (sh, cc, p) = (shared.clone(), c.clone(), pool.clone());
     let feeder = std::thread::spawn(move || {
         offer_drawn(&sh, &p, &[1], &cc);
         std::thread::sleep(Duration::from_millis(30));
         offer_drawn(&sh, &p, &[2], &cc);
     });
-    let failed = run_flip(&screen, &pool, &want, Config::default(), &shared, &c);
+    let failed = run_flip(&screen, &pool, &want, ScreenConfig::default(), &shared, &c);
     feeder.join().unwrap();
     assert!(!failed);
     // no console check within its period
@@ -1109,8 +1109,8 @@ fn a_failed_flip_counts_a_drop_and_asks_for_a_reopen() {
         failed = run_flip(
             &screen,
             &pool,
-            &Config::default(),
-            Config::default(),
+            &ScreenConfig::default(),
+            ScreenConfig::default(),
             &shared,
             &c,
         );
@@ -1143,8 +1143,8 @@ fn a_buffer_of_an_earlier_output_is_never_flipped() {
     assert!(!run_flip(
         &screen,
         &pool,
-        &Config::default(),
-        Config::default(),
+        &ScreenConfig::default(),
+        ScreenConfig::default(),
         &shared,
         &c
     ));
@@ -1159,9 +1159,9 @@ fn a_picture_change_ends_the_flip_thread() {
     let pool = Pool::new(2, 4);
     let shared = Shared::default();
     let c = Counters::default();
-    let want = Config::default();
-    let mut changed = Config::default();
-    changed.output.connector = "HDMI-A-9".into();
+    let want = ScreenConfig::default();
+    let mut changed = ScreenConfig::default();
+    changed.output.mode = "640x480@60".into();
     assert!(want.reconfigures_picture(&changed));
     let started = Instant::now();
     assert!(!run_flip(&screen, &pool, &want, changed, &shared, &c));
@@ -1287,4 +1287,539 @@ fn a_new_wait_for_the_sound_is_logged_with_its_parts() {
     assert_eq!([lines[0][2], lines[1][2]], [393, 486], "{text}");
     assert!(lines.iter().all(|l| l[3] == 25), "{text}");
     assert!(text.contains("LowestLatency"), "{text}");
+}
+
+#[test]
+fn one_screen_gets_the_frame_itself_and_several_share_one() {
+    let mut got: Vec<(usize, Frame<ReceivedFrame>)> = Vec::new();
+    Frame::deal(frame(1), 1, |i, f| got.push((i, f)));
+    assert!(
+        matches!(got.as_slice(), [(0, Frame::One(_))]),
+        "no Arc for one"
+    );
+    assert_eq!(got[0].1.picture().data, frame(1).data.as_slice());
+    let uyvy = || ReceivedFrame {
+        fourcc: u32::from_le_bytes(*b"UYVY"),
+        ..frame(2)
+    };
+    let mut got: Vec<(usize, Frame<ReceivedFrame>)> = Vec::new();
+    Frame::deal(uyvy(), 3, |i, f| got.push((i, f)));
+    assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [0, 1, 2]);
+    let shared: Vec<&Arc<ReceivedFrame>> = got
+        .iter()
+        .map(|g| match &g.1 {
+            Frame::Shared(a) => a,
+            Frame::One(_) => panic!("three screens share"),
+        })
+        .collect();
+    assert!(Arc::ptr_eq(shared[0], shared[2]), "one buffer, no copy");
+    assert_eq!(Arc::strong_count(shared[0]), 3);
+    assert_eq!(got[1].1.fourcc(), uyvy().fourcc);
+    assert_eq!(got[1].1.picture().data, uyvy().data.as_slice());
+    let mut none = 0;
+    Frame::deal(frame(3), 0, |_, _| none += 1);
+    assert_eq!(none, 0);
+}
+
+#[test]
+fn the_screens_that_leave_and_join_are_found_by_identity() {
+    let (a, b, c) = (Arc::new(1), Arc::new(2), Arc::new(3));
+    let same = Arc::new(1);
+    let (left, joined) = changes(&[a.clone(), b.clone()], &[b.clone(), c.clone()]);
+    assert_eq!(left, vec![0]);
+    assert!(joined.len() == 1 && Arc::ptr_eq(&joined[0], &c));
+    // an equal value is another screen
+    let (left, joined) = changes(std::slice::from_ref(&a), std::slice::from_ref(&same));
+    assert_eq!(left, vec![0]);
+    assert!(Arc::ptr_eq(&joined[0], &same));
+    let (left, joined) = changes(&[a.clone(), b.clone(), c.clone()], &[a.clone(), c.clone()]);
+    assert_eq!((left, joined.len()), (vec![1], 0));
+    let (left, joined) = changes::<i32>(&[], &[]);
+    assert!(left.is_empty() && joined.is_empty());
+}
+
+fn sink(key: &str) -> Arc<Sink<ReceivedFrame>> {
+    let (_tx, rx) = watch::channel(ScreenConfig::default());
+    Arc::new(Sink {
+        key: key.into(),
+        owner: Owner::default(),
+        config: rx,
+        shared: Arc::new(Shared::default()),
+        arrivals: Arc::new(Mailbox::default()),
+        queue: Arc::default(),
+        counters: Arc::new(Counters::default()),
+    })
+}
+
+fn sink_of_frames(key: &str) -> Sink {
+    let (_tx, rx) = watch::channel(ScreenConfig::default());
+    Sink {
+        key: key.into(),
+        owner: Owner::default(),
+        config: rx,
+        shared: Arc::new(Shared::default()),
+        arrivals: Arc::new(Mailbox::default()),
+        queue: Arc::default(),
+        counters: Arc::new(Counters::default()),
+    }
+}
+
+#[test]
+fn the_sinks_move_their_generation_on_each_change() {
+    let s = Sinks::default();
+    assert_eq!(s.get().0, 0);
+    assert!(s.get().1.is_empty());
+    let a = Arc::new(sink_of_frames("HDMI-A-1"));
+    s.set(vec![a.clone()]);
+    assert_eq!(s.generation(), 1);
+    let (g, list) = s.get();
+    assert!(g == 1 && list.len() == 1 && Arc::ptr_eq(&list[0], &a));
+    s.set(vec![]);
+    assert_eq!((s.generation(), s.get().1.len()), (2, 0));
+}
+
+#[test]
+fn a_screen_is_cleared_only_by_the_receiver_showing_it() {
+    let s = sink("HDMI-A-1");
+    let opts = recv_options(&VideoSettings::default(), true);
+    // given to receiver 7 by the supervisor, shown by it once it joins
+    join(7, &s, "STRIH-SNV (program)", opts, VideoBandwidth::Preview);
+    assert_eq!(s.counters.source(), None, "not given to 7 yet");
+    assign(&s, 7);
+    join(7, &s, "STRIH-SNV (program)", opts, VideoBandwidth::Preview);
+    assert_eq!(s.counters.source().as_deref(), Some("STRIH-SNV (program)"));
+    assert_eq!(
+        s.counters.receive(),
+        Some(("UYVY_BGRA", VideoBandwidth::Preview))
+    );
+    assert_eq!((s.owner.assigned(), s.owner.shown()), (7, 7));
+    s.counters.av_offset_us.store(-1500, Ordering::Relaxed);
+    s.counters.sound_delay_us.store(90_000, Ordering::Relaxed);
+    s.counters
+        .limiter_reduction_mdb
+        .store(-3000, Ordering::Relaxed);
+    s.shared.hold_us.store(40_000, Ordering::Relaxed);
+    s.arrivals.put(frame(1), Instant::now(), &s.counters);
+    // the screen moved to receiver 8: it shows its own source, and nothing of 7's stays
+    assign(&s, 8);
+    join(8, &s, "STRIH-SNV (interkom)", opts, VideoBandwidth::Full);
+    assert_eq!(s.counters.source().as_deref(), Some("STRIH-SNV (interkom)"));
+    assert_eq!(s.counters.av_offset_us.load(Ordering::Relaxed), 0);
+    assert_eq!(s.shared.hold_us.load(Ordering::Relaxed), 0);
+    assert!(
+        s.arrivals.take(Duration::ZERO).is_none(),
+        "7's picture went"
+    );
+    // 7 leaving later leaves 8's screen alone
+    s.arrivals.put(frame(2), Instant::now(), &s.counters);
+    s.counters.av_offset_us.store(-900, Ordering::Relaxed);
+    leave(7, &s);
+    assert_eq!(s.counters.source().as_deref(), Some("STRIH-SNV (interkom)"));
+    assert_eq!(s.counters.av_offset_us.load(Ordering::Relaxed), -900);
+    assert!(s.arrivals.take(Duration::ZERO).is_some());
+    s.arrivals.put(frame(3), Instant::now(), &s.counters);
+    s.counters.sound_delay_us.store(90_000, Ordering::Relaxed);
+    s.counters
+        .limiter_reduction_mdb
+        .store(-3000, Ordering::Relaxed);
+    s.shared.hold_us.store(40_000, Ordering::Relaxed);
+    leave(8, &s);
+    assert_eq!((s.counters.source(), s.counters.receive()), (None, None));
+    assert_eq!(s.counters.av_offset_us.load(Ordering::Relaxed), 0);
+    assert_eq!(s.counters.sound_delay_us.load(Ordering::Relaxed), 0);
+    assert_eq!(s.counters.limiter_reduction_mdb.load(Ordering::Relaxed), 0);
+    assert_eq!(s.shared.hold_us.load(Ordering::Relaxed), 0);
+    assert!(s.arrivals.take(Duration::ZERO).is_none(), "its frames go");
+    // still 8's: after a reconnect 8 shows it again
+    assert_eq!((s.owner.assigned(), s.owner.shown()), (8, 0));
+    join(8, &s, "STRIH-SNV (interkom)", opts, VideoBandwidth::Full);
+    assert_eq!(s.owner.shown(), 8);
+}
+
+#[test]
+fn a_screen_moved_to_another_receiver_is_never_left_reset() {
+    // vstack#67 review: a PUT gives a screen to receiver 2, whose thread joins it while
+    // receiver 1 is still leaving it. Whatever the order, the screen ends shown by 2 and its
+    // status names 2's source. One leaving thread for every round: a thread per round would
+    // map and unmap a stack each time, which other tests reading /proc/self/maps would see.
+    const ROUNDS: usize = 20_000;
+    let opts = recv_options(&VideoSettings::default(), false);
+    let screens: Vec<Arc<Sink<ReceivedFrame>>> = (0..ROUNDS).map(|_| sink("HDMI-A-1")).collect();
+    let go = Arc::new(std::sync::Barrier::new(2));
+    let leaving = {
+        let (screens, go) = (screens.clone(), go.clone());
+        std::thread::spawn(move || {
+            for s in &screens {
+                go.wait();
+                leave(1, s);
+                go.wait();
+            }
+        })
+    };
+    for (round, s) in screens.iter().enumerate() {
+        assign(s, 1);
+        join(1, s, "F", opts, VideoBandwidth::Full);
+        assign(s, 2);
+        go.wait();
+        join(2, s, "G", opts, VideoBandwidth::Full);
+        go.wait();
+        assert_eq!(s.owner.shown(), 2, "round {round}");
+        assert_eq!(s.counters.source().as_deref(), Some("G"), "round {round}");
+        assert!(s.counters.receive().is_some(), "round {round}");
+    }
+    leaving.join().unwrap();
+}
+
+#[test]
+fn a_joining_screen_or_a_dark_one_never_moves_the_receivers_format() {
+    // vstack#67 review: a screen whose output has not opened yet (Unknown) must not make the
+    // receiver drop the YUV the playing screens take; nor may a screen whose output is down.
+    use OutputKind::*;
+    assert!(live_yuv(true, [(Yuv, false), (Unknown, false)]), "joining");
+    assert!(
+        !live_yuv(false, [(Rgb, false), (Unknown, false)]),
+        "joining, kept RGB"
+    );
+    assert!(
+        live_yuv(true, [(Yuv, false), (Rgb, true)]),
+        "a dark screen is left out"
+    );
+    assert!(
+        !live_yuv(true, [(Yuv, false), (Rgb, false)]),
+        "a live RGB screen counts"
+    );
+    assert!(
+        live_yuv(false, [(Yuv, false), (Yuv, false)]),
+        "all YUV: switch to YUV"
+    );
+    assert!(
+        live_yuv(true, [(Rgb, true)]),
+        "none live: keep what it takes"
+    );
+    assert!(!live_yuv(false, std::iter::empty()), "none fed: keep");
+}
+
+#[test]
+fn only_an_output_that_never_opened_is_out_of_a_shared_receivers_choice() {
+    let s = Shared::<ReceivedFrame>::default();
+    assert_eq!(
+        s.live_output(),
+        (OutputKind::Unknown, false),
+        "still opening"
+    );
+    s.output_failed();
+    assert_eq!(s.live_output(), (OutputKind::Rgb, true), "never opened");
+    s.output_opened(true);
+    assert_eq!(s.live_output(), (OutputKind::Yuv, false));
+    // down after an open: its format is kept and still counts, so a flapping sink never
+    // reconnects the screens it shares a source with
+    s.output_failed();
+    assert_eq!(s.live_output(), (OutputKind::Yuv, false));
+}
+
+fn fed_sink(key: &str) -> Arc<Sink<Frame<ReceivedFrame>>> {
+    let (_tx, rx) = watch::channel(ScreenConfig::default());
+    Arc::new(Sink {
+        key: key.into(),
+        owner: Owner::default(),
+        config: rx,
+        shared: Arc::new(Shared::default()),
+        arrivals: Arc::new(Mailbox::default()),
+        queue: Arc::default(),
+        counters: Arc::new(Counters::default()),
+    })
+}
+
+#[test]
+fn a_screen_moved_away_and_back_before_its_receiver_looks_is_still_fed() {
+    // vstack#67 review: two quick PUTs move screen S from receiver 1 (F) to 2 (G) and back.
+    // F looks at its list only after both, so it still lists S and never joins it again; G
+    // joins and leaves it meanwhile, in either order against the second PUT. S must stay F's.
+    let opts = recv_options(&VideoSettings::default(), false);
+    let f = Show {
+        source: "F",
+        options: opts,
+        bandwidth: VideoBandwidth::Full,
+    };
+    for g_joins_before_the_move_back in [false, true] {
+        let s = fed_sink("HDMI-A-1");
+        assign(&s, 1);
+        join(1, &s, "F", opts, VideoBandwidth::Full);
+        assign(&s, 2);
+        if g_joins_before_the_move_back {
+            join(2, &s, "G", opts, VideoBandwidth::Full);
+            assign(&s, 1);
+        } else {
+            assign(&s, 1);
+            join(2, &s, "G", opts, VideoBandwidth::Full);
+        }
+        leave(2, &s);
+        deliver_video(1, [&*s].into_iter(), &f, frame(1), Instant::now());
+        let case = format!("G joined first: {g_joins_before_the_move_back}");
+        assert!(
+            s.arrivals.take(Duration::ZERO).is_some(),
+            "{case}: still fed"
+        );
+        assert_eq!(s.counters.source().as_deref(), Some("F"), "{case}");
+        assert!(s.counters.receive().is_some(), "{case}");
+    }
+}
+
+#[test]
+fn a_receiver_puts_nothing_into_a_screen_given_to_another() {
+    // vstack#67 review: between the PUT that moves S to receiver 2 and the moment receiver 1
+    // sees it, receiver 1 must not put a picture or sound into S, nor drop its picture's wait.
+    let opts = recv_options(&VideoSettings::default(), false);
+    let (f, g) = (
+        Show {
+            source: "F",
+            options: opts,
+            bandwidth: VideoBandwidth::Full,
+        },
+        Show {
+            source: "G",
+            options: opts,
+            bandwidth: VideoBandwidth::Full,
+        },
+    );
+    let (s, kept) = (fed_sink("HDMI-A-1"), fed_sink("HDMI-A-2"));
+    for x in [&s, &kept] {
+        assign(x, 1);
+        join(1, x, "F", opts, VideoBandwidth::Full);
+    }
+    assign(&s, 2);
+    let now = Instant::now();
+    deliver_video(1, [&*s, &*kept].into_iter(), &f, frame(1), now);
+    assert!(
+        s.arrivals.take(Duration::ZERO).is_none(),
+        "no picture into S"
+    );
+    assert_eq!(s.counters.video_received.load(Ordering::Relaxed), 0);
+    assert!(
+        kept.arrivals.take(Duration::ZERO).is_some(),
+        "its own screen is fed"
+    );
+    let mut fed = vec![Fed::new(s.clone(), now), Fed::new(kept.clone(), now)];
+    deliver_audio(1, &mut fed, &f, sound(48_000, vec![0.0; 96]), now);
+    assert_eq!(
+        s.counters.audio_frames.load(Ordering::Relaxed),
+        0,
+        "no sound into S"
+    );
+    assert_eq!(kept.counters.audio_frames.load(Ordering::Relaxed), 1);
+    s.shared.hold_target_us.store(40_000, Ordering::Relaxed);
+    kept.shared.hold_target_us.store(40_000, Ordering::Relaxed);
+    quiet(1, &fed, &f);
+    assert_eq!(
+        s.shared.hold_target_us.load(Ordering::Relaxed),
+        40_000,
+        "S's wait is G's"
+    );
+    assert_eq!(kept.shared.hold_target_us.load(Ordering::Relaxed), 0);
+    // the receiver S was given to feeds it
+    deliver_video(2, [&*s].into_iter(), &g, frame(2), now);
+    assert!(s.arrivals.take(Duration::ZERO).is_some());
+    assert_eq!(s.counters.source().as_deref(), Some("G"));
+}
+
+#[test]
+fn a_first_connect_stops_waiting_at_the_first_rgb_screen() {
+    // vstack#67 review: n screens still opening could hold a receiver's first connect n x wait
+    let wait = Duration::from_millis(300);
+    let (rgb, opening) = (
+        Shared::<ReceivedFrame>::default(),
+        Shared::<ReceivedFrame>::default(),
+    );
+    rgb.output_opened(false);
+    let t = Instant::now();
+    assert!(!first_yuv([&rgb, &opening, &opening], wait));
+    assert!(
+        t.elapsed() < wait,
+        "waited {:?} for screens it did not need",
+        t.elapsed()
+    );
+    let (yuv, failed) = (
+        Shared::<ReceivedFrame>::default(),
+        Shared::<ReceivedFrame>::default(),
+    );
+    yuv.output_opened(true);
+    failed.output_failed();
+    assert!(
+        first_yuv([&yuv, &failed], wait),
+        "a screen that never opened is left out"
+    );
+    assert!(!first_yuv([&yuv, &rgb], wait));
+    assert!(!first_yuv([&failed], wait), "none in the choice: BGRX");
+    let t = Instant::now();
+    assert!(
+        !first_yuv([&opening], Duration::from_millis(50)),
+        "still opening: BGRX"
+    );
+    assert!(
+        t.elapsed() >= Duration::from_millis(50),
+        "it waits for a screen opening"
+    );
+}
+
+#[test]
+fn a_shared_source_sends_its_sound_to_every_screen_it_feeds() {
+    let opts = recv_options(&VideoSettings::default(), false);
+    let f = Show {
+        source: "F",
+        options: opts,
+        bandwidth: VideoBandwidth::Full,
+    };
+    let screens: Vec<_> = ["HDMI-A-1", "HDMI-A-2", "HDMI-A-3"]
+        .into_iter()
+        .map(fed_sink)
+        .collect();
+    for s in &screens {
+        assign(s, 1);
+    }
+    let now = Instant::now();
+    let mut fed: Vec<_> = screens.iter().map(|s| Fed::new(s.clone(), now)).collect();
+    deliver_audio(1, &mut fed, &f, sound(48_000, vec![0.25; 96]), now);
+    for s in &screens {
+        assert_eq!(
+            s.counters.audio_frames.load(Ordering::Relaxed),
+            1,
+            "{}",
+            s.key
+        );
+        assert_eq!(s.counters.source().as_deref(), Some("F"), "{}", s.key);
+    }
+}
+
+#[test]
+fn a_first_connect_waits_once_however_many_screens_are_still_opening() {
+    // vstack#67 review: each screen still opening got its own wait, so n of them held the
+    // first connect n x wait; one deadline for them all
+    let wait = Duration::from_millis(150);
+    let opening: Vec<_> = (0..3).map(|_| Shared::<ReceivedFrame>::default()).collect();
+    let t = Instant::now();
+    assert!(!first_yuv(opening.iter(), wait), "still opening: BGRX");
+    let took = t.elapsed();
+    assert!(took >= wait, "waited {took:?}, not the whole {wait:?}");
+    assert!(
+        took < wait * 2,
+        "waited {took:?} for 3 screens: one wait is the bound"
+    );
+}
+
+#[test]
+fn a_screen_taken_back_from_another_receiver_gets_a_fresh_sound_path() {
+    // vstack#67 review: S moved F -> G -> F before F looked keeps F's old sound path (its
+    // alignment streak, its limiter), though G's take-over cleared S's wait and counters
+    let opts = recv_options(&VideoSettings::default(), false);
+    let f = Show {
+        source: "F",
+        options: opts,
+        bandwidth: VideoBandwidth::Full,
+    };
+    let s = fed_sink("HDMI-A-1");
+    assign(&s, 1);
+    join(1, &s, "F", opts, VideoBandwidth::Full);
+    let now = Instant::now();
+    let mut fed = vec![Fed::new(s.clone(), now)];
+    // a sound that is off leaves the path's state as it is: only a rebuild clears it
+    let off = AudioSettings {
+        source: AudioSource::Off,
+        ..AudioSettings::default()
+    };
+    fed[0].current.audio = off.clone();
+    fed[0].audio = AudioPath::new(off, now);
+    fed[0].audio.streak = Some((1, 5));
+    deliver_audio(1, &mut fed, &f, sound(48_000, vec![0.0; 96]), now);
+    assert_eq!(fed[0].audio.streak, Some((1, 5)), "its own screen: kept");
+    assign(&s, 2);
+    join(2, &s, "G", opts, VideoBandwidth::Full);
+    assign(&s, 1);
+    deliver_audio(1, &mut fed, &f, sound(48_000, vec![0.0; 96]), now);
+    assert_eq!(fed[0].audio.streak, None, "taken back: a fresh sound path");
+    assert_eq!(s.counters.source().as_deref(), Some("F"));
+}
+
+#[test]
+fn a_screen_taken_back_gets_a_fresh_sound_path_when_a_picture_comes_first() {
+    // vstack#67 review 4: the take-back's first step was a picture, which dropped the "first"
+    // flag, so the next sound kept F's stale streak and limiter
+    let opts = recv_options(&VideoSettings::default(), false);
+    let f = Show {
+        source: "F",
+        options: opts,
+        bandwidth: VideoBandwidth::Full,
+    };
+    let s = fed_sink("HDMI-A-1");
+    assign(&s, 1);
+    join(1, &s, "F", opts, VideoBandwidth::Full);
+    let now = Instant::now();
+    let mut fed = vec![Fed::new(s.clone(), now)];
+    let off = AudioSettings {
+        source: AudioSource::Off,
+        ..AudioSettings::default()
+    };
+    fed[0].current.audio = off.clone();
+    fed[0].audio = AudioPath::new(off, now);
+    deliver_audio(1, &mut fed, &f, sound(48_000, vec![0.0; 96]), now);
+    fed[0].audio.streak = Some((1, 5));
+    assign(&s, 2);
+    join(2, &s, "G", opts, VideoBandwidth::Full);
+    assign(&s, 1);
+    deliver_video(1, [&*s].into_iter(), &f, frame(1), now);
+    deliver_audio(1, &mut fed, &f, sound(48_000, vec![0.0; 96]), now);
+    assert_eq!(fed[0].audio.streak, None, "taken back: a fresh sound path");
+    // and only once: the screen's own next sound keeps its path
+    fed[0].audio.streak = Some((1, 5));
+    deliver_audio(1, &mut fed, &f, sound(48_000, vec![0.0; 96]), now);
+    assert_eq!(fed[0].audio.streak, Some((1, 5)), "its own screen: kept");
+    // a path built after the take-ups is fresh for the screen as it is now
+    let mut late = vec![Fed::new(s.clone(), now)];
+    late[0].current.audio = fed[0].current.audio.clone();
+    late[0].audio = AudioPath::new(late[0].current.audio.clone(), now);
+    late[0].audio.streak = Some((1, 5));
+    deliver_audio(1, &mut late, &f, sound(48_000, vec![0.0; 96]), now);
+    assert_eq!(late[0].audio.streak, Some((1, 5)), "built after: kept");
+}
+
+#[test]
+fn a_cleared_queue_counts_no_underrun_until_it_plays_again() {
+    // vstack#67 review 4: a move clears the queue; the gap before the new source's first
+    // sound is no underrun
+    let c = Counters::default();
+    let q = Queue::default();
+    q.channels.store(2, Ordering::Relaxed);
+    q.push(&[0.5; 960], 2, 48_000, &c);
+    let mut out = vec![0.0f32; 960];
+    let short = q.fill(&mut out);
+    q.note_fill(short, &c);
+    assert!(q.playing.load(Ordering::Relaxed));
+    q.clear();
+    let before = c.audio_underruns.load(Ordering::Relaxed);
+    let short = q.fill(&mut out);
+    assert!(short);
+    q.note_fill(short, &c);
+    assert_eq!(c.audio_underruns.load(Ordering::Relaxed), before);
+}
+
+#[test]
+fn a_screen_left_or_taken_over_plays_none_of_the_old_sources_queued_sound() {
+    // vstack#67 review: the queued samples of the source a screen left played before the new one
+    let opts = recv_options(&VideoSettings::default(), false);
+    let c = Counters::default();
+    for taken_over in [false, true] {
+        let s = fed_sink("HDMI-A-1");
+        s.queue.channels.store(2, Ordering::Relaxed);
+        assign(&s, 1);
+        join(1, &s, "F", opts, VideoBandwidth::Full);
+        s.queue.push(&[0.5; 960], 2, 48_000, &c);
+        s.queue.push(&[0.5; 960], 2, 48_000, &c);
+        assert!(s.queue.queued() > Duration::ZERO);
+        if taken_over {
+            assign(&s, 2);
+            join(2, &s, "G", opts, VideoBandwidth::Full);
+        } else {
+            leave(1, &s);
+        }
+        assert_eq!(s.queue.queued(), Duration::ZERO, "taken over: {taken_over}");
+    }
 }

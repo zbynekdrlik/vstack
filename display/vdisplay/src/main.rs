@@ -7,11 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use vdisplay::api::{self, AppState};
-use vdisplay::audio::{self, Queue};
 use vdisplay::config::Config;
-use vdisplay::counters::{Counters, Rates};
-use vdisplay::pipeline::{self, Shared};
-use vdisplay::present::Mailbox;
+use vdisplay::screens::{Screens, Threads};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -57,6 +54,19 @@ fn list_ndi() -> Result<Vec<vdisplay::config::NdiSource>, String> {
         .collect())
 }
 
+/// The box's connector names, every card's, in card order (the schema's screens, vstack#67).
+fn list_connectors() -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for card in vdisplay::kms::list_cards().0 {
+        for c in card.connectors {
+            if !names.contains(&c.name) {
+                names.push(c.name);
+            }
+        }
+    }
+    names
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -75,87 +85,42 @@ async fn main() -> Result<()> {
         }
     };
     tracing::info!(
-        "vdisplay {} starting: config {}, API on {}",
+        "vdisplay {} starting: config {}, API on {}, screens {}",
         env!("CARGO_PKG_VERSION"),
         args.config.display(),
-        args.listen
+        args.listen,
+        config
+            .screens
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
     );
-    let (tx, rx) = watch::channel(config);
+    let (tx, rx) = watch::channel(config.clone());
     let started_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or_default();
+    // every screen of the config, each on its own HDMI output; one receiver per source
+    // (vstack#67), brought to each config the API applies
+    let screens = Screens::new(Arc::new(Threads));
+    screens.apply(&config);
+    tokio::spawn(screens.clone().follow(rx));
     let state = AppState {
         run_id: vdisplay::api::run_id(started_ms, std::process::id()),
         config: tx,
         config_path: args.config,
-        counters: Arc::new(Counters::default()),
-        rates: Arc::new(Mutex::new(Rates::default())),
-        window: Arc::default(),
+        screens: screens.clone(),
         put_lock: Arc::default(),
         config_error: Arc::new(Mutex::new(config_error)),
         running: Arc::new(AtomicBool::new(true)),
         sources: Arc::new(list_sources),
+        connectors: Arc::new(list_connectors),
         listing: Arc::new(tokio::sync::Semaphore::new(1)),
         listing_wait: vdisplay::api::LISTING_WAIT,
         listing_since: Arc::default(),
     };
     let running = state.running.clone();
-    let shared = Arc::new(Shared::default());
-    // the newest arrived picture, drawn on arrival by the video side (vstack#51)
-    let arrivals = Arc::new(Mailbox::default());
-    let queue = Arc::new(Queue::default());
-    // A pipeline thread that panics ends the process, so systemd restarts the unit (Restart=
-    // always) instead of a live service showing and playing nothing.
-    let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
-        let label = name.to_string();
-        std::thread::Builder::new()
-            .name(name.to_string())
-            .spawn(move || {
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
-                    tracing::error!("vdisplay: the {label} thread panicked; exiting for a restart");
-                    std::process::exit(70);
-                }
-            })
-            .with_context(|| format!("starting the {name} thread"))
-    };
-    let threads = [
-        spawn("vdisplay-input", {
-            let (rx, sh, a, q, c, r) = (
-                rx.clone(),
-                shared.clone(),
-                arrivals.clone(),
-                queue.clone(),
-                state.counters.clone(),
-                running.clone(),
-            );
-            Box::new(move || pipeline::run_input(rx, sh, a, q, c, r))
-        })?,
-        spawn("vdisplay-video", {
-            let (rx, sh, a, c, r) = (
-                rx.clone(),
-                shared.clone(),
-                arrivals.clone(),
-                state.counters.clone(),
-                running.clone(),
-            );
-            Box::new(move || pipeline::run_video(rx, sh, a, c, r))
-        })?,
-        spawn("vdisplay-audio", {
-            let (rx, q, c, r) = (
-                rx.clone(),
-                queue.clone(),
-                state.counters.clone(),
-                running.clone(),
-            );
-            Box::new(move || audio::run_output(rx, q, c, r))
-        })?,
-    ];
-    tokio::spawn(api::run_rates(
-        state.counters.clone(),
-        state.rates.clone(),
-        state.window.clone(),
-    ));
     // systemd stops a unit with SIGTERM; a terminal with SIGINT.
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("installing the SIGTERM handler")?;
@@ -168,7 +133,7 @@ async fn main() -> Result<()> {
         api::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown({
-        let running = running.clone();
+        let (running, screens) = (running.clone(), screens.clone());
         async move {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
@@ -177,23 +142,14 @@ async fn main() -> Result<()> {
             tracing::info!("vdisplay: shutdown signal received");
             // Stop the picture and sound now: the HTTP drain may wait on a live /api/ws.
             running.store(false, Ordering::Relaxed);
+            screens.stop_all();
         }
     })
     .await?;
     running.store(false, Ordering::Relaxed);
-    // The input thread may sit in the NDI finder for its whole window: the threads are not joined
-    // past a short grace, the process exits and systemd sees a clean stop.
-    let grace = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    for t in threads {
-        while !t.is_finished() && std::time::Instant::now() < grace {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        if t.is_finished() {
-            let name = t.thread().name().unwrap_or("?").to_string();
-            if t.join().is_err() {
-                tracing::error!("vdisplay: the {name} thread panicked");
-            }
-        }
-    }
+    screens.stop_all();
+    // The input threads may sit in the NDI finder for its whole window: they are not joined,
+    // the outputs get a moment to close and the process exits (systemd sees a clean stop).
+    std::thread::sleep(std::time::Duration::from_millis(300));
     Ok(())
 }

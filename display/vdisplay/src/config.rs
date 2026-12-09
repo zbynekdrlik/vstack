@@ -26,11 +26,12 @@ mod tests {
         let missing = dir.path().join("vdisplay.json");
         assert_eq!(load(&missing), Ok(Config::default()));
         std::fs::write(&missing, r#"{"version": 1, "audio": {"gain_db": 12}}"#).unwrap();
-        assert_eq!(load(&missing).unwrap().audio.gain_db, 12.0);
-        std::fs::write(&missing, r#"{"version": 2}"#).unwrap();
+        // a v1 file is the screen of its connector (vstack#67)
+        assert_eq!(load(&missing).unwrap().screens["auto"].audio.gain_db, 12.0);
+        std::fs::write(&missing, r#"{"version": 3}"#).unwrap();
         let err = load(&missing).unwrap_err();
         assert!(err.starts_with(&missing.display().to_string()), "{err}");
-        assert!(err.contains("version 2"), "{err}");
+        assert!(err.contains("version 3"), "{err}");
         let err = load(dir.path()).unwrap_err();
         assert!(err.starts_with("reading "), "{err}");
     }

@@ -4,8 +4,9 @@
 //! `Pool` hands out, the `Drawn` token through the delay line (`Shared::offer` / `take`), counted
 //! (`note_draw`, `presented`) and given back when the next one is on screen. The frames stand in
 //! for the SDK's lent buffers (`HeldVideo` holds no heap memory of its own); they are built before
-//! the count starts. The capture side is not in this test: that the input thread hands over the
-//! SDK's own buffer (no 8 MB copy) rests on `run_input` putting `HeldVideo` in the mailbox and
+//! the count starts. The receiver's hand-over (`deliver_video`, what `run_feed` calls) is counted
+//! too, for a lone screen: the frame itself goes in its mailbox (`Frame::One`; several screens
+//! share one `Arc`, vstack#67). That this frame is the SDK's own buffer (no 8 MB copy) rests on
 //! av-ndi's `a_held_frame_is_the_sdks_buffer_freed_once_when_dropped` (pointer equality).
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -16,7 +17,9 @@ use std::time::{Duration, Instant};
 use av_ndi::ndi::ReceivedFrame;
 use vdisplay::counters::Counters;
 use vdisplay::kms::{draw_with_rows, Mapping};
-use vdisplay::pipeline::{Shared, VideoFrame};
+use vdisplay::pipeline::{
+    assign, deliver_video, recv_options, Frame, Owner, Shared, Show, Sink, VideoFrame,
+};
 use vdisplay::present::{draw_paced, Acquire, Drawn, Mailbox, Pool};
 
 thread_local! {
@@ -117,4 +120,59 @@ fn frames_go_through_the_video_path_without_an_allocation() {
     assert_eq!(out.bytes()[0], last_tag);
     drop(on_screen);
     assert_eq!(pool.free_count(), 2);
+}
+
+#[test]
+fn a_receiver_hands_frames_to_a_lone_screen_without_an_allocation() {
+    // vstack#67 review: the hand-over checked the screens it feeds into a list per frame
+    let (_tx, config) = tokio::sync::watch::channel(vdisplay::config::ScreenConfig::default());
+    let sink = Sink::<Frame<ReceivedFrame>> {
+        key: "HDMI-A-1".into(),
+        owner: Owner::default(),
+        config,
+        shared: Default::default(),
+        arrivals: Default::default(),
+        queue: Default::default(),
+        counters: Default::default(),
+    };
+    assign(&sink, 1);
+    let show = Show {
+        source: "STRIH-SNV (program)",
+        options: recv_options(&Default::default(), false),
+        bandwidth: Default::default(),
+    };
+    let mut frames: Vec<ReceivedFrame> = (0..20).map(|i| frame(i as u8)).collect();
+    // the first hand-over shows the source on the screen (its name is a String): not per frame
+    deliver_video(1, [&sink].into_iter(), &show, frame(99), Instant::now());
+    let _ = sink.arrivals.take(Duration::ZERO);
+    let before = allocs();
+    let mut got = 0;
+    while let Some(f) = frames.pop() {
+        deliver_video(1, [&sink].into_iter(), &show, f, Instant::now());
+        let (one, _) = sink.arrivals.take(Duration::ZERO).expect("handed over");
+        assert!(matches!(one, Frame::One(_)), "the frame itself, no Arc");
+        drop(one);
+        got += 1;
+    }
+    assert_eq!(allocs() - before, 0, "allocations in the hand-over");
+    assert_eq!(got, 20);
+}
+
+#[test]
+fn a_receiver_picks_its_format_without_an_allocation() {
+    // vstack#67 review: the receive loop collected the screens' output kinds into a list on
+    // every capture (each picture and each sound frame)
+    use vdisplay::pipeline::{live_yuv, OutputKind};
+    let outs = [
+        (OutputKind::Yuv, false),
+        (OutputKind::Yuv, false),
+        (OutputKind::Rgb, true),
+    ];
+    let before = allocs();
+    let mut yuv = 0;
+    for _ in 0..100 {
+        yuv += usize::from(live_yuv(false, outs.iter().copied()));
+    }
+    assert_eq!(allocs() - before, 0, "allocations in the format pick");
+    assert_eq!(yuv, 100);
 }

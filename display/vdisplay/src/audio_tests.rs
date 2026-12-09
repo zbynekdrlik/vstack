@@ -190,7 +190,12 @@ fn an_underrun_counts_only_once_the_device_played() {
         "not started yet"
     );
     assert!(!q.playing.load(Ordering::Relaxed));
-    q.note_fill(false, &c);
+    // a full fill marks it playing (under the samples lock, vstack#67 review 5)
+    q.push(&[0.5; 960], 2, 48_000, &c);
+    let mut out = vec![0.0f32; 960];
+    let short = q.fill(&mut out);
+    assert!(!short);
+    q.note_fill(short, &c);
     assert!(q.playing.load(Ordering::Relaxed));
     q.note_fill(true, &c);
     q.note_fill(true, &c);
@@ -383,4 +388,22 @@ fn the_floor_follows_the_gap_and_a_frame_past_the_bound_is_cut() {
     q.clear();
     q.push(&vec![0.0; 96_000], 1, 48_000, &c);
     assert_eq!(q.floor_samples(48_000, 1), 48_000 + 960);
+}
+
+#[test]
+fn a_new_source_rate_counts_no_underrun_while_the_output_rebuilds() {
+    // vstack#67 review 6: a rate change closes the queue; the callbacks before the output
+    // rebuilds at the new rate are no underruns
+    let c = Counters::default();
+    let q = queue(2);
+    q.push(&[0.5; 960], 2, 48_000, &c);
+    let mut out = vec![0.0f32; 960];
+    let short = q.fill(&mut out);
+    q.note_fill(short, &c);
+    assert!(q.playing.load(Ordering::Relaxed));
+    q.push(&[0.5; 882], 2, 44_100, &c);
+    let short = q.fill(&mut out);
+    assert!(short);
+    q.note_fill(short, &c);
+    assert_eq!(c.audio_underruns.load(Ordering::Relaxed), 0);
 }

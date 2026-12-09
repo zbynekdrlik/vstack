@@ -3,7 +3,7 @@
 //! with the picture. `run_output` is the glue over cpal (the crate and version dstack's dlisten
 //! uses): the device is a pin by its ALSA PCM name, a missing one plays nothing, never another.
 
-use crate::config::{AudioSettings, AudioSource, Config};
+use crate::config::{AudioSettings, AudioSource, ScreenConfig};
 use crate::counters::Counters;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
@@ -140,6 +140,8 @@ impl Queue {
                 // it for the new one (a burst at the wrong rate would play pitch-shifted).
                 self.channels.store(0, Ordering::Relaxed);
                 q.clear();
+                // under the lock, as `clear`: the short fills until the rebuild are no underruns
+                self.playing.store(false, Ordering::Relaxed);
                 return 0;
             }
         }
@@ -313,15 +315,18 @@ impl Queue {
                 0.0
             }));
         }
+        if !short {
+            // under the samples lock, as `clear` resets it: a clear never lands between a full
+            // fill and its mark (vstack#67 review 5)
+            self.playing.store(true, Ordering::Relaxed);
+        }
         short
     }
 
-    /// After a device callback: a short fill is an underrun once the device has played, a full
-    /// one marks it playing.
+    /// After a device callback: a short fill is an underrun once the device has played (a full
+    /// one marked it playing in `fill`).
     pub fn note_fill(&self, short: bool, counters: &Counters) {
-        if !short {
-            self.playing.store(true, Ordering::Relaxed);
-        } else if self.playing.load(Ordering::Relaxed) {
+        if short && self.playing.load(Ordering::Relaxed) {
             Counters::add(&counters.audio_underruns, 1);
         }
     }
@@ -337,9 +342,15 @@ impl Queue {
         }
     }
 
-    /// Empty the queue for a new stream; the floor's sizes start over with it.
+    /// Empty the queue for a new stream; the floor's sizes start over with it, and a short fill
+    /// counts as an underrun only once the device has played again (vstack#67 review 4: a
+    /// screen moved to another source waits for its first sound, no underrun).
     pub fn clear(&self) {
-        self.lock().clear();
+        let mut q = self.lock();
+        q.clear();
+        // under the lock: a short fill after the clear never sees the old `playing`
+        self.playing.store(false, Ordering::Relaxed);
+        drop(q);
         self.forget_sizes();
     }
 }
@@ -347,7 +358,7 @@ impl Queue {
 /// Run the sound output until `running` clears: open the configured device at the source's rate,
 /// rebuild on a config change, a rate change or a stream error, retry a missing device.
 pub fn run_output(
-    mut config: watch::Receiver<Config>,
+    mut config: watch::Receiver<ScreenConfig>,
     queue: Arc<Queue>,
     counters: Arc<Counters>,
     running: Arc<AtomicBool>,

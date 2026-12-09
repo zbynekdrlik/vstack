@@ -1,15 +1,19 @@
-//! vdisplay's page (vstack#51): the version, health and problems, the live counters, and the
-//! config form: the box's own settings page, the fallback when dcontroller has a problem (owner
-//! 7.12.2026). It saves with If-Match, so a change dcontroller made meanwhile is never overwritten. All logic is vdisplay-config's (`form`), tested there; this file only binds it to
-//! the page and the service's API.
+//! vdisplay's page (vstack#51): the version, health and problems, the live counters of each
+//! screen (vstack#67: one per HDMI output), and the config form, one screen at a time: the box's
+//! own settings page, the fallback when dcontroller has a problem (owner 7.12.2026). It saves
+//! with If-Match, so a change dcontroller made meanwhile is never overwritten. All logic is
+//! vdisplay-config's (`form`), tested there; this file only binds it to the page and the
+//! service's API.
 
 use futures::StreamExt;
 use gloo_net::http::Request;
 use gloo_net::websocket::{futures::WebSocket, Message};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use vdisplay_config::form::{formats, picks, rate, saved, Form, Saved};
-use vdisplay_config::{Config, Health, Sources, Status};
+use vdisplay_config::form::{
+    first_screen, formats, new_screen, picks, rate, saved, screen_keys, without_screen, Form, Saved,
+};
+use vdisplay_config::{Config, Health, ScreenStatus, Sources, Status};
 
 /// How long the page waits before it connects to the status again.
 const RECONNECT: std::time::Duration = std::time::Duration::from_secs(1);
@@ -35,6 +39,8 @@ fn App() -> impl IntoView {
     let status = RwSignal::new(None::<Status>);
     let base = RwSignal::new(Config::default());
     let form = RwSignal::new(Form::default());
+    // the screen the form edits, by its key in `base` (a new one is not in it until saved)
+    let editing = RwSignal::new(String::new());
     let message = RwSignal::new(String::new());
     let failed = RwSignal::new(false);
     // the revision the form was read at (the config's ETag), sent back as If-Match
@@ -52,7 +58,15 @@ fn App() -> impl IntoView {
                     let tag = r.headers().get("etag");
                     match r.json::<Config>().await {
                         Ok(c) => {
-                            form.set(Form::from_config(&c));
+                            // the screen edited stays, unless it is gone
+                            let key = editing.get_untracked();
+                            let key = if c.screens.contains_key(&key) {
+                                key
+                            } else {
+                                first_screen(&c)
+                            };
+                            form.set(Form::from_config(&c, &key));
+                            editing.set(key);
                             base.set(c);
                             etag.set(tag);
                         }
@@ -89,19 +103,8 @@ fn App() -> impl IntoView {
         }
     });
 
-    let save = move |ev: leptos::ev::SubmitEvent| {
-        ev.prevent_default();
-        if saving.get_untracked() {
-            return;
-        }
-        let cfg = match form.get_untracked().to_config(&base.get_untracked()) {
-            Ok(c) => c,
-            Err(e) => {
-                failed.set(true);
-                message.set(e);
-                return;
-            }
-        };
+    // send a whole config; once applied the form edits `then`
+    let put = move |cfg: Config, then: String| {
         failed.set(false);
         message.set("Saving…".into());
         saving.set(true);
@@ -121,6 +124,13 @@ fn App() -> impl IntoView {
                     let text = r.text().await.unwrap_or_default();
                     match saved(code, &text) {
                         Saved::Applied => {
+                            let key = if cfg.screens.contains_key(&then) {
+                                then
+                            } else {
+                                first_screen(&cfg)
+                            };
+                            form.set(Form::from_config(&cfg, &key));
+                            editing.set(key);
                             base.set(cfg);
                             etag.set(tag);
                             failed.set(false);
@@ -145,6 +155,51 @@ fn App() -> impl IntoView {
             saving.set(false);
         });
     };
+    let save = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        if saving.get_untracked() {
+            return;
+        }
+        let f = form.get_untracked();
+        match f.to_config(&base.get_untracked(), &editing.get_untracked()) {
+            Ok(c) => put(c, f.screen.trim().to_string()),
+            Err(e) => {
+                failed.set(true);
+                message.set(e);
+            }
+        }
+    };
+    let remove = move |_| {
+        if saving.get_untracked() {
+            return;
+        }
+        match without_screen(&base.get_untracked(), &editing.get_untracked()) {
+            Ok(c) => put(c, String::new()),
+            Err(e) => {
+                failed.set(true);
+                message.set(e);
+            }
+        }
+    };
+    // a new screen on the first connector no screen has: saved with the form
+    let add = move |_| match sources.with_untracked(|s| new_screen(&base.get_untracked(), s)) {
+        Some(key) => {
+            form.set(Form::from_config(&base.get_untracked(), &key));
+            editing.set(key);
+            failed.set(false);
+            message.set(String::new());
+        }
+        None => {
+            failed.set(true);
+            message.set("every connector the box lists has its screen".into());
+        }
+    };
+    let pick = move |ev: leptos::ev::Event| {
+        let key = event_target_value(&ev);
+        form.set(Form::from_config(&base.get_untracked(), &key));
+        editing.set(key);
+        message.set(String::new());
+    };
 
     // one text field bound to one form field
     let field = move |label: &'static str,
@@ -163,8 +218,7 @@ fn App() -> impl IntoView {
         }
     };
     // the suggestions for the form as it reads now
-    let offered =
-        Memo::new(move |_| form.with(|f| sources.with(|s| picks(s, &f.card, &f.connector))));
+    let offered = Memo::new(move |_| form.with(|f| sources.with(|s| picks(s, &f.card, &f.screen))));
     // a text field with the box's own values offered as suggestions (any text still goes)
     let picked = move |label: &'static str,
                        name: &'static str,
@@ -196,19 +250,66 @@ fn App() -> impl IntoView {
             </div>
         }
     };
+    // one screen's live state, drawn from each status
+    let screen_view = |key: String, s: ScreenStatus| {
+        let num = |label: &'static str, v: String| {
+            view! {
+                <div class="figure">
+                    <span class="muted">{label}</span>
+                    <b>{v}</b>
+                </div>
+            }
+        };
+        let opt = |v: Option<f64>| v.map(rate).unwrap_or_else(|| "-".into());
+        let (class, text) = match s.health {
+            Health::Ok => ("health ok", "ok"),
+            Health::Warn => ("health warn", "warn"),
+            Health::Bad => ("health bad", "bad"),
+        };
+        let ndi = if !s.enabled {
+            view! { <span class="muted ndi">"dark (disabled)"</span> }.into_any()
+        } else if s.ndi_connected {
+            view! { <span class="ok ndi">"NDI connected"</span> }.into_any()
+        } else {
+            view! { <span class="bad ndi">"NDI not connected"</span> }.into_any()
+        };
+        let (id, title) = (format!("screen-{key}"), key.clone());
+        view! {
+            <section class="screen" id=id data-screen=key>
+                <h2>{title} " " <span class=class>{text}</span> " " {ndi}</h2>
+                <ul class="problems">
+                    {s.problems.iter().map(|p| view! { <li>{p.clone()}</li> }).collect_view()}
+                </ul>
+                <p class="muted source">
+                    {s.ndi_source_name.as_ref().map(|n| format!("Source: {n}")).unwrap_or_default()}
+                </p>
+                <p class="muted output">
+                    {s.output.as_ref().map(|o| format!("Output: {o}")).unwrap_or_default()}
+                </p>
+                <p class="muted formats">{formats(&s)}</p>
+                <div class="grid">
+                    {num("Presented fps", rate(s.rates.video_presented_fps))}
+                    {num("Received fps", rate(s.rates.video_received_fps))}
+                    {num("Dropped / s", rate(s.rates.video_dropped_ps))}
+                    {num("Audio frames / s", rate(s.rates.audio_frames_ps))}
+                    {num("Underruns / s", rate(s.rates.audio_underruns_ps))}
+                    {num("A/V offset ms", rate(s.av_offset_ms))}
+                    {num("Sound delay ms", opt(s.sound_delay_ms))}
+                    {num("Picture delay ms", opt(s.picture_delay_ms))}
+                    {num("Picture waits ms", rate(s.picture_hold_ms))}
+                    {num("Limiter dB", rate(s.limiter_reduction_db))}
+                    {num("Draw µs (median)", opt(s.rates.draw_median_us))}
+                    {num("Draw µs (p99)", opt(s.rates.draw_p99_us))}
+                </div>
+            </section>
+        }
+    };
 
     view! {
         <header>
             <h1>"vdisplay"</h1>
             <span class="muted" id="version">
                 {move || status.with(|s| s.as_ref().map(|s| format!("v{}", s.version)).unwrap_or_default())}
-            </span>
-            <span id="ndi">
-                {move || match status.with(|s| s.as_ref().map(|s| s.ndi_connected)) {
-                    Some(true) => view! { <span class="ok">"NDI connected"</span> }.into_any(),
-                    Some(false) => view! { <span class="bad">"NDI not connected"</span> }.into_any(),
-                    None => view! { <span class="muted">"connecting"</span> }.into_any(),
-                }}
             </span>
         </header>
         {move || status.with(|s| s.as_ref().and_then(|s| s.config_error.clone())).map(|e| view! {
@@ -235,33 +336,45 @@ fn App() -> impl IntoView {
                 {move || status.with(|s| s.as_ref().map(|s| s.problems.clone()).unwrap_or_default())
                     .into_iter().map(|p| view! { <li>{p}</li> }).collect_view()}
             </ul>
-            <p class="muted" id="source">
-                {move || status.with(|s| s.as_ref().and_then(|s| s.ndi_source_name.clone()))
-                    .map(|n| format!("Source: {n}")).unwrap_or_default()}
-            </p>
-            <p class="muted" id="formats">
-                {move || status.with(|s| s.as_ref().map(formats)).unwrap_or_default()}
+            <p class="muted" id="receivers">
+                {move || status.with(|s| s.as_ref().map(|s| s.receivers.iter().map(|r| format!(
+                    "{} ({} stream) → {}",
+                    r.connected.clone().or(r.source.clone()).unwrap_or_else(|| "the fleet default".into()),
+                    r.bandwidth.name(),
+                    r.screens.join(", ")
+                )).collect::<Vec<_>>().join(" · ")).unwrap_or_default())}
             </p>
             <div class="grid">
-                {figure("Presented fps", |s| rate(s.rates.video_presented_fps))}
-                {figure("Received fps", |s| rate(s.rates.video_received_fps))}
-                {figure("Dropped / s", |s| rate(s.rates.video_dropped_ps))}
-                {figure("Audio frames / s", |s| rate(s.rates.audio_frames_ps))}
-                {figure("Underruns / s", |s| rate(s.rates.audio_underruns_ps))}
-                {figure("A/V offset ms", |s| rate(s.av_offset_ms))}
-                {figure("Sound delay ms", |s| s.sound_delay_ms.map(rate).unwrap_or_else(|| "-".into()))}
-                {figure("Picture delay ms", |s| s.picture_delay_ms.map(rate).unwrap_or_else(|| "-".into()))}
-                {figure("Picture waits ms", |s| rate(s.picture_hold_ms))}
-                {figure("Limiter dB", |s| rate(s.limiter_reduction_db))}
-                {figure("CPU %", |s| rate(s.rates.cpu_pct))}
-                {figure("Page faults / s", |s| rate(s.rates.minor_faults_ps))}
-                {figure("Draw µs (median)", |s| s.rates.draw_median_us.map(rate).unwrap_or_else(|| "-".into()))}
-                {figure("Draw µs (p99)", |s| s.rates.draw_p99_us.map(rate).unwrap_or_else(|| "-".into()))}
+                {figure("CPU %", |s| rate(s.cpu_pct))}
+                {figure("Page faults / s", |s| rate(s.minor_faults_ps))}
             </div>
         </section>
+        {move || status.with(|s| s.as_ref().map(|s| s.screens.clone()).unwrap_or_default())
+            .into_iter().map(|(k, s)| screen_view(k, s)).collect_view()}
         <section>
             <h2>"Config"</h2>
             <form on:submit=save data-sources=move || if sources_read.get() { "read" } else { "reading" }>
+                <label>
+                    <span class="muted">"Screen"</span>
+                    <select name="editing" prop:value=move || editing.get() on:change=pick>
+                        {move || base.with(|b| screen_keys(b, &editing.get())).into_iter()
+                            .map(|k| { let label = k.clone(); view! { <option value=k>{label}</option> } }).collect_view()}
+                    </select>
+                </label>
+                <div class="buttons">
+                    <button type="button" name="add" on:click=add prop:disabled=move || saving.get()>"Add screen"</button>
+                    <button type="button" name="remove" on:click=remove prop:disabled=move || saving.get()>"Remove screen"</button>
+                </div>
+                {picked("Connector (auto = the first free one)", "screen", |f| f.screen.clone(), |f, v| f.screen = v, |p| p.connectors.clone())}
+                <label class="check">
+                    <input
+                        type="checkbox"
+                        name="enabled"
+                        prop:checked=move || form.with(|f| f.enabled)
+                        on:change=move |ev| form.update(|f| f.enabled = event_target_checked(&ev))
+                    />
+                    <span>"On (unchecked = the port stays dark)"</span>
+                </label>
                 {picked("NDI source (blank = fleet default)", "ndi_source", |f| f.ndi_source.clone(), |f, v| f.ndi_source = v, |p| p.ndi.clone())}
                 <label>
                     <span class="muted">"NDI stream"</span>
@@ -301,7 +414,6 @@ fn App() -> impl IntoView {
                 {field("Gain dB", "gain_db", |f| f.gain_db.clone(), |f, v| f.gain_db = v)}
                 {field("Limiter ceiling dBFS (blank = off)", "limiter_ceiling_dbfs", |f| f.limiter_ceiling_dbfs.clone(), |f, v| f.limiter_ceiling_dbfs = v)}
                 {picked("DRM card", "card", |f| f.card.clone(), |f, v| f.card = v, |p| p.cards.clone())}
-                {picked("Connector", "connector", |f| f.connector.clone(), |f, v| f.connector = v, |p| p.connectors.clone())}
                 {picked("Mode (auto or WxH@Hz)", "mode", |f| f.mode.clone(), |f, v| f.mode = v, |p| p.modes.clone())}
                 <button type="submit" prop:disabled=move || saving.get()>"Save"</button>
                 <div id="message" class="message" class:bad=move || failed.get() class:ok=move || !failed.get()>
