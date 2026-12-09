@@ -11,8 +11,7 @@ use gloo_net::websocket::{futures::WebSocket, Message};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use vdisplay_config::form::{
-    first_screen, formats, new_screen, picks, rate, saved, screen_keys, without_screen, Form,
-    Saved,
+    first_screen, formats, new_screen, picks, rate, saved, screen_keys, without_screen, Form, Saved,
 };
 use vdisplay_config::{Config, Health, ScreenStatus, Sources, Status};
 
@@ -219,8 +218,7 @@ fn App() -> impl IntoView {
         }
     };
     // the suggestions for the form as it reads now
-    let offered =
-        Memo::new(move |_| form.with(|f| sources.with(|s| picks(s, &f.card, &f.screen))));
+    let offered = Memo::new(move |_| form.with(|f| sources.with(|s| picks(s, &f.card, &f.screen))));
     // a text field with the box's own values offered as suggestions (any text still goes)
     let picked = move |label: &'static str,
                        name: &'static str,
