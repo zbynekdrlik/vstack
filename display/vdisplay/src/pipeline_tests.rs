@@ -1017,6 +1017,49 @@ fn fake_screen(fail_idx: Option<usize>, stop_after: usize) -> FakeScreen {
     }
 }
 
+/// Run `flip_frames` with `config` live, bounded: after `GUARD` a watchdog stops it (the run
+/// flag off and a picture change sent), so a broken loop ends as a failed assertion, never a hang.
+fn run_flip(
+    screen: &FakeScreen,
+    pool: &Arc<Pool>,
+    want: &Config,
+    config: Config,
+    shared: &Shared,
+    c: &Counters,
+) -> bool {
+    const GUARD: Duration = Duration::from_secs(3);
+    let (tx, rx) = watch::channel(config);
+    let running = screen.running.clone();
+    let done = Arc::new(AtomicBool::new(false));
+    let d = done.clone();
+    let guard = std::thread::spawn(move || {
+        let start = Instant::now();
+        while !d.load(Ordering::Relaxed) && start.elapsed() < GUARD {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !d.load(Ordering::Relaxed) {
+            running.store(false, Ordering::Relaxed);
+            let mut changed = Config::default();
+            changed.output.connector = "watchdog".into();
+            let _ = tx.send(changed);
+        }
+    });
+    let mut console = crate::console::Console::default();
+    let failed = flip_frames(
+        screen,
+        pool,
+        want,
+        &rx,
+        shared,
+        c,
+        &screen.running,
+        &mut console,
+    );
+    done.store(true, Ordering::Relaxed);
+    guard.join().unwrap();
+    failed
+}
+
 /// Offer drawn buffers `idxs` of `pool` (arrived in the past: due at once with no wait).
 fn offer_drawn(shared: &Shared, pool: &Arc<Pool>, idxs: &[usize], c: &Counters) {
     for &i in idxs {
@@ -1035,27 +1078,18 @@ fn the_flip_thread_presents_each_due_buffer_and_frees_the_one_it_replaces() {
     assert_eq!(pool.acquire(), crate::present::Acquire::Free(2));
     let shared = Arc::new(Shared::default());
     let c = Arc::new(Counters::default());
-    let (_tx, rx) = watch::channel(Config::default());
     let want = Config::default();
-    let mut console = crate::console::Console::default();
     let (sh, cc, p) = (shared.clone(), c.clone(), pool.clone());
     let feeder = std::thread::spawn(move || {
         offer_drawn(&sh, &p, &[1], &cc);
         std::thread::sleep(Duration::from_millis(30));
         offer_drawn(&sh, &p, &[2], &cc);
     });
-    let failed = flip_frames(
-        &screen,
-        &pool,
-        &want,
-        &rx,
-        &shared,
-        &c,
-        &screen.running,
-        &mut console,
-    );
+    let failed = run_flip(&screen, &pool, &want, Config::default(), &shared, &c);
     feeder.join().unwrap();
     assert!(!failed);
+    // no console check within its period
+    assert!(c.console_error.lock().unwrap().is_none());
     assert_eq!(*screen.flips.lock().unwrap(), vec![1, 2]);
     let t = c.totals();
     assert_eq!((t.video_presented, t.video_dropped), (2, 0));
@@ -1072,16 +1106,13 @@ fn a_failed_flip_counts_a_drop_and_asks_for_a_reopen() {
     let shared = Shared::default();
     let c = Counters::default();
     offer_drawn(&shared, &pool, &[1], &c);
-    let (_tx, rx) = watch::channel(Config::default());
-    let failed = flip_frames(
+    let failed = run_flip(
         &screen,
         &pool,
         &Config::default(),
-        &rx,
+        Config::default(),
         &shared,
         &c,
-        &screen.running,
-        &mut crate::console::Console::default(),
     );
     assert!(failed);
     assert_eq!(c.totals().video_dropped, 1);
@@ -1102,16 +1133,13 @@ fn a_buffer_of_an_earlier_output_is_never_flipped() {
         std::thread::sleep(Duration::from_millis(30));
         offer_drawn(&sh, &p, &[1], &cc);
     });
-    let (_tx, rx) = watch::channel(Config::default());
-    assert!(!flip_frames(
+    assert!(!run_flip(
         &screen,
         &pool,
         &Config::default(),
-        &rx,
+        Config::default(),
         &shared,
-        &c,
-        &screen.running,
-        &mut crate::console::Console::default(),
+        &c
     ));
     feeder.join().unwrap();
     assert_eq!(*screen.flips.lock().unwrap(), vec![1]);
@@ -1128,18 +1156,8 @@ fn a_picture_change_ends_the_flip_thread() {
     let mut changed = Config::default();
     changed.output.connector = "HDMI-A-9".into();
     assert!(want.reconfigures_picture(&changed));
-    let (_tx, rx) = watch::channel(changed);
     let started = Instant::now();
-    assert!(!flip_frames(
-        &screen,
-        &pool,
-        &want,
-        &rx,
-        &shared,
-        &c,
-        &screen.running,
-        &mut crate::console::Console::default(),
-    ));
+    assert!(!run_flip(&screen, &pool, &want, changed, &shared, &c));
     assert!(started.elapsed() < Duration::from_secs(1));
     assert!(screen.flips.lock().unwrap().is_empty());
 }
