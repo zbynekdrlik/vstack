@@ -55,7 +55,7 @@ fn start_link_worker(target: String, cfg: LinkConfig) -> Result<JxsHandoff, Stri
         ),
     }
     tracing::info!(
-        "jxs send: link ON to {} (stream id {}, UDP GSO {}, datagram 1472{}, egress mark {}, send buffer {} bytes) -- JPEG XS {} at up to {} fps, latency profile, {} frames in flight, encoder on cores {cores:?} with {} slice threads, send {} (issue 1387)",
+        "jxs send: link ON to {} (stream id {}, UDP GSO {}, datagram 1472{}, egress mark {}, send buffer {} bytes) -- JPEG XS {} at up to {} fps, latency profile, {} frames in flight, encoder on cores {cores:?} with {} slice threads, send {}, {} (issue 1387)",
         socket
             .peer()
             .map(|a| a.to_string())
@@ -70,6 +70,7 @@ fn start_link_worker(target: String, cfg: LinkConfig) -> Result<JxsHandoff, Stri
         FRAMES_IN_FLIGHT,
         slice_threads_for(&cores),
         super::pace_text(cfg.opts.pace_mbps),
+        super::resend_text(&cfg.opts),
     );
     handoff::spawn(socket, cfg.camera_id, cores, cfg.opts)
         .ok_or_else(|| "the sender threads could not be spawned".to_string())

@@ -283,17 +283,15 @@ unsafe fn write_c(buf: *mut c_char, len: usize, msg: &str) -> usize {
     n
 }
 
-/// The bpp mode of a config: `0` keeps a default, `min == max` pins that bpp (auto off).
-/// vstack#38: the most datagrams a resend cap may name: more than any frame has (1080p 4:4:4 at
-/// 12 bpp is ~2.6k datagrams).
-const MAX_RESEND_CAP: u16 = 4096;
-
 /// vstack#38: a resend cap is 0 (64) or 1..=4096 datagrams per frame.
 fn check_resend_cap(cap: u16) -> Result<u32, String> {
-    if cap <= MAX_RESEND_CAP {
+    if cap as u32 <= camera_box_jxs::jxs_send::MAX_RESEND_CAP {
         Ok(cap as u32)
     } else {
-        Err(format!("resend_cap {cap} is over {MAX_RESEND_CAP}"))
+        Err(format!(
+            "resend_cap {cap} is over {}",
+            camera_box_jxs::jxs_send::MAX_RESEND_CAP
+        ))
     }
 }
 
@@ -330,6 +328,7 @@ fn check_resend_hold_ms(ms: u16) -> Result<u32, String> {
     }
 }
 
+/// The bpp mode of a config: `0` keeps a default, `min == max` pins that bpp (auto off).
 pub fn bpp_mode(min: u8, max: u8) -> Result<BppMode, String> {
     let lo = if min == 0 {
         DEFAULT_AUTO_MIN_BPP

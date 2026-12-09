@@ -165,6 +165,54 @@ pub fn pace_text(mbps: u32) -> String {
     }
 }
 
+/// vstack#64: the reserve the camera link's receiver holds, in ms (0 / unset / blank = resends
+/// off, the default). Must match the receiver's hold: the sender keeps that many frames.
+pub const RESEND_HOLD_ENV: &str = "CAMERA_BOX_JXS_RESEND_HOLD_MS";
+/// vstack#64: datagrams resent for one frame at most (0 / unset / blank = 64).
+pub const RESEND_CAP_ENV: &str = "CAMERA_BOX_JXS_RESEND_CAP";
+/// vstack#38: the most datagrams a resend cap may name: more than any frame has (1080p 4:4:4 at
+/// 12 bpp is ~2.6k datagrams).
+pub const MAX_RESEND_CAP: u32 = 4096;
+
+/// The resend `(hold_ms, cap)` from [`RESEND_HOLD_ENV`] / [`RESEND_CAP_ENV`]: whole numbers,
+/// the hold at most `MAX_HOLD_MS`, the cap at most [`MAX_RESEND_CAP`]. Anything else is refused
+/// (the caller logs it and keeps resends off: a guessed hold would keep the wrong frames).
+pub fn parse_resend(hold: Option<&str>, cap: Option<&str>) -> Result<(u32, u32), String> {
+    let num = |name: &str, value: Option<&str>, max: u32| {
+        let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(0);
+        };
+        match v.parse::<u32>() {
+            Ok(n) if n <= max => Ok(n),
+            _ => Err(format!("{name}='{v}' is not a whole number 0..={max}")),
+        }
+    };
+    let hold_ms = num(
+        RESEND_HOLD_ENV,
+        hold,
+        crate::jxs_link::assembler::MAX_HOLD_MS,
+    )?;
+    let cap = num(RESEND_CAP_ENV, cap, MAX_RESEND_CAP)?;
+    Ok((hold_ms, cap))
+}
+
+/// The "link ON" line's resend words.
+pub fn resend_text(o: &SenderOptions) -> String {
+    if o.resend_frames == 0 {
+        format!("resends off (no {RESEND_HOLD_ENV})")
+    } else {
+        let cap = if o.resend_cap == 0 {
+            super::MAX_RESEND_PER_FRAME
+        } else {
+            o.resend_cap
+        };
+        format!(
+            "resends of the last {} frames, at most {cap} datagrams per frame",
+            o.resend_frames
+        )
+    }
+}
+
 /// What the sender runs with besides its target.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SenderOptions {
@@ -322,6 +370,42 @@ mod tests {
         assert_eq!(BppMode::Fixed(7).start(), 7);
         assert!(bpp_mode_text(auto(4, 8)).contains("auto bpp 4..=8"));
         assert!(bpp_mode_text(BppMode::Fixed(6)).contains("6 bpp (fixed"));
+    }
+
+    #[test]
+    fn the_cambox_resend_is_off_unless_a_hold_is_named() {
+        assert_eq!(parse_resend(None, None), Ok((0, 0)));
+        assert_eq!(parse_resend(Some(" "), Some("")), Ok((0, 0)));
+        assert_eq!(parse_resend(Some(" 70\n"), None), Ok((70, 0)));
+        assert_eq!(parse_resend(Some("1000"), Some("4096")), Ok((1000, 4096)));
+        assert_eq!(parse_resend(Some("33"), Some("200")), Ok((33, 200)));
+        for bad in ["1001", "-1", "x", "7.5"] {
+            let e = parse_resend(Some(bad), None).unwrap_err();
+            assert!(
+                e.contains(RESEND_HOLD_ENV) && e.contains("0..=1000"),
+                "{bad}: {e}"
+            );
+        }
+        for bad in ["4097", "-1", "x"] {
+            let e = parse_resend(Some("70"), Some(bad)).unwrap_err();
+            assert!(
+                e.contains(RESEND_CAP_ENV) && e.contains("0..=4096"),
+                "{bad}: {e}"
+            );
+        }
+        let o = SenderOptions::new(BppMode::Fixed(4), None);
+        assert_eq!(
+            resend_text(&o),
+            "resends off (no CAMERA_BOX_JXS_RESEND_HOLD_MS)"
+        );
+        assert_eq!(
+            resend_text(&o.with_resend(70, 0)),
+            "resends of the last 7 frames, at most 64 datagrams per frame"
+        );
+        assert_eq!(
+            resend_text(&o.with_resend(70, 300)),
+            "resends of the last 7 frames, at most 300 datagrams per frame"
+        );
     }
 
     #[test]
