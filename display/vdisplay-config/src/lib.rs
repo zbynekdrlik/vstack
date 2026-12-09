@@ -54,7 +54,8 @@ pub const LATENCY_MAX_MS: u32 = 1000;
 /// The whole config (vstack#67): one screen per HDMI output, keyed by its DRM connector's name
 /// (any case, e.g. `HDMI-A-1`) or `auto`. A map, not a list: a screen IS a port (dcontroller
 /// shows a row per connector, vstack#67), and its key order is fixed, so equal configs have
-/// equal ETags.
+/// equal ETags. The key names a connector, not a card: on a box with two cards that both have,
+/// say, an `HDMI-A-1`, only one of the two can have a screen (a design limit, vstack#67).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -482,6 +483,12 @@ impl Config {
                 );
             }
             let folded = key.to_lowercase();
+            // the open takes `auto` exactly: another case would be looked up as a connector
+            if folded == AUTO && key != AUTO {
+                return Err(format!(
+                    "screens.{key}: write auto in lower case (or name a DRM connector)"
+                ));
+            }
             if seen.contains(&folded) {
                 return Err(format!(
                     "screens.{key}: a second screen on the same connector"

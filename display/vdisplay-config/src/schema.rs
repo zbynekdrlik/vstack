@@ -34,9 +34,11 @@ pub fn config_schema(connectors: &[String]) -> Value {
             },
             "screens": {
                 "title": "Screens",
-                "description": format!("One per HDMI output, keyed by its connector (e.g. HDMI-A-1) or auto = the first connected one no other screen drives; at most {MAX_SCREENS}."),
+                "description": format!("One per HDMI output, keyed by its connector (e.g. HDMI-A-1) or auto = the first connected one no other screen drives; at most {MAX_SCREENS}. A connector name is one screen on the whole box: two cards with the same connector name cannot both have one."),
                 "type": "object",
                 "maxProperties": MAX_SCREENS,
+                // a key is never blank (validate's blank(), as the source name's pattern)
+                "propertyNames": {"pattern": "[^\\s\\u0085]"},
                 "properties": listed,
                 "additionalProperties": item,
                 "default": d.screens
