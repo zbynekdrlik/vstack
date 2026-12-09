@@ -509,22 +509,25 @@ impl std::fmt::Display for HeldElsewhere {
 
 impl std::error::Error for HeldElsewhere {}
 
-/// The open's refusal of a connector another screen drives.
+/// The open's refusal of a connector another screen drives: a [`HeldElsewhere`], so an `auto`
+/// open keeps it over a later card's "not found" ([`Failures`]).
 pub fn refuse_held(view: &ConnectorView) -> Result<()> {
     if view.held {
-        bail!("{} is driven by another screen of this process", view.name);
+        return Err(HeldElsewhere(view.name.clone()).into());
     }
     Ok(())
 }
 
-/// The card's connectors that could be read, by handle.
+/// The card's connectors that could be read, by handle, as last probed (`get(handle, force)`
+/// with force off): a forced probe of a connector another screen shows on may retrain its
+/// link, so only the chosen one is probed afresh (vstack#67 review).
 pub fn read_connectors<H: Copy, I>(
     handles: &[H],
     get: impl Fn(H, bool) -> Option<I>,
 ) -> Vec<(H, I)> {
     handles
         .iter()
-        .filter_map(|h| get(*h, true).map(|i| (*h, i)))
+        .filter_map(|h| get(*h, false).map(|i| (*h, i)))
         .collect()
 }
 
@@ -563,14 +566,13 @@ pub struct PlaneView<P> {
 }
 
 /// The primary plane to lease with a CRTC (vstack#67): the kernel lets a lessee set a mode and
-/// flip only through `crtc->primary`, so the CRTC's own plane (one that drives it alone), else
-/// the one on it now, else any; never one another screen holds.
+/// flip only through `crtc->primary`, so only the CRTC's own plane (a primary that drives it
+/// alone), never one another screen holds; none = the open fails (vstack#67 review: any other
+/// plane fails at `set_crtc` while it takes a plane from another screen).
 pub fn pick_plane<P: PartialEq + Copy>(planes: &[PlaneView<P>], held: &[P]) -> Option<P> {
-    let free = || planes.iter().filter(|p| !held.contains(&p.handle));
-    free()
-        .find(|p| p.only_this)
-        .or_else(|| free().find(|p| p.on_this))
-        .or_else(|| free().next())
+    planes
+        .iter()
+        .find(|p| p.only_this && !held.contains(&p.handle))
         .map(|p| p.handle)
 }
 
@@ -707,11 +709,12 @@ impl KmsOutput {
         let res = card
             .resource_handles()
             .context("reading the card's resources")?;
-        let infos: Vec<connector::Info> = res
-            .connectors()
-            .iter()
-            .filter_map(|h| card.get_connector(*h, true).ok())
-            .collect();
+        let mut infos: Vec<connector::Info> = read_connectors(res.connectors(), |h, force| {
+            card.get_connector(h, force).ok()
+        })
+        .into_iter()
+        .map(|(_, i)| i)
+        .collect();
         let views: Vec<ConnectorView> = infos
             .iter()
             .map(|i| ConnectorView {
@@ -722,11 +725,10 @@ impl KmsOutput {
             .collect();
         let ci = pick_connector(&views, want_conn)
             .ok_or_else(|| anyhow!("connector {want_conn:?} not found among {views:?}"))?;
-        if views[ci].held {
-            bail!(
-                "{} is driven by another screen of this process",
-                views[ci].name
-            );
+        refuse_held(&views[ci])?;
+        // only the chosen connector is probed afresh: its sink and modes as they are now
+        if let Ok(fresh) = card.get_connector(infos[ci].handle(), true) {
+            infos[ci] = fresh;
         }
         let conn = &infos[ci];
         let modes: Vec<ModeView> = conn
