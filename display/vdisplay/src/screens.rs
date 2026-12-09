@@ -38,7 +38,7 @@ impl Screen {
             config: tx,
             sink: Arc::new(Sink {
                 key: key.to_string(),
-                owner: AtomicU64::new(0),
+                owner: Default::default(),
                 config: rx,
                 shared: Arc::new(Shared::default()),
                 arrivals: Arc::new(Mailbox::default()),

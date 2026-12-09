@@ -678,12 +678,22 @@ pub struct Sink<F = Frame> {
     pub key: String,
     /// The receiver feeding it now ([`run_feed`]'s id, 0 = none): only that one may clear what
     /// it set, so a screen moved to another source is never darkened by the one it left.
-    pub owner: std::sync::atomic::AtomicU64,
+    pub owner: Owner,
     pub config: watch::Receiver<ScreenConfig>,
     pub shared: Arc<Shared>,
     pub arrivals: Arc<Mailbox<F>>,
     pub queue: Arc<Queue>,
     pub counters: Arc<Counters>,
+}
+
+/// Which receiver feeds a screen ([`join`], [`leave`]); 0 = none.
+#[derive(Default)]
+pub struct Owner(std::sync::atomic::AtomicU64);
+
+impl Owner {
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 /// The screens a receiver feeds now, set by the supervisor; `generation` moves on every change,
@@ -742,7 +752,7 @@ pub fn join<F>(
     options: RecvOptions,
     bandwidth: VideoBandwidth,
 ) {
-    sink.owner.store(id, Ordering::Release);
+    sink.owner.0.store(id, Ordering::Release);
     sink.counters
         .set_receive(Some((options.color.name(), bandwidth)));
     sink.counters.set_source(Some(source.to_string()));
@@ -755,6 +765,7 @@ pub fn join<F>(
 pub fn leave<F>(id: u64, sink: &Sink<F>) {
     if sink
         .owner
+        .0
         .compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
@@ -786,6 +797,17 @@ pub fn changes<T>(fed: &[Arc<T>], now: &[Arc<T>]) -> (Vec<usize>, Vec<Arc<T>>) {
         .cloned()
         .collect();
     (left, joined)
+}
+
+/// The screens of `sinks` (their indices) receiver `id` may hand a picture or sound to now.
+pub fn owned<'a, F: 'a>(_id: u64, sinks: impl IntoIterator<Item = &'a Sink<F>>) -> Vec<usize> {
+    sinks.into_iter().enumerate().map(|(i, _)| i).collect()
+}
+
+/// The format a running receiver should take: `outs` = each fed screen's output kind and
+/// whether its output is down; `current` = whether it takes YUV now.
+pub fn live_yuv(_current: bool, outs: impl IntoIterator<Item = (OutputKind, bool)>) -> bool {
+    all_yuv(outs.into_iter().map(|(k, _)| k))
 }
 
 /// Whether every screen fed takes packed YUV (vstack#51): only then does the receiver ask the

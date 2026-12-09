@@ -1353,7 +1353,7 @@ fn sink(key: &str) -> Arc<Sink<ReceivedFrame>> {
     let (_tx, rx) = watch::channel(ScreenConfig::default());
     Arc::new(Sink {
         key: key.into(),
-        owner: std::sync::atomic::AtomicU64::new(0),
+        owner: Owner::default(),
         config: rx,
         shared: Arc::new(Shared::default()),
         arrivals: Arc::new(Mailbox::default()),
@@ -1366,7 +1366,7 @@ fn sink_of_frames(key: &str) -> Sink {
     let (_tx, rx) = watch::channel(ScreenConfig::default());
     Sink {
         key: key.into(),
-        owner: std::sync::atomic::AtomicU64::new(0),
+        owner: Owner::default(),
         config: rx,
         shared: Arc::new(Shared::default()),
         arrivals: Arc::new(Mailbox::default()),
@@ -1420,5 +1420,74 @@ fn a_screen_is_cleared_only_by_the_receiver_feeding_it() {
     assert_eq!(s.counters.limiter_reduction_mdb.load(Ordering::Relaxed), 0);
     assert_eq!(s.shared.hold_us.load(Ordering::Relaxed), 0);
     assert!(s.arrivals.take(Duration::ZERO).is_none(), "its frames go");
-    assert_eq!(s.owner.load(Ordering::Relaxed), 0);
+    assert_eq!(s.owner.get(), 0);
+}
+
+#[test]
+fn a_screen_moved_to_another_receiver_is_never_left_reset() {
+    // vstack#67 review: a PUT moves a screen from receiver 1 to receiver 2, whose thread joins
+    // it while receiver 1 is still leaving it. Whatever the order, the screen ends fed by 2 and
+    // its status names 2's source.
+    let opts = recv_options(&VideoSettings::default(), false);
+    for round in 0..20_000 {
+        let s = sink("HDMI-A-1");
+        join(1, &s, "F", opts, VideoBandwidth::Full);
+        let go = Arc::new(std::sync::Barrier::new(2));
+        let (s2, go2) = (s.clone(), go.clone());
+        let leaving = std::thread::spawn(move || {
+            go2.wait();
+            leave(1, &s2);
+        });
+        go.wait();
+        join(2, &s, "G", opts, VideoBandwidth::Full);
+        leaving.join().unwrap();
+        assert_eq!(s.owner.get(), 2, "round {round}");
+        assert_eq!(s.counters.source().as_deref(), Some("G"), "round {round}");
+        assert!(s.counters.receive().is_some(), "round {round}");
+    }
+}
+
+#[test]
+fn a_receiver_hands_nothing_to_a_screen_another_one_took() {
+    // vstack#67 review: until the old receiver sees the move, it must not put its pictures or
+    // sound into the screen the new one feeds.
+    let opts = recv_options(&VideoSettings::default(), false);
+    let (a, b) = (sink("HDMI-A-1"), sink("HDMI-A-2"));
+    join(7, &a, "F", opts, VideoBandwidth::Full);
+    join(7, &b, "F", opts, VideoBandwidth::Full);
+    assert_eq!(owned(7, [&*a, &*b]), vec![0, 1]);
+    join(8, &b, "G", opts, VideoBandwidth::Full);
+    assert_eq!(owned(7, [&*a, &*b]), vec![0]);
+    assert_eq!(owned(8, [&*a, &*b]), vec![1]);
+    leave(7, &a);
+    assert!(owned(7, [&*a, &*b]).is_empty());
+}
+
+#[test]
+fn a_joining_screen_or_a_dark_one_never_moves_the_receivers_format() {
+    // vstack#67 review: a screen whose output has not opened yet (Unknown) must not make the
+    // receiver drop the YUV the playing screens take; nor may a screen whose output is down.
+    use OutputKind::*;
+    assert!(live_yuv(true, [(Yuv, false), (Unknown, false)]), "joining");
+    assert!(
+        !live_yuv(false, [(Rgb, false), (Unknown, false)]),
+        "joining, kept RGB"
+    );
+    assert!(
+        live_yuv(true, [(Yuv, false), (Rgb, true)]),
+        "a dark screen is left out"
+    );
+    assert!(
+        !live_yuv(true, [(Yuv, false), (Rgb, false)]),
+        "a live RGB screen counts"
+    );
+    assert!(
+        live_yuv(false, [(Yuv, false), (Yuv, false)]),
+        "all YUV: switch to YUV"
+    );
+    assert!(
+        live_yuv(true, [(Rgb, true)]),
+        "none live: keep what it takes"
+    );
+    assert!(!live_yuv(false, std::iter::empty()), "none fed: keep");
 }
