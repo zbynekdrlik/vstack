@@ -435,6 +435,23 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_key_the_schema_takes_is_one_validate_takes() {
+        // vstack#67 review: dcontroller's form must refuse a blank key, as validate does
+        let s = config_schema(&[]);
+        assert_eq!(
+            s["properties"]["screens"]["propertyNames"]["pattern"],
+            "[^\\s\\u0085]"
+        );
+        let with = |k: &str| Config {
+            version: CONFIG_VERSION,
+            screens: [(k.to_string(), ScreenConfig::default())].into(),
+        };
+        assert!(with("  ").validate().is_err());
+        assert!(with("\u{85}").validate().is_err());
+        assert!(with("HDMI-A-1").validate().is_ok());
+    }
+
+    #[test]
     fn what_the_patterns_refuse_validate_refuses_too() {
         let s = screen_schema();
         assert_eq!(field(&s, "video.ndi_source")["pattern"], "[^\\s\\u0085]");

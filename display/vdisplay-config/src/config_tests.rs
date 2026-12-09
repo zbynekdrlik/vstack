@@ -485,3 +485,19 @@ fn the_bandwidth_is_full_or_preview_and_full_by_default() {
         );
     }
 }
+
+#[test]
+fn auto_is_a_key_only_in_lower_case() {
+    // vstack#67 review: the open takes `auto` exactly, so "AUTO" would be looked up as a
+    // connector name and retried as not found for ever; validate refuses it by name
+    for k in ["Auto", "AUTO", "aUTO"] {
+        let cfg = Config {
+            version: CONFIG_VERSION,
+            screens: [(k.to_string(), ScreenConfig::default())].into(),
+        };
+        assert_eq!(
+            cfg.validate().unwrap_err(),
+            format!("screens.{k}: write auto in lower case (or name a DRM connector)")
+        );
+    }
+}
