@@ -8,12 +8,20 @@ use serde_json::{json, Value};
 
 /// The config's JSON Schema (draft 2020-12). The bounds are this crate's constants and the
 /// defaults `Config::default()`'s, so the schema never drifts from what `validate` takes.
-pub fn config_schema() -> Value {
+/// `connectors` are the box's own DRM connectors (vstack#67): each is listed as a screen, so
+/// dcontroller shows a row per port; any other key (`auto`, a connector not plugged now) takes
+/// the same item.
+pub fn config_schema(connectors: &[String]) -> Value {
     let d = Config::default();
+    let item = screen_schema();
+    let listed: serde_json::Map<String, Value> = connectors
+        .iter()
+        .map(|c| (c.clone(), item.clone()))
+        .collect();
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "vdisplay config",
-        "description": "One NDI source's picture on a local HDMI output and its sound on an ALSA device (vstack#51).",
+        "description": "Each HDMI output's NDI picture and its sound on an ALSA device (vstack#51, vstack#67).",
         "type": "object",
         "additionalProperties": false,
         "required": ["version"],
@@ -23,6 +31,33 @@ pub fn config_schema() -> Value {
                 "type": "integer",
                 "const": CONFIG_VERSION,
                 "default": d.version
+            },
+            "screens": {
+                "title": "Screens",
+                "description": format!("One per HDMI output, keyed by its connector (e.g. HDMI-A-1) or auto = the first connected one no other screen drives; at most {MAX_SCREENS}."),
+                "type": "object",
+                "maxProperties": MAX_SCREENS,
+                "properties": listed,
+                "additionalProperties": item,
+                "default": d.screens
+            }
+        }
+    })
+}
+
+/// One screen's schema: what one HDMI output shows and plays.
+pub fn screen_schema() -> Value {
+    let d = ScreenConfig::default();
+    json!({
+        "title": "Screen",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "enabled": {
+                "title": "On",
+                "description": "Off = the port stays dark (no NDI receiver, the connector not driven).",
+                "type": "boolean",
+                "default": d.enabled
             },
             "video": {
                 "title": "Picture",
@@ -121,14 +156,6 @@ pub fn config_schema() -> Value {
                         "x-options": "cards",
                         "x-option-value": "path"
                     },
-                    "connector": {
-                        "title": "Output",
-                        "description": "auto = the first connected one, or a name such as HDMI-A-1 (the card's connectors in /api/sources).",
-                        "type": "string",
-                        "pattern": "[^\\s\\u0085]",
-                        "default": d.output.connector,
-                        "x-options-in": "cards[path = output.card].connectors[].name"
-                    },
                     "mode": {
                         "title": "Mode",
                         "description": format!(
@@ -137,7 +164,7 @@ pub fn config_schema() -> Value {
                         "type": "string",
                         "pattern": "^(auto|[0-9]{3,4}x[0-9]{3,4}@[0-9]{1,3})$",
                         "default": d.output.mode,
-                        "x-options-in": "cards[path = output.card].connectors[name = output.connector].modes[]",
+                        "x-options-in": "cards[path = output.card].connectors[name = <screen key>].modes[]",
                         "x-mode-bounds": {
                             "width": [MODE_MIN_WIDTH, MODE_MAX_WIDTH],
                             "height": [MODE_MIN_HEIGHT, MODE_MAX_HEIGHT],
@@ -188,16 +215,54 @@ mod tests {
         path.split('.').fold(s, |v, k| &v["properties"][k])
     }
 
+    /// vstack#67: the box's connectors are listed as screens, any other key takes the same
+    /// item, and the whole config's defaults are the schema's.
+    #[test]
+    fn the_config_schema_lists_the_boxs_connectors_as_screens() {
+        let names = [
+            "HDMI-A-1".to_string(),
+            "HDMI-A-2".to_string(),
+            "HDMI-A-3".to_string(),
+        ];
+        let s = config_schema(&names);
+        let screens = &s["properties"]["screens"];
+        let listed: Vec<&String> = screens["properties"].as_object().unwrap().keys().collect();
+        assert_eq!(listed, ["HDMI-A-1", "HDMI-A-2", "HDMI-A-3"]);
+        for n in &names {
+            assert_eq!(screens["properties"][n], screen_schema(), "{n}");
+        }
+        assert_eq!(screens["additionalProperties"], screen_schema());
+        assert_eq!(screens["maxProperties"], MAX_SCREENS);
+        assert_eq!(
+            screens["default"],
+            serde_json::to_value(Config::default().screens).unwrap()
+        );
+        assert_eq!(s["properties"]["version"]["const"], CONFIG_VERSION);
+        let mut top: Vec<&String> = s["properties"].as_object().unwrap().keys().collect();
+        top.sort();
+        assert_eq!(top, ["screens", "version"]);
+        // a box with no card lists none, and still takes any key
+        let none = config_schema(&[]);
+        assert!(none["properties"]["screens"]["properties"]
+            .as_object()
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            none["properties"]["screens"]["additionalProperties"],
+            screen_schema()
+        );
+    }
+
     #[test]
     fn the_schema_names_every_config_field_and_no_other() {
         let mut want = vec![];
         paths(
-            &serde_json::to_value(Config::default()).unwrap(),
+            &serde_json::to_value(ScreenConfig::default()).unwrap(),
             "",
             &mut want,
         );
         let mut got = vec![];
-        schema_paths(&config_schema(), "", &mut got);
+        schema_paths(&screen_schema(), "", &mut got);
         want.sort();
         got.sort();
         assert_eq!(got, want);
@@ -205,10 +270,10 @@ mod tests {
 
     #[test]
     fn every_default_is_the_configs_default() {
-        let s = config_schema();
+        let s = screen_schema();
         let mut leaves = vec![];
         schema_paths(&s, "", &mut leaves);
-        let d = serde_json::to_value(Config::default()).unwrap();
+        let d = serde_json::to_value(ScreenConfig::default()).unwrap();
         for p in leaves {
             let f = field(&s, &p);
             if f.get("properties").is_some() {
@@ -222,7 +287,7 @@ mod tests {
 
     #[test]
     fn bounds_are_what_validate_takes() {
-        let s = config_schema();
+        let s = screen_schema();
         let b = |p: &str| {
             (
                 field(&s, p)["minimum"].as_f64().unwrap(),
@@ -238,19 +303,18 @@ mod tests {
             b("audio.limiter_ceiling_dbfs"),
             (CEILING_MIN_DBFS as f64, CEILING_MAX_DBFS as f64)
         );
-        let mut c = Config::default();
+        let mut c = ScreenConfig::default();
         c.audio.latency_ms = LATENCY_MAX_MS;
         c.audio.gain_db = GAIN_MIN_DB;
         c.audio.limiter_ceiling_dbfs = Some(CEILING_MIN_DBFS);
-        assert_eq!(c.validate(), Ok(()));
+        assert_eq!(c.validate(""), Ok(()));
         c.audio.latency_ms = LATENCY_MAX_MS + 1;
-        assert!(c.validate().is_err());
-        assert_eq!(field(&s, "version")["const"], CONFIG_VERSION);
+        assert!(c.validate("").is_err());
     }
 
     #[test]
     fn every_sync_listed_is_a_sync_and_every_sync_is_listed() {
-        let s = config_schema();
+        let s = screen_schema();
         let listed: Vec<Value> = field(&s, "audio.sync")["enum"].as_array().unwrap().clone();
         let all = [AudioSync::LowestLatency, AudioSync::LipSync];
         assert_eq!(
@@ -260,25 +324,25 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         for v in listed {
-            let mut c = serde_json::to_value(Config::default()).unwrap();
+            let mut c = serde_json::to_value(ScreenConfig::default()).unwrap();
             c["audio"]["sync"] = v.clone();
-            let c: Config = serde_json::from_value(c).unwrap();
-            assert_eq!(c.validate(), Ok(()), "{v}");
+            let c: ScreenConfig = serde_json::from_value(c).unwrap();
+            assert_eq!(c.validate(""), Ok(()), "{v}");
         }
         // a file from before audio.sync still loads, on the default
-        let mut old = serde_json::to_value(Config::default()).unwrap();
+        let mut old = serde_json::to_value(ScreenConfig::default()).unwrap();
         old["audio"].as_object_mut().unwrap().remove("sync");
-        let c: Config = serde_json::from_value(old).unwrap();
+        let c: ScreenConfig = serde_json::from_value(old).unwrap();
         assert_eq!(c.audio.sync, AudioSync::LowestLatency);
-        let mut odd = serde_json::to_value(Config::default()).unwrap();
+        let mut odd = serde_json::to_value(ScreenConfig::default()).unwrap();
         odd["audio"]["sync"] = "fast".into();
-        assert!(serde_json::from_value::<Config>(odd).is_err());
+        assert!(serde_json::from_value::<ScreenConfig>(odd).is_err());
     }
 
     /// vstack#51: the stream choices are exactly the config's, each one taken.
     #[test]
     fn every_bandwidth_listed_is_a_bandwidth_and_every_bandwidth_is_listed() {
-        let s = config_schema();
+        let s = screen_schema();
         let listed: Vec<Value> = field(&s, "video.bandwidth")["enum"]
             .as_array()
             .unwrap()
@@ -291,36 +355,36 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         for (v, want) in listed.iter().zip(all) {
-            let mut c = serde_json::to_value(Config::default()).unwrap();
+            let mut c = serde_json::to_value(ScreenConfig::default()).unwrap();
             c["video"]["bandwidth"] = v.clone();
-            let c: Config = serde_json::from_value(c).unwrap();
-            assert_eq!(c.validate(), Ok(()), "{v}");
+            let c: ScreenConfig = serde_json::from_value(c).unwrap();
+            assert_eq!(c.validate(""), Ok(()), "{v}");
             assert_eq!(c.video.bandwidth, want);
         }
-        let mut odd = serde_json::to_value(Config::default()).unwrap();
+        let mut odd = serde_json::to_value(ScreenConfig::default()).unwrap();
         odd["video"]["bandwidth"] = "lowest".into();
-        assert!(serde_json::from_value::<Config>(odd).is_err());
+        assert!(serde_json::from_value::<ScreenConfig>(odd).is_err());
     }
 
     #[test]
     fn every_sound_source_listed_is_accepted_and_dante_is_not_listed() {
-        let s = config_schema();
+        let s = screen_schema();
         let listed = field(&s, "audio.source")["enum"]
             .as_array()
             .unwrap()
             .clone();
         assert!(!listed.contains(&Value::from("dante")));
         for v in listed {
-            let mut c = serde_json::to_value(Config::default()).unwrap();
+            let mut c = serde_json::to_value(ScreenConfig::default()).unwrap();
             c["audio"]["source"] = v.clone();
-            let c: Config = serde_json::from_value(c).unwrap();
-            assert_eq!(c.validate(), Ok(()), "{v}");
+            let c: ScreenConfig = serde_json::from_value(c).unwrap();
+            assert_eq!(c.validate(""), Ok(()), "{v}");
         }
     }
 
     #[test]
     fn pickers_name_lists_the_sources_carry() {
-        let s = config_schema();
+        let s = screen_schema();
         let src = serde_json::to_value(Sources::default()).unwrap();
         let mut found = vec![];
         for p in ["video.ndi_source", "audio.pcm", "output.card"] {
@@ -350,7 +414,7 @@ mod tests {
 
     #[test]
     fn the_mode_pattern_matches_what_validate_takes() {
-        let s = config_schema();
+        let s = screen_schema();
         assert_eq!(
             field(&s, "output.mode")["pattern"],
             "^(auto|[0-9]{3,4}x[0-9]{3,4}@[0-9]{1,3})$"
@@ -359,10 +423,10 @@ mod tests {
         assert_eq!(b["width"], json!([MODE_MIN_WIDTH, MODE_MAX_WIDTH]));
         assert_eq!(b["height"], json!([MODE_MIN_HEIGHT, MODE_MAX_HEIGHT]));
         assert_eq!(b["hz"], json!([MODE_MIN_HZ, MODE_MAX_HZ]));
-        let ok = |f: &dyn Fn(&mut Config)| {
-            let mut c = Config::default();
+        let ok = |f: &dyn Fn(&mut ScreenConfig)| {
+            let mut c = ScreenConfig::default();
             f(&mut c);
-            c.validate()
+            c.validate("")
         };
         assert_eq!(ok(&|c| c.output.mode = "1920x1080@50".into()), Ok(()));
         assert_eq!(ok(&|c| c.output.mode = "7680x4320@240".into()), Ok(()));
@@ -372,20 +436,18 @@ mod tests {
 
     #[test]
     fn what_the_patterns_refuse_validate_refuses_too() {
-        let s = config_schema();
+        let s = screen_schema();
         assert_eq!(field(&s, "video.ndi_source")["pattern"], "[^\\s\\u0085]");
-        assert_eq!(field(&s, "output.connector")["pattern"], "[^\\s\\u0085]");
         assert_eq!(
             field(&s, "output.card")["pattern"],
             "^(auto|/dev/dri/card[0-9]+)$"
         );
-        let refused = |f: &dyn Fn(&mut Config)| {
-            let mut c = Config::default();
+        let refused = |f: &dyn Fn(&mut ScreenConfig)| {
+            let mut c = ScreenConfig::default();
             f(&mut c);
-            c.validate().is_err()
+            c.validate("").is_err()
         };
         assert!(refused(&|c| c.video.ndi_source = Some("  ".into())));
-        assert!(refused(&|c| c.output.connector = " ".into()));
         // NEL is no ECMA \\s, but trim() takes it: the pattern names it
         assert!(refused(&|c| c.video.ndi_source = Some("\u{85}".into())));
         assert!(refused(&|c| c.output.card = "/etc/passwd".into()));

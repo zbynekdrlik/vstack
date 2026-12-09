@@ -5,7 +5,7 @@
 //! (`note_draw`, `presented`) and given back when the next one is on screen. The frames stand in
 //! for the SDK's lent buffers (`HeldVideo` holds no heap memory of its own); they are built before
 //! the count starts. The capture side is not in this test: that the input thread hands over the
-//! SDK's own buffer (no 8 MB copy) rests on `run_input` putting `HeldVideo` in the mailbox and
+//! SDK's own buffer (no 8 MB copy) rests on `run_feed` putting the `HeldVideo` itself in a lone screen's mailbox (`Frame::One`; several screens share one `Arc`, vstack#67) and
 //! av-ndi's `a_held_frame_is_the_sdks_buffer_freed_once_when_dropped` (pointer equality).
 
 use std::alloc::{GlobalAlloc, Layout, System};

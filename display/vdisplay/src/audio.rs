@@ -3,7 +3,7 @@
 //! with the picture. `run_output` is the glue over cpal (the crate and version dstack's dlisten
 //! uses): the device is a pin by its ALSA PCM name, a missing one plays nothing, never another.
 
-use crate::config::{AudioSettings, AudioSource, Config};
+use crate::config::{AudioSettings, AudioSource, ScreenConfig};
 use crate::counters::Counters;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
@@ -347,7 +347,7 @@ impl Queue {
 /// Run the sound output until `running` clears: open the configured device at the source's rate,
 /// rebuild on a config change, a rate change or a stream error, retry a missing device.
 pub fn run_output(
-    mut config: watch::Receiver<Config>,
+    mut config: watch::Receiver<ScreenConfig>,
     queue: Arc<Queue>,
     counters: Arc<Counters>,
     running: Arc<AtomicBool>,

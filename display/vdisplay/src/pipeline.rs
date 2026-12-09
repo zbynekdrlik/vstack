@@ -5,7 +5,9 @@
 //! on vblank and measures each frame's arrival-to-screen delay, which the sound is aligned to.
 
 use crate::audio::{self, Queue};
-use crate::config::{AudioSettings, AudioSource, AudioSync, Config, VideoBandwidth, VideoSettings};
+use crate::config::{
+    AudioSettings, AudioSource, AudioSync, ScreenConfig, VideoBandwidth, VideoSettings,
+};
 use crate::counters::Counters;
 use crate::kms::{KmsOutput, Picture};
 use crate::limiter::Processor;
@@ -632,23 +634,195 @@ fn connect(configured: Option<&str>, options: RecvOptions) -> anyhow::Result<Ndi
     })
 }
 
-/// The input thread: connect, capture, hand out (a picture to the drawer's [`Mailbox`], the
-/// sound to the queue); reconnect on a source change or silence.
-pub fn run_input(
-    mut config: watch::Receiver<Config>,
-    shared: Arc<Shared>,
-    arrivals: Arc<Mailbox<HeldVideo>>,
-    queue: Arc<Queue>,
-    counters: Arc<Counters>,
+/// A picture as a receiver hands it to a screen (vstack#67): the SDK's buffer itself when one
+/// screen shows the source (no allocation per frame, as before), shared by an `Arc` (one small
+/// allocation per frame, never a copy) when several do; the SDK gets it back after the last.
+pub enum Frame<T = HeldVideo> {
+    One(T),
+    Shared(Arc<T>),
+}
+
+impl<T> Frame<T> {
+    /// Hand `frame` to `n` screens through `put(i, frame)`, one each, in order.
+    pub fn deal(frame: T, n: usize, mut put: impl FnMut(usize, Frame<T>)) {
+        if n == 1 {
+            put(0, Frame::One(frame));
+            return;
+        }
+        let a = Arc::new(frame);
+        for i in 0..n {
+            put(i, Frame::Shared(a.clone()));
+        }
+    }
+
+    pub fn get(&self) -> &T {
+        match self {
+            Frame::One(f) => f,
+            Frame::Shared(f) => f,
+        }
+    }
+}
+
+impl<T: VideoFrame> VideoFrame for Frame<T> {
+    fn fourcc(&self) -> u32 {
+        self.get().fourcc()
+    }
+    fn picture(&self) -> Picture<'_> {
+        self.get().picture()
+    }
+}
+
+/// One screen as a receiver feeds it: its own config, its picture's mailbox and delay line, its
+/// sound queue and counters (vstack#67).
+pub struct Sink<F = Frame> {
+    pub key: String,
+    /// The receiver feeding it now ([`run_feed`]'s id, 0 = none): only that one may clear what
+    /// it set, so a screen moved to another source is never darkened by the one it left.
+    pub owner: std::sync::atomic::AtomicU64,
+    pub config: watch::Receiver<ScreenConfig>,
+    pub shared: Arc<Shared>,
+    pub arrivals: Arc<Mailbox<F>>,
+    pub queue: Arc<Queue>,
+    pub counters: Arc<Counters>,
+}
+
+/// The screens a receiver feeds now, set by the supervisor; `generation` moves on every change,
+/// so the receiver reads the list (an allocation) only when it changed, never per frame.
+#[derive(Default)]
+pub struct Sinks {
+    generation: std::sync::atomic::AtomicU64,
+    list: Mutex<Vec<Arc<Sink>>>,
+}
+
+impl Sinks {
+    pub fn set(&self, sinks: Vec<Arc<Sink>>) {
+        let mut l = self.list.lock().unwrap_or_else(|e| e.into_inner());
+        *l = sinks;
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// The generation and the screens, read together.
+    pub fn get(&self) -> (u64, Vec<Arc<Sink>>) {
+        let l = self.list.lock().unwrap_or_else(|e| e.into_inner());
+        (self.generation(), l.clone())
+    }
+}
+
+/// What a receiver keeps per screen it feeds: its sound path (gain, limiter, alignment) and the
+/// sound config it was built from.
+struct Fed {
+    sink: Arc<Sink>,
+    cfg_rx: watch::Receiver<ScreenConfig>,
+    audio: AudioPath,
+    current: ScreenConfig,
+}
+
+impl Fed {
+    fn new(sink: Arc<Sink>, now: Instant) -> Self {
+        let mut cfg_rx = sink.config.clone();
+        let current = cfg_rx.borrow_and_update().clone();
+        Self {
+            audio: AudioPath::new(current.audio.clone(), now),
+            sink,
+            cfg_rx,
+            current,
+        }
+    }
+}
+
+/// A screen this receiver now feeds, from a connected source: its counters name the source.
+pub fn join<F>(
+    id: u64,
+    sink: &Sink<F>,
+    source: &str,
+    options: RecvOptions,
+    bandwidth: VideoBandwidth,
+) {
+    sink.owner.store(id, Ordering::Release);
+    sink.counters
+        .set_receive(Some((options.color.name(), bandwidth)));
+    sink.counters.set_source(Some(source.to_string()));
+    // a new source sends its own frame sizes: the floor is built from its own
+    sink.queue.forget_sizes();
+}
+
+/// A screen this receiver no longer feeds (a lost source, another source picked, the screen
+/// gone): nothing of it stays measured. A screen another receiver took meanwhile is left alone.
+pub fn leave<F>(id: u64, sink: &Sink<F>) {
+    if sink
+        .owner
+        .compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let c = &sink.counters;
+    c.set_source(None);
+    c.set_receive(None);
+    // the old source's frames go with it (an SDK buffer holds its receiver open)
+    sink.arrivals.clear();
+    sink.shared.clear();
+    // Nothing is measured without a source: the status shows no stale offset or reduction,
+    // and the picture of the next source waits for nothing until its sound is measured.
+    sink.shared.reset_hold(c);
+    c.sound_delay_us.store(0, Ordering::Relaxed);
+    c.av_offset_us.store(0, Ordering::Relaxed);
+    c.limiter_reduction_mdb.store(0, Ordering::Relaxed);
+}
+
+/// From the screens fed to the screens to feed: which fed ones leave (their indices, ascending)
+/// and which join. The others are untouched (they play on).
+pub fn changes<T>(fed: &[Arc<T>], now: &[Arc<T>]) -> (Vec<usize>, Vec<Arc<T>>) {
+    let left = (0..fed.len())
+        .filter(|&i| !now.iter().any(|s| Arc::ptr_eq(s, &fed[i])))
+        .collect();
+    let joined = now
+        .iter()
+        .filter(|s| !fed.iter().any(|f| Arc::ptr_eq(f, s)))
+        .cloned()
+        .collect();
+    (left, joined)
+}
+
+/// Whether every screen fed takes packed YUV (vstack#51): only then does the receiver ask the
+/// SDK for UYVY, one format for them all (vstack#67).
+pub fn all_yuv(kinds: impl IntoIterator<Item = OutputKind>) -> bool {
+    let mut any = false;
+    for k in kinds {
+        if k != OutputKind::Yuv {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// One receiver's thread (vstack#67): connect to `video`'s source and stream, hand each picture
+/// to every screen in `sinks` (one SDK buffer, no copy) and the sound to each screen's own
+/// queue; follow `sinks` live; reconnect on silence or a format change. Ends when `running`
+/// clears.
+pub fn run_feed(
+    id: u64,
+    video: VideoSettings,
+    sinks: Arc<Sinks>,
+    connected_to: Arc<Mutex<Option<String>>>,
     running: Arc<AtomicBool>,
 ) {
     let mut warned: Option<String> = None;
+    let source = video.ndi_source.clone();
     while running.load(Ordering::Relaxed) {
-        let cfg = config.borrow_and_update().clone();
-        let source = cfg.video.ndi_source.clone();
-        // the first connect waits for the screen's format, so a start connects once
-        let yuv = shared.wait_output(OUTPUT_WAIT) == OutputKind::Yuv;
-        let options = recv_options(&cfg.video, yuv);
+        let (_, first) = sinks.get();
+        if first.is_empty() {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        // the first connect waits for the screens' formats, so a start connects once
+        let yuv = all_yuv(first.iter().map(|s| s.shared.wait_output(OUTPUT_WAIT)));
+        let options = recv_options(&video, yuv);
         let mut rx = match connect(source.as_deref(), options) {
             Ok(rx) => rx,
             Err(e) => {
@@ -662,53 +836,71 @@ pub fn run_input(
             }
         };
         warned = None;
+        let name = rx.source_name().to_string();
         tracing::info!(
-            "input: connected to {} ({}, {} stream)",
-            rx.source_name(),
+            "input: connected to {name} ({}, {} stream)",
             options.color.name(),
-            cfg.video.bandwidth.name()
+            video.bandwidth.name()
         );
-        counters.set_receive(Some((options.color.name(), cfg.video.bandwidth)));
-        counters.set_source(Some(rx.source_name().to_string()));
-        // a new source sends its own frame sizes: the floor is built from its own
-        queue.forget_sizes();
+        *connected_to.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.clone());
         let connected = Instant::now();
-        let mut audio_path = AudioPath::new(cfg.audio.clone(), Instant::now());
-        // Only a change of the sound's own settings rebuilds its processor (a picture-only PUT
-        // must not reset the limiter mid-reduction).
-        let mut current = cfg.clone();
+        let (mut generation, list) = sinks.get();
+        let mut fed: Vec<Fed> = list
+            .into_iter()
+            .map(|s| {
+                join(id, &s, &name, options, video.bandwidth);
+                Fed::new(s, Instant::now())
+            })
+            .collect();
         let mut last_frame = Instant::now();
         let mut last_audio = Instant::now();
         while running.load(Ordering::Relaxed) {
-            if config.has_changed().unwrap_or(true) {
-                let now = config.borrow_and_update().clone();
-                if cfg.reconnects(&now) {
-                    tracing::info!("input: source changed, reconnecting");
-                    break;
+            if sinks.generation() != generation {
+                let (g, now_list) = sinks.get();
+                generation = g;
+                // the screens that left go dark, the new ones join; the others play on
+                let feeding: Vec<Arc<Sink>> = fed.iter().map(|f| f.sink.clone()).collect();
+                let (left, joined) = changes(&feeding, &now_list);
+                for i in left.into_iter().rev() {
+                    leave(id, &fed.remove(i).sink);
                 }
-                if current.reconfigures_sound(&now) {
-                    audio_path.set_config(now.audio.clone());
+                for s in joined {
+                    join(id, &s, &name, options, video.bandwidth);
+                    fed.push(Fed::new(s, Instant::now()));
                 }
-                current = now;
             }
-            let want = recv_options(&cfg.video, shared.output() == OutputKind::Yuv);
+            for f in &mut fed {
+                if f.cfg_rx.has_changed().unwrap_or(false) {
+                    let now = f.cfg_rx.borrow_and_update().clone();
+                    // Only a change of the sound's own settings rebuilds its processor (a
+                    // picture-only PUT must not reset the limiter mid-reduction).
+                    if f.current.reconfigures_sound(&now) {
+                        f.audio.set_config(now.audio.clone());
+                    }
+                    f.current = now;
+                }
+            }
+            if fed.is_empty() {
+                tracing::info!("input: {name} feeds no screen, closing");
+                break;
+            }
+            let want = recv_options(&video, all_yuv(fed.iter().map(|f| f.sink.shared.output())));
             if want != rx.options() {
-                // the output opened in another format: ask the SDK for the one it scans out
+                // the outputs opened in another format: ask the SDK for the one they scan out
                 tracing::info!(
-                    "input: the output now takes {}, reconnecting",
+                    "input: the outputs now take {}, reconnecting",
                     want.color.name()
                 );
                 break;
             }
             if silent(last_audio, Instant::now()) {
                 // pictures but no sound: nothing for the picture to wait for
-                no_sound(&shared, &counters);
+                for f in &fed {
+                    no_sound(&f.sink.shared, &f.sink.counters);
+                }
             }
             if silent(last_frame, Instant::now()) {
-                tracing::warn!(
-                    "input: {} silent for {SOURCE_SILENT:?}, reconnecting",
-                    rx.source_name()
-                );
+                tracing::warn!("input: {name} silent for {SOURCE_SILENT:?}, reconnecting");
                 break;
             }
             // held: the picture is drawn from the SDK's buffer, no copy (vstack#51)
@@ -727,29 +919,40 @@ pub fn run_input(
             match got {
                 Some(Held::Video(frame)) => {
                     last_frame = Instant::now();
-                    Counters::add(&counters.video_received, 1);
-                    // drawn on arrival (vstack#51): the drawer gives the SDK's buffer back at once
-                    arrivals.put(frame, last_frame, &counters);
+                    // one buffer for every screen (vstack#67): each drawer gives its share
+                    // back at once, the SDK gets it after the last
+                    Frame::deal(frame, fed.len(), |i, one| {
+                        let s = &fed[i].sink;
+                        Counters::add(&s.counters.video_received, 1);
+                        s.arrivals.put(one, last_frame, &s.counters);
+                    });
                 }
                 Some(Held::Audio(a)) => {
                     last_frame = Instant::now();
                     last_audio = last_frame;
-                    audio_path.on_audio(a, last_frame, &queue, &counters, &shared);
+                    // the last screen takes the frame itself: one screen copies nothing
+                    let n = fed.len();
+                    let mut a = Some(a);
+                    for (i, f) in fed.iter_mut().enumerate() {
+                        let Some(one) = (if i + 1 == n { a.take() } else { a.clone() }) else {
+                            break;
+                        };
+                        f.audio.on_audio(
+                            one,
+                            last_frame,
+                            &f.sink.queue,
+                            &f.sink.counters,
+                            &f.sink.shared,
+                        );
+                    }
                 }
                 None => {}
             }
         }
-        counters.set_source(None);
-        counters.set_receive(None);
-        // the old source's frames go with it (an SDK buffer holds its receiver open)
-        arrivals.clear();
-        shared.clear();
-        // Nothing is measured without a source: the status shows no stale offset or reduction,
-        // and the picture of the next source waits for nothing until its sound is measured.
-        shared.reset_hold(&counters);
-        counters.sound_delay_us.store(0, Ordering::Relaxed);
-        counters.av_offset_us.store(0, Ordering::Relaxed);
-        counters.limiter_reduction_mdb.store(0, Ordering::Relaxed);
+        *connected_to.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        for f in &fed {
+            leave(id, &f.sink);
+        }
     }
 }
 
@@ -774,9 +977,10 @@ fn keep_console_hidden(console: &mut crate::console::Console, counters: &Counter
 /// frame into a free output buffer and hands it to the delay line ([`draw_frames`], vstack#51),
 /// and this thread flips the newest due one in on vblank; reopen on an output change or a failure.
 pub fn run_video(
-    config: watch::Receiver<Config>,
+    connector: String,
+    config: watch::Receiver<ScreenConfig>,
     shared: Arc<Shared>,
-    arrivals: Arc<Mailbox<HeldVideo>>,
+    arrivals: Arc<Mailbox<Frame>>,
     counters: Arc<Counters>,
     running: Arc<AtomicBool>,
 ) {
@@ -786,8 +990,8 @@ pub fn run_video(
         // Before every open (the start, a reopen, each retry) and every CONSOLE_CHECK while
         // showing: the console never shows while no picture is out, also after this process.
         keep_console_hidden(&mut console, &counters);
-        let want: Config = config.borrow().clone();
-        let out = match KmsOutput::open(&want.output) {
+        let want: ScreenConfig = config.borrow().clone();
+        let out = match KmsOutput::open(&want.output, &connector) {
             Ok(o) => o,
             Err(e) => {
                 shared.picture_lost(&counters);
@@ -805,6 +1009,7 @@ pub fn run_video(
         let format = out.format();
         shared.output_opened(format.is_yuv());
         counters.set_output_format(Some(format.name()));
+        counters.set_output(Some(out.label.clone()));
         let pool = Pool::new(out.buffer_count(), pool_max(out.buffer_bytes()));
         tracing::info!(
             "video: drawing on arrival into up to {} buffers of {} bytes",
@@ -851,6 +1056,7 @@ pub fn run_video(
         // holds until a frame is shown on the new one.
         shared.picture_lost(&counters);
         counters.set_output_format(None);
+        counters.set_output(None);
     }
 }
 
@@ -862,8 +1068,8 @@ pub fn flip_frames(
     out: &impl Screen,
     buffer_bytes: usize,
     pool: &Arc<Pool>,
-    want: &Config,
-    config: &watch::Receiver<Config>,
+    want: &ScreenConfig,
+    config: &watch::Receiver<ScreenConfig>,
     shared: &Shared,
     counters: &Counters,
     running: &AtomicBool,

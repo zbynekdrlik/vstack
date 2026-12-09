@@ -20,7 +20,11 @@ exclude_re = [
   # DRM card; the format decision on them is draw::choose_format / format_attempts, tested.
   '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: (replace (primary_plane|<impl [a-z:]*PlanarBuffer for Packed<[^>]*>>::[a-z]+) -> .*|.* in primary_plane)$',
   '^display/vdisplay/src/audio\.rs:[0-9]+:[0-9]+: .* in (run_output|open_stream)$',
-  '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: .* in (run_input|run_video)$',
+  '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: .* in (run_feed|run_video)$',
+  # vstack#67: the service's threads of a screen and a receiver (thread spawn, a panic's exit
+  # for a restart). What runs is Screens::apply's decision, tested through a counting Launch;
+  # a_stopped_screens_and_receivers_threads_end_and_let_go_of_it runs these once.
+  '^display/vdisplay/src/screens\.rs:[0-9]+:[0-9]+: (replace (spawn|<impl Launch for Threads>::(screen|feed)) with \(\)|.* in (spawn|<impl Launch for Threads>::(screen|feed)))$',
   # vstack#51 draw on arrival: KmsOutput as the drawer's Canvas and the flip thread's Screen,
   # its buffer, draw and flip ioctls (Drawer, draw_frames and flip_frames are tested on a fake
   # canvas and screen).
@@ -39,7 +43,7 @@ exclude_re = [
   # wait): device-bound; their shape is vdisplay-config's (mode_text) and the API test's.
   '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: (replace (list_cards|card_paths|read_card) -> .*|.* in (list_cards|card_paths|read_card))$',
   '^display/vdisplay/src/audio\.rs:[0-9]+:[0-9]+: (replace list_pcms -> .*|.* in list_pcms)$',
-  '^display/vdisplay/src/main\.rs:[0-9]+:[0-9]+: (replace (list_sources|list_ndi) -> .*|.* in (list_sources|list_ndi))$',
+  '^display/vdisplay/src/main\.rs:[0-9]+:[0-9]+: (replace (list_sources|list_ndi|list_connectors) -> .*|.* in (list_sources|list_ndi|list_connectors))$',
   # The embedded page's file lookup: its answer depends on Trunk's output being in the build
   # (release job and the UI E2E), absent from the mutation build.
   '^display/vdisplay/src/api\.rs:[0-9]+:[0-9]+: replace page_file -> .*$',
@@ -47,20 +51,20 @@ exclude_re = [
   # (a DNS read on the box's network).
   '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: replace (KmsOutput::(wait_flip|make_buffers|fb|format|buffer_count) -> .*|(<impl Drop for KmsOutput>::drop|KmsOutput::(free_buffers|set_yuv_properties)) with \(\))$',
   '^display/vdisplay/src/audio\.rs:[0-9]+:[0-9]+: replace run_output with \(\)$',
-  '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: replace ((run_input|run_video) with \(\)|strih_ip -> .*)$',
+  '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: replace ((run_feed|run_video) with \(\)|strih_ip -> .*)$',
   '^display/vdisplay/src/main\.rs:[0-9]+:[0-9]+: replace main -> .*$',
   # vstack#51 equivalents, pinned to line:col. cea_mode: PHSYNC (1) and PVSYNC (4) share no bit,
   # so `|` and `^` give the same 5.
-  '^display/vdisplay/src/kms\.rs:124:46: replace \| with \^ in cea_mode$',
+  '^display/vdisplay/src/kms\.rs:136:46: replace \| with \^ in cea_mode$',
   # Mapping's Drop: munmap of the range mmap gave never fails; `==` only logs a warning on the
   # success, the range is unmapped either way (a_mapping_is_unmapped_when_dropped).
-  '^display/vdisplay/src/kms\.rs:267:72: replace != with == in <impl Drop for Mapping>::drop$',
+  '^display/vdisplay/src/kms\.rs:279:72: replace != with == in <impl Drop for Mapping>::drop$',
   # swap_pairs: the two shifted halves are masked to disjoint bits (0xff00ff00 and 0x00ff00ff),
   # so `|` and `^` give the same word.
   '^display/vdisplay/src/draw\.rs:280:30: replace \| with \^ in swap_pairs$',
   # wait_output: `<` or `<=` the deadline differ only at the one nanosecond it is reached;
   # the output is read once more after the loop either way.
-  '^display/vdisplay/src/pipeline\.rs:504:30: replace < with <= in Shared<F>::wait_output$',
+  '^display/vdisplay/src/pipeline\.rs:506:30: replace < with <= in Shared<F>::wait_output$',
   # Processor::process: at peak == ceiling the target ceiling / peak is 1.0 either way; at
   # target == env the attack sets env = target and the release step lands on it (next == env).
   '^display/vdisplay/src/limiter\.rs:60:34: replace > with >= in Processor::process$',

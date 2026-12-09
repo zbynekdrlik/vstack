@@ -114,6 +114,9 @@ pub struct Counters {
     pub receive: std::sync::Mutex<Option<(&'static str, VideoBandwidth)>>,
     /// The open HDMI output's buffer format (`None` while no output is open, vstack#51).
     pub output_format: std::sync::Mutex<Option<&'static str>>,
+    /// The open output as the log names it, `card connector WxH@Hz` (`None` while none is
+    /// open, vstack#67).
+    pub output: std::sync::Mutex<Option<String>>,
 }
 
 impl Counters {
@@ -137,6 +140,18 @@ impl Counters {
     /// Note the open output's buffer format (`None` = no output).
     pub fn set_output_format(&self, f: Option<&'static str>) {
         *self.output_format.lock().unwrap_or_else(|e| e.into_inner()) = f;
+    }
+
+    /// Note the open output (`None` = none).
+    pub fn set_output(&self, o: Option<String>) {
+        *self.output.lock().unwrap_or_else(|e| e.into_inner()) = o;
+    }
+
+    pub fn output(&self) -> Option<String> {
+        self.output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn output_format(&self) -> Option<&'static str> {
@@ -314,6 +329,15 @@ mod tests {
         c.set_receive(None);
         c.set_output_format(None);
         assert_eq!((c.receive(), c.output_format()), (None, None));
+        // vstack#67: the open output, by its label
+        assert_eq!(c.output(), None);
+        c.set_output(Some("/dev/dri/card0 HDMI-A-2 1920x1080@50".into()));
+        assert_eq!(
+            c.output().as_deref(),
+            Some("/dev/dri/card0 HDMI-A-2 1920x1080@50")
+        );
+        c.set_output(None);
+        assert_eq!(c.output(), None);
     }
 
     #[test]

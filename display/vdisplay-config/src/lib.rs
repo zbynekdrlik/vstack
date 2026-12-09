@@ -7,7 +7,9 @@ pub mod form;
 pub mod health;
 pub mod schema;
 
-pub use health::{judge, Health, HealthWindow, WindowRing, HEALTH_WINDOW_PERIODS, LISTING_WAIT_S};
+pub use health::{
+    judge, judge_screen, Health, HealthWindow, WindowRing, HEALTH_WINDOW_PERIODS, LISTING_WAIT_S,
+};
 pub use schema::config_schema;
 
 use serde::{Deserialize, Serialize};
@@ -19,8 +21,16 @@ pub fn blank(s: &str) -> bool {
     s.chars().all(|c| c.is_whitespace() || c == '\u{feff}')
 }
 
-/// The config format this build reads.
-pub const CONFIG_VERSION: u32 = 1;
+/// The config format this build writes (vstack#67: one screen per HDMI output). Version 1, the
+/// one-screen file of v0.1.30..v0.1.40, is still read: it loads as the one screen of its
+/// `output.connector`, and the next save writes version 2.
+pub const CONFIG_VERSION: u32 = 2;
+/// The one-screen format before vstack#67.
+pub const CONFIG_VERSION_V1: u32 = 1;
+/// The most screens a config holds (a box has a few HDMI outputs; a typo never makes 100).
+pub const MAX_SCREENS: usize = 8;
+/// The screen key that takes the first connected connector no other screen drives.
+pub const AUTO: &str = "auto";
 
 /// Bounds of a fixed `WxH@Hz` mode. A converter may lie in its EDID, so any mode inside these is
 /// allowed; outside them is a typo, never a real sink (camera-box #1574).
@@ -41,10 +51,35 @@ pub const CEILING_MAX_DBFS: f32 = 0.0;
 pub const LATENCY_MIN_MS: u32 = 5;
 pub const LATENCY_MAX_MS: u32 = 1000;
 
+/// The whole config (vstack#67): one screen per HDMI output, keyed by its DRM connector's name
+/// (any case, e.g. `HDMI-A-1`) or `auto`. A map, not a list: a screen IS a port (dcontroller
+/// shows a row per connector, vstack#67), and its key order is fixed, so equal configs have
+/// equal ETags.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub version: u32,
+    #[serde(default)]
+    pub screens: std::collections::BTreeMap<String, ScreenConfig>,
+}
+
+impl Default for Config {
+    /// One screen on the first connected connector, as a v1 default was.
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            screens: [(AUTO.to_string(), ScreenConfig::default())].into(),
+        }
+    }
+}
+
+/// One screen: what one HDMI output shows and plays (a v1 config's whole content).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScreenConfig {
+    /// `false` = the port stays dark: nothing received, the connector not driven.
+    #[serde(default = "yes")]
+    pub enabled: bool,
     #[serde(default)]
     pub video: VideoSettings,
     #[serde(default)]
@@ -53,13 +88,70 @@ pub struct Config {
     pub output: OutputSettings,
 }
 
-impl Default for Config {
+impl Default for ScreenConfig {
     fn default() -> Self {
         Self {
-            version: CONFIG_VERSION,
+            enabled: true,
             video: VideoSettings::default(),
             audio: AudioSettings::default(),
             output: OutputSettings::default(),
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A version 1 file: one screen, its connector inside `output`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigV1 {
+    #[allow(dead_code)]
+    version: u32,
+    #[serde(default)]
+    video: VideoSettings,
+    #[serde(default)]
+    audio: AudioSettings,
+    #[serde(default)]
+    output: OutputV1,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutputV1 {
+    #[serde(default = "auto")]
+    card: String,
+    #[serde(default = "auto")]
+    connector: String,
+    #[serde(default = "auto")]
+    mode: String,
+}
+
+impl Default for OutputV1 {
+    fn default() -> Self {
+        Self {
+            card: auto(),
+            connector: auto(),
+            mode: auto(),
+        }
+    }
+}
+
+impl From<ConfigV1> for Config {
+    fn from(v1: ConfigV1) -> Self {
+        let screen = ScreenConfig {
+            enabled: true,
+            video: v1.video,
+            audio: v1.audio,
+            output: OutputSettings {
+                card: v1.output.card,
+                mode: v1.output.mode,
+            },
+        };
+        Self {
+            version: CONFIG_VERSION,
+            screens: [(v1.output.connector, screen)].into(),
         }
     }
 }
@@ -77,7 +169,9 @@ pub struct VideoSettings {
 }
 
 /// Which of an NDI source's streams the picture comes from (vstack#51).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum VideoBandwidth {
     /// The full picture.
@@ -175,16 +269,14 @@ fn default_ceiling() -> Option<f32> {
     Some(-1.0)
 }
 
+/// A screen's HDMI output; its connector is the screen's key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutputSettings {
-    /// The DRM card: `auto` (the first card with a connected connector) or a path such as
+    /// The DRM card: `auto` (the first card with the connector) or a path such as
     /// `/dev/dri/card0`.
     #[serde(default = "auto")]
     pub card: String,
-    /// The DRM connector: `auto` (the first connected one) or a name such as `HDMI-A-1`.
-    #[serde(default = "auto")]
-    pub connector: String,
     /// `auto` (the connector's preferred mode) or `WxH@Hz`, e.g. `1920x1080@50`.
     #[serde(default = "auto")]
     pub mode: String,
@@ -194,7 +286,6 @@ impl Default for OutputSettings {
     fn default() -> Self {
         Self {
             card: auto(),
-            connector: auto(),
             mode: auto(),
         }
     }
@@ -250,26 +341,86 @@ pub fn parse_output_mode(s: &str) -> Result<Option<OutputMode>, String> {
     Ok(Some(mode))
 }
 
-impl Config {
-    /// A change from `self` to `new` the NDI input must reconnect for.
-    pub fn reconnects(&self, new: &Config) -> bool {
+impl ScreenConfig {
+    /// A change from `self` to `new` the NDI input must reconnect for (vstack#67: another
+    /// receiver, since screens on one source and stream share one).
+    pub fn reconnects(&self, new: &ScreenConfig) -> bool {
         self.video != new.video
     }
 
     /// A change from `self` to `new` the sound must be rebuilt for (its device, gain, limiter);
     /// a picture-only change keeps it playing.
-    pub fn reconfigures_sound(&self, new: &Config) -> bool {
+    pub fn reconfigures_sound(&self, new: &ScreenConfig) -> bool {
         self.audio != new.audio
     }
 
     /// A change from `self` to `new` the HDMI output must be reopened for.
-    pub fn reconfigures_picture(&self, new: &Config) -> bool {
+    pub fn reconfigures_picture(&self, new: &ScreenConfig) -> bool {
         self.output != new.output
     }
 
-    /// Parse and validate a config file's text.
+    /// Every rule a screen must meet; the message names the field, `at` its screen
+    /// (`screens.HDMI-A-1.`).
+    pub fn validate(&self, at: &str) -> Result<(), String> {
+        if matches!(self.video.ndi_source.as_deref(), Some(s) if blank(s)) {
+            return Err(format!(
+                "{at}video.ndi_source: empty (use null for the fleet default source)"
+            ));
+        }
+        let a = &self.audio;
+        if a.source == AudioSource::Dante {
+            return Err(format!(
+                "{at}audio.source dante: not built yet (vstack#51: the Dante source through \
+                 dstack's dlisten comes later); use ndi or off"
+            ));
+        }
+        if a.source != AudioSource::Off && blank(&a.pcm) {
+            return Err(format!("{at}audio.pcm: empty (an ALSA playback device)"));
+        }
+        if !(LATENCY_MIN_MS..=LATENCY_MAX_MS).contains(&a.latency_ms) {
+            return Err(format!(
+                "{at}audio.latency_ms {}: outside {LATENCY_MIN_MS}..{LATENCY_MAX_MS}",
+                a.latency_ms
+            ));
+        }
+        if !(GAIN_MIN_DB..=GAIN_MAX_DB).contains(&a.gain_db) {
+            return Err(format!(
+                "{at}audio.gain_db {}: outside {GAIN_MIN_DB}..{GAIN_MAX_DB}",
+                a.gain_db
+            ));
+        }
+        if let Some(c) = a.limiter_ceiling_dbfs {
+            if !(CEILING_MIN_DBFS..=CEILING_MAX_DBFS).contains(&c) {
+                return Err(format!(
+                    "{at}audio.limiter_ceiling_dbfs {c}: outside {CEILING_MIN_DBFS}..{CEILING_MAX_DBFS}"
+                ));
+            }
+        }
+        let o = &self.output;
+        if !is_card(&o.card) {
+            // The service opens it read-write as root: only a DRM card node, never any path.
+            return Err(format!(
+                "{at}output.card {:?}: expected \"auto\" or /dev/dri/cardN",
+                o.card
+            ));
+        }
+        parse_output_mode(&o.mode).map_err(|e| format!("{at}output.{e}"))?;
+        Ok(())
+    }
+}
+
+impl Config {
+    /// Parse and validate a config file's text: version 2, or a version 1 file (one screen).
     pub fn from_json(s: &str) -> Result<Self, String> {
-        let cfg: Self = serde_json::from_str(s).map_err(|e| format!("config: {e}"))?;
+        let v: serde_json::Value = serde_json::from_str(s).map_err(|e| format!("config: {e}"))?;
+        let cfg: Self =
+            if v.get("version").and_then(|n| n.as_u64()) == Some(CONFIG_VERSION_V1 as u64) {
+                serde_json::from_value::<ConfigV1>(v)
+                    .map_err(|e| format!("config: {e}"))?
+                    .into()
+            } else {
+                serde_json::from_value(v).map_err(|e| format!("config: {e}"))?
+            };
         cfg.validate()?;
         Ok(cfg)
     }
@@ -304,59 +455,41 @@ impl Config {
         s
     }
 
+    /// The screens that show something (`enabled`), in key order.
+    pub fn enabled(&self) -> impl Iterator<Item = (&String, &ScreenConfig)> {
+        self.screens.iter().filter(|(_, s)| s.enabled)
+    }
+
     /// Every rule a config must meet; the message names the field.
     pub fn validate(&self) -> Result<(), String> {
         if self.version != CONFIG_VERSION {
             return Err(format!(
-                "version {}: this build reads version {CONFIG_VERSION}",
+                "version {}: this build reads version {CONFIG_VERSION} (and {CONFIG_VERSION_V1})",
                 self.version
             ));
         }
-        if matches!(self.video.ndi_source.as_deref(), Some(s) if blank(s)) {
-            return Err("video.ndi_source: empty (use null for the fleet default source)".into());
-        }
-        let a = &self.audio;
-        if a.source == AudioSource::Dante {
-            return Err(
-                "audio.source dante: not built yet (vstack#51: the Dante source through dstack's \
-                 dlisten comes later); use ndi or off"
-                    .into(),
-            );
-        }
-        if a.source != AudioSource::Off && blank(&a.pcm) {
-            return Err("audio.pcm: empty (an ALSA playback device)".into());
-        }
-        if !(LATENCY_MIN_MS..=LATENCY_MAX_MS).contains(&a.latency_ms) {
+        if self.screens.len() > MAX_SCREENS {
             return Err(format!(
-                "audio.latency_ms {}: outside {LATENCY_MIN_MS}..{LATENCY_MAX_MS}",
-                a.latency_ms
+                "screens: {} screens, at most {MAX_SCREENS}",
+                self.screens.len()
             ));
         }
-        if !(GAIN_MIN_DB..=GAIN_MAX_DB).contains(&a.gain_db) {
-            return Err(format!(
-                "audio.gain_db {}: outside {GAIN_MIN_DB}..{GAIN_MAX_DB}",
-                a.gain_db
-            ));
-        }
-        if let Some(c) = a.limiter_ceiling_dbfs {
-            if !(CEILING_MIN_DBFS..=CEILING_MAX_DBFS).contains(&c) {
+        let mut seen: Vec<String> = Vec::new();
+        for (key, screen) in &self.screens {
+            if blank(key) {
+                return Err(
+                    "screens: an empty key (a DRM connector name such as HDMI-A-1, or auto)".into(),
+                );
+            }
+            let folded = key.to_lowercase();
+            if seen.contains(&folded) {
                 return Err(format!(
-                    "audio.limiter_ceiling_dbfs {c}: outside {CEILING_MIN_DBFS}..{CEILING_MAX_DBFS}"
+                    "screens.{key}: a second screen on the same connector"
                 ));
             }
+            seen.push(folded);
+            screen.validate(&format!("screens.{key}."))?;
         }
-        let o = &self.output;
-        if !is_card(&o.card) {
-            // The service opens it read-write as root: only a DRM card node, never any path.
-            return Err(format!(
-                "output.card {:?}: expected \"auto\" or /dev/dri/cardN",
-                o.card
-            ));
-        }
-        if blank(&o.connector) {
-            return Err("output.connector: empty (use \"auto\" or a DRM connector name)".into());
-        }
-        parse_output_mode(&o.mode).map_err(|e| format!("output.{e}"))?;
         Ok(())
     }
 }
@@ -428,16 +561,19 @@ impl Rates {
     }
 }
 
-/// What `GET /api/status` and every `/api/ws` message carry.
+/// What `GET /api/status` and every `/api/ws` message carry: the process, then each screen
+/// (vstack#67).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Status {
     pub app: String,
     pub version: String,
     /// This process's run: a new one after every start (a restart reads as a new id).
     pub run_id: String,
-    /// The service's verdict on itself ([`judge`]); dcontroller never guesses thresholds.
+    /// The service's verdict on itself ([`judge`]): the worst of the process's own problems and
+    /// every screen's; dcontroller never guesses thresholds.
     pub health: Health,
-    /// Every problem behind `health`, one operator line each; empty when ok.
+    /// Every problem behind `health`, one operator line each (a screen's begins with its key);
+    /// empty when ok.
     pub problems: Vec<String>,
     pub config: Config,
     /// Why the config file was refused at start (the service then runs on the defaults).
@@ -446,6 +582,37 @@ pub struct Status {
     /// and its cursor may then show whenever no picture is out. `None` = hidden, or no console.
     #[serde(default)]
     pub console_error: Option<String>,
+    /// The process's CPU use over the last period (%, 100 = one core busy, every thread: the NDI
+    /// SDK's decode threads too, vstack#51).
+    #[serde(default)]
+    pub cpu_pct: f64,
+    /// The process's minor page faults per second over the last period (vstack#51).
+    #[serde(default)]
+    pub minor_faults_ps: f64,
+    /// How long the running `GET /api/sources` listing has held its turn (s, from taking it,
+    /// a wait for a blocking thread included), `None` when none runs: a large value is a wedged
+    /// device call holding every later listing off.
+    pub listing_busy_s: Option<f64>,
+    /// Each screen of the config, by its key.
+    #[serde(default)]
+    pub screens: std::collections::BTreeMap<String, ScreenStatus>,
+    /// The NDI receivers running: one per distinct source and stream, shared by the screens
+    /// that show it (vstack#67).
+    #[serde(default)]
+    pub receivers: Vec<ReceiverStatus>,
+}
+
+/// One screen's state (what the one-screen status carried before vstack#67).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScreenStatus {
+    /// The screen's own verdict and problems (also in the process's, prefixed with its key).
+    pub health: Health,
+    pub problems: Vec<String>,
+    /// `false` = the port is dark by config.
+    pub enabled: bool,
+    /// The output driven: `card connector WxH@Hz`; `None` while none is open.
+    #[serde(default)]
+    pub output: Option<String>,
     pub ndi_connected: bool,
     /// The NDI source actually connected (also when `video.ndi_source` is null, the fleet
     /// default); `None` while not connected.
@@ -477,13 +644,21 @@ pub struct Status {
     #[serde(default)]
     pub picture_hold_ms: f64,
     pub limiter_reduction_db: f64,
-    /// How long the running `GET /api/sources` listing has held its turn (s, from taking it,
-    /// a wait for a blocking thread included), `None` when none runs: a large value is a wedged
-    /// device call holding every later listing off.
-    pub listing_busy_s: Option<f64>,
     /// What `health` is judged on: the last seconds' rates and the A/V offset that held through
-    /// them; `None` until the service has run that long.
+    /// them; `None` until the screen has run that long.
     pub window: Option<HealthWindow>,
+}
+
+/// One NDI receiver (vstack#67): the source and stream it takes and the screens it feeds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiverStatus {
+    /// The configured source (`None` = the fleet default).
+    pub source: Option<String>,
+    pub bandwidth: VideoBandwidth,
+    /// The source connected now; `None` while not connected.
+    pub connected: Option<String>,
+    /// The screens it feeds, by key.
+    pub screens: Vec<String>,
 }
 
 /// What the box can show and play from (`GET /api/sources`, dcontroller#197: the pickers).

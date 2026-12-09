@@ -30,10 +30,8 @@ pub struct AppState {
     pub run_id: String,
     pub config: watch::Sender<Config>,
     pub config_path: PathBuf,
-    pub counters: Arc<Counters>,
-    pub rates: Arc<Mutex<Rates>>,
-    /// The health window ([`run_rates`] keeps it).
-    pub window: Arc<Mutex<Option<crate::config::HealthWindow>>>,
+    /// The running screens and receivers (vstack#67): each screen's counters, rates and window.
+    pub screens: crate::screens::Screens,
     /// One PUT at a time: the saved file and the live config are always the same one.
     pub put_lock: Arc<tokio::sync::Mutex<()>>,
     /// Why the config file was refused at start (the service then runs on the defaults until a
@@ -44,6 +42,8 @@ pub struct AppState {
     /// What the box can show and play from (`GET /api/sources`), run on a blocking-pool thread
     /// (the NDI wait, the device scans).
     pub sources: Arc<dyn Fn() -> Sources + Send + Sync>,
+    /// The box's HDMI connectors by name (the schema's screens).
+    pub connectors: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     /// One listing at a time: a burst of requests waits here, not on blocking-pool threads
     /// (which the config save also uses).
     pub listing: Arc<tokio::sync::Semaphore>,
@@ -83,51 +83,55 @@ pub fn measured_ms(us: &std::sync::atomic::AtomicI64) -> Option<f64> {
 
 impl AppState {
     pub fn status(&self) -> Status {
-        let c = &self.counters;
-        // one read: connected and the source's name always agree
-        let source = c.source();
-        let receive = c.receive();
-        // one reading: the rates and the window are of the same tick (run_rates' lock order)
-        let (rates, window) = {
-            let r = self.rates.lock().unwrap_or_else(|e| e.into_inner());
-            let w = self.window.lock().unwrap_or_else(|e| e.into_inner());
-            (*r, *w)
-        };
+        let config = self.config.borrow().clone();
+        let running = self.screens.running();
+        let mut screens = std::collections::BTreeMap::new();
+        for (key, sc) in &config.screens {
+            // a disabled screen is stopped at once ([`crate::screens::Screens::apply`]): nothing runs for it
+            let mut st = running
+                .iter()
+                .find(|r| &r.key == key)
+                .map(|r| r.status())
+                .unwrap_or_default();
+            st.enabled = sc.enabled;
+            (st.health, st.problems) = crate::config::judge_screen(&st, sc);
+            screens.insert(key.clone(), st);
+        }
+        // the process's own figures: every screen's rates carry the same (getrusage)
+        let (cpu_pct, minor_faults_ps) = screens
+            .values()
+            .find(|s| s.enabled)
+            .map(|s| (s.rates.cpu_pct, s.rates.minor_faults_ps))
+            .unwrap_or_default();
+        let console_error = running.iter().find_map(|r| {
+            r.counters()
+                .console_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        });
         let mut s = Status {
             app: "vdisplay".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             run_id: self.run_id.clone(),
             health: Health::Ok,
             problems: vec![],
-            config: self.config.borrow().clone(),
+            config,
             config_error: self
                 .config_error
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
-            console_error: c
-                .console_error
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
-            ndi_connected: source.is_some(),
-            ndi_source_name: source,
-            ndi_color: receive.map(|r| r.0.to_string()),
-            ndi_bandwidth: receive.map(|r| r.1),
-            output_format: c.output_format().map(str::to_string),
-            totals: c.totals(),
-            rates,
-            av_offset_ms: c.av_offset_us.load(Ordering::Relaxed) as f64 / 1000.0,
-            sound_delay_ms: measured_ms(&c.sound_delay_us),
-            picture_delay_ms: measured_ms(&c.picture_delay_us),
-            picture_hold_ms: c.picture_hold_us.load(Ordering::Relaxed) as f64 / 1000.0,
-            limiter_reduction_db: c.limiter_reduction_mdb.load(Ordering::Relaxed) as f64 / 1000.0,
+            console_error,
+            cpu_pct,
+            minor_faults_ps,
             listing_busy_s: self
                 .listing_since
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .map(|t| t.elapsed().as_secs_f64()),
-            window,
+            screens,
+            receivers: self.screens.receivers(),
         };
         (s.health, s.problems) = crate::config::judge(&s);
         s
@@ -386,8 +390,13 @@ pub fn change_line(who: &str, before: &Config, after: &Config, path: &std::path:
 }
 
 /// `GET /api/schema`: the config's JSON Schema, dcontroller's form.
-async fn get_schema() -> Json<serde_json::Value> {
-    Json(crate::config::config_schema())
+/// The box's connectors are listed as screens (vstack#67), read without a forced probe.
+async fn get_schema(State(s): State<AppState>) -> Json<serde_json::Value> {
+    let connectors = s.connectors.clone();
+    let names = tokio::task::spawn_blocking(move || connectors())
+        .await
+        .unwrap_or_default();
+    Json(crate::config::config_schema(&names))
 }
 
 /// Write a config file atomically: a temp file, flushed to disk, renamed over the old one.
@@ -449,11 +458,12 @@ async fn send_status(mut socket: WebSocket, s: AppState) {
     }
 }
 
-/// Take the rates once a period, for the status (runs until the runtime stops).
+/// Take a screen's rates once a period, for the status, until `running` clears.
 pub async fn run_rates(
     counters: Arc<Counters>,
     rates: Arc<Mutex<Rates>>,
     window: Arc<Mutex<Option<crate::config::HealthWindow>>>,
+    running: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let mut tick = tokio::time::interval(STATUS_PERIOD);
     // an interval's first tick is at once: take the start reading on it, so the first rates
@@ -466,7 +476,7 @@ pub async fn run_rates(
     let mut ring = crate::config::WindowRing::default();
     let av = || counters.av_offset_us.load(Ordering::Relaxed);
     ring.push(0.0, before.1, av(), counters.source().as_deref());
-    loop {
+    while running.load(Ordering::Relaxed) {
         tick.tick().await;
         let now = (Instant::now(), counters.totals());
         // (a connect between the totals and this read tags one reading with the new source:

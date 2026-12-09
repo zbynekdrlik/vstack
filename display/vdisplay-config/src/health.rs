@@ -2,7 +2,7 @@
 //! in `GET /api/status`, so dcontroller never guesses thresholds). Pure: the status in, the
 //! verdict out.
 
-use crate::{AudioSource, AudioSync, Rates, Status, Totals};
+use crate::{AudioSource, AudioSync, Rates, ScreenConfig, ScreenStatus, Status, Totals};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -89,7 +89,9 @@ impl WindowRing {
     }
 }
 
-/// The verdict on `s` and every problem behind it, each a line for the operator.
+/// The verdict on the whole service and every problem behind it, each a line for the operator:
+/// the process's own (a refused file, the console, a stuck listing) and every screen's, which
+/// begin with the screen's key (vstack#67). The screens' own verdicts are in `s.screens`.
 pub fn judge(s: &Status) -> (Health, Vec<String>) {
     let mut out: Vec<(Health, String)> = Vec::new();
     if let Some(e) = &s.config_error {
@@ -98,14 +100,10 @@ pub fn judge(s: &Status) -> (Health, Vec<String>) {
             format!("config file refused, running on the defaults: {e}"),
         ));
     }
-    if !s.ndi_connected {
-        let what = match &s.config.video.ndi_source {
-            Some(name) => format!("NDI source {name} not connected"),
-            None => "no NDI source connected (fleet default)".to_string(),
-        };
-        out.push((Health::Bad, format!("{what}: nothing on the screen")));
-    } else if let Some(w) = &s.window {
-        judge_window(s, w, &mut out);
+    for (key, screen) in &s.screens {
+        for p in &screen.problems {
+            out.push((screen.health, format!("{key}: {p}")));
+        }
     }
     if let Some(e) = &s.console_error {
         out.push((
@@ -119,12 +117,38 @@ pub fn judge(s: &Status) -> (Health, Vec<String>) {
             format!("source listing stuck for {busy:.0} s (a device call hangs)"),
         ));
     }
+    let worst = s
+        .screens
+        .values()
+        .map(|v| v.health)
+        .max()
+        .unwrap_or_default();
+    let health = out.iter().map(|p| p.0).max().unwrap_or_default().max(worst);
+    (health, out.into_iter().map(|p| p.1).collect())
+}
+
+/// One screen's verdict under its config `c` and every problem behind it. A dark screen
+/// (`enabled: false`) has none.
+pub fn judge_screen(s: &ScreenStatus, c: &ScreenConfig) -> (Health, Vec<String>) {
+    let mut out: Vec<(Health, String)> = Vec::new();
+    if !c.enabled {
+        return (Health::Ok, vec![]);
+    }
+    if !s.ndi_connected {
+        let what = match &c.video.ndi_source {
+            Some(name) => format!("NDI source {name} not connected"),
+            None => "no NDI source connected (fleet default)".to_string(),
+        };
+        out.push((Health::Bad, format!("{what}: nothing on the screen")));
+    } else if let Some(w) = &s.window {
+        judge_window(c, w, &mut out);
+    }
     let health = out.iter().map(|p| p.0).max().unwrap_or_default();
     (health, out.into_iter().map(|p| p.1).collect())
 }
 
 /// The rate-based problems of a connected source, judged over the window.
-fn judge_window(s: &Status, w: &HealthWindow, out: &mut Vec<(Health, String)>) {
+fn judge_window(c: &ScreenConfig, w: &HealthWindow, out: &mut Vec<(Health, String)>) {
     let r = &w.rates;
     if r.video_received_fps <= 0.0 {
         out.push((Health::Bad, "the NDI source sends no picture".to_string()));
@@ -143,13 +167,13 @@ fn judge_window(s: &Status, w: &HealthWindow, out: &mut Vec<(Health, String)>) {
                 ),
             ));
         }
-        if s.config.audio.source == AudioSource::Ndi {
+        if c.audio.source == AudioSource::Ndi {
             if r.audio_frames_ps <= 0.0 {
                 out.push((Health::Warn, "the NDI source sends no sound".to_string()));
             } else if w.av_offset_ms >= AV_OFFSET_WARN_MS
                 // lowest_latency never pads: an earlier sound than the picture is the chosen
                 // trade (owner 8.12.2026), reported in av_offset_ms, never a problem
-                || (s.config.audio.sync == AudioSync::LipSync
+                || (c.audio.sync == AudioSync::LipSync
                     && w.av_offset_ms <= -AV_OFFSET_WARN_MS)
             {
                 out.push((
@@ -159,12 +183,12 @@ fn judge_window(s: &Status, w: &HealthWindow, out: &mut Vec<(Health, String)>) {
             }
         }
     }
-    if s.config.audio.source != AudioSource::Off && r.audio_underruns_ps > 0.0 {
+    if c.audio.source != AudioSource::Off && r.audio_underruns_ps > 0.0 {
         out.push((
             Health::Warn,
             format!(
                 "sound underruns {:.1}/s on {}",
-                r.audio_underruns_ps, s.config.audio.pcm
+                r.audio_underruns_ps, c.audio.pcm
             ),
         ));
     }
@@ -173,19 +197,15 @@ fn judge_window(s: &Status, w: &HealthWindow, out: &mut Vec<(Health, String)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Config, Rates};
+    use crate::{Config, Rates, ScreenConfig, ScreenStatus};
 
-    /// A box showing and playing well: 50 fps in and out, sound in step.
-    fn good() -> Status {
-        Status {
-            app: "vdisplay".into(),
-            version: "0".into(),
-            run_id: "r".into(),
+    /// A screen showing and playing well: 50 fps in and out, sound in step.
+    fn good() -> ScreenStatus {
+        ScreenStatus {
             health: Health::Ok,
             problems: vec![],
-            config: Config::default(),
-            config_error: None,
-            console_error: None,
+            enabled: true,
+            output: Some("/dev/dri/card0 HDMI-A-1 1920x1080@50".into()),
             ndi_connected: true,
             ndi_source_name: Some("STRIH-SNV (program)".into()),
             ndi_color: Some("UYVY_BGRA".into()),
@@ -205,7 +225,6 @@ mod tests {
             picture_delay_ms: Some(77.0),
             picture_hold_ms: 50.0,
             limiter_reduction_db: 0.0,
-            listing_busy_s: None,
             window: Some(HealthWindow {
                 secs: 5.0,
                 rates: Rates {
@@ -221,19 +240,47 @@ mod tests {
         }
     }
 
-    fn w(s: &mut Status) -> &mut HealthWindow {
+    fn w(s: &mut ScreenStatus) -> &mut HealthWindow {
         s.window.as_mut().unwrap()
     }
 
-    fn verdict(f: impl FnOnce(&mut Status)) -> (Health, Vec<String>) {
-        let mut s = good();
+    /// One screen's verdict after `f` changed the good screen or its config.
+    fn verdict(f: impl FnOnce(&mut ScreenStatus, &mut ScreenConfig)) -> (Health, Vec<String>) {
+        let (mut s, mut c) = (good(), ScreenConfig::default());
+        f(&mut s, &mut c);
+        judge_screen(&s, &c)
+    }
+
+    /// A process with one screen; its verdict after `f`, the screen judged first as the service
+    /// does.
+    fn process(f: impl FnOnce(&mut Status)) -> (Health, Vec<String>) {
+        let mut s = Status {
+            app: "vdisplay".into(),
+            version: "0".into(),
+            run_id: "r".into(),
+            health: Health::Ok,
+            problems: vec![],
+            config: Config::default(),
+            config_error: None,
+            console_error: None,
+            cpu_pct: 0.0,
+            minor_faults_ps: 0.0,
+            listing_busy_s: None,
+            screens: [("HDMI-A-1".to_string(), good())].into(),
+            receivers: vec![],
+        };
         f(&mut s);
+        let c = ScreenConfig::default();
+        for v in s.screens.values_mut() {
+            (v.health, v.problems) = judge_screen(v, &c);
+        }
         judge(&s)
     }
 
     #[test]
     fn a_box_showing_and_playing_is_ok_with_no_problems() {
-        assert_eq!(judge(&good()), (Health::Ok, vec![]));
+        assert_eq!(verdict(|_, _| {}), (Health::Ok, vec![]));
+        assert_eq!(process(|_| {}), (Health::Ok, vec![]));
     }
 
     #[test]
@@ -244,16 +291,16 @@ mod tests {
 
     #[test]
     fn no_source_is_bad_and_names_the_pinned_one() {
-        let (h, p) = verdict(|s| {
+        let (h, p) = verdict(|s, c| {
             s.ndi_connected = false;
-            s.config.video.ndi_source = Some("CAM2".into());
+            c.video.ndi_source = Some("CAM2".into());
         });
         assert_eq!(h, Health::Bad);
         assert_eq!(
             p,
             vec!["NDI source CAM2 not connected: nothing on the screen"]
         );
-        let (h, p) = verdict(|s| s.ndi_connected = false);
+        let (h, p) = verdict(|s, _| s.ndi_connected = false);
         assert_eq!(h, Health::Bad);
         assert_eq!(
             p,
@@ -263,49 +310,52 @@ mod tests {
 
     #[test]
     fn a_source_sending_no_picture_is_bad() {
-        let (h, p) = verdict(|s| w(s).rates.video_received_fps = 0.0);
+        let (h, p) = verdict(|s, _| w(s).rates.video_received_fps = 0.0);
         assert_eq!((h, p.len()), (Health::Bad, 1));
         assert!(p[0].contains("sends no picture"), "{p:?}");
     }
 
     #[test]
     fn pictures_that_never_reach_the_screen_are_bad() {
-        let (h, p) = verdict(|s| w(s).rates.video_presented_fps = 0.0);
+        let (h, p) = verdict(|s, _| w(s).rates.video_presented_fps = 0.0);
         assert_eq!((h, p.len()), (Health::Bad, 1));
         assert!(p[0].contains("HDMI output"), "{p:?}");
     }
 
     #[test]
     fn drops_warn_from_one_a_second() {
-        assert_eq!(verdict(|s| w(s).rates.video_dropped_ps = 0.9).0, Health::Ok);
-        let (h, p) = verdict(|s| w(s).rates.video_dropped_ps = 1.0);
+        assert_eq!(
+            verdict(|s, _| w(s).rates.video_dropped_ps = 0.9).0,
+            Health::Ok
+        );
+        let (h, p) = verdict(|s, _| w(s).rates.video_dropped_ps = 1.0);
         assert_eq!(h, Health::Warn);
         assert_eq!(p, vec!["1.0 frames/s dropped (50.0 received, 50.0 shown)"]);
     }
 
     #[test]
     fn missing_sound_warns_only_when_the_sound_comes_from_ndi() {
-        let (h, p) = verdict(|s| w(s).rates.audio_frames_ps = 0.0);
+        let (h, p) = verdict(|s, _| w(s).rates.audio_frames_ps = 0.0);
         assert_eq!(
             (h, p),
             (Health::Warn, vec!["the NDI source sends no sound".into()])
         );
-        let quiet_off = verdict(|s| {
+        let quiet_off = verdict(|s, c| {
             w(s).rates.audio_frames_ps = 0.0;
-            s.config.audio.source = AudioSource::Off;
+            c.audio.source = AudioSource::Off;
         });
         assert_eq!(quiet_off, (Health::Ok, vec![]));
     }
 
     #[test]
     fn an_av_offset_warns_from_45_ms_either_side_with_lip_sync() {
-        let lip = |s: &mut Status, ms: f64| {
-            s.config.audio.sync = AudioSync::LipSync;
+        let lip = |s: &mut ScreenStatus, c: &mut ScreenConfig, ms: f64| {
+            c.audio.sync = AudioSync::LipSync;
             w(s).av_offset_ms = ms;
         };
-        assert_eq!(verdict(|s| lip(s, 44.9)).0, Health::Ok);
-        assert_eq!(verdict(|s| lip(s, -44.9)).0, Health::Ok);
-        let (h, p) = verdict(|s| lip(s, -45.0));
+        assert_eq!(verdict(|s, c| lip(s, c, 44.9)).0, Health::Ok);
+        assert_eq!(verdict(|s, c| lip(s, c, -44.9)).0, Health::Ok);
+        let (h, p) = verdict(|s, c| lip(s, c, -45.0));
         assert_eq!(
             (h, p),
             (
@@ -313,7 +363,7 @@ mod tests {
                 vec!["sound -45 ms against the picture".into()]
             )
         );
-        assert_eq!(verdict(|s| lip(s, 45.0)).0, Health::Warn);
+        assert_eq!(verdict(|s, c| lip(s, c, 45.0)).0, Health::Warn);
     }
 
     #[test]
@@ -321,11 +371,11 @@ mod tests {
         // the default: the sound is never padded, so an earlier one is the choice, not a fault
         assert_eq!(s_default_sync(), AudioSync::LowestLatency);
         assert_eq!(
-            verdict(|s| w(s).av_offset_ms = -300.0),
+            verdict(|s, _| w(s).av_offset_ms = -300.0),
             (Health::Ok, vec![])
         );
-        assert_eq!(verdict(|s| w(s).av_offset_ms = 44.9).0, Health::Ok);
-        let (h, p) = verdict(|s| w(s).av_offset_ms = 45.0);
+        assert_eq!(verdict(|s, _| w(s).av_offset_ms = 44.9).0, Health::Ok);
+        let (h, p) = verdict(|s, _| w(s).av_offset_ms = 45.0);
         assert_eq!(
             (h, p),
             (
@@ -336,12 +386,12 @@ mod tests {
     }
 
     fn s_default_sync() -> AudioSync {
-        Config::default().audio.sync
+        ScreenConfig::default().audio.sync
     }
 
     #[test]
     fn underruns_warn_unless_the_sound_is_off() {
-        let (h, p) = verdict(|s| w(s).rates.audio_underruns_ps = 0.5);
+        let (h, p) = verdict(|s, _| w(s).rates.audio_underruns_ps = 0.5);
         assert_eq!(
             (h, p),
             (
@@ -349,16 +399,16 @@ mod tests {
                 vec!["sound underruns 0.5/s on default".into()]
             )
         );
-        let off = verdict(|s| {
+        let off = verdict(|s, c| {
             w(s).rates.audio_underruns_ps = 0.5;
-            s.config.audio.source = AudioSource::Off;
+            c.audio.source = AudioSource::Off;
         });
         assert_eq!(off, (Health::Ok, vec![]));
     }
 
     #[test]
     fn a_console_left_in_text_mode_warns() {
-        let (h, p) = verdict(|s| s.console_error = Some("KDSETMODE KD_GRAPHICS: EPERM".into()));
+        let (h, p) = process(|s| s.console_error = Some("KDSETMODE KD_GRAPHICS: EPERM".into()));
         assert_eq!(
             (h, p),
             (
@@ -374,9 +424,9 @@ mod tests {
 
     #[test]
     fn a_stuck_listing_warns_from_ten_seconds() {
-        assert_eq!(verdict(|s| s.listing_busy_s = Some(9.9)).0, Health::Ok);
+        assert_eq!(process(|s| s.listing_busy_s = Some(9.9)).0, Health::Ok);
         assert_eq!(LISTING_WAIT_S, 10);
-        let (h, p) = verdict(|s| s.listing_busy_s = Some(12.0));
+        let (h, p) = process(|s| s.listing_busy_s = Some(12.0));
         assert_eq!(
             (h, p),
             (
@@ -388,35 +438,89 @@ mod tests {
 
     #[test]
     fn a_refused_file_warns_and_the_worst_problem_sets_the_health() {
-        let (h, p) = verdict(|s| {
-            s.config_error = Some("version 2".into());
-            s.ndi_connected = false;
+        let (h, p) = process(|s| {
+            s.config_error = Some("version 3".into());
+            s.screens.get_mut("HDMI-A-1").unwrap().ndi_connected = false;
         });
         assert_eq!(h, Health::Bad);
         assert_eq!(
             p,
             vec![
-                "config file refused, running on the defaults: version 2".to_string(),
-                "no NDI source connected (fleet default): nothing on the screen".to_string(),
+                "config file refused, running on the defaults: version 3".to_string(),
+                "HDMI-A-1: no NDI source connected (fleet default): nothing on the screen"
+                    .to_string(),
             ]
         );
-        let (h, _) = verdict(|s| s.config_error = Some("x".into()));
+        let (h, _) = process(|s| s.config_error = Some("x".into()));
         assert_eq!(h, Health::Warn);
+    }
+
+    /// vstack#67: the process is as bad as its worst screen, each screen's lines named by its
+    /// key, a dark screen judged ok, and no screen at all is no problem of its own.
+    #[test]
+    fn the_worst_screen_sets_the_process_health_and_names_itself() {
+        let (h, p) = process(|s| {
+            let mut warn = good();
+            warn.window.as_mut().unwrap().rates.video_dropped_ps = 2.0;
+            s.screens.insert("HDMI-A-2".into(), warn);
+        });
+        assert_eq!(h, Health::Warn);
+        assert_eq!(
+            p,
+            vec!["HDMI-A-2: 2.0 frames/s dropped (50.0 received, 50.0 shown)"]
+        );
+        assert_eq!(process(|s| s.screens.clear()), (Health::Ok, vec![]));
+        let dark = ScreenConfig {
+            enabled: false,
+            ..ScreenConfig::default()
+        };
+        let mut off = good();
+        off.ndi_connected = false;
+        assert_eq!(judge_screen(&off, &dark), (Health::Ok, vec![]));
+        // a screen's health counts even with no line (never weaker than its screens)
+        let mut s = Status {
+            screens: [(
+                "A".to_string(),
+                ScreenStatus {
+                    health: Health::Bad,
+                    ..good()
+                },
+            )]
+            .into(),
+            ..Status {
+                app: String::new(),
+                version: String::new(),
+                run_id: String::new(),
+                health: Health::Ok,
+                problems: vec![],
+                config: Config::default(),
+                config_error: None,
+                console_error: None,
+                cpu_pct: 0.0,
+                minor_faults_ps: 0.0,
+                listing_busy_s: None,
+                screens: Default::default(),
+                receivers: vec![],
+            }
+        };
+        assert_eq!(judge(&s), (Health::Bad, vec![]));
+        s.screens.clear();
+        assert_eq!(judge(&s).0, Health::Ok);
     }
 
     #[test]
     fn the_rates_of_the_moment_never_judge_only_the_window_does() {
         // a first reading after start (or one odd second) reads 0 fps: no verdict on it
-        let (h, p) = verdict(|s| {
+        let (h, p) = verdict(|s, _| {
             s.rates = Rates::default();
             s.av_offset_ms = 400.0;
         });
         assert_eq!((h, p), (Health::Ok, vec![]));
         // no window yet (just started): a connected source has no rate problem to report
-        let (h, p) = verdict(|s| s.window = None);
+        let (h, p) = verdict(|s, _| s.window = None);
         assert_eq!((h, p), (Health::Ok, vec![]));
         // but a missing source is judged at once
-        let (h, _) = verdict(|s| {
+        let (h, _) = verdict(|s, _| {
             s.window = None;
             s.ndi_connected = false;
         });
@@ -425,7 +529,7 @@ mod tests {
 
     #[test]
     fn a_sound_only_source_is_bad_with_no_sound_line() {
-        let (h, p) = verdict(|s| {
+        let (h, p) = verdict(|s, _| {
             w(s).rates.video_received_fps = 0.0;
             w(s).rates.video_presented_fps = 0.0;
         });

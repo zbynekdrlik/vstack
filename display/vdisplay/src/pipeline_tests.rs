@@ -1019,8 +1019,8 @@ fn fake_screen(fail_idx: Option<usize>, stop_after: usize) -> FakeScreen {
 fn run_flip(
     screen: &FakeScreen,
     pool: &Arc<Pool>,
-    want: &Config,
-    config: Config,
+    want: &ScreenConfig,
+    config: ScreenConfig,
     shared: &Shared,
     c: &Counters,
 ) -> bool {
@@ -1036,8 +1036,8 @@ fn run_flip(
         }
         if !d.load(Ordering::Relaxed) {
             running.store(false, Ordering::Relaxed);
-            let mut changed = Config::default();
-            changed.output.connector = "watchdog".into();
+            let mut changed = ScreenConfig::default();
+            changed.output.card = "watchdog".into();
             let _ = tx.send(changed);
         }
     });
@@ -1076,14 +1076,14 @@ fn the_flip_thread_presents_each_due_buffer_and_frees_the_one_it_replaces() {
     assert_eq!(pool.acquire(), crate::present::Acquire::Free(2));
     let shared = Arc::new(Shared::default());
     let c = Arc::new(Counters::default());
-    let want = Config::default();
+    let want = ScreenConfig::default();
     let (sh, cc, p) = (shared.clone(), c.clone(), pool.clone());
     let feeder = std::thread::spawn(move || {
         offer_drawn(&sh, &p, &[1], &cc);
         std::thread::sleep(Duration::from_millis(30));
         offer_drawn(&sh, &p, &[2], &cc);
     });
-    let failed = run_flip(&screen, &pool, &want, Config::default(), &shared, &c);
+    let failed = run_flip(&screen, &pool, &want, ScreenConfig::default(), &shared, &c);
     feeder.join().unwrap();
     assert!(!failed);
     // no console check within its period
@@ -1109,8 +1109,8 @@ fn a_failed_flip_counts_a_drop_and_asks_for_a_reopen() {
         failed = run_flip(
             &screen,
             &pool,
-            &Config::default(),
-            Config::default(),
+            &ScreenConfig::default(),
+            ScreenConfig::default(),
             &shared,
             &c,
         );
@@ -1143,8 +1143,8 @@ fn a_buffer_of_an_earlier_output_is_never_flipped() {
     assert!(!run_flip(
         &screen,
         &pool,
-        &Config::default(),
-        Config::default(),
+        &ScreenConfig::default(),
+        ScreenConfig::default(),
         &shared,
         &c
     ));
@@ -1159,9 +1159,9 @@ fn a_picture_change_ends_the_flip_thread() {
     let pool = Pool::new(2, 4);
     let shared = Shared::default();
     let c = Counters::default();
-    let want = Config::default();
-    let mut changed = Config::default();
-    changed.output.connector = "HDMI-A-9".into();
+    let want = ScreenConfig::default();
+    let mut changed = ScreenConfig::default();
+    changed.output.mode = "640x480@60".into();
     assert!(want.reconfigures_picture(&changed));
     let started = Instant::now();
     assert!(!run_flip(&screen, &pool, &want, changed, &shared, &c));
@@ -1287,4 +1287,138 @@ fn a_new_wait_for_the_sound_is_logged_with_its_parts() {
     assert_eq!([lines[0][2], lines[1][2]], [393, 486], "{text}");
     assert!(lines.iter().all(|l| l[3] == 25), "{text}");
     assert!(text.contains("LowestLatency"), "{text}");
+}
+
+#[test]
+fn one_screen_gets_the_frame_itself_and_several_share_one() {
+    let mut got: Vec<(usize, Frame<ReceivedFrame>)> = Vec::new();
+    Frame::deal(frame(1), 1, |i, f| got.push((i, f)));
+    assert!(
+        matches!(got.as_slice(), [(0, Frame::One(_))]),
+        "no Arc for one"
+    );
+    assert_eq!(got[0].1.picture().data, frame(1).data.as_slice());
+    let uyvy = || ReceivedFrame {
+        fourcc: u32::from_le_bytes(*b"UYVY"),
+        ..frame(2)
+    };
+    let mut got: Vec<(usize, Frame<ReceivedFrame>)> = Vec::new();
+    Frame::deal(uyvy(), 3, |i, f| got.push((i, f)));
+    assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [0, 1, 2]);
+    let shared: Vec<&Arc<ReceivedFrame>> = got
+        .iter()
+        .map(|g| match &g.1 {
+            Frame::Shared(a) => a,
+            Frame::One(_) => panic!("three screens share"),
+        })
+        .collect();
+    assert!(Arc::ptr_eq(shared[0], shared[2]), "one buffer, no copy");
+    assert_eq!(Arc::strong_count(shared[0]), 3);
+    assert_eq!(got[1].1.fourcc(), uyvy().fourcc);
+    assert_eq!(got[1].1.picture().data, uyvy().data.as_slice());
+    let mut none = 0;
+    Frame::deal(frame(3), 0, |_, _| none += 1);
+    assert_eq!(none, 0);
+}
+
+#[test]
+fn a_receiver_asks_for_yuv_only_when_every_screen_takes_it() {
+    use OutputKind::*;
+    assert!(all_yuv([Yuv]));
+    assert!(all_yuv([Yuv, Yuv, Yuv]));
+    assert!(!all_yuv([Yuv, Rgb]));
+    assert!(!all_yuv([Rgb, Yuv]));
+    assert!(!all_yuv([Yuv, Unknown]));
+    assert!(!all_yuv([]), "no screen: BGRX as before");
+}
+
+#[test]
+fn the_screens_that_leave_and_join_are_found_by_identity() {
+    let (a, b, c) = (Arc::new(1), Arc::new(2), Arc::new(3));
+    let same = Arc::new(1);
+    let (left, joined) = changes(&[a.clone(), b.clone()], &[b.clone(), c.clone()]);
+    assert_eq!(left, vec![0]);
+    assert!(joined.len() == 1 && Arc::ptr_eq(&joined[0], &c));
+    // an equal value is another screen
+    let (left, joined) = changes(std::slice::from_ref(&a), std::slice::from_ref(&same));
+    assert_eq!(left, vec![0]);
+    assert!(Arc::ptr_eq(&joined[0], &same));
+    let (left, joined) = changes(&[a.clone(), b.clone(), c.clone()], &[a.clone(), c.clone()]);
+    assert_eq!((left, joined.len()), (vec![1], 0));
+    let (left, joined) = changes::<i32>(&[], &[]);
+    assert!(left.is_empty() && joined.is_empty());
+}
+
+fn sink(key: &str) -> Arc<Sink<ReceivedFrame>> {
+    let (_tx, rx) = watch::channel(ScreenConfig::default());
+    Arc::new(Sink {
+        key: key.into(),
+        owner: std::sync::atomic::AtomicU64::new(0),
+        config: rx,
+        shared: Arc::new(Shared::default()),
+        arrivals: Arc::new(Mailbox::default()),
+        queue: Arc::default(),
+        counters: Arc::new(Counters::default()),
+    })
+}
+
+fn sink_of_frames(key: &str) -> Sink {
+    let (_tx, rx) = watch::channel(ScreenConfig::default());
+    Sink {
+        key: key.into(),
+        owner: std::sync::atomic::AtomicU64::new(0),
+        config: rx,
+        shared: Arc::new(Shared::default()),
+        arrivals: Arc::new(Mailbox::default()),
+        queue: Arc::default(),
+        counters: Arc::new(Counters::default()),
+    }
+}
+
+#[test]
+fn the_sinks_move_their_generation_on_each_change() {
+    let s = Sinks::default();
+    assert_eq!(s.get().0, 0);
+    assert!(s.get().1.is_empty());
+    let a = Arc::new(sink_of_frames("HDMI-A-1"));
+    s.set(vec![a.clone()]);
+    assert_eq!(s.generation(), 1);
+    let (g, list) = s.get();
+    assert!(g == 1 && list.len() == 1 && Arc::ptr_eq(&list[0], &a));
+    s.set(vec![]);
+    assert_eq!((s.generation(), s.get().1.len()), (2, 0));
+}
+
+#[test]
+fn a_screen_is_cleared_only_by_the_receiver_feeding_it() {
+    let s = sink("HDMI-A-1");
+    let opts = recv_options(&VideoSettings::default(), true);
+    join(7, &s, "STRIH-SNV (program)", opts, VideoBandwidth::Preview);
+    assert_eq!(s.counters.source().as_deref(), Some("STRIH-SNV (program)"));
+    assert_eq!(
+        s.counters.receive(),
+        Some(("UYVY_BGRA", VideoBandwidth::Preview))
+    );
+    s.counters.av_offset_us.store(-1500, Ordering::Relaxed);
+    s.counters.sound_delay_us.store(90_000, Ordering::Relaxed);
+    s.counters
+        .limiter_reduction_mdb
+        .store(-3000, Ordering::Relaxed);
+    s.shared.hold_us.store(40_000, Ordering::Relaxed);
+    s.arrivals.put(frame(1), Instant::now(), &s.counters);
+    // the screen moved to another receiver: the old one leaves it alone
+    join(8, &s, "STRIH-SNV (interkom)", opts, VideoBandwidth::Full);
+    leave(7, &s);
+    assert_eq!(s.counters.source().as_deref(), Some("STRIH-SNV (interkom)"));
+    assert_eq!(s.counters.av_offset_us.load(Ordering::Relaxed), -1500);
+    assert!(s.arrivals.take(Duration::ZERO).is_some());
+    s.arrivals.put(frame(2), Instant::now(), &s.counters);
+    leave(8, &s);
+    assert_eq!((s.counters.source(), s.counters.receive()), (None, None));
+    assert_eq!(s.counters.av_offset_us.load(Ordering::Relaxed), 0);
+    assert_eq!(s.counters.sound_delay_us.load(Ordering::Relaxed), 0);
+    assert_eq!(s.counters.limiter_reduction_mdb.load(Ordering::Relaxed), 0);
+    assert_eq!(s.shared.hold_us.load(Ordering::Relaxed), 0);
+    assert!(s.arrivals.take(Duration::ZERO).is_none(), "its frames go");
+    assert_eq!(s.owner.load(Ordering::Relaxed), 0);
 }
