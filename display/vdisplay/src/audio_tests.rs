@@ -190,7 +190,12 @@ fn an_underrun_counts_only_once_the_device_played() {
         "not started yet"
     );
     assert!(!q.playing.load(Ordering::Relaxed));
-    q.note_fill(false, &c);
+    // a full fill marks it playing (under the samples lock, vstack#67 review 5)
+    q.push(&[0.5; 960], 2, 48_000, &c);
+    let mut out = vec![0.0f32; 960];
+    let short = q.fill(&mut out);
+    assert!(!short);
+    q.note_fill(short, &c);
     assert!(q.playing.load(Ordering::Relaxed));
     q.note_fill(true, &c);
     q.note_fill(true, &c);
