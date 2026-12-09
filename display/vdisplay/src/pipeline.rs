@@ -814,10 +814,13 @@ pub fn run_video(
         // a drawn buffer left from the last output is not this one's
         shared.clear();
         let stop = AtomicBool::new(false);
+        // the screen's log span (vstack#67) goes with the drawer
+        let span = tracing::Span::current();
         std::thread::scope(|s| {
             let drawer = std::thread::Builder::new()
                 .name("vdisplay-draw".into())
                 .spawn_scoped(s, || {
+                    let _entered = span.enter();
                     draw_frames(&out, &pool, &arrivals, &shared, &counters, &stop);
                 });
             if let Err(e) = drawer {

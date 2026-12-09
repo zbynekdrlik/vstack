@@ -4,6 +4,7 @@ fn conn(name: &str, connected: bool) -> ConnectorView {
     ConnectorView {
         name: name.into(),
         connected,
+        held: false,
     }
 }
 
@@ -21,6 +22,37 @@ fn auto_takes_the_first_connected_connector_and_a_name_is_a_pin() {
     assert_eq!(pick_connector(&conns, "eDP-1"), Some(0));
     assert_eq!(pick_connector(&conns, "DP-1"), None, "never another");
     assert_eq!(pick_connector(&[conn("HDMI-A-1", false)], "auto"), None);
+}
+
+#[test]
+fn auto_skips_a_connector_another_screen_drives_and_a_pin_still_names_it() {
+    // vstack#67: the N100's three HDMI ports, the first driven by another screen.
+    let mut conns = [
+        conn("HDMI-A-1", true),
+        conn("HDMI-A-2", true),
+        conn("HDMI-A-3", true),
+    ];
+    conns[0].held = true;
+    assert_eq!(pick_connector(&conns, "auto"), Some(1));
+    // the open refuses a held pin by name, so the pick must name it, never move on
+    assert_eq!(pick_connector(&conns, "HDMI-A-1"), Some(0));
+    conns[1].held = true;
+    conns[2].held = true;
+    assert_eq!(pick_connector(&conns, "auto"), None, "every port held");
+}
+
+#[test]
+fn two_outputs_never_share_a_crtc() {
+    // a connector's possible CRTCs in the kernel's order; the first ones taken by other screens
+    assert_eq!(pick_free([31u32, 32, 33], &[]), Some(31));
+    assert_eq!(pick_free([31u32, 32, 33], &[31]), Some(32));
+    assert_eq!(pick_free([31u32, 32, 33], &[32, 31]), Some(33));
+    assert_eq!(pick_free([31u32, 32, 33], &[31, 32, 33]), None);
+    assert_eq!(
+        pick_free([31u32, 32], &[33]),
+        Some(31),
+        "a held CRTC it cannot use"
+    );
 }
 
 fn mode(width: u32, height: u32, refresh_hz: u32, preferred: bool, interlaced: bool) -> ModeView {
