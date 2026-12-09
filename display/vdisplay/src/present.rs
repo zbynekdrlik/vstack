@@ -72,13 +72,13 @@ impl<F> Mailbox<F> {
             if std::mem::take(&mut slot.woken) {
                 return None;
             }
-            let now = Instant::now();
-            if now >= deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
                 return None;
             }
             slot = self
                 .ready
-                .wait_timeout(slot, deadline - now)
+                .wait_timeout(slot, left)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
