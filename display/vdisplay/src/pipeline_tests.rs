@@ -1499,3 +1499,21 @@ fn a_joining_screen_or_a_dark_one_never_moves_the_receivers_format() {
     );
     assert!(!live_yuv(false, std::iter::empty()), "none fed: keep");
 }
+
+#[test]
+fn only_an_output_that_never_opened_is_out_of_a_shared_receivers_choice() {
+    let s = Shared::default();
+    assert_eq!(
+        s.live_output(),
+        (OutputKind::Unknown, false),
+        "still opening"
+    );
+    s.output_failed();
+    assert_eq!(s.live_output(), (OutputKind::Rgb, true), "never opened");
+    s.output_opened(true);
+    assert_eq!(s.live_output(), (OutputKind::Yuv, false));
+    // down after an open: its format is kept and still counts, so a flapping sink never
+    // reconnects the screens it shares a source with
+    s.output_failed();
+    assert_eq!(s.live_output(), (OutputKind::Yuv, false));
+}

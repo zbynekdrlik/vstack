@@ -353,6 +353,9 @@ pub struct Shared<F = Drawn> {
     /// the SDK for UYVY while it is YUV. Kept while the output is down, so a flapping sink does
     /// not reconnect the input.
     out_kind: AtomicU8,
+    /// No output has opened yet and the last open failed (vstack#67): its format is unknown, so a
+    /// receiver shared with other screens leaves it out of its format choice.
+    never_opened: AtomicBool,
 }
 
 /// What the screen takes, as the input sees it (vstack#51).
@@ -380,6 +383,7 @@ impl<F> Default for Shared<F> {
             hold_us: AtomicI64::new(0),
             hold_target_us: AtomicI64::new(0),
             out_kind: AtomicU8::new(OutputKind::Unknown as u8),
+            never_opened: AtomicBool::new(false),
         }
     }
 }
@@ -487,17 +491,31 @@ impl<F: DelayItem> Shared<F> {
             OutputKind::Rgb
         };
         self.out_kind.store(k as u8, Ordering::Release);
+        self.never_opened.store(false, Ordering::Release);
     }
 
     /// An output failed to open: with none known yet the input stops waiting (no screen takes
     /// anything, BGRX as before); a known format is kept.
     pub fn output_failed(&self) {
-        let _ = self.out_kind.compare_exchange(
-            OutputKind::Unknown as u8,
-            OutputKind::Rgb as u8,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        if self
+            .out_kind
+            .compare_exchange(
+                OutputKind::Unknown as u8,
+                OutputKind::Rgb as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.never_opened.store(true, Ordering::Release);
+        }
+    }
+
+    /// The output's format for a shared receiver's choice ([`live_yuv`]), and whether it is out
+    /// of that choice: no output has opened yet and the last open failed (vstack#67). A format
+    /// once opened is kept while the output is down, as for one screen.
+    pub fn live_output(&self) -> (OutputKind, bool) {
+        (self.output(), self.never_opened.load(Ordering::Acquire))
     }
 
     /// The output's format once known, waiting up to `timeout` for the first open (or failure).
@@ -687,12 +705,19 @@ pub struct Sink<F = Frame> {
 }
 
 /// Which receiver feeds a screen ([`join`], [`leave`]); 0 = none.
+/// Held while a receiver joins or leaves the screen, so taking it and setting or clearing what
+/// it shows are one step: a screen moved to another receiver is never cleared by the one it
+/// left (vstack#67 review).
 #[derive(Default)]
-pub struct Owner(std::sync::atomic::AtomicU64);
+pub struct Owner(Mutex<u64>);
 
 impl Owner {
     pub fn get(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -752,7 +777,8 @@ pub fn join<F>(
     options: RecvOptions,
     bandwidth: VideoBandwidth,
 ) {
-    sink.owner.0.store(id, Ordering::Release);
+    let mut owner = sink.owner.lock();
+    *owner = id;
     sink.counters
         .set_receive(Some((options.color.name(), bandwidth)));
     sink.counters.set_source(Some(source.to_string()));
@@ -763,14 +789,11 @@ pub fn join<F>(
 /// A screen this receiver no longer feeds (a lost source, another source picked, the screen
 /// gone): nothing of it stays measured. A screen another receiver took meanwhile is left alone.
 pub fn leave<F>(id: u64, sink: &Sink<F>) {
-    if sink
-        .owner
-        .0
-        .compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+    let mut owner = sink.owner.lock();
+    if *owner != id {
         return;
     }
+    *owner = 0;
     let c = &sink.counters;
     c.set_source(None);
     c.set_receive(None);
@@ -800,14 +823,35 @@ pub fn changes<T>(fed: &[Arc<T>], now: &[Arc<T>]) -> (Vec<usize>, Vec<Arc<T>>) {
 }
 
 /// The screens of `sinks` (their indices) receiver `id` may hand a picture or sound to now.
-pub fn owned<'a, F: 'a>(_id: u64, sinks: impl IntoIterator<Item = &'a Sink<F>>) -> Vec<usize> {
-    sinks.into_iter().enumerate().map(|(i, _)| i).collect()
+pub fn owned<'a, F: 'a>(id: u64, sinks: impl IntoIterator<Item = &'a Sink<F>>) -> Vec<usize> {
+    sinks
+        .into_iter()
+        .enumerate()
+        .filter(|(_, s)| s.owner.get() == id)
+        .map(|(i, _)| i)
+        .collect()
 }
 
-/// The format a running receiver should take: `outs` = each fed screen's output kind and
-/// whether its output is down; `current` = whether it takes YUV now.
-pub fn live_yuv(_current: bool, outs: impl IntoIterator<Item = (OutputKind, bool)>) -> bool {
-    all_yuv(outs.into_iter().map(|(k, _)| k))
+/// The format a running receiver should take (vstack#67 review): `outs` = each fed screen's
+/// output kind and whether it is out of the choice ([`Shared::live_output`]); `current` =
+/// whether it takes YUV now. A screen still opening (Unknown) keeps the current format, so a
+/// screen joining never reconnects the ones playing; with no screen in the choice it is kept
+/// too; else YUV only when every screen in the choice takes it.
+pub fn live_yuv(current: bool, outs: impl IntoIterator<Item = (OutputKind, bool)>) -> bool {
+    let mut kinds = Vec::new();
+    for (k, out) in outs {
+        if out {
+            continue;
+        }
+        if k == OutputKind::Unknown {
+            return current;
+        }
+        kinds.push(k);
+    }
+    if kinds.is_empty() {
+        return current;
+    }
+    all_yuv(kinds)
 }
 
 /// Whether every screen fed takes packed YUV (vstack#51): only then does the receiver ask the
@@ -843,7 +887,13 @@ pub fn run_feed(
             continue;
         }
         // the first connect waits for the screens' formats, so a start connects once
-        let yuv = all_yuv(first.iter().map(|s| s.shared.wait_output(OUTPUT_WAIT)));
+        let yuv = live_yuv(
+            false,
+            first.iter().map(|s| {
+                s.shared.wait_output(OUTPUT_WAIT);
+                s.shared.live_output()
+            }),
+        );
         let options = recv_options(&video, yuv);
         let mut rx = match connect(source.as_deref(), options) {
             Ok(rx) => rx,
@@ -906,7 +956,11 @@ pub fn run_feed(
                 tracing::info!("input: {name} feeds no screen, closing");
                 break;
             }
-            let want = recv_options(&video, all_yuv(fed.iter().map(|f| f.sink.shared.output())));
+            let current = rx.options() == recv_options(&video, true);
+            let want = recv_options(
+                &video,
+                live_yuv(current, fed.iter().map(|f| f.sink.shared.live_output())),
+            );
             if want != rx.options() {
                 // the outputs opened in another format: ask the SDK for the one they scan out
                 tracing::info!(
@@ -943,8 +997,10 @@ pub fn run_feed(
                     last_frame = Instant::now();
                     // one buffer for every screen (vstack#67): each drawer gives its share
                     // back at once, the SDK gets it after the last
-                    Frame::deal(frame, fed.len(), |i, one| {
-                        let s = &fed[i].sink;
+                    // only to the screens this receiver still feeds (a moved one is another's)
+                    let to = owned(id, fed.iter().map(|f| &*f.sink));
+                    Frame::deal(frame, to.len(), |i, one| {
+                        let s = &fed[to[i]].sink;
                         Counters::add(&s.counters.video_received, 1);
                         s.arrivals.put(one, last_frame, &s.counters);
                     });
@@ -953,9 +1009,11 @@ pub fn run_feed(
                     last_frame = Instant::now();
                     last_audio = last_frame;
                     // the last screen takes the frame itself: one screen copies nothing
-                    let n = fed.len();
+                    let to = owned(id, fed.iter().map(|f| &*f.sink));
+                    let n = to.len();
                     let mut a = Some(a);
-                    for (i, f) in fed.iter_mut().enumerate() {
+                    for (i, &at) in to.iter().enumerate() {
+                        let f = &mut fed[at];
                         let Some(one) = (if i + 1 == n { a.take() } else { a.clone() }) else {
                             break;
                         };
