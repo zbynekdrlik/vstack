@@ -21,14 +21,23 @@ use crate::pipeline::{DelayItem, VideoFrame, MAX_HELD_BYTES, MAX_HELD_FRAMES};
 /// The newest frame that arrived and is not drawn yet: one slot, a newer frame replaces it (the
 /// replaced one counts as dropped, the newest wins as in the delay line).
 pub struct Mailbox<F> {
-    slot: Mutex<Option<(F, Instant)>>,
+    slot: Mutex<Slot<F>>,
     ready: Condvar,
+}
+
+struct Slot<F> {
+    frame: Option<(F, Instant)>,
+    /// A [`Mailbox::wake`] not yet seen by a take.
+    woken: bool,
 }
 
 impl<F> Default for Mailbox<F> {
     fn default() -> Self {
         Self {
-            slot: Mutex::new(None),
+            slot: Mutex::new(Slot {
+                frame: None,
+                woken: false,
+            }),
             ready: Condvar::new(),
         }
     }
@@ -41,6 +50,7 @@ impl<F> Mailbox<F> {
             .slot
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .frame
             .replace((frame, at));
         self.ready.notify_one();
         if old.is_some() {
@@ -50,13 +60,17 @@ impl<F> Mailbox<F> {
         drop(old);
     }
 
-    /// The waiting frame and its arrival, waiting up to `timeout` for one.
+    /// The waiting frame and its arrival, waiting up to `timeout` for one; `None` at once after
+    /// a [`Self::wake`].
     pub fn take(&self, timeout: Duration) -> Option<(F, Instant)> {
         let deadline = Instant::now() + timeout;
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(f) = slot.take() {
+            if let Some(f) = slot.frame.take() {
                 return Some(f);
+            }
+            if std::mem::take(&mut slot.woken) {
+                return None;
             }
             let now = Instant::now();
             if now >= deadline {
@@ -70,15 +84,21 @@ impl<F> Mailbox<F> {
         }
     }
 
-    /// Wake a waiting [`Self::take`] (a stop): it sees no frame and waits on until its timeout,
-    /// so the caller checks its flag after each take.
+    /// Make the next [`Self::take`] with no frame return at once (a stop: the caller checks its
+    /// flag after each take).
     pub fn wake(&self) {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner()).woken = true;
         self.ready.notify_all();
     }
 
     /// Let the waiting frame go (the source is gone).
     pub fn clear(&self) {
-        let old = self.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let old = self
+            .slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .frame
+            .take();
         drop(old);
     }
 }
@@ -261,13 +281,11 @@ pub fn draw_paced_by(
     let n = PACE_STRIPS.min(height).max(1) as u32;
     let mut copying = Duration::ZERO;
     for (i, rows) in strips(height).enumerate() {
-        if i > 0 {
-            // the copy so far should have taken i/n of the pace: wait out what is left of it
-            let behind =
-                (pace * i as u32 / n).saturating_sub(now().saturating_duration_since(started));
-            if !behind.is_zero() {
-                sleep(behind);
-            }
+        // the copy so far should have taken i/n of the pace: wait out what is left of it (none
+        // before the first strip)
+        let behind = (pace * i as u32 / n).saturating_sub(now().saturating_duration_since(started));
+        if !behind.is_zero() {
+            sleep(behind);
         }
         let t = now();
         if !draw_rows(rows) {

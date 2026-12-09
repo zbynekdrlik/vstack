@@ -35,13 +35,56 @@ fn take_waits_for_an_arrival_until_its_timeout() {
 }
 
 #[test]
-fn a_cleared_mailbox_has_nothing_and_a_wake_takes_nothing() {
+fn a_cleared_mailbox_has_nothing() {
     let mb = Mailbox::default();
     let c = Counters::default();
     mb.put(1u32, Instant::now(), &c);
     mb.clear();
+    assert_eq!(mb.take(Duration::ZERO), None);
+}
+
+#[test]
+fn a_wake_ends_a_waiting_take_at_once_and_only_one() {
+    let mb = Arc::new(Mailbox::<u32>::default());
+    let m = mb.clone();
+    let started = Instant::now();
+    let t = std::thread::spawn(move || m.take(Duration::from_secs(30)));
+    std::thread::sleep(Duration::from_millis(20));
+    mb.wake();
+    assert_eq!(t.join().unwrap(), None);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    // seen once: the next take waits its timeout again
     mb.wake();
     assert_eq!(mb.take(Duration::ZERO), None);
+    let again = Instant::now();
+    assert_eq!(mb.take(Duration::from_millis(30)), None);
+    assert!(again.elapsed() >= Duration::from_millis(30));
+    // a frame waiting wins over a wake
+    let c = Counters::default();
+    let at = Instant::now();
+    mb.wake();
+    mb.put(5, at, &c);
+    assert_eq!(mb.take(Duration::ZERO), Some((5, at)));
+}
+
+#[test]
+fn drawn_buffers_count_against_the_delay_lines_byte_bound() {
+    // three buffers each over half the bound, none due (the picture waits): only the newest stays
+    // four made: 0 on screen, 1-3 drawn
+    let pool = Pool::new(4, 6);
+    for want in [1, 2, 3] {
+        assert_eq!(pool.acquire(), Acquire::Free(want));
+    }
+    let shared = Shared::<Drawn>::default();
+    shared.set_hold(Duration::from_millis(300));
+    shared.hold_us.store(300_000, Ordering::Relaxed);
+    let c = Counters::default();
+    let big = MAX_HELD_BYTES / 2 + 1;
+    for n in 1..=3 {
+        shared.offer(Drawn::new(n, big, &pool), Instant::now(), &c);
+    }
+    assert_eq!(c.video_dropped.load(Ordering::Relaxed), 2);
+    assert_eq!(pool.free_count(), 2);
 }
 
 #[test]
