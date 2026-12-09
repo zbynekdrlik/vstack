@@ -2419,12 +2419,12 @@ mod tests {
         let args = Args::try_parse_from([
             "camera-box",
             "--record-grab",
-            "tcp://10.77.9.21:9099",
+            "tcp://192.0.2.21:9099",
             "--record-grab-ts",
             "/tmp/grab.csv",
         ])
         .unwrap();
-        assert_eq!(args.record_grab.as_deref(), Some("tcp://10.77.9.21:9099"));
+        assert_eq!(args.record_grab.as_deref(), Some("tcp://192.0.2.21:9099"));
         assert_eq!(args.record_grab_ts, "/tmp/grab.csv");
     }
 

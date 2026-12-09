@@ -133,8 +133,8 @@ mod tests {
     #[test]
     fn parse_grab_dest_accepts_tcp_host_port() {
         assert_eq!(
-            parse_grab_dest("tcp://10.77.9.21:9099").unwrap(),
-            "10.77.9.21:9099"
+            parse_grab_dest("tcp://192.0.2.21:9099").unwrap(),
+            "192.0.2.21:9099"
         );
         assert_eq!(parse_grab_dest("tcp://dev1:5000").unwrap(), "dev1:5000");
     }

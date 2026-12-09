@@ -538,15 +538,15 @@ mod tests {
             pick_preview_source, resolve_followed_preview_source, DiscoveredSource,
         };
         // the joint rig of 2.12.2026: strih.lan = strih-snv, which publishes both outputs
-        let ip: std::net::IpAddr = "10.77.9.202".parse().unwrap();
+        let ip: std::net::IpAddr = "192.0.2.202".parse().unwrap();
         let sources = vec![
             DiscoveredSource {
                 name: "STRIH-SNV (interkom)".to_string(),
-                address: Some("10.77.9.202:5961".to_string()),
+                address: Some("192.0.2.202:5961".to_string()),
             },
             DiscoveredSource {
                 name: "STRIH-SNV (2ME PGM)".to_string(),
-                address: Some("10.77.9.202:5962".to_string()),
+                address: Some("192.0.2.202:5962".to_string()),
             },
         ];
         let program = "STRIH-SNV (2ME PGM)";
