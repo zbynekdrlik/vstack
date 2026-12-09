@@ -911,22 +911,24 @@ pub fn deliver_video<'a, T: 'a>(
 /// path, the check and the push one step under its owner lock; the last one takes the frame
 /// itself (one screen copies nothing).
 fn deliver_audio<F>(id: u64, fed: &mut [Fed<F>], show: &Show<'_>, a: ReceivedAudio, at: Instant) {
-    let mut left = fed.iter().filter(|f| f.sink.owner.assigned() == id).count();
-    let mut a = Some(a);
-    for f in fed.iter_mut() {
-        if left == 0 {
-            break;
-        }
+    let push = |f: &mut Fed<F>, one: ReceivedAudio| {
         let (sink, audio) = (&f.sink, &mut f.audio);
-        let fed_one = feeding(id, sink, show, || {
-            let one = if left == 1 { a.take() } else { a.clone() };
-            if let Some(one) = one {
-                audio.on_audio(one, at, &sink.queue, &sink.counters, &sink.shared);
-            }
+        feeding(id, sink, show, || {
+            audio.on_audio(one, at, &sink.queue, &sink.counters, &sink.shared)
         });
-        if fed_one.is_some() {
-            left -= 1;
+    };
+    // each screen gets a copy once the next one is found, the last one the frame itself
+    let mut prev: Option<&mut Fed<F>> = None;
+    for f in fed.iter_mut() {
+        if f.sink.owner.assigned() != id {
+            continue;
         }
+        if let Some(p) = prev.replace(f) {
+            push(p, a.clone());
+        }
+    }
+    if let Some(p) = prev {
+        push(p, a);
     }
 }
 

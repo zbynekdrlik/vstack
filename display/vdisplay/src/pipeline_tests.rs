@@ -1671,3 +1671,32 @@ fn a_first_connect_stops_waiting_at_the_first_rgb_screen() {
         "it waits for a screen opening"
     );
 }
+
+#[test]
+fn a_shared_source_sends_its_sound_to_every_screen_it_feeds() {
+    let opts = recv_options(&VideoSettings::default(), false);
+    let f = Show {
+        source: "F",
+        options: opts,
+        bandwidth: VideoBandwidth::Full,
+    };
+    let screens: Vec<_> = ["HDMI-A-1", "HDMI-A-2", "HDMI-A-3"]
+        .into_iter()
+        .map(fed_sink)
+        .collect();
+    for s in &screens {
+        assign(s, 1);
+    }
+    let now = Instant::now();
+    let mut fed: Vec<_> = screens.iter().map(|s| Fed::new(s.clone(), now)).collect();
+    deliver_audio(1, &mut fed, &f, sound(48_000, vec![0.25; 96]), now);
+    for s in &screens {
+        assert_eq!(
+            s.counters.audio_frames.load(Ordering::Relaxed),
+            1,
+            "{}",
+            s.key
+        );
+        assert_eq!(s.counters.source().as_deref(), Some("F"), "{}", s.key);
+    }
+}
