@@ -1241,19 +1241,50 @@ fn the_drawer_hands_each_arrival_to_the_delay_line_until_stopped() {
 
 #[test]
 fn a_new_wait_for_the_sound_is_logged_with_its_parts() {
-    // the cam1 case: a 60 ms device behind a 25 ms picture path, so the picture waits
+    // the cam1 case: a 60 ms device behind a 25 ms picture path, so the picture waits; then the
+    // device grows to 100 ms and the wait moves again
     let t = Instant::now();
     let mut path = AudioPath::new(AudioSettings::default(), t);
     let q = stereo_queue();
-    q.device_delay_us.store(60_000, Ordering::Relaxed);
     let c = Counters::default();
     let picture = pic(25_000);
+    let mut targets = Vec::new();
     let text = crate::present::tests_logged(|| {
-        for _ in 0..(ALIGN_CONFIRM * 2) {
-            path.on_audio(sound(48_000, vec![0.0; 3_200]), t, &q, &c, &picture);
+        for device_us in [60_000, 100_000] {
+            q.device_delay_us.store(device_us, Ordering::Relaxed);
+            for _ in 0..(ALIGN_CONFIRM * 2) {
+                path.on_audio(sound(48_000, vec![0.0; 3_200]), t, &q, &c, &picture);
+            }
+            let target = picture.hold_target_us.load(Ordering::Relaxed);
+            targets.push(target);
+            // shown: the wait reached its target
+            picture.hold_us.store(target, Ordering::Relaxed);
         }
     });
-    assert!(picture.hold_target_us.load(Ordering::Relaxed) > 0);
-    assert!(text.contains("sync: the picture's wait 0 -> "), "{text}");
-    assert!(text.contains("picture path 25 ms, LowestLatency"), "{text}");
+    // "sync: the picture's wait FROM -> TO ms (sound SOUND ms, picture path PATH ms, ..)"
+    let lines: Vec<[i64; 4]> = text
+        .lines()
+        .filter(|l| l.contains("sync: the picture's wait"))
+        .map(|l| {
+            let n: Vec<i64> = l
+                .split("wait ")
+                .nth(1)
+                .unwrap()
+                .split(|ch: char| !ch.is_ascii_digit())
+                .filter(|w| !w.is_empty())
+                .map(|w| w.parse().unwrap())
+                .collect();
+            [n[0], n[1], n[2], n[3]]
+        })
+        .collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    let (t1, t2) = (targets[0] / 1000, targets[1] / 1000);
+    assert!(t1 > 0 && t2 > t1, "{targets:?}");
+    assert_eq!(lines[0][..2], [0, t1], "{text}");
+    assert_eq!(lines[1][..2], [t1, t2], "{text}");
+    // the sound before the move: the device and the queue nothing drained (no callback runs
+    // here): 60 ms + 10 frames of 33.3 ms, then 100 ms + the queue left at its floor and refilled
+    assert_eq!([lines[0][2], lines[1][2]], [393, 486], "{text}");
+    assert!(lines.iter().all(|l| l[3] == 25), "{text}");
+    assert!(text.contains("LowestLatency"), "{text}");
 }
