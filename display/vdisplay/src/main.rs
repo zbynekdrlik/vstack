@@ -11,6 +11,7 @@ use vdisplay::audio::{self, Queue};
 use vdisplay::config::Config;
 use vdisplay::counters::{Counters, Rates};
 use vdisplay::pipeline::{self, Shared};
+use vdisplay::present::Mailbox;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -101,6 +102,8 @@ async fn main() -> Result<()> {
     };
     let running = state.running.clone();
     let shared = Arc::new(Shared::default());
+    // the newest arrived picture, drawn on arrival by the video side (vstack#51)
+    let arrivals = Arc::new(Mailbox::default());
     let queue = Arc::new(Queue::default());
     // A pipeline thread that panics ends the process, so systemd restarts the unit (Restart=
     // always) instead of a live service showing and playing nothing.
@@ -118,23 +121,25 @@ async fn main() -> Result<()> {
     };
     let threads = [
         spawn("vdisplay-input", {
-            let (rx, sh, q, c, r) = (
+            let (rx, sh, a, q, c, r) = (
                 rx.clone(),
                 shared.clone(),
+                arrivals.clone(),
                 queue.clone(),
                 state.counters.clone(),
                 running.clone(),
             );
-            Box::new(move || pipeline::run_input(rx, sh, q, c, r))
+            Box::new(move || pipeline::run_input(rx, sh, a, q, c, r))
         })?,
         spawn("vdisplay-video", {
-            let (rx, sh, c, r) = (
+            let (rx, sh, a, c, r) = (
                 rx.clone(),
                 shared.clone(),
+                arrivals.clone(),
                 state.counters.clone(),
                 running.clone(),
             );
-            Box::new(move || pipeline::run_video(rx, sh, c, r))
+            Box::new(move || pipeline::run_video(rx, sh, a, c, r))
         })?,
         spawn("vdisplay-audio", {
             let (rx, q, c, r) = (

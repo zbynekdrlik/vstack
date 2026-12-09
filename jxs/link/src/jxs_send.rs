@@ -371,6 +371,13 @@ impl JxsSender {
             tracing::warn!("jxs send: {e} -- sending at line rate (issue 1387)");
             0
         });
+        let (resend_hold_ms, resend_cap, warnings) = parse_resend(
+            env(RESEND_HOLD_ENV).as_deref(),
+            env(RESEND_CAP_ENV).as_deref(),
+        );
+        for w in warnings {
+            tracing::warn!("jxs send: {w} (vstack#64)");
+        }
         // vstack#58: a size the receiver does not run would lose every frame, so a refused one
         // keeps the link off rather than guessing a size
         let datagram = match jxs_link::parse_datagram_size(env(jxs_link::DATAGRAM_ENV).as_deref()) {
@@ -385,7 +392,8 @@ impl JxsSender {
             hostname,
             SenderOptions::new(bpp, fifo)
                 .with_pace(pace)
-                .with_datagram(datagram),
+                .with_datagram(datagram)
+                .with_resend(resend_hold_ms, resend_cap),
             JxsSocket::connect,
             CONNECT_RETRY,
         )
@@ -627,7 +635,7 @@ mod resend;
 #[cfg(feature = "jxs")]
 mod jumbo;
 #[cfg(feature = "jxs")]
-pub use resend::{ResendCounts, MAX_RESEND_PER_FRAME, RESEND_SHARE_PCT};
+pub use resend::{ResendCounts, RESEND_SHARE_PCT};
 #[cfg(feature = "jxs")]
 mod raw_intake;
 

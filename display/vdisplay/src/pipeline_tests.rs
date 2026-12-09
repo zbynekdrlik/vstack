@@ -979,3 +979,312 @@ fn the_output_kind_is_unknown_until_an_open_and_kept_across_failures() {
     assert!(t.elapsed() < Duration::from_secs(10));
     opener.join().unwrap();
 }
+
+/// A screen that records each flip, fails one buffer's, and stops the run after `stop_after`.
+struct FakeScreen {
+    flips: std::sync::Mutex<Vec<usize>>,
+    fail_idx: Option<usize>,
+    stop_after: usize,
+    running: Arc<AtomicBool>,
+}
+
+impl crate::present::Screen for FakeScreen {
+    fn label(&self) -> &str {
+        "fake HDMI-A-1 1920x1080@60"
+    }
+    fn flip_to(&self, idx: usize) -> anyhow::Result<()> {
+        if self.fail_idx == Some(idx) {
+            anyhow::bail!("page flip not completed");
+        }
+        let mut f = self.flips.lock().unwrap();
+        f.push(idx);
+        if f.len() >= self.stop_after {
+            self.running.store(false, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+fn fake_screen(fail_idx: Option<usize>, stop_after: usize) -> FakeScreen {
+    FakeScreen {
+        flips: Default::default(),
+        fail_idx,
+        stop_after,
+        running: Arc::new(AtomicBool::new(true)),
+    }
+}
+
+/// Run `flip_frames` with `config` live, bounded: after `GUARD` a watchdog stops it (the run
+/// flag off and a picture change sent), so a broken loop ends as a failed assertion, never a hang.
+fn run_flip(
+    screen: &FakeScreen,
+    pool: &Arc<Pool>,
+    want: &Config,
+    config: Config,
+    shared: &Shared,
+    c: &Counters,
+) -> bool {
+    const GUARD: Duration = Duration::from_secs(3);
+    let (tx, rx) = watch::channel(config);
+    let running = screen.running.clone();
+    let done = Arc::new(AtomicBool::new(false));
+    let d = done.clone();
+    let guard = std::thread::spawn(move || {
+        let start = Instant::now();
+        while !d.load(Ordering::Relaxed) && start.elapsed() < GUARD {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !d.load(Ordering::Relaxed) {
+            running.store(false, Ordering::Relaxed);
+            let mut changed = Config::default();
+            changed.output.connector = "watchdog".into();
+            let _ = tx.send(changed);
+        }
+    });
+    let mut console = crate::console::Console::default();
+    let failed = flip_frames(
+        screen,
+        100,
+        pool,
+        want,
+        &rx,
+        shared,
+        c,
+        &screen.running,
+        &mut console,
+    );
+    done.store(true, Ordering::Relaxed);
+    guard.join().unwrap();
+    failed
+}
+
+/// Offer drawn buffers `idxs` of `pool` (arrived in the past: due at once with no wait).
+fn offer_drawn(shared: &Shared, pool: &Arc<Pool>, idxs: &[usize], c: &Counters) {
+    for &i in idxs {
+        let mut d = Drawn::new(i, 100, pool);
+        d.draw = Duration::from_micros(800);
+        shared.offer(d, Instant::now() - Duration::from_millis(5), c);
+    }
+}
+
+#[test]
+fn the_flip_thread_presents_each_due_buffer_and_frees_the_one_it_replaces() {
+    let screen = fake_screen(None, 2);
+    let pool = Pool::new(3, 6);
+    // buffers 1 and 2 drawn, 0 on screen
+    assert_eq!(pool.acquire(), crate::present::Acquire::Free(1));
+    assert_eq!(pool.acquire(), crate::present::Acquire::Free(2));
+    let shared = Arc::new(Shared::default());
+    let c = Arc::new(Counters::default());
+    let want = Config::default();
+    let (sh, cc, p) = (shared.clone(), c.clone(), pool.clone());
+    let feeder = std::thread::spawn(move || {
+        offer_drawn(&sh, &p, &[1], &cc);
+        std::thread::sleep(Duration::from_millis(30));
+        offer_drawn(&sh, &p, &[2], &cc);
+    });
+    let failed = run_flip(&screen, &pool, &want, Config::default(), &shared, &c);
+    feeder.join().unwrap();
+    assert!(!failed);
+    // no console check within its period
+    assert!(c.console_error.lock().unwrap().is_none());
+    assert_eq!(*screen.flips.lock().unwrap(), vec![1, 2]);
+    let t = c.totals();
+    assert_eq!((t.video_presented, t.video_dropped), (2, 0));
+    // the last one on screen went back as the thread ended, with 0 and 1 before it
+    assert_eq!(pool.free_count(), 3);
+    assert!(shared.video_delay_us.load(Ordering::Relaxed) != NO_DELAY);
+}
+
+#[test]
+fn a_failed_flip_counts_a_drop_and_asks_for_a_reopen() {
+    let screen = fake_screen(Some(1), 10);
+    let pool = Pool::new(2, 4);
+    assert_eq!(pool.acquire(), crate::present::Acquire::Free(1));
+    let shared = Shared::default();
+    let c = Counters::default();
+    offer_drawn(&shared, &pool, &[1], &c);
+    let mut failed = false;
+    let text = crate::present::tests_logged(|| {
+        failed = run_flip(
+            &screen,
+            &pool,
+            &Config::default(),
+            Config::default(),
+            &shared,
+            &c,
+        );
+    });
+    assert!(failed);
+    assert!(
+        text.contains(
+            "video: fake HDMI-A-1 1920x1080@60: page flip not completed; reopening in 2s"
+        ),
+        "{text}"
+    );
+    assert_eq!(c.totals().video_dropped, 1);
+    assert_eq!(c.totals().video_presented, 0);
+    assert!(screen.flips.lock().unwrap().is_empty());
+    assert_eq!(pool.free_count(), 2);
+}
+
+#[test]
+fn a_buffer_of_an_earlier_output_is_never_flipped() {
+    let screen = fake_screen(None, 1);
+    let (old, pool) = (Pool::new(3, 4), Pool::new(3, 4));
+    let shared = Arc::new(Shared::default());
+    let c = Arc::new(Counters::default());
+    offer_drawn(&shared, &old, &[2], &c);
+    let (sh, cc, p) = (shared.clone(), c.clone(), pool.clone());
+    let feeder = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        offer_drawn(&sh, &p, &[1], &cc);
+    });
+    assert!(!run_flip(
+        &screen,
+        &pool,
+        &Config::default(),
+        Config::default(),
+        &shared,
+        &c
+    ));
+    feeder.join().unwrap();
+    assert_eq!(*screen.flips.lock().unwrap(), vec![1]);
+    assert_eq!(c.totals().video_presented, 1);
+}
+
+#[test]
+fn a_picture_change_ends_the_flip_thread() {
+    let screen = fake_screen(None, 100);
+    let pool = Pool::new(2, 4);
+    let shared = Shared::default();
+    let c = Counters::default();
+    let want = Config::default();
+    let mut changed = Config::default();
+    changed.output.connector = "HDMI-A-9".into();
+    assert!(want.reconfigures_picture(&changed));
+    let started = Instant::now();
+    assert!(!run_flip(&screen, &pool, &want, changed, &shared, &c));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(screen.flips.lock().unwrap().is_empty());
+}
+
+/// A canvas for the drawer loop: every draw succeeds.
+struct LoopCanvas;
+
+impl crate::present::Canvas for LoopCanvas {
+    fn format(&self) -> crate::kms::OutFormat {
+        crate::kms::OutFormat::Xrgb8888
+    }
+    fn height(&self) -> usize {
+        1080
+    }
+    fn buffer_bytes(&self) -> usize {
+        100
+    }
+    fn add_buffer(&self) -> anyhow::Result<usize> {
+        anyhow::bail!("not here")
+    }
+    fn draw_rows(
+        &self,
+        _idx: usize,
+        _fourcc: u32,
+        _pic: Picture<'_>,
+        _rows: std::ops::Range<usize>,
+        _maps: &mut crate::kms::ColumnMaps,
+    ) -> bool {
+        true
+    }
+}
+
+fn bgrx(tag: u8) -> ReceivedFrame {
+    ReceivedFrame {
+        width: 4,
+        height: 2,
+        fourcc: crate::kms::FOURCC_BGRX,
+        stride: 16,
+        data: vec![tag; 32],
+        timecode_100ns: 0,
+    }
+}
+
+#[test]
+fn the_drawer_hands_each_arrival_to_the_delay_line_until_stopped() {
+    let pool = Pool::new(2, 4);
+    let shared = Arc::new(Shared::default());
+    let arrivals = Arc::new(Mailbox::<ReceivedFrame>::default());
+    let c = Arc::new(Counters::default());
+    let stop = Arc::new(AtomicBool::new(false));
+    let at = Instant::now();
+    arrivals.put(bgrx(1), at, &c);
+    let (p, sh, a, cc, st) = (
+        pool.clone(),
+        shared.clone(),
+        arrivals.clone(),
+        c.clone(),
+        stop.clone(),
+    );
+    let drawer = std::thread::spawn(move || draw_frames(&LoopCanvas, &p, &a, &sh, &cc, &st));
+    let (d, got_at, _) = shared
+        .take(Duration::from_secs(5), &c)
+        .expect("the drawn arrival");
+    assert_eq!(d.idx, 1);
+    assert_eq!(got_at, at);
+    stop.store(true, Ordering::Relaxed);
+    arrivals.wake();
+    let started = Instant::now();
+    drawer.join().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // the mailbox is empty: its frame went to the canvas and back
+    assert!(arrivals.take(Duration::ZERO).is_none());
+}
+
+#[test]
+fn a_new_wait_for_the_sound_is_logged_with_its_parts() {
+    // the cam1 case: a 60 ms device behind a 25 ms picture path, so the picture waits; then the
+    // device grows to 100 ms and the wait moves again
+    let t = Instant::now();
+    let mut path = AudioPath::new(AudioSettings::default(), t);
+    let q = stereo_queue();
+    let c = Counters::default();
+    let picture = pic(25_000);
+    let mut targets = Vec::new();
+    let text = crate::present::tests_logged(|| {
+        for device_us in [60_000, 100_000] {
+            q.device_delay_us.store(device_us, Ordering::Relaxed);
+            for _ in 0..(ALIGN_CONFIRM * 2) {
+                path.on_audio(sound(48_000, vec![0.0; 3_200]), t, &q, &c, &picture);
+            }
+            let target = picture.hold_target_us.load(Ordering::Relaxed);
+            targets.push(target);
+            // shown: the wait reached its target
+            picture.hold_us.store(target, Ordering::Relaxed);
+        }
+    });
+    // "sync: the picture's wait FROM -> TO ms (sound SOUND ms, picture path PATH ms, ..)"
+    let lines: Vec<[i64; 4]> = text
+        .lines()
+        .filter(|l| l.contains("sync: the picture's wait"))
+        .map(|l| {
+            let n: Vec<i64> = l
+                .split("wait ")
+                .nth(1)
+                .unwrap()
+                .split(|ch: char| !ch.is_ascii_digit())
+                .filter(|w| !w.is_empty())
+                .map(|w| w.parse().unwrap())
+                .collect();
+            [n[0], n[1], n[2], n[3]]
+        })
+        .collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    let (t1, t2) = (targets[0] / 1000, targets[1] / 1000);
+    assert!(t1 > 0 && t2 > t1, "{targets:?}");
+    assert_eq!(lines[0][..2], [0, t1], "{text}");
+    assert_eq!(lines[1][..2], [t1, t2], "{text}");
+    // the sound before the move: the device and the queue nothing drained (no callback runs
+    // here): 60 ms + 10 frames of 33.3 ms, then 100 ms + the queue left at its floor and refilled
+    assert_eq!([lines[0][2], lines[1][2]], [393, 486], "{text}");
+    assert!(lines.iter().all(|l| l[3] == 25), "{text}");
+    assert!(text.contains("LowestLatency"), "{text}");
+}

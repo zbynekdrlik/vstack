@@ -11,15 +11,13 @@
 
 use std::time::Instant;
 
-use super::{JxsSocket, SliceSent};
+use super::{JxsSocket, SliceSent, MAX_RESEND_PER_FRAME};
 use crate::jxs_link::pace::PaceSchedule;
 use crate::jxs_link::resend::ResendRequest;
 use crate::jxs_link::{DatagramSize, ReceiverReport};
 
 /// The longest a request waits on the socket while the packet thread works.
 pub(super) const SERVICE_PERIOD_NS: u64 = 500_000;
-/// Datagrams resent for one frame at most, by default (`SenderOptions::resend_cap`).
-pub const MAX_RESEND_PER_FRAME: u32 = 64;
 /// The pace the per-second budget assumes while there is none (line rate).
 pub const UNPACED_MBPS: u32 = 1000;
 /// Resends take at most this share of the pace per second.
