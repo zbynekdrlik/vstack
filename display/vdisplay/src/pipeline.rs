@@ -9,7 +9,7 @@ use crate::config::{AudioSettings, AudioSource, AudioSync, Config, VideoBandwidt
 use crate::counters::Counters;
 use crate::kms::{KmsOutput, Picture};
 use crate::limiter::Processor;
-use crate::present::{pool_max, Drawer, Drawn, Mailbox, Pool};
+use crate::present::{pool_max, Canvas, Drawer, Drawn, Mailbox, Pool, Screen};
 use av_ndi::ndi::{
     Held, HeldVideo, NdiReceiver, ReceivedAudio, ReceivedFrame, RecvBandwidth, RecvColor,
     RecvOptions,
@@ -827,7 +827,7 @@ pub fn run_video(
                 std::thread::sleep(RETRY);
                 return;
             }
-            flip_frames(
+            let failed = flip_frames(
                 &out,
                 &pool,
                 &want,
@@ -839,6 +839,9 @@ pub fn run_video(
             );
             stop.store(true, Ordering::Relaxed);
             arrivals.wake();
+            if failed {
+                std::thread::sleep(RETRY);
+            }
         });
         // the drawer is joined: what it drew for this output goes before the output does
         shared.clear();
@@ -850,11 +853,11 @@ pub fn run_video(
 }
 
 /// The flip side of one open: take the newest due drawn buffer, flip it in, count it presented;
-/// the buffer it replaces on screen goes back to the pool. Returns on a stop, a picture change
-/// or a failed flip.
+/// the buffer it replaces on screen goes back to the pool. Returns on a stop or a picture change
+/// (`false`) or a failed flip (`true`: the caller waits [`RETRY`] and reopens).
 #[allow(clippy::too_many_arguments)]
-fn flip_frames(
-    out: &KmsOutput,
+pub fn flip_frames(
+    out: &impl Screen,
     pool: &Arc<Pool>,
     want: &Config,
     config: &watch::Receiver<Config>,
@@ -862,7 +865,7 @@ fn flip_frames(
     counters: &Counters,
     running: &AtomicBool,
     console: &mut crate::console::Console,
-) {
+) -> bool {
     let mut last_console = Instant::now();
     // the open scans buffer 0 out (cleared): it is free once another is on screen
     let mut on_screen = Some(Drawn::on_screen(out.buffer_bytes(), pool));
@@ -887,22 +890,22 @@ fn flip_frames(
             }
             Err(e) => {
                 Counters::add(&counters.video_dropped, 1);
-                tracing::warn!("video: {}: {e:#}; reopening in {RETRY:?}", out.label);
-                std::thread::sleep(RETRY);
-                break;
+                tracing::warn!("video: {}: {e:#}; reopening in {RETRY:?}", out.label());
+                return true;
             }
         }
     }
     drop(on_screen);
+    false
 }
 
 /// The drawer of one open: each arriving frame drawn into a free output buffer ([`Drawer`]),
 /// its SDK buffer given back at once, the drawn buffer handed to the delay line. Returns on
 /// `stop`.
-fn draw_frames(
-    out: &KmsOutput,
+pub fn draw_frames<F: VideoFrame>(
+    out: &impl Canvas,
     pool: &Arc<Pool>,
-    arrivals: &Mailbox<HeldVideo>,
+    arrivals: &Mailbox<F>,
     shared: &Shared,
     counters: &Counters,
     stop: &AtomicBool,

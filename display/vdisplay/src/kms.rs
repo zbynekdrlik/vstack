@@ -7,7 +7,7 @@
 
 use crate::config::{parse_output_mode, OutputMode, OutputSettings};
 pub use crate::draw::*;
-use crate::present::Canvas;
+use crate::present::{Canvas, Screen};
 use anyhow::{anyhow, bail, Context, Result};
 use drm::buffer::{Buffer as _, DrmFourcc};
 use drm::control::{
@@ -764,6 +764,18 @@ impl Canvas for KmsOutput {
         maps: &mut ColumnMaps,
     ) -> bool {
         KmsOutput::draw_rows(self, idx, fourcc, pic, rows, maps)
+    }
+}
+
+impl Screen for KmsOutput {
+    fn label(&self) -> &str {
+        &self.label
+    }
+    fn buffer_bytes(&self) -> usize {
+        KmsOutput::buffer_bytes(self)
+    }
+    fn flip_to(&self, idx: usize) -> Result<()> {
+        KmsOutput::flip_to(self, idx)
     }
 }
 

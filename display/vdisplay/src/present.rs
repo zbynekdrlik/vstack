@@ -317,6 +317,16 @@ pub trait Canvas {
     ) -> bool;
 }
 
+/// What the flip thread scans out through: an output's buffers by index (`KmsOutput` on a box).
+pub trait Screen {
+    /// What the log names it by.
+    fn label(&self) -> &str;
+    /// One buffer's size.
+    fn buffer_bytes(&self) -> usize;
+    /// Flip buffer `idx` in on the next vblank and wait for it (presented).
+    fn flip_to(&self, idx: usize) -> anyhow::Result<()>;
+}
+
 /// The drawer of one output open: what it keeps across frames (the scaling's maps, what it has
 /// said once).
 pub struct Drawer {
