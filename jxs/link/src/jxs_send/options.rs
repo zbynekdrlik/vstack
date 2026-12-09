@@ -173,6 +173,8 @@ pub const RESEND_CAP_ENV: &str = "CAMERA_BOX_JXS_RESEND_CAP";
 /// vstack#38: the most datagrams a resend cap may name: more than any frame has (1080p 4:4:4 at
 /// 12 bpp is ~2.6k datagrams).
 pub const MAX_RESEND_CAP: u32 = 4096;
+/// Datagrams resent for one frame at most, by default (`SenderOptions::resend_cap`).
+pub const MAX_RESEND_PER_FRAME: u32 = 64;
 
 /// The resend `(hold_ms, cap)` from [`RESEND_HOLD_ENV`] / [`RESEND_CAP_ENV`]: whole numbers,
 /// the hold at most `MAX_HOLD_MS`, the cap at most [`MAX_RESEND_CAP`]. Anything else is refused
@@ -202,7 +204,7 @@ pub fn resend_text(o: &SenderOptions) -> String {
         format!("resends off (no {RESEND_HOLD_ENV})")
     } else {
         let cap = if o.resend_cap == 0 {
-            super::MAX_RESEND_PER_FRAME
+            MAX_RESEND_PER_FRAME
         } else {
             o.resend_cap
         };

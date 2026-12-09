@@ -636,7 +636,7 @@ mod resend;
 #[cfg(feature = "jxs")]
 mod jumbo;
 #[cfg(feature = "jxs")]
-pub use resend::{ResendCounts, MAX_RESEND_PER_FRAME, RESEND_SHARE_PCT};
+pub use resend::{ResendCounts, RESEND_SHARE_PCT};
 #[cfg(feature = "jxs")]
 mod raw_intake;
 
