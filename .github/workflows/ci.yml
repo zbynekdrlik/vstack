@@ -19,7 +19,7 @@ concurrency:
 jobs:
   lint:
     name: Lint
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -54,7 +54,7 @@ jobs:
 
   test:
     name: Test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -107,7 +107,7 @@ jobs:
     # vstack#51 (owner 7.12.2026): the box's own settings page, the fallback when dcontroller has a
     # problem. Trunk builds it, the service embeds it (`ui`), Playwright drives it in Chromium:
     # edit and save, a refused value, a change made elsewhere meanwhile (412), zero console lines.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -159,7 +159,7 @@ jobs:
 
   coverage:
     name: Code Coverage
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -192,7 +192,7 @@ jobs:
     # vstack#8: a moved batch of ~800 mutants needed ~20 min in one job, so the diff is sharded
     # (cargo-mutants numbers shards from 0). Each shard keeps the 20 min cap.
     needs: [test]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -239,7 +239,7 @@ jobs:
     # The required check: green only when every shard ran and missed nothing.
     needs: [mutants-shard]
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Every shard passed
@@ -253,7 +253,7 @@ jobs:
     name: Build with fresh dependencies (as an app resolves them)
     # An app that pins a vstack tag ignores this Cargo.lock and resolves the newest compatible
     # crates. This job does the same, so a breaking compatible release shows up here first.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -274,7 +274,7 @@ jobs:
 
   version-rules:
     name: Release version rules (script tests)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -297,7 +297,7 @@ jobs:
   version-check:
     name: Version is above main (dev only)
     if: github.ref == 'refs/heads/dev'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -322,7 +322,7 @@ jobs:
     # dev version-check should have caught the missing bump.
     needs: [lint, test, page-e2e, coverage, mutants, fresh-deps, version-rules]
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: write
