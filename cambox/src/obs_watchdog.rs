@@ -1,6 +1,6 @@
 //! #391 — pure broadcast-OBS liveness/wedge verdict (Tier-0, default features).
 //!
-//! Stream OBS (10.77.9.204) was hung "(Not Responding)" for ~25 hours (obs64 pegged at
+//! Stream OBS was hung "(Not Responding)" for ~25 hours (obs64 pegged at
 //! ~168% CPU, `Responding=False`, 16.0% frames-missed-due-to-render-lag) and NOTHING
 //! detected it — the user found it manually a day later. This module is the strict
 //! detection kernel for the watchdog that closes that gap: fed a `GetStats`-derived
