@@ -140,6 +140,8 @@ impl Queue {
                 // it for the new one (a burst at the wrong rate would play pitch-shifted).
                 self.channels.store(0, Ordering::Relaxed);
                 q.clear();
+                // under the lock, as `clear`: the short fills until the rebuild are no underruns
+                self.playing.store(false, Ordering::Relaxed);
                 return 0;
             }
         }
