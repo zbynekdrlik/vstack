@@ -351,12 +351,15 @@ pub struct Shared<F = Drawn> {
     pub hold_target_us: AtomicI64,
     /// What the last output opened scans out ([`OutputKind`] as u8, vstack#51): the input asks
     /// the SDK for UYVY while it is YUV. Kept while the output is down, so a flapping sink does
-    /// not reconnect the input.
+    /// not reconnect the input. Or [`NEVER_OPENED`]: no output has opened yet and the last open
+    /// failed (vstack#67), so a receiver shared with other screens leaves it out of its format
+    /// choice. One atomic, so a reader never sees the two half set (vstack#67 review).
     out_kind: AtomicU8,
-    /// No output has opened yet and the last open failed (vstack#67): its format is unknown, so a
-    /// receiver shared with other screens leaves it out of its format choice.
-    never_opened: AtomicBool,
 }
+
+/// `out_kind`'s value for an output that never opened and failed: [`OutputKind::Rgb`] to
+/// [`Shared::output`] (BGRX, no screen takes anything), out of a shared receiver's choice.
+const NEVER_OPENED: u8 = 3;
 
 /// What the screen takes, as the input sees it (vstack#51).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,8 +386,16 @@ impl<F> Default for Shared<F> {
             hold_us: AtomicI64::new(0),
             hold_target_us: AtomicI64::new(0),
             out_kind: AtomicU8::new(OutputKind::Unknown as u8),
-            never_opened: AtomicBool::new(false),
         }
+    }
+}
+
+/// An `out_kind` value as the input sees it.
+fn kind_of(v: u8) -> OutputKind {
+    match v {
+        1 | NEVER_OPENED => OutputKind::Rgb,
+        2 => OutputKind::Yuv,
+        _ => OutputKind::Unknown,
     }
 }
 
@@ -476,11 +487,7 @@ impl<F: DelayItem> Shared<F> {
 
     /// What the last output opened scans out.
     pub fn output(&self) -> OutputKind {
-        match self.out_kind.load(Ordering::Acquire) {
-            1 => OutputKind::Rgb,
-            2 => OutputKind::Yuv,
-            _ => OutputKind::Unknown,
-        }
+        kind_of(self.out_kind.load(Ordering::Acquire))
     }
 
     /// An output opened scanning out `yuv` or not.
@@ -491,31 +498,25 @@ impl<F: DelayItem> Shared<F> {
             OutputKind::Rgb
         };
         self.out_kind.store(k as u8, Ordering::Release);
-        self.never_opened.store(false, Ordering::Release);
     }
 
     /// An output failed to open: with none known yet the input stops waiting (no screen takes
     /// anything, BGRX as before); a known format is kept.
     pub fn output_failed(&self) {
-        if self
-            .out_kind
-            .compare_exchange(
-                OutputKind::Unknown as u8,
-                OutputKind::Rgb as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            self.never_opened.store(true, Ordering::Release);
-        }
+        let _ = self.out_kind.compare_exchange(
+            OutputKind::Unknown as u8,
+            NEVER_OPENED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     /// The output's format for a shared receiver's choice ([`live_yuv`]), and whether it is out
     /// of that choice: no output has opened yet and the last open failed (vstack#67). A format
     /// once opened is kept while the output is down, as for one screen.
     pub fn live_output(&self) -> (OutputKind, bool) {
-        (self.output(), self.never_opened.load(Ordering::Acquire))
+        let v = self.out_kind.load(Ordering::Acquire);
+        (kind_of(v), v == NEVER_OPENED)
     }
 
     /// The output's format once known, waiting up to `timeout` for the first open (or failure).
@@ -961,6 +962,26 @@ pub fn live_yuv(current: bool, outs: impl IntoIterator<Item = (OutputKind, bool)
     all_yuv(kinds)
 }
 
+/// The format a receiver's first connect takes: each screen's output waited for up to `wait`
+/// in turn ([`Shared::wait_output`]), YUV only when every one in the choice takes it
+/// ([`live_yuv`] from BGRX). One RGB screen in the choice settles it: the rest are not waited
+/// for (vstack#67 review: n screens could hold the connect n x `wait`).
+pub fn first_yuv<'a, F: DelayItem + 'a>(
+    screens: impl IntoIterator<Item = &'a Shared<F>>,
+    wait: Duration,
+) -> bool {
+    let mut outs = Vec::new();
+    for s in screens {
+        s.wait_output(wait);
+        let out = s.live_output();
+        if out == (OutputKind::Rgb, false) {
+            return false;
+        }
+        outs.push(out);
+    }
+    live_yuv(false, outs)
+}
+
 /// Whether every screen fed takes packed YUV (vstack#51): only then does the receiver ask the
 /// SDK for UYVY, one format for them all (vstack#67).
 pub fn all_yuv(kinds: impl IntoIterator<Item = OutputKind>) -> bool {
@@ -994,13 +1015,7 @@ pub fn run_feed(
             continue;
         }
         // the first connect waits for the screens' formats, so a start connects once
-        let yuv = live_yuv(
-            false,
-            first.iter().map(|s| {
-                s.shared.wait_output(OUTPUT_WAIT);
-                s.shared.live_output()
-            }),
-        );
+        let yuv = first_yuv(first.iter().map(|s| &*s.shared), OUTPUT_WAIT);
         let options = recv_options(&video, yuv);
         let mut rx = match connect(source.as_deref(), options) {
             Ok(rx) => rx,

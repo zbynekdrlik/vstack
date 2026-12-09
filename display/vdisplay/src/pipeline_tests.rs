@@ -1632,3 +1632,42 @@ fn a_receiver_puts_nothing_into_a_screen_given_to_another() {
     assert!(s.arrivals.take(Duration::ZERO).is_some());
     assert_eq!(s.counters.source().as_deref(), Some("G"));
 }
+
+#[test]
+fn a_first_connect_stops_waiting_at_the_first_rgb_screen() {
+    // vstack#67 review: n screens still opening could hold a receiver's first connect n x wait
+    let wait = Duration::from_millis(300);
+    let (rgb, opening) = (
+        Shared::<ReceivedFrame>::default(),
+        Shared::<ReceivedFrame>::default(),
+    );
+    rgb.output_opened(false);
+    let t = Instant::now();
+    assert!(!first_yuv([&rgb, &opening, &opening], wait));
+    assert!(
+        t.elapsed() < wait,
+        "waited {:?} for screens it did not need",
+        t.elapsed()
+    );
+    let (yuv, failed) = (
+        Shared::<ReceivedFrame>::default(),
+        Shared::<ReceivedFrame>::default(),
+    );
+    yuv.output_opened(true);
+    failed.output_failed();
+    assert!(
+        first_yuv([&yuv, &failed], wait),
+        "a screen that never opened is left out"
+    );
+    assert!(!first_yuv([&yuv, &rgb], wait));
+    assert!(!first_yuv([&failed], wait), "none in the choice: BGRX");
+    let t = Instant::now();
+    assert!(
+        !first_yuv([&opening], Duration::from_millis(50)),
+        "still opening: BGRX"
+    );
+    assert!(
+        t.elapsed() >= Duration::from_millis(50),
+        "it waits for a screen opening"
+    );
+}
