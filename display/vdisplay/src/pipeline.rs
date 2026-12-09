@@ -704,19 +704,36 @@ pub struct Sink<F = Frame> {
     pub counters: Arc<Counters>,
 }
 
-/// Which receiver feeds a screen ([`join`], [`leave`]); 0 = none.
-/// Held while a receiver joins or leaves the screen, so taking it and setting or clearing what
-/// it shows are one step: a screen moved to another receiver is never cleared by the one it
-/// left (vstack#67 review).
+/// Which receiver a screen is given to and which one shows on it now ([`assign`], [`join`],
+/// [`leave`]); 0 = none. The supervisor gives a screen to a receiver ([`assign`]): it alone
+/// knows the assignment, so a screen moved away and back before its receiver looked is still
+/// that receiver's. A receiver hands a picture or sound to a screen, joins it or leaves it only
+/// under this lock, so the check and the step are one: a screen given to another receiver is
+/// never written into nor cleared by the one it left (vstack#67 review). Lock order: this, then
+/// the screen's mailbox, delay line or sound queue.
 #[derive(Default)]
-pub struct Owner(Mutex<u64>);
+pub struct Owner(Mutex<OwnerState>);
+
+#[derive(Default, Clone, Copy)]
+struct OwnerState {
+    /// The receiver the supervisor gave the screen to.
+    assigned: u64,
+    /// The receiver whose source the screen shows (its counters name it).
+    shown: u64,
+}
 
 impl Owner {
-    pub fn get(&self) -> u64 {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    /// The receiver the screen is given to.
+    pub fn assigned(&self) -> u64 {
+        self.lock().assigned
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, u64> {
+    /// The receiver whose source the screen shows now.
+    pub fn shown(&self) -> u64 {
+        self.lock().shown
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, OwnerState> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -769,7 +786,31 @@ impl<F> Fed<F> {
     }
 }
 
-/// A screen this receiver now feeds, from a connected source: its counters name the source.
+/// Under the screen's owner lock: when the screen is given to receiver `id`, show it as `id`'s
+/// (on the first step: what another receiver left goes, the counters name `show`'s source),
+/// then run `step`; `None` when the screen is another's.
+fn feeding<F, R>(id: u64, sink: &Sink<F>, show: &Show<'_>, step: impl FnOnce() -> R) -> Option<R> {
+    let mut owner = sink.owner.lock();
+    if owner.assigned != id {
+        return None;
+    }
+    if owner.shown != id {
+        if owner.shown != 0 {
+            // the receiver it left had not left it yet: its pictures and measurements go
+            reset(sink);
+        }
+        owner.shown = id;
+        sink.counters
+            .set_receive(Some((show.options.color.name(), show.bandwidth)));
+        sink.counters.set_source(Some(show.source.to_string()));
+        // a new source sends its own frame sizes: the floor is built from its own
+        sink.queue.forget_sizes();
+    }
+    Some(step())
+}
+
+/// A screen this receiver feeds, from a connected source: when it is given to `id`, its
+/// counters name the source. A screen given to another receiver is left alone.
 pub fn join<F>(
     id: u64,
     sink: &Sink<F>,
@@ -777,23 +818,28 @@ pub fn join<F>(
     options: RecvOptions,
     bandwidth: VideoBandwidth,
 ) {
-    let mut owner = sink.owner.lock();
-    *owner = id;
-    sink.counters
-        .set_receive(Some((options.color.name(), bandwidth)));
-    sink.counters.set_source(Some(source.to_string()));
-    // a new source sends its own frame sizes: the floor is built from its own
-    sink.queue.forget_sizes();
+    let show = Show {
+        source,
+        options,
+        bandwidth,
+    };
+    feeding(id, sink, &show, || ());
 }
 
-/// A screen this receiver no longer feeds (a lost source, another source picked, the screen
-/// gone): nothing of it stays measured. A screen another receiver took meanwhile is left alone.
+/// A screen this receiver no longer shows (a lost source, another source picked, the screen
+/// gone): nothing of it stays measured. A screen another receiver shows meanwhile is left alone;
+/// the assignment is the supervisor's and stays.
 pub fn leave<F>(id: u64, sink: &Sink<F>) {
     let mut owner = sink.owner.lock();
-    if *owner != id {
+    if owner.shown != id {
         return;
     }
-    *owner = 0;
+    owner.shown = 0;
+    reset(sink);
+}
+
+/// Nothing of the source the screen showed stays (the owner lock is held).
+fn reset<F>(sink: &Sink<F>) {
     let c = &sink.counters;
     c.set_source(None);
     c.set_receive(None);
@@ -832,55 +878,65 @@ pub struct Show<'a> {
 
 /// The supervisor gives `sink` to receiver `id` (vstack#67 review): it alone knows which
 /// receiver feeds which screen.
-pub fn assign<F>(_sink: &Sink<F>, _id: u64) {}
+pub fn assign<F>(sink: &Sink<F>, id: u64) {
+    sink.owner.lock().assigned = id;
+}
 
-/// Hand a picture to the screens of `sinks` receiver `id` feeds (one SDK buffer, no copy).
+/// Hand a picture to the screens of `sinks` given to receiver `id`: one SDK buffer, shared by
+/// an `Arc` when several show it, never a copy, and no allocation for one screen. The check and
+/// the put are one step under each screen's owner lock: a screen given to another receiver
+/// gets nothing (a stale count only means a share that drops).
 pub fn deliver_video<'a, T: 'a>(
     id: u64,
     sinks: impl Iterator<Item = &'a Sink<Frame<T>>> + Clone,
-    _show: &Show<'_>,
+    show: &Show<'_>,
     frame: T,
     at: Instant,
 ) {
-    let to: Vec<&Sink<Frame<T>>> = sinks.filter(|s| s.owner.get() == id).collect();
-    Frame::deal(frame, to.len(), |i, one| {
-        let s = to[i];
-        Counters::add(&s.counters.video_received, 1);
-        s.arrivals.put(one, at, &s.counters);
+    let n = sinks.clone().filter(|s| s.owner.assigned() == id).count();
+    let mut to = sinks.filter(|s| s.owner.assigned() == id);
+    Frame::deal(frame, n, |_, one| {
+        let Some(s) = to.next() else {
+            return;
+        };
+        feeding(id, s, show, || {
+            Counters::add(&s.counters.video_received, 1);
+            s.arrivals.put(one, at, &s.counters);
+        });
     });
 }
 
-/// Hand a sound frame to each screen of `fed` receiver `id` feeds, through its own sound path
-/// (the last one takes the frame itself: one screen copies nothing).
-fn deliver_audio<F>(id: u64, fed: &mut [Fed<F>], _show: &Show<'_>, a: ReceivedAudio, at: Instant) {
-    let to = owned(id, fed.iter().map(|f| &*f.sink));
-    let n = to.len();
+/// Hand a sound frame to each screen of `fed` given to receiver `id`, through its own sound
+/// path, the check and the push one step under its owner lock; the last one takes the frame
+/// itself (one screen copies nothing).
+fn deliver_audio<F>(id: u64, fed: &mut [Fed<F>], show: &Show<'_>, a: ReceivedAudio, at: Instant) {
+    let mut left = fed.iter().filter(|f| f.sink.owner.assigned() == id).count();
     let mut a = Some(a);
-    for (i, &k) in to.iter().enumerate() {
-        let f = &mut fed[k];
-        let Some(one) = (if i + 1 == n { a.take() } else { a.clone() }) else {
+    for f in fed.iter_mut() {
+        if left == 0 {
             break;
-        };
-        f.audio
-            .on_audio(one, at, &f.sink.queue, &f.sink.counters, &f.sink.shared);
+        }
+        let (sink, audio) = (&f.sink, &mut f.audio);
+        let fed_one = feeding(id, sink, show, || {
+            let one = if left == 1 { a.take() } else { a.clone() };
+            if let Some(one) = one {
+                audio.on_audio(one, at, &sink.queue, &sink.counters, &sink.shared);
+            }
+        });
+        if fed_one.is_some() {
+            left -= 1;
+        }
     }
 }
 
-/// The source sends pictures but no sound: the screens receiver `id` feeds wait for nothing.
-fn quiet<F>(_id: u64, fed: &[Fed<F>], _show: &Show<'_>) {
+/// The source sends pictures but no sound: the screens given to receiver `id` wait for
+/// nothing; a screen given to another keeps its wait.
+fn quiet<F>(id: u64, fed: &[Fed<F>], show: &Show<'_>) {
     for f in fed {
-        no_sound(&f.sink.shared, &f.sink.counters);
+        feeding(id, &f.sink, show, || {
+            no_sound(&f.sink.shared, &f.sink.counters)
+        });
     }
-}
-
-/// The screens of `sinks` (their indices) receiver `id` may hand a picture or sound to now.
-pub fn owned<'a, F: 'a>(id: u64, sinks: impl IntoIterator<Item = &'a Sink<F>>) -> Vec<usize> {
-    sinks
-        .into_iter()
-        .enumerate()
-        .filter(|(_, s)| s.owner.get() == id)
-        .map(|(i, _)| i)
-        .collect()
 }
 
 /// The format a running receiver should take (vstack#67 review): `outs` = each fed screen's

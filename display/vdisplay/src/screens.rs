@@ -271,6 +271,11 @@ impl Screens {
                 .iter()
                 .filter_map(|k| st.screens.get(k).map(|(_, s)| s.sink.clone()))
                 .collect();
+            // the supervisor alone knows which receiver feeds which screen (vstack#67 review):
+            // a screen moved away and back before its receiver looked stays that one's
+            for s in &sinks {
+                crate::pipeline::assign(s, fd.id);
+            }
             let mut held = fd.screens.lock().unwrap_or_else(|e| e.into_inner());
             if *held != keys {
                 tracing::info!("screens: {} feeds {}", name(&f), keys.join(", "));

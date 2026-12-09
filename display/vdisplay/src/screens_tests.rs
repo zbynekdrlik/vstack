@@ -371,3 +371,37 @@ fn a_screen_without_sound_keeps_its_device_closed_until_stopped() {
     assert!(eventually(|| t.is_finished()));
     t.join().unwrap();
 }
+
+#[test]
+fn apply_gives_each_screen_to_its_receiver_also_when_moved_away_and_back() {
+    // vstack#67 review: the supervisor alone knows the assignment, so a screen moved away and
+    // back before its receiver looked is still that receiver's.
+    use VideoBandwidth::*;
+    let s = Screens::new(Arc::new(Count::default()));
+    let both = config(&[
+        ("HDMI-A-1", screen(PGM, Full)),
+        ("HDMI-A-2", screen(PGM, Full)),
+    ]);
+    s.apply(&both);
+    let pgm = s.lock().feeders[&feed(PGM, Full)].clone();
+    let (a, b) = (s.screen("HDMI-A-1").unwrap(), s.screen("HDMI-A-2").unwrap());
+    assert_eq!(
+        (a.sink.owner.assigned(), b.sink.owner.assigned()),
+        (pgm.id, pgm.id)
+    );
+    s.apply(&config(&[
+        ("HDMI-A-1", screen(PGM, Full)),
+        ("HDMI-A-2", screen(IK, Full)),
+    ]));
+    let ik = s.lock().feeders[&feed(IK, Full)].clone();
+    assert_eq!(
+        (a.sink.owner.assigned(), b.sink.owner.assigned()),
+        (pgm.id, ik.id)
+    );
+    s.apply(&both);
+    assert_eq!(
+        b.sink.owner.assigned(),
+        pgm.id,
+        "back to the program receiver"
+    );
+}
