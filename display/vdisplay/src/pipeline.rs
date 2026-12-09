@@ -695,8 +695,7 @@ impl<T: VideoFrame> VideoFrame for Frame<T> {
 /// sound queue and counters (vstack#67).
 pub struct Sink<F = Frame> {
     pub key: String,
-    /// The receiver feeding it now ([`run_feed`]'s id, 0 = none): only that one may clear what
-    /// it set, so a screen moved to another source is never darkened by the one it left.
+    /// Which receiver it is given to and which one it shows ([`Owner`]).
     pub owner: Owner,
     pub config: watch::Receiver<ScreenConfig>,
     pub shared: Arc<Shared>,
@@ -789,13 +788,20 @@ impl<F> Fed<F> {
 
 /// Under the screen's owner lock: when the screen is given to receiver `id`, show it as `id`'s
 /// (on the first step: what another receiver left goes, the counters name `show`'s source),
-/// then run `step`; `None` when the screen is another's.
-fn feeding<F, R>(id: u64, sink: &Sink<F>, show: &Show<'_>, step: impl FnOnce() -> R) -> Option<R> {
+/// then run `step`, told whether this was that first step (the caller's own state for the
+/// screen, its sound path, starts over then); `None` when the screen is another's.
+fn feeding<F, R>(
+    id: u64,
+    sink: &Sink<F>,
+    show: &Show<'_>,
+    step: impl FnOnce(bool) -> R,
+) -> Option<R> {
     let mut owner = sink.owner.lock();
     if owner.assigned != id {
         return None;
     }
-    if owner.shown != id {
+    let first = owner.shown != id;
+    if first {
         if owner.shown != 0 {
             // the receiver it left had not left it yet: its pictures and measurements go
             reset(sink);
@@ -807,7 +813,7 @@ fn feeding<F, R>(id: u64, sink: &Sink<F>, show: &Show<'_>, step: impl FnOnce() -
         // a new source sends its own frame sizes: the floor is built from its own
         sink.queue.forget_sizes();
     }
-    Some(step())
+    Some(step(first))
 }
 
 /// A screen this receiver feeds, from a connected source: when it is given to `id`, its
@@ -824,7 +830,7 @@ pub fn join<F>(
         options,
         bandwidth,
     };
-    feeding(id, sink, &show, || ());
+    feeding(id, sink, &show, |_| ());
 }
 
 /// A screen this receiver no longer shows (a lost source, another source picked, the screen
@@ -847,6 +853,8 @@ fn reset<F>(sink: &Sink<F>) {
     // the old source's frames go with it (an SDK buffer holds its receiver open)
     sink.arrivals.clear();
     sink.shared.clear();
+    // and its queued sound: none of it plays before the next source's (the floor's sizes too)
+    sink.queue.clear();
     // Nothing is measured without a source: the status shows no stale offset or reduction,
     // and the picture of the next source waits for nothing until its sound is measured.
     sink.shared.reset_hold(c);
@@ -900,7 +908,7 @@ pub fn deliver_video<'a, T: 'a>(
         let Some(s) = to.next() else {
             return;
         };
-        feeding(id, s, show, || {
+        feeding(id, s, show, |_| {
             Counters::add(&s.counters.video_received, 1);
             s.arrivals.put(one, at, &s.counters);
         });
@@ -911,9 +919,15 @@ pub fn deliver_video<'a, T: 'a>(
 /// path, the check and the push one step under its owner lock; the last one takes the frame
 /// itself (one screen copies nothing).
 fn deliver_audio<F>(id: u64, fed: &mut [Fed<F>], show: &Show<'_>, a: ReceivedAudio, at: Instant) {
+    // The sound path runs under the owner lock: only `assign` (the supervisor, on a PUT) waits
+    // on it, for microseconds, while the gain, the limiter and a queue push run.
     let push = |f: &mut Fed<F>, one: ReceivedAudio| {
-        let (sink, audio) = (&f.sink, &mut f.audio);
-        feeding(id, sink, show, || {
+        let (sink, audio, cfg) = (&f.sink, &mut f.audio, &f.current.audio);
+        feeding(id, sink, show, |first| {
+            if first {
+                // taken back from another receiver: its alignment and limiter state are stale
+                *audio = AudioPath::new(cfg.clone(), at);
+            }
             audio.on_audio(one, at, &sink.queue, &sink.counters, &sink.shared)
         });
     };
@@ -936,7 +950,7 @@ fn deliver_audio<F>(id: u64, fed: &mut [Fed<F>], show: &Show<'_>, a: ReceivedAud
 /// nothing; a screen given to another keeps its wait.
 fn quiet<F>(id: u64, fed: &[Fed<F>], show: &Show<'_>) {
     for f in fed {
-        feeding(id, &f.sink, show, || {
+        feeding(id, &f.sink, show, |_| {
             no_sound(&f.sink.shared, &f.sink.counters)
         });
     }
@@ -948,7 +962,8 @@ fn quiet<F>(id: u64, fed: &[Fed<F>], show: &Show<'_>) {
 /// screen joining never reconnects the ones playing; with no screen in the choice it is kept
 /// too; else YUV only when every screen in the choice takes it.
 pub fn live_yuv(current: bool, outs: impl IntoIterator<Item = (OutputKind, bool)>) -> bool {
-    let mut kinds = Vec::new();
+    // folded, no list: it runs on every capture (vstack#67 review)
+    let (mut any, mut every_yuv) = (false, true);
     for (k, out) in outs {
         if out {
             continue;
@@ -956,16 +971,17 @@ pub fn live_yuv(current: bool, outs: impl IntoIterator<Item = (OutputKind, bool)
         if k == OutputKind::Unknown {
             return current;
         }
-        kinds.push(k);
+        any = true;
+        every_yuv &= k == OutputKind::Yuv;
     }
-    if kinds.is_empty() {
+    if !any {
         return current;
     }
-    all_yuv(kinds)
+    every_yuv
 }
 
-/// The format a receiver's first connect takes: each screen's output waited for up to `wait`
-/// in turn ([`Shared::wait_output`]), YUV only when every one in the choice takes it
+/// The format a receiver's first connect takes: the screens' outputs waited for up to `wait` in
+/// all ([`Shared::wait_output`]), YUV only when every one in the choice takes it
 /// ([`live_yuv`] from BGRX). One RGB screen in the choice settles it: the rest are not waited
 /// for (vstack#67 review: n screens could hold the connect n x `wait`).
 pub fn first_yuv<'a, F: DelayItem + 'a>(
@@ -973,8 +989,10 @@ pub fn first_yuv<'a, F: DelayItem + 'a>(
     wait: Duration,
 ) -> bool {
     let mut outs = Vec::new();
+    // one wait for them all: a screen still opening after it is not waited for again
+    let deadline = Instant::now() + wait;
     for s in screens {
-        s.wait_output(wait);
+        s.wait_output(deadline.saturating_duration_since(Instant::now()));
         let out = s.live_output();
         if out == (OutputKind::Rgb, false) {
             return false;
