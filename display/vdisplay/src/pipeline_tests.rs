@@ -1427,24 +1427,32 @@ fn a_screen_is_cleared_only_by_the_receiver_feeding_it() {
 fn a_screen_moved_to_another_receiver_is_never_left_reset() {
     // vstack#67 review: a PUT moves a screen from receiver 1 to receiver 2, whose thread joins
     // it while receiver 1 is still leaving it. Whatever the order, the screen ends fed by 2 and
-    // its status names 2's source.
+    // its status names 2's source. One leaving thread for every round: a thread per round would
+    // map and unmap a stack each time, which other tests reading /proc/self/maps would see.
+    const ROUNDS: usize = 20_000;
     let opts = recv_options(&VideoSettings::default(), false);
-    for round in 0..20_000 {
-        let s = sink("HDMI-A-1");
-        join(1, &s, "F", opts, VideoBandwidth::Full);
-        let go = Arc::new(std::sync::Barrier::new(2));
-        let (s2, go2) = (s.clone(), go.clone());
-        let leaving = std::thread::spawn(move || {
-            go2.wait();
-            leave(1, &s2);
-        });
+    let screens: Vec<Arc<Sink<ReceivedFrame>>> = (0..ROUNDS).map(|_| sink("HDMI-A-1")).collect();
+    let go = Arc::new(std::sync::Barrier::new(2));
+    let leaving = {
+        let (screens, go) = (screens.clone(), go.clone());
+        std::thread::spawn(move || {
+            for s in &screens {
+                go.wait();
+                leave(1, s);
+                go.wait();
+            }
+        })
+    };
+    for (round, s) in screens.iter().enumerate() {
+        join(1, s, "F", opts, VideoBandwidth::Full);
         go.wait();
-        join(2, &s, "G", opts, VideoBandwidth::Full);
-        leaving.join().unwrap();
+        join(2, s, "G", opts, VideoBandwidth::Full);
+        go.wait();
         assert_eq!(s.owner.get(), 2, "round {round}");
         assert_eq!(s.counters.source().as_deref(), Some("G"), "round {round}");
         assert!(s.counters.receive().is_some(), "round {round}");
     }
+    leaving.join().unwrap();
 }
 
 #[test]
