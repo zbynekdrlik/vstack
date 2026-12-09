@@ -720,12 +720,21 @@ struct OwnerState {
     assigned: u64,
     /// The receiver whose source the screen shows (its counters name it).
     shown: u64,
+    /// How many times a receiver took the screen up (vstack#67 review 4): a receiver's own
+    /// state for the screen (its sound path) is stale when this moved past what it saw, whichever
+    /// step (picture or sound) took the screen up.
+    taken: u64,
 }
 
 impl Owner {
     /// The receiver the screen is given to.
     pub fn assigned(&self) -> u64 {
         self.lock().assigned
+    }
+
+    /// How many times a receiver took the screen up ([`OwnerState::taken`]).
+    fn taken(&self) -> u64 {
+        self.lock().taken
     }
 
     /// The receiver whose source the screen shows now.
@@ -771,17 +780,22 @@ struct Fed<F = Frame> {
     cfg_rx: watch::Receiver<ScreenConfig>,
     audio: AudioPath,
     current: ScreenConfig,
+    /// The screen's [`OwnerState::taken`] when `audio` was built for it.
+    seen: u64,
 }
 
 impl<F> Fed<F> {
     fn new(sink: Arc<Sink<F>>, now: Instant) -> Self {
         let mut cfg_rx = sink.config.clone();
         let current = cfg_rx.borrow_and_update().clone();
+        // a path built now is fresh for the screen as it is taken now
+        let seen = sink.owner.taken();
         Self {
             audio: AudioPath::new(current.audio.clone(), now),
             sink,
             cfg_rx,
             current,
+            seen,
         }
     }
 }
@@ -794,14 +808,14 @@ fn feeding<F, R>(
     id: u64,
     sink: &Sink<F>,
     show: &Show<'_>,
-    step: impl FnOnce(bool) -> R,
+    step: impl FnOnce(u64) -> R,
 ) -> Option<R> {
     let mut owner = sink.owner.lock();
     if owner.assigned != id {
         return None;
     }
-    let first = owner.shown != id;
-    if first {
+    if owner.shown != id {
+        owner.taken += 1;
         if owner.shown != 0 {
             // the receiver it left had not left it yet: its pictures and measurements go
             reset(sink);
@@ -813,7 +827,7 @@ fn feeding<F, R>(
         // a new source sends its own frame sizes: the floor is built from its own
         sink.queue.forget_sizes();
     }
-    Some(step(first))
+    Some(step(owner.taken))
 }
 
 /// A screen this receiver feeds, from a connected source: when it is given to `id`, its
@@ -922,11 +936,13 @@ fn deliver_audio<F>(id: u64, fed: &mut [Fed<F>], show: &Show<'_>, a: ReceivedAud
     // The sound path runs under the owner lock: only `assign` (the supervisor, on a PUT) waits
     // on it, for microseconds, while the gain, the limiter and a queue push run.
     let push = |f: &mut Fed<F>, one: ReceivedAudio| {
-        let (sink, audio, cfg) = (&f.sink, &mut f.audio, &f.current.audio);
-        feeding(id, sink, show, |first| {
-            if first {
-                // taken back from another receiver: its alignment and limiter state are stale
+        let (sink, audio, cfg, seen) = (&f.sink, &mut f.audio, &f.current.audio, &mut f.seen);
+        feeding(id, sink, show, |taken| {
+            if taken != *seen {
+                // taken (back) up since this path was built: its alignment and limiter state
+                // are stale, whether a picture or a sound took it up
                 *audio = AudioPath::new(cfg.clone(), at);
+                *seen = taken;
             }
             audio.on_audio(one, at, &sink.queue, &sink.counters, &sink.shared)
         });
@@ -1000,19 +1016,6 @@ pub fn first_yuv<'a, F: DelayItem + 'a>(
         outs.push(out);
     }
     live_yuv(false, outs)
-}
-
-/// Whether every screen fed takes packed YUV (vstack#51): only then does the receiver ask the
-/// SDK for UYVY, one format for them all (vstack#67).
-pub fn all_yuv(kinds: impl IntoIterator<Item = OutputKind>) -> bool {
-    let mut any = false;
-    for k in kinds {
-        if k != OutputKind::Yuv {
-            return false;
-        }
-        any = true;
-    }
-    any
 }
 
 /// One receiver's thread (vstack#67): connect to `video`'s source and stream, hand each picture

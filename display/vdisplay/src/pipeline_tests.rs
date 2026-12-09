@@ -1322,17 +1322,6 @@ fn one_screen_gets_the_frame_itself_and_several_share_one() {
 }
 
 #[test]
-fn a_receiver_asks_for_yuv_only_when_every_screen_takes_it() {
-    use OutputKind::*;
-    assert!(all_yuv([Yuv]));
-    assert!(all_yuv([Yuv, Yuv, Yuv]));
-    assert!(!all_yuv([Yuv, Rgb]));
-    assert!(!all_yuv([Rgb, Yuv]));
-    assert!(!all_yuv([Yuv, Unknown]));
-    assert!(!all_yuv([]), "no screen: BGRX as before");
-}
-
-#[test]
 fn the_screens_that_leave_and_join_are_found_by_identity() {
     let (a, b, c) = (Arc::new(1), Arc::new(2), Arc::new(3));
     let same = Arc::new(1);
@@ -1783,6 +1772,13 @@ fn a_screen_taken_back_gets_a_fresh_sound_path_when_a_picture_comes_first() {
     fed[0].audio.streak = Some((1, 5));
     deliver_audio(1, &mut fed, &f, sound(48_000, vec![0.0; 96]), now);
     assert_eq!(fed[0].audio.streak, Some((1, 5)), "its own screen: kept");
+    // a path built after the take-ups is fresh for the screen as it is now
+    let mut late = vec![Fed::new(s.clone(), now)];
+    late[0].current.audio = fed[0].current.audio.clone();
+    late[0].audio = AudioPath::new(late[0].current.audio.clone(), now);
+    late[0].audio.streak = Some((1, 5));
+    deliver_audio(1, &mut late, &f, sound(48_000, vec![0.0; 96]), now);
+    assert_eq!(late[0].audio.streak, Some((1, 5)), "built after: kept");
 }
 
 #[test]

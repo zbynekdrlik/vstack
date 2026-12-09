@@ -337,9 +337,12 @@ impl Queue {
         }
     }
 
-    /// Empty the queue for a new stream; the floor's sizes start over with it.
+    /// Empty the queue for a new stream; the floor's sizes start over with it, and a short fill
+    /// counts as an underrun only once the device has played again (vstack#67 review 4: a
+    /// screen moved to another source waits for its first sound, no underrun).
     pub fn clear(&self) {
         self.lock().clear();
+        self.playing.store(false, Ordering::Relaxed);
         self.forget_sizes();
     }
 }
