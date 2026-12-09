@@ -568,3 +568,95 @@ fn the_copy_time_is_kept_on_the_drawn_buffer() {
     let d = quiet().draw(&out, &pool, f, Duration::ZERO, &c).unwrap();
     assert!(d.draw < Duration::from_secs(1));
 }
+
+/// What `f` logs (every level), as text.
+pub(crate) fn logged(f: impl FnOnce()) -> String {
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = Buf::default();
+    let out = buf.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || out.clone())
+        .finish();
+    tracing::subscriber::with_default(sub, f);
+    let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    text
+}
+
+#[test]
+fn the_drawer_says_each_problem_once() {
+    // a buffer that cannot be made: warned once with the error, then quiet
+    let out = FakeCanvas::new(OutFormat::Uyvy);
+    out.grow.set(Err(()));
+    let pool = Pool::new(2, 4);
+    let c = Counters::default();
+    let mut drawer = quiet();
+    let (f, _) = lent(FOURCC_UYVY, vec![1; 16]);
+    let _kept = drawer.draw(&out, &pool, f, Duration::ZERO, &c).unwrap();
+    let text = logged(|| {
+        for _ in 0..3 {
+            let (f, _) = lent(FOURCC_UYVY, vec![1; 16]);
+            assert!(drawer.draw(&out, &pool, f, Duration::ZERO, &c).is_none());
+        }
+    });
+    assert_eq!(
+        text.matches("a buffer beyond 2: no memory").count(),
+        1,
+        "{text}"
+    );
+
+    // a buffer made at another index: named by it
+    let mut out = FakeCanvas::new(OutFormat::Uyvy);
+    out.skew = 5;
+    let pool = Pool::new(2, 4);
+    let mut drawer = quiet();
+    let (f, _) = lent(FOURCC_UYVY, vec![1; 16]);
+    let _kept = drawer.draw(&out, &pool, f, Duration::ZERO, &c).unwrap();
+    let text = logged(|| {
+        let (f, _) = lent(FOURCC_UYVY, vec![1; 16]);
+        assert!(drawer.draw(&out, &pool, f, Duration::ZERO, &c).is_none());
+    });
+    assert!(text.contains("a buffer beyond 2: index 7"), "{text}");
+
+    // an undrawable FourCC, and an alpha frame converted: each said once
+    let out = FakeCanvas::new(OutFormat::Xrgb8888);
+    let pool = Pool::new(2, 4);
+    let mut drawer = quiet();
+    let text = logged(|| {
+        for _ in 0..2 {
+            let (f, _) = lent(FOURCC_UYVY, vec![1; 16]);
+            drawer.draw(&out, &pool, f, Duration::ZERO, &c);
+        }
+    });
+    assert_eq!(
+        text.matches("cannot be drawn on a XRGB8888 output").count(),
+        1,
+        "{text}"
+    );
+    let out = FakeCanvas::new(OutFormat::Uyvy);
+    let pool = Pool::new(2, 6);
+    let mut drawer = quiet();
+    let text = logged(|| {
+        let mut kept = Vec::new();
+        for _ in 0..2 {
+            let (f, _) = lent(crate::draw::FOURCC_BGRA, vec![1; 16]);
+            kept.push(drawer.draw(&out, &pool, f, Duration::ZERO, &c));
+        }
+    });
+    assert_eq!(
+        text.matches("(alpha) are converted to UYVY").count(),
+        1,
+        "{text}"
+    );
+}

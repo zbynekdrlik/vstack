@@ -992,9 +992,6 @@ impl crate::present::Screen for FakeScreen {
     fn label(&self) -> &str {
         "fake HDMI-A-1 1920x1080@60"
     }
-    fn buffer_bytes(&self) -> usize {
-        100
-    }
     fn flip_to(&self, idx: usize) -> anyhow::Result<()> {
         if self.fail_idx == Some(idx) {
             anyhow::bail!("page flip not completed");
@@ -1047,6 +1044,7 @@ fn run_flip(
     let mut console = crate::console::Console::default();
     let failed = flip_frames(
         screen,
+        100,
         pool,
         want,
         &rx,
@@ -1106,15 +1104,24 @@ fn a_failed_flip_counts_a_drop_and_asks_for_a_reopen() {
     let shared = Shared::default();
     let c = Counters::default();
     offer_drawn(&shared, &pool, &[1], &c);
-    let failed = run_flip(
-        &screen,
-        &pool,
-        &Config::default(),
-        Config::default(),
-        &shared,
-        &c,
-    );
+    let mut failed = false;
+    let text = crate::present::tests_logged(|| {
+        failed = run_flip(
+            &screen,
+            &pool,
+            &Config::default(),
+            Config::default(),
+            &shared,
+            &c,
+        );
+    });
     assert!(failed);
+    assert!(
+        text.contains(
+            "video: fake HDMI-A-1 1920x1080@60: page flip not completed; reopening in 2s"
+        ),
+        "{text}"
+    );
     assert_eq!(c.totals().video_dropped, 1);
     assert_eq!(c.totals().video_presented, 0);
     assert!(screen.flips.lock().unwrap().is_empty());

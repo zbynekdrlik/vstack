@@ -321,8 +321,6 @@ pub trait Canvas {
 pub trait Screen {
     /// What the log names it by.
     fn label(&self) -> &str;
-    /// One buffer's size.
-    fn buffer_bytes(&self) -> usize;
     /// Flip buffer `idx` in on the next vblank and wait for it (presented).
     fn flip_to(&self, idx: usize) -> anyhow::Result<()>;
 }
@@ -436,3 +434,7 @@ impl Drawer {
 #[cfg(test)]
 #[path = "present_tests.rs"]
 mod tests;
+
+/// The log capture `present`'s tests use, for the pipeline's tests too.
+#[cfg(test)]
+pub(crate) use tests::logged as tests_logged;

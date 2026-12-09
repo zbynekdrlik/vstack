@@ -829,6 +829,7 @@ pub fn run_video(
             }
             let failed = flip_frames(
                 &out,
+                out.buffer_bytes(),
                 &pool,
                 &want,
                 &config,
@@ -858,6 +859,7 @@ pub fn run_video(
 #[allow(clippy::too_many_arguments)]
 pub fn flip_frames(
     out: &impl Screen,
+    buffer_bytes: usize,
     pool: &Arc<Pool>,
     want: &Config,
     config: &watch::Receiver<Config>,
@@ -868,7 +870,7 @@ pub fn flip_frames(
 ) -> bool {
     let mut last_console = Instant::now();
     // the open scans buffer 0 out (cleared): it is free once another is on screen
-    let mut on_screen = Some(Drawn::on_screen(out.buffer_bytes(), pool));
+    let mut on_screen = Some(Drawn::on_screen(buffer_bytes, pool));
     while running.load(Ordering::Relaxed) && !want.reconfigures_picture(&config.borrow()) {
         if last_console.elapsed() >= CONSOLE_CHECK {
             // getty's restart (a logout on tty1) puts its VT back in text mode meanwhile

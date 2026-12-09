@@ -15,16 +15,16 @@ exclude_re = [
   # NDI source). Each function's decisions live in pure, tested code (pick_connector, pick_mode,
   # draw, draw_frame, draw_frame_rows, present::Drawer, choose_format, format_attempts, cea_timing, Mapping, Queue, buffer_frames, AudioPath, plan, silent, Shared, config::load, sources_from, card_nodes); what is left
   # opens the device, loops and retries.
-  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: .* in KmsOutput::(open|open_card|draw_rows|flip_to|wait_flip|make_buffers|add_buffer|free_buffers|fb|buffer_bytes|set_yuv_properties)$',
+  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: .* in KmsOutput::(open|open_card|wait_flip|make_buffers|free_buffers|fb|set_yuv_properties)$',
   # The primary plane's formats and the ADDFB2 view of a dumb buffer (vstack#51): ioctls on a
   # DRM card; the format decision on them is draw::choose_format / format_attempts, tested.
   '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: (replace (primary_plane|<impl [a-z:]*PlanarBuffer for Packed<[^>]*>>::[a-z]+) -> .*|.* in primary_plane)$',
   '^display/vdisplay/src/audio\.rs:[0-9]+:[0-9]+: .* in (run_output|open_stream)$',
   '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: .* in (run_input|run_video)$',
   # vstack#51 draw on arrival: KmsOutput as the drawer's Canvas and the flip thread's Screen,
-  # delegations to the excluded methods above (Drawer, draw_frames and flip_frames are tested on
-  # a fake canvas and screen).
-  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: replace <impl (Canvas|Screen) for KmsOutput>::[a-z_]+ -> .*$',
+  # its buffer, draw and flip ioctls (Drawer, draw_frames and flip_frames are tested on a fake
+  # canvas and screen).
+  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: (replace <impl (Canvas|Screen) for KmsOutput>::[a-z_]+ -> .*|.* in <impl (Canvas|Screen) for KmsOutput>::[a-z_]+)$',
   # The console's ioctls (KDGETMODE / VT_GETSTATE / KDSETMODE on /dev/tty0): its decisions are
   # console::plan and Console::report, tested; this account cannot open a VT.
   # The SDK's lent frame as a picture (vstack#51), device-bound, not equivalent: a HeldVideo
@@ -45,7 +45,7 @@ exclude_re = [
   '^display/vdisplay/src/api\.rs:[0-9]+:[0-9]+: replace page_file -> .*$',
   # The same functions' whole-body replacements, plus the KMS teardown and the strih.lan lookup
   # (a DNS read on the box's network).
-  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: replace (KmsOutput::(draw_rows|flip_to|wait_flip|make_buffers|add_buffer|fb|format|buffer_count|buffer_bytes|height) -> .*|(<impl Drop for KmsOutput>::drop|KmsOutput::(free_buffers|set_yuv_properties)) with \(\))$',
+  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: replace (KmsOutput::(wait_flip|make_buffers|fb|format|buffer_count) -> .*|(<impl Drop for KmsOutput>::drop|KmsOutput::(free_buffers|set_yuv_properties)) with \(\))$',
   '^display/vdisplay/src/audio\.rs:[0-9]+:[0-9]+: replace run_output with \(\)$',
   '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: replace ((run_input|run_video) with \(\)|strih_ip -> .*)$',
   '^display/vdisplay/src/main\.rs:[0-9]+:[0-9]+: replace main -> .*$',

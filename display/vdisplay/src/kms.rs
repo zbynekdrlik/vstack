@@ -538,51 +538,6 @@ impl KmsOutput {
         Ok(())
     }
 
-    /// One more dumb buffer in the output's format, mapped once for its life and cleared (black:
-    /// Y 16, U/V 128 for YUV), with its framebuffer; its index. vstack#51: the picture's wait for
-    /// the sound holds drawn buffers, so the drawer adds one when none is free (up to its pool's
-    /// bound).
-    pub fn add_buffer(&self) -> Result<usize> {
-        let (w, h) = (self.width as u32, self.height as u32);
-        let format = self.format;
-        let db = self
-            .card
-            .create_dumb_buffer((w, h), format.fourcc(), format.bpp())
-            .context("creating a dumb buffer")?;
-        // DRM_IOCTL_MODE_MAP_DUMB gives the offset to mmap; the kernel sized the buffer at
-        // least pitch x height (its pitch, our height).
-        let len = db.pitch() as usize * self.height;
-        let made = drm_ffi::mode::dumbbuffer::map(self.card.as_fd(), db.handle().into(), 0, 0)
-            .and_then(|m| unsafe { Mapping::new(self.card.as_fd(), m.offset, len) })
-            .map(|mut map| {
-                clear(map.bytes(), format);
-                map
-            })
-            .context("mapping a dumb buffer")
-            .and_then(|map| {
-                // ADDFB2 with the buffer's own FourCC (legacy ADDFB knows RGB depths only)
-                self.card
-                    .add_planar_framebuffer(&Packed(&db), FbCmd2Flags::empty())
-                    .map(|fb| (fb, map))
-                    .context("adding a framebuffer")
-            });
-        match made {
-            Ok((fb, map)) => {
-                let mut buffers = self.buffers.write().unwrap_or_else(|e| e.into_inner());
-                buffers.push(OutBuffer {
-                    db,
-                    fb,
-                    map: Mutex::new(map),
-                });
-                Ok(buffers.len() - 1)
-            }
-            Err(e) => {
-                let _ = self.card.destroy_dumb_buffer(db);
-                Err(e)
-            }
-        }
-    }
-
     fn free_buffers(&mut self) {
         let buffers = self.buffers.get_mut().unwrap_or_else(|e| e.into_inner());
         for b in buffers.drain(..) {
@@ -651,59 +606,6 @@ impl KmsOutput {
         self.buffers.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    /// One buffer's size (pitch x height).
-    pub fn buffer_bytes(&self) -> usize {
-        self.buffers
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .first()
-            .map_or(0, |b| b.db.pitch() as usize * self.height)
-    }
-
-    /// The output's height in rows.
-    pub fn height(&self) -> usize {
-        self.height
-    }
-
-    /// Draw the output rows `rows` of a frame in `fourcc` into buffer `idx` (mapped since it was
-    /// made); `false` = the picture was unreadable (or no such buffer). Only the drawer draws, and
-    /// only into a buffer nothing scans out.
-    pub fn draw_rows(
-        &self,
-        idx: usize,
-        fourcc: u32,
-        pic: Picture<'_>,
-        rows: Range<usize>,
-        maps: &mut ColumnMaps,
-    ) -> bool {
-        let buffers = self.buffers.read().unwrap_or_else(|e| e.into_inner());
-        let Some(b) = buffers.get(idx) else {
-            return false;
-        };
-        let pitch = b.db.pitch() as usize;
-        let mut map = b.map.lock().unwrap_or_else(|e| e.into_inner());
-        draw_frame_rows(
-            fourcc,
-            pic,
-            self.format,
-            map.bytes(),
-            self.width,
-            self.height,
-            pitch,
-            maps,
-            rows,
-        )
-    }
-
-    /// Flip buffer `idx` in on the next vblank and wait for the flip (presented).
-    pub fn flip_to(&self, idx: usize) -> Result<()> {
-        let fb = self.fb(idx)?;
-        self.card
-            .page_flip(self.crtc, fb, PageFlipFlags::EVENT, None)
-            .context("queueing a page flip")?;
-        self.wait_flip()
-    }
-
     fn wait_flip(&self) -> Result<()> {
         let deadline = std::time::Instant::now() + FLIP_TIMEOUT;
         loop {
@@ -744,17 +646,71 @@ impl KmsOutput {
 
 impl Canvas for KmsOutput {
     fn format(&self) -> OutFormat {
-        KmsOutput::format(self)
+        self.format
     }
+
+    /// The output's height in rows.
     fn height(&self) -> usize {
-        KmsOutput::height(self)
+        self.height
     }
+
+    /// One buffer's size (pitch x height).
     fn buffer_bytes(&self) -> usize {
-        KmsOutput::buffer_bytes(self)
+        self.buffers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .first()
+            .map_or(0, |b| b.db.pitch() as usize * self.height)
     }
+
+    /// One more dumb buffer in the output's format, mapped once for its life and cleared (black:
+    /// Y 16, U/V 128 for YUV), with its framebuffer; its index. vstack#51: the picture's wait for
+    /// the sound holds drawn buffers, so the drawer adds one when none is free (up to its pool's
+    /// bound).
     fn add_buffer(&self) -> Result<usize> {
-        KmsOutput::add_buffer(self)
+        let (w, h) = (self.width as u32, self.height as u32);
+        let format = self.format;
+        let db = self
+            .card
+            .create_dumb_buffer((w, h), format.fourcc(), format.bpp())
+            .context("creating a dumb buffer")?;
+        // DRM_IOCTL_MODE_MAP_DUMB gives the offset to mmap; the kernel sized the buffer at
+        // least pitch x height (its pitch, our height).
+        let len = db.pitch() as usize * self.height;
+        let made = drm_ffi::mode::dumbbuffer::map(self.card.as_fd(), db.handle().into(), 0, 0)
+            .and_then(|m| unsafe { Mapping::new(self.card.as_fd(), m.offset, len) })
+            .map(|mut map| {
+                clear(map.bytes(), format);
+                map
+            })
+            .context("mapping a dumb buffer")
+            .and_then(|map| {
+                // ADDFB2 with the buffer's own FourCC (legacy ADDFB knows RGB depths only)
+                self.card
+                    .add_planar_framebuffer(&Packed(&db), FbCmd2Flags::empty())
+                    .map(|fb| (fb, map))
+                    .context("adding a framebuffer")
+            });
+        match made {
+            Ok((fb, map)) => {
+                let mut buffers = self.buffers.write().unwrap_or_else(|e| e.into_inner());
+                buffers.push(OutBuffer {
+                    db,
+                    fb,
+                    map: Mutex::new(map),
+                });
+                Ok(buffers.len() - 1)
+            }
+            Err(e) => {
+                let _ = self.card.destroy_dumb_buffer(db);
+                Err(e)
+            }
+        }
     }
+
+    /// Draw the output rows `rows` of a frame in `fourcc` into buffer `idx` (mapped since it was
+    /// made); `false` = the picture was unreadable (or no such buffer). Only the drawer draws, and
+    /// only into a buffer nothing scans out.
     fn draw_rows(
         &self,
         idx: usize,
@@ -763,7 +719,23 @@ impl Canvas for KmsOutput {
         rows: Range<usize>,
         maps: &mut ColumnMaps,
     ) -> bool {
-        KmsOutput::draw_rows(self, idx, fourcc, pic, rows, maps)
+        let buffers = self.buffers.read().unwrap_or_else(|e| e.into_inner());
+        let Some(b) = buffers.get(idx) else {
+            return false;
+        };
+        let pitch = b.db.pitch() as usize;
+        let mut map = b.map.lock().unwrap_or_else(|e| e.into_inner());
+        draw_frame_rows(
+            fourcc,
+            pic,
+            self.format,
+            map.bytes(),
+            self.width,
+            self.height,
+            pitch,
+            maps,
+            rows,
+        )
     }
 }
 
@@ -771,11 +743,14 @@ impl Screen for KmsOutput {
     fn label(&self) -> &str {
         &self.label
     }
-    fn buffer_bytes(&self) -> usize {
-        KmsOutput::buffer_bytes(self)
-    }
+
+    /// Flip buffer `idx` in on the next vblank and wait for the flip (presented).
     fn flip_to(&self, idx: usize) -> Result<()> {
-        KmsOutput::flip_to(self, idx)
+        let fb = self.fb(idx)?;
+        self.card
+            .page_flip(self.crtc, fb, PageFlipFlags::EVENT, None)
+            .context("queueing a page flip")?;
+        self.wait_flip()
     }
 }
 
