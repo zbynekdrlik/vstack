@@ -749,15 +749,15 @@ impl Sinks {
 
 /// What a receiver keeps per screen it feeds: its sound path (gain, limiter, alignment) and the
 /// sound config it was built from.
-struct Fed {
-    sink: Arc<Sink>,
+struct Fed<F = Frame> {
+    sink: Arc<Sink<F>>,
     cfg_rx: watch::Receiver<ScreenConfig>,
     audio: AudioPath,
     current: ScreenConfig,
 }
 
-impl Fed {
-    fn new(sink: Arc<Sink>, now: Instant) -> Self {
+impl<F> Fed<F> {
+    fn new(sink: Arc<Sink<F>>, now: Instant) -> Self {
         let mut cfg_rx = sink.config.clone();
         let current = cfg_rx.borrow_and_update().clone();
         Self {
@@ -820,6 +820,57 @@ pub fn changes<T>(fed: &[Arc<T>], now: &[Arc<T>]) -> (Vec<usize>, Vec<Arc<T>>) {
         .cloned()
         .collect();
     (left, joined)
+}
+
+/// What a receiver shows on a screen it feeds: the source connected and how it is received.
+#[derive(Debug, Clone, Copy)]
+pub struct Show<'a> {
+    pub source: &'a str,
+    pub options: RecvOptions,
+    pub bandwidth: VideoBandwidth,
+}
+
+/// The supervisor gives `sink` to receiver `id` (vstack#67 review): it alone knows which
+/// receiver feeds which screen.
+pub fn assign<F>(_sink: &Sink<F>, _id: u64) {}
+
+/// Hand a picture to the screens of `sinks` receiver `id` feeds (one SDK buffer, no copy).
+pub fn deliver_video<'a, T: 'a>(
+    id: u64,
+    sinks: impl Iterator<Item = &'a Sink<Frame<T>>> + Clone,
+    _show: &Show<'_>,
+    frame: T,
+    at: Instant,
+) {
+    let to: Vec<&Sink<Frame<T>>> = sinks.filter(|s| s.owner.get() == id).collect();
+    Frame::deal(frame, to.len(), |i, one| {
+        let s = to[i];
+        Counters::add(&s.counters.video_received, 1);
+        s.arrivals.put(one, at, &s.counters);
+    });
+}
+
+/// Hand a sound frame to each screen of `fed` receiver `id` feeds, through its own sound path
+/// (the last one takes the frame itself: one screen copies nothing).
+fn deliver_audio<F>(id: u64, fed: &mut [Fed<F>], _show: &Show<'_>, a: ReceivedAudio, at: Instant) {
+    let to = owned(id, fed.iter().map(|f| &*f.sink));
+    let n = to.len();
+    let mut a = Some(a);
+    for (i, &k) in to.iter().enumerate() {
+        let f = &mut fed[k];
+        let Some(one) = (if i + 1 == n { a.take() } else { a.clone() }) else {
+            break;
+        };
+        f.audio
+            .on_audio(one, at, &f.sink.queue, &f.sink.counters, &f.sink.shared);
+    }
+}
+
+/// The source sends pictures but no sound: the screens receiver `id` feeds wait for nothing.
+fn quiet<F>(_id: u64, fed: &[Fed<F>], _show: &Show<'_>) {
+    for f in fed {
+        no_sound(&f.sink.shared, &f.sink.counters);
+    }
 }
 
 /// The screens of `sinks` (their indices) receiver `id` may hand a picture or sound to now.
@@ -915,6 +966,11 @@ pub fn run_feed(
             video.bandwidth.name()
         );
         *connected_to.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.clone());
+        let show = Show {
+            source: &name,
+            options,
+            bandwidth: video.bandwidth,
+        };
         let connected = Instant::now();
         let (mut generation, list) = sinks.get();
         let mut fed: Vec<Fed> = list
@@ -971,9 +1027,7 @@ pub fn run_feed(
             }
             if silent(last_audio, Instant::now()) {
                 // pictures but no sound: nothing for the picture to wait for
-                for f in &fed {
-                    no_sound(&f.sink.shared, &f.sink.counters);
-                }
+                quiet(id, &fed, &show);
             }
             if silent(last_frame, Instant::now()) {
                 tracing::warn!("input: {name} silent for {SOURCE_SILENT:?}, reconnecting");
@@ -996,35 +1050,14 @@ pub fn run_feed(
                 Some(Held::Video(frame)) => {
                     last_frame = Instant::now();
                     // one buffer for every screen (vstack#67): each drawer gives its share
-                    // back at once, the SDK gets it after the last
-                    // only to the screens this receiver still feeds (a moved one is another's)
-                    let to = owned(id, fed.iter().map(|f| &*f.sink));
-                    Frame::deal(frame, to.len(), |i, one| {
-                        let s = &fed[to[i]].sink;
-                        Counters::add(&s.counters.video_received, 1);
-                        s.arrivals.put(one, last_frame, &s.counters);
-                    });
+                    // back at once, the SDK gets it after the last; only to the screens this
+                    // receiver still feeds (a moved one is another's)
+                    deliver_video(id, fed.iter().map(|f| &*f.sink), &show, frame, last_frame);
                 }
                 Some(Held::Audio(a)) => {
                     last_frame = Instant::now();
                     last_audio = last_frame;
-                    // the last screen takes the frame itself: one screen copies nothing
-                    let to = owned(id, fed.iter().map(|f| &*f.sink));
-                    let n = to.len();
-                    let mut a = Some(a);
-                    for (i, &at) in to.iter().enumerate() {
-                        let f = &mut fed[at];
-                        let Some(one) = (if i + 1 == n { a.take() } else { a.clone() }) else {
-                            break;
-                        };
-                        f.audio.on_audio(
-                            one,
-                            last_frame,
-                            &f.sink.queue,
-                            &f.sink.counters,
-                            &f.sink.shared,
-                        );
-                    }
+                    deliver_audio(id, &mut fed, &show, a, last_frame);
                 }
                 None => {}
             }

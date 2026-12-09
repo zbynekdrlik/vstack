@@ -1517,3 +1517,108 @@ fn only_an_output_that_never_opened_is_out_of_a_shared_receivers_choice() {
     s.output_failed();
     assert_eq!(s.live_output(), (OutputKind::Yuv, false));
 }
+
+fn fed_sink(key: &str) -> Arc<Sink<Frame<ReceivedFrame>>> {
+    let (_tx, rx) = watch::channel(ScreenConfig::default());
+    Arc::new(Sink {
+        key: key.into(),
+        owner: Owner::default(),
+        config: rx,
+        shared: Arc::new(Shared::default()),
+        arrivals: Arc::new(Mailbox::default()),
+        queue: Arc::default(),
+        counters: Arc::new(Counters::default()),
+    })
+}
+
+#[test]
+fn a_screen_moved_away_and_back_before_its_receiver_looks_is_still_fed() {
+    // vstack#67 review: two quick PUTs move screen S from receiver 1 (F) to 2 (G) and back.
+    // F looks at its list only after both, so it still lists S and never joins it again; G
+    // joins and leaves it meanwhile, in either order against the second PUT. S must stay F's.
+    let opts = recv_options(&VideoSettings::default(), false);
+    let f = Show {
+        source: "F",
+        options: opts,
+        bandwidth: VideoBandwidth::Full,
+    };
+    for g_joins_before_the_move_back in [false, true] {
+        let s = fed_sink("HDMI-A-1");
+        assign(&s, 1);
+        join(1, &s, "F", opts, VideoBandwidth::Full);
+        assign(&s, 2);
+        if g_joins_before_the_move_back {
+            join(2, &s, "G", opts, VideoBandwidth::Full);
+            assign(&s, 1);
+        } else {
+            assign(&s, 1);
+            join(2, &s, "G", opts, VideoBandwidth::Full);
+        }
+        leave(2, &s);
+        deliver_video(1, [&*s].into_iter(), &f, frame(1), Instant::now());
+        let case = format!("G joined first: {g_joins_before_the_move_back}");
+        assert!(
+            s.arrivals.take(Duration::ZERO).is_some(),
+            "{case}: still fed"
+        );
+        assert_eq!(s.counters.source().as_deref(), Some("F"), "{case}");
+        assert!(s.counters.receive().is_some(), "{case}");
+    }
+}
+
+#[test]
+fn a_receiver_puts_nothing_into_a_screen_given_to_another() {
+    // vstack#67 review: between the PUT that moves S to receiver 2 and the moment receiver 1
+    // sees it, receiver 1 must not put a picture or sound into S, nor drop its picture's wait.
+    let opts = recv_options(&VideoSettings::default(), false);
+    let (f, g) = (
+        Show {
+            source: "F",
+            options: opts,
+            bandwidth: VideoBandwidth::Full,
+        },
+        Show {
+            source: "G",
+            options: opts,
+            bandwidth: VideoBandwidth::Full,
+        },
+    );
+    let (s, kept) = (fed_sink("HDMI-A-1"), fed_sink("HDMI-A-2"));
+    for x in [&s, &kept] {
+        assign(x, 1);
+        join(1, x, "F", opts, VideoBandwidth::Full);
+    }
+    assign(&s, 2);
+    let now = Instant::now();
+    deliver_video(1, [&*s, &*kept].into_iter(), &f, frame(1), now);
+    assert!(
+        s.arrivals.take(Duration::ZERO).is_none(),
+        "no picture into S"
+    );
+    assert_eq!(s.counters.video_received.load(Ordering::Relaxed), 0);
+    assert!(
+        kept.arrivals.take(Duration::ZERO).is_some(),
+        "its own screen is fed"
+    );
+    let mut fed = vec![Fed::new(s.clone(), now), Fed::new(kept.clone(), now)];
+    deliver_audio(1, &mut fed, &f, sound(48_000, vec![0.0; 96]), now);
+    assert_eq!(
+        s.counters.audio_frames.load(Ordering::Relaxed),
+        0,
+        "no sound into S"
+    );
+    assert_eq!(kept.counters.audio_frames.load(Ordering::Relaxed), 1);
+    s.shared.hold_target_us.store(40_000, Ordering::Relaxed);
+    kept.shared.hold_target_us.store(40_000, Ordering::Relaxed);
+    quiet(1, &fed, &f);
+    assert_eq!(
+        s.shared.hold_target_us.load(Ordering::Relaxed),
+        40_000,
+        "S's wait is G's"
+    );
+    assert_eq!(kept.shared.hold_target_us.load(Ordering::Relaxed), 0);
+    // the receiver S was given to feeds it
+    deliver_video(2, [&*s].into_iter(), &g, frame(2), now);
+    assert!(s.arrivals.take(Duration::ZERO).is_some());
+    assert_eq!(s.counters.source().as_deref(), Some("G"));
+}
