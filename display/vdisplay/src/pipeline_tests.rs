@@ -1390,15 +1390,20 @@ fn the_sinks_move_their_generation_on_each_change() {
 }
 
 #[test]
-fn a_screen_is_cleared_only_by_the_receiver_feeding_it() {
+fn a_screen_is_cleared_only_by_the_receiver_showing_it() {
     let s = sink("HDMI-A-1");
     let opts = recv_options(&VideoSettings::default(), true);
+    // given to receiver 7 by the supervisor, shown by it once it joins
+    join(7, &s, "STRIH-SNV (program)", opts, VideoBandwidth::Preview);
+    assert_eq!(s.counters.source(), None, "not given to 7 yet");
+    assign(&s, 7);
     join(7, &s, "STRIH-SNV (program)", opts, VideoBandwidth::Preview);
     assert_eq!(s.counters.source().as_deref(), Some("STRIH-SNV (program)"));
     assert_eq!(
         s.counters.receive(),
         Some(("UYVY_BGRA", VideoBandwidth::Preview))
     );
+    assert_eq!((s.owner.assigned(), s.owner.shown()), (7, 7));
     s.counters.av_offset_us.store(-1500, Ordering::Relaxed);
     s.counters.sound_delay_us.store(90_000, Ordering::Relaxed);
     s.counters
@@ -1406,13 +1411,29 @@ fn a_screen_is_cleared_only_by_the_receiver_feeding_it() {
         .store(-3000, Ordering::Relaxed);
     s.shared.hold_us.store(40_000, Ordering::Relaxed);
     s.arrivals.put(frame(1), Instant::now(), &s.counters);
-    // the screen moved to another receiver: the old one leaves it alone
+    // the screen moved to receiver 8: it shows its own source, and nothing of 7's stays
+    assign(&s, 8);
     join(8, &s, "STRIH-SNV (interkom)", opts, VideoBandwidth::Full);
+    assert_eq!(s.counters.source().as_deref(), Some("STRIH-SNV (interkom)"));
+    assert_eq!(s.counters.av_offset_us.load(Ordering::Relaxed), 0);
+    assert_eq!(s.shared.hold_us.load(Ordering::Relaxed), 0);
+    assert!(
+        s.arrivals.take(Duration::ZERO).is_none(),
+        "7's picture went"
+    );
+    // 7 leaving later leaves 8's screen alone
+    s.arrivals.put(frame(2), Instant::now(), &s.counters);
+    s.counters.av_offset_us.store(-900, Ordering::Relaxed);
     leave(7, &s);
     assert_eq!(s.counters.source().as_deref(), Some("STRIH-SNV (interkom)"));
-    assert_eq!(s.counters.av_offset_us.load(Ordering::Relaxed), -1500);
+    assert_eq!(s.counters.av_offset_us.load(Ordering::Relaxed), -900);
     assert!(s.arrivals.take(Duration::ZERO).is_some());
-    s.arrivals.put(frame(2), Instant::now(), &s.counters);
+    s.arrivals.put(frame(3), Instant::now(), &s.counters);
+    s.counters.sound_delay_us.store(90_000, Ordering::Relaxed);
+    s.counters
+        .limiter_reduction_mdb
+        .store(-3000, Ordering::Relaxed);
+    s.shared.hold_us.store(40_000, Ordering::Relaxed);
     leave(8, &s);
     assert_eq!((s.counters.source(), s.counters.receive()), (None, None));
     assert_eq!(s.counters.av_offset_us.load(Ordering::Relaxed), 0);
@@ -1420,14 +1441,17 @@ fn a_screen_is_cleared_only_by_the_receiver_feeding_it() {
     assert_eq!(s.counters.limiter_reduction_mdb.load(Ordering::Relaxed), 0);
     assert_eq!(s.shared.hold_us.load(Ordering::Relaxed), 0);
     assert!(s.arrivals.take(Duration::ZERO).is_none(), "its frames go");
-    assert_eq!(s.owner.get(), 0);
+    // still 8's: after a reconnect 8 shows it again
+    assert_eq!((s.owner.assigned(), s.owner.shown()), (8, 0));
+    join(8, &s, "STRIH-SNV (interkom)", opts, VideoBandwidth::Full);
+    assert_eq!(s.owner.shown(), 8);
 }
 
 #[test]
 fn a_screen_moved_to_another_receiver_is_never_left_reset() {
-    // vstack#67 review: a PUT moves a screen from receiver 1 to receiver 2, whose thread joins
-    // it while receiver 1 is still leaving it. Whatever the order, the screen ends fed by 2 and
-    // its status names 2's source. One leaving thread for every round: a thread per round would
+    // vstack#67 review: a PUT gives a screen to receiver 2, whose thread joins it while
+    // receiver 1 is still leaving it. Whatever the order, the screen ends shown by 2 and its
+    // status names 2's source. One leaving thread for every round: a thread per round would
     // map and unmap a stack each time, which other tests reading /proc/self/maps would see.
     const ROUNDS: usize = 20_000;
     let opts = recv_options(&VideoSettings::default(), false);
@@ -1444,31 +1468,17 @@ fn a_screen_moved_to_another_receiver_is_never_left_reset() {
         })
     };
     for (round, s) in screens.iter().enumerate() {
+        assign(s, 1);
         join(1, s, "F", opts, VideoBandwidth::Full);
+        assign(s, 2);
         go.wait();
         join(2, s, "G", opts, VideoBandwidth::Full);
         go.wait();
-        assert_eq!(s.owner.get(), 2, "round {round}");
+        assert_eq!(s.owner.shown(), 2, "round {round}");
         assert_eq!(s.counters.source().as_deref(), Some("G"), "round {round}");
         assert!(s.counters.receive().is_some(), "round {round}");
     }
     leaving.join().unwrap();
-}
-
-#[test]
-fn a_receiver_hands_nothing_to_a_screen_another_one_took() {
-    // vstack#67 review: until the old receiver sees the move, it must not put its pictures or
-    // sound into the screen the new one feeds.
-    let opts = recv_options(&VideoSettings::default(), false);
-    let (a, b) = (sink("HDMI-A-1"), sink("HDMI-A-2"));
-    join(7, &a, "F", opts, VideoBandwidth::Full);
-    join(7, &b, "F", opts, VideoBandwidth::Full);
-    assert_eq!(owned(7, [&*a, &*b]), vec![0, 1]);
-    join(8, &b, "G", opts, VideoBandwidth::Full);
-    assert_eq!(owned(7, [&*a, &*b]), vec![0]);
-    assert_eq!(owned(8, [&*a, &*b]), vec![1]);
-    leave(7, &a);
-    assert!(owned(7, [&*a, &*b]).is_empty());
 }
 
 #[test]
