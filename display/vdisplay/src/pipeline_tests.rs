@@ -1502,7 +1502,7 @@ fn a_joining_screen_or_a_dark_one_never_moves_the_receivers_format() {
 
 #[test]
 fn only_an_output_that_never_opened_is_out_of_a_shared_receivers_choice() {
-    let s = Shared::default();
+    let s = Shared::<ReceivedFrame>::default();
     assert_eq!(
         s.live_output(),
         (OutputKind::Unknown, false),
