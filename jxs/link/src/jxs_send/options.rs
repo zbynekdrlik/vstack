@@ -192,15 +192,19 @@ pub fn parse_resend(hold: Option<&str>, cap: Option<&str>) -> (u32, u32, Vec<Str
     let mut warnings = Vec::new();
     let hold_ms = match given(hold) {
         None => 0,
-        // u64: a hold past u32 is still a number over the bound, cut like the rest
-        Some(v) => match v.parse::<u64>() {
-            Ok(n) if n > max_hold as u64 => {
+        // a number too big for any integer (PosOverflow) is still over the bound, cut like the rest
+        Some(v) => match v.parse::<u32>().map_err(|e| *e.kind()).and_then(|n| {
+            (n <= max_hold)
+                .then_some(n)
+                .ok_or(std::num::IntErrorKind::PosOverflow)
+        }) {
+            Err(std::num::IntErrorKind::PosOverflow) => {
                 warnings.push(format!(
-                    "{RESEND_HOLD_ENV}={n} is over {max_hold} ms -- cut to {max_hold}, as the receiver does"
+                    "{RESEND_HOLD_ENV}={v} is over {max_hold} ms -- cut to {max_hold}, as the receiver does"
                 ));
                 max_hold
             }
-            Ok(n) => n as u32,
+            Ok(n) => n,
             Err(_) => {
                 warnings.push(format!(
                     "{RESEND_HOLD_ENV}='{v}' is not a whole number of ms -- resends stay off"
@@ -419,9 +423,14 @@ mod tests {
             w,
             ["CAMERA_BOX_JXS_RESEND_HOLD_MS=2000 is over 1000 ms -- cut to 1000, as the receiver does"]
         );
-        let (hold, _, w) = parse_resend(Some("99999999999"), None);
-        assert_eq!(hold, 1000, "past u32 is still over the bound");
-        assert!(w[0].contains("=99999999999 is over 1000 ms"), "{w:?}");
+        for big in ["99999999999", "99999999999999999999999"] {
+            let (hold, _, w) = parse_resend(Some(big), None);
+            assert_eq!(
+                hold, 1000,
+                "{big}: past any integer is still over the bound"
+            );
+            assert!(w[0].contains(&format!("={big} is over 1000 ms")), "{w:?}");
+        }
         for bad in ["-1", "x", "7.5"] {
             let (hold, cap, w) = parse_resend(Some(bad), Some("10"));
             assert_eq!((hold, cap), (0, 10), "{bad}");
