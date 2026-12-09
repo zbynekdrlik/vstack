@@ -1700,3 +1700,75 @@ fn a_shared_source_sends_its_sound_to_every_screen_it_feeds() {
         assert_eq!(s.counters.source().as_deref(), Some("F"), "{}", s.key);
     }
 }
+
+#[test]
+fn a_first_connect_waits_once_however_many_screens_are_still_opening() {
+    // vstack#67 review: each screen still opening got its own wait, so n of them held the
+    // first connect n x wait; one deadline for them all
+    let wait = Duration::from_millis(150);
+    let opening: Vec<_> = (0..3).map(|_| Shared::<ReceivedFrame>::default()).collect();
+    let t = Instant::now();
+    assert!(!first_yuv(opening.iter(), wait), "still opening: BGRX");
+    let took = t.elapsed();
+    assert!(took >= wait, "waited {took:?}, not the whole {wait:?}");
+    assert!(
+        took < wait * 2,
+        "waited {took:?} for 3 screens: one wait is the bound"
+    );
+}
+
+#[test]
+fn a_screen_taken_back_from_another_receiver_gets_a_fresh_sound_path() {
+    // vstack#67 review: S moved F -> G -> F before F looked keeps F's old sound path (its
+    // alignment streak, its limiter), though G's take-over cleared S's wait and counters
+    let opts = recv_options(&VideoSettings::default(), false);
+    let f = Show {
+        source: "F",
+        options: opts,
+        bandwidth: VideoBandwidth::Full,
+    };
+    let s = fed_sink("HDMI-A-1");
+    assign(&s, 1);
+    join(1, &s, "F", opts, VideoBandwidth::Full);
+    let now = Instant::now();
+    let mut fed = vec![Fed::new(s.clone(), now)];
+    // a sound that is off leaves the path's state as it is: only a rebuild clears it
+    let off = AudioSettings {
+        source: AudioSource::Off,
+        ..AudioSettings::default()
+    };
+    fed[0].current.audio = off.clone();
+    fed[0].audio = AudioPath::new(off, now);
+    fed[0].audio.streak = Some((1, 5));
+    deliver_audio(1, &mut fed, &f, sound(48_000, vec![0.0; 96]), now);
+    assert_eq!(fed[0].audio.streak, Some((1, 5)), "its own screen: kept");
+    assign(&s, 2);
+    join(2, &s, "G", opts, VideoBandwidth::Full);
+    assign(&s, 1);
+    deliver_audio(1, &mut fed, &f, sound(48_000, vec![0.0; 96]), now);
+    assert_eq!(fed[0].audio.streak, None, "taken back: a fresh sound path");
+    assert_eq!(s.counters.source().as_deref(), Some("F"));
+}
+
+#[test]
+fn a_screen_left_or_taken_over_plays_none_of_the_old_sources_queued_sound() {
+    // vstack#67 review: the queued samples of the source a screen left played before the new one
+    let opts = recv_options(&VideoSettings::default(), false);
+    let c = Counters::default();
+    for taken_over in [false, true] {
+        let s = fed_sink("HDMI-A-1");
+        s.queue.channels.store(2, Ordering::Relaxed);
+        assign(&s, 1);
+        join(1, &s, "F", opts, VideoBandwidth::Full);
+        s.queue.push(&[0.5; 960], 2, 48_000, &c);
+        s.queue.push(&[0.5; 960], 2, 48_000, &c);
+        assert!(s.queue.queued() > Duration::ZERO);
+        if taken_over {
+            assign(&s, 2);
+            join(2, &s, "G", opts, VideoBandwidth::Full);
+        } else {
+            leave(1, &s);
+        }
+        assert_eq!(s.queue.queued(), Duration::ZERO, "taken over: {taken_over}");
+    }
+}

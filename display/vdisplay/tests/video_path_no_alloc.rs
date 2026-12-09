@@ -157,3 +157,22 @@ fn a_receiver_hands_frames_to_a_lone_screen_without_an_allocation() {
     assert_eq!(allocs() - before, 0, "allocations in the hand-over");
     assert_eq!(got, 20);
 }
+
+#[test]
+fn a_receiver_picks_its_format_without_an_allocation() {
+    // vstack#67 review: the receive loop collected the screens' output kinds into a list on
+    // every capture (each picture and each sound frame)
+    use vdisplay::pipeline::{live_yuv, OutputKind};
+    let outs = [
+        (OutputKind::Yuv, false),
+        (OutputKind::Yuv, false),
+        (OutputKind::Rgb, true),
+    ];
+    let before = allocs();
+    let mut yuv = 0;
+    for _ in 0..100 {
+        yuv += usize::from(live_yuv(false, outs.iter().copied()));
+    }
+    assert_eq!(allocs() - before, 0, "allocations in the format pick");
+    assert_eq!(yuv, 100);
+}
