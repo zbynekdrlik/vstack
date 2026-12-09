@@ -368,18 +368,18 @@ impl Drawer {
             // receiver never asks for.
             Counters::add(&counters.video_unreadable, 1);
             if self.warned_fourcc != Some(fourcc) {
+                let out = format.name();
                 tracing::warn!(
-                    "video: frames in FourCC {fourcc:#010x} cannot be drawn on a {} output",
-                    format.name()
+                    "video: frames in FourCC {fourcc:#010x} cannot be drawn on a {out} output"
                 );
                 self.warned_fourcc = Some(fourcc);
             }
             return None;
         }
         if format.is_yuv() && fourcc != FOURCC_UYVY && !self.noted_conversion {
+            let out = format.name();
             tracing::info!(
-                "video: frames in FourCC {fourcc:#010x} (alpha) are converted to {} per frame",
-                format.name()
+                "video: frames in FourCC {fourcc:#010x} (alpha) are converted to {out} per frame"
             );
             self.noted_conversion = true;
         }

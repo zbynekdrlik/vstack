@@ -1238,3 +1238,22 @@ fn the_drawer_hands_each_arrival_to_the_delay_line_until_stopped() {
     // the mailbox is empty: its frame went to the canvas and back
     assert!(arrivals.take(Duration::ZERO).is_none());
 }
+
+#[test]
+fn a_new_wait_for_the_sound_is_logged_with_its_parts() {
+    // the cam1 case: a 60 ms device behind a 25 ms picture path, so the picture waits
+    let t = Instant::now();
+    let mut path = AudioPath::new(AudioSettings::default(), t);
+    let q = stereo_queue();
+    q.device_delay_us.store(60_000, Ordering::Relaxed);
+    let c = Counters::default();
+    let picture = pic(25_000);
+    let text = crate::present::tests_logged(|| {
+        for _ in 0..(ALIGN_CONFIRM * 2) {
+            path.on_audio(sound(48_000, vec![0.0; 3_200]), t, &q, &c, &picture);
+        }
+    });
+    assert!(picture.hold_target_us.load(Ordering::Relaxed) > 0);
+    assert!(text.contains("sync: the picture's wait 0 -> "), "{text}");
+    assert!(text.contains("picture path 25 ms, LowestLatency"), "{text}");
+}

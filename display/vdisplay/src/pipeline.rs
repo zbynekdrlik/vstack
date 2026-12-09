@@ -165,12 +165,11 @@ impl AudioPath {
             }
             if picture.set_hold(Duration::from_micros(m.hold_us as u64)) {
                 moved = true;
+                let (from, to) = (hold_us / 1000, m.hold_us / 1000);
+                let (sound, path) = (audio_us / 1000, path_us / 1000);
                 tracing::info!(
-                    "sync: the picture's wait {} -> {} ms (sound {} ms, picture path {} ms, {:?})",
-                    hold_us / 1000,
-                    picture.hold_target_us.load(Ordering::Relaxed) / 1000,
-                    audio_us / 1000,
-                    path_us / 1000,
+                    "sync: the picture's wait {from} -> {to} ms (sound {sound} ms, picture path \
+                     {path} ms, {:?})",
                     cfg.sync
                 );
             }
@@ -430,20 +429,19 @@ impl<F: DelayItem> Shared<F> {
             let now = Instant::now();
             let hold = self.hold();
             Counters::add(&counters.video_dropped, Self::prune(&mut held, hold, now));
-            let wake = match held.front() {
-                Some((_, at)) if *at + hold <= now => {
-                    if let Some((frame, at)) = held.pop_front() {
-                        let next = slew(
-                            self.hold_us.load(Ordering::Relaxed),
-                            self.hold_target_us.load(Ordering::Relaxed),
-                        );
-                        self.hold_us.store(next, Ordering::Relaxed);
-                        counters.picture_hold_us.store(next, Ordering::Relaxed);
-                        return Some((frame, at, at + hold));
-                    }
-                    deadline
+            let wake = match held.front().map(|(_, at)| *at) {
+                Some(at) if at + hold <= now => {
+                    // the oldest left after the prune is the newest due one (just read)
+                    let (frame, at) = held.pop_front()?;
+                    let next = slew(
+                        self.hold_us.load(Ordering::Relaxed),
+                        self.hold_target_us.load(Ordering::Relaxed),
+                    );
+                    self.hold_us.store(next, Ordering::Relaxed);
+                    counters.picture_hold_us.store(next, Ordering::Relaxed);
+                    return Some((frame, at, at + hold));
                 }
-                Some((_, at)) => (*at + hold).min(deadline),
+                Some(at) => (at + hold).min(deadline),
                 None => deadline,
             };
             if now >= deadline {

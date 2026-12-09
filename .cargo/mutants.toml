@@ -60,7 +60,7 @@ exclude_re = [
   '^display/vdisplay/src/draw\.rs:280:30: replace \| with \^ in swap_pairs$',
   # wait_output: `<` or `<=` the deadline differ only at the one nanosecond it is reached;
   # the output is read once more after the loop either way.
-  '^display/vdisplay/src/pipeline\.rs:506:30: replace < with <= in Shared<F>::wait_output$',
+  '^display/vdisplay/src/pipeline\.rs:504:30: replace < with <= in Shared<F>::wait_output$',
   # Processor::process: at peak == ceiling the target ceiling / peak is 1.0 either way; at
   # target == env the attack sets env = target and the release step lands on it (next == env).
   '^display/vdisplay/src/limiter\.rs:60:34: replace > with >= in Processor::process$',
