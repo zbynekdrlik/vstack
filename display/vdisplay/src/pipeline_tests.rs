@@ -1751,6 +1751,61 @@ fn a_screen_taken_back_from_another_receiver_gets_a_fresh_sound_path() {
 }
 
 #[test]
+fn a_screen_taken_back_gets_a_fresh_sound_path_when_a_picture_comes_first() {
+    // vstack#67 review 4: the take-back's first step was a picture, which dropped the "first"
+    // flag, so the next sound kept F's stale streak and limiter
+    let opts = recv_options(&VideoSettings::default(), false);
+    let f = Show {
+        source: "F",
+        options: opts,
+        bandwidth: VideoBandwidth::Full,
+    };
+    let s = fed_sink("HDMI-A-1");
+    assign(&s, 1);
+    join(1, &s, "F", opts, VideoBandwidth::Full);
+    let now = Instant::now();
+    let mut fed = vec![Fed::new(s.clone(), now)];
+    let off = AudioSettings {
+        source: AudioSource::Off,
+        ..AudioSettings::default()
+    };
+    fed[0].current.audio = off.clone();
+    fed[0].audio = AudioPath::new(off, now);
+    deliver_audio(1, &mut fed, &f, sound(48_000, vec![0.0; 96]), now);
+    fed[0].audio.streak = Some((1, 5));
+    assign(&s, 2);
+    join(2, &s, "G", opts, VideoBandwidth::Full);
+    assign(&s, 1);
+    deliver_video(1, [&*s].into_iter(), &f, frame(1), now);
+    deliver_audio(1, &mut fed, &f, sound(48_000, vec![0.0; 96]), now);
+    assert_eq!(fed[0].audio.streak, None, "taken back: a fresh sound path");
+    // and only once: the screen's own next sound keeps its path
+    fed[0].audio.streak = Some((1, 5));
+    deliver_audio(1, &mut fed, &f, sound(48_000, vec![0.0; 96]), now);
+    assert_eq!(fed[0].audio.streak, Some((1, 5)), "its own screen: kept");
+}
+
+#[test]
+fn a_cleared_queue_counts_no_underrun_until_it_plays_again() {
+    // vstack#67 review 4: a move clears the queue; the gap before the new source's first
+    // sound is no underrun
+    let c = Counters::default();
+    let q = Queue::default();
+    q.channels.store(2, Ordering::Relaxed);
+    q.push(&[0.5; 960], 2, 48_000, &c);
+    let mut out = vec![0.0f32; 960];
+    let short = q.fill(&mut out);
+    q.note_fill(short, &c);
+    assert!(q.playing.load(Ordering::Relaxed));
+    q.clear();
+    let before = c.audio_underruns.load(Ordering::Relaxed);
+    let short = q.fill(&mut out);
+    assert!(short);
+    q.note_fill(short, &c);
+    assert_eq!(c.audio_underruns.load(Ordering::Relaxed), before);
+}
+
+#[test]
 fn a_screen_left_or_taken_over_plays_none_of_the_old_sources_queued_sound() {
     // vstack#67 review: the queued samples of the source a screen left played before the new one
     let opts = recv_options(&VideoSettings::default(), false);
