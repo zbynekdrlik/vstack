@@ -802,8 +802,9 @@ impl<F> Fed<F> {
 
 /// Under the screen's owner lock: when the screen is given to receiver `id`, show it as `id`'s
 /// (on the first step: what another receiver left goes, the counters name `show`'s source),
-/// then run `step`, told whether this was that first step (the caller's own state for the
-/// screen, its sound path, starts over then); `None` when the screen is another's.
+/// then run `step` with the screen's take-up count ([`OwnerState::taken`]): a caller whose own
+/// state for the screen (its sound path) was built at another count rebuilds it; `None` when
+/// the screen is another's.
 fn feeding<F, R>(
     id: u64,
     sink: &Sink<F>,

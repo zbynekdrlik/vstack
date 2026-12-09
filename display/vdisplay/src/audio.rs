@@ -313,15 +313,18 @@ impl Queue {
                 0.0
             }));
         }
+        if !short {
+            // under the samples lock, as `clear` resets it: a clear never lands between a full
+            // fill and its mark (vstack#67 review 5)
+            self.playing.store(true, Ordering::Relaxed);
+        }
         short
     }
 
-    /// After a device callback: a short fill is an underrun once the device has played, a full
-    /// one marks it playing.
+    /// After a device callback: a short fill is an underrun once the device has played (a full
+    /// one marked it playing in `fill`).
     pub fn note_fill(&self, short: bool, counters: &Counters) {
-        if !short {
-            self.playing.store(true, Ordering::Relaxed);
-        } else if self.playing.load(Ordering::Relaxed) {
+        if short && self.playing.load(Ordering::Relaxed) {
             Counters::add(&counters.audio_underruns, 1);
         }
     }
@@ -341,8 +344,11 @@ impl Queue {
     /// counts as an underrun only once the device has played again (vstack#67 review 4: a
     /// screen moved to another source waits for its first sound, no underrun).
     pub fn clear(&self) {
-        self.lock().clear();
+        let mut q = self.lock();
+        q.clear();
+        // under the lock: a short fill after the clear never sees the old `playing`
         self.playing.store(false, Ordering::Relaxed);
+        drop(q);
         self.forget_sizes();
     }
 }
