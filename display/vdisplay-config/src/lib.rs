@@ -3,6 +3,7 @@
 //! camera-box #1574 designed for its display service (version, video, audio, output), with the
 //! fbdev device replaced by a KMS card. Read at start, replaced live over `PUT /api/config`.
 
+pub mod cpus;
 pub mod form;
 pub mod health;
 pub mod schema;
@@ -60,6 +61,11 @@ pub const LATENCY_MAX_MS: u32 = 1000;
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub version: u32,
+    /// The CPU cores the whole service runs on (vstack#51, a box setting: on a cambox never the
+    /// capture core or the grabber IRQ's core), applied live to every thread; `None` = every
+    /// core the service was started with (its unit's `CPUAffinity`).
+    #[serde(default)]
+    pub cpus: Option<Vec<u32>>,
     #[serde(default)]
     pub screens: std::collections::BTreeMap<String, ScreenConfig>,
 }
@@ -69,6 +75,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             version: CONFIG_VERSION,
+            cpus: None,
             screens: [(AUTO.to_string(), ScreenConfig::default())].into(),
         }
     }
@@ -152,6 +159,7 @@ impl From<ConfigV1> for Config {
         };
         Self {
             version: CONFIG_VERSION,
+            cpus: None,
             screens: [(v1.output.connector, screen)].into(),
         }
     }
@@ -469,6 +477,7 @@ impl Config {
                 self.version
             ));
         }
+        cpus::validate(self.cpus.as_deref())?;
         if self.screens.len() > MAX_SCREENS {
             return Err(format!(
                 "screens: {} screens, at most {MAX_SCREENS}",
@@ -596,6 +605,14 @@ pub struct Status {
     /// The process's minor page faults per second over the last period (vstack#51).
     #[serde(default)]
     pub minor_faults_ps: f64,
+    /// The CPU cores the process runs on now (`sched_getaffinity`, vstack#51): the config's
+    /// `cpus` once applied, else the cores it was started with; `None` when unreadable.
+    #[serde(default)]
+    pub cpus: Option<Vec<u32>>,
+    /// Why the config's `cpus` could not be applied (e.g. only offline cores): the service then
+    /// stays on the cores it ran on before. `None` = applied.
+    #[serde(default)]
+    pub cpus_error: Option<String>,
     /// How long the running `GET /api/sources` listing has held its turn (s, from taking it,
     /// a wait for a blocking thread included), `None` when none runs: a large value is a wedged
     /// device call holding every later listing off.
