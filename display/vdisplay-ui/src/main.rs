@@ -347,6 +347,10 @@ fn App() -> impl IntoView {
             <div class="grid">
                 {figure("CPU %", |s| rate(s.cpu_pct))}
                 {figure("Page faults / s", |s| rate(s.minor_faults_ps))}
+                <div class="figure">
+                    <span class="muted">"CPU cores"</span>
+                    <b id="cpus">{move || status.with(|s| s.as_ref().and_then(|s| s.cpus.as_deref()).map(|c| vdisplay_config::cpus::list_text(Some(c))).unwrap_or_else(|| "-".into()))}</b>
+                </div>
             </div>
         </section>
         {move || status.with(|s| s.as_ref().map(|s| s.screens.clone()).unwrap_or_default())
@@ -354,6 +358,7 @@ fn App() -> impl IntoView {
         <section>
             <h2>"Config"</h2>
             <form on:submit=save data-sources=move || if sources_read.get() { "read" } else { "reading" }>
+                {field("CPU cores, the whole service (0-1 or 0,2; blank = all)", "cpus", |f| f.cpus.clone(), |f, v| f.cpus = v)}
                 <label>
                     <span class="muted">"Screen"</span>
                     <select name="editing" prop:value=move || editing.get() on:change=pick>
