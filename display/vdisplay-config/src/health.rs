@@ -111,6 +111,12 @@ pub fn judge(s: &Status) -> (Health, Vec<String>) {
             format!("console not hidden, its text may show while no picture is out: {e}"),
         ));
     }
+    if let Some(e) = &s.cpus_error {
+        out.push((
+            Health::Warn,
+            format!("CPU cores from the config not applied: {e}"),
+        ));
+    }
     if let Some(busy) = s.listing_busy_s.filter(|b| *b >= LISTING_WAIT_S as f64) {
         out.push((
             Health::Warn,
@@ -265,6 +271,8 @@ mod tests {
             console_error: None,
             cpu_pct: 0.0,
             minor_faults_ps: 0.0,
+            cpus: None,
+            cpus_error: None,
             listing_busy_s: None,
             screens: [("HDMI-A-1".to_string(), good())].into(),
             receivers: vec![],
@@ -422,6 +430,26 @@ mod tests {
         );
     }
 
+    /// vstack#51: a CPU set the kernel refused keeps the service on its previous cores, and
+    /// the operator is told; the cores themselves are never judged.
+    #[test]
+    fn a_refused_cpu_set_warns() {
+        assert_eq!(process(|s| s.cpus = Some(vec![0, 1])), (Health::Ok, vec![]));
+        let (h, p) =
+            process(|s| s.cpus_error = Some("cpus 7 refused (EINVAL), staying on 0-3".into()));
+        assert_eq!(
+            (h, p),
+            (
+                Health::Warn,
+                vec![
+                    "CPU cores from the config not applied: cpus 7 refused (EINVAL), staying \
+                     on 0-3"
+                        .into()
+                ]
+            )
+        );
+    }
+
     #[test]
     fn a_stuck_listing_warns_from_ten_seconds() {
         assert_eq!(process(|s| s.listing_busy_s = Some(9.9)).0, Health::Ok);
@@ -498,6 +526,8 @@ mod tests {
                 console_error: None,
                 cpu_pct: 0.0,
                 minor_faults_ps: 0.0,
+                cpus: None,
+                cpus_error: None,
                 listing_busy_s: None,
                 screens: Default::default(),
                 receivers: vec![],

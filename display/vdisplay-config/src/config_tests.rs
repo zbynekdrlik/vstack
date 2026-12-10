@@ -98,6 +98,7 @@ fn a_v2_config_holds_a_screen_per_connector() {
 fn the_screens_are_checked_by_key_and_each_by_its_rules() {
     let with = |keys: &[&str]| Config {
         version: CONFIG_VERSION,
+        cpus: None,
         screens: keys
             .iter()
             .map(|k| (k.to_string(), ScreenConfig::default()))
@@ -380,7 +381,8 @@ fn the_default_configs_etag_is_pinned() {
     // v0.1.36 added audio.sync (vstack#51): the default's tag moved from "252a8d5241f6f686".
     // v0.1.39 added video.bandwidth (vstack#51): it moved from "3d1a26ddd36e2a86".
     // v0.1.41 config version 2, screens keyed by connector (vstack#67): from "fb29d5ad2e0e6e78".
-    assert_eq!(Config::default().etag(), "\"08b9d1c2c8cf6bc8\"");
+    // v0.1.43 added cpus (vstack#51, the box's CPU set): from "08b9d1c2c8cf6bc8".
+    assert_eq!(Config::default().etag(), "\"e3cc0d846433dfd8\"");
 }
 
 #[test]
@@ -493,6 +495,7 @@ fn auto_is_a_key_only_in_lower_case() {
     for k in ["Auto", "AUTO", "aUTO"] {
         let cfg = Config {
             version: CONFIG_VERSION,
+            cpus: None,
             screens: [(k.to_string(), ScreenConfig::default())].into(),
         };
         assert_eq!(
@@ -500,4 +503,54 @@ fn auto_is_a_key_only_in_lower_case() {
             format!("screens.{k}: write auto in lower case (or name a DRM connector)")
         );
     }
+}
+
+/// vstack#51 (cam1, 10.12.2026): the box's CPU set is part of the config, `null` by default
+/// (every core the service was started with); a file from before it still loads.
+#[test]
+fn the_cpu_set_is_a_box_setting_null_by_default() {
+    assert_eq!(Config::default().cpus, None);
+    let v = serde_json::to_value(Config::default()).unwrap();
+    // written out as null (a reader sees the key), never left out
+    assert!(v.as_object().unwrap().contains_key("cpus"));
+    assert_eq!(v["cpus"], serde_json::Value::Null);
+    let set = Config::from_json(r#"{"version": 2, "cpus": [0, 1], "screens": {}}"#).unwrap();
+    assert_eq!(set.cpus, Some(vec![0, 1]));
+    assert_eq!(Config::from_json(&set.to_json()).unwrap(), set);
+    // a change of the set is a new revision
+    assert_ne!(
+        set.etag(),
+        Config {
+            cpus: None,
+            ..set.clone()
+        }
+        .etag()
+    );
+    // a v2 file without it and a v1 file load on null
+    assert_eq!(
+        Config::from_json(r#"{"version": 2, "screens": {}}"#)
+            .unwrap()
+            .cpus,
+        None
+    );
+    assert_eq!(Config::from_json(r#"{"version": 1}"#).unwrap().cpus, None);
+    // a v1 file never had it: still a foreign key there
+    assert!(Config::from_json(r#"{"version": 1, "cpus": [0]}"#).is_err());
+    // validate's rules name the field
+    for (json, want) in [
+        (r#"{"version": 2, "cpus": []}"#, "cpus: empty"),
+        (
+            r#"{"version": 2, "cpus": [0, 0]}"#,
+            "cpus: core 0 listed twice",
+        ),
+        (
+            r#"{"version": 2, "cpus": [1024]}"#,
+            "cpus: core 1024 outside 0..1023",
+        ),
+    ] {
+        let e = Config::from_json(json).unwrap_err();
+        assert!(e.starts_with(want), "{json}: {e}");
+    }
+    assert!(Config::from_json(r#"{"version": 2, "cpus": [-1]}"#).is_err());
+    assert!(Config::from_json(r#"{"version": 2, "cpus": "0-1"}"#).is_err());
 }

@@ -7,6 +7,7 @@ pub mod audio;
 pub mod config;
 pub mod console;
 pub mod counters;
+pub mod cpus;
 pub mod draw;
 pub mod kms;
 pub mod limiter;

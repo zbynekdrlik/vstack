@@ -322,3 +322,53 @@ test("a new screen takes the first connector the box lists without one", async (
   }
   expect(consoleLines).toEqual([]);
 });
+
+/** A core list as the page writes it: runs as a-b, the rest by commas (vdisplay_config::cpus). */
+function coreText(cores: number[]): string {
+  const parts: string[] = [];
+  for (let i = 0; i < cores.length; ) {
+    let end = i;
+    while (end + 1 < cores.length && cores[end + 1] === cores[end] + 1) end++;
+    parts.push(end === i ? `${cores[i]}` : `${cores[i]}-${cores[end]}`);
+    i = end + 1;
+  }
+  return parts.join(",");
+}
+
+test("the box's CPU cores are saved, applied and shown, and a bad list is refused by name", async ({ page, request }) => {
+  // vstack#51: the service runs on the cores it was started with until the config names some
+  const start: number[] = (await (await request.get("/api/status")).json()).cpus;
+  expect(start.length).toBeGreaterThan(0);
+  await open(page);
+  await expect(page.locator("input[name=cpus]")).toHaveValue("");
+  // one core the service may use (a CI runner or dev1 has its own set)
+  const one = start[start.length - 1];
+  await page.locator("input[name=cpus]").fill(`${one}`);
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.locator("#message")).toHaveText("Saved and applied.");
+  expect((await config(request)).cpus).toEqual([one]);
+  // the live status shows the set the process runs on now
+  await expect(page.locator("#cpus")).toHaveText(`${one}`);
+  expect((await (await request.get("/api/status")).json()).cpus_error).toBeNull();
+  // a list the page cannot read is named and never sent
+  const puts: string[] = [];
+  page.on("request", (r) => {
+    if (r.method() === "PUT") puts.push(r.url());
+  });
+  await page.locator("input[name=cpus]").fill("3-1");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.locator("#message")).toHaveText(/^cpus "3-1": the range 3-1 runs high to low/);
+  await expect(page.locator("#message")).toHaveClass(/bad/);
+  await page.locator("input[name=cpus]").fill("0,0");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.locator("#message")).toHaveText("cpus: core 0 listed twice");
+  expect(puts).toEqual([]);
+  expect((await config(request)).cpus).toEqual([one]);
+  // blank goes back to every core it was started with
+  await page.locator("input[name=cpus]").fill("");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.locator("#message")).toHaveText("Saved and applied.");
+  expect((await config(request)).cpus).toBeNull();
+  await expect(page.locator("#cpus")).toHaveText(coreText(start));
+  expect(consoleLines).toEqual([]);
+});

@@ -27,6 +27,9 @@ pub struct Form {
     pub limiter_ceiling_dbfs: String,
     pub card: String,
     pub mode: String,
+    /// The box's CPU cores (vstack#51, box-wide, not the screen's): `0,1` or `0-1`; empty =
+    /// every core the service was started with.
+    pub cpus: String,
 }
 
 impl Form {
@@ -60,6 +63,7 @@ impl Form {
                 .unwrap_or_default(),
             card: c.output.card.clone(),
             mode: c.output.mode.clone(),
+            cpus: crate::cpus::list_text(cfg.cpus.as_deref()),
         }
     }
 
@@ -70,6 +74,7 @@ impl Form {
         let key = self.screen.trim().to_string();
         let at = format!("screens.{key}.");
         let mut cfg = base.clone();
+        cfg.cpus = crate::cpus::parse_list(&self.cpus)?;
         let mut c = cfg.screens.remove(editing).unwrap_or_default();
         c.enabled = self.enabled;
         let source = self.ndi_source.trim();
@@ -283,6 +288,7 @@ mod tests {
         f(&mut c);
         Config {
             version: crate::CONFIG_VERSION,
+            cpus: None,
             screens: [(key.to_string(), c)].into(),
         }
     }
@@ -379,6 +385,7 @@ mod tests {
         assert_eq!(
             first_screen(&Config {
                 version: 2,
+                cpus: None,
                 screens: Default::default()
             }),
             "auto"
@@ -447,6 +454,39 @@ mod tests {
             (c.output.card.as_str(), c.output.mode.as_str()),
             ("/dev/dri/card1", "1280x720@50")
         );
+    }
+
+    /// vstack#51: the box's CPU set is one text field, whatever screen the form edits; it
+    /// round-trips, blank is null, and a bad one is refused by name.
+    #[test]
+    fn the_cpu_cores_field_is_the_boxs_and_round_trips() {
+        let mut base = one("HDMI-A-1", |_| {});
+        base.screens
+            .insert("HDMI-A-2".into(), ScreenConfig::default());
+        base.cpus = Some(vec![0, 1, 3]);
+        for key in ["HDMI-A-1", "HDMI-A-2"] {
+            let f = Form::from_config(&base, key);
+            assert_eq!(f.cpus, "0-1,3", "{key}");
+            assert_eq!(f.to_config(&base, key), Ok(base.clone()));
+        }
+        let mut f = Form::from_config(&base, "HDMI-A-2");
+        f.cpus = " 0-1 ".into();
+        let got = f.to_config(&base, "HDMI-A-2").unwrap();
+        assert_eq!(got.cpus, Some(vec![0, 1]));
+        assert_eq!(got.screens, base.screens, "the screens are untouched");
+        f.cpus = " ".into();
+        assert_eq!(f.to_config(&base, "HDMI-A-2").unwrap().cpus, None);
+        assert_eq!(Form::from_config(&Config::default(), "auto").cpus, "");
+        for (text, want) in [
+            ("0-x", "cpus \"0-x\": expected core numbers"),
+            ("2-1", "cpus \"2-1\": the range 2-1 runs high to low"),
+            ("0,0", "cpus: core 0 listed twice"),
+            ("1024", "cpus \"1024\": core 1024 outside 0..1023"),
+        ] {
+            f.cpus = text.into();
+            let e = f.to_config(&base, "HDMI-A-2").unwrap_err();
+            assert!(e.starts_with(want), "{text}: {e}");
+        }
     }
 
     #[test]

@@ -97,6 +97,13 @@ async fn main() -> Result<()> {
             .join(", ")
     );
     let (tx, rx) = watch::channel(config.clone());
+    // the CPU set first (vstack#51): every thread made after this inherits it, and it is kept
+    // on each applied config and re-applied every few seconds (the NDI SDK's own threads)
+    let cpus = Arc::new(vdisplay::cpus::Affinity::new(Arc::new(
+        vdisplay::cpus::Proc,
+    )));
+    cpus.apply(config.cpus.as_deref());
+    tokio::spawn(cpus.clone().follow(tx.subscribe()));
     let started_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -119,6 +126,7 @@ async fn main() -> Result<()> {
         listing: Arc::new(tokio::sync::Semaphore::new(1)),
         listing_wait: vdisplay::api::LISTING_WAIT,
         listing_since: Arc::default(),
+        cpus,
     };
     let running = state.running.clone();
     // systemd stops a unit with SIGTERM; a terminal with SIGINT.

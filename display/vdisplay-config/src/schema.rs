@@ -32,6 +32,15 @@ pub fn config_schema(connectors: &[String]) -> Value {
                 "const": CONFIG_VERSION,
                 "default": d.version
             },
+            "cpus": {
+                "title": "CPU cores",
+                "description": format!("The core numbers the whole service runs on (every thread, the NDI decode included), applied live; null = every core the service was started with (its unit's CPUAffinity). On a camera box never the capture core or the core of the grabber's USB interrupt. Cores 0..{}.", crate::cpus::CPUS_MAX - 1),
+                "type": ["array", "null"],
+                "items": {"type": "integer", "minimum": 0, "maximum": crate::cpus::CPUS_MAX - 1},
+                "minItems": 1,
+                "uniqueItems": true,
+                "default": d.cpus
+            },
             "screens": {
                 "title": "Screens",
                 "description": format!("One per HDMI output, keyed by its connector (e.g. HDMI-A-1) or auto = the first connected one no other screen drives; at most {MAX_SCREENS}. A connector name is one screen on the whole box: two cards with the same connector name cannot both have one."),
@@ -242,7 +251,7 @@ mod tests {
         assert_eq!(s["properties"]["version"]["const"], CONFIG_VERSION);
         let mut top: Vec<&String> = s["properties"].as_object().unwrap().keys().collect();
         top.sort();
-        assert_eq!(top, ["screens", "version"]);
+        assert_eq!(top, ["cpus", "screens", "version"]);
         // a box with no card lists none, and still takes any key
         let none = config_schema(&[]);
         assert!(none["properties"]["screens"]["properties"]
@@ -253,6 +262,49 @@ mod tests {
             none["properties"]["screens"]["additionalProperties"],
             screen_schema()
         );
+    }
+
+    /// vstack#51: the box-wide fields (the screens' items are checked below) are the config's,
+    /// each with the config's default.
+    #[test]
+    fn the_top_level_names_every_config_field_with_its_default() {
+        let s = config_schema(&[]);
+        let d = serde_json::to_value(Config::default()).unwrap();
+        let mut want: Vec<&String> = d.as_object().unwrap().keys().collect();
+        let mut got: Vec<&String> = s["properties"].as_object().unwrap().keys().collect();
+        want.sort();
+        got.sort();
+        assert_eq!(got, want);
+        for k in want {
+            assert_eq!(s["properties"][k]["default"], d[k], "{k}");
+        }
+    }
+
+    /// vstack#51: what the cpus schema takes is what validate takes: whole cores 0..1023, at
+    /// least one, none twice, or null.
+    #[test]
+    fn the_cpus_bounds_are_what_validate_takes() {
+        let s = config_schema(&[]);
+        let c = &s["properties"]["cpus"];
+        assert_eq!(c["type"], json!(["array", "null"]));
+        assert_eq!(c["items"]["type"], "integer");
+        assert_eq!(c["items"]["minimum"], 0);
+        assert_eq!(c["items"]["maximum"], crate::cpus::CPUS_MAX - 1);
+        assert_eq!(c["minItems"], 1);
+        assert_eq!(c["uniqueItems"], true);
+        let with = |cpus: Option<Vec<u32>>| {
+            Config {
+                cpus,
+                ..Config::default()
+            }
+            .validate()
+        };
+        assert_eq!(with(None), Ok(()));
+        assert_eq!(with(Some(vec![0, crate::cpus::CPUS_MAX - 1])), Ok(()));
+        // maximum + 1, minItems and uniqueItems refuse what validate refuses
+        assert!(with(Some(vec![crate::cpus::CPUS_MAX])).is_err());
+        assert!(with(Some(vec![])).is_err());
+        assert!(with(Some(vec![2, 2])).is_err());
     }
 
     #[test]
@@ -446,6 +498,7 @@ mod tests {
         );
         let with = |k: &str| Config {
             version: CONFIG_VERSION,
+            cpus: None,
             screens: [(k.to_string(), ScreenConfig::default())].into(),
         };
         assert!(with("  ").validate().is_err());
