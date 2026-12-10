@@ -13,6 +13,25 @@ impl crate::screens::Launch for NoThreads {
     fn feed(&self, _: &Arc<crate::screens::Feeder>) {}
 }
 
+/// A process on cores 0-3 whose kernel refuses a set naming core 9 (an offline core).
+struct Cores(Mutex<Vec<u32>>);
+
+impl crate::cpus::Tasks for Cores {
+    fn tids(&self) -> std::io::Result<Vec<i32>> {
+        Ok(vec![1])
+    }
+    fn set(&self, _: i32, cpus: &[u32]) -> std::io::Result<()> {
+        if cpus.contains(&9) {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        *self.0.lock().unwrap() = cpus.to_vec();
+        Ok(())
+    }
+    fn get(&self) -> std::io::Result<Vec<u32>> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+}
+
 fn state(dir: &tempfile::TempDir) -> (AppState, watch::Receiver<Config>) {
     let (tx, rx) = watch::channel(Config::default());
     let screens = crate::screens::Screens::new(Arc::new(NoThreads));
@@ -28,6 +47,9 @@ fn state(dir: &tempfile::TempDir) -> (AppState, watch::Receiver<Config>) {
         listing: Arc::new(tokio::sync::Semaphore::new(1)),
         listing_wait: LISTING_WAIT,
         listing_since: Arc::default(),
+        cpus: Arc::new(crate::cpus::Affinity::new(Arc::new(Cores(Mutex::new(
+            vec![0, 1, 2, 3],
+        ))))),
         sources: Arc::new(|| Sources {
             ndi: vec![crate::config::NdiSource {
                 name: "STRIH-SNV (program)".into(),
@@ -909,4 +931,73 @@ async fn a_put_is_applied_through_the_server_that_keeps_the_peer() {
     assert!(out.starts_with("HTTP/1.1 200"), "{out}");
     assert_eq!(rx.borrow().screens["auto"].audio.gain_db, 3.0);
     server.abort();
+}
+
+/// vstack#51: the box's CPU set is saved and applied like any setting; the status carries the
+/// set the process runs on and a refusal, which the service's verdict warns about.
+#[tokio::test]
+async fn the_cpu_set_is_saved_applied_and_its_refusal_warned() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, rx) = state(&dir);
+    tokio::spawn(s.cpus.clone().follow(rx));
+    let (_, v) = call(&s, "GET", "/api/status", "").await;
+    assert_eq!(v["cpus"], serde_json::json!([0, 1, 2, 3]));
+    assert_eq!(v["cpus_error"], serde_json::Value::Null);
+    assert_eq!(v["config"]["cpus"], serde_json::Value::Null);
+    let mut cfg = Config {
+        cpus: Some(vec![0, 1]),
+        ..Config::default()
+    };
+    let (code, _) = call(&s, "PUT", "/api/config", &cfg.to_json()).await;
+    assert_eq!(code, StatusCode::OK);
+    let saved = crate::config::load(&s.config_path).unwrap();
+    assert_eq!(saved.cpus, Some(vec![0, 1]));
+    let until = |want: serde_json::Value| {
+        let s = s.clone();
+        async move {
+            for _ in 0..200 {
+                let (_, v) = call(&s, "GET", "/api/status", "").await;
+                if v["cpus"] == want {
+                    return v;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("the status never showed cpus {want}")
+        }
+    };
+    let v = until(serde_json::json!([0, 1])).await;
+    assert_eq!(v["config"]["cpus"], serde_json::json!([0, 1]));
+    // a set the kernel refuses: kept on 0-1, warned by name
+    cfg.cpus = Some(vec![9]);
+    call(&s, "PUT", "/api/config", &cfg.to_json()).await;
+    let mut v = serde_json::Value::Null;
+    for _ in 0..200 {
+        (_, v) = call(&s, "GET", "/api/status", "").await;
+        if !v["cpus_error"].is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(v["cpus"], serde_json::json!([0, 1]));
+    let e = v["cpus_error"].as_str().unwrap();
+    assert!(e.starts_with("cpus 9 refused (thread 1: "), "{e}");
+    assert!(v["problems"].as_array().unwrap().iter().any(|p| p
+        .as_str()
+        .unwrap()
+        .starts_with("CPU cores from the config not applied")));
+    // a refused list is a 400 naming the field, and changes nothing
+    let (code, body) = call(
+        &s,
+        "PUT",
+        "/api/config",
+        r#"{"version": 2, "cpus": [], "screens": {}}"#,
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().starts_with("cpus: empty"));
+    // null goes back to the start set and clears the refusal
+    cfg.cpus = None;
+    call(&s, "PUT", "/api/config", &cfg.to_json()).await;
+    let v = until(serde_json::json!([0, 1, 2, 3])).await;
+    assert_eq!(v["cpus_error"], serde_json::Value::Null);
 }

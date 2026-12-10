@@ -53,6 +53,8 @@ pub struct AppState {
     /// When the running listing took its turn (`None` = none runs): its time queued for a
     /// blocking thread included.
     pub listing_since: Arc<Mutex<Option<Instant>>>,
+    /// The process's CPU set, kept on the config's `cpus` (vstack#51): the status reads it.
+    pub cpus: Arc<crate::cpus::Affinity>,
 }
 
 /// A run's id: when it started (ms since the epoch) and its pid, both hex.
@@ -110,6 +112,7 @@ impl AppState {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
         });
+        let (cpus, cpus_error) = self.cpus.status();
         let mut s = Status {
             app: "vdisplay".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -125,6 +128,8 @@ impl AppState {
             console_error,
             cpu_pct,
             minor_faults_ps,
+            cpus,
+            cpus_error,
             listing_busy_s: self
                 .listing_since
                 .lock()
