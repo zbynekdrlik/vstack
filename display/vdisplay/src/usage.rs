@@ -19,6 +19,9 @@ pub const DEFAULT_PATH: &str = "/var/lib/vdisplay/ui-usage.json";
 pub struct UsageStore {
     path: PathBuf,
     log: tokio::sync::Mutex<UsageLog>,
+    /// Why nothing is saved until a restart: the file there could not be read and could not be
+    /// moved aside, so a save would replace a log this process never read.
+    frozen: Option<String>,
 }
 
 /// Now, ms since the epoch.
@@ -29,18 +32,21 @@ fn now_ms() -> i64 {
         .unwrap_or_default()
 }
 
-/// The path an unreadable log is moved to (`<path>.bad`).
-pub fn bad_path(path: &Path) -> PathBuf {
+/// Where an unreadable log found at `at_ms` is moved (`<path>.<at_ms>.bad`): a later one never
+/// replaces an earlier one.
+pub fn bad_path(path: &Path, at_ms: i64) -> PathBuf {
     let mut bad = path.as_os_str().to_owned();
-    bad.push(".bad");
+    bad.push(format!(".{at_ms}.bad"));
     PathBuf::from(bad)
 }
 
 impl UsageStore {
-    /// The log in `path`: none yet = an empty one; one that cannot be read or parsed is moved
-    /// aside to [`bad_path`] (kept for a look, never overwritten in place) and the log starts
-    /// empty. Statistics never stop the service.
+    /// The log in `path`: none yet = an empty one. One that is not a usage log is moved aside to
+    /// [`bad_path`] (kept for a look) and the log starts empty. One that cannot be read (or moved
+    /// aside) is never overwritten: the log starts empty and nothing is saved until a restart
+    /// (each batch then answers 500 with why). Statistics never stop the service.
     pub fn open(path: PathBuf) -> Self {
+        let mut frozen = None;
         let log = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<UsageLog>(&bytes) {
                 Ok(log) => {
@@ -52,13 +58,22 @@ impl UsageStore {
                     log
                 }
                 Err(e) => {
-                    let bad = bad_path(&path);
-                    let moved = std::fs::rename(&path, &bad);
-                    tracing::warn!(
-                        "usage: {} is not a usage log ({e}); moved to {} ({moved:?}), starting empty",
-                        path.display(),
-                        bad.display()
-                    );
+                    let bad = bad_path(&path, now_ms());
+                    match std::fs::rename(&path, &bad) {
+                        Ok(()) => tracing::warn!(
+                            "usage: {} is not a usage log ({e}); moved to {}, starting empty",
+                            path.display(),
+                            bad.display()
+                        ),
+                        Err(m) => {
+                            frozen = Some(format!(
+                                "{} is not a usage log ({e}) and could not be moved to {} ({m}); \
+                                 nothing is saved until a restart",
+                                path.display(),
+                                bad.display()
+                            ));
+                        }
+                    }
                     UsageLog::default()
                 }
             },
@@ -67,16 +82,20 @@ impl UsageStore {
                 UsageLog::default()
             }
             Err(e) => {
-                tracing::warn!(
-                    "usage: {} cannot be read ({e}), starting empty",
+                frozen = Some(format!(
+                    "{} cannot be read ({e}); nothing is saved until a restart",
                     path.display()
-                );
+                ));
                 UsageLog::default()
             }
         };
+        if let Some(why) = &frozen {
+            tracing::warn!("usage: {why}");
+        }
         Self {
             path,
             log: tokio::sync::Mutex::new(log),
+            frozen,
         }
     }
 
@@ -87,9 +106,9 @@ impl UsageStore {
 }
 
 /// `POST /api/ui-usage`: a batch from the page, whatever its content type (a beacon is
-/// `text/plain`). Taken = recorded, pruned and saved; the answer counts what was recorded and
-/// dropped. A refused batch changes nothing (400). A failed save keeps the events in memory and
-/// answers 500 (the next batch saves them).
+/// `text/plain`). Taken = pruned, recorded and saved; the answer counts what was recorded and
+/// dropped. A refused batch changes nothing (400). A failed or frozen save keeps the events in
+/// memory and answers 500 (a later batch saves them, once the file can be written).
 pub async fn ingest(State(s): State<AppState>, body: Bytes) -> Response {
     let now = now_ms();
     let batch = match parse_batch(&body, now) {
@@ -100,15 +119,19 @@ pub async fn ingest(State(s): State<AppState>, body: Bytes) -> Response {
     };
     let store = &s.usage;
     let mut log = store.log.lock().await;
-    let done = log.record(&batch);
+    // keys no longer kept free their slots before the batch takes any
     log.prune(now);
-    let text = serde_json::to_vec(&*log).expect("a usage log always serializes");
+    let done = log.record(&batch);
     tracing::info!(
         "usage: {} events recorded, {} dropped (control bound), {} controls kept",
         done.recorded,
         done.dropped,
         log.controls.len()
     );
+    if let Some(why) = &store.frozen {
+        return crate::api::error(StatusCode::INTERNAL_SERVER_ERROR, format!("usage: {why}"));
+    }
+    let text = serde_json::to_vec(&*log).expect("a usage log always serializes");
     if let Err(e) = crate::api::write_atomic(&store.path, &text).await {
         return crate::api::error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -119,7 +142,8 @@ pub async fn ingest(State(s): State<AppState>, body: Bytes) -> Response {
 }
 
 /// `GET /api/ui-usage/summary?days=N`: per control the count, the days used, the first and the
-/// last use over the last N days (default 400); a `days` outside 1..=400 is 400.
+/// last use over the last N days (default 400); a `days` that is not a whole number from 1 to
+/// 400 is refused (400 Bad Request).
 pub async fn summary(
     State(s): State<AppState>,
     Query(q): Query<std::collections::HashMap<String, String>>,

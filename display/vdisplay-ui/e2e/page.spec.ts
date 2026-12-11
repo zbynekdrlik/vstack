@@ -401,6 +401,12 @@ test("every control on the page has a name the usage log records", async ({ page
   );
   expect(unnamed).toEqual([]);
   expect(await page.locator(CONTROLS).count()).toBeGreaterThan(15);
+  // a second screen in the form and its section on the page: still every control named
+  await page.locator("button[name=add]").click();
+  const after = await page.locator(CONTROLS).evaluateAll((els) =>
+    els.filter((e) => !(e.getAttribute("data-testid") || "").trim() && !(e.getAttribute("name") || "").trim()).length,
+  );
+  expect(after).toBe(0);
   expect(consoleLines).toEqual([]);
 });
 

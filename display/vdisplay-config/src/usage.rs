@@ -22,6 +22,13 @@ pub const INGEST_PATH: &str = "/api/ui-usage";
 /// The summary (GET, `?days=N`, default [`RETENTION_DAYS`]).
 pub const SUMMARY_PATH: &str = "/api/ui-usage/summary";
 
+/// The page every event names: vdisplay has one page, and the service serves it at any path, so
+/// the browser's own path would let a stray URL take a control slot.
+pub const PAGE: &str = "/";
+
+/// The largest POST body the service reads (a full batch is ~60 KiB).
+pub const MAX_BODY_BYTES: usize = 256 * 1024;
+
 /// At most this many events in one batch: the service refuses more, and the page sends a buffer
 /// that reaches it at once.
 pub const MAX_EVENTS: usize = 200;
@@ -141,14 +148,18 @@ pub fn check_batch(batch: &UsageBatch) -> Result<(), &'static str> {
 
 /// The service's read of a POST body at `now_ms`, whatever its content type (a
 /// `navigator.sendBeacon` string arrives as `text/plain`): the typed batch, checked, each stamp
-/// capped at `now_ms`. A use cannot come after its arrival: a browser clock running ahead would
-/// otherwise sit in every summary window.
+/// capped at `now_ms`, and an event older than the log keeps ([`RETENTION_DAYS`]) left out. A use
+/// cannot come after its arrival (a browser clock running ahead would sit in every summary
+/// window), and a backdated one would only be pruned again (and could fill every day of every
+/// control at once).
 pub fn parse_batch(body: &[u8], now_ms: i64) -> Result<UsageBatch, &'static str> {
     let mut batch: UsageBatch = serde_json::from_slice(body).map_err(|_| BATCH_REFUSAL)?;
     check_batch(&batch)?;
+    let oldest = first_day(now_ms, RETENTION_DAYS);
     for e in &mut batch.events {
         e.ts_ms = e.ts_ms.min(now_ms);
     }
+    batch.events.retain(|e| day_of(e.ts_ms) >= oldest);
     Ok(batch)
 }
 
@@ -221,6 +232,10 @@ pub struct ControlLog {
 #[serde(deny_unknown_fields)]
 pub struct UsageLog {
     pub controls: Vec<ControlLog>,
+    /// Events dropped because they named a new control beyond [`MAX_CONTROLS`], ever: the
+    /// summary shows it, so a full key table is never silent.
+    #[serde(default)]
+    pub dropped: u64,
 }
 
 /// What [`UsageLog::record`] did with a batch.
@@ -265,6 +280,7 @@ impl UsageLog {
             add_use(&mut self.controls[idx].days, e.ts_ms);
             out.recorded += 1;
         }
+        self.dropped += out.dropped as u64;
         out
     }
 
@@ -311,6 +327,7 @@ impl UsageLog {
             from_ms: from_day * DAY_MS,
             to_ms: now_ms,
             controls,
+            dropped: self.dropped,
         }
     }
 }
@@ -348,6 +365,10 @@ pub fn parse_days(days: Option<&str>) -> Result<u32, &'static str> {
     let Some(text) = days else {
         return Ok(RETENTION_DAYS);
     };
+    // digits only: `u32::from_str` would also take "+5"
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(DAYS_REFUSAL);
+    }
     match text.parse::<u32>() {
         Ok(n) if (1..=RETENTION_DAYS).contains(&n) => Ok(n),
         _ => Err(DAYS_REFUSAL),
@@ -375,6 +396,8 @@ pub struct UsageSummary {
     pub from_ms: i64,
     pub to_ms: i64,
     pub controls: Vec<UsageRow>,
+    /// Events ever dropped for the control bound ([`UsageLog::dropped`]), not per window.
+    pub dropped: u64,
 }
 
 #[cfg(test)]

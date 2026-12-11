@@ -1049,6 +1049,17 @@ async fn a_usage_batch_is_recorded_saved_and_summed_per_control() {
 async fn a_bad_usage_batch_or_window_is_refused_and_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let (s, _rx) = state(&dir);
+    let seed = format!(
+        r#"{{"events":[{{"ts_ms":{},"page":"/","control":"add","kind":"click"}}]}}"#,
+        now_ms()
+    );
+    assert_eq!(
+        call(&s, "POST", "/api/ui-usage", &seed).await.0,
+        StatusCode::OK
+    );
+    let before = s.usage.log().await;
+    let file = dir.path().join("ui-usage.json");
+    let saved = std::fs::read(&file).unwrap();
     let (code, err) = call(
         &s,
         "POST",
@@ -1058,8 +1069,12 @@ async fn a_bad_usage_batch_or_window_is_refused_and_changes_nothing() {
     .await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
     assert_eq!(err["error"], vdisplay_config::usage::BATCH_REFUSAL);
-    assert_eq!(s.usage.log().await, Default::default());
-    assert!(!dir.path().join("ui-usage.json").exists(), "nothing saved");
+    assert_eq!(s.usage.log().await, before);
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        saved,
+        "the file is untouched"
+    );
     let (code, err) = call(&s, "GET", "/api/ui-usage/summary?days=0", "").await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
     assert_eq!(err["error"], vdisplay_config::usage::DAYS_REFUSAL);
@@ -1069,9 +1084,8 @@ async fn a_bad_usage_batch_or_window_is_refused_and_changes_nothing() {
 async fn a_usage_log_that_cannot_be_saved_answers_500_and_keeps_the_events() {
     let dir = tempfile::tempdir().unwrap();
     let (mut s, _rx) = state(&dir);
-    // the log's path is a directory: the write succeeds, the rename over it fails
-    let target = dir.path().join("taken");
-    std::fs::create_dir(&target).unwrap();
+    // the log's directory is missing: nothing to read, the save fails
+    let target = dir.path().join("taken").join("ui-usage.json");
     s.usage = Arc::new(crate::usage::UsageStore::open(target.clone()));
     let body = format!(
         r#"{{"events":[{{"ts_ms":{},"page":"/","control":"add","kind":"click"}}]}}"#,
@@ -1081,7 +1095,52 @@ async fn a_usage_log_that_cannot_be_saved_answers_500_and_keeps_the_events() {
     assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(err["error"].as_str().unwrap().contains("taken"), "{err}");
     assert_eq!(s.usage.log().await.controls.len(), 1, "kept in memory");
-    assert!(!dir.path().join("taken.tmp").exists(), "no temp file left");
+    assert!(!dir.path().join("taken").exists(), "nothing made");
+}
+
+#[tokio::test]
+async fn a_usage_log_that_cannot_be_read_is_never_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _rx) = state(&dir);
+    // a directory: reading it fails with something other than "not found"
+    let target = dir.path().join("unreadable");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("inside"), "kept").unwrap();
+    s.usage = Arc::new(crate::usage::UsageStore::open(target.clone()));
+    let body = format!(
+        r#"{{"events":[{{"ts_ms":{},"page":"/","control":"add","kind":"click"}}]}}"#,
+        now_ms()
+    );
+    let (code, err) = call(&s, "POST", "/api/ui-usage", &body).await;
+    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        err["error"].as_str().unwrap().contains("until a restart"),
+        "{err}"
+    );
+    assert_eq!(s.usage.log().await.controls.len(), 1, "kept in memory");
+    assert_eq!(
+        std::fs::read_to_string(target.join("inside")).unwrap(),
+        "kept"
+    );
+    assert!(
+        !dir.path().join("unreadable.tmp").exists(),
+        "no save was tried"
+    );
+}
+
+#[tokio::test]
+async fn a_usage_body_over_the_bound_is_refused_unread() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    let big = "x".repeat(vdisplay_config::usage::MAX_BODY_BYTES + 1);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/ui-usage")
+        .body(Body::from(big))
+        .unwrap();
+    let res = router(s.clone()).oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(s.usage.log().await, Default::default());
 }
 
 #[tokio::test]
@@ -1092,9 +1151,34 @@ async fn an_unreadable_usage_log_is_moved_aside_and_the_log_starts_empty() {
     let store = crate::usage::UsageStore::open(path.clone());
     assert_eq!(store.log().await, Default::default());
     assert!(!path.exists());
+    let bad: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with("ui-usage.json.") && n.ends_with(".bad"))
+        .collect();
+    assert_eq!(bad.len(), 1, "{bad:?}");
     assert_eq!(
-        std::fs::read_to_string(crate::usage::bad_path(&path)).unwrap(),
+        std::fs::read_to_string(dir.path().join(&bad[0])).unwrap(),
         "{not a log"
+    );
+    // the moved log does not freeze the store: a batch is saved
+    let (s, _rx) = state(&dir);
+    let s = AppState {
+        usage: Arc::new(store),
+        ..s
+    };
+    let body = format!(
+        r#"{{"events":[{{"ts_ms":{},"page":"/","control":"add","kind":"click"}}]}}"#,
+        now_ms()
+    );
+    assert_eq!(
+        call(&s, "POST", "/api/ui-usage", &body).await.0,
+        StatusCode::OK
+    );
+    assert!(path.exists());
+    assert_eq!(
+        crate::usage::bad_path(std::path::Path::new("/a/u.json"), 42),
+        std::path::PathBuf::from("/a/u.json.42.bad")
     );
     let missing = crate::usage::UsageStore::open(dir.path().join("none.json"));
     assert_eq!(missing.log().await, Default::default());

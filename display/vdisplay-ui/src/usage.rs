@@ -1,7 +1,7 @@
 //! The page's usage log (vstack#66, fleet rule airuleset#1450): ONE capture-phase listener on
 //! `document` for each of click / change / submit, so every control is covered, a new one too,
 //! with no per-control code. An event on an element inside a control
-//! (`usage::CONTROL_SELECTOR`) is recorded as (the page's path, the control's name
+//! (`usage::CONTROL_SELECTOR`) is recorded as (the page (`usage::PAGE`), the control's name
 //! (`usage::control_name`: its `data-testid`, else its `name`, else `<tag>`), the kind, the
 //! browser's now). The events wait in a buffer and go to `POST /api/ui-usage` every 10 s when there
 //! are any, at once at 200, and by `navigator.sendBeacon` when the page is hidden (a tab closed or
@@ -91,10 +91,7 @@ fn record(kind: UsageKind, ev: &web_sys::Event) {
         control.get_attribute("name").as_deref(),
         &control.tag_name(),
     );
-    let page = web_sys::window()
-        .and_then(|w| w.location().pathname().ok())
-        .unwrap_or_else(|| "/".into());
-    let event = UsageEvent::new(js_sys::Date::now() as i64, &page, &name, kind);
+    let event = UsageEvent::new(js_sys::Date::now() as i64, usage::PAGE, &name, kind);
     if let Some(full) = BUFFER.with(|b| b.borrow_mut().push(event)) {
         post(full);
     }

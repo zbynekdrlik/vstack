@@ -296,7 +296,7 @@ fn days_is_a_whole_number_from_one_to_the_retention() {
     assert_eq!(parse_days(None), Ok(RETENTION_DAYS));
     assert_eq!(parse_days(Some("1")), Ok(1));
     assert_eq!(parse_days(Some("400")), Ok(400));
-    for bad in ["0", "401", "-1", "1.5", "", "seven"] {
+    for bad in ["0", "401", "-1", "+5", "1.5", "", " 7", "seven"] {
         assert_eq!(parse_days(Some(bad)), Err(DAYS_REFUSAL), "{bad}");
     }
 }
@@ -308,4 +308,51 @@ fn the_log_round_trips_through_its_file_form_and_refuses_unknown_keys() {
     let text = serde_json::to_string(&log).unwrap();
     assert_eq!(serde_json::from_str::<UsageLog>(&text).unwrap(), log);
     assert!(serde_json::from_str::<UsageLog>(r#"{"controls":[],"x":1}"#).is_err());
+}
+
+#[test]
+fn a_posted_event_older_than_the_log_keeps_is_left_out() {
+    let oldest_kept = T0 - (i64::from(RETENTION_DAYS) - 1) * DAY_MS;
+    let first_ms = day_of(oldest_kept) * DAY_MS;
+    let body = format!(
+        r#"{{"events":[{{"ts_ms":{},"page":"/","control":"old","kind":"click"}},
+            {{"ts_ms":{first_ms},"page":"/","control":"kept","kind":"click"}}]}}"#,
+        first_ms - 1
+    );
+    let b = parse_batch(body.as_bytes(), T0).unwrap();
+    let names: Vec<&str> = b.events.iter().map(|e| e.control.as_str()).collect();
+    assert_eq!(
+        names,
+        ["kept"],
+        "the first kept day's first ms stays, the ms before goes"
+    );
+}
+
+#[test]
+fn dropped_events_are_counted_in_the_log_and_shown_by_the_summary() {
+    let mut log = UsageLog::default();
+    let many: Vec<UsageEvent> = (0..MAX_CONTROLS)
+        .map(|i| ev(T0, &format!("c{i}"), UsageKind::Click))
+        .collect();
+    log.record(&batch(many));
+    assert_eq!(log.dropped, 0);
+    log.record(&batch(vec![ev(T0, "x", UsageKind::Click); 2]));
+    log.record(&batch(vec![ev(T0, "y", UsageKind::Click)]));
+    assert_eq!(log.dropped, 3, "summed over batches");
+    assert_eq!(log.summary(T0, 1).dropped, 3);
+    // an older file without the field reads as none dropped
+    let old: UsageLog = serde_json::from_str(r#"{"controls":[]}"#).unwrap();
+    assert_eq!(old.dropped, 0);
+}
+
+#[test]
+fn the_e2e_names_the_same_controls_as_the_page() {
+    // the E2E's "every control has a name" check must look at what the page records
+    let spec = include_str!("../../vdisplay-ui/e2e/page.spec.ts");
+    assert!(
+        spec.contains(&format!("const CONTROLS = \"{CONTROL_SELECTOR}\";")),
+        "page.spec.ts's CONTROLS differs from CONTROL_SELECTOR"
+    );
+    assert_eq!(PAGE, "/");
+    const { assert!(MAX_BODY_BYTES > 60 * 1024 && MAX_BODY_BYTES <= 1024 * 1024) };
 }

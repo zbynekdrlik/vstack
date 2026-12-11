@@ -154,7 +154,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/schema", get(get_schema))
         .route(
             vdisplay_config::usage::INGEST_PATH,
-            axum::routing::post(crate::usage::ingest),
+            axum::routing::post(crate::usage::ingest).layer(axum::extract::DefaultBodyLimit::max(
+                vdisplay_config::usage::MAX_BODY_BYTES,
+            )),
         )
         .route(
             vdisplay_config::usage::SUMMARY_PATH,
