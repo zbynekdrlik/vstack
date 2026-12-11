@@ -1589,7 +1589,7 @@ dependencies = [
 
 [[package]]
 name = "vdisplay-config"
-version = "0.1.43"
+version = "0.1.44"
 dependencies = [
  "serde",
  "serde_json",
@@ -1597,15 +1597,17 @@ dependencies = [
 
 [[package]]
 name = "vdisplay-ui"
-version = "0.1.43"
+version = "0.1.44"
 dependencies = [
  "console_error_panic_hook",
  "futures",
  "gloo-net",
  "gloo-timers",
+ "js-sys",
  "leptos",
  "serde_json",
  "vdisplay-config",
+ "wasm-bindgen",
  "web-sys",
 ]
 

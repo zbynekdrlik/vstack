@@ -1,6 +1,6 @@
 [package]
 name = "vdisplay-ui"
-version = "0.1.43"
+version = "0.1.44"
 edition = "2021"
 description = "vdisplay's web page (vstack#51): Leptos CSR built to WASM by Trunk, embedded in the service"
 license = "MIT"
@@ -19,4 +19,6 @@ futures = "0.3"
 gloo-timers = { version = "0.3", features = ["futures"] }
 serde_json = "1"
 console_error_panic_hook = "0.1"
-web-sys = { version = "0.3", features = ["Location", "Window"] }
+web-sys = { version = "0.3", features = ["Location", "Window", "Navigator", "Document", "Element", "Event", "EventTarget", "Storage", "VisibilityState"] }
+wasm-bindgen = "0.2"
+js-sys = "0.3"

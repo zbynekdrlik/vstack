@@ -60,6 +60,9 @@ fn state(dir: &tempfile::TempDir) -> (AppState, watch::Receiver<Config>) {
             errors: vec![],
         }),
         connectors: Arc::new(|| vec!["HDMI-A-1".into(), "HDMI-A-2".into()]),
+        usage: Arc::new(crate::usage::UsageStore::open(
+            dir.path().join("ui-usage.json"),
+        )),
     };
     (s, rx)
 }
@@ -1000,4 +1003,201 @@ async fn the_cpu_set_is_saved_applied_and_its_refusal_warned() {
     call(&s, "PUT", "/api/config", &cfg.to_json()).await;
     let v = until(serde_json::json!([0, 1, 2, 3])).await;
     assert_eq!(v["cpus_error"], serde_json::Value::Null);
+}
+
+/// Now, ms since the epoch (the service stamps and windows by its own clock).
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+#[tokio::test]
+async fn a_usage_batch_is_recorded_saved_and_summed_per_control() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    let t = now_ms() - 1000;
+    let body = format!(
+        r#"{{"events":[{{"ts_ms":{t},"page":"/","control":"add","kind":"click"}},
+            {{"ts_ms":{},"page":"/","control":"add","kind":"click"}},
+            {{"ts_ms":{t},"page":"/","control":"config","kind":"submit"}}]}}"#,
+        t + 5
+    );
+    let (code, done) = call(&s, "POST", "/api/ui-usage", &body).await;
+    assert_eq!(code, StatusCode::OK, "{done}");
+    assert_eq!(done, serde_json::json!({"recorded": 3, "dropped": 0}));
+    // the file holds the whole log, read back by a new store (a restart)
+    let saved = crate::usage::UsageStore::open(dir.path().join("ui-usage.json"));
+    assert_eq!(saved.log().await, s.usage.log().await);
+    let (code, sum) = call(&s, "GET", "/api/ui-usage/summary", "").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(sum["days"], 400, "the default window is everything kept");
+    assert_eq!(sum["controls"][0]["control"], "add");
+    assert_eq!(sum["controls"][0]["count"], 2);
+    assert_eq!(sum["controls"][0]["days_used"], 1);
+    assert_eq!(sum["controls"][0]["first_ms"], t);
+    assert_eq!(sum["controls"][0]["last_ms"], t + 5);
+    assert_eq!(sum["controls"][1]["control"], "config");
+    assert_eq!(sum["controls"][1]["kind"], "submit");
+    let (code, one) = call(&s, "GET", "/api/ui-usage/summary?days=1", "").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(one["days"], 1);
+}
+
+#[tokio::test]
+async fn a_bad_usage_batch_or_window_is_refused_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    let seed = format!(
+        r#"{{"events":[{{"ts_ms":{},"page":"/","control":"add","kind":"click"}}]}}"#,
+        now_ms()
+    );
+    assert_eq!(
+        call(&s, "POST", "/api/ui-usage", &seed).await.0,
+        StatusCode::OK
+    );
+    let before = s.usage.log().await;
+    let file = dir.path().join("ui-usage.json");
+    let saved = std::fs::read(&file).unwrap();
+    let (code, err) = call(
+        &s,
+        "POST",
+        "/api/ui-usage",
+        r#"{"events":[{"ts_ms":1,"page":"/","control":"a","kind":"hover"}]}"#,
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"], vdisplay_config::usage::BATCH_REFUSAL);
+    assert_eq!(s.usage.log().await, before);
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        saved,
+        "the file is untouched"
+    );
+    let (code, err) = call(&s, "GET", "/api/ui-usage/summary?days=0", "").await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"], vdisplay_config::usage::DAYS_REFUSAL);
+}
+
+#[tokio::test]
+async fn a_usage_log_that_cannot_be_saved_answers_500_and_keeps_the_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _rx) = state(&dir);
+    // the log's directory is missing: nothing to read, the save fails
+    let target = dir.path().join("taken").join("ui-usage.json");
+    s.usage = Arc::new(crate::usage::UsageStore::open(target.clone()));
+    let body = format!(
+        r#"{{"events":[{{"ts_ms":{},"page":"/","control":"add","kind":"click"}}]}}"#,
+        now_ms()
+    );
+    let (code, err) = call(&s, "POST", "/api/ui-usage", &body).await;
+    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(err["error"].as_str().unwrap().contains("taken"), "{err}");
+    assert_eq!(s.usage.log().await.controls.len(), 1, "kept in memory");
+    assert!(!dir.path().join("taken").exists(), "nothing made");
+}
+
+#[tokio::test]
+async fn a_usage_log_that_cannot_be_read_is_never_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _rx) = state(&dir);
+    // a directory: reading it fails with something other than "not found"
+    let target = dir.path().join("unreadable");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("inside"), "kept").unwrap();
+    s.usage = Arc::new(crate::usage::UsageStore::open(target.clone()));
+    let body = format!(
+        r#"{{"events":[{{"ts_ms":{},"page":"/","control":"add","kind":"click"}}]}}"#,
+        now_ms()
+    );
+    let (code, err) = call(&s, "POST", "/api/ui-usage", &body).await;
+    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        err["error"].as_str().unwrap().contains("until a restart"),
+        "{err}"
+    );
+    assert_eq!(s.usage.log().await.controls.len(), 1, "kept in memory");
+    assert_eq!(
+        std::fs::read_to_string(target.join("inside")).unwrap(),
+        "kept"
+    );
+    assert!(
+        !dir.path().join("unreadable.tmp").exists(),
+        "no save was tried"
+    );
+}
+
+#[tokio::test]
+async fn a_usage_body_over_the_bound_is_refused_unread() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    let big = "x".repeat(vdisplay_config::usage::MAX_BODY_BYTES + 1);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/ui-usage")
+        .body(Body::from(big))
+        .unwrap();
+    let res = router(s.clone()).oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(s.usage.log().await, Default::default());
+}
+
+#[tokio::test]
+async fn an_unreadable_usage_log_is_moved_aside_and_the_log_starts_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui-usage.json");
+    std::fs::write(&path, "{not a log").unwrap();
+    let store = crate::usage::UsageStore::open(path.clone());
+    assert_eq!(store.log().await, Default::default());
+    assert!(!path.exists());
+    let bad: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with("ui-usage.json.") && n.ends_with(".bad"))
+        .collect();
+    assert_eq!(bad.len(), 1, "{bad:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(&bad[0])).unwrap(),
+        "{not a log"
+    );
+    // the moved log does not freeze the store: a batch is saved
+    let (s, _rx) = state(&dir);
+    let s = AppState {
+        usage: Arc::new(store),
+        ..s
+    };
+    let body = format!(
+        r#"{{"events":[{{"ts_ms":{},"page":"/","control":"add","kind":"click"}}]}}"#,
+        now_ms()
+    );
+    assert_eq!(
+        call(&s, "POST", "/api/ui-usage", &body).await.0,
+        StatusCode::OK
+    );
+    assert!(path.exists());
+    assert_eq!(
+        crate::usage::bad_path(std::path::Path::new("/a/u.json"), 42),
+        std::path::PathBuf::from("/a/u.json.42.bad")
+    );
+    let missing = crate::usage::UsageStore::open(dir.path().join("none.json"));
+    assert_eq!(missing.log().await, Default::default());
+}
+
+#[tokio::test]
+async fn an_empty_or_too_old_usage_batch_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    for body in [
+        r#"{"events":[]}"#.to_string(),
+        format!(
+            r#"{{"events":[{{"ts_ms":{},"page":"/","control":"add","kind":"click"}}]}}"#,
+            now_ms() - 401 * vdisplay_config::usage::DAY_MS
+        ),
+    ] {
+        let (code, done) = call(&s, "POST", "/api/ui-usage", &body).await;
+        assert_eq!(code, StatusCode::OK, "{done}");
+        assert_eq!(done, serde_json::json!({"recorded": 0, "dropped": 0}));
+    }
+    assert!(!dir.path().join("ui-usage.json").exists(), "no write");
 }

@@ -18,8 +18,11 @@ use vdisplay_config::{Config, Health, ScreenStatus, Sources, Status};
 /// How long the page waits before it connects to the status again.
 const RECONNECT: std::time::Duration = std::time::Duration::from_secs(1);
 
+mod usage;
+
 fn main() {
     console_error_panic_hook::set_once();
+    usage::install();
     mount_to_body(App);
 }
 
@@ -357,7 +360,7 @@ fn App() -> impl IntoView {
             .into_iter().map(|(k, s)| screen_view(k, s)).collect_view()}
         <section>
             <h2>"Config"</h2>
-            <form on:submit=save data-sources=move || if sources_read.get() { "read" } else { "reading" }>
+            <form data-testid="config" on:submit=save data-sources=move || if sources_read.get() { "read" } else { "reading" }>
                 {field("CPU cores, the whole service (0-1 or 0,2; blank = all)", "cpus", |f| f.cpus.clone(), |f, v| f.cpus = v)}
                 <label>
                     <span class="muted">"Screen"</span>
@@ -420,7 +423,7 @@ fn App() -> impl IntoView {
                 {field("Limiter ceiling dBFS (blank = off)", "limiter_ceiling_dbfs", |f| f.limiter_ceiling_dbfs.clone(), |f, v| f.limiter_ceiling_dbfs = v)}
                 {picked("DRM card", "card", |f| f.card.clone(), |f, v| f.card = v, |p| p.cards.clone())}
                 {picked("Mode (auto or WxH@Hz)", "mode", |f| f.mode.clone(), |f, v| f.mode = v, |p| p.modes.clone())}
-                <button type="submit" prop:disabled=move || saving.get()>"Save"</button>
+                <button type="submit" name="save" prop:disabled=move || saving.get()>"Save"</button>
                 <div id="message" class="message" class:bad=move || failed.get() class:ok=move || !failed.get()>
                     {move || message.get()}
                 </div>

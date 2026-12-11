@@ -22,6 +22,9 @@ struct Args {
     /// Where the HTTP API listens.
     #[arg(long, default_value = "0.0.0.0:8790")]
     listen: String,
+    /// The page's usage log (vstack#66). Missing = an empty log, created on the first batch.
+    #[arg(long, default_value = vdisplay::usage::DEFAULT_PATH)]
+    usage: PathBuf,
 }
 
 /// One NDI finder for the process's life (av-ndi's NdiFinder), made on the first listing.
@@ -127,6 +130,7 @@ async fn main() -> Result<()> {
         listing_wait: vdisplay::api::LISTING_WAIT,
         listing_since: Arc::default(),
         cpus,
+        usage: Arc::new(vdisplay::usage::UsageStore::open(args.usage)),
     };
     let running = state.running.clone();
     // systemd stops a unit with SIGTERM; a terminal with SIGINT.

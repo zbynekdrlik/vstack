@@ -372,3 +372,68 @@ test("the box's CPU cores are saved, applied and shown, and a bad list is refuse
   await expect(page.locator("#cpus")).toHaveText(coreText(start));
   expect(consoleLines).toEqual([]);
 });
+
+// vstack#66 (fleet rule airuleset#1450): every control is recorded by the page's usage log.
+// The same selector as vdisplay_config::usage::CONTROL_SELECTOR.
+const CONTROLS = "button, input, select, textarea, a[href], form, summary, [role=button], [data-testid]";
+
+async function used(request: import("@playwright/test").APIRequestContext, control: string, kind: string) {
+  const sum = await (await request.get("/api/ui-usage/summary")).json();
+  const row = sum.controls.find((r: any) => r.page === "/" && r.control === control && r.kind === kind);
+  return row ? row.count : 0;
+}
+
+// the page hides (a tab switched away): what it buffered goes by beacon at once
+async function hide(page: Page) {
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+}
+
+test("every control on the page has a name the usage log records", async ({ page }) => {
+  await open(page);
+  // the screen form shows every control the page has
+  const unnamed = await page.locator(CONTROLS).evaluateAll((els) =>
+    els
+      .filter((e) => !(e.getAttribute("data-testid") || "").trim() && !(e.getAttribute("name") || "").trim())
+      .map((e) => e.outerHTML.slice(0, 80)),
+  );
+  expect(unnamed).toEqual([]);
+  expect(await page.locator(CONTROLS).count()).toBeGreaterThan(15);
+  // a second screen in the form and its section on the page: still every control named
+  await page.locator("button[name=add]").click();
+  const after = await page.locator(CONTROLS).evaluateAll((els) =>
+    els.filter((e) => !(e.getAttribute("data-testid") || "").trim() && !(e.getAttribute("name") || "").trim()).length,
+  );
+  expect(after).toBe(0);
+  expect(consoleLines).toEqual([]);
+});
+
+test("using a control shows up in the usage summary, an automated session records nothing", async ({ page, browser, request }) => {
+  const add0 = await used(request, "add", "click");
+  const bw0 = await used(request, "bandwidth", "change");
+  // a Playwright page is an automated session (navigator.webdriver): nothing is recorded
+  await open(page);
+  await page.locator("button[name=add]").click();
+  await hide(page);
+  await page.waitForTimeout(1000);
+  expect(await used(request, "add", "click")).toBe(add0);
+  expect(consoleLines).toEqual([]);
+  // the same page as an operator's browser
+  const ctx = await browser.newContext();
+  const human = await ctx.newPage();
+  await human.addInitScript(() => Object.defineProperty(Navigator.prototype, "webdriver", { get: () => false }));
+  await open(human);
+  await human.locator("button[name=add]").click();
+  await human.locator("select[name=bandwidth]").selectOption("preview");
+  await hide(human);
+  await expect.poll(() => used(request, "add", "click")).toBe(add0 + 1);
+  expect(await used(request, "bandwidth", "change")).toBe(bw0 + 1);
+  const sum = await (await request.get("/api/ui-usage/summary?days=1")).json();
+  const add = sum.controls.find((r: any) => r.control === "add" && r.kind === "click");
+  expect(add.days_used).toBe(1);
+  expect(add.last_ms).toBeGreaterThanOrEqual(add.first_ms);
+  expect(consoleLines).toEqual([]);
+  await ctx.close();
+});

@@ -55,6 +55,8 @@ pub struct AppState {
     pub listing_since: Arc<Mutex<Option<Instant>>>,
     /// The process's CPU set, kept on the config's `cpus` (vstack#51): the status reads it.
     pub cpus: Arc<crate::cpus::Affinity>,
+    /// The page's usage log (vstack#66): `POST /api/ui-usage`, `GET /api/ui-usage/summary`.
+    pub usage: Arc<crate::usage::UsageStore>,
 }
 
 /// A run's id: when it started (ms since the epoch) and its pid, both hex.
@@ -150,6 +152,16 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ws", get(ws))
         .route("/api/sources", get(get_sources))
         .route("/api/schema", get(get_schema))
+        .route(
+            vdisplay_config::usage::INGEST_PATH,
+            axum::routing::post(crate::usage::ingest).layer(axum::extract::DefaultBodyLimit::max(
+                vdisplay_config::usage::MAX_BODY_BYTES,
+            )),
+        )
+        .route(
+            vdisplay_config::usage::SUMMARY_PATH,
+            get(crate::usage::summary),
+        )
         .fallback(page)
         .with_state(state)
 }
@@ -219,7 +231,7 @@ pub fn sources_from(
 
 /// What `/` says in a build without the page.
 pub const NO_PAGE: &str =
-    "vdisplay: the API is /api/status, /api/config, /api/sources, /api/schema and /api/ws; the page is not in this build";
+    "vdisplay: the API is /api/status, /api/config, /api/sources, /api/schema, /api/ws and /api/ui-usage/summary; the page is not in this build";
 
 async fn get_status(State(s): State<AppState>) -> Json<Status> {
     Json(s.status())
@@ -297,7 +309,7 @@ struct ApiError {
     error: String,
 }
 
-fn error(code: StatusCode, msg: String) -> Response {
+pub(crate) fn error(code: StatusCode, msg: String) -> Response {
     tracing::warn!("api: {msg}");
     (code, Json(ApiError { error: msg })).into_response()
 }
@@ -406,20 +418,26 @@ async fn get_schema(State(s): State<AppState>) -> Json<serde_json::Value> {
 
 /// Write a config file atomically: a temp file, flushed to disk, renamed over the old one.
 pub async fn save(path: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
+    write_atomic(path, cfg.to_json().as_bytes()).await
+}
+
+/// Write `bytes` to `path` atomically: a temp file (`<path>.tmp`), flushed to disk, renamed over
+/// the old one; a failed write leaves no temp file. The config and the usage log (vstack#66).
+pub async fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     let written = async {
         let mut f = tokio::fs::File::create(&tmp).await?;
-        f.write_all(cfg.to_json().as_bytes()).await?;
+        f.write_all(bytes).await?;
         f.sync_all().await?;
         drop(f);
         tokio::fs::rename(&tmp, path).await
     }
     .await;
     if let Err(e) = written {
-        // Leave no half-written temp file behind (the next PUT would overwrite it anyway).
+        // Leave no half-written temp file behind (the next write would overwrite it anyway).
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(e);
     }
@@ -429,7 +447,8 @@ pub async fn save(path: &std::path::Path, cfg: &Config) -> std::io::Result<()> {
     let synced = async { tokio::fs::File::open(dir).await?.sync_all().await }.await;
     if let Err(e) = synced {
         tracing::warn!(
-            "api: config saved, its directory {} not synced: {e}",
+            "api: {} saved, its directory {} not synced: {e}",
+            path.display(),
             dir.display()
         );
     }
