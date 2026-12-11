@@ -1183,3 +1183,21 @@ async fn an_unreadable_usage_log_is_moved_aside_and_the_log_starts_empty() {
     let missing = crate::usage::UsageStore::open(dir.path().join("none.json"));
     assert_eq!(missing.log().await, Default::default());
 }
+
+#[tokio::test]
+async fn an_empty_or_too_old_usage_batch_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    for body in [
+        r#"{"events":[]}"#.to_string(),
+        format!(
+            r#"{{"events":[{{"ts_ms":{},"page":"/","control":"add","kind":"click"}}]}}"#,
+            now_ms() - 401 * vdisplay_config::usage::DAY_MS
+        ),
+    ] {
+        let (code, done) = call(&s, "POST", "/api/ui-usage", &body).await;
+        assert_eq!(code, StatusCode::OK, "{done}");
+        assert_eq!(done, serde_json::json!({"recorded": 0, "dropped": 0}));
+    }
+    assert!(!dir.path().join("ui-usage.json").exists(), "no write");
+}

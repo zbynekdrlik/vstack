@@ -117,6 +117,10 @@ pub async fn ingest(State(s): State<AppState>, body: Bytes) -> Response {
             return crate::api::error(StatusCode::BAD_REQUEST, refusal.to_string());
         }
     };
+    if batch.events.is_empty() {
+        // nothing left to record (none sent, or all older than the log keeps): no write
+        return Json(vdisplay_config::usage::Recorded::default()).into_response();
+    }
     let store = &s.usage;
     let mut log = store.log.lock().await;
     // keys no longer kept free their slots before the batch takes any
