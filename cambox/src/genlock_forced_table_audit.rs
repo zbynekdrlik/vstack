@@ -30,9 +30,9 @@
 /// `Resolume` is the cg/program box (unknown inputs default audio).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoxClass {
-    /// The camera switcher (`10.77.9.202`): camera NDI inputs (silent) + a `cg` program input.
+    /// The camera switcher (strih-snv): camera NDI inputs (silent) + a `cg` program input.
     Strih,
-    /// The final program encoder (`10.77.9.204`): program (`2ME PGM`) + music/`mbc` audio sources.
+    /// The final program encoder (stream-snv): program (`2ME PGM`) + music/`mbc` audio sources.
     Stream,
     /// The 60fps projection box: camera NDI inputs only (all silent).
     Imag,
