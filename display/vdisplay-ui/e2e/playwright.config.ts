@@ -21,7 +21,7 @@ export default defineConfig({
   reporter: [["list"]],
   use: { baseURL: `http://127.0.0.1:${port}` },
   webServer: {
-    command: `rm -rf ${dir} && mkdir -p ${dir} && ${bin} --listen 127.0.0.1:${port} --config ${path.join(dir, "vdisplay.json")}`,
+    command: `rm -rf ${dir} && mkdir -p ${dir} && ${bin} --listen 127.0.0.1:${port} --config ${path.join(dir, "vdisplay.json")} --usage ${path.join(dir, "ui-usage.json")}`,
     url: `http://127.0.0.1:${port}/api/status`,
     reuseExistingServer: false,
     timeout: 30_000,

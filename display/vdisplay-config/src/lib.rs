@@ -7,6 +7,7 @@ pub mod cpus;
 pub mod form;
 pub mod health;
 pub mod schema;
+pub mod usage;
 
 pub use health::{
     judge, judge_screen, Health, HealthWindow, WindowRing, HEALTH_WINDOW_PERIODS, LISTING_WAIT_S,

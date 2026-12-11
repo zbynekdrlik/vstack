@@ -36,6 +36,9 @@ PrivateTmp=yes
 # writable (ProtectSystem=strict keeps all of /etc read-only). /dev for the DRM card and ALSA.
 ConfigurationDirectory=vstack
 ReadWritePaths=/etc/vstack /dev /run
+# The page's usage log (vstack#66), /var/lib/vdisplay/ui-usage.json: systemd creates the state
+# directory and keeps it writable under ProtectSystem=strict.
+StateDirectory=vdisplay
 
 [Install]
 WantedBy=multi-user.target

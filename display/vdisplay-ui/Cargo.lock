@@ -1603,9 +1603,11 @@ dependencies = [
  "futures",
  "gloo-net",
  "gloo-timers",
+ "js-sys",
  "leptos",
  "serde_json",
  "vdisplay-config",
+ "wasm-bindgen",
  "web-sys",
 ]
 

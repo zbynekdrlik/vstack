@@ -41,3 +41,14 @@ fn the_unit_lets_the_service_save_its_config() {
         values("ReadWritePaths")
     );
 }
+
+#[test]
+fn the_unit_gives_the_usage_log_its_state_directory() {
+    // vstack#66: the log lives in /var/lib/vdisplay, which ProtectSystem=strict keeps writable
+    // only as the unit's StateDirectory.
+    assert_eq!(values("StateDirectory"), ["vdisplay"]);
+    assert_eq!(
+        std::path::Path::new(vdisplay::usage::DEFAULT_PATH).parent(),
+        Some(std::path::Path::new("/var/lib/vdisplay"))
+    );
+}
