@@ -31,8 +31,11 @@ fn doc(c: &CamboxVideoCounters) -> Value {
 #[test]
 fn before_the_open_and_the_first_window_every_input_key_is_null_and_the_schema_stays_1() {
     let v = render_json(&meta(), &CounterSnapshot::default(), 1_795_143_005_000);
+    assert_eq!(
+        v["schema"], 1,
+        "additive keys: dcontroller refuses a schema above 1"
+    );
     assert_eq!(v["schema"], SCHEMA);
-    assert_eq!(SCHEMA, 1, "additive keys: dcontroller refuses a schema above 1");
     for key in [
         "capture_format",
         "capture_fps",
