@@ -12,7 +12,10 @@ fn version_line() -> String {
         .output()
         .expect("run camera-box --version");
     assert!(out.status.success(), "camera-box --version failed: {out:?}");
-    String::from_utf8(out.stdout).expect("utf-8").trim_end().to_string()
+    String::from_utf8(out.stdout)
+        .expect("utf-8")
+        .trim_end()
+        .to_string()
 }
 
 fn build_part(line: &str) -> String {
@@ -22,7 +25,11 @@ fn build_part(line: &str) -> String {
     let (version, build) = rest
         .split_once('+')
         .unwrap_or_else(|| panic!("no `+build` metadata in {line:?}"));
-    assert_eq!(version, env!("CARGO_PKG_VERSION"), "the release part: {line:?}");
+    assert_eq!(
+        version,
+        env!("CARGO_PKG_VERSION"),
+        "the release part: {line:?}"
+    );
     build.to_string()
 }
 
@@ -33,7 +40,9 @@ fn the_version_line_carries_the_build_as_semver_metadata_1593() {
     let commit = build.strip_prefix('g');
     let ok = build == "nogit"
         || commit.is_some_and(|c| {
-            c.len() == 10 && c.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            c.len() == 10
+                && c.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         });
     assert!(ok, "build metadata must be g<10 hex> or nogit: {line:?}");
 }
@@ -45,7 +54,13 @@ fn a_git_checkout_build_names_its_own_commit_1593() {
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .expect("run git");
-    assert!(head.status.success(), "this test runs in the repo checkout: {head:?}");
-    let head = String::from_utf8(head.stdout).expect("utf-8").trim().to_string();
+    assert!(
+        head.status.success(),
+        "this test runs in the repo checkout: {head:?}"
+    );
+    let head = String::from_utf8(head.stdout)
+        .expect("utf-8")
+        .trim()
+        .to_string();
     assert_eq!(build_part(&version_line()), format!("g{head}"));
 }

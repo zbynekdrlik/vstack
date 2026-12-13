@@ -222,7 +222,7 @@ fn resolve_display_config(
 
 /// Simple USB video capture to NDI streaming appliance
 #[derive(Parser, Debug)]
-#[command(author, version, about, long_about = None)]
+#[command(author, version = camera_box::build_id::VERSION, about, long_about = None)]
 struct Args {
     /// Path to configuration file
     #[arg(short, long, default_value = "/etc/camera-box/config.toml")]
