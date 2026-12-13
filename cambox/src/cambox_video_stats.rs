@@ -26,6 +26,13 @@
 //! `off|try|on`, `jumbo_ups`, `jumbo_downs`, `jumbo_down_last`, `probes_sent`, `probes_answered`).
 //! vstack keeps those cumulative since the link opened, so each fold STORES the newest window's
 //! values instead of adding them.
+//!
+//! Issue 1592 adds the camera's INPUT at the top level (the 12.12.2026 concert: cam4 ran on the
+//! Teradek receiver's 1280x720 @ 25 fps and cam1 / cam3 went black, and nothing outside the box could
+//! tell): `capture_format` (`width`, `height`, `fps`: the format negotiated at the open), and the
+//! newest 5-s window's `capture_fps`, `luma_p99`, `black` ([`crate::luma_levels::is_black`]) and
+//! `capture_window_at` (when that window ended, so a reader can tell a stalled capture). Null until
+//! known. Additive keys: the schema stays 1 (dcontroller refuses a newer one).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -75,6 +82,17 @@ pub struct CaptureWindow {
     pub starvation_repeats: u64,
     /// Blind-pacing sheds in the window (a unique captured frame not emitted).
     pub blind_shed: u64,
+}
+
+/// Issue 1592: the input side of one finished capture report window.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct InputWindow {
+    /// Frames captured per second over the window (the `Streaming:` line's captured fps).
+    pub fps: f64,
+    /// The 99th luma percentile of the newest sampled frame (`capture luma:`), `None` before one.
+    pub luma_p99: Option<u8>,
+    /// When the window ended, unix milliseconds.
+    pub at_unix_ms: u64,
 }
 
 /// The counters of one finished JPEG XS send window, taken from the vstack `SendWindow`.
@@ -160,6 +178,12 @@ pub struct CamboxVideoCounters {
     jxs_jumbo_down_last: AtomicU64,
     jxs_probes_sent: AtomicU64,
     jxs_probes_answered: AtomicU64,
+    capture_width: AtomicU64,
+    capture_height: AtomicU64,
+    capture_fps_milli: AtomicU64,
+    window_fps_milli: AtomicU64,
+    window_luma_p99: AtomicU64,
+    window_at_ms: AtomicU64,
 }
 
 impl Default for CamboxVideoCounters {
@@ -196,8 +220,27 @@ impl Default for CamboxVideoCounters {
             jxs_jumbo_down_last: AtomicU64::new(NONE),
             jxs_probes_sent: z(),
             jxs_probes_answered: z(),
+            capture_width: AtomicU64::new(NONE),
+            capture_height: AtomicU64::new(NONE),
+            capture_fps_milli: AtomicU64::new(NONE),
+            window_fps_milli: AtomicU64::new(NONE),
+            window_luma_p99: AtomicU64::new(NONE),
+            window_at_ms: AtomicU64::new(NONE),
         }
     }
+}
+
+/// A rate in thousandths, rounded (`None` = [`NONE`]: not a finite, non-negative number).
+fn milli(fps: f64) -> u64 {
+    if fps.is_finite() && fps >= 0.0 {
+        ((fps * 1000.0).round() as u64).min(NONE - 1)
+    } else {
+        NONE
+    }
+}
+
+fn from_milli(m: u64) -> f64 {
+    m as f64 / 1000.0
 }
 
 fn add(a: &AtomicU64, v: u64) {
@@ -255,6 +298,30 @@ impl CamboxVideoCounters {
             .store(w.capture_dropped_total, Ordering::Relaxed);
         self.capture_corrupted
             .store(w.corrupted_total, Ordering::Relaxed);
+    }
+
+    /// Issue 1592: the capture format negotiated at the open (the rate is `fps_num / fps_den`, a
+    /// zero denominator = no rate). Called once, before the capture loop.
+    pub fn note_capture_format(&self, width: u32, height: u32, fps_num: u32, fps_den: u32) {
+        self.capture_width
+            .store(u64::from(width), Ordering::Relaxed);
+        self.capture_height
+            .store(u64::from(height), Ordering::Relaxed);
+        let fps = if fps_den == 0 {
+            NONE
+        } else {
+            (u64::from(fps_num) * 1000 + u64::from(fps_den) / 2) / u64::from(fps_den)
+        };
+        self.capture_fps_milli.store(fps, Ordering::Relaxed);
+    }
+
+    /// Issue 1592: the newest finished report window's input (once per 5-s window, never per frame).
+    pub fn note_capture_input(&self, w: &InputWindow) {
+        self.window_fps_milli.store(milli(w.fps), Ordering::Relaxed);
+        self.window_luma_p99
+            .store(w.luma_p99.map_or(NONE, u64::from), Ordering::Relaxed);
+        self.window_at_ms
+            .store(w.at_unix_ms.min(NONE - 1), Ordering::Relaxed);
     }
 
     /// The JPEG XS link socket is up (its counters start here). Only the first call counts.
@@ -352,6 +419,12 @@ impl CamboxVideoCounters {
             jxs_jumbo_down_last: word(&self.jxs_jumbo_down_last, &JUMBO_DOWN_REASONS),
             jxs_probes_sent: get(&self.jxs_probes_sent),
             jxs_probes_answered: get(&self.jxs_probes_answered),
+            capture_width: opt(&self.capture_width),
+            capture_height: opt(&self.capture_height),
+            capture_fps_milli: opt(&self.capture_fps_milli),
+            window_fps_milli: opt(&self.window_fps_milli),
+            window_luma_p99: opt(&self.window_luma_p99),
+            window_at_ms: opt(&self.window_at_ms),
         }
     }
 }
@@ -391,6 +464,17 @@ pub struct CounterSnapshot {
     pub jxs_jumbo_down_last: Option<&'static str>,
     pub jxs_probes_sent: u64,
     pub jxs_probes_answered: u64,
+    /// Issue 1592: the negotiated capture size (`None` before the open was noted).
+    pub capture_width: Option<u64>,
+    pub capture_height: Option<u64>,
+    /// The negotiated capture rate in thousandths of a frame per second.
+    pub capture_fps_milli: Option<u64>,
+    /// The newest report window's captured rate in thousandths (`None` before a window).
+    pub window_fps_milli: Option<u64>,
+    /// The newest report window's luma p99 (`None` before a window or a luma sample).
+    pub window_luma_p99: Option<u64>,
+    /// When the newest report window ended, unix milliseconds.
+    pub window_at_ms: Option<u64>,
 }
 
 /// What a node is: fixed for the process lifetime.
@@ -554,6 +638,18 @@ pub fn render_json(meta: &NodeMeta, s: &CounterSnapshot, read_at_unix_ms: u64) -
             "counters_since": s.jxs_connected_at_ms.map(ts),
         }));
     }
+    // issue 1592: the input (additive keys, schema 1)
+    let capture_format = match (s.capture_width, s.capture_height) {
+        (Some(width), Some(height)) => json!({
+            "width": width,
+            "height": height,
+            "fps": s.capture_fps_milli.map(from_milli),
+        }),
+        _ => Value::Null,
+    };
+    let black = s
+        .window_luma_p99
+        .map(|p| crate::luma_levels::is_black(p.min(u64::from(u8::MAX)) as u8));
     json!({
         "schema": SCHEMA,
         "node": meta.node,
@@ -569,6 +665,11 @@ pub fn render_json(meta: &NodeMeta, s: &CounterSnapshot, read_at_unix_ms: u64) -
         "capture_corrupted": s.capture_corrupted,
         "emit_frames": s.emit_frames,
         "send_dropped_busy": s.jxs_dropped_busy,
+        "capture_format": capture_format,
+        "capture_fps": s.window_fps_milli.map(from_milli),
+        "luma_p99": s.window_luma_p99,
+        "black": black,
+        "capture_window_at": s.window_at_ms.map(ts),
         "connections": connections,
     })
 }
