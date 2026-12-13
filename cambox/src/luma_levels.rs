@@ -17,6 +17,19 @@ pub const LIMITED_RANGE_BLACK: u8 = 16;
 /// The highest luma code of the limited ("video") range.
 pub const LIMITED_RANGE_WHITE: u8 = 235;
 
+/// Issue 1592: a picture whose 99th luma percentile sits BELOW this code is black. Video black is
+/// [`LIMITED_RANGE_BLACK`] (16), a full-range black 0, and the grabber's no-signal fill read
+/// `p1=0 p99=0` in every black window of the 12.12.2026 concert (cam1, cam3, cam4); the 8 codes
+/// above video black take a black picture's noise. A lit picture has its brightest 1 % far above.
+pub const BLACK_P99_BAR: u8 = 24;
+
+const _: () = assert!(BLACK_P99_BAR > LIMITED_RANGE_BLACK);
+
+/// Whether a sampled picture with this 99th luma percentile is black ([`BLACK_P99_BAR`]).
+pub fn is_black(p99: u8) -> bool {
+    p99 < BLACK_P99_BAR
+}
+
 /// The luma levels of one sampled frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LumaLevels {

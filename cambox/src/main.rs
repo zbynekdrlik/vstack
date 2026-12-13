@@ -613,6 +613,9 @@ async fn run_capture_loop(
     // `:8896/video.json` by their own SCHED_OTHER thread. The capture loop folds each finished
     // 5-s window in (atomics, never per frame) and polls the JPEG XS window once a second.
     let video_counters = Arc::new(camera_box::cambox_video_stats::CamboxVideoCounters::default());
+    // Issue 1592 -- the input format negotiated at the open (the 12.12 cam4 ran 1280x720 @ 25 from
+    // its Teradek receiver and nothing outside the box could tell): the EVENT check grades it.
+    video_counters.note_capture_format(width, height, frame_rate.numerator, frame_rate.denominator);
     camera_box::cambox_video_http::start_from_env(
         camera_box::cambox_video_stats::NodeMeta::from_env(
             &resolved_hostname,
@@ -1818,6 +1821,15 @@ async fn run_capture_loop(
                                 corrupted_total: corrupted,
                                 starvation_repeats: window_repeats,
                                 blind_shed: window_blind_shed,
+                            },
+                        );
+                        // Issue 1592 -- and its input: the captured rate and the newest luma sample
+                        // (a black input reads `p99=0`, the 12.12 cam1 / cam3 / cam4 windows).
+                        video_counters.note_capture_input(
+                            &camera_box::cambox_video_stats::InputWindow {
+                                fps: cap_fps,
+                                luma_p99: last_luma.map(|l| l.p99),
+                                at_unix_ms: camera_box::cambox_video_stats::now_unix_ms(),
                             },
                         );
                         // #707 B1 — print the per-second emit/capture ring alongside the 5s
