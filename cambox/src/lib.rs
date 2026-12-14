@@ -14,6 +14,7 @@ pub use rig_core::affinity;
 // Issue 1487: the V4L2 capture device lives in vstack's av-capture (Linux only, like v4l).
 #[cfg(target_os = "linux")]
 pub use av_capture::capture;
+pub mod build_id;
 #[cfg(target_os = "linux")]
 pub mod config;
 #[cfg(target_os = "linux")]

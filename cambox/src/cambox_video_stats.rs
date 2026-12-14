@@ -406,7 +406,7 @@ pub struct NodeMeta {
     pub run_start_unix_ms: u64,
     /// `<boot id>:<process start ticks>` ([`run_id`]), `None` when unreadable.
     pub run_id: Option<String>,
-    /// The camera-box version.
+    /// The camera-box version with its build (`X.Y.Z+g<commit>`, issue 1593).
     pub version: String,
 }
 
@@ -423,7 +423,7 @@ impl NodeMeta {
             ),
             run_start_unix_ms: now_unix_ms(),
             run_id: read_run_id(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            version: crate::build_id::VERSION.to_string(),
         }
     }
 }
