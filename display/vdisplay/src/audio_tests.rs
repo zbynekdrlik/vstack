@@ -457,3 +457,31 @@ fn the_underrun_line_names_the_gap_the_floor_and_the_device() {
         "audio: 2 underrun(s): no sound pushed for 87 ms (queue floor 63 ms, device delay 61 ms)"
     );
 }
+
+/// vstack#73 review: the gap is measured when the underrun happens, so a close (0 channels)
+/// before the output thread looks does not turn it into 0 ms; a cleared queue (a new stream)
+/// drops the old stream's count.
+#[test]
+fn an_underrun_keeps_its_gap_through_a_close_and_a_clear_forgets_it() {
+    let c = Counters::default();
+    let q = queue(2);
+    q.push(&[0.5; 960], 2, 48_000, &c);
+    let mut out = vec![0.0f32; 960];
+    for _ in 0..3 {
+        let short = q.fill(&mut out);
+        q.note_fill(short, &c);
+    }
+    q.channels.store(0, Ordering::Relaxed);
+    assert_eq!(
+        q.take_underrun().map(|u| u.since_push),
+        Some(Duration::from_millis(30))
+    );
+    q.channels.store(2, Ordering::Relaxed);
+    q.fill(&mut out);
+    q.note_fill(true, &c);
+    assert!(q.take_underrun().is_some());
+    q.fill(&mut out);
+    q.note_fill(true, &c);
+    q.clear();
+    assert_eq!(q.take_underrun(), None);
+}

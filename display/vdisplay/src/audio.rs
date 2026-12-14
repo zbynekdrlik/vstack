@@ -84,8 +84,9 @@ pub struct Queue {
     largest_chunk: AtomicUsize,
     /// Underruns since the output thread last took them (vstack#73: one log line each).
     underruns_noted: AtomicU64,
-    /// `since_push` at the latest of them (samples, all channels).
-    underrun_gap: AtomicUsize,
+    /// `since_push` at the latest of them, as µs at the stream's rate and channels then (a
+    /// close or reopen before the output thread looks must not rescale it).
+    underrun_gap_us: AtomicU64,
 }
 
 /// Underruns the callback noted since the output thread last looked (vstack#73).
@@ -349,22 +350,26 @@ impl Queue {
     pub fn note_fill(&self, short: bool, counters: &Counters) {
         if short && self.playing.load(Ordering::Relaxed) {
             Counters::add(&counters.audio_underruns, 1);
-            self.underrun_gap
-                .store(self.since_push.load(Ordering::Relaxed), Ordering::Relaxed);
+            let gap = self.samples_duration(self.since_push.load(Ordering::Relaxed));
+            // the gap first, then the count: a taken count has at least its own gap stored
+            self.underrun_gap_us
+                .store(gap.as_micros() as u64, Ordering::Relaxed);
             self.underruns_noted.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// The underruns noted since the last call, if any (the output thread logs them).
+    /// The underruns noted since the last call, if any (the output thread logs them). The gap
+    /// is the latest one noted (one the callback notes meanwhile may already be in it): a log
+    /// line, nothing decides on it.
     pub fn take_underrun(&self) -> Option<Underrun> {
         let count = self.underruns_noted.swap(0, Ordering::Relaxed);
         if count == 0 {
             return None;
         }
-        let gap = self.underrun_gap.load(Ordering::Relaxed);
+        let gap = self.underrun_gap_us.load(Ordering::Relaxed);
         Some(Underrun {
             count,
-            since_push: self.samples_duration(gap),
+            since_push: Duration::from_micros(gap),
         })
     }
 
@@ -398,6 +403,8 @@ impl Queue {
         // under the lock: a short fill after the clear never sees the old `playing`
         self.playing.store(false, Ordering::Relaxed);
         drop(q);
+        // an underrun of the stream before is never logged against the next one
+        self.underruns_noted.store(0, Ordering::Relaxed);
         self.forget_sizes();
     }
 }
