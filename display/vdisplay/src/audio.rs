@@ -8,7 +8,9 @@ use crate::counters::Counters;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -80,6 +82,29 @@ pub struct Queue {
     since_push: AtomicUsize,
     /// The largest device callback since the queue was cleared (samples, all channels).
     largest_chunk: AtomicUsize,
+    /// Underruns since the output thread last took them (vstack#73: one log line each).
+    underruns_noted: AtomicU64,
+    /// `since_push` at the latest of them (samples, all channels).
+    underrun_gap: AtomicUsize,
+}
+
+/// Underruns the callback noted since the output thread last looked (vstack#73).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Underrun {
+    pub count: u64,
+    /// How long the device had been taking sound since the last push, at the latest one.
+    pub since_push: Duration,
+}
+
+/// The log line for `u`, with the queue's floor and the device's delay at that moment.
+pub fn underrun_line(u: Underrun, floor: Duration, device: Duration) -> String {
+    format!(
+        "audio: {} underrun(s): no sound pushed for {} ms (queue floor {} ms, device delay {} ms)",
+        u.count,
+        u.since_push.as_millis(),
+        floor.as_millis(),
+        device.as_millis()
+    )
 }
 
 /// How many pushes one window of [`WindowMax`] spans (~10 s of 33 ms NDI audio frames).
@@ -117,12 +142,8 @@ impl Queue {
 
     /// The queued sound's length.
     pub fn queued(&self) -> Duration {
-        let ch = self.channels.load(Ordering::Relaxed) as u64;
-        let rate = self.rate.load(Ordering::Relaxed) as u64;
-        if ch == 0 || rate == 0 {
-            return Duration::ZERO;
-        }
-        Duration::from_micros(self.lock().len() as u64 / ch * 1_000_000 / rate)
+        let len = self.lock().len();
+        self.samples_duration(len)
     }
 
     /// Append one source frame (`src_ch` channels at `rate`). A rate change empties the queue
@@ -328,7 +349,33 @@ impl Queue {
     pub fn note_fill(&self, short: bool, counters: &Counters) {
         if short && self.playing.load(Ordering::Relaxed) {
             Counters::add(&counters.audio_underruns, 1);
+            self.underrun_gap
+                .store(self.since_push.load(Ordering::Relaxed), Ordering::Relaxed);
+            self.underruns_noted.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// The underruns noted since the last call, if any (the output thread logs them).
+    pub fn take_underrun(&self) -> Option<Underrun> {
+        let count = self.underruns_noted.swap(0, Ordering::Relaxed);
+        if count == 0 {
+            return None;
+        }
+        let gap = self.underrun_gap.load(Ordering::Relaxed);
+        Some(Underrun {
+            count,
+            since_push: self.samples_duration(gap),
+        })
+    }
+
+    /// `n` interleaved samples at the queue's channel count and rate.
+    pub fn samples_duration(&self, n: usize) -> Duration {
+        let ch = self.channels.load(Ordering::Relaxed) as u64;
+        let rate = self.rate.load(Ordering::Relaxed) as u64;
+        if ch == 0 || rate == 0 {
+            return Duration::ZERO;
+        }
+        Duration::from_micros(n as u64 / ch * 1_000_000 / rate)
     }
 
     /// On a stream's first callback: put this (the callback's) thread at [`AUDIO_NICE`] and keep
@@ -394,6 +441,15 @@ pub fn run_output(
                                 "audio: callback thread stays at the unit's nice (errno {e})"
                             ),
                         }
+                    }
+                    if let Some(u) = queue.take_underrun() {
+                        let ch = queue.channels.load(Ordering::Relaxed) as usize;
+                        let floor = queue.samples_duration(queue.floor_samples(rate, ch));
+                        let device = queue.device_delay_us.load(Ordering::Relaxed).max(0) as u64;
+                        tracing::warn!(
+                            "{}",
+                            underrun_line(u, floor, Duration::from_micros(device))
+                        );
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
