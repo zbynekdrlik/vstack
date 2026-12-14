@@ -97,6 +97,17 @@ pub struct Underrun {
     pub since_push: Duration,
 }
 
+/// At most one underrun line per this long: a source that stops while the stream plays makes
+/// every callback short, and its line must not repeat 10 times a second (the line carries the
+/// count of all underruns since the one before).
+pub const UNDERRUN_LOG_EVERY: Duration = Duration::from_secs(10);
+
+/// Whether an underrun line may be written at `now` after the one at `last` (`None` = none
+/// yet on this stream).
+pub fn underrun_log_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|l| now.saturating_duration_since(l) >= UNDERRUN_LOG_EVERY)
+}
+
 /// The log line for `u`, with the queue's floor and the device's delay at that moment.
 pub fn underrun_line(u: Underrun, floor: Duration, device: Duration) -> String {
     format!(
@@ -354,7 +365,7 @@ impl Queue {
             // the gap first, then the count: a taken count has at least its own gap stored
             self.underrun_gap_us
                 .store(gap.as_micros() as u64, Ordering::Relaxed);
-            self.underruns_noted.fetch_add(1, Ordering::Relaxed);
+            self.underruns_noted.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -362,7 +373,8 @@ impl Queue {
     /// is the latest one noted (one the callback notes meanwhile may already be in it): a log
     /// line, nothing decides on it.
     pub fn take_underrun(&self) -> Option<Underrun> {
-        let count = self.underruns_noted.swap(0, Ordering::Relaxed);
+        // Acquire pairs with the callback's Release: the gap stored before the count is seen
+        let count = self.underruns_noted.swap(0, Ordering::Acquire);
         if count == 0 {
             return None;
         }
@@ -431,6 +443,7 @@ pub fn run_output(
             Ok(stream) => {
                 let opened = std::time::Instant::now();
                 let mut priority_logged = false;
+                let mut last_underrun_log = None;
                 // Only the sound's own settings reopen it: a picture-only change keeps it playing.
                 while running.load(Ordering::Relaxed)
                     && !failed.load(Ordering::Relaxed)
@@ -449,7 +462,10 @@ pub fn run_output(
                             ),
                         }
                     }
-                    if let Some(u) = queue.take_underrun() {
+                    let now = std::time::Instant::now();
+                    let due = underrun_log_due(last_underrun_log, now);
+                    if let Some(u) = due.then(|| queue.take_underrun()).flatten() {
+                        last_underrun_log = Some(now);
                         let ch = queue.channels.load(Ordering::Relaxed) as usize;
                         let floor = queue.samples_duration(queue.floor_samples(rate, ch));
                         let device = queue.device_delay_us.load(Ordering::Relaxed).max(0) as u64;

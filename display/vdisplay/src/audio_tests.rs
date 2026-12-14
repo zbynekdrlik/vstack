@@ -485,3 +485,14 @@ fn an_underrun_keeps_its_gap_through_a_close_and_a_clear_forgets_it() {
     q.clear();
     assert_eq!(q.take_underrun(), None);
 }
+
+#[test]
+fn an_underrun_line_is_written_at_most_once_per_period() {
+    let t = std::time::Instant::now();
+    assert!(underrun_log_due(None, t), "the first one at once");
+    assert!(!underrun_log_due(
+        Some(t),
+        t + UNDERRUN_LOG_EVERY - Duration::from_millis(1)
+    ));
+    assert!(underrun_log_due(Some(t), t + UNDERRUN_LOG_EVERY));
+}
