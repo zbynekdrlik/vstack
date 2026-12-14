@@ -385,6 +385,21 @@ impl Queue {
         })
     }
 
+    /// The underruns to log at `now`, if a line is due after the one at `last` (then `last`
+    /// becomes `now`); while not due they keep adding up for the next line.
+    pub fn underrun_to_log(
+        &self,
+        last: &mut Option<std::time::Instant>,
+        now: std::time::Instant,
+    ) -> Option<Underrun> {
+        if !underrun_log_due(*last, now) {
+            return None;
+        }
+        let u = self.take_underrun()?;
+        *last = Some(now);
+        Some(u)
+    }
+
     /// `n` interleaved samples at the queue's channel count and rate.
     pub fn samples_duration(&self, n: usize) -> Duration {
         let ch = self.channels.load(Ordering::Relaxed) as u64;
@@ -415,7 +430,8 @@ impl Queue {
         // under the lock: a short fill after the clear never sees the old `playing`
         self.playing.store(false, Ordering::Relaxed);
         drop(q);
-        // an underrun of the stream before is never logged against the next one
+        // an underrun of the stream before is not logged against the next one (best effort: a
+        // callback already past its `playing` check may still add one count after this)
         self.underruns_noted.store(0, Ordering::Relaxed);
         self.forget_sizes();
     }
@@ -430,6 +446,8 @@ pub fn run_output(
     running: Arc<AtomicBool>,
 ) {
     let mut warned: Option<String> = None;
+    // across reopens: a source that flaps must not log more than one line per period
+    let mut last_underrun_log = None;
     while running.load(Ordering::Relaxed) {
         let whole = config.borrow().clone();
         let cfg = whole.audio.clone();
@@ -443,7 +461,6 @@ pub fn run_output(
             Ok(stream) => {
                 let opened = std::time::Instant::now();
                 let mut priority_logged = false;
-                let mut last_underrun_log = None;
                 // Only the sound's own settings reopen it: a picture-only change keeps it playing.
                 while running.load(Ordering::Relaxed)
                     && !failed.load(Ordering::Relaxed)
@@ -463,9 +480,7 @@ pub fn run_output(
                         }
                     }
                     let now = std::time::Instant::now();
-                    let due = underrun_log_due(last_underrun_log, now);
-                    if let Some(u) = due.then(|| queue.take_underrun()).flatten() {
-                        last_underrun_log = Some(now);
+                    if let Some(u) = queue.underrun_to_log(&mut last_underrun_log, now) {
                         let ch = queue.channels.load(Ordering::Relaxed) as usize;
                         let floor = queue.samples_duration(queue.floor_samples(rate, ch));
                         let device = queue.device_delay_us.load(Ordering::Relaxed).max(0) as u64;

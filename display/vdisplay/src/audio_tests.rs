@@ -487,7 +487,36 @@ fn an_underrun_keeps_its_gap_through_a_close_and_a_clear_forgets_it() {
 }
 
 #[test]
-fn an_underrun_line_is_written_at_most_once_per_period() {
+fn underruns_are_taken_for_a_line_at_most_once_per_period_and_add_up_meanwhile() {
+    let c = Counters::default();
+    let q = queue(2);
+    q.push(&[0.5; 960], 2, 48_000, &c);
+    let mut out = vec![0.0f32; 960];
+    q.fill(&mut out);
+    q.note_fill(false, &c);
+    let t = std::time::Instant::now();
+    let mut last = None;
+    assert_eq!(q.underrun_to_log(&mut last, t), None, "nothing to log");
+    assert_eq!(last, None, "no line, no period started");
+    q.fill(&mut out);
+    q.note_fill(true, &c);
+    assert_eq!(q.underrun_to_log(&mut last, t).map(|u| u.count), Some(1));
+    assert_eq!(last, Some(t));
+    q.note_fill(true, &c);
+    let soon = t + UNDERRUN_LOG_EVERY - Duration::from_millis(1);
+    assert_eq!(q.underrun_to_log(&mut last, soon), None, "not due yet");
+    q.note_fill(true, &c);
+    let later = t + UNDERRUN_LOG_EVERY;
+    assert_eq!(
+        q.underrun_to_log(&mut last, later).map(|u| u.count),
+        Some(2),
+        "both since the line before"
+    );
+    assert_eq!(last, Some(later));
+}
+
+#[test]
+fn an_underrun_line_is_due_at_most_once_per_period() {
     let t = std::time::Instant::now();
     assert!(underrun_log_due(None, t), "the first one at once");
     assert!(!underrun_log_due(
