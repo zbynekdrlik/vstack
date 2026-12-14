@@ -400,6 +400,16 @@ impl Queue {
         Some(u)
     }
 
+    /// The floor at the stream's own `rate` and `ch` (vstack#73 review 4: a new source rate may
+    /// already be in `rate` while this stream still plays the old one).
+    pub fn floor_duration(&self, rate: u32, ch: usize) -> Duration {
+        if rate == 0 || ch == 0 {
+            return Duration::ZERO;
+        }
+        let n = self.floor_samples(rate, ch) as u64;
+        Duration::from_micros(n / ch as u64 * 1_000_000 / rate as u64)
+    }
+
     /// `n` interleaved samples at the queue's channel count and rate.
     pub fn samples_duration(&self, n: usize) -> Duration {
         let ch = self.channels.load(Ordering::Relaxed) as u64;
@@ -482,7 +492,7 @@ pub fn run_output(
                     let now = std::time::Instant::now();
                     if let Some(u) = queue.underrun_to_log(&mut last_underrun_log, now) {
                         let ch = queue.channels.load(Ordering::Relaxed) as usize;
-                        let floor = queue.samples_duration(queue.floor_samples(rate, ch));
+                        let floor = queue.floor_duration(rate, ch);
                         let device = queue.device_delay_us.load(Ordering::Relaxed).max(0) as u64;
                         tracing::warn!(
                             "{}",

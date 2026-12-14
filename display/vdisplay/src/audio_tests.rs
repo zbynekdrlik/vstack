@@ -525,3 +525,19 @@ fn an_underrun_line_is_due_at_most_once_per_period() {
     ));
     assert!(underrun_log_due(Some(t), t + UNDERRUN_LOG_EVERY));
 }
+
+#[test]
+fn the_logged_floor_is_at_the_streams_own_rate() {
+    let c = Counters::default();
+    let q = queue(2);
+    q.push(&vec![0.0; 9_600], 2, 48_000, &c); // a 100 ms frame
+    let mut out = vec![0f32; 960];
+    q.fill(&mut out);
+    // 100 ms frame + 10 ms callback + 20 ms margin
+    assert_eq!(q.floor_duration(48_000, 2), Duration::from_millis(130));
+    // a new source rate noted while the 48 kHz stream still plays: still read at 48 kHz
+    q.rate.store(44_100, Ordering::Relaxed);
+    assert_eq!(q.floor_duration(48_000, 2), Duration::from_millis(130));
+    assert_eq!(q.floor_duration(0, 2), Duration::ZERO);
+    assert_eq!(q.floor_duration(48_000, 0), Duration::ZERO);
+}
