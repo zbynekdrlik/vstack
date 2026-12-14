@@ -8,7 +8,9 @@ use crate::counters::Counters;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -80,6 +82,41 @@ pub struct Queue {
     since_push: AtomicUsize,
     /// The largest device callback since the queue was cleared (samples, all channels).
     largest_chunk: AtomicUsize,
+    /// Underruns since the output thread last took them (vstack#73: one log line each).
+    underruns_noted: AtomicU64,
+    /// `since_push` at the latest of them, as µs at the stream's rate and channels then (a
+    /// close or reopen before the output thread looks must not rescale it).
+    underrun_gap_us: AtomicU64,
+}
+
+/// Underruns the callback noted since the output thread last looked (vstack#73).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Underrun {
+    pub count: u64,
+    /// How long the device had been taking sound since the last push, at the latest one.
+    pub since_push: Duration,
+}
+
+/// At most one underrun line per this long: a source that stops while the stream plays makes
+/// every callback short, and its line must not repeat 10 times a second (the line carries the
+/// count of all underruns since the one before).
+pub const UNDERRUN_LOG_EVERY: Duration = Duration::from_secs(10);
+
+/// Whether an underrun line may be written at `now` after the one at `last` (`None` = none
+/// yet on this stream).
+pub fn underrun_log_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|l| now.saturating_duration_since(l) >= UNDERRUN_LOG_EVERY)
+}
+
+/// The log line for `u`, with the queue's floor and the device's delay at that moment.
+pub fn underrun_line(u: Underrun, floor: Duration, device: Duration) -> String {
+    format!(
+        "audio: {} underrun(s): no sound pushed for {} ms (queue floor {} ms, device delay {} ms)",
+        u.count,
+        u.since_push.as_millis(),
+        floor.as_millis(),
+        device.as_millis()
+    )
 }
 
 /// How many pushes one window of [`WindowMax`] spans (~10 s of 33 ms NDI audio frames).
@@ -117,12 +154,8 @@ impl Queue {
 
     /// The queued sound's length.
     pub fn queued(&self) -> Duration {
-        let ch = self.channels.load(Ordering::Relaxed) as u64;
-        let rate = self.rate.load(Ordering::Relaxed) as u64;
-        if ch == 0 || rate == 0 {
-            return Duration::ZERO;
-        }
-        Duration::from_micros(self.lock().len() as u64 / ch * 1_000_000 / rate)
+        let len = self.lock().len();
+        self.samples_duration(len)
     }
 
     /// Append one source frame (`src_ch` channels at `rate`). A rate change empties the queue
@@ -328,7 +361,63 @@ impl Queue {
     pub fn note_fill(&self, short: bool, counters: &Counters) {
         if short && self.playing.load(Ordering::Relaxed) {
             Counters::add(&counters.audio_underruns, 1);
+            let gap = self.samples_duration(self.since_push.load(Ordering::Relaxed));
+            // the gap first, then the count: a taken count has at least its own gap stored
+            self.underrun_gap_us
+                .store(gap.as_micros() as u64, Ordering::Relaxed);
+            self.underruns_noted.fetch_add(1, Ordering::Release);
         }
+    }
+
+    /// The underruns noted since the last call, if any (the output thread logs them). The gap
+    /// is the latest one noted (one the callback notes meanwhile may already be in it): a log
+    /// line, nothing decides on it.
+    pub fn take_underrun(&self) -> Option<Underrun> {
+        // Acquire pairs with the callback's Release: the gap stored before the count is seen
+        let count = self.underruns_noted.swap(0, Ordering::Acquire);
+        if count == 0 {
+            return None;
+        }
+        let gap = self.underrun_gap_us.load(Ordering::Relaxed);
+        Some(Underrun {
+            count,
+            since_push: Duration::from_micros(gap),
+        })
+    }
+
+    /// The underruns to log at `now`, if a line is due after the one at `last` (then `last`
+    /// becomes `now`); while not due they keep adding up for the next line.
+    pub fn underrun_to_log(
+        &self,
+        last: &mut Option<std::time::Instant>,
+        now: std::time::Instant,
+    ) -> Option<Underrun> {
+        if !underrun_log_due(*last, now) {
+            return None;
+        }
+        let u = self.take_underrun()?;
+        *last = Some(now);
+        Some(u)
+    }
+
+    /// The floor at the stream's own `rate` and `ch` (vstack#73 review 4: a new source rate may
+    /// already be in `rate` while this stream still plays the old one).
+    pub fn floor_duration(&self, rate: u32, ch: usize) -> Duration {
+        if rate == 0 || ch == 0 {
+            return Duration::ZERO;
+        }
+        let n = self.floor_samples(rate, ch) as u64;
+        Duration::from_micros(n / ch as u64 * 1_000_000 / rate as u64)
+    }
+
+    /// `n` interleaved samples at the queue's channel count and rate.
+    pub fn samples_duration(&self, n: usize) -> Duration {
+        let ch = self.channels.load(Ordering::Relaxed) as u64;
+        let rate = self.rate.load(Ordering::Relaxed) as u64;
+        if ch == 0 || rate == 0 {
+            return Duration::ZERO;
+        }
+        Duration::from_micros(n as u64 / ch * 1_000_000 / rate)
     }
 
     /// On a stream's first callback: put this (the callback's) thread at [`AUDIO_NICE`] and keep
@@ -351,6 +440,9 @@ impl Queue {
         // under the lock: a short fill after the clear never sees the old `playing`
         self.playing.store(false, Ordering::Relaxed);
         drop(q);
+        // an underrun of the stream before is not logged against the next one (best effort: a
+        // callback already past its `playing` check may still add one count after this)
+        self.underruns_noted.store(0, Ordering::Relaxed);
         self.forget_sizes();
     }
 }
@@ -364,6 +456,8 @@ pub fn run_output(
     running: Arc<AtomicBool>,
 ) {
     let mut warned: Option<String> = None;
+    // across reopens: a source that flaps must not log more than one line per period
+    let mut last_underrun_log = None;
     while running.load(Ordering::Relaxed) {
         let whole = config.borrow().clone();
         let cfg = whole.audio.clone();
@@ -394,6 +488,16 @@ pub fn run_output(
                                 "audio: callback thread stays at the unit's nice (errno {e})"
                             ),
                         }
+                    }
+                    let now = std::time::Instant::now();
+                    if let Some(u) = queue.underrun_to_log(&mut last_underrun_log, now) {
+                        let ch = queue.channels.load(Ordering::Relaxed) as usize;
+                        let floor = queue.floor_duration(rate, ch);
+                        let device = queue.device_delay_us.load(Ordering::Relaxed).max(0) as u64;
+                        tracing::warn!(
+                            "{}",
+                            underrun_line(u, floor, Duration::from_micros(device))
+                        );
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }

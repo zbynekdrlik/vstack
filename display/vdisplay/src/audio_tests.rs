@@ -407,3 +407,137 @@ fn a_new_source_rate_counts_no_underrun_while_the_output_rebuilds() {
     q.note_fill(short, &c);
     assert_eq!(c.audio_underruns.load(Ordering::Relaxed), 0);
 }
+
+/// vstack#73 ask 3: each underrun is logged with how long no sound had been pushed, so a log
+/// tells an arrival gap from a slow drain. The callback only notes it; the output thread logs.
+#[test]
+fn an_underrun_notes_how_long_no_sound_was_pushed() {
+    let c = Counters::default();
+    let q = queue(2);
+    q.push(&[0.5; 960], 2, 48_000, &c);
+    let mut out = vec![0.0f32; 960];
+    let short = q.fill(&mut out);
+    q.note_fill(short, &c);
+    assert_eq!(q.take_underrun(), None, "no underrun yet");
+    for _ in 0..3 {
+        let short = q.fill(&mut out);
+        q.note_fill(short, &c);
+    }
+    // 4 callbacks of 10 ms taken since the push, the last 3 short
+    assert_eq!(
+        q.take_underrun(),
+        Some(Underrun {
+            count: 3,
+            since_push: Duration::from_millis(40),
+        })
+    );
+    assert_eq!(q.take_underrun(), None, "taken once");
+    q.push(&[0.5; 960], 2, 48_000, &c);
+    q.fill(&mut out);
+    let short = q.fill(&mut out);
+    q.note_fill(short, &c);
+    assert_eq!(
+        q.take_underrun(),
+        Some(Underrun {
+            count: 1,
+            since_push: Duration::from_millis(20),
+        }),
+        "the gap counts from the last push"
+    );
+}
+
+#[test]
+fn the_underrun_line_names_the_gap_the_floor_and_the_device() {
+    let u = Underrun {
+        count: 2,
+        since_push: Duration::from_millis(87),
+    };
+    assert_eq!(
+        underrun_line(u, Duration::from_millis(63), Duration::from_micros(61_500)),
+        "audio: 2 underrun(s): no sound pushed for 87 ms (queue floor 63 ms, device delay 61 ms)"
+    );
+}
+
+/// vstack#73 review: the gap is measured when the underrun happens, so a close (0 channels)
+/// before the output thread looks does not turn it into 0 ms; a cleared queue (a new stream)
+/// drops the old stream's count.
+#[test]
+fn an_underrun_keeps_its_gap_through_a_close_and_a_clear_forgets_it() {
+    let c = Counters::default();
+    let q = queue(2);
+    q.push(&[0.5; 960], 2, 48_000, &c);
+    let mut out = vec![0.0f32; 960];
+    for _ in 0..3 {
+        let short = q.fill(&mut out);
+        q.note_fill(short, &c);
+    }
+    q.channels.store(0, Ordering::Relaxed);
+    assert_eq!(
+        q.take_underrun().map(|u| u.since_push),
+        Some(Duration::from_millis(30))
+    );
+    q.channels.store(2, Ordering::Relaxed);
+    q.fill(&mut out);
+    q.note_fill(true, &c);
+    assert!(q.take_underrun().is_some());
+    q.fill(&mut out);
+    q.note_fill(true, &c);
+    q.clear();
+    assert_eq!(q.take_underrun(), None);
+}
+
+#[test]
+fn underruns_are_taken_for_a_line_at_most_once_per_period_and_add_up_meanwhile() {
+    let c = Counters::default();
+    let q = queue(2);
+    q.push(&[0.5; 960], 2, 48_000, &c);
+    let mut out = vec![0.0f32; 960];
+    q.fill(&mut out);
+    q.note_fill(false, &c);
+    let t = std::time::Instant::now();
+    let mut last = None;
+    assert_eq!(q.underrun_to_log(&mut last, t), None, "nothing to log");
+    assert_eq!(last, None, "no line, no period started");
+    q.fill(&mut out);
+    q.note_fill(true, &c);
+    assert_eq!(q.underrun_to_log(&mut last, t).map(|u| u.count), Some(1));
+    assert_eq!(last, Some(t));
+    q.note_fill(true, &c);
+    let soon = t + UNDERRUN_LOG_EVERY - Duration::from_millis(1);
+    assert_eq!(q.underrun_to_log(&mut last, soon), None, "not due yet");
+    q.note_fill(true, &c);
+    let later = t + UNDERRUN_LOG_EVERY;
+    assert_eq!(
+        q.underrun_to_log(&mut last, later).map(|u| u.count),
+        Some(2),
+        "both since the line before"
+    );
+    assert_eq!(last, Some(later));
+}
+
+#[test]
+fn an_underrun_line_is_due_at_most_once_per_period() {
+    let t = std::time::Instant::now();
+    assert!(underrun_log_due(None, t), "the first one at once");
+    assert!(!underrun_log_due(
+        Some(t),
+        t + UNDERRUN_LOG_EVERY - Duration::from_millis(1)
+    ));
+    assert!(underrun_log_due(Some(t), t + UNDERRUN_LOG_EVERY));
+}
+
+#[test]
+fn the_logged_floor_is_at_the_streams_own_rate() {
+    let c = Counters::default();
+    let q = queue(2);
+    q.push(&vec![0.0; 9_600], 2, 48_000, &c); // a 100 ms frame
+    let mut out = vec![0f32; 960];
+    q.fill(&mut out);
+    // 100 ms frame + 10 ms callback + 20 ms margin
+    assert_eq!(q.floor_duration(48_000, 2), Duration::from_millis(130));
+    // a new source rate noted while the 48 kHz stream still plays: still read at 48 kHz
+    q.rate.store(44_100, Ordering::Relaxed);
+    assert_eq!(q.floor_duration(48_000, 2), Duration::from_millis(130));
+    assert_eq!(q.floor_duration(0, 2), Duration::ZERO);
+    assert_eq!(q.floor_duration(48_000, 0), Duration::ZERO);
+}
