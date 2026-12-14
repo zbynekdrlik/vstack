@@ -407,3 +407,53 @@ fn a_new_source_rate_counts_no_underrun_while_the_output_rebuilds() {
     q.note_fill(short, &c);
     assert_eq!(c.audio_underruns.load(Ordering::Relaxed), 0);
 }
+
+/// vstack#73 ask 3: each underrun is logged with how long no sound had been pushed, so a log
+/// tells an arrival gap from a slow drain. The callback only notes it; the output thread logs.
+#[test]
+fn an_underrun_notes_how_long_no_sound_was_pushed() {
+    let c = Counters::default();
+    let q = queue(2);
+    q.push(&[0.5; 960], 2, 48_000, &c);
+    let mut out = vec![0.0f32; 960];
+    let short = q.fill(&mut out);
+    q.note_fill(short, &c);
+    assert_eq!(q.take_underrun(), None, "no underrun yet");
+    for _ in 0..3 {
+        let short = q.fill(&mut out);
+        q.note_fill(short, &c);
+    }
+    // 4 callbacks of 10 ms taken since the push, the last 3 short
+    assert_eq!(
+        q.take_underrun(),
+        Some(Underrun {
+            count: 3,
+            since_push: Duration::from_millis(40),
+        })
+    );
+    assert_eq!(q.take_underrun(), None, "taken once");
+    q.push(&[0.5; 960], 2, 48_000, &c);
+    q.fill(&mut out);
+    let short = q.fill(&mut out);
+    q.note_fill(short, &c);
+    assert_eq!(
+        q.take_underrun(),
+        Some(Underrun {
+            count: 1,
+            since_push: Duration::from_millis(20),
+        }),
+        "the gap counts from the last push"
+    );
+}
+
+#[test]
+fn the_underrun_line_names_the_gap_the_floor_and_the_device() {
+    let u = Underrun {
+        count: 2,
+        since_push: Duration::from_millis(87),
+    };
+    assert_eq!(
+        underrun_line(u, Duration::from_millis(63), Duration::from_micros(61_500)),
+        "audio: 2 underrun(s): no sound pushed for 87 ms (queue floor 63 ms, device delay 61 ms)"
+    );
+}
