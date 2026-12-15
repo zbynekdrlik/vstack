@@ -329,6 +329,7 @@ fn a_drawn_buffer_the_delay_line_drops_goes_back_to_the_pool() {
 struct FakeCanvas {
     format: OutFormat,
     strips: std::cell::RefCell<Vec<(usize, Range<usize>)>>,
+    cleared: std::cell::RefCell<Vec<usize>>,
     made: std::cell::Cell<usize>,
     grow: std::cell::Cell<Result<(), ()>>,
     skew: usize,
@@ -339,6 +340,7 @@ impl FakeCanvas {
         Self {
             format,
             strips: Default::default(),
+            cleared: Default::default(),
             made: std::cell::Cell::new(2),
             grow: std::cell::Cell::new(Ok(())),
             skew: 0,
@@ -361,6 +363,10 @@ impl Canvas for FakeCanvas {
         let n = self.made.get();
         self.made.set(n + 1);
         Ok(n + self.skew)
+    }
+    fn clear(&self, idx: usize) -> bool {
+        self.cleared.borrow_mut().push(idx);
+        idx < self.made.get() + self.skew
     }
     fn draw_rows(
         &self,
@@ -659,4 +665,61 @@ fn the_drawer_says_each_problem_once() {
         1,
         "{text}"
     );
+}
+
+/// vstack#79: the screen whose source left gets a free buffer cleared to black, marked black so
+/// the flip thread does not count it presented; with no buffer to take, nothing.
+#[test]
+fn black_is_a_free_buffer_cleared_and_marked() {
+    let out = FakeCanvas::new(OutFormat::Uyvy);
+    let pool = Pool::new(2, 3);
+    let c = Counters::default();
+    let mut d = quiet();
+    let black = d.black(&out, &pool, &c).expect("buffer 1 is free");
+    assert_eq!((black.idx, black.black), (1, true));
+    assert_eq!(black.bytes, out.buffer_bytes());
+    assert_eq!(*out.cleared.borrow(), vec![1]);
+    assert!(
+        out.strips.borrow().is_empty(),
+        "nothing drawn, only cleared"
+    );
+    // none free: a new one is made and cleared
+    let made = d.black(&out, &pool, &c).expect("buffer 2 is made");
+    assert_eq!((made.idx, pool.count()), (2, 3));
+    // the bound reached: nothing, counted as a dropped picture
+    assert!(d.black(&out, &pool, &c).is_none());
+    assert_eq!(c.video_dropped.load(Ordering::Relaxed), 1);
+    drop(made);
+    // a clear that fails gives its buffer back
+    let mut gone = FakeCanvas::new(OutFormat::Uyvy);
+    gone.skew = 0;
+    gone.made.set(0);
+    assert!(d.black(&gone, &pool, &c).is_none());
+    assert_eq!(pool.free_count(), 1, "buffer 2 is free again");
+    // a picture is never marked black
+    let (f, _) = lent(FOURCC_UYVY, vec![1; 64]);
+    let drawn = d.draw(&out, &pool, f, Duration::ZERO, &c).expect("drawn");
+    assert!(!drawn.black);
+    drop(black);
+}
+
+/// vstack#79: a cut lets the waiting frame go and moves the epoch, a plain clear does not move
+/// it, and a frame taken carries the epoch it was put in.
+#[test]
+fn a_cut_moves_the_epoch_and_a_frame_carries_its_own() {
+    let mb = Mailbox::<u32>::default();
+    let c = Counters::default();
+    let t = Instant::now();
+    mb.put(1, t, &c);
+    assert_eq!(mb.take_tagged(Duration::ZERO), Some((1, t, 0)));
+    mb.put(2, t, &c);
+    mb.cut();
+    assert_eq!(mb.epoch(), 1);
+    assert!(mb.take(Duration::ZERO).is_none(), "the cut frame went");
+    mb.put(3, t, &c);
+    mb.clear();
+    assert_eq!(mb.epoch(), 1, "a clear is no cut");
+    mb.put(4, t, &c);
+    assert_eq!(mb.take_tagged(Duration::ZERO), Some((4, t, 1)));
+    assert_eq!(c.video_dropped.load(Ordering::Relaxed), 0);
 }

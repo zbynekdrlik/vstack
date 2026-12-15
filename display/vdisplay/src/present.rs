@@ -29,6 +29,9 @@ struct Slot<F> {
     frame: Option<(F, Instant)>,
     /// A [`Mailbox::wake`] not yet seen by a take.
     woken: bool,
+    /// Moved by each [`Mailbox::cut`] (the screen's source left, vstack#79): a frame in the slot
+    /// was put after the last cut, so it is of this epoch.
+    epoch: u64,
 }
 
 impl<F> Default for Mailbox<F> {
@@ -37,6 +40,7 @@ impl<F> Default for Mailbox<F> {
             slot: Mutex::new(Slot {
                 frame: None,
                 woken: false,
+                epoch: 0,
             }),
             ready: Condvar::new(),
         }
@@ -63,11 +67,16 @@ impl<F> Mailbox<F> {
     /// The waiting frame and its arrival, waiting up to `timeout` for one; `None` at once after
     /// a [`Self::wake`].
     pub fn take(&self, timeout: Duration) -> Option<(F, Instant)> {
+        self.take_tagged(timeout).map(|(f, at, _)| (f, at))
+    }
+
+    /// [`Self::take`] with the frame's epoch (the cuts before it, [`Self::cut`]).
+    pub fn take_tagged(&self, timeout: Duration) -> Option<(F, Instant, u64)> {
         let deadline = Instant::now() + timeout;
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(f) = slot.frame.take() {
-                return Some(f);
+            if let Some((f, at)) = slot.frame.take() {
+                return Some((f, at, slot.epoch));
             }
             if std::mem::take(&mut slot.woken) {
                 return None;
@@ -89,6 +98,23 @@ impl<F> Mailbox<F> {
     pub fn wake(&self) {
         self.slot.lock().unwrap_or_else(|e| e.into_inner()).woken = true;
         self.ready.notify_all();
+    }
+
+    /// The cuts so far ([`Self::cut`]).
+    pub fn epoch(&self) -> u64 {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner()).epoch
+    }
+
+    /// The screen's source left (vstack#79): the waiting frame goes and the epoch moves, under
+    /// one lock, so a frame taken later is known to be of a next source.
+    pub fn cut(&self) {
+        let old = {
+            let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            slot.epoch += 1;
+            slot.frame.take()
+        };
+        self.ready.notify_all();
+        drop(old);
     }
 
     /// Let the waiting frame go (the source is gone).
@@ -196,6 +222,9 @@ pub struct Drawn {
     pub bytes: usize,
     /// The copy's own time (the strips, not the pauses between them).
     pub draw: Duration,
+    /// Cleared to black, not a source's picture (vstack#79): the flip thread shows it but does
+    /// not count it presented.
+    pub black: bool,
     pool: Arc<Pool>,
 }
 
@@ -206,6 +235,7 @@ impl Drawn {
             idx,
             bytes,
             draw: Duration::ZERO,
+            black: false,
             pool: pool.clone(),
         }
     }
@@ -230,6 +260,9 @@ impl Drop for Drawn {
 impl DelayItem for Drawn {
     fn bytes(&self) -> usize {
         self.bytes
+    }
+    fn is_black(&self) -> bool {
+        self.black
     }
 }
 
@@ -306,6 +339,8 @@ pub trait Canvas {
     fn buffer_bytes(&self) -> usize;
     /// Make one more buffer: its index.
     fn add_buffer(&self) -> anyhow::Result<usize>;
+    /// Clear buffer `idx` to black (vstack#79); `false` = no such buffer.
+    fn clear(&self, idx: usize) -> bool;
     /// Draw rows `rows` of a frame into buffer `idx`; `false` = not drawable.
     fn draw_rows(
         &self,
@@ -383,30 +418,7 @@ impl Drawer {
             );
             self.noted_conversion = true;
         }
-        let idx = match pool.acquire() {
-            Acquire::Free(i) => i,
-            Acquire::Make(n) => match out.add_buffer() {
-                Ok(i) if i == n => {
-                    pool.made(n);
-                    i
-                }
-                made => {
-                    if !self.warned_grow {
-                        tracing::warn!(
-                            "video: a buffer beyond {n}: {}; the picture waits in fewer",
-                            made.map_or_else(|e| format!("{e:#}"), |i| format!("index {i}"))
-                        );
-                        self.warned_grow = true;
-                    }
-                    Counters::add(&counters.video_dropped, 1);
-                    return None;
-                }
-            },
-            Acquire::Full => {
-                Counters::add(&counters.video_dropped, 1);
-                return None;
-            }
-        };
+        let idx = self.buffer(out, pool, counters)?;
         // taken before the draw: a failed one gives the buffer back when it drops
         let mut drawn = Drawn::new(idx, out.buffer_bytes(), pool);
         let maps = &mut self.maps;
@@ -428,6 +440,58 @@ impl Drawer {
                 None
             }
         }
+    }
+
+    /// A buffer to draw into: a free one, else a new one (up to `pool`'s bound); `None` = none
+    /// (`video_dropped`).
+    fn buffer(
+        &mut self,
+        out: &impl Canvas,
+        pool: &Arc<Pool>,
+        counters: &Counters,
+    ) -> Option<usize> {
+        match pool.acquire() {
+            Acquire::Free(i) => Some(i),
+            Acquire::Make(n) => match out.add_buffer() {
+                Ok(i) if i == n => {
+                    pool.made(n);
+                    Some(i)
+                }
+                made => {
+                    if !self.warned_grow {
+                        tracing::warn!(
+                            "video: a buffer beyond {n}: {}; the picture waits in fewer",
+                            made.map_or_else(|e| format!("{e:#}"), |i| format!("index {i}"))
+                        );
+                        self.warned_grow = true;
+                    }
+                    Counters::add(&counters.video_dropped, 1);
+                    None
+                }
+            },
+            Acquire::Full => {
+                Counters::add(&counters.video_dropped, 1);
+                None
+            }
+        }
+    }
+
+    /// A buffer of `out` cleared to black, for the screen whose source left (vstack#79): the old
+    /// source's last picture must not stay on screen. `None` = no buffer to clear.
+    pub fn black(
+        &mut self,
+        out: &impl Canvas,
+        pool: &Arc<Pool>,
+        counters: &Counters,
+    ) -> Option<Drawn> {
+        let idx = self.buffer(out, pool, counters)?;
+        // taken first: a failed clear gives the buffer back when it drops
+        let mut drawn = Drawn::new(idx, out.buffer_bytes(), pool);
+        if !out.clear(idx) {
+            return None;
+        }
+        drawn.black = true;
+        Some(drawn)
     }
 }
 
