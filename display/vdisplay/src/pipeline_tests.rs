@@ -1902,3 +1902,90 @@ fn the_flip_side_hands_back_the_buffer_on_screen_unfreed() {
     drop(on_screen);
     assert_eq!(pool.free_count(), 3, "freed by the caller");
 }
+
+/// vstack#73: after a 100 ms arrival gap, `lowest_latency` trims the queue back to its floor.
+/// The trim drops the excess and cuts the picture's wait by as much, so the move's net effect on
+/// the A/V offset is ~0; a streak keyed by that net's sign flipped on µs rounding and never
+/// confirmed, and the queue stayed ~123 ms for good (the 14.12. simulation).
+#[test]
+fn after_an_arrival_gap_the_lowest_latency_trims_back_to_the_floor() {
+    let t = Instant::now();
+    let mut path = AudioPath::new(AudioSettings::default(), t);
+    let q = stereo_queue();
+    q.device_delay_us.store(60_000, Ordering::Relaxed);
+    let c = Counters::default();
+    let picture = pic(25_000);
+    let mut out = vec![0f32; 960];
+    let mut next_frame = 0u64;
+    let mut frames = 0u64;
+    let mut queued_before_gap = None;
+    for ms in 0..30_000u64 {
+        // the arrivals pause 100 ms at 5 s, then catch up (what came late arrives at once)
+        let gap = (5_000..5_100).contains(&ms);
+        while !gap && next_frame <= ms * 1000 {
+            path.on_audio(sound(48_000, vec![0.0; 3_200]), t, &q, &c, &picture);
+            let now = picture.hold_us.load(Ordering::Relaxed);
+            let step = slew(now, picture.hold_target_us.load(Ordering::Relaxed));
+            picture.hold_us.store(step, Ordering::Relaxed);
+            c.picture_hold_us.store(step, Ordering::Relaxed);
+            frames += 1;
+            next_frame = frames * 100_000 / 3;
+        }
+        if ms == 4_999 {
+            queued_before_gap = Some(q.queued().as_micros() as i64);
+        }
+        if ms >= 35 && (ms - 35) % 10 == 0 {
+            let short = q.fill(&mut out);
+            q.note_fill(short, &c);
+        }
+    }
+    let before = queued_before_gap.expect("read at 5 s");
+    let after = q.queued().as_micros() as i64;
+    // back within a frame (33.3 ms) of where it played before the gap, not raised for good
+    assert!(
+        after <= before + 33_400,
+        "queued {after} µs at 30 s, {before} µs before the gap"
+    );
+}
+
+/// vstack#73: a move's side is the sound's own move when it moves, else the picture's wait's;
+/// a trim (a drop with the wait cut by as much) is -1 however the sizes round.
+#[test]
+fn a_moves_side_is_the_sounds_move_else_the_waits() {
+    let mv = |drop_us: u64, pad_us: u64, hold_us: i64| Move {
+        drop: Duration::from_micros(drop_us),
+        pad: Duration::from_micros(pad_us),
+        hold_us,
+    };
+    assert_eq!(mv(30_000, 0, 70_000).side(100_000), -1, "a trim");
+    assert_eq!(
+        mv(30_000, 0, 130_000).side(100_000),
+        -1,
+        "a drop, a longer wait"
+    );
+    assert_eq!(mv(1, 0, 100_000).side(100_000), -1, "a drop alone");
+    assert_eq!(mv(0, 20_000, 100_000).side(100_000), 1, "a pad");
+    assert_eq!(mv(0, 1, 50_000).side(100_000), 1, "a pad, a shorter wait");
+    assert_eq!(mv(0, 0, 130_000).side(100_000), -1, "a longer wait");
+    assert_eq!(mv(0, 0, 70_000).side(100_000), 1, "a shorter wait");
+    assert_eq!(mv(0, 0, 100_000).side(100_000), 0, "nothing");
+    // the moves `plan` makes: a lowest_latency trim (80 ms dropped, the wait 175 -> 95 ms)
+    let trim = plan(
+        AudioSync::LowestLatency,
+        200_000,
+        140_000,
+        60_000,
+        25_000,
+        175_000,
+    );
+    assert!(!trim.drop.is_zero() && trim.hold_us < 175_000, "{trim:?}");
+    assert_eq!(trim.side(175_000), -1);
+    // lip_sync: a late sound dropped to the floor, the picture then waits longer
+    let late = plan(AudioSync::LipSync, 200_000, 150_000, 30_000, 25_000, 0);
+    assert!(!late.drop.is_zero() && late.hold_us > 0, "{late:?}");
+    assert_eq!(late.side(0), -1);
+    // lip_sync: an early sound padded, the picture's wait cut to 0
+    let early = plan(AudioSync::LipSync, 80_000, 20_000, 20_000, 200_000, 50_000);
+    assert!(!early.pad.is_zero() && early.hold_us == 0, "{early:?}");
+    assert_eq!(early.side(50_000), 1);
+}
