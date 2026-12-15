@@ -288,10 +288,6 @@ pub const HOLD_STEP_US: i64 = 4_000;
 /// on arrival these are drawn output buffers ([`Drawn`]); a copied frame works too (tests).
 pub trait DelayItem {
     fn bytes(&self) -> usize;
-    /// Black, not a source's picture (vstack#79): taking it does not move the hold.
-    fn is_black(&self) -> bool {
-        false
-    }
 }
 
 impl DelayItem for ReceivedFrame {
@@ -454,18 +450,13 @@ impl<F: DelayItem> Shared<F> {
                 Some(at) if at + hold <= now => {
                     // the oldest left after the prune is the newest due one (just read)
                     let (frame, at) = held.pop_front()?;
-                    let due = at + hold;
-                    if frame.is_black() {
-                        // no source's picture (vstack#79): the wait for the sound stays
-                        return Some((frame, at, due));
-                    }
                     let next = slew(
                         self.hold_us.load(Ordering::Relaxed),
                         self.hold_target_us.load(Ordering::Relaxed),
                     );
                     self.hold_us.store(next, Ordering::Relaxed);
                     counters.picture_hold_us.store(next, Ordering::Relaxed);
-                    return Some((frame, at, due));
+                    return Some((frame, at, at + hold));
                 }
                 Some(at) => (at + hold).min(deadline),
                 None => deadline,
@@ -733,19 +724,6 @@ struct OwnerState {
     /// state for the screen (its sound path) is stale when this moved past what it saw, whichever
     /// step (picture or sound) took the screen up.
     taken: u64,
-    /// The receiver that left the screen to reconnect and kept its last picture on it (0 =
-    /// none), and its source's name (hashed, [`source_key`]): a join by another receiver or of
-    /// another source cuts that picture (vstack#79 review 2).
-    kept_by: u64,
-    kept_source: u64,
-}
-
-/// A source name as [`OwnerState::kept_source`] holds it.
-fn source_key(source: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    source.hash(&mut h);
-    h.finish()
 }
 
 impl Owner {
@@ -839,17 +817,10 @@ fn feeding<F, R>(
     }
     if owner.shown != id {
         owner.taken += 1;
-        let kept = owner.kept_by;
         if owner.shown != 0 {
-            // the receiver it left had not left it yet: its pictures and measurements go, and
-            // its last picture with them (vstack#79)
-            reset(sink, true);
-        } else if kept != 0 && (kept != id || owner.kept_source != source_key(show.source)) {
-            // a picture kept over a reconnect, but another receiver or another source (the
-            // fleet default resolved elsewhere) takes the screen: not its picture (vstack#79)
-            sink.arrivals.cut();
+            // the receiver it left had not left it yet: its pictures and measurements go
+            reset(sink);
         }
-        owner.kept_by = 0;
         owner.shown = id;
         sink.counters
             .set_receive(Some((show.options.color.name(), show.bandwidth)));
@@ -877,58 +848,25 @@ pub fn join<F>(
     feeding(id, sink, &show, |_| ());
 }
 
-/// A screen this receiver no longer shows (another source picked, the screen gone or given to
-/// another receiver): nothing of it stays measured, and its last picture goes: the screen turns
-/// black until a next source's frame (vstack#79). A screen another receiver shows meanwhile is
-/// left alone; the assignment is the supervisor's and stays.
+/// A screen this receiver no longer shows (a lost source, another source picked, the screen
+/// gone): nothing of it stays measured. A screen another receiver shows meanwhile is left alone;
+/// the assignment is the supervisor's and stays.
 pub fn leave<F>(id: u64, sink: &Sink<F>) {
-    gone(id, sink, None);
-}
-
-/// [`leave`] for a reconnect to `source` (a silent gap, a failed capture, a new format): its
-/// last picture stays on screen meanwhile, no black flicker. A screen given to another receiver
-/// meanwhile still turns black, and so does one the next join gives to another receiver or
-/// source ([`OwnerState::kept_by`]).
-pub fn leave_reconnecting<F>(id: u64, sink: &Sink<F>, source: &str) {
-    gone(id, sink, Some(source));
-}
-
-fn gone<F>(id: u64, sink: &Sink<F>, reconnecting: Option<&str>) {
     let mut owner = sink.owner.lock();
     if owner.shown != id {
-        if owner.kept_by == id && reconnecting.is_none() {
-            // it left over a reconnect and leaves for good now: its kept picture goes
-            owner.kept_by = 0;
-            sink.arrivals.cut();
-        }
         return;
     }
     owner.shown = 0;
-    match reconnecting {
-        Some(source) if owner.assigned == id => {
-            owner.kept_by = id;
-            owner.kept_source = source_key(source);
-            reset(sink, false);
-        }
-        _ => {
-            owner.kept_by = 0;
-            reset(sink, true);
-        }
-    }
+    reset(sink);
 }
 
-/// Nothing of the source the screen showed stays (the owner lock is held); `black`: nor its last
-/// picture, the drawer shows black until a next source's frame (vstack#79).
-fn reset<F>(sink: &Sink<F>, black: bool) {
+/// Nothing of the source the screen showed stays (the owner lock is held).
+fn reset<F>(sink: &Sink<F>) {
     let c = &sink.counters;
     c.set_source(None);
     c.set_receive(None);
     // the old source's frames go with it (an SDK buffer holds its receiver open)
-    if black {
-        sink.arrivals.cut();
-    } else {
-        sink.arrivals.clear();
-    }
+    sink.arrivals.clear();
     sink.shared.clear();
     // and its queued sound: none of it plays before the next source's (the floor's sizes too)
     sink.queue.clear();
@@ -963,15 +901,9 @@ pub struct Show<'a> {
 }
 
 /// The supervisor gives `sink` to receiver `id` (vstack#67 review): it alone knows which
-/// receiver feeds which screen. A picture another receiver kept over its reconnect goes at once
-/// (vstack#79): the new one may take long to connect, or never.
+/// receiver feeds which screen.
 pub fn assign<F>(sink: &Sink<F>, id: u64) {
-    let mut owner = sink.owner.lock();
-    owner.assigned = id;
-    if owner.kept_by != 0 && owner.kept_by != id {
-        owner.kept_by = 0;
-        sink.arrivals.cut();
-    }
+    sink.owner.lock().assigned = id;
 }
 
 /// Hand a picture to the screens of `sinks` given to receiver `id`: one SDK buffer, shared by
@@ -1226,15 +1158,8 @@ pub fn run_feed(
             }
         }
         *connected_to.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        // a reconnect to the same source keeps its last picture on screen meanwhile; a stopped
-        // receiver (another source picked) leaves black (vstack#79)
-        let reconnecting = running.load(Ordering::Relaxed);
         for f in &fed {
-            if reconnecting {
-                leave_reconnecting(id, &f.sink, &name);
-            } else {
-                leave(id, &f.sink);
-            }
+            leave(id, &f.sink);
         }
     }
 }
@@ -1304,7 +1229,7 @@ pub fn run_video(
         let stop = AtomicBool::new(false);
         // the screen's log span (vstack#67) goes with the drawer
         let span = tracing::Span::current();
-        let on_screen = std::thread::scope(|s| {
+        std::thread::scope(|s| {
             let drawer = std::thread::Builder::new()
                 .name("vdisplay-draw".into())
                 .spawn_scoped(s, || {
@@ -1314,9 +1239,9 @@ pub fn run_video(
             if let Err(e) = drawer {
                 tracing::warn!("video: starting the drawer: {e}; reopening in {RETRY:?}");
                 std::thread::sleep(RETRY);
-                return None;
+                return;
             }
-            let (failed, on_screen) = flip_frames(
+            let failed = flip_frames(
                 &out,
                 out.buffer_bytes(),
                 &pool,
@@ -1332,11 +1257,8 @@ pub fn run_video(
             if failed {
                 std::thread::sleep(RETRY);
             }
-            on_screen
         });
-        // the drawer is joined: the scanned-out buffer and what it drew for this output go
-        // before the output does
-        drop(on_screen);
+        // the drawer is joined: what it drew for this output goes before the output does
         shared.clear();
         // Reopened (a failure, a picture change) or stopping: the old output's delay no longer
         // holds until a frame is shown on the new one.
@@ -1348,9 +1270,7 @@ pub fn run_video(
 
 /// The flip side of one open: take the newest due drawn buffer, flip it in, count it presented;
 /// the buffer it replaces on screen goes back to the pool. Returns on a stop or a picture change
-/// (`false`) or a failed flip (`true`: the caller waits [`RETRY`] and reopens), with the buffer
-/// still scanned out: the caller lets it go only once the drawer stopped, so the drawer never
-/// draws or clears into it.
+/// (`false`) or a failed flip (`true`: the caller waits [`RETRY`] and reopens).
 #[allow(clippy::too_many_arguments)]
 pub fn flip_frames(
     out: &impl Screen,
@@ -1362,7 +1282,7 @@ pub fn flip_frames(
     counters: &Counters,
     running: &AtomicBool,
     console: &mut crate::console::Console,
-) -> (bool, Option<Drawn>) {
+) -> bool {
     let mut last_console = Instant::now();
     // the open scans buffer 0 out (cleared): it is free once another is on screen
     let mut on_screen = Some(Drawn::on_screen(buffer_bytes, pool));
@@ -1379,10 +1299,6 @@ pub fn flip_frames(
             continue;
         }
         match out.flip_to(drawn.idx) {
-            Ok(()) if drawn.black => {
-                // no source's picture (vstack#79): nothing presented, nothing measured
-                on_screen = Some(drawn);
-            }
             Ok(()) => {
                 counters.note_draw(drawn.draw);
                 shared.presented(at, due, Instant::now(), counters);
@@ -1392,11 +1308,12 @@ pub fn flip_frames(
             Err(e) => {
                 Counters::add(&counters.video_dropped, 1);
                 tracing::warn!("video: {}: {e:#}; reopening in {RETRY:?}", out.label());
-                return (true, on_screen);
+                return true;
             }
         }
     }
-    (false, on_screen)
+    drop(on_screen);
+    false
 }
 
 /// The drawer of one open: each arriving frame drawn into a free output buffer ([`Drawer`]),
@@ -1411,28 +1328,12 @@ pub fn draw_frames<F: VideoFrame>(
     stop: &AtomicBool,
 ) {
     let mut drawer = Drawer::default();
-    // the epoch the screen shows: the open's buffer 0 is black, so the epoch at the open
-    let mut shown = arrivals.epoch();
     while !stop.load(Ordering::Relaxed) {
-        let now = arrivals.epoch();
-        if now != shown {
-            // the screen's source left (vstack#79): black, newer than any frame of it still
-            // offered; tried again on the next pass when no buffer could be cleared
-            if let Some(black) = drawer.black(out, pool, counters) {
-                shared.offer(black, Instant::now(), counters);
-                shown = now;
-            }
-        }
-        let Some((frame, at, epoch)) = arrivals.take_tagged(Duration::from_millis(200)) else {
+        let Some((frame, at)) = arrivals.take(Duration::from_millis(200)) else {
             continue;
         };
         if let Some(drawn) = drawer.draw(out, pool, frame, shared.hold(), counters) {
-            if arrivals.epoch() != epoch {
-                // its source left while it was drawn: not shown (its buffer goes back)
-                continue;
-            }
             shared.offer(drawn, at, counters);
-            shown = epoch;
         }
     }
 }
