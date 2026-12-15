@@ -598,21 +598,25 @@ fn a_refused_delay_marks_the_stream_failed_and_a_real_one_does_not() {
     assert_eq!(q.device_delay_us.load(Ordering::Relaxed), 120_000);
 }
 
-/// vstack#77: a lasting jump reopened every RETRY logs once, again only after a stream played
-/// past STABLE (the caller clears the flag then); no refusal logs nothing.
+/// vstack#77: a lasting jump reopened every RETRY (each stream refused before STABLE) logs
+/// once; a jump after a stream that played past STABLE logs again; no refusal logs nothing.
 #[test]
 fn a_refused_delay_is_logged_once_until_a_stream_plays_on() {
     let mut logged = false;
-    assert_eq!(refused_to_log(0, 60, &mut logged), None);
+    assert_eq!(refused_to_log(0, 60, false, &mut logged), None);
     assert!(!logged);
-    let line = refused_to_log(3_795_000_000, 60, &mut logged).expect("the first is logged");
+    let line = refused_to_log(3_795_000_000, 60, false, &mut logged).expect("the first");
     assert!(line.contains("3795.0 s"), "{line}");
     assert!(logged);
     assert_eq!(
-        refused_to_log(3_793_000_000, 60, &mut logged),
+        refused_to_log(3_793_000_000, 60, false, &mut logged),
         None,
         "not again"
     );
-    logged = false;
-    assert!(refused_to_log(5_000_000, 60, &mut logged).is_some());
+    // the stream that played past STABLE and was then refused: a new jump, logged
+    assert!(refused_to_log(5_000_000, 60, true, &mut logged).is_some());
+    assert!(logged);
+    // a stream that played on with no refusal clears it too
+    assert_eq!(refused_to_log(0, 60, true, &mut logged), None);
+    assert!(!logged);
 }

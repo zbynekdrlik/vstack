@@ -532,10 +532,10 @@ pub fn run_output(
                 queue.playing.store(false, Ordering::Relaxed);
                 queue.device_delay_us.store(0, Ordering::Relaxed);
                 let refused = queue.refused_delay_us.swap(0, Ordering::Relaxed);
-                if opened.elapsed() >= STABLE && refused == 0 {
-                    refused_logged = false;
-                }
-                if let Some(line) = refused_to_log(refused, cfg.latency_ms, &mut refused_logged) {
+                let played_on = opened.elapsed() >= STABLE;
+                if let Some(line) =
+                    refused_to_log(refused, cfg.latency_ms, played_on, &mut refused_logged)
+                {
                     tracing::warn!("{line}");
                 }
                 queue.channels.store(0, Ordering::Relaxed);
@@ -688,9 +688,18 @@ pub fn take_device_delay(q: &Queue, delay: Duration, latency_ms: u32, failed: &A
     }
 }
 
-/// Whether a refused delay is logged now (vstack#77): once until a stream plays past `STABLE`,
-/// so a lasting jump reopened every `RETRY` does not log each time. Returns the log line.
-pub fn refused_to_log(refused_us: u64, latency_ms: u32, logged: &mut bool) -> Option<String> {
+/// Whether a refused delay is logged now, for a stream that just closed (vstack#77): once until
+/// a stream plays past `STABLE` (`played_on`), so a lasting jump reopened every `RETRY` does not
+/// log each time, and a new jump after a stream that played on logs again. Returns the line.
+pub fn refused_to_log(
+    refused_us: u64,
+    latency_ms: u32,
+    played_on: bool,
+    logged: &mut bool,
+) -> Option<String> {
+    if played_on {
+        *logged = false;
+    }
     if refused_us == 0 || *logged {
         return None;
     }
