@@ -105,6 +105,14 @@ pub fn screen_schema() -> Value {
                         "enum": ["ndi", "off"],
                         "default": d.audio.source
                     },
+                    "dante_channel": {
+                        "title": "Dante channel (retired)",
+                        "description": "Retired (vstack#76): no Dante inside vdisplay. Read only as null, for files and clients from before v0.1.46; never written back.",
+                        "type": "null",
+                        "default": null,
+                        "readOnly": true,
+                        "deprecated": true
+                    },
                     "sync": {
                         "title": "Sound and picture",
                         "description": "When the picture is slower than the sound: lowest_latency = the sound is never padded (as early as it plays cleanly; the offset is only reported); lip_sync = the sound is padded to the picture. A later sound is always met by the picture waiting (up to 300 ms).",
@@ -311,6 +319,9 @@ mod tests {
         );
         let mut got = vec![];
         schema_paths(&screen_schema(), "", &mut got);
+        // read but never written (vstack#76): listed so a client checking its body against the
+        // schema still sends what the service takes
+        want.push("audio.dante_channel".to_string());
         want.sort();
         got.sort();
         assert_eq!(got, want);
@@ -412,6 +423,20 @@ mod tests {
         let mut odd = serde_json::to_value(ScreenConfig::default()).unwrap();
         odd["video"]["bandwidth"] = "lowest".into();
         assert!(serde_json::from_value::<ScreenConfig>(odd).is_err());
+    }
+
+    /// vstack#76: the retired key is in the schema as null only, which is exactly what loads.
+    #[test]
+    fn the_retired_dante_channel_is_listed_as_null_only_and_loads_as_such() {
+        let s = screen_schema();
+        let f = field(&s, "audio.dante_channel");
+        assert_eq!(f["type"], "null");
+        assert_eq!(f["deprecated"], true);
+        let mut c = serde_json::to_value(ScreenConfig::default()).unwrap();
+        c["audio"]["dante_channel"] = Value::Null;
+        assert!(serde_json::from_value::<ScreenConfig>(c.clone()).is_ok());
+        c["audio"]["dante_channel"] = "strih:1".into();
+        assert!(serde_json::from_value::<ScreenConfig>(c).is_err());
     }
 
     #[test]

@@ -567,7 +567,7 @@ fn a_retired_null_dante_channel_still_loads_and_is_never_written_back() {
 #[test]
 fn a_dante_source_or_channel_is_refused_and_named() {
     for (audio, names) in [
-        (r#"{"source": "dante"}"#, "dante"),
+        (r#"{"source": "dante"}"#, "unknown variant `dante`"),
         (r#"{"dante_channel": "strih:1"}"#, "dante_channel: retired"),
     ] {
         let text = format!(r#"{{"version": 2, "screens": {{"auto": {{"audio": {audio}}}}}}}"#);
