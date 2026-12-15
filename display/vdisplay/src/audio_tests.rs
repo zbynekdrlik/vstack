@@ -583,3 +583,36 @@ fn a_refused_delay_is_kept_for_the_log_and_asks_for_a_reopen() {
         "audio: the device's timestamps jumped (a delay of 3795.0 s read, at most 1000 ms possible): reopening the stream"
     );
 }
+
+/// vstack#77: the callback's decision: a delay the device can hold is stored and the stream
+/// plays on; one it cannot hold marks the stream failed (reopened by the output thread).
+#[test]
+fn a_refused_delay_marks_the_stream_failed_and_a_real_one_does_not() {
+    let q = Queue::default();
+    let failed = AtomicBool::new(false);
+    take_device_delay(&q, Duration::from_millis(120), 60, &failed);
+    assert!(!failed.load(Ordering::Relaxed));
+    assert_eq!(q.device_delay_us.load(Ordering::Relaxed), 120_000);
+    take_device_delay(&q, Duration::from_secs(3795), 60, &failed);
+    assert!(failed.load(Ordering::Relaxed), "reopened");
+    assert_eq!(q.device_delay_us.load(Ordering::Relaxed), 120_000);
+}
+
+/// vstack#77: a lasting jump reopened every RETRY logs once, again only after a stream played
+/// past STABLE (the caller clears the flag then); no refusal logs nothing.
+#[test]
+fn a_refused_delay_is_logged_once_until_a_stream_plays_on() {
+    let mut logged = false;
+    assert_eq!(refused_to_log(0, 60, &mut logged), None);
+    assert!(!logged);
+    let line = refused_to_log(3_795_000_000, 60, &mut logged).expect("the first is logged");
+    assert!(line.contains("3795.0 s"), "{line}");
+    assert!(logged);
+    assert_eq!(
+        refused_to_log(3_793_000_000, 60, &mut logged),
+        None,
+        "not again"
+    );
+    logged = false;
+    assert!(refused_to_log(5_000_000, 60, &mut logged).is_some());
+}

@@ -479,6 +479,8 @@ pub fn run_output(
     running: Arc<AtomicBool>,
 ) {
     let mut warned: Option<String> = None;
+    // a refused delay was logged and no stream has played past STABLE since (vstack#77)
+    let mut refused_logged = false;
     // across reopens: a source that flaps must not log more than one line per period
     let mut last_underrun_log = None;
     while running.load(Ordering::Relaxed) {
@@ -530,11 +532,11 @@ pub fn run_output(
                 queue.playing.store(false, Ordering::Relaxed);
                 queue.device_delay_us.store(0, Ordering::Relaxed);
                 let refused = queue.refused_delay_us.swap(0, Ordering::Relaxed);
-                if refused != 0 {
-                    tracing::warn!(
-                        "{}",
-                        refused_line(Duration::from_micros(refused), cfg.latency_ms)
-                    );
+                if opened.elapsed() >= STABLE && refused == 0 {
+                    refused_logged = false;
+                }
+                if let Some(line) = refused_to_log(refused, cfg.latency_ms, &mut refused_logged) {
+                    tracing::warn!("{line}");
                 }
                 queue.channels.store(0, Ordering::Relaxed);
                 counters.limiter_reduction_mdb.store(0, Ordering::Relaxed);
@@ -632,11 +634,7 @@ fn build<T: SizedSample + FromSample<f32>>(
             move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
                 q.raise_priority_once();
                 let ts = info.timestamp();
-                let delay = ts.playback.duration_since(ts.callback);
-                if !q.note_device_delay(delay, latency_ms) {
-                    // its timestamps jumped: reopened by the output thread (vstack#77)
-                    f.store(true, Ordering::Relaxed);
-                }
+                take_device_delay(&q, ts.playback.duration_since(ts.callback), latency_ms, &f);
                 let short = q.fill(out);
                 q.note_fill(short, &c);
             },
@@ -666,10 +664,12 @@ pub fn raise_priority() -> i64 {
 }
 
 /// The longest device delay (callback to playback) a reading may show for a stream opened at
-/// `latency_ms`: never less than 1 s, else 8 device buffers (cpal and the ALSA plugin may round
-/// the buffer up). A longer reading is not a delay (vstack#77): cpal keeps `playback`
-/// non-decreasing, so after its timestamp clock steps back `playback - callback` reads the step
-/// until the stream is reopened.
+/// `latency_ms`: never less than 1 s, else 8 device buffers (cpal's ALSA buffer is 2 periods of
+/// `latency_ms`; an `hdmi:`/`plughw:` plugin may add to it). A longer reading is not a delay
+/// (vstack#77): cpal keeps `playback` non-decreasing, so after its timestamp clock steps back
+/// `playback - callback` reads the step until the stream is reopened. A step shorter than this
+/// bound is not caught, and needs no reopen: the inflated reading falls 1 s per s, so it is gone
+/// within the bound itself.
 pub fn max_device_delay(latency_ms: u32) -> Duration {
     Duration::from_secs(1).max(Duration::from_millis(latency_ms as u64 * 8))
 }
@@ -678,6 +678,24 @@ pub fn max_device_delay(latency_ms: u32) -> Duration {
 /// ([`max_device_delay`]): the stream's timestamps are broken until it is reopened.
 pub fn plausible_delay(delay: Duration, latency_ms: u32) -> Option<Duration> {
     (delay <= max_device_delay(latency_ms)).then_some(delay)
+}
+
+/// A callback's device delay (vstack#77): stored, or, when the device cannot hold it, the stream
+/// is marked failed so the output thread reopens it (a new stream, a new cpal clamp floor).
+pub fn take_device_delay(q: &Queue, delay: Duration, latency_ms: u32, failed: &AtomicBool) {
+    if !q.note_device_delay(delay, latency_ms) {
+        failed.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Whether a refused delay is logged now (vstack#77): once until a stream plays past `STABLE`,
+/// so a lasting jump reopened every `RETRY` does not log each time. Returns the log line.
+pub fn refused_to_log(refused_us: u64, latency_ms: u32, logged: &mut bool) -> Option<String> {
+    if refused_us == 0 || *logged {
+        return None;
+    }
+    *logged = true;
+    Some(refused_line(Duration::from_micros(refused_us), latency_ms))
 }
 
 /// The log line of a refused delay reading (vstack#77).
