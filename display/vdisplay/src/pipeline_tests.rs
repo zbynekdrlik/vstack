@@ -1823,3 +1823,38 @@ fn a_screen_left_or_taken_over_plays_none_of_the_old_sources_queued_sound() {
         assert_eq!(s.queue.queued(), Duration::ZERO, "taken over: {taken_over}");
     }
 }
+
+/// vstack#79 (mediabox-besiedka-snv, 15.12.2026): the screen was switched from a source to one
+/// that sends no picture, and the old source's last frame stayed on the HDMI output without end.
+/// A screen its source leaves is drawn black and shown, before any frame of a next source.
+#[test]
+fn a_screen_its_source_left_is_shown_black_not_its_last_picture() {
+    let s = sink("HDMI-A-1");
+    let opts = recv_options(&VideoSettings::default(), false);
+    assign(&s, 7);
+    join(7, &s, "STRIH-SNV (2ME PGM)", opts, VideoBandwidth::Full);
+    let pool = Pool::new(2, 4);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (p, sh, a, cc, st) = (
+        pool.clone(),
+        s.shared.clone(),
+        s.arrivals.clone(),
+        s.counters.clone(),
+        stop.clone(),
+    );
+    let drawer = std::thread::spawn(move || draw_frames(&LoopCanvas, &p, &a, &sh, &cc, &st));
+    s.arrivals.put(bgrx(1), Instant::now(), &s.counters);
+    let (shown, _, _) = s
+        .shared
+        .take(Duration::from_secs(5), &s.counters)
+        .expect("the source's picture");
+    // the source goes; its last picture is still on screen
+    leave(7, &s);
+    let black = s.shared.take(Duration::from_secs(2), &s.counters);
+    stop.store(true, Ordering::Relaxed);
+    s.arrivals.wake();
+    drawer.join().unwrap();
+    let (black, _, _) = black.expect("a black picture replaces the left source's last one");
+    assert_ne!(black.idx, shown.idx, "drawn into a buffer not on screen");
+    drop(shown);
+}
