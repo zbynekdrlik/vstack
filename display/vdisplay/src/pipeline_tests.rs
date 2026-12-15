@@ -2064,3 +2064,30 @@ fn a_frame_whose_source_left_while_drawn_is_not_shown() {
         .is_none());
     assert_eq!(s.arrivals.epoch(), 1);
 }
+
+/// vstack#79: a drawn picture moves the wait one step toward its target, a black one does not;
+/// each is due at its arrival + the wait.
+#[test]
+fn only_a_drawn_picture_moves_the_wait() {
+    let pool = Pool::new(3, 4);
+    let shared = Shared::default();
+    let c = Counters::default();
+    shared.set_hold(Duration::from_millis(40));
+    let t = Instant::now() - Duration::from_millis(5);
+    let mut black = Drawn::new(1, 100, &pool);
+    black.black = true;
+    shared.offer(black, t, &c);
+    let (_, at, due) = shared.take(Duration::ZERO, &c).expect("black");
+    assert_eq!((at, due), (t, t));
+    assert_eq!(shared.hold_us.load(Ordering::Relaxed), 0);
+    shared.offer(Drawn::new(2, 100, &pool), t, &c);
+    let (_, _, due) = shared.take(Duration::ZERO, &c).expect("picture");
+    assert_eq!(due, t);
+    assert_eq!(shared.hold_us.load(Ordering::Relaxed), HOLD_STEP_US);
+    assert_eq!(c.picture_hold_us.load(Ordering::Relaxed), HOLD_STEP_US);
+    // the next one waits that step: due at its arrival + 4 ms
+    let t2 = Instant::now() - Duration::from_millis(10);
+    shared.offer(Drawn::new(1, 100, &pool), t2, &c);
+    let (_, _, due) = shared.take(Duration::ZERO, &c).expect("picture");
+    assert_eq!(due, t2 + Duration::from_micros(HOLD_STEP_US as u64));
+}

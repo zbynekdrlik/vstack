@@ -454,9 +454,10 @@ impl<F: DelayItem> Shared<F> {
                 Some(at) if at + hold <= now => {
                     // the oldest left after the prune is the newest due one (just read)
                     let (frame, at) = held.pop_front()?;
+                    let due = at + hold;
                     if frame.is_black() {
                         // no source's picture (vstack#79): the wait for the sound stays
-                        return Some((frame, at, at + hold));
+                        return Some((frame, at, due));
                     }
                     let next = slew(
                         self.hold_us.load(Ordering::Relaxed),
@@ -464,7 +465,7 @@ impl<F: DelayItem> Shared<F> {
                     );
                     self.hold_us.store(next, Ordering::Relaxed);
                     counters.picture_hold_us.store(next, Ordering::Relaxed);
-                    return Some((frame, at, at + hold));
+                    return Some((frame, at, due));
                 }
                 Some(at) => (at + hold).min(deadline),
                 None => deadline,
