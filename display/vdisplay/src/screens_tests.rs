@@ -466,10 +466,12 @@ fn apply_latest_runs_and_keeps_the_config_read_under_the_lock() {
     // lock would arrive within the wait); let go, the read and the apply end (bounded waits)
     let (read_tx, read_rx) = std::sync::mpsc::channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let (start_tx, start_rx) = std::sync::mpsc::channel();
     let held = s.lock();
     {
         let (s, two) = (s.clone(), two.clone());
         std::thread::spawn(move || {
+            start_tx.send(()).unwrap();
             s.apply_latest(|| {
                 read_tx.send(()).unwrap();
                 two
@@ -477,6 +479,10 @@ fn apply_latest_runs_and_keeps_the_config_read_under_the_lock() {
             done_tx.send(()).unwrap();
         });
     }
+    // the thread runs: a read outside the lock comes at once after this
+    start_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the thread started");
     assert!(
         read_rx.recv_timeout(Duration::from_millis(300)).is_err(),
         "read while the lock was held elsewhere"
