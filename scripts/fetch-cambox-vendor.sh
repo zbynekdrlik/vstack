@@ -24,7 +24,14 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 cambox="$root/cambox"
 stamp="$cambox/vendor/.camera-box-commit"
 
+have=0
 if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$commit" ]; then
+  have=1
+  for p in "${paths[@]}"; do
+    [ -e "$cambox/$p" ] || have=0
+  done
+fi
+if [ "$have" = 1 ]; then
   echo "cambox/ holds camera-box@${commit}'s vendor/ and scripts already"
   exit 0
 fi

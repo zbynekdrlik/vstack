@@ -252,7 +252,7 @@ jobs:
       - name: Coverage (fails under 47 % of cambox/src lines)
         run: >-
           cargo llvm-cov nextest --locked -p camera-box --all-features
-          --ignore-filename-regex '(^|/)(av|jxs|rig|display)/|cambox/src/probe/(painter|reader|run|fb|kms|multi_reader|colour_sample)\.rs|cambox/src/bin/(frame-probe|recording-probe|recording-verdict|jxs-recv-probe)\.rs'
+          --ignore-filename-regex '(^|/)(av|jxs|rig|display)/[^/]+/(src|tests|benches|examples)/|cambox/src/probe/(painter|reader|run|fb|kms|multi_reader|colour_sample)\.rs|cambox/src/bin/(frame-probe|recording-probe|recording-verdict|jxs-recv-probe)\.rs'
           --fail-under-lines 47
 
   mutants-shard:
@@ -262,7 +262,7 @@ jobs:
     # The whole tree is mutated only on demand, by mutation-full.yml.
     # vstack#8: a moved batch of ~800 mutants needed ~20 min in one job, so the diff is sharded
     # (cargo-mutants numbers shards from 0). Each shard keeps the 20 min cap.
-    needs: [test]
+    needs: [test, cambox-test]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -299,7 +299,7 @@ jobs:
           if [ "$GITHUB_REF" = refs/heads/main ]; then base=HEAD^1; else base=origin/main; fi
           scripts/mutants-diff.sh "$base" > "$RUNNER_TEMP/change.diff"
           echo "mutating the diff against $base: $(wc -l < "$RUNNER_TEMP/change.diff") lines"
-      # --baseline=skip: the test job already proved the unmutated tree green. The config in
+      # --baseline=skip: the test and cambox-test jobs already proved the unmutated tree green. The config in
       # .cargo/mutants.toml picks the mutants profile, nextest and the excludes.
       - name: Mutation testing (fails on a missed mutant)
         env:
@@ -616,8 +616,10 @@ jobs:
           cp target/release/vdisplay "$RUNNER_TEMP/vdisplay-x86_64-linux"
           cp display/vdisplay/vdisplay.service "$RUNNER_TEMP/vdisplay.service"
           if ! gh release view "v${ver}" >/dev/null 2>&1; then
+            # release-cambox may create it at the same moment: create, else it exists.
             gh release create "v${ver}" --verify-tag --title "v${ver}" \
-              --notes "vstack v${ver}. vdisplay: the program display service (vstack#51)."
+              --notes "vstack v${ver}: vdisplay (vstack#51), camera-box and its probe tools (vstack#72)." \
+              || gh release view "v${ver}" >/dev/null
           fi
           gh release upload "v${ver}" --clobber \
             "$RUNNER_TEMP/vdisplay-x86_64-linux" "$RUNNER_TEMP/vdisplay.service"
@@ -662,7 +664,8 @@ jobs:
           # release-vdisplay may create the release at the same moment: create, else it exists.
           if ! gh release view "v${ver}" >/dev/null 2>&1; then
             gh release create "v${ver}" --verify-tag --title "v${ver}" \
-              --notes "vstack v${ver}." || gh release view "v${ver}" >/dev/null
+              --notes "vstack v${ver}: vdisplay (vstack#51), camera-box and its probe tools (vstack#72)." \
+              || gh release view "v${ver}" >/dev/null
           fi
           cd dist
           gh release upload "v${ver}" --clobber \
