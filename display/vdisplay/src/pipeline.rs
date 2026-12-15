@@ -896,6 +896,11 @@ pub fn leave_reconnecting<F>(id: u64, sink: &Sink<F>, source: &str) {
 fn gone<F>(id: u64, sink: &Sink<F>, reconnecting: Option<&str>) {
     let mut owner = sink.owner.lock();
     if owner.shown != id {
+        if owner.kept_by == id && reconnecting.is_none() {
+            // it left over a reconnect and leaves for good now: its kept picture goes
+            owner.kept_by = 0;
+            sink.arrivals.cut();
+        }
         return;
     }
     owner.shown = 0;
@@ -958,9 +963,15 @@ pub struct Show<'a> {
 }
 
 /// The supervisor gives `sink` to receiver `id` (vstack#67 review): it alone knows which
-/// receiver feeds which screen.
+/// receiver feeds which screen. A picture another receiver kept over its reconnect goes at once
+/// (vstack#79): the new one may take long to connect, or never.
 pub fn assign<F>(sink: &Sink<F>, id: u64) {
-    sink.owner.lock().assigned = id;
+    let mut owner = sink.owner.lock();
+    owner.assigned = id;
+    if owner.kept_by != 0 && owner.kept_by != id {
+        owner.kept_by = 0;
+        sink.arrivals.cut();
+    }
 }
 
 /// Hand a picture to the screens of `sinks` given to receiver `id`: one SDK buffer, shared by

@@ -2118,3 +2118,34 @@ fn a_kept_picture_is_cut_by_another_source_or_receiver() {
     join(8, &s, "STRIH-SNV (interkom)", opts, full);
     assert_eq!(s.arrivals.epoch(), 3, "nothing kept, nothing to cut");
 }
+
+/// vstack#79 review 3: a picture kept over a reconnect goes when the screen is given to another
+/// receiver (even one that never connects) or when its keeper leaves for good; reassigning the
+/// keeper itself keeps it.
+#[test]
+fn a_kept_picture_goes_on_a_give_away_or_a_final_leave() {
+    let opts = recv_options(&VideoSettings::default(), false);
+    let full = VideoBandwidth::Full;
+    let s = sink("HDMI-A-1");
+    assign(&s, 7);
+    join(7, &s, "STRIH-SNV (2ME PGM)", opts, full);
+    leave_reconnecting(7, &s, "STRIH-SNV (2ME PGM)");
+    assign(&s, 7);
+    assert_eq!(s.arrivals.epoch(), 0, "the keeper's own: kept");
+    assign(&s, 8);
+    assert_eq!(s.arrivals.epoch(), 1, "given away: cut at once");
+    assign(&s, 9);
+    assert_eq!(s.arrivals.epoch(), 1, "cut once");
+    // a keeper that leaves for good (stopped mid-reconnect) takes its picture
+    assign(&s, 7);
+    join(7, &s, "STRIH-SNV (2ME PGM)", opts, full);
+    leave_reconnecting(7, &s, "STRIH-SNV (2ME PGM)");
+    leave(8, &s);
+    assert_eq!(s.arrivals.epoch(), 1, "another receiver's leave: kept");
+    leave_reconnecting(7, &s, "STRIH-SNV (2ME PGM)");
+    assert_eq!(s.arrivals.epoch(), 1, "a second reconnect leave: kept");
+    leave(7, &s);
+    assert_eq!(s.arrivals.epoch(), 2, "its final leave: cut");
+    leave(7, &s);
+    assert_eq!(s.arrivals.epoch(), 2, "cut once");
+}
