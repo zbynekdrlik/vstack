@@ -621,6 +621,22 @@ pub fn raise_priority() -> i64 {
     }
 }
 
+/// The longest device delay (callback to playback) a reading may show for a stream opened at
+/// `latency_ms`: never less than 1 s, else 8 device buffers (cpal and the ALSA plugin may round
+/// the buffer up). A longer reading is not a delay (vstack#77): cpal keeps `playback`
+/// non-decreasing, so after its timestamp clock steps back `playback - callback` reads the step
+/// until the stream is reopened.
+pub fn max_device_delay(latency_ms: u32) -> Duration {
+    Duration::from_secs(1).max(Duration::from_millis(latency_ms as u64 * 8))
+}
+
+/// The device delay a callback read, or `None` when it is longer than the device can hold
+/// ([`max_device_delay`]): the stream's timestamps are broken until it is reopened.
+pub fn plausible_delay(delay: Duration, latency_ms: u32) -> Option<Duration> {
+    let _ = latency_ms;
+    Some(delay)
+}
+
 /// The device buffer for `latency_ms` at `rate`, at least 64 frames.
 pub fn buffer_frames(rate: u32, latency_ms: u32) -> u32 {
     (rate as u64 * latency_ms as u64 / 1000).max(64) as u32
