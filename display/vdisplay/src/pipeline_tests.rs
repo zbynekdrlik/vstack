@@ -1969,4 +1969,23 @@ fn a_moves_side_is_the_sounds_move_else_the_waits() {
     assert_eq!(mv(0, 0, 130_000).side(100_000), -1, "a longer wait");
     assert_eq!(mv(0, 0, 70_000).side(100_000), 1, "a shorter wait");
     assert_eq!(mv(0, 0, 100_000).side(100_000), 0, "nothing");
+    // the moves `plan` makes: a lowest_latency trim (80 ms dropped, the wait 175 -> 95 ms)
+    let trim = plan(
+        AudioSync::LowestLatency,
+        200_000,
+        140_000,
+        60_000,
+        25_000,
+        175_000,
+    );
+    assert!(!trim.drop.is_zero() && trim.hold_us < 175_000, "{trim:?}");
+    assert_eq!(trim.side(175_000), -1);
+    // lip_sync: a late sound dropped to the floor, the picture then waits longer
+    let late = plan(AudioSync::LipSync, 200_000, 150_000, 30_000, 25_000, 0);
+    assert!(!late.drop.is_zero() && late.hold_us > 0, "{late:?}");
+    assert_eq!(late.side(0), -1);
+    // lip_sync: an early sound padded, the picture's wait cut to 0
+    let early = plan(AudioSync::LipSync, 80_000, 20_000, 20_000, 200_000, 50_000);
+    assert!(!early.pad.is_zero() && early.hold_us == 0, "{early:?}");
+    assert_eq!(early.side(50_000), 1);
 }
