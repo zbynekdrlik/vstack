@@ -1902,3 +1902,48 @@ fn the_flip_side_hands_back_the_buffer_on_screen_unfreed() {
     drop(on_screen);
     assert_eq!(pool.free_count(), 3, "freed by the caller");
 }
+
+/// vstack#73: after a 100 ms arrival gap, `lowest_latency` trims the queue back to its floor.
+/// The trim drops the excess and cuts the picture's wait by as much, so the move's net effect on
+/// the A/V offset is ~0; a streak keyed by that net's sign flipped on µs rounding and never
+/// confirmed, and the queue stayed ~123 ms for good (the 14.12. simulation).
+#[test]
+fn after_an_arrival_gap_the_lowest_latency_trims_back_to_the_floor() {
+    let t = Instant::now();
+    let mut path = AudioPath::new(AudioSettings::default(), t);
+    let q = stereo_queue();
+    q.device_delay_us.store(60_000, Ordering::Relaxed);
+    let c = Counters::default();
+    let picture = pic(25_000);
+    let mut out = vec![0f32; 960];
+    let mut next_frame = 0u64;
+    let mut frames = 0u64;
+    let mut queued_before_gap = None;
+    for ms in 0..30_000u64 {
+        // the arrivals pause 100 ms at 5 s, then catch up (what came late arrives at once)
+        let gap = (5_000..5_100).contains(&ms);
+        while !gap && next_frame <= ms * 1000 {
+            path.on_audio(sound(48_000, vec![0.0; 3_200]), t, &q, &c, &picture);
+            let now = picture.hold_us.load(Ordering::Relaxed);
+            let step = slew(now, picture.hold_target_us.load(Ordering::Relaxed));
+            picture.hold_us.store(step, Ordering::Relaxed);
+            c.picture_hold_us.store(step, Ordering::Relaxed);
+            frames += 1;
+            next_frame = frames * 100_000 / 3;
+        }
+        if ms == 4_999 {
+            queued_before_gap = Some(q.queued().as_micros() as i64);
+        }
+        if ms >= 35 && (ms - 35) % 10 == 0 {
+            let short = q.fill(&mut out);
+            q.note_fill(short, &c);
+        }
+    }
+    let before = queued_before_gap.expect("read at 5 s");
+    let after = q.queued().as_micros() as i64;
+    // back within a frame (33.3 ms) of where it played before the gap, not raised for good
+    assert!(
+        after <= before + 33_400,
+        "queued {after} µs at 30 s, {before} µs before the gap"
+    );
+}
