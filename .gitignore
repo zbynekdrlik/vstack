@@ -13,3 +13,4 @@ cambox/scripts/launch-obs-genlock.sh
 cambox/scripts/lib/marker-decodability-preflight.sh
 cambox/scripts/obs-guarded-launch.ps1
 cambox/scripts/rig-health-audit.py
+cambox/scripts/__pycache__/
