@@ -1,6 +1,7 @@
 //! The process's one NDI finder (vstack#75): kept for the process's life while the service is
-//! on, let go and never made while it is off (off sends nothing to the rig). Generic over what
-//! it keeps, so the rule is tested without the NDI SDK.
+//! on, let go and never made while it is off (off sends nothing to the rig). A listing that
+//! began while on finishes, and its finder is then let go. Generic over what it keeps, so the
+//! rule is tested without the NDI SDK.
 
 use crate::config::rig::PowerState;
 use std::sync::{Mutex, MutexGuard};
@@ -97,6 +98,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
+    use std::time::Duration;
 
     /// Counts its drops.
     struct Finder(Arc<std::sync::atomic::AtomicUsize>);
@@ -145,29 +147,38 @@ mod tests {
         .unwrap();
         assert!(k.is_kept(), "kept while on");
         assert_eq!(dropped.load(Ordering::SeqCst), 2);
-        // a use on another thread: an off never waits for it
+        // a use on another thread: an off never waits for it (bounded waits: a hang fails)
         let k = Arc::new(k);
-        let (started, go) = (
-            Arc::new(std::sync::Barrier::new(2)),
-            Arc::new(std::sync::Barrier::new(2)),
-        );
+        let (in_use, started) = std::sync::mpsc::channel();
+        let (release, go) = std::sync::mpsc::channel::<()>();
         let t = {
-            let (k, started, go) = (k.clone(), started.clone(), go.clone());
+            let k = k.clone();
             std::thread::spawn(move || {
                 k.with(
-                    || unreachable!("kept"),
+                    || Err("made anew: it was kept".to_string()),
                     |_, _| {
-                        started.wait();
-                        go.wait();
+                        in_use.send(()).unwrap();
+                        go.recv_timeout(Duration::from_secs(5)).unwrap();
                     },
                 )
-                .unwrap()
             })
         };
-        started.wait();
-        k.set_power(PowerState::Off);
-        go.wait();
-        t.join().unwrap();
+        started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the use started");
+        let (done, off_done) = std::sync::mpsc::channel();
+        {
+            let k = k.clone();
+            std::thread::spawn(move || {
+                k.set_power(PowerState::Off);
+                done.send(()).unwrap();
+            });
+        }
+        off_done
+            .recv_timeout(Duration::from_secs(5))
+            .expect("an off never waits for a use");
+        release.send(()).unwrap();
+        t.join().unwrap().unwrap();
         assert!(!k.is_kept());
         assert_eq!(
             dropped.load(Ordering::SeqCst),
@@ -181,5 +192,21 @@ mod tests {
             Err("ndi: no sdk".into())
         );
         assert!(!k2.is_kept());
+    }
+
+    /// A use that panics drops the finder: none is kept and the next use makes one anew.
+    #[test]
+    fn a_use_that_panics_lets_the_finder_go_and_the_next_makes_one() {
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let k: Kept<Finder> = Kept::new();
+        let make = || Ok(Finder(dropped.clone()));
+        k.with(make, |_, _| ()).unwrap();
+        let hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            k.with(make, |_, _| panic!("listing failed"))
+        }));
+        assert!(hit.is_err());
+        assert!(!k.is_kept());
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(k.with(make, |_, new| new), Ok(true), "made anew");
     }
 }

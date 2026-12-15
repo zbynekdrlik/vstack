@@ -462,26 +462,29 @@ fn apply_latest_runs_and_keeps_the_config_read_under_the_lock() {
         ("HDMI-A-2", screen(IK, VideoBandwidth::Full)),
     ]);
     s.apply(&one);
-    // the read waits for the lock: one held elsewhere keeps it from reading at all
-    let read = Arc::new(AtomicBool::new(false));
+    // the read waits for the lock: it never runs before the lock held here is let go
+    let released = Arc::new(AtomicBool::new(false));
+    let early = Arc::new(AtomicBool::new(false));
     let held = s.lock();
     let t = {
-        let (s, read, two) = (s.clone(), read.clone(), two.clone());
+        let (s, released, early, two) = (s.clone(), released.clone(), early.clone(), two.clone());
         std::thread::spawn(move || {
             s.apply_latest(|| {
-                read.store(true, Ordering::SeqCst);
+                early.store(!released.load(Ordering::SeqCst), Ordering::SeqCst);
                 two
             })
         })
     };
+    // give the thread a chance to reach the lock (a pass here proves nothing alone: `early`
+    // is what fails a read outside the lock, whenever it runs)
     std::thread::sleep(Duration::from_millis(50));
-    assert!(
-        !read.load(Ordering::SeqCst),
-        "not read while the lock is held"
-    );
+    released.store(true, Ordering::SeqCst);
     drop(held);
     t.join().unwrap();
-    assert!(read.load(Ordering::SeqCst));
+    assert!(
+        !early.load(Ordering::SeqCst),
+        "read before the lock was let go"
+    );
     assert_eq!(s.running().len(), 2);
     s.set_power(PowerState::Off);
     s.set_power(PowerState::On);
