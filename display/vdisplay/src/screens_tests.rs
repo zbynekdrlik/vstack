@@ -462,29 +462,32 @@ fn apply_latest_runs_and_keeps_the_config_read_under_the_lock() {
         ("HDMI-A-2", screen(IK, VideoBandwidth::Full)),
     ]);
     s.apply(&one);
-    // the read waits for the lock: it never runs before the lock held here is let go
-    let released = Arc::new(AtomicBool::new(false));
-    let early = Arc::new(AtomicBool::new(false));
+    // the read waits for the lock: while it is held here, no read comes (a read outside the
+    // lock would arrive within the wait); let go, the read and the apply end (bounded waits)
+    let (read_tx, read_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
     let held = s.lock();
-    let t = {
-        let (s, released, early, two) = (s.clone(), released.clone(), early.clone(), two.clone());
+    {
+        let (s, two) = (s.clone(), two.clone());
         std::thread::spawn(move || {
             s.apply_latest(|| {
-                early.store(!released.load(Ordering::SeqCst), Ordering::SeqCst);
+                read_tx.send(()).unwrap();
                 two
-            })
-        })
-    };
-    // give the thread a chance to reach the lock (a pass here proves nothing alone: `early`
-    // is what fails a read outside the lock, whenever it runs)
-    std::thread::sleep(Duration::from_millis(50));
-    released.store(true, Ordering::SeqCst);
-    drop(held);
-    t.join().unwrap();
+            });
+            done_tx.send(()).unwrap();
+        });
+    }
     assert!(
-        !early.load(Ordering::SeqCst),
-        "read before the lock was let go"
+        read_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "read while the lock was held elsewhere"
     );
+    drop(held);
+    read_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("read once the lock was let go");
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("applied");
     assert_eq!(s.running().len(), 2);
     s.set_power(PowerState::Off);
     s.set_power(PowerState::On);
