@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::{Health, VideoBandwidth};
+use std::time::Duration;
 
 /// Counts the threads a reconcile would start: none run.
 #[derive(Default)]
@@ -404,4 +405,98 @@ fn apply_gives_each_screen_to_its_receiver_also_when_moved_away_and_back() {
         pgm.id,
         "back to the program receiver"
     );
+}
+
+/// vstack#75: off stops every screen and receiver and keeps the config; on brings it back
+/// (launching anew); an off set before the first config starts nothing at all.
+#[test]
+fn off_stops_every_screen_and_receiver_and_on_brings_them_back() {
+    let count = Arc::new(Count::default());
+    let s = Screens::new(count.clone());
+    s.set_power(PowerState::Off);
+    assert_eq!(s.power(), PowerState::Off);
+    let cfg = config(&[
+        (
+            "HDMI-A-1",
+            screen(Some("STRIH-SNV (program)"), VideoBandwidth::Full),
+        ),
+        (
+            "HDMI-A-2",
+            screen(Some("STRIH-SNV (program)"), VideoBandwidth::Full),
+        ),
+    ]);
+    s.apply(&cfg);
+    assert!(s.running().is_empty() && s.receivers().is_empty());
+    assert!(
+        count.screens.lock().unwrap().is_empty(),
+        "nothing ever launched while off"
+    );
+    s.set_power(PowerState::On);
+    assert_eq!(s.running().len(), 2);
+    assert_eq!(s.receivers().len(), 1);
+    let first: Vec<_> = s.running();
+    s.set_power(PowerState::Off);
+    assert!(s.running().is_empty() && s.receivers().is_empty());
+    assert!(
+        first.iter().all(|sc| !sc.running.load(Ordering::Relaxed)),
+        "their threads end"
+    );
+    s.set_power(PowerState::On);
+    assert_eq!(s.running().len(), 2);
+    // the effective config: off darkens every screen, on is the config itself
+    assert_eq!(effective(&cfg, PowerState::On), cfg);
+    assert!(effective(&cfg, PowerState::Off)
+        .screens
+        .values()
+        .all(|c| !c.enabled));
+}
+
+/// vstack#75 review: the config is read under the screens' lock, so the one read last is the
+/// one that runs and is kept for on.
+#[test]
+fn apply_latest_runs_and_keeps_the_config_read_under_the_lock() {
+    let s = Screens::new(Arc::new(Count::default()));
+    let one = config(&[("HDMI-A-1", screen(PGM, VideoBandwidth::Full))]);
+    let two = config(&[
+        ("HDMI-A-1", screen(IK, VideoBandwidth::Full)),
+        ("HDMI-A-2", screen(IK, VideoBandwidth::Full)),
+    ]);
+    s.apply(&one);
+    // the read waits for the lock: while it is held here, no read comes (a read outside the
+    // lock would arrive within the wait); let go, the read and the apply end (bounded waits)
+    let (read_tx, read_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let (start_tx, start_rx) = std::sync::mpsc::channel();
+    let held = s.lock();
+    {
+        let (s, two) = (s.clone(), two.clone());
+        std::thread::spawn(move || {
+            start_tx.send(()).unwrap();
+            s.apply_latest(|| {
+                read_tx.send(()).unwrap();
+                two
+            });
+            done_tx.send(()).unwrap();
+        });
+    }
+    // the thread runs: a read outside the lock comes at once after this
+    start_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the thread started");
+    assert!(
+        read_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "read while the lock was held elsewhere"
+    );
+    drop(held);
+    read_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("read once the lock was let go");
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("applied");
+    assert_eq!(s.running().len(), 2);
+    s.set_power(PowerState::Off);
+    s.set_power(PowerState::On);
+    assert_eq!(s.running().len(), 2, "on brings back the config read last");
+    assert_eq!(s.receivers()[0].source.as_deref(), IK);
 }

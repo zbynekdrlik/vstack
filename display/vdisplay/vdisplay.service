@@ -36,8 +36,9 @@ PrivateTmp=yes
 # writable (ProtectSystem=strict keeps all of /etc read-only). /dev for the DRM card and ALSA.
 ConfigurationDirectory=vstack
 ReadWritePaths=/etc/vstack /dev /run
-# The page's usage log (vstack#66), /var/lib/vdisplay/ui-usage.json: systemd creates the state
-# directory and keeps it writable under ProtectSystem=strict.
+# The page's usage log (vstack#66), /var/lib/vdisplay/ui-usage.json, and the service's own
+# on/off (vstack#75), /var/lib/vdisplay/state.json: systemd creates the state directory and keeps
+# it writable under ProtectSystem=strict. /etc/mediabox/machine.json stays readable.
 StateDirectory=vdisplay
 
 [Install]
