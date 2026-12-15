@@ -2129,6 +2129,9 @@ fn a_kept_picture_goes_on_a_give_away_or_a_final_leave() {
     let s = sink("HDMI-A-1");
     assign(&s, 7);
     join(7, &s, "STRIH-SNV (2ME PGM)", opts, full);
+    // the supervisor re-applies an unchanged config: a playing screen is never cut
+    assign(&s, 7);
+    assert_eq!((s.arrivals.epoch(), s.owner.shown()), (0, 7));
     leave_reconnecting(7, &s, "STRIH-SNV (2ME PGM)");
     assign(&s, 7);
     assert_eq!(s.arrivals.epoch(), 0, "the keeper's own: kept");
