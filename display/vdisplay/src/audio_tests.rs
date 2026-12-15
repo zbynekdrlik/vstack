@@ -563,3 +563,23 @@ fn a_delay_longer_than_the_device_can_hold_is_refused() {
     assert_eq!(plausible_delay(ms(2001), 250), None);
     assert_eq!(max_device_delay(0), ms(1000));
 }
+
+/// vstack#77: a callback's reading is stored when the device can hold it; a refused one leaves
+/// the last delay, is kept for the log and asks for a reopen.
+#[test]
+fn a_refused_delay_is_kept_for_the_log_and_asks_for_a_reopen() {
+    let q = Queue::default();
+    assert!(q.note_device_delay(Duration::from_millis(60), 60));
+    assert_eq!(q.device_delay_us.load(Ordering::Relaxed), 60_000);
+    assert!(!q.note_device_delay(Duration::from_secs(3795), 60));
+    assert_eq!(
+        q.device_delay_us.load(Ordering::Relaxed),
+        60_000,
+        "not stored"
+    );
+    assert_eq!(q.refused_delay_us.load(Ordering::Relaxed), 3_795_000_000);
+    assert_eq!(
+        refused_line(Duration::from_secs(3795), 60),
+        "audio: the device's timestamps jumped (a delay of 3795.0 s read, at most 1000 ms possible): reopening the stream"
+    );
+}
