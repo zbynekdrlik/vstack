@@ -573,12 +573,10 @@ mod tests {
     /// A bigger queue on the boxes needs a bigger limit: 256 bytes per packet is the least.
     #[test]
     fn the_discard_limit_covers_the_boxes_receive_queue_1539() {
-        let queue_bytes: usize = include_str!("../../scripts/setup-device.sh")
-            .lines()
-            .find_map(|line| line.strip_prefix("net.core.rmem_default = "))
-            .expect("setup-device.sh sets the queue size")
-            .parse()
-            .unwrap();
+        // vstack#72: the boxes' `net.core.rmem_default`, set by mediabox's (camera-box's)
+        // scripts/setup-device.sh, outside this repo. The value at the import (camera-box
+        // 50571bddc2); a bigger one there needs MAX_DISCARDED_PACKETS raised here.
+        let queue_bytes: usize = 1_048_576;
         assert!(MAX_DISCARDED_PACKETS * 256 >= queue_bytes);
     }
 

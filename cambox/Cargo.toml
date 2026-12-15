@@ -7,17 +7,6 @@ description = "Simple USB video capture to NDI streaming appliance"
 license = "MIT"
 repository = "https://github.com/zbynekdrlik/camera-box"
 
-# The appliance is the workspace ROOT and its only member. The [workspace] table carries the one
-# version; the bkshading service + relay are the pinned shading release (issue 1487,
-# scripts/shading-release.pin). resolver = "2" pins the feature resolution the root edition-2021
-# package already used. The `^version = "X"` readers (camera-box-version-gate.sh, recording-e2e.sh,
-# rig-status.py) match the line below: it stays the only column-0 `version = "X"` line.
-[workspace]
-resolver = "2"
-
-[workspace.package]
-version = "1.8.32"
-
 [lib]
 name = "camera_box"
 path = "src/lib.rs"
@@ -28,27 +17,29 @@ path = "src/main.rs"
 
 [dependencies]
 # Shared VBAN codec: the appliance's `src/vban.rs` re-exports this crate from the intercom project's
-# release (issue 1487). The tag must equal scripts/intercom-release.pin (tests/intercom_pin_1487.rs).
+# release (issue 1487). camera-box's scripts/intercom-release.pin named the same tag; the in-program
+# intercom leaves this crate with camera-box issue 1566.
 # Pure (only `anyhow`, already a root dep), cross-platform.
 intercom-vban = { git = "https://github.com/zbynekdrlik/intercom", tag = "v1.9.58" }
 
-# Issue 1487: the JPEG XS link, the rig primitives, the QPSK marker protocol and the burn geometry live in vstack; a
-# tag names one version of all of them. src/lib.rs re-exports them at their old paths. The tag must
-# equal scripts/vstack-release.pin (tests/vstack_pin_1487.rs). jxs-recv-ffi and jxs-send-ffi are not
-# dependencies here: they pull the codec in unconditionally, and a default build needs no cmake.
-camera-box-jxs = { git = "https://github.com/zbynekdrlik/vstack", tag = "v0.1.40" }
-rig-core = { git = "https://github.com/zbynekdrlik/vstack", tag = "v0.1.40" }
-qpsk-marker = { git = "https://github.com/zbynekdrlik/vstack", tag = "v0.1.40" }
+# Issue 1487: the JPEG XS link, the rig primitives, the QPSK marker protocol and the burn geometry
+# are vstack crates; src/lib.rs re-exports them at their old paths. vstack#72: the crate is a member
+# of the vstack workspace, so they are path dependencies (one version, one tag for all). jxs-recv-ffi
+# and jxs-send-ffi are not dependencies here: they pull the codec in unconditionally, and a default
+# build needs no cmake.
+camera-box-jxs = { path = "../jxs/link" }
+rig-core = { path = "../rig/core" }
+qpsk-marker = { path = "../av/marker" }
 # vstack#8 (v0.1.7): the test-burn geometry (burn_regions, burn_quiet_zone, burn_tick_cache,
 # colour_scale), re-exported at the old paths in src/lib.rs.
-burn-geom = { git = "https://github.com/zbynekdrlik/vstack", tag = "v0.1.40" }
+burn-geom = { path = "../av/burn" }
 # vstack v0.1.8/v0.1.9: the V4L2 capture side (capture, capture_phase, capture_rate_health,
 # capture_stall, capture_wedge), re-exported at the old paths in src/lib.rs. `capture` and its v4l
 # dependency are Linux only there; the decision modules build for Windows too.
-av-capture = { git = "https://github.com/zbynekdrlik/vstack", tag = "v0.1.40" }
+av-capture = { path = "../av/capture" }
 # vstack v0.1.10: the NDI side (ndi, send_stagger, reannounce, preview_source), re-exported at the
 # old paths in src/lib.rs. `ndi` is Linux only there; the three decision modules build for Windows.
-av-ndi = { git = "https://github.com/zbynekdrlik/vstack", tag = "v0.1.40" }
+av-ndi = { path = "../av/ndi" }
 
 # Dynamic library loading (for NDI SDK at runtime)
 libloading = "0.8"
@@ -96,9 +87,9 @@ lz4_flex = { version = "0.11", optional = true }
 v4l = "0.14"
 # Low-level system calls (real-time scheduling, memory locking, /dev/fb0 ioctl)
 libc = "0.2"
-# Audio I/O for VBAN intercom
-cpal = "0.15"
-alsa = "0.9"
+# Audio I/O for VBAN intercom (the alsa crate; cpal was a dependency no code used). vstack#72: alsa
+# 0.11, the one vdisplay's cpal 0.18 links: a workspace links one alsa-sys (`links = "alsa"`).
+alsa = "0.11"
 # Input device events (for power button mute)
 evdev = "0.12"
 # DRM/KMS page-flip presenter for the tear-free 1:1 painter (#79, Linux-only, probe).
@@ -106,7 +97,7 @@ drm = { version = "0.15", optional = true }
 # Issue 1387: the JPEG XS link's codec (SVT-JPEG-XS, vendored in vstack and built statically by its
 # jxs/sys/build.rs: cmake + nasm). Behind the `jxs` feature so a default build needs neither; CI's
 # deployed camera-box-linux-amd64 is built WITH it (ci.yml `build`).
-svt-jpegxs-sys = { git = "https://github.com/zbynekdrlik/vstack", tag = "v0.1.40", optional = true }
+svt-jpegxs-sys = { path = "../jxs/sys", optional = true }
 
 [dev-dependencies]
 # Property-based testing for format conversions
@@ -208,7 +199,4 @@ required-features = ["probe"]
 name = "format_conversions"
 harness = false
 
-[profile.release]
-lto = true
-codegen-units = 1
-strip = true
+# The release profile is the workspace root's (lto, one codegen unit, stripped), as it was here.
