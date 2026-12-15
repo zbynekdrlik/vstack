@@ -153,6 +153,10 @@ mod tests {
             assert!(state_json(s).contains(s.name()));
         }
         assert_eq!(state_json(PowerState::Off), r#"{"state":"off"}"#);
+        assert_eq!(
+            (PowerState::On.name(), PowerState::Off.name()),
+            ("on", "off")
+        );
         assert_eq!(PowerState::default(), PowerState::On);
     }
 }

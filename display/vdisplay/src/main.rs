@@ -34,21 +34,8 @@ struct Args {
 }
 
 /// One NDI finder for the process's life (av-ndi's NdiFinder), made on the first listing; let go
-/// while the service is off (vstack#75: off sends nothing to the rig).
-static FINDER: std::sync::Mutex<Option<av_ndi::ndi::NdiFinder>> = std::sync::Mutex::new(None);
-
-/// The service is off (vstack#75): a listing makes no NDI finder.
-static OFF: AtomicBool = AtomicBool::new(false);
-
-/// An on/off applied: while off, the finder goes and no listing makes another.
-fn on_power(power: vdisplay::config::rig::PowerState) {
-    let off = power == vdisplay::config::rig::PowerState::Off;
-    OFF.store(off, Ordering::Relaxed);
-    if off {
-        let gone = FINDER.lock().unwrap_or_else(|e| e.into_inner()).take();
-        drop(gone);
-    }
-}
+/// and never made while the service is off (vstack#75).
+static FINDER: vdisplay::finder::Kept<av_ndi::ndi::NdiFinder> = vdisplay::finder::Kept::new();
 
 /// What the box can show and play from: the NDI sources it sees, its ALSA devices, its DRM cards.
 fn list_sources() -> vdisplay::config::Sources {
@@ -62,22 +49,18 @@ fn list_sources() -> vdisplay::config::Sources {
 /// The NDI sources the process's finder sees. The lock is held over a new finder's first wait
 /// (1.5 s): a listing that comes meanwhile waits for it, once in the process's life.
 fn list_ndi() -> Result<Vec<vdisplay::config::NdiSource>, String> {
-    if OFF.load(Ordering::Relaxed) {
-        return Err("ndi: the service is off, no NDI listing".into());
-    }
-    let mut finder = FINDER.lock().unwrap_or_else(|e| e.into_inner());
-    let wait = vdisplay::api::ndi_wait_ms(finder.is_none());
-    if finder.is_none() {
-        *finder = Some(av_ndi::ndi::NdiFinder::new().map_err(|e| format!("ndi: {e:#}"))?);
-    }
-    let f = finder.as_mut().expect("set above");
-    Ok(f.sources(wait)
-        .into_iter()
-        .map(|s| vdisplay::config::NdiSource {
-            name: s.name,
-            address: s.address,
-        })
-        .collect())
+    FINDER.with(
+        || av_ndi::ndi::NdiFinder::new().map_err(|e| format!("ndi: {e:#}")),
+        |f, new| {
+            f.sources(vdisplay::api::ndi_wait_ms(new))
+                .into_iter()
+                .map(|s| vdisplay::config::NdiSource {
+                    name: s.name,
+                    address: s.address,
+                })
+                .collect()
+        },
+    )
 }
 
 /// The box's connector names, every card's, in card order (the schema's screens, vstack#67).
@@ -147,7 +130,7 @@ async fn main() -> Result<()> {
         power.name(),
         args.state.display()
     );
-    on_power(power);
+    FINDER.set_power(power);
     screens.set_power(power);
     screens.apply(&config);
     tokio::spawn(screens.clone().follow(rx));
@@ -169,7 +152,7 @@ async fn main() -> Result<()> {
         machine_path: args.machine,
         state_path: args.state,
         state_error: Arc::new(Mutex::new(state_error)),
-        on_power: Arc::new(on_power),
+        on_power: Arc::new(|p| FINDER.set_power(p)),
     };
     let running = state.running.clone();
     // systemd stops a unit with SIGTERM; a terminal with SIGINT.

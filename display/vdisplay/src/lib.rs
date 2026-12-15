@@ -9,6 +9,7 @@ pub mod console;
 pub mod counters;
 pub mod cpus;
 pub mod draw;
+pub mod finder;
 pub mod kms;
 pub mod limiter;
 pub mod pipeline;
