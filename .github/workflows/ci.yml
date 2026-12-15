@@ -249,11 +249,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: cambox-coverage
-      - name: Coverage (fails under 47 % of cambox/src lines)
+      - name: Coverage (fails under 90 % of cambox/src lines)
         run: >-
           cargo llvm-cov nextest --locked -p camera-box --all-features
           --ignore-filename-regex '(^|/)(av|jxs|rig|display)/[^/]+/(src|tests|benches|examples)/|cambox/src/probe/(painter|reader|run|fb|kms|multi_reader|colour_sample)\.rs|cambox/src/bin/(frame-probe|recording-probe|recording-verdict|jxs-recv-probe)\.rs'
-          --fail-under-lines 47
+          --fail-under-lines 90
 
   mutants-shard:
     name: Mutation Testing (diff) shard ${{ matrix.shard }} of 0-3
