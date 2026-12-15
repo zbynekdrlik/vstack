@@ -410,7 +410,7 @@ jobs:
           cp target/release/recording-verdict target/release/frame-probe "$RUNNER_TEMP/probe/"
           cargo build --locked --release -p camera-box --features jxs --bin jxs-recv-probe
           cp target/release/jxs-recv-probe "$RUNNER_TEMP/probe/"
-          gates="frozen-camera-gate render-budget-gate obs-watchdog-gate av-restart-sync-gate zero-loss-restart-gate phase-sync-gate mv-fps-gate ndi-recv-probe"
+          gates="frozen-camera-gate render-budget-gate obs-watchdog-gate av-restart-sync-gate zero-loss-restart-gate phase-sync-gate mv-fps-gate ndi-recv-probe genlock-jitter-report phase-sync-active-floor-gate"
           cargo build --locked --release -p camera-box $(printf -- '--bin %s ' $gates)
           for b in $gates; do cp "target/release/$b" "$RUNNER_TEMP/probe/"; done
           ls -l "$RUNNER_TEMP/probe"
