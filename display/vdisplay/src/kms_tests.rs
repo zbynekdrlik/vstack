@@ -538,17 +538,24 @@ fn memfd(len: usize) -> std::fs::File {
     f
 }
 
-fn mapped(addr: usize) -> bool {
+/// Whether `addr` is mapped from the file of inode `ino` (another test thread may map something
+/// else at the same address once it is unmapped: the address alone would flake).
+fn mapped(addr: usize, ino: u64) -> bool {
     std::fs::read_to_string("/proc/self/maps")
         .unwrap()
         .lines()
-        .filter_map(|l| l.split(' ').next()?.split_once('-'))
-        .any(|(a, b)| {
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let (a, b) = f.next()?.split_once('-')?;
+            let inode = f.nth(3)?.parse::<u64>().ok()?;
+            Some((a, b, inode))
+        })
+        .any(|(a, b, inode)| {
             let (a, b) = (
                 usize::from_str_radix(a, 16).unwrap(),
                 usize::from_str_radix(b, 16).unwrap(),
             );
-            (a..b).contains(&addr)
+            inode == ino && (a..b).contains(&addr)
         })
 }
 
@@ -575,9 +582,10 @@ fn a_mapping_is_unmapped_when_dropped() {
     let f = memfd(4096);
     let mut m = unsafe { Mapping::new(f.as_fd(), 0, 4096) }.unwrap();
     let addr = m.bytes().as_ptr() as usize;
-    assert!(mapped(addr));
+    let ino = std::os::unix::fs::MetadataExt::ino(&f.metadata().unwrap());
+    assert!(mapped(addr, ino));
     drop(m);
-    assert!(!mapped(addr), "unmapped on drop");
+    assert!(!mapped(addr, ino), "unmapped on drop");
 }
 
 #[test]
