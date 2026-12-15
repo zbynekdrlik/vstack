@@ -1229,7 +1229,7 @@ pub fn run_video(
         let stop = AtomicBool::new(false);
         // the screen's log span (vstack#67) goes with the drawer
         let span = tracing::Span::current();
-        std::thread::scope(|s| {
+        let on_screen = std::thread::scope(|s| {
             let drawer = std::thread::Builder::new()
                 .name("vdisplay-draw".into())
                 .spawn_scoped(s, || {
@@ -1239,9 +1239,9 @@ pub fn run_video(
             if let Err(e) = drawer {
                 tracing::warn!("video: starting the drawer: {e}; reopening in {RETRY:?}");
                 std::thread::sleep(RETRY);
-                return;
+                return None;
             }
-            let failed = flip_frames(
+            let (failed, on_screen) = flip_frames(
                 &out,
                 out.buffer_bytes(),
                 &pool,
@@ -1257,7 +1257,10 @@ pub fn run_video(
             if failed {
                 std::thread::sleep(RETRY);
             }
+            on_screen
         });
+        // the drawer is joined: the buffer still scanned out may go back to the pool now
+        drop(on_screen);
         // the drawer is joined: what it drew for this output goes before the output does
         shared.clear();
         // Reopened (a failure, a picture change) or stopping: the old output's delay no longer
@@ -1270,7 +1273,9 @@ pub fn run_video(
 
 /// The flip side of one open: take the newest due drawn buffer, flip it in, count it presented;
 /// the buffer it replaces on screen goes back to the pool. Returns on a stop or a picture change
-/// (`false`) or a failed flip (`true`: the caller waits [`RETRY`] and reopens).
+/// (`false`) or a failed flip (`true`: the caller waits [`RETRY`] and reopens), with the buffer
+/// still scanned out: the caller frees it only after the drawer joined, so the drawer never
+/// draws into what the output shows.
 #[allow(clippy::too_many_arguments)]
 pub fn flip_frames(
     out: &impl Screen,
@@ -1282,7 +1287,7 @@ pub fn flip_frames(
     counters: &Counters,
     running: &AtomicBool,
     console: &mut crate::console::Console,
-) -> bool {
+) -> (bool, Option<Drawn>) {
     let mut last_console = Instant::now();
     // the open scans buffer 0 out (cleared): it is free once another is on screen
     let mut on_screen = Some(Drawn::on_screen(buffer_bytes, pool));
@@ -1308,12 +1313,11 @@ pub fn flip_frames(
             Err(e) => {
                 Counters::add(&counters.video_dropped, 1);
                 tracing::warn!("video: {}: {e:#}; reopening in {RETRY:?}", out.label());
-                return true;
+                return (true, on_screen);
             }
         }
     }
-    drop(on_screen);
-    false
+    (false, on_screen)
 }
 
 /// The drawer of one open: each arriving frame drawn into a free output buffer ([`Drawer`]),
