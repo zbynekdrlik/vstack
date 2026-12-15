@@ -100,7 +100,7 @@ pub fn screen_schema() -> Value {
                 "properties": {
                     "source": {
                         "title": "Sound source",
-                        "description": "ndi = the sound of the NDI source shown; off = no sound. dante is not built yet.",
+                        "description": "ndi = the sound of the NDI source shown; off = no sound.",
                         "type": "string",
                         "enum": ["ndi", "off"],
                         "default": d.audio.source
@@ -111,12 +111,6 @@ pub fn screen_schema() -> Value {
                         "type": "string",
                         "enum": ["lowest_latency", "lip_sync"],
                         "default": d.audio.sync
-                    },
-                    "dante_channel": {
-                        "title": "Dante channel",
-                        "description": "<device>:<channel>, for the Dante source (not built yet).",
-                        "type": ["string", "null"],
-                        "default": d.audio.dante_channel
                     },
                     "pcm": {
                         "title": "Sound device",
@@ -421,13 +415,13 @@ mod tests {
     }
 
     #[test]
-    fn every_sound_source_listed_is_accepted_and_dante_is_not_listed() {
+    fn every_sound_source_listed_is_accepted() {
         let s = screen_schema();
         let listed = field(&s, "audio.source")["enum"]
             .as_array()
             .unwrap()
             .clone();
-        assert!(!listed.contains(&Value::from("dante")));
+        assert_eq!(listed, [Value::from("ndi"), Value::from("off")]);
         for v in listed {
             let mut c = serde_json::to_value(ScreenConfig::default()).unwrap();
             c["audio"]["source"] = v.clone();
