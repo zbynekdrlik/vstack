@@ -491,17 +491,9 @@ fn the_output_is_registered_and_wired_into_the_frontend_lifecycle_only_in_the_st
     assert_eq!(cm.matches("src/jxs-output.cpp").count(), 1);
 }
 
-#[test]
-fn the_strih_build_hands_the_sender_header_to_distroav_and_checks_the_output_is_in() {
-    let wf = read(".github/workflows/linux-genlock.yml");
-    assert!(wf.contains("-DCAMERA_BOX_JXS_SEND_FFI_INCLUDE=\"$VSTACK_SRC/jxs/send-ffi/include\""));
-    assert!(wf.contains("grep -aq 'camera_box_jxs_output' \"$distroav_so\""));
-    // the ONE archive carries the sender: its symbols are checked in the built archive
-    assert!(wf.contains("nm -g --defined-only target/release/libjxs_recv_ffi.a"));
-    assert!(wf.contains("cbjxs_send_open"));
-    // the sender lives in vstack: a new pin must rebuild the strih bundle
-    assert!(wf.contains("'scripts/vstack-release.pin'"));
-}
+// vstack#72: camera-box's `the_strih_build_hands_the_sender_header_to_distroav_and_checks_the_output_is_in`
+// pinned camera-box's own strih OBS build (.github/workflows/linux-genlock.yml), which stays with
+// camera-box and the obs project; vstack has no such workflow.
 
 #[test]
 fn the_receiving_source_hands_a_420_or_444_frame_to_libobs_in_its_own_format() {

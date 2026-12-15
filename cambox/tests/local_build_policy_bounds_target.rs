@@ -4,30 +4,22 @@
 //! qrcode/rqrr/image/drm/lz4_flex + 5 extra probe `[[bin]]` targets into the single shared cache,
 //! which cargo never GCs — rust-lang/cargo#5026).
 //!
-//! Two invariants lock the fix so it cannot silently regress:
+//! The invariant: EVERY integration test that imports `camera_box::probe::…` is gated with
+//! `#![cfg(feature = "probe")]`. An UNGATED probe test forces a default-feature
+//! `cargo clippy --all-targets` / `cargo test --no-run` to compile the probe feature (to satisfy
+//! the import), which re-balloons `target/`. The probe tests still run on CI, which builds with
+//! `--all-features` (ci.yml).
 //!
-//!   1. EVERY integration test that imports `camera_box::probe::…` is gated with
-//!      `#![cfg(feature = "probe")]`. An UNGATED probe test forces the local
-//!      `cargo clippy --all-targets` / `cargo test --no-run` to compile the probe feature (to
-//!      satisfy the import), which re-balloons `target/`. The probe tests still run on CI, which
-//!      builds with `--all-features` (ci.yml).
+//! vstack#72: camera-box's second invariant (its CLAUDE.md "Local Build Policy" gate block) stayed
+//! with camera-box's CLAUDE.md; vstack has no such local gate.
 //!
-//!   2. The CLAUDE.md "Local Build Policy" local pre-push gate does NOT prescribe `--all-features`
-//!      or `--features probe`. CI compiles the probe feature; locally we run DEFAULT features only.
-//!
-//! This test reads repo files only (no probe code), so it runs on the DEFAULT feature set and is
-//! itself part of the bounded local gate it guards.
+//! This test reads repo files only (no probe code), so it runs on the DEFAULT feature set.
 
 use std::fs;
 use std::path::Path;
 
 fn manifest_dir() -> String {
     env!("CARGO_MANIFEST_DIR").to_string()
-}
-
-fn read(rel: &str) -> String {
-    let path = format!("{}/{}", manifest_dir(), rel);
-    fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"))
 }
 
 /// True if the file's source references the probe module (`camera_box::probe`).
@@ -78,53 +70,5 @@ fn every_probe_using_integration_test_is_probe_gated() {
          compile the heavy `probe` feature, re-ballooning the shared dev1 target/ (#185). Add \
          `#![cfg(feature = \"probe\")]` after the file's doc comment. CI (--all-features) still runs them.",
         offenders.join("\n  ")
-    );
-}
-
-#[test]
-fn claude_md_local_gate_does_not_compile_probe() {
-    let claude = read("CLAUDE.md");
-    // Isolate the "Local Build Policy" section (up to the next top-level heading).
-    let section = claude
-        .split_once("## Local Build Policy")
-        .map(|(_, rest)| rest)
-        .expect("CLAUDE.md has a '## Local Build Policy' section");
-    let section = section.split("\n## ").next().unwrap_or(section);
-
-    // The fenced local pre-push command block must NOT prescribe --all-features / --features probe.
-    // (Prose elsewhere in the section legitimately MENTIONS them as CI-only / banned-locally, so we
-    //  scan only the ``` fenced ``` command block.)
-    let mut in_fence = false;
-    let mut gate_block = String::new();
-    for line in section.lines() {
-        if line.trim_start().starts_with("```") {
-            // First fence opens the local-gate command block; second closes it.
-            if !in_fence {
-                in_fence = true;
-                continue;
-            } else {
-                break;
-            }
-        }
-        if in_fence {
-            // Strip trailing `#` shell comments — a comment like `# NO --all-features` documents
-            // the rule and must not count as the command USING the flag.
-            let cmd = match line.split_once('#') {
-                Some((before, _comment)) => before,
-                None => line,
-            };
-            gate_block.push_str(cmd);
-            gate_block.push('\n');
-        }
-    }
-    assert!(
-        !gate_block.is_empty(),
-        "CLAUDE.md Local Build Policy must have a fenced local pre-push command block"
-    );
-    assert!(
-        !gate_block.contains("--all-features") && !gate_block.contains("--features probe"),
-        "The CLAUDE.md local pre-push gate must NOT use --all-features / --features probe \
-         (that compiles the heavy probe feature locally and re-balloons target/, #185). \
-         The probe feature is compile-checked + built ON CI ONLY. Gate block was:\n{gate_block}"
     );
 }

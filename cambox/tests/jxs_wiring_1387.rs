@@ -182,18 +182,20 @@ fn in_burn_mode_the_link_moves_to_the_burn_thread_and_production_keeps_the_raw_o
     assert!(!prev.starts_with("#[cfg("), "{prev}");
 }
 
+/// vstack#72: the release binaries are vstack's `cambox-build` job (camera-box's `build` job and
+/// release.yml before the move); the release job ships that job's artifacts, never a second build.
 #[test]
 fn the_deployed_appliance_and_the_probe_tools_are_built_with_the_codec() {
-    let ci = read(".github/workflows/ci.yml");
+    let ci = vstack::read(".github/workflows/ci.yml");
     assert!(ci.contains(
-        "      - name: Build release\n        run: cargo build --release --features jxs\n"
+        "cargo build --locked --release -p camera-box --features jxs --bin camera-box\n"
     ));
-    assert!(ci.contains("cargo build --release --features probe,jxs \\"));
-    assert!(ci.contains("run: cargo build --release --features jxs --bin jxs-recv-probe"));
-    assert!(ci.contains("            target/release/jxs-recv-probe\n"));
-    let rel = read(".github/workflows/release.yml");
-    assert!(rel.contains("run: cargo build --release --features jxs"));
-    assert!(rel.contains("libv4l-dev libasound2-dev nasm"));
+    assert!(ci.contains("cargo build --locked --release -p camera-box --features probe,jxs \\"));
+    assert!(ci.contains(
+        "cargo build --locked --release -p camera-box --features jxs --bin jxs-recv-probe\n"
+    ));
+    assert!(ci.contains("cp target/release/jxs-recv-probe \"$RUNNER_TEMP/probe/\""));
+    assert!(ci.contains("          name: cambox-linux-amd64\n"));
 }
 
 /// Byte offset of the next top-level job key (`  name:` on its own line) in `rest`.
@@ -210,31 +212,45 @@ fn next_job_offset(rest: &str) -> usize {
     rest.len()
 }
 
+/// vstack#72: every job of vstack's CI that compiles this crate installs nasm (the `jxs` codec)
+/// and libv4l-dev (the V4L2 capture).
 #[test]
 fn every_ci_job_that_builds_all_features_installs_nasm() {
-    let ci = read(".github/workflows/ci.yml");
+    let ci = vstack::read(".github/workflows/ci.yml");
     for job in [
         "  lint:\n",
         "  test:\n",
-        "  coverage:\n",
-        "  mutants:\n",
-        "  build:\n",
+        "  cambox-test:\n",
+        "  cambox-coverage:\n",
+        "  mutants-shard:\n",
+        "  fresh-deps:\n",
+        "  cambox-build:\n",
     ] {
         let start = ci.find(job).unwrap_or_else(|| panic!("job {job:?}"));
         let rest = &ci[start + job.len()..];
         let body = &rest[..next_job_offset(rest)];
         let apt = body
             .lines()
-            .find(|l| l.contains("apt-get install -y libv4l-dev"))
+            .find(|l| l.contains("apt-get install -y "))
             .unwrap_or_else(|| panic!("{job:?} has no apt line"));
         assert!(apt.contains(" nasm"), "{job:?}: {apt}");
+        assert!(apt.contains(" libv4l-dev"), "{job:?}: {apt}");
     }
 }
 
+/// vstack's diff gate mutates with every feature, so the probe and `jxs` codec paths are built.
 #[test]
 fn the_mutation_run_builds_the_codec_paths() {
-    let ci = read(".github/workflows/ci.yml");
-    assert!(ci.contains("cargo mutants --in-diff pr.diff --features probe,jxs \\"));
+    let ci = vstack::read(".github/workflows/ci.yml");
+    let start = ci
+        .find("  mutants-shard:\n")
+        .expect("the mutants-shard job");
+    let rest = &ci[start..];
+    let run = rest
+        .lines()
+        .find(|l| l.contains("run: cargo mutants --in-diff"))
+        .expect("the mutants run");
+    assert!(run.contains(" --all-features "), "{run}");
 }
 
 #[test]
@@ -262,7 +278,8 @@ fn the_vendored_library_is_built_out_of_tree_without_lto_or_native_flags() {
 #[test]
 fn the_codec_is_an_optional_linux_dependency_behind_the_jxs_feature() {
     let c = read("Cargo.toml");
-    assert!(c.contains("svt-jpegxs-sys = { git = \"https://github.com/zbynekdrlik/vstack\""));
+    // vstack#72: a path dependency inside the vstack workspace
+    assert!(c.contains("svt-jpegxs-sys = { path = \"../jxs/sys\""));
     assert!(c.contains("jxs = [\"dep:svt-jpegxs-sys\", \"camera-box-jxs/jxs\"]"));
     let link = vstack::read("jxs/link/Cargo.toml");
     assert!(link.contains("jxs = [\"dep:svt-jpegxs-sys\"]"));
