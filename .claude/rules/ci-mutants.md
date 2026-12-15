@@ -36,7 +36,9 @@ paths:
 - Each new required CI job: ask airuleset by peer to add it to the `main requires CI` ruleset.
 - A new workspace crate gets its own `cargo nextest run --locked -p <crate>` step in the `Test`
   job (each crate is tested alone, as an app that pins it builds it). The coverage job's
-  `--workspace` run does not replace it.
+  `--workspace` run does not replace it. Exception: `cambox` (camera-box, ~2900 tests, its own
+  inputs) runs alone in its own `Test (cambox)` job, which `mutants-shard` also needs before it
+  skips the baseline (vstack#72, `.claude/rules/cambox.md`).
 - A moved test can pass for the wrong reason. When a test asserts `None` from a function with
   several early returns, check which return fires. vstack#8 batch 3 found a band test that
   `square_span` rejected before the band check ran.

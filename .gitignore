@@ -6,3 +6,11 @@ TARGETS.md
 mutants.out/
 mutants.out.old/
 .playwright-mcp/
+# vstack#72: camera-box@50571bddc2's files the parity tests read (scripts/fetch-cambox-vendor.sh)
+cambox/vendor/
+cambox/scripts/genlock_lock_decision.py
+cambox/scripts/launch-obs-genlock.sh
+cambox/scripts/lib/marker-decodability-preflight.sh
+cambox/scripts/obs-guarded-launch.ps1
+cambox/scripts/rig-health-audit.py
+cambox/scripts/__pycache__/

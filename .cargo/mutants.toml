@@ -4,7 +4,15 @@ profile = "mutants"
 test_tool = "nextest"
 # The resend bench (vstack#38) is a test harness (a lossy relay around the real sender and
 # receiver, run by its own test and the example), not product code.
-exclude_globs = ["jxs/sys/csrc/**", "jxs/link/src/jxs_resend_bench.rs", "jxs/link/examples/**", "display/vdisplay/examples/**"]
+exclude_globs = [
+  "jxs/sys/csrc/**", "jxs/link/src/jxs_resend_bench.rs", "jxs/link/examples/**", "display/vdisplay/examples/**",
+  # vstack#72, camera-box's `-e` set as it was: the probe's hardware glue (painter/reader/run/fb/
+  # multi_reader drive /dev/fb0, DRM and NDI; colour_sample runs ffmpeg on a recording) and two
+  # probe CLIs, verified by the on-device loopback E2E, not by unit tests.
+  "cambox/src/probe/painter.rs", "cambox/src/probe/reader.rs", "cambox/src/probe/run.rs",
+  "cambox/src/probe/fb.rs", "cambox/src/probe/multi_reader.rs", "cambox/src/probe/colour_sample.rs",
+  "cambox/src/bin/frame-probe.rs", "cambox/src/bin/jxs-recv-probe.rs",
+]
 # cargo-mutants builds in copies of the tree with a cold target dir, so no CI cache step helps it.
 
 # Equivalent mutants: at corr == +MAX_SLEW_NS the clamp returns stock + MAX_SLEW_NS, which is
@@ -185,4 +193,11 @@ exclude_re = [
   '^av/ndi/src/ndi\.rs:1299:28: replace > with >= in NdiReceiver::connect_with_lib$',
   # nv12.len() == y_size gives &nv12[y_size..], the same empty chroma plane as `&[]`.
   '^av/ndi/src/ndi\.rs:1539:34: replace > with >= in convert_nv12_to_uyvy$',
+  # vstack#72, camera-box's `--exclude-re` set as it was (its ci.yml at 50571bddc2 gives each
+  # reason), device-bound or I/O glue, not equivalent: the NDI send path and its pacing flag; the
+  # wall/monotonic clock reads; the async capture loop; the DRM/KMS page-flip presenter and the
+  # fbcon bind; the recording decode, partial-JSON file I/O and pixel-proof extraction; the
+  # colour-gate ffmpeg pass. The pure decisions they drive are mutated and tested.
+  '^cambox/src/.*(NdiSender::send_frame_data|NdiSender::set_external_pacing|\bwall_clock_ns\b|\brun_capture_loop\b|\bclock_ns\b|KmsPresenter|fbcon::)',
+  '^cambox/src/.*(\bdecode_for\b|\bextract_partial\b|\brun_merge\b|RecordingPartial::save|RecordingPartial::load|\breport_recording_diag\b|\bbuild_node_colour_fail\b)',
 ]

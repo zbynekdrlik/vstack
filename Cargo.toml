@@ -2,13 +2,15 @@
 # airuleset issue 1280, camera-box issue 1487). Apps pin a vstack tag (`vX.Y.Z`) as a git
 # dependency; every member inherits the one version below, so a tag names one version of all.
 [workspace]
-members = ["av/burn", "av/capture", "av/marker", "av/ndi", "jxs/sys", "jxs/link", "jxs/recv-ffi", "jxs/send-ffi", "rig/core", "display/vdisplay", "display/vdisplay-config"]
+# vstack#72 (owner 14.12.2026): `cambox` is camera-box's capture program and its measuring tools
+# (package and binary `camera-box`), imported with its history; a release ships its binaries.
+members = ["av/burn", "av/capture", "av/marker", "av/ndi", "jxs/sys", "jxs/link", "jxs/recv-ffi", "jxs/send-ffi", "rig/core", "display/vdisplay", "display/vdisplay-config", "cambox"]
 resolver = "2"
 # The vdisplay page: a WASM build of its own (Trunk), embedded in vdisplay's release binary.
 exclude = ["display/vdisplay-ui"]
 
 [workspace.package]
-version = "0.1.52"
+version = "1.9.0"
 edition = "2021"
 license = "MIT"
 
