@@ -52,3 +52,13 @@ fn the_unit_gives_the_usage_log_its_state_directory() {
         Some(std::path::Path::new("/var/lib/vdisplay"))
     );
 }
+
+#[test]
+fn the_unit_reads_the_machines_ndi_config_from_etc_ndi() {
+    // dstack#609 / dstack#155: one NDI config per machine (networks.discovery, so NDI never
+    // uses the Dante network), written by the box's owner to /etc/ndi/ndi-config.v1.json.
+    // ProtectHome=yes hides ~/.ndi, so the SDK must be pointed there.
+    assert!(values("Environment")
+        .iter()
+        .any(|e| e == "NDI_CONFIG_DIR=/etc/ndi"));
+}
