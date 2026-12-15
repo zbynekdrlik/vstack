@@ -1027,7 +1027,7 @@ fn run_flip(
     run_flip_held(screen, pool, want, config, shared, c).0
 }
 
-/// [`run_flip`] with the buffer still on screen when it returned.
+/// [`run_flip`], with the buffer still scanned out when it returned.
 fn run_flip_held(
     screen: &FakeScreen,
     pool: &Arc<Pool>,
@@ -1054,7 +1054,7 @@ fn run_flip_held(
         }
     });
     let mut console = crate::console::Console::default();
-    let (failed, on_screen) = flip_frames(
+    let out = flip_frames(
         screen,
         100,
         pool,
@@ -1067,7 +1067,7 @@ fn run_flip_held(
     );
     done.store(true, Ordering::Relaxed);
     guard.join().unwrap();
-    (failed, on_screen)
+    out
 }
 
 /// Offer drawn buffers `idxs` of `pool` (arrived in the past: due at once with no wait).
@@ -1196,9 +1196,6 @@ impl crate::present::Canvas for LoopCanvas {
     }
     fn add_buffer(&self) -> anyhow::Result<usize> {
         anyhow::bail!("not here")
-    }
-    fn clear(&self, _idx: usize) -> bool {
-        true
     }
     fn draw_rows(
         &self,
@@ -1839,17 +1836,15 @@ fn a_screen_left_or_taken_over_plays_none_of_the_old_sources_queued_sound() {
     }
 }
 
-/// vstack#79 (mediabox-besiedka-snv, 15.12.2026): the screen was switched from a source to one
-/// that sends no picture, and the old source's last frame stayed on the HDMI output without end.
-/// A screen its source leaves is drawn black and shown, before any frame of a next source.
+/// vstack#79, ROZHODNUTÉ (owner 15.12.2026): a screen whose source leaves or is switched to one
+/// that sends nothing keeps the old source's LAST frame on the output, never a black picture:
+/// nothing new is offered until the new source sends one.
 #[test]
-fn a_screen_its_source_left_is_shown_black_not_its_last_picture() {
+fn a_screen_its_source_left_keeps_its_last_picture() {
     let s = sink("HDMI-A-1");
     let opts = recv_options(&VideoSettings::default(), false);
     assign(&s, 7);
     join(7, &s, "STRIH-SNV (2ME PGM)", opts, VideoBandwidth::Full);
-    // 3 made: 0 the open's (never freed here: no flip thread), 1 for the picture, 2 for the
-    // black; this canvas cannot make more
     let pool = Pool::new(3, 4);
     let stop = Arc::new(AtomicBool::new(false));
     let (p, sh, a, cc, st) = (
@@ -1865,290 +1860,45 @@ fn a_screen_its_source_left_is_shown_black_not_its_last_picture() {
         .shared
         .take(Duration::from_secs(5), &s.counters)
         .expect("the source's picture");
-    // the source goes; its last picture is still on screen
+    // switched to a source that sends nothing: the last picture stays, nothing replaces it
     leave(7, &s);
-    let black = s.shared.take(Duration::from_secs(2), &s.counters);
+    assign(&s, 8);
+    join(
+        8,
+        &s,
+        "RESOLUME-SNV (SP-program)",
+        opts,
+        VideoBandwidth::Full,
+    );
+    let next = s.shared.take(Duration::from_millis(500), &s.counters);
     stop.store(true, Ordering::Relaxed);
     s.arrivals.wake();
     drawer.join().unwrap();
-    let (black, _, _) = black.expect("a black picture replaces the left source's last one");
-    assert_ne!(black.idx, shown.idx, "drawn into a buffer not on screen");
-    assert!(black.black);
+    assert!(next.is_none(), "nothing replaces the last picture");
     drop(shown);
 }
 
-/// vstack#79: a black buffer is flipped in like a picture but is not one: not counted presented,
-/// no draw time, no delay measured.
+/// vstack#79 review (kept when black-on-leave was removed): the buffer still scanned out when
+/// the flip side returns is handed back, not freed: the drawer, still running until it is
+/// stopped and joined, must never draw into what the output shows.
 #[test]
-fn a_black_flip_is_shown_but_not_counted_as_a_picture() {
+fn the_flip_side_hands_back_the_buffer_on_screen_unfreed() {
     let screen = fake_screen(None, 1);
-    let pool = Pool::new(2, 4);
+    let pool = Pool::new(3, 6);
+    assert_eq!(pool.acquire(), crate::present::Acquire::Free(1));
     let shared = Shared::default();
     let c = Counters::default();
-    let mut black = Drawn::new(1, 100, &pool);
-    black.black = true;
-    shared.offer(black, Instant::now() - Duration::from_millis(5), &c);
-    // the sound asks the picture to wait: a black take does not move the wait toward it
-    shared.set_hold(Duration::from_millis(40));
+    offer_drawn(&shared, &pool, &[1], &c);
     let want = ScreenConfig::default();
     let (failed, on_screen) = run_flip_held(&screen, &pool, &want, want.clone(), &shared, &c);
     assert!(!failed);
     assert_eq!(*screen.flips.lock().unwrap(), vec![1]);
-    assert_eq!(shared.hold_us.load(Ordering::Relaxed), 0);
-    assert_eq!(c.picture_hold_us.load(Ordering::Relaxed), 0);
-    // still scanned out: handed back, not freed (the drawer may still run)
-    assert_eq!(on_screen.map(|d| d.idx), Some(1));
+    assert_eq!(on_screen.as_ref().map(|d| d.idx), Some(1), "handed back");
     assert_eq!(
         pool.free_count(),
         2,
-        "0 freed when 1 replaced it, 1 free again only now"
+        "0 freed when 1 replaced it, 1 not yet"
     );
-    assert_eq!(c.video_presented.load(Ordering::Relaxed), 0);
-    assert_eq!(shared.video_delay_us.load(Ordering::Relaxed), NO_DELAY);
-    assert_eq!(c.picture_delay_us.load(Ordering::Relaxed), 0);
-}
-
-/// A drawer on `s`'s mailbox and delay line over `canvas`, stopped and joined by the guard.
-struct Drawing {
-    stop: Arc<AtomicBool>,
-    arrivals: Arc<Mailbox<ReceivedFrame>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Drop for Drawing {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.arrivals.wake();
-        if let Some(t) = self.thread.take() {
-            t.join().unwrap();
-        }
-    }
-}
-
-fn drawing<C: crate::present::Canvas + Send + 'static>(
-    canvas: C,
-    s: &Sink<ReceivedFrame>,
-    pool: &Arc<Pool>,
-) -> Drawing {
-    let stop = Arc::new(AtomicBool::new(false));
-    let (p, sh, a, cc, st) = (
-        pool.clone(),
-        s.shared.clone(),
-        s.arrivals.clone(),
-        s.counters.clone(),
-        stop.clone(),
-    );
-    let thread = std::thread::spawn(move || draw_frames(&canvas, &p, &a, &sh, &cc, &st));
-    Drawing {
-        stop,
-        arrivals: s.arrivals.clone(),
-        thread: Some(thread),
-    }
-}
-
-/// vstack#79: a reconnect to the same source (a silent gap, a failed capture, a new format)
-/// keeps its last picture on screen, no black flicker; a screen given to another receiver
-/// meanwhile still turns black.
-#[test]
-fn a_reconnect_to_the_same_source_keeps_its_last_picture() {
-    let s = sink("HDMI-A-1");
-    let opts = recv_options(&VideoSettings::default(), false);
-    assign(&s, 7);
-    join(7, &s, "STRIH-SNV (2ME PGM)", opts, VideoBandwidth::Full);
-    let pool = Pool::new(3, 4);
-    let _drawer = drawing(LoopCanvas, &s, &pool);
-    s.arrivals.put(bgrx(1), Instant::now(), &s.counters);
-    let shown = s.shared.take(Duration::from_secs(5), &s.counters);
-    assert!(shown.is_some());
-    leave_reconnecting(7, &s, "STRIH-SNV (2ME PGM)");
-    assert_eq!(s.arrivals.epoch(), 0, "no cut");
-    assert!(
-        s.shared
-            .take(Duration::from_millis(500), &s.counters)
-            .is_none(),
-        "nothing replaces the last picture"
-    );
-    assert_eq!(s.counters.source(), None, "nothing measured stays");
-    // connected again: the same receiver shows it on
-    join(7, &s, "STRIH-SNV (2ME PGM)", opts, VideoBandwidth::Full);
-    // given to receiver 8 while 7 reconnects: 7's picture goes
-    assign(&s, 8);
-    leave_reconnecting(7, &s, "STRIH-SNV (2ME PGM)");
-    assert_eq!(s.arrivals.epoch(), 1);
-    let (black, _, _) = s
-        .shared
-        .take(Duration::from_secs(2), &s.counters)
-        .expect("black");
-    assert!(black.black);
-}
-
-/// vstack#79: with no buffer to clear when the source leaves, the black is tried again until
-/// one is free; the old picture never stays for good.
-#[test]
-fn a_black_with_no_free_buffer_is_tried_again() {
-    let s = sink("HDMI-A-1");
-    let opts = recv_options(&VideoSettings::default(), false);
-    assign(&s, 7);
-    join(7, &s, "STRIH-SNV (2ME PGM)", opts, VideoBandwidth::Full);
-    // 2 buffers, both taken (0 on screen, 1 the picture shown), and this canvas makes none
-    let pool = Pool::new(2, 2);
-    let _drawer = drawing(LoopCanvas, &s, &pool);
-    s.arrivals.put(bgrx(1), Instant::now(), &s.counters);
-    let (held, _, _) = s
-        .shared
-        .take(Duration::from_secs(5), &s.counters)
-        .expect("the source's picture");
-    leave(7, &s);
-    assert!(s
-        .shared
-        .take(Duration::from_millis(500), &s.counters)
-        .is_none());
-    assert!(s.counters.video_dropped.load(Ordering::Relaxed) >= 1);
-    drop(held);
-    let (black, _, _) = s
-        .shared
-        .take(Duration::from_secs(2), &s.counters)
-        .expect("black once a buffer is free");
-    assert_eq!((black.idx, black.black), (1, true));
-}
-
-/// A canvas whose source leaves while a frame is drawn (the cut lands mid-draw).
-struct CutWhileDrawn(Arc<Mailbox<ReceivedFrame>>);
-
-impl crate::present::Canvas for CutWhileDrawn {
-    fn format(&self) -> crate::kms::OutFormat {
-        crate::kms::OutFormat::Xrgb8888
-    }
-    fn height(&self) -> usize {
-        1080
-    }
-    fn buffer_bytes(&self) -> usize {
-        100
-    }
-    fn add_buffer(&self) -> anyhow::Result<usize> {
-        anyhow::bail!("not here")
-    }
-    fn clear(&self, _idx: usize) -> bool {
-        true
-    }
-    fn draw_rows(
-        &self,
-        _idx: usize,
-        _fourcc: u32,
-        _pic: Picture<'_>,
-        _rows: std::ops::Range<usize>,
-        _maps: &mut crate::kms::ColumnMaps,
-    ) -> bool {
-        if self.0.epoch() == 0 {
-            self.0.cut();
-        }
-        true
-    }
-}
-
-/// vstack#79: a frame of a source that left while it was drawn is not shown; black is.
-#[test]
-fn a_frame_whose_source_left_while_drawn_is_not_shown() {
-    let s = sink("HDMI-A-1");
-    let pool = Pool::new(3, 4);
-    let _drawer = drawing(CutWhileDrawn(s.arrivals.clone()), &s, &pool);
-    s.arrivals.put(bgrx(1), Instant::now(), &s.counters);
-    let (first, _, _) = s
-        .shared
-        .take(Duration::from_secs(2), &s.counters)
-        .expect("black");
-    assert!(first.black, "the old source's frame was not offered");
-    assert!(s
-        .shared
-        .take(Duration::from_millis(300), &s.counters)
-        .is_none());
-    assert_eq!(s.arrivals.epoch(), 1);
-}
-
-/// vstack#79: a drawn picture moves the wait one step toward its target, a black one does not;
-/// each is due at its arrival + the wait.
-#[test]
-fn only_a_drawn_picture_moves_the_wait() {
-    let pool = Pool::new(3, 4);
-    let shared = Shared::default();
-    let c = Counters::default();
-    shared.set_hold(Duration::from_millis(40));
-    let t = Instant::now() - Duration::from_millis(5);
-    let mut black = Drawn::new(1, 100, &pool);
-    black.black = true;
-    shared.offer(black, t, &c);
-    let (_, at, due) = shared.take(Duration::ZERO, &c).expect("black");
-    assert_eq!((at, due), (t, t));
-    assert_eq!(shared.hold_us.load(Ordering::Relaxed), 0);
-    shared.offer(Drawn::new(2, 100, &pool), t, &c);
-    let (_, _, due) = shared.take(Duration::ZERO, &c).expect("picture");
-    assert_eq!(due, t);
-    assert_eq!(shared.hold_us.load(Ordering::Relaxed), HOLD_STEP_US);
-    assert_eq!(c.picture_hold_us.load(Ordering::Relaxed), HOLD_STEP_US);
-    // the next one waits that step: due at its arrival + 4 ms
-    let t2 = Instant::now() - Duration::from_millis(10);
-    shared.offer(Drawn::new(1, 100, &pool), t2, &c);
-    let (_, _, due) = shared.take(Duration::ZERO, &c).expect("picture");
-    assert_eq!(due, t2 + Duration::from_micros(HOLD_STEP_US as u64));
-}
-
-/// vstack#79 review 2: a picture kept over a reconnect is cut when the next join is of another
-/// source (the fleet default resolved elsewhere) or by another receiver (the supervisor moved
-/// the screen while the old receiver reconnected); the same receiver and source keep it.
-#[test]
-fn a_kept_picture_is_cut_by_another_source_or_receiver() {
-    let opts = recv_options(&VideoSettings::default(), false);
-    let full = VideoBandwidth::Full;
-    let s = sink("HDMI-A-1");
-    assign(&s, 7);
-    join(7, &s, "STRIH-SNV (2ME PGM)", opts, full);
-    leave_reconnecting(7, &s, "STRIH-SNV (2ME PGM)");
-    join(7, &s, "STRIH-SNV (2ME PGM)", opts, full);
-    assert_eq!(s.arrivals.epoch(), 0, "the same source: kept");
-    leave_reconnecting(7, &s, "STRIH-SNV (2ME PGM)");
-    join(7, &s, "STRIH-SNV (interkom)", opts, full);
-    assert_eq!(s.arrivals.epoch(), 1, "another source: cut");
-    leave_reconnecting(7, &s, "STRIH-SNV (interkom)");
-    assign(&s, 8);
-    join(8, &s, "STRIH-SNV (interkom)", opts, full);
-    assert_eq!(s.arrivals.epoch(), 2, "another receiver: cut");
-    // what a join cut is forgotten: a later plain leave and join cut once each
-    leave(8, &s);
-    assert_eq!(s.arrivals.epoch(), 3);
-    join(8, &s, "STRIH-SNV (interkom)", opts, full);
-    assert_eq!(s.arrivals.epoch(), 3, "nothing kept, nothing to cut");
-}
-
-/// vstack#79 review 3: a picture kept over a reconnect goes when the screen is given to another
-/// receiver (even one that never connects) or when its keeper leaves for good; reassigning the
-/// keeper itself keeps it.
-#[test]
-fn a_kept_picture_goes_on_a_give_away_or_a_final_leave() {
-    let opts = recv_options(&VideoSettings::default(), false);
-    let full = VideoBandwidth::Full;
-    let s = sink("HDMI-A-1");
-    assign(&s, 7);
-    join(7, &s, "STRIH-SNV (2ME PGM)", opts, full);
-    // the supervisor re-applies an unchanged config: a playing screen is never cut
-    assign(&s, 7);
-    assert_eq!((s.arrivals.epoch(), s.owner.shown()), (0, 7));
-    leave_reconnecting(7, &s, "STRIH-SNV (2ME PGM)");
-    assign(&s, 7);
-    assert_eq!(s.arrivals.epoch(), 0, "the keeper's own: kept");
-    assign(&s, 8);
-    assert_eq!(s.arrivals.epoch(), 1, "given away: cut at once");
-    assign(&s, 9);
-    assert_eq!(s.arrivals.epoch(), 1, "cut once");
-    // a keeper that leaves for good (stopped mid-reconnect) takes its picture
-    assign(&s, 7);
-    join(7, &s, "STRIH-SNV (2ME PGM)", opts, full);
-    leave_reconnecting(7, &s, "STRIH-SNV (2ME PGM)");
-    leave(8, &s);
-    assert_eq!(s.arrivals.epoch(), 1, "another receiver's leave: kept");
-    leave_reconnecting(7, &s, "STRIH-SNV (2ME PGM)");
-    assert_eq!(s.arrivals.epoch(), 1, "a second reconnect leave: kept");
-    leave(7, &s);
-    assert_eq!(s.arrivals.epoch(), 2, "its final leave: cut");
-    leave(7, &s);
-    assert_eq!(s.arrivals.epoch(), 2, "cut once");
+    drop(on_screen);
+    assert_eq!(pool.free_count(), 3, "freed by the caller");
 }
