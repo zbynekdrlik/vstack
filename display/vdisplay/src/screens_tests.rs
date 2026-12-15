@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::{Health, VideoBandwidth};
+use std::time::Duration;
 
 /// Counts the threads a reconcile would start: none run.
 #[derive(Default)]
@@ -461,7 +462,26 @@ fn apply_latest_runs_and_keeps_the_config_read_under_the_lock() {
         ("HDMI-A-2", screen(IK, VideoBandwidth::Full)),
     ]);
     s.apply(&one);
-    s.apply_latest(|| two.clone());
+    // the read waits for the lock: one held elsewhere keeps it from reading at all
+    let read = Arc::new(AtomicBool::new(false));
+    let held = s.lock();
+    let t = {
+        let (s, read, two) = (s.clone(), read.clone(), two.clone());
+        std::thread::spawn(move || {
+            s.apply_latest(|| {
+                read.store(true, Ordering::SeqCst);
+                two
+            })
+        })
+    };
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !read.load(Ordering::SeqCst),
+        "not read while the lock is held"
+    );
+    drop(held);
+    t.join().unwrap();
+    assert!(read.load(Ordering::SeqCst));
     assert_eq!(s.running().len(), 2);
     s.set_power(PowerState::Off);
     s.set_power(PowerState::On);

@@ -3,12 +3,19 @@
 //! it keeps, so the rule is tested without the NDI SDK.
 
 use crate::config::rig::PowerState;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 pub struct Kept<T> {
-    off: AtomicBool,
-    slot: Mutex<Option<T>>,
+    /// Held over a whole use: one listing at a time, never two finders.
+    busy: Mutex<()>,
+    /// On/off and the kept one, only ever held for a moment (never over a use), so an on/off
+    /// never waits for a listing and both are changed in one step.
+    state: Mutex<State<T>>,
+}
+
+struct State<T> {
+    off: bool,
+    slot: Option<T>,
 }
 
 impl<T> Default for Kept<T> {
@@ -17,70 +24,78 @@ impl<T> Default for Kept<T> {
     }
 }
 
+fn lock<X>(m: &Mutex<X>) -> MutexGuard<'_, X> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl<T> Kept<T> {
     pub const fn new() -> Self {
         Self {
-            off: AtomicBool::new(false),
-            slot: Mutex::new(None),
+            busy: Mutex::new(()),
+            state: Mutex::new(State {
+                off: false,
+                slot: None,
+            }),
         }
     }
 
-    /// An on/off applied: off lets the kept one go and makes none. Never waits: while a use
-    /// holds it, that use lets it go when it ends (it checks the flag after its unlock, and this
-    /// sets the flag before its try), so the changes run in the caller's order (vstack#75
-    /// review).
+    /// An on/off applied: off lets the kept one go and makes none. Never waits for a use: a
+    /// use takes the finder out while it runs and puts it back only if the service is still
+    /// on when it ends (vstack#75 review).
     pub fn set_power(&self, power: PowerState) {
-        let off = power == PowerState::Off;
-        self.off.store(off, Ordering::SeqCst);
-        if off {
-            let gone = match self.slot.try_lock() {
-                Ok(mut slot) => slot.take(),
-                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().take(),
-                Err(std::sync::TryLockError::WouldBlock) => None,
-            };
-            drop(gone);
-        }
+        let gone = {
+            let mut st = lock(&self.state);
+            st.off = power == PowerState::Off;
+            if st.off {
+                st.slot.take()
+            } else {
+                None
+            }
+        };
+        drop(gone);
     }
 
     /// Use the kept one, made by `make` first when there is none (`use_` is told it is new);
-    /// while off, an error and nothing made. The lock is held over the use: a use that comes
-    /// meanwhile waits for it.
+    /// while off, an error and nothing made. Uses run one at a time (a use that comes
+    /// meanwhile waits for the one running); an off during a use lets the finder go when the
+    /// use ends.
     pub fn with<R>(
         &self,
         make: impl FnOnce() -> Result<T, String>,
         use_: impl FnOnce(&mut T, bool) -> R,
     ) -> Result<R, String> {
-        let out = {
-            let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-            if self.off.load(Ordering::SeqCst) {
+        let _busy = lock(&self.busy);
+        let kept = {
+            let mut st = lock(&self.state);
+            if st.off {
                 return Err("ndi: the service is off, no NDI listing".into());
             }
-            let new = slot.is_none();
-            if new {
-                *slot = Some(make()?);
-            }
-            use_(slot.as_mut().expect("set above"), new)
+            st.slot.take()
         };
-        // an off that came during the use could not take it: let it go now
-        if self.off.load(Ordering::SeqCst) {
-            let gone = self.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            drop(gone);
+        let new = kept.is_none();
+        let mut f = match kept {
+            Some(f) => f,
+            None => make()?,
+        };
+        let out = use_(&mut f, new);
+        let mut st = lock(&self.state);
+        if !st.off {
+            st.slot = Some(f);
         }
+        drop(st);
         Ok(out)
     }
 
-    /// Whether one is kept now.
+    /// Whether one is kept now (not counting one a use holds).
     pub fn is_kept(&self) -> bool {
-        self.slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+        lock(&self.state).slot.is_some()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
     use std::sync::Arc;
 
     /// Counts its drops.
@@ -122,6 +137,43 @@ mod tests {
         assert!(!k.is_kept(), "let go after the use");
         assert_eq!(dropped.load(Ordering::SeqCst), 2);
         k.set_power(PowerState::On);
+        // off then on during a use: kept, the service is on when the use ends
+        k.with(make, |_, _| {
+            k.set_power(PowerState::Off);
+            k.set_power(PowerState::On);
+        })
+        .unwrap();
+        assert!(k.is_kept(), "kept while on");
+        assert_eq!(dropped.load(Ordering::SeqCst), 2);
+        // a use on another thread: an off never waits for it
+        let k = Arc::new(k);
+        let (started, go) = (
+            Arc::new(std::sync::Barrier::new(2)),
+            Arc::new(std::sync::Barrier::new(2)),
+        );
+        let t = {
+            let (k, started, go) = (k.clone(), started.clone(), go.clone());
+            std::thread::spawn(move || {
+                k.with(
+                    || unreachable!("kept"),
+                    |_, _| {
+                        started.wait();
+                        go.wait();
+                    },
+                )
+                .unwrap()
+            })
+        };
+        started.wait();
+        k.set_power(PowerState::Off);
+        go.wait();
+        t.join().unwrap();
+        assert!(!k.is_kept());
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            3,
+            "let go when the use ended"
+        );
         // a failed make keeps none
         let k2: Kept<Finder> = Kept::default();
         assert_eq!(

@@ -64,7 +64,8 @@ pub struct AppState {
     pub state_path: PathBuf,
     /// Why the saved on/off could not be read at start or written by the last `PUT /api/state`.
     pub state_error: Arc<Mutex<Option<String>>>,
-    /// Told each on/off applied (the process lets its NDI finder go while off).
+    /// Told each on/off applied (the process lets its NDI finder go while off). Called inline
+    /// on the async worker under `put_lock`, in order: it must never block.
     pub on_power: Arc<dyn Fn(crate::config::rig::PowerState) + Send + Sync>,
 }
 
