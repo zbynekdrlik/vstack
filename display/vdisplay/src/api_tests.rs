@@ -1214,6 +1214,9 @@ async fn a_put_with_the_retired_null_dante_channel_is_taken_and_not_saved_back()
     let (code, _) = call(&s, "PUT", "/api/config", &v.to_string()).await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(rx.borrow().screens["auto"].audio.gain_db, 2.0);
-    let file = std::fs::read_to_string(&s.config_path).unwrap();
-    assert!(!file.contains("dante"), "{file}");
+    let file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&s.config_path).unwrap()).unwrap();
+    let audio = &file["screens"]["auto"]["audio"];
+    assert_eq!(audio["gain_db"], 2.0, "{file}");
+    assert!(audio.get("dante_channel").is_none(), "{file}");
 }

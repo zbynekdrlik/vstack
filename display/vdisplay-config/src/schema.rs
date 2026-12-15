@@ -106,7 +106,6 @@ pub fn screen_schema() -> Value {
                         "default": d.audio.source
                     },
                     "dante_channel": {
-                        "title": "Dante channel (retired)",
                         "description": "Retired (vstack#76): no Dante inside vdisplay. Read only as null, for files and clients from before v0.1.46; never written back.",
                         "type": "null",
                         "default": null,
@@ -338,6 +337,7 @@ mod tests {
             if f.get("properties").is_some() {
                 continue;
             }
+            // a key the config never writes (the retired audio.dante_channel) indexes as null
             let want = p.split('.').fold(&d, |v, k| &v[k]);
             assert!(f.get("default").is_some(), "{p}: no default");
             assert_eq!(&f["default"], want, "{p}");
