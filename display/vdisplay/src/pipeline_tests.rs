@@ -1833,7 +1833,9 @@ fn a_screen_its_source_left_is_shown_black_not_its_last_picture() {
     let opts = recv_options(&VideoSettings::default(), false);
     assign(&s, 7);
     join(7, &s, "STRIH-SNV (2ME PGM)", opts, VideoBandwidth::Full);
-    let pool = Pool::new(2, 4);
+    // 3 made: buffer 0, the open's, is free again once a picture replaced it on screen (no flip
+    // thread here frees it), and this canvas cannot make more
+    let pool = Pool::new(3, 4);
     let stop = Arc::new(AtomicBool::new(false));
     let (p, sh, a, cc, st) = (
         pool.clone(),
