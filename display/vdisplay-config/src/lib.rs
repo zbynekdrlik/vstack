@@ -208,9 +208,6 @@ pub enum AudioSource {
     /// The sound of the NDI connection the picture comes from.
     #[default]
     Ndi,
-    /// A Dante channel through dstack's dlisten: declared (camera-box #1574's schema), refused
-    /// until it is built (a later step of vstack#51) instead of playing silence.
-    Dante,
     /// No sound.
     Off,
 }
@@ -229,6 +226,22 @@ pub enum AudioSync {
     LipSync,
 }
 
+/// The retired `audio.dante_channel` key (vstack#76): only `null` reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RetiredDanteChannel;
+
+impl<'de> Deserialize<'de> for RetiredDanteChannel {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Option::<serde::de::IgnoredAny>::deserialize(d)? {
+            None => Ok(Self),
+            Some(_) => Err(serde::de::Error::custom(
+                "dante_channel: retired, only null is read (vstack#76: no Dante inside vdisplay, \
+                 the sound on media boxes is dstack's dlisten)",
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioSettings {
@@ -237,9 +250,11 @@ pub struct AudioSettings {
     /// What gives way when the picture is slower than the sound.
     #[serde(default)]
     pub sync: AudioSync,
-    /// `<device>:<channel>` for the Dante source (kept for camera-box #1574's schema).
-    #[serde(default)]
-    pub dante_channel: Option<String>,
+    /// Retired (vstack#76): no Dante inside vdisplay, the sound on media boxes is dstack's
+    /// dlisten (owner 15.12.2026). Files and dcontroller PUTs written before still carry
+    /// `"dante_channel": null`, so null is read and never written back; anything else is refused.
+    #[serde(default, rename = "dante_channel", skip_serializing)]
+    pub retired_dante_channel: RetiredDanteChannel,
     /// The ALSA playback device, by name. A pin: a missing device plays nothing, never another.
     #[serde(default = "default_pcm")]
     pub pcm: String,
@@ -258,7 +273,7 @@ impl Default for AudioSettings {
         Self {
             source: AudioSource::default(),
             sync: AudioSync::default(),
-            dante_channel: None,
+            retired_dante_channel: RetiredDanteChannel,
             pcm: default_pcm(),
             latency_ms: default_latency_ms(),
             gain_db: 0.0,
@@ -378,12 +393,6 @@ impl ScreenConfig {
             ));
         }
         let a = &self.audio;
-        if a.source == AudioSource::Dante {
-            return Err(format!(
-                "{at}audio.source dante: not built yet (vstack#51: the Dante source through \
-                 dstack's dlisten comes later); use ndi or off"
-            ));
-        }
         if a.source != AudioSource::Off && blank(&a.pcm) {
             return Err(format!("{at}audio.pcm: empty (an ALSA playback device)"));
         }

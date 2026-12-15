@@ -16,7 +16,7 @@ pub struct Form {
     pub ndi_source: String,
     /// `full` or `preview` (vstack#51).
     pub bandwidth: String,
-    /// `ndi`, `off` (or `dante`, which the service refuses until it is built).
+    /// `ndi` or `off`.
     pub audio_source: String,
     /// `lowest_latency` or `lip_sync`.
     pub sync: String,
@@ -44,7 +44,6 @@ impl Form {
             bandwidth: c.video.bandwidth.name().to_string(),
             audio_source: match c.audio.source {
                 AudioSource::Ndi => "ndi",
-                AudioSource::Dante => "dante",
                 AudioSource::Off => "off",
             }
             .to_string(),
@@ -90,7 +89,6 @@ impl Form {
         };
         c.audio.source = match self.audio_source.trim() {
             "ndi" => AudioSource::Ndi,
-            "dante" => AudioSource::Dante,
             "off" => AudioSource::Off,
             other => return Err(format!("{at}audio.source {other:?}: expected ndi or off")),
         };
@@ -326,8 +324,8 @@ mod tests {
         assert_eq!(f.sync, "lowest_latency");
         assert_eq!(f.bandwidth, "full");
         assert_eq!(f.to_config(&d, "auto"), Ok(d));
-        let dante = one("auto", |c| c.audio.source = AudioSource::Dante);
-        assert_eq!(Form::from_config(&dante, "auto").audio_source, "dante");
+        let off = one("auto", |c| c.audio.source = AudioSource::Off);
+        assert_eq!(Form::from_config(&off, "auto").audio_source, "off");
     }
 
     /// vstack#67: the form edits one screen; the others stay, a new key moves it, and a key
@@ -520,7 +518,9 @@ mod tests {
             }),
             ("output.mode", |f| f.mode = "1080p".into()),
             ("audio.gain_db 41", |f| f.gain_db = "41".into()),
-            ("audio.source dante", |f| f.audio_source = "dante".into()),
+            ("audio.source \"dante\"", |f| {
+                f.audio_source = "dante".into()
+            }),
         ];
         for (field, break_it) in cases {
             let mut f = Form::from_config(&base, "auto");

@@ -100,10 +100,17 @@ pub fn screen_schema() -> Value {
                 "properties": {
                     "source": {
                         "title": "Sound source",
-                        "description": "ndi = the sound of the NDI source shown; off = no sound. dante is not built yet.",
+                        "description": "ndi = the sound of the NDI source shown; off = no sound.",
                         "type": "string",
                         "enum": ["ndi", "off"],
                         "default": d.audio.source
+                    },
+                    "dante_channel": {
+                        "description": "Retired (vstack#76): no Dante inside vdisplay. Read only as null, for files and clients from before v0.1.46; never written back.",
+                        "type": "null",
+                        "default": null,
+                        "readOnly": true,
+                        "deprecated": true
                     },
                     "sync": {
                         "title": "Sound and picture",
@@ -111,12 +118,6 @@ pub fn screen_schema() -> Value {
                         "type": "string",
                         "enum": ["lowest_latency", "lip_sync"],
                         "default": d.audio.sync
-                    },
-                    "dante_channel": {
-                        "title": "Dante channel",
-                        "description": "<device>:<channel>, for the Dante source (not built yet).",
-                        "type": ["string", "null"],
-                        "default": d.audio.dante_channel
                     },
                     "pcm": {
                         "title": "Sound device",
@@ -317,6 +318,9 @@ mod tests {
         );
         let mut got = vec![];
         schema_paths(&screen_schema(), "", &mut got);
+        // read but never written (vstack#76): listed so a client checking its body against the
+        // schema still sends what the service takes
+        want.push("audio.dante_channel".to_string());
         want.sort();
         got.sort();
         assert_eq!(got, want);
@@ -333,6 +337,7 @@ mod tests {
             if f.get("properties").is_some() {
                 continue;
             }
+            // a key the config never writes (the retired audio.dante_channel) indexes as null
             let want = p.split('.').fold(&d, |v, k| &v[k]);
             assert!(f.get("default").is_some(), "{p}: no default");
             assert_eq!(&f["default"], want, "{p}");
@@ -420,14 +425,28 @@ mod tests {
         assert!(serde_json::from_value::<ScreenConfig>(odd).is_err());
     }
 
+    /// vstack#76: the retired key is in the schema as null only, which is exactly what loads.
     #[test]
-    fn every_sound_source_listed_is_accepted_and_dante_is_not_listed() {
+    fn the_retired_dante_channel_is_listed_as_null_only_and_loads_as_such() {
+        let s = screen_schema();
+        let f = field(&s, "audio.dante_channel");
+        assert_eq!(f["type"], "null");
+        assert_eq!(f["deprecated"], true);
+        let mut c = serde_json::to_value(ScreenConfig::default()).unwrap();
+        c["audio"]["dante_channel"] = Value::Null;
+        assert!(serde_json::from_value::<ScreenConfig>(c.clone()).is_ok());
+        c["audio"]["dante_channel"] = "strih:1".into();
+        assert!(serde_json::from_value::<ScreenConfig>(c).is_err());
+    }
+
+    #[test]
+    fn every_sound_source_listed_is_accepted() {
         let s = screen_schema();
         let listed = field(&s, "audio.source")["enum"]
             .as_array()
             .unwrap()
             .clone();
-        assert!(!listed.contains(&Value::from("dante")));
+        assert_eq!(listed, [Value::from("ndi"), Value::from("off")]);
         for v in listed {
             let mut c = serde_json::to_value(ScreenConfig::default()).unwrap();
             c["audio"]["source"] = v.clone();

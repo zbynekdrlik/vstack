@@ -1201,3 +1201,22 @@ async fn an_empty_or_too_old_usage_batch_writes_nothing() {
     }
     assert!(!dir.path().join("ui-usage.json").exists(), "no write");
 }
+
+/// vstack#76: dcontroller's body (a vdisplay-config from before v0.1.46) still carries
+/// `"dante_channel": null`; the PUT is taken and the saved file no longer has the key.
+#[tokio::test]
+async fn a_put_with_the_retired_null_dante_channel_is_taken_and_not_saved_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, rx) = state(&dir);
+    let mut v = serde_json::to_value(Config::default()).unwrap();
+    v["screens"]["auto"]["audio"]["dante_channel"] = serde_json::Value::Null;
+    v["screens"]["auto"]["audio"]["gain_db"] = 2.0.into();
+    let (code, _) = call(&s, "PUT", "/api/config", &v.to_string()).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(rx.borrow().screens["auto"].audio.gain_db, 2.0);
+    let file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&s.config_path).unwrap()).unwrap();
+    let audio = &file["screens"]["auto"]["audio"];
+    assert_eq!(audio["gain_db"], 2.0, "{file}");
+    assert!(audio.get("dante_channel").is_none(), "{file}");
+}

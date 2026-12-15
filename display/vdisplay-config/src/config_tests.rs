@@ -36,7 +36,7 @@ fn a_full_v1_config_loads_as_the_screen_of_its_connector() {
     let text = r#"{
         "version": 1,
         "video": {"ndi_source": "STRIH (program)"},
-        "audio": {"source": "off", "dante_channel": "strih:1", "pcm": "hdmi:CARD=PCH,DEV=0",
+        "audio": {"source": "off", "dante_channel": null, "pcm": "hdmi:CARD=PCH,DEV=0",
                   "latency_ms": 80, "gain_db": 24.5, "limiter_ceiling_dbfs": null},
         "output": {"card": "/dev/dri/card1", "connector": "HDMI-A-1", "mode": "1920x1080@50"}
     }"#;
@@ -47,7 +47,6 @@ fn a_full_v1_config_loads_as_the_screen_of_its_connector() {
     assert!(s.enabled);
     assert_eq!(s.video.ndi_source.as_deref(), Some("STRIH (program)"));
     assert_eq!(s.audio.source, AudioSource::Off);
-    assert_eq!(s.audio.dante_channel.as_deref(), Some("strih:1"));
     assert_eq!(s.audio.gain_db, 24.5);
     assert_eq!(s.audio.limiter_ceiling_dbfs, None);
     assert_eq!(
@@ -164,13 +163,9 @@ fn an_unknown_field_is_refused_not_ignored() {
 #[test]
 fn each_rule_names_its_field() {
     type Break = fn(&mut ScreenConfig);
-    let cases: [(&str, Break); 10] = [
+    let cases: [(&str, Break); 9] = [
         ("video.ndi_source", |c| {
             c.video.ndi_source = Some("  ".into())
-        }),
-        ("audio.source dante", |c| {
-            c.audio.source = AudioSource::Dante;
-            c.audio.dante_channel = Some("strih:1".into())
         }),
         ("audio.pcm", |c| c.audio.pcm = " ".into()),
         ("audio.latency_ms 4", |c| c.audio.latency_ms = 4),
@@ -382,7 +377,8 @@ fn the_default_configs_etag_is_pinned() {
     // v0.1.39 added video.bandwidth (vstack#51): it moved from "3d1a26ddd36e2a86".
     // v0.1.41 config version 2, screens keyed by connector (vstack#67): from "fb29d5ad2e0e6e78".
     // v0.1.43 added cpus (vstack#51, the box's CPU set): from "08b9d1c2c8cf6bc8".
-    assert_eq!(Config::default().etag(), "\"e3cc0d846433dfd8\"");
+    // v0.1.46 stopped writing the retired audio.dante_channel (vstack#76): from "e3cc0d846433dfd8".
+    assert_eq!(Config::default().etag(), "\"f3dea17bc031fa21\"");
 }
 
 #[test]
@@ -553,4 +549,29 @@ fn the_cpu_set_is_a_box_setting_null_by_default() {
     }
     assert!(Config::from_json(r#"{"version": 2, "cpus": [-1]}"#).is_err());
     assert!(Config::from_json(r#"{"version": 2, "cpus": "0-1"}"#).is_err());
+}
+
+/// vstack#76 (owner 15.12.2026): no Dante inside vdisplay. Files and dcontroller PUTs written
+/// before carry `"dante_channel": null`: they still load, and the key is never written back.
+#[test]
+fn a_retired_null_dante_channel_still_loads_and_is_never_written_back() {
+    let text = r#"{"version": 2, "screens": {"HDMI-A-1": {
+        "audio": {"source": "ndi", "dante_channel": null, "pcm": "hdmi:CARD=PCH,DEV=0"}}}}"#;
+    let cfg = Config::from_json(text).unwrap();
+    assert_eq!(cfg.screens["HDMI-A-1"].audio.source, AudioSource::Ndi);
+    let saved = serde_json::to_string(&cfg).unwrap();
+    assert!(!saved.contains("dante"), "{saved}");
+    assert_eq!(Config::from_json(&saved).unwrap(), cfg);
+}
+
+#[test]
+fn a_dante_source_or_channel_is_refused_and_named() {
+    for (audio, names) in [
+        (r#"{"source": "dante"}"#, "unknown variant `dante`"),
+        (r#"{"dante_channel": "strih:1"}"#, "dante_channel: retired"),
+    ] {
+        let text = format!(r#"{{"version": 2, "screens": {{"auto": {{"audio": {audio}}}}}}}"#);
+        let err = Config::from_json(&text).unwrap_err();
+        assert!(err.contains(names), "{audio}: {err}");
+    }
 }
