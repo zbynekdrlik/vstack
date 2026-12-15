@@ -1185,6 +1185,9 @@ impl crate::present::Canvas for LoopCanvas {
     fn add_buffer(&self) -> anyhow::Result<usize> {
         anyhow::bail!("not here")
     }
+    fn clear(&self, _idx: usize) -> bool {
+        true
+    }
     fn draw_rows(
         &self,
         _idx: usize,
@@ -1858,5 +1861,25 @@ fn a_screen_its_source_left_is_shown_black_not_its_last_picture() {
     drawer.join().unwrap();
     let (black, _, _) = black.expect("a black picture replaces the left source's last one");
     assert_ne!(black.idx, shown.idx, "drawn into a buffer not on screen");
+    assert!(black.black);
     drop(shown);
+}
+
+/// vstack#79: a black buffer is flipped in like a picture but is not one: not counted presented,
+/// no draw time, no delay measured.
+#[test]
+fn a_black_flip_is_shown_but_not_counted_as_a_picture() {
+    let screen = fake_screen(None, 1);
+    let pool = Pool::new(2, 4);
+    let shared = Shared::default();
+    let c = Counters::default();
+    let mut black = Drawn::new(1, 100, &pool);
+    black.black = true;
+    shared.offer(black, Instant::now() - Duration::from_millis(5), &c);
+    let want = ScreenConfig::default();
+    assert!(!run_flip(&screen, &pool, &want, want.clone(), &shared, &c));
+    assert_eq!(*screen.flips.lock().unwrap(), vec![1]);
+    assert_eq!(c.video_presented.load(Ordering::Relaxed), 0);
+    assert_eq!(shared.video_delay_us.load(Ordering::Relaxed), NO_DELAY);
+    assert_eq!(c.picture_delay_us.load(Ordering::Relaxed), 0);
 }

@@ -1033,6 +1033,20 @@ impl Canvas for KmsOutput {
         }
     }
 
+    /// Clear buffer `idx` to black (vstack#79); `false` = no such buffer. Only the drawer
+    /// clears, and only a buffer nothing scans out.
+    fn clear(&self, idx: usize) -> bool {
+        let buffers = self.buffers.read().unwrap_or_else(|e| e.into_inner());
+        let Some(b) = buffers.get(idx) else {
+            return false;
+        };
+        clear(
+            b.map.lock().unwrap_or_else(|e| e.into_inner()).bytes(),
+            self.format,
+        );
+        true
+    }
+
     /// Draw the output rows `rows` of a frame in `fourcc` into buffer `idx` (mapped since it was
     /// made); `false` = the picture was unreadable (or no such buffer). Only the drawer draws, and
     /// only into a buffer nothing scans out.

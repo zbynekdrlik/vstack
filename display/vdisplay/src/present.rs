@@ -196,6 +196,9 @@ pub struct Drawn {
     pub bytes: usize,
     /// The copy's own time (the strips, not the pauses between them).
     pub draw: Duration,
+    /// Cleared to black, not a source's picture (vstack#79): the flip thread shows it but does
+    /// not count it presented.
+    pub black: bool,
     pool: Arc<Pool>,
 }
 
@@ -206,6 +209,7 @@ impl Drawn {
             idx,
             bytes,
             draw: Duration::ZERO,
+            black: false,
             pool: pool.clone(),
         }
     }
@@ -306,6 +310,8 @@ pub trait Canvas {
     fn buffer_bytes(&self) -> usize;
     /// Make one more buffer: its index.
     fn add_buffer(&self) -> anyhow::Result<usize>;
+    /// Clear buffer `idx` to black (vstack#79); `false` = no such buffer.
+    fn clear(&self, idx: usize) -> bool;
     /// Draw rows `rows` of a frame into buffer `idx`; `false` = not drawable.
     fn draw_rows(
         &self,
@@ -383,30 +389,7 @@ impl Drawer {
             );
             self.noted_conversion = true;
         }
-        let idx = match pool.acquire() {
-            Acquire::Free(i) => i,
-            Acquire::Make(n) => match out.add_buffer() {
-                Ok(i) if i == n => {
-                    pool.made(n);
-                    i
-                }
-                made => {
-                    if !self.warned_grow {
-                        tracing::warn!(
-                            "video: a buffer beyond {n}: {}; the picture waits in fewer",
-                            made.map_or_else(|e| format!("{e:#}"), |i| format!("index {i}"))
-                        );
-                        self.warned_grow = true;
-                    }
-                    Counters::add(&counters.video_dropped, 1);
-                    return None;
-                }
-            },
-            Acquire::Full => {
-                Counters::add(&counters.video_dropped, 1);
-                return None;
-            }
-        };
+        let idx = self.buffer(out, pool, counters)?;
         // taken before the draw: a failed one gives the buffer back when it drops
         let mut drawn = Drawn::new(idx, out.buffer_bytes(), pool);
         let maps = &mut self.maps;
@@ -428,6 +411,58 @@ impl Drawer {
                 None
             }
         }
+    }
+
+    /// A buffer to draw into: a free one, else a new one (up to `pool`'s bound); `None` = none
+    /// (`video_dropped`).
+    fn buffer(
+        &mut self,
+        out: &impl Canvas,
+        pool: &Arc<Pool>,
+        counters: &Counters,
+    ) -> Option<usize> {
+        match pool.acquire() {
+            Acquire::Free(i) => Some(i),
+            Acquire::Make(n) => match out.add_buffer() {
+                Ok(i) if i == n => {
+                    pool.made(n);
+                    Some(i)
+                }
+                made => {
+                    if !self.warned_grow {
+                        tracing::warn!(
+                            "video: a buffer beyond {n}: {}; the picture waits in fewer",
+                            made.map_or_else(|e| format!("{e:#}"), |i| format!("index {i}"))
+                        );
+                        self.warned_grow = true;
+                    }
+                    Counters::add(&counters.video_dropped, 1);
+                    None
+                }
+            },
+            Acquire::Full => {
+                Counters::add(&counters.video_dropped, 1);
+                None
+            }
+        }
+    }
+
+    /// A buffer of `out` cleared to black, for the screen whose source left (vstack#79): the old
+    /// source's last picture must not stay on screen. `None` = no buffer to clear.
+    pub fn black(
+        &mut self,
+        out: &impl Canvas,
+        pool: &Arc<Pool>,
+        counters: &Counters,
+    ) -> Option<Drawn> {
+        let idx = self.buffer(out, pool, counters)?;
+        // taken first: a failed clear gives the buffer back when it drops
+        let mut drawn = Drawn::new(idx, out.buffer_bytes(), pool);
+        if !out.clear(idx) {
+            return None;
+        }
+        drawn.black = true;
+        Some(drawn)
     }
 }
 

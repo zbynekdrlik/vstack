@@ -355,6 +355,9 @@ pub struct Shared<F = Drawn> {
     /// failed (vstack#67), so a receiver shared with other screens leaves it out of its format
     /// choice. One atomic, so a reader never sees the two half set (vstack#67 review).
     out_kind: AtomicU8,
+    /// The screen's source left (vstack#79): the drawer shows a black buffer next, so the old
+    /// source's last picture never stays on screen.
+    black: AtomicBool,
 }
 
 /// `out_kind`'s value for an output that never opened and failed: [`OutputKind::Rgb`] to
@@ -386,6 +389,7 @@ impl<F> Default for Shared<F> {
             hold_us: AtomicI64::new(0),
             hold_target_us: AtomicI64::new(0),
             out_kind: AtomicU8::new(OutputKind::Unknown as u8),
+            black: AtomicBool::new(false),
         }
     }
 }
@@ -530,6 +534,16 @@ impl<F: DelayItem> Shared<F> {
             std::thread::sleep(Duration::from_millis(10));
         }
         self.output()
+    }
+
+    /// The source left: show black next (the drawer clears a buffer and offers it).
+    pub fn ask_black(&self) {
+        self.black.store(true, Ordering::Release);
+    }
+
+    /// Whether black was asked for since the last call (it is the caller's to show now).
+    pub fn take_black(&self) -> bool {
+        self.black.swap(false, Ordering::AcqRel)
     }
 
     /// No wait at all, at once (no source: nothing to slew across).
@@ -873,6 +887,8 @@ fn reset<F>(sink: &Sink<F>) {
     // Nothing is measured without a source: the status shows no stale offset or reduction,
     // and the picture of the next source waits for nothing until its sound is measured.
     sink.shared.reset_hold(c);
+    // vstack#79: the old source's last picture does not stay on screen; black until the next
+    sink.shared.ask_black();
     c.sound_delay_us.store(0, Ordering::Relaxed);
     c.av_offset_us.store(0, Ordering::Relaxed);
     c.limiter_reduction_mdb.store(0, Ordering::Relaxed);
@@ -1299,6 +1315,10 @@ pub fn flip_frames(
             continue;
         }
         match out.flip_to(drawn.idx) {
+            Ok(()) if drawn.black => {
+                // no source's picture (vstack#79): nothing presented, nothing measured
+                on_screen = Some(drawn);
+            }
             Ok(()) => {
                 counters.note_draw(drawn.draw);
                 shared.presented(at, due, Instant::now(), counters);
@@ -1329,6 +1349,12 @@ pub fn draw_frames<F: VideoFrame>(
 ) {
     let mut drawer = Drawer::default();
     while !stop.load(Ordering::Relaxed) {
+        if shared.take_black() {
+            // the screen's source left (vstack#79): newer than any of its frames still offered
+            if let Some(black) = drawer.black(out, pool, counters) {
+                shared.offer(black, Instant::now(), counters);
+            }
+        }
         let Some((frame, at)) = arrivals.take(Duration::from_millis(200)) else {
             continue;
         };
