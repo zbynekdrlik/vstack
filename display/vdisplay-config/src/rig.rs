@@ -27,8 +27,8 @@ struct MachineFile {
 }
 
 /// The machine from the identity file's text. A blank name is refused (dcontroller groups by
-/// it). Each address must be IPv4; loopback, link-local and unspecified ones are left out (the
-/// contract lists only the rig's networks), so is a repeat.
+/// it). The contract lists only IPv4 addresses on the rig's networks: any other entry (IPv6, a
+/// typo), loopback, link-local, unspecified and a repeat are left out, never the whole file.
 pub fn machine_from_json(text: &str) -> Result<Machine, String> {
     let f: MachineFile = serde_json::from_str(text).map_err(|e| format!("{MACHINE_FILE}: {e}"))?;
     let name = f.name.trim();
@@ -37,10 +37,9 @@ pub fn machine_from_json(text: &str) -> Result<Machine, String> {
     }
     let mut addresses: Vec<String> = Vec::new();
     for a in &f.addresses {
-        let ip: std::net::Ipv4Addr = a
-            .trim()
-            .parse()
-            .map_err(|_| format!("{MACHINE_FILE}: address {a:?} is not IPv4"))?;
+        let Ok(ip) = a.trim().parse::<std::net::Ipv4Addr>() else {
+            continue;
+        };
         let s = ip.to_string();
         if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || addresses.contains(&s) {
             continue;
@@ -100,7 +99,7 @@ mod tests {
         let m = machine_from_json(
             r#"{"name": " mediabox-besiedka-snv ", "venue": "snv",
                 "addresses": ["10.77.7.27", "127.0.0.1", "169.254.3.4", "10.77.9.40",
-                              "10.77.7.27", "0.0.0.0"]}"#,
+                              "10.77.7.27", "0.0.0.0", "fe80::1", "10.77.7"]}"#,
         )
         .unwrap();
         assert_eq!(
@@ -122,10 +121,6 @@ mod tests {
         for (text, want) in [
             (r#"{"name": "  ", "addresses": []}"#, "name is blank"),
             (r#"{"addresses": []}"#, "missing field `name`"),
-            (
-                r#"{"name": "cam2", "addresses": ["fe80::1"]}"#,
-                "\"fe80::1\" is not IPv4",
-            ),
             ("not json", MACHINE_FILE),
         ] {
             let e = machine_from_json(text).unwrap_err();

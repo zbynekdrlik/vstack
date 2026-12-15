@@ -1294,24 +1294,38 @@ async fn the_state_turns_every_screen_off_and_on_and_is_saved() {
         read_state(&s.state_path),
         (crate::config::rig::PowerState::Off, None)
     );
-    // a config PUT while off is saved and kept, nothing starts
+    // a config PUT while off is saved and kept, nothing starts (applied by `follow` as the
+    // service does)
+    let follow = tokio::spawn(s.screens.clone().follow(s.config.subscribe()));
     let mut cfg = Config::default();
     auto(&mut cfg).video.ndi_source = Some("STRIH-SNV (program)".into());
     let (code, _) = call(&s, "PUT", "/api/config", &cfg.to_json()).await;
     assert_eq!(code, StatusCode::OK);
-    s.screens.apply(&cfg);
+    tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(s.screens.running().is_empty());
-    // on: the last config comes back
+    follow.abort();
+    // a config saved but not applied yet (no `follow` now): on brings back that one
+    auto(&mut cfg).video.ndi_source = Some("STRIH-SNV (interkom)".into());
+    let (code, _) = call(&s, "PUT", "/api/config", &cfg.to_json()).await;
+    assert_eq!(code, StatusCode::OK);
+    // on: the config the API holds comes back
     let (code, st) = call(&s, "PUT", "/api/state", r#"{"state":"on"}"#).await;
     assert_eq!(code, StatusCode::ACCEPTED);
     assert_eq!(st["state"], "on");
     assert_eq!(s.screens.running().len(), 1);
     assert_eq!(
         s.screens.receivers()[0].source.as_deref(),
-        Some("STRIH-SNV (program)")
+        Some("STRIH-SNV (interkom)")
     );
     assert_eq!(st["screens"]["auto"]["enabled"], true);
     use crate::config::rig::PowerState::{Off, On};
+    // told on a blocking thread (the finder may wait for a listing)
+    for _ in 0..100 {
+        if told.lock().unwrap().len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(*told.lock().unwrap(), vec![Off, On]);
 }
 

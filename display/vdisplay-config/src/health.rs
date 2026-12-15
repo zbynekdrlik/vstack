@@ -665,10 +665,10 @@ mod tests {
         assert_eq!(ring.push(13.0, totals(250, 0), 0, None), None);
     }
 
-    /// vstack#75: a refused machine file or an unreadable/unsaved on/off warns; off itself is
-    /// not a problem.
+    /// vstack#75: a refused machine file or an unreadable/unsaved on/off warns (that an off
+    /// service that is fine is ok comes from its dark screens: the API's test proves it).
     #[test]
-    fn a_machine_or_state_error_warns_and_off_alone_is_ok() {
+    fn a_machine_or_state_error_warns() {
         let (h, p) = process(|s| s.machine_error = Some("no name".into()));
         assert_eq!(h, Health::Warn);
         assert_eq!(
@@ -683,7 +683,5 @@ mod tests {
                 vec!["on/off state: state not saved".to_string()]
             )
         );
-        let (h, p) = process(|s| s.state = crate::rig::PowerState::Off);
-        assert_eq!((h, p), (Health::Ok, vec![]));
     }
 }

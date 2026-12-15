@@ -450,8 +450,10 @@ fn who(ext: &axum::http::Extensions, headers: &axum::http::HeaderMap) -> String 
 
 /// `PUT /api/state` (vstack#75, rig-service contract §3): `{"state": "on"|"off"}` turns the
 /// service's function on or off. Saved first (off survives a restart), then applied, logged
-/// with its caller; 202 + the status read back. 400 for another body, 409 while another change
-/// (this or a config PUT) runs: nothing queues.
+/// with its caller; 202 + the status read back (accepted: the stopped screens' threads let their
+/// devices go within a moment). 400 for another body, 409 while another change (this or a
+/// config PUT) runs: nothing queues. A state that cannot be saved is a server fault, 500, and is
+/// not applied.
 async fn put_state(
     State(s): State<AppState>,
     ext: axum::http::Extensions,
@@ -477,7 +479,13 @@ async fn put_state(
     *s.state_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let before = s.screens.power();
     s.screens.set_power(want);
-    (s.on_power)(want);
+    // the config the API holds now, also one a PUT saved that `follow` has not applied yet: on
+    // brings back that one, never an older one (vstack#75 review)
+    let cfg = s.config.borrow().clone();
+    s.screens.apply(&cfg);
+    // the finder waits for a listing in progress: never on an async worker
+    let on_power = s.on_power.clone();
+    tokio::task::spawn_blocking(move || on_power(want));
     tracing::info!(
         "{}",
         state_line(&who(&ext, &headers), before, want, &s.state_path)
