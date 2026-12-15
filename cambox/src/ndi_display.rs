@@ -1,0 +1,652 @@
+//! NDI Display - receives NDI stream and displays on local HDMI output
+//!
+//! This module provides a simple NDI receiver that displays video on the local
+//! framebuffer. Designed to run at low priority to not interfere with the
+//! camera capture/send pipeline.
+
+use anyhow::Result;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use crate::display::{any_connector_connected, FramebufferDisplay};
+use crate::ndi::NdiReceiver;
+use crate::preview_source::{
+    pick_preview_source, preview_log_level, preview_log_line, resolve_followed_preview_source,
+    strih_lan_log_line, PreviewLogLevel, PreviewResolution, STRIH_DNS_NAME,
+};
+use crate::preview_tap::{PreviewSource, PreviewTap, TapFrame};
+
+/// DRM sysfs class dir whose connector `status` files report monitor presence (#135).
+const DRM_CLASS_DIR: &str = "/sys/class/drm";
+
+/// Re-poll the connector status every N delivered frames (~1s at 30fps). A plain
+/// sysfs read is cheap, but no need to do it every frame.
+const CONNECTOR_RECHECK_FRAMES: u64 = 30;
+
+/// NDI display configuration
+pub struct NdiDisplayConfig {
+    /// PREFERRED NDI source name, matched EXACTLY (no longer a substring). When it is not on the
+    /// LAN the display falls back to the one discovered `STRIH-<box> (interkom)` output, but only
+    /// after the whole find window (#1362, `crate::preview_source`).
+    pub source_name: String,
+    /// Framebuffer device path
+    pub fb_device: String,
+    /// Timeout for finding NDI source (seconds)
+    pub find_timeout_secs: u32,
+}
+
+impl Default for NdiDisplayConfig {
+    fn default() -> Self {
+        Self {
+            source_name: String::new(),
+            fb_device: "/dev/fb0".to_string(),
+            find_timeout_secs: 30,
+        }
+    }
+}
+
+/// Severity for a "no frames received" gap on the display NDI receiver.
+///
+/// #130: on a camera with no NDI display feed (e.g. cam2, where the display source
+/// never delivers), the receiver legitimately polls `Ok(None)` for long stretches
+/// while capture/emit run at a steady 30 fps. The old code unconditionally logged
+/// `WARN: NDI display: No frames received for 5 seconds`, flooding the journal during
+/// perfectly normal operation. A no-frame gap is only worth a WARN if the display had
+/// previously been receiving frames and then STALLED (a genuine total-stall signal);
+/// a receiver that has never delivered a frame is simply "source not feeding this
+/// display" — a benign DEBUG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoFrameLevel {
+    /// Benign: never received a frame on this connection — log at DEBUG.
+    Debug,
+    /// Genuine stall: was receiving frames, then stopped — log at WARN.
+    Warn,
+}
+
+/// Decide the log severity for a "no frames" gap. WARN only when the receiver had
+/// actually been delivering frames before the gap (a real stall); otherwise DEBUG
+/// (the source simply isn't feeding this display — normal on a monitor-less cam).
+pub fn no_frame_log_level(frames_received_on_connection: u64) -> NoFrameLevel {
+    if frames_received_on_connection > 0 {
+        NoFrameLevel::Warn
+    } else {
+        NoFrameLevel::Debug
+    }
+}
+
+/// Decide whether the connector-presence diagnostic should be logged NOW, given the
+/// currently-observed presence and the last presence value we logged (`None` = never
+/// logged). A log is due on the very first observation (initial state) and on every
+/// subsequent change; an unchanged state is not re-logged (#130: no log flood).
+///
+/// #244: this is the testable core of the connector-state diagnostic. The caller invokes
+/// `log_connector_state` once BEFORE the inner frame loop so a monitor-less cam whose NDI
+/// source never delivers a frame STILL emits the initial "no monitor — skipping render"
+/// line — the old code logged only inside the `Ok(Some(frame))` arm, so a zero-frame run
+/// never emitted it despite the comment claiming a boot-with-monitor-unplugged run would.
+pub fn connector_log_due(present: bool, last_logged: Option<bool>) -> bool {
+    last_logged != Some(present)
+}
+
+/// Emit the connector-presence diagnostic if it is due (initial state, or a change since
+/// the last logged state), updating `logged` to the current state when it logs. Called
+/// once before the inner frame loop (so the initial state is logged even with zero frames,
+/// #244) and again on every connector re-poll inside the loop.
+fn log_connector_state(present: bool, logged: &mut Option<bool>) {
+    if !connector_log_due(present, *logged) {
+        return;
+    }
+    if present {
+        tracing::info!("NDI display: monitor connected — rendering");
+    } else {
+        tracing::info!(
+            "NDI display: no monitor connected (DRM status=disconnected) — skipping render to avoid upscaling to a phantom framebuffer"
+        );
+    }
+    *logged = Some(present);
+}
+
+/// #528: the single connector-presence gate shared by BOTH the outer reconnection loop's
+/// connect-decision AND the inner frame loop's mid-stream recheck. A cambox with no monitor
+/// attached must neither CONNECT the NDI receiver (previously it connected unconditionally and
+/// only gated the *render* — wasted network/decode on every monitor-less box) nor KEEP it
+/// connected once a monitor is unplugged mid-stream. `true` (a monitor is present) means it is
+/// safe to connect/keep pulling frames; `false` means idle-poll instead of connecting, or drop
+/// the receiver instead of merely skipping the render.
+pub fn should_pull_ndi(connector_present: bool) -> bool {
+    connector_present
+}
+
+/// Resolve `strih.lan` with the system resolver (issue 1431): its first IPv4 address, else its
+/// first address, else `None` (the preview then keeps the issue-1362 name rules).
+fn resolve_strih_lan() -> Option<std::net::IpAddr> {
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<std::net::IpAddr> = (STRIH_DNS_NAME, 0)
+        .to_socket_addrs()
+        .map(|it| it.map(|a| a.ip()).collect())
+        .unwrap_or_default();
+    addrs
+        .iter()
+        .copied()
+        .find(std::net::IpAddr::is_ipv4)
+        .or_else(|| addrs.first().copied())
+}
+
+/// Issue 1569 (owner 2.12.2026, a cambox as the program monitor): does this display follow the
+/// strih behind `strih.lan` (issue 1431)? Only the fleet-wide cameraman preview does, the default
+/// `STRIH-SNV (interkom)`. An explicit other source (cam2's EVENT `--display "STRIH-SNV (2ME PGM)"`)
+/// is taken by its exact name: the strih.lan rule picks only a strih INTERKOM output, so following
+/// it would show the interkom instead of the program.
+pub fn follows_strih_lan(preferred: &str) -> bool {
+    preferred == crate::preview_source::DEFAULT_PREVIEW_SOURCE
+}
+
+/// Run the NDI display loop with automatic reconnection
+/// This should be called from a low-priority thread
+/// Issue 1501: show the local camera from `tap` while its switch says local. Returns when the
+/// switch goes back to the strih feed (or on shutdown). Renders only with a monitor present, and
+/// sleeps 10 ms when the tap holds no newer frame.
+fn render_local_preview(
+    display: &mut FramebufferDisplay,
+    tap: &PreviewTap,
+    running: &AtomicBool,
+    connector_present: &mut bool,
+    logged_connector_state: &mut Option<bool>,
+) {
+    tracing::info!("preview: showing the LOCAL camera (double press, issue 1501)");
+    let mut frame = TapFrame::default();
+    let mut shown: u64 = 0;
+    let mut last_check = std::time::Instant::now();
+    while running.load(Ordering::Relaxed) && tap.switch().source() == PreviewSource::Local {
+        if last_check.elapsed() >= std::time::Duration::from_secs(1) {
+            *connector_present = any_connector_connected(DRM_CLASS_DIR).unwrap_or(true);
+            log_connector_state(*connector_present, logged_connector_state);
+            last_check = std::time::Instant::now();
+        }
+        if !*connector_present || !tap.take_newer(&mut frame) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            continue;
+        }
+        if let Err(e) = display.display_frame(&frame.data, frame.width, frame.height, frame.fourcc)
+        {
+            if shown.is_multiple_of(300) {
+                tracing::warn!("Display write failed (monitor disconnected?): {}", e);
+            }
+        }
+        shown += 1;
+    }
+    let (stored, busy, malformed) = tap.counters();
+    tracing::info!(
+        "preview: back to the strih NDI feed after {} local frames (tap stored={} busy_skips={} malformed={})",
+        shown,
+        stored,
+        busy,
+        malformed
+    );
+}
+
+pub fn run_display_loop(
+    config: NdiDisplayConfig,
+    running: Arc<AtomicBool>,
+    tap: Arc<PreviewTap>,
+) -> Result<()> {
+    tracing::info!(
+        "NDI display starting, searching for source: {}",
+        config.source_name
+    );
+
+    // Open framebuffer (retry indefinitely until display is connected)
+    let mut display;
+    let mut attempt = 0u32;
+    loop {
+        if !running.load(Ordering::Relaxed) {
+            anyhow::bail!("Shutdown requested");
+        }
+        attempt = attempt.saturating_add(1);
+        match FramebufferDisplay::open(&config.fb_device) {
+            Ok(d) => {
+                tracing::info!("Framebuffer opened successfully");
+                display = d;
+                break;
+            }
+            Err(e) => {
+                // Log every 30 seconds (15 attempts * 2 seconds)
+                if attempt % 15 == 1 {
+                    tracing::warn!(
+                        "Waiting for display (attempt {}): {} - will keep retrying...",
+                        attempt,
+                        e
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        }
+    }
+    let (fb_width, fb_height) = display.dimensions();
+
+    // #135/#244: connector presence + the last presence we LOGGED persist ACROSS reconnects.
+    // Read + log the initial state ONCE here — so even a cam that never receives a frame (or whose
+    // connect keeps failing) still emits the "no monitor — skipping render" diagnostic (#244). It
+    // is re-polled on each (re)connect and inside the inner loop, but `log_connector_state` only
+    // emits on an actual CHANGE, so a reconnect with an unchanged connector does NOT re-log — the
+    // diagnostic is never spammed per reconnect (anti-flood, #130).
+    // `None` (unknown sysfs layout) → render (never silently go dark).
+    let mut connector_present = any_connector_connected(DRM_CLASS_DIR).unwrap_or(true);
+    let mut logged_connector_state: Option<bool> = None;
+    log_connector_state(connector_present, &mut logged_connector_state);
+
+    // #1362: the last preview-source resolution LOGGED — persists across reconnects so the
+    // "resolved to" / ambiguity line is logged once per change, not once per retry.
+    let mut last_resolution: Option<PreviewResolution> = None;
+    // issue 1431: the last strih.lan resolution LOGGED (same once-per-change rule).
+    let mut last_strih_lan: Option<Option<std::net::IpAddr>> = None;
+
+    // Outer reconnection loop - keeps trying to connect/reconnect
+    while running.load(Ordering::Relaxed) {
+        // Issue 1501: a double press put the local camera on the preview: no NDI receiver meanwhile.
+        if tap.switch().source() == PreviewSource::Local {
+            render_local_preview(
+                &mut display,
+                &tap,
+                &running,
+                &mut connector_present,
+                &mut logged_connector_state,
+            );
+            continue;
+        }
+        // #528: poll connector presence BEFORE connecting the NDI receiver — a monitor-less
+        // cambox must not pull+decode the interkom NDI stream at all (previously this connected
+        // unconditionally and only gated the *render*, wasting network/decode on every box
+        // regardless of whether a monitor is attached). `None` (unknown sysfs layout) => treat
+        // as present, same fail-safe as everywhere else in this function (never silently go dark).
+        connector_present = any_connector_connected(DRM_CLASS_DIR).unwrap_or(true);
+        log_connector_state(connector_present, &mut logged_connector_state);
+        if !should_pull_ndi(connector_present) {
+            // No monitor plugged in anywhere on this box — idle-poll cheaply instead of
+            // connecting/pulling NDI. Picks up automatically the moment a monitor appears
+            // (plugged in, or moved here from another cambox).
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            continue;
+        }
+
+        // #1362: resolve the preview source from the LAN on EVERY (re)connect — the preferred
+        // name when it is announced, else the ONE `STRIH-<box> (interkom)` output (after the
+        // whole find window), never a pick between two strih boxes. A strih swap/rename is
+        // therefore picked up on the next reconnect without a new binary.
+        let preferred = config.source_name.as_str();
+        // issue 1431: re-resolve strih.lan on EVERY connect, so a changed router record moves the
+        // preview with the intercom, the shading and the clock at the next reconnect.
+        // issue 1569: only the default cameraman preview follows strih.lan; an explicit other
+        // source (cam2's EVENT program monitor) is matched by its exact name alone.
+        let follow = follows_strih_lan(preferred);
+        let strih_ip = if follow { resolve_strih_lan() } else { None };
+        if follow {
+            if let Some(line) = strih_lan_log_line(last_strih_lan.as_ref(), strih_ip) {
+                tracing::info!("{}", line);
+                last_strih_lan = Some(strih_ip);
+            }
+        }
+        tracing::info!(
+            "NDI display: connecting to preview source (preferred '{}')...",
+            preferred
+        );
+        let search_label = format!(
+            "the strih interkom output behind {STRIH_DNS_NAME}, {preferred} or the one \
+             STRIH-<box> (interkom) output"
+        );
+        let mut receiver = match NdiReceiver::connect_with(
+            config.find_timeout_secs,
+            &search_label,
+            |sources, window_elapsed| {
+                let resolution = resolve_followed_preview_source(sources, preferred, strih_ip);
+                let pick = pick_preview_source(&resolution, window_elapsed);
+                // Log only a FINAL decision (a pick, or the end of the find window), and only
+                // when it differs from the last one logged — never once per 1 s finder pass.
+                if let Some(level) = preview_log_level(
+                    last_resolution.as_ref(),
+                    &resolution,
+                    pick.is_some(),
+                    window_elapsed,
+                ) {
+                    let line = preview_log_line(&resolution, preferred);
+                    match level {
+                        PreviewLogLevel::Info => tracing::info!("{}", line),
+                        PreviewLogLevel::Warn => tracing::warn!("{}", line),
+                    }
+                    last_resolution = Some(resolution);
+                }
+                pick
+            },
+        ) {
+            Ok(r) => {
+                tracing::info!(
+                    "NDI display: connected to '{}' -> framebuffer {}x{}",
+                    r.source_name(),
+                    fb_width,
+                    fb_height
+                );
+                r
+            }
+            Err(e) => {
+                tracing::warn!("Failed to connect to NDI source: {}, retrying in 5s...", e);
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                continue;
+            }
+        };
+
+        let mut frame_count: u64 = 0;
+        let mut last_report = std::time::Instant::now();
+        let mut no_frame_count: u64 = 0;
+        let mut first_frame = true;
+        // Frames delivered on THIS connection (does NOT reset with the 10s fps
+        // window). #130: only escalate a no-frame gap to WARN once the receiver has
+        // actually been feeding frames (a real stall); before that it's a benign
+        // DEBUG ("source not delivering to this display" — normal on a cam with no
+        // display feed, e.g. cam2 — which previously flooded the journal).
+        let mut frames_this_connection: u64 = 0;
+        // #135: connector-presence gate. When the DRM connector reports no monitor
+        // (a disconnected/latched "phantom" fb after hot-unplug), SKIP rendering — the
+        // fb still opens and writes fine, so this is the only signal that there is no
+        // real monitor. Re-checked every ~1s inside the inner loop. Re-polled here on each
+        // (re)connect (a monitor may have been (un)plugged during the gap); the shared
+        // `logged_connector_state` (hoisted above the outer loop) means this only re-logs on
+        // an actual change, never once per reconnect.
+        connector_present = any_connector_connected(DRM_CLASS_DIR).unwrap_or(true);
+        log_connector_state(connector_present, &mut logged_connector_state);
+
+        // Inner display loop - runs until source disappears
+        while running.load(Ordering::Relaxed) {
+            if tap.switch().source() == PreviewSource::Local {
+                // Issue 1501: drop the receiver (like a monitor unplug); the outer loop renders
+                // the local camera and reconnects when the switch comes back.
+                break;
+            }
+            // Capture frame with 100ms timeout
+            match receiver.capture_frame(100) {
+                Ok(Some(frame)) => {
+                    no_frame_count = 0;
+                    frames_this_connection += 1;
+
+                    // #135: re-poll connector presence ~once/sec.
+                    if frames_this_connection.is_multiple_of(CONNECTOR_RECHECK_FRAMES) {
+                        connector_present = any_connector_connected(DRM_CLASS_DIR).unwrap_or(true);
+                    }
+
+                    // Debug: log fourcc on first frame
+                    if first_frame {
+                        let fourcc_bytes = frame.fourcc.to_le_bytes();
+                        let fourcc_str = std::str::from_utf8(&fourcc_bytes).unwrap_or("????");
+                        tracing::info!(
+                            "NDI display: first frame fourcc={} (0x{:08x}), size={}x{}, data_len={}",
+                            fourcc_str,
+                            frame.fourcc,
+                            frame.width,
+                            frame.height,
+                            frame.data.len()
+                        );
+                        first_frame = false;
+                    }
+
+                    // #135: only render when a monitor is actually connected. A
+                    // disconnected connector with a latched/phantom fb would otherwise
+                    // get a heavy software upscale to no real screen (the pre-event
+                    // incident: 1080→4K → 99.9% CPU). When disconnected, skip the
+                    // render+upscale entirely; capture/emit are unaffected.
+                    // #244: re-log on a change (the initial state was already logged once
+                    // before the inner loop).
+                    log_connector_state(connector_present, &mut logged_connector_state);
+
+                    if !should_pull_ndi(connector_present) {
+                        // #528: the monitor went away mid-stream — DROP the receiver entirely
+                        // (stop pulling/decoding NDI) instead of merely skipping the render. The
+                        // outer loop's top-of-loop poll idle-polls until a monitor reappears.
+                        tracing::info!(
+                            "NDI display: monitor disconnected mid-stream — dropping receiver"
+                        );
+                        break;
+                    }
+
+                    // Display the frame (ignore errors - display may be disconnected)
+                    if let Err(e) =
+                        display.display_frame(&frame.data, frame.width, frame.height, frame.fourcc)
+                    {
+                        // Only log occasionally to avoid spam
+                        if frame_count.is_multiple_of(300) {
+                            tracing::warn!("Display write failed (monitor disconnected?): {}", e);
+                        }
+                    }
+
+                    frame_count += 1;
+
+                    // Report fps every 10 seconds (less frequent than camera)
+                    let elapsed = last_report.elapsed();
+                    if elapsed.as_secs() >= 10 {
+                        let fps = frame_count as f64 / elapsed.as_secs_f64();
+                        tracing::info!(
+                            "NDI display: {:.1} fps ({}x{} -> {}x{})",
+                            fps,
+                            frame.width,
+                            frame.height,
+                            fb_width,
+                            fb_height
+                        );
+                        frame_count = 0;
+                        last_report = std::time::Instant::now();
+                    }
+                }
+                Ok(None) => {
+                    // No frame available
+                    no_frame_count += 1;
+
+                    // After 10 seconds (100 * 100ms) with no frames, reconnect.
+                    // #130: WARN only if frames had actually been flowing (a real
+                    // stall); otherwise DEBUG — the source simply isn't feeding this
+                    // display, normal on a monitor-less cam, and must not flood logs.
+                    if no_frame_count >= 100 {
+                        match no_frame_log_level(frames_this_connection) {
+                            NoFrameLevel::Warn => tracing::warn!(
+                                "NDI display: No frames for 10 seconds, reconnecting..."
+                            ),
+                            NoFrameLevel::Debug => tracing::debug!(
+                                "NDI display: no frames for 10s (source not feeding), reconnecting..."
+                            ),
+                        }
+                        break; // Exit inner loop to reconnect
+                    }
+
+                    if no_frame_count == 50 {
+                        match no_frame_log_level(frames_this_connection) {
+                            NoFrameLevel::Warn => {
+                                tracing::warn!("NDI display: No frames received for 5 seconds")
+                            }
+                            NoFrameLevel::Debug => tracing::debug!(
+                                "NDI display: no frames for 5s (source not feeding this display)"
+                            ),
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::error!("NDI display: capture error: {}, reconnecting...", e);
+                    break; // Exit inner loop to reconnect
+                }
+            }
+        }
+
+        // Receiver will be dropped here, then we retry connection in outer loop
+        if running.load(Ordering::Relaxed) {
+            tracing::info!("NDI display: disconnected, will reconnect in 2s...");
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    }
+
+    tracing::info!("NDI display stopped");
+    Ok(())
+}
+
+/// Apply low-priority settings for the display thread
+/// This ensures the display doesn't interfere with camera capture
+pub fn apply_low_priority() {
+    // Set nice value to lowest priority (19)
+    unsafe {
+        let result = libc::nice(19);
+        if result != -1 {
+            tracing::info!("NDI display: nice value set to 19 (lowest priority)");
+        }
+    }
+
+    // #289 — keep the --display render OFF the isolated capture core (onto the
+    // general cores) so the HDMI render path can never steal from the realtime grab.
+    crate::affinity::pin_off_capture_core("NDI display");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ndi_display_config_default() {
+        let config = NdiDisplayConfig::default();
+        assert!(config.source_name.is_empty());
+        assert_eq!(config.fb_device, "/dev/fb0");
+        assert_eq!(config.find_timeout_secs, 30);
+    }
+
+    #[test]
+    fn test_ndi_display_config_custom() {
+        let config = NdiDisplayConfig {
+            source_name: "STRIH-SNV (interkom)".to_string(),
+            fb_device: "/dev/fb1".to_string(),
+            find_timeout_secs: 60,
+        };
+        assert_eq!(config.source_name, "STRIH-SNV (interkom)");
+        assert_eq!(config.fb_device, "/dev/fb1");
+        assert_eq!(config.find_timeout_secs, 60);
+    }
+
+    #[test]
+    fn only_the_default_preview_follows_strih_lan_1569() {
+        assert!(follows_strih_lan(
+            crate::preview_source::DEFAULT_PREVIEW_SOURCE
+        ));
+        assert!(!follows_strih_lan("STRIH-SNV (2ME PGM)"));
+        assert!(!follows_strih_lan("STRIH-SNV (MULTIVIEW)"));
+    }
+
+    #[test]
+    fn an_explicit_program_source_is_picked_by_name_beside_the_strih_lan_interkom_1569() {
+        use crate::preview_source::{
+            pick_preview_source, resolve_followed_preview_source, DiscoveredSource,
+        };
+        // the joint rig of 2.12.2026: strih.lan = strih-snv, which publishes both outputs
+        let ip: std::net::IpAddr = "192.0.2.202".parse().unwrap();
+        let sources = vec![
+            DiscoveredSource {
+                name: "STRIH-SNV (interkom)".to_string(),
+                address: Some("192.0.2.202:5961".to_string()),
+            },
+            DiscoveredSource {
+                name: "STRIH-SNV (2ME PGM)".to_string(),
+                address: Some("192.0.2.202:5962".to_string()),
+            },
+        ];
+        let program = "STRIH-SNV (2ME PGM)";
+        // following strih.lan would show the interkom (the bug this guards against) ...
+        let followed = resolve_followed_preview_source(&sources, program, Some(ip));
+        assert_eq!(
+            pick_preview_source(&followed, false).as_deref(),
+            Some("STRIH-SNV (interkom)")
+        );
+        // ... so an explicit program source does not follow and gets the program on sight
+        let strih_ip = if follows_strih_lan(program) {
+            Some(ip)
+        } else {
+            None
+        };
+        let resolved = resolve_followed_preview_source(&sources, program, strih_ip);
+        assert_eq!(
+            pick_preview_source(&resolved, false).as_deref(),
+            Some(program)
+        );
+    }
+
+    #[test]
+    fn should_pull_ndi_true_when_a_monitor_is_connected() {
+        assert!(should_pull_ndi(true));
+    }
+
+    #[test]
+    fn should_pull_ndi_false_when_no_monitor_is_connected() {
+        // #528: a monitor-less cambox must neither CONNECT the NDI receiver (outer loop) nor
+        // KEEP it connected mid-stream (inner loop) — the exact wasteful-pull gap #528's design
+        // review flagged (previously the receiver connected unconditionally and only gated the
+        // render, so a box with no monitor attached still pulled+decoded the interkom NDI stream
+        // forever).
+        assert!(!should_pull_ndi(false));
+    }
+
+    #[test]
+    fn no_frame_gap_is_debug_when_never_received() {
+        // #130: a display receiver that has NEVER delivered a frame on this connection
+        // (cam2: the display NDI source isn't feeding it) must NOT escalate a no-frame
+        // gap to WARN — that floods the journal during normal monitor-less operation.
+        assert_eq!(no_frame_log_level(0), NoFrameLevel::Debug);
+    }
+
+    #[test]
+    fn no_frame_gap_is_warn_after_a_real_stall() {
+        // If frames WERE flowing and then stopped, that's a genuine total-stall signal
+        // and stays a WARN — we must not suppress a real stall.
+        assert_eq!(no_frame_log_level(1), NoFrameLevel::Warn);
+        assert_eq!(no_frame_log_level(900), NoFrameLevel::Warn);
+    }
+
+    #[test]
+    fn connector_log_due_on_initial_state_even_without_a_frame() {
+        // #244: the whole point — the initial connector state (connected OR disconnected)
+        // is "due" the first time it is observed (last_logged == None), so the diagnostic
+        // is emitted before the inner frame loop. A monitor-less cam whose NDI source never
+        // delivers a frame therefore still logs "no monitor — skipping render".
+        assert!(
+            connector_log_due(false, None),
+            "initial disconnected state must log (the zero-frame phantom-fb case #244)"
+        );
+        assert!(
+            connector_log_due(true, None),
+            "initial connected state must also log once"
+        );
+    }
+
+    #[test]
+    fn connector_log_due_only_on_change_thereafter() {
+        // An unchanged state is NOT re-logged (no log flood, #130) — only a transition is.
+        assert!(
+            !connector_log_due(false, Some(false)),
+            "unchanged disconnected state must NOT re-log"
+        );
+        assert!(
+            !connector_log_due(true, Some(true)),
+            "unchanged connected state must NOT re-log"
+        );
+        assert!(
+            connector_log_due(true, Some(false)),
+            "a disconnected→connected transition must log"
+        );
+        assert!(
+            connector_log_due(false, Some(true)),
+            "a connected→disconnected transition must log"
+        );
+    }
+
+    #[test]
+    fn test_ndi_display_config_fields() {
+        let config = NdiDisplayConfig {
+            source_name: "test".to_string(),
+            fb_device: "/dev/fb0".to_string(),
+            find_timeout_secs: 10,
+        };
+        // Verify all fields are accessible
+        assert!(!config.source_name.is_empty());
+        assert!(!config.fb_device.is_empty());
+        assert!(config.find_timeout_secs > 0);
+    }
+}
