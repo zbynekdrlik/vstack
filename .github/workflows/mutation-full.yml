@@ -32,7 +32,7 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Install dependencies
         run: |
-          sudo apt-get update
+          sudo scripts/ci-apt-update.sh
           sudo apt-get install -y nasm libasound2-dev
           # the 16 MB receive buffer a JPEG XS receiver box sets (RECV_BUFFER_BYTES); the
           # runner's ~208 KB default loses loopback slices under load (vstack#51)
