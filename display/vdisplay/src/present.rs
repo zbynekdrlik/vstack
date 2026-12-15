@@ -29,6 +29,9 @@ struct Slot<F> {
     frame: Option<(F, Instant)>,
     /// A [`Mailbox::wake`] not yet seen by a take.
     woken: bool,
+    /// Moved by each [`Mailbox::cut`] (the screen's source left, vstack#79): a frame in the slot
+    /// was put after the last cut, so it is of this epoch.
+    epoch: u64,
 }
 
 impl<F> Default for Mailbox<F> {
@@ -37,6 +40,7 @@ impl<F> Default for Mailbox<F> {
             slot: Mutex::new(Slot {
                 frame: None,
                 woken: false,
+                epoch: 0,
             }),
             ready: Condvar::new(),
         }
@@ -63,11 +67,16 @@ impl<F> Mailbox<F> {
     /// The waiting frame and its arrival, waiting up to `timeout` for one; `None` at once after
     /// a [`Self::wake`].
     pub fn take(&self, timeout: Duration) -> Option<(F, Instant)> {
+        self.take_tagged(timeout).map(|(f, at, _)| (f, at))
+    }
+
+    /// [`Self::take`] with the frame's epoch (the cuts before it, [`Self::cut`]).
+    pub fn take_tagged(&self, timeout: Duration) -> Option<(F, Instant, u64)> {
         let deadline = Instant::now() + timeout;
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(f) = slot.frame.take() {
-                return Some(f);
+            if let Some((f, at)) = slot.frame.take() {
+                return Some((f, at, slot.epoch));
             }
             if std::mem::take(&mut slot.woken) {
                 return None;
@@ -89,6 +98,23 @@ impl<F> Mailbox<F> {
     pub fn wake(&self) {
         self.slot.lock().unwrap_or_else(|e| e.into_inner()).woken = true;
         self.ready.notify_all();
+    }
+
+    /// The cuts so far ([`Self::cut`]).
+    pub fn epoch(&self) -> u64 {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner()).epoch
+    }
+
+    /// The screen's source left (vstack#79): the waiting frame goes and the epoch moves, under
+    /// one lock, so a frame taken later is known to be of a next source.
+    pub fn cut(&self) {
+        let old = {
+            let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            slot.epoch += 1;
+            slot.frame.take()
+        };
+        self.ready.notify_all();
+        drop(old);
     }
 
     /// Let the waiting frame go (the source is gone).
@@ -234,6 +260,9 @@ impl Drop for Drawn {
 impl DelayItem for Drawn {
     fn bytes(&self) -> usize {
         self.bytes
+    }
+    fn is_black(&self) -> bool {
+        self.black
     }
 }
 

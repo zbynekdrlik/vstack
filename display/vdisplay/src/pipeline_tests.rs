@@ -1024,6 +1024,18 @@ fn run_flip(
     shared: &Shared,
     c: &Counters,
 ) -> bool {
+    run_flip_held(screen, pool, want, config, shared, c).0
+}
+
+/// [`run_flip`] with the buffer still on screen when it returned.
+fn run_flip_held(
+    screen: &FakeScreen,
+    pool: &Arc<Pool>,
+    want: &ScreenConfig,
+    config: ScreenConfig,
+    shared: &Shared,
+    c: &Counters,
+) -> (bool, Option<Drawn>) {
     const GUARD: Duration = Duration::from_secs(3);
     let (tx, rx) = watch::channel(config);
     let running = screen.running.clone();
@@ -1042,7 +1054,7 @@ fn run_flip(
         }
     });
     let mut console = crate::console::Console::default();
-    let failed = flip_frames(
+    let (failed, on_screen) = flip_frames(
         screen,
         100,
         pool,
@@ -1055,7 +1067,7 @@ fn run_flip(
     );
     done.store(true, Ordering::Relaxed);
     guard.join().unwrap();
-    failed
+    (failed, on_screen)
 }
 
 /// Offer drawn buffers `idxs` of `pool` (arrived in the past: due at once with no wait).
@@ -1836,8 +1848,8 @@ fn a_screen_its_source_left_is_shown_black_not_its_last_picture() {
     let opts = recv_options(&VideoSettings::default(), false);
     assign(&s, 7);
     join(7, &s, "STRIH-SNV (2ME PGM)", opts, VideoBandwidth::Full);
-    // 3 made: buffer 0, the open's, is free again once a picture replaced it on screen (no flip
-    // thread here frees it), and this canvas cannot make more
+    // 3 made: 0 the open's (never freed here: no flip thread), 1 for the picture, 2 for the
+    // black; this canvas cannot make more
     let pool = Pool::new(3, 4);
     let stop = Arc::new(AtomicBool::new(false));
     let (p, sh, a, cc, st) = (
@@ -1876,10 +1888,179 @@ fn a_black_flip_is_shown_but_not_counted_as_a_picture() {
     let mut black = Drawn::new(1, 100, &pool);
     black.black = true;
     shared.offer(black, Instant::now() - Duration::from_millis(5), &c);
+    // the sound asks the picture to wait: a black take does not move the wait toward it
+    shared.set_hold(Duration::from_millis(40));
     let want = ScreenConfig::default();
-    assert!(!run_flip(&screen, &pool, &want, want.clone(), &shared, &c));
+    let (failed, on_screen) = run_flip_held(&screen, &pool, &want, want.clone(), &shared, &c);
+    assert!(!failed);
     assert_eq!(*screen.flips.lock().unwrap(), vec![1]);
+    assert_eq!(shared.hold_us.load(Ordering::Relaxed), 0);
+    assert_eq!(c.picture_hold_us.load(Ordering::Relaxed), 0);
+    // still scanned out: handed back, not freed (the drawer may still run)
+    assert_eq!(on_screen.map(|d| d.idx), Some(1));
+    assert_eq!(
+        pool.free_count(),
+        2,
+        "0 freed when 1 replaced it, 1 free again only now"
+    );
     assert_eq!(c.video_presented.load(Ordering::Relaxed), 0);
     assert_eq!(shared.video_delay_us.load(Ordering::Relaxed), NO_DELAY);
     assert_eq!(c.picture_delay_us.load(Ordering::Relaxed), 0);
+}
+
+/// A drawer on `s`'s mailbox and delay line over `canvas`, stopped and joined by the guard.
+struct Drawing {
+    stop: Arc<AtomicBool>,
+    arrivals: Arc<Mailbox<ReceivedFrame>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Drawing {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.arrivals.wake();
+        if let Some(t) = self.thread.take() {
+            t.join().unwrap();
+        }
+    }
+}
+
+fn drawing<C: crate::present::Canvas + Send + 'static>(
+    canvas: C,
+    s: &Sink<ReceivedFrame>,
+    pool: &Arc<Pool>,
+) -> Drawing {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (p, sh, a, cc, st) = (
+        pool.clone(),
+        s.shared.clone(),
+        s.arrivals.clone(),
+        s.counters.clone(),
+        stop.clone(),
+    );
+    let thread = std::thread::spawn(move || draw_frames(&canvas, &p, &a, &sh, &cc, &st));
+    Drawing {
+        stop,
+        arrivals: s.arrivals.clone(),
+        thread: Some(thread),
+    }
+}
+
+/// vstack#79: a reconnect to the same source (a silent gap, a failed capture, a new format)
+/// keeps its last picture on screen, no black flicker; a screen given to another receiver
+/// meanwhile still turns black.
+#[test]
+fn a_reconnect_to_the_same_source_keeps_its_last_picture() {
+    let s = sink("HDMI-A-1");
+    let opts = recv_options(&VideoSettings::default(), false);
+    assign(&s, 7);
+    join(7, &s, "STRIH-SNV (2ME PGM)", opts, VideoBandwidth::Full);
+    let pool = Pool::new(3, 4);
+    let _drawer = drawing(LoopCanvas, &s, &pool);
+    s.arrivals.put(bgrx(1), Instant::now(), &s.counters);
+    let shown = s.shared.take(Duration::from_secs(5), &s.counters);
+    assert!(shown.is_some());
+    leave_reconnecting(7, &s);
+    assert_eq!(s.arrivals.epoch(), 0, "no cut");
+    assert!(
+        s.shared
+            .take(Duration::from_millis(500), &s.counters)
+            .is_none(),
+        "nothing replaces the last picture"
+    );
+    assert_eq!(s.counters.source(), None, "nothing measured stays");
+    // connected again: the same receiver shows it on
+    join(7, &s, "STRIH-SNV (2ME PGM)", opts, VideoBandwidth::Full);
+    // given to receiver 8 while 7 reconnects: 7's picture goes
+    assign(&s, 8);
+    leave_reconnecting(7, &s);
+    assert_eq!(s.arrivals.epoch(), 1);
+    let (black, _, _) = s
+        .shared
+        .take(Duration::from_secs(2), &s.counters)
+        .expect("black");
+    assert!(black.black);
+}
+
+/// vstack#79: with no buffer to clear when the source leaves, the black is tried again until
+/// one is free; the old picture never stays for good.
+#[test]
+fn a_black_with_no_free_buffer_is_tried_again() {
+    let s = sink("HDMI-A-1");
+    let opts = recv_options(&VideoSettings::default(), false);
+    assign(&s, 7);
+    join(7, &s, "STRIH-SNV (2ME PGM)", opts, VideoBandwidth::Full);
+    // 2 buffers, both taken (0 on screen, 1 the picture shown), and this canvas makes none
+    let pool = Pool::new(2, 2);
+    let _drawer = drawing(LoopCanvas, &s, &pool);
+    s.arrivals.put(bgrx(1), Instant::now(), &s.counters);
+    let (held, _, _) = s
+        .shared
+        .take(Duration::from_secs(5), &s.counters)
+        .expect("the source's picture");
+    leave(7, &s);
+    assert!(s
+        .shared
+        .take(Duration::from_millis(500), &s.counters)
+        .is_none());
+    assert!(s.counters.video_dropped.load(Ordering::Relaxed) >= 1);
+    drop(held);
+    let (black, _, _) = s
+        .shared
+        .take(Duration::from_secs(2), &s.counters)
+        .expect("black once a buffer is free");
+    assert_eq!((black.idx, black.black), (1, true));
+}
+
+/// A canvas whose source leaves while a frame is drawn (the cut lands mid-draw).
+struct CutWhileDrawn(Arc<Mailbox<ReceivedFrame>>);
+
+impl crate::present::Canvas for CutWhileDrawn {
+    fn format(&self) -> crate::kms::OutFormat {
+        crate::kms::OutFormat::Xrgb8888
+    }
+    fn height(&self) -> usize {
+        1080
+    }
+    fn buffer_bytes(&self) -> usize {
+        100
+    }
+    fn add_buffer(&self) -> anyhow::Result<usize> {
+        anyhow::bail!("not here")
+    }
+    fn clear(&self, _idx: usize) -> bool {
+        true
+    }
+    fn draw_rows(
+        &self,
+        _idx: usize,
+        _fourcc: u32,
+        _pic: Picture<'_>,
+        _rows: std::ops::Range<usize>,
+        _maps: &mut crate::kms::ColumnMaps,
+    ) -> bool {
+        if self.0.epoch() == 0 {
+            self.0.cut();
+        }
+        true
+    }
+}
+
+/// vstack#79: a frame of a source that left while it was drawn is not shown; black is.
+#[test]
+fn a_frame_whose_source_left_while_drawn_is_not_shown() {
+    let s = sink("HDMI-A-1");
+    let pool = Pool::new(3, 4);
+    let _drawer = drawing(CutWhileDrawn(s.arrivals.clone()), &s, &pool);
+    s.arrivals.put(bgrx(1), Instant::now(), &s.counters);
+    let (first, _, _) = s
+        .shared
+        .take(Duration::from_secs(2), &s.counters)
+        .expect("black");
+    assert!(first.black, "the old source's frame was not offered");
+    assert!(s
+        .shared
+        .take(Duration::from_millis(300), &s.counters)
+        .is_none());
+    assert_eq!(s.arrivals.epoch(), 1);
 }

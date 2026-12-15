@@ -702,3 +702,24 @@ fn black_is_a_free_buffer_cleared_and_marked() {
     assert!(!drawn.black);
     drop(black);
 }
+
+/// vstack#79: a cut lets the waiting frame go and moves the epoch, a plain clear does not move
+/// it, and a frame taken carries the epoch it was put in.
+#[test]
+fn a_cut_moves_the_epoch_and_a_frame_carries_its_own() {
+    let mb = Mailbox::<u32>::default();
+    let c = Counters::default();
+    let t = Instant::now();
+    mb.put(1, t, &c);
+    assert_eq!(mb.take_tagged(Duration::ZERO), Some((1, t, 0)));
+    mb.put(2, t, &c);
+    mb.cut();
+    assert_eq!(mb.epoch(), 1);
+    assert!(mb.take(Duration::ZERO).is_none(), "the cut frame went");
+    mb.put(3, t, &c);
+    mb.clear();
+    assert_eq!(mb.epoch(), 1, "a clear is no cut");
+    mb.put(4, t, &c);
+    assert_eq!(mb.take_tagged(Duration::ZERO), Some((4, t, 1)));
+    assert_eq!(c.video_dropped.load(Ordering::Relaxed), 0);
+}
