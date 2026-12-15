@@ -1024,6 +1024,18 @@ fn run_flip(
     shared: &Shared,
     c: &Counters,
 ) -> bool {
+    run_flip_held(screen, pool, want, config, shared, c).0
+}
+
+/// [`run_flip`], with the buffer still scanned out when it returned.
+fn run_flip_held(
+    screen: &FakeScreen,
+    pool: &Arc<Pool>,
+    want: &ScreenConfig,
+    config: ScreenConfig,
+    shared: &Shared,
+    c: &Counters,
+) -> (bool, Option<Drawn>) {
     const GUARD: Duration = Duration::from_secs(3);
     let (tx, rx) = watch::channel(config);
     let running = screen.running.clone();
@@ -1042,7 +1054,7 @@ fn run_flip(
         }
     });
     let mut console = crate::console::Console::default();
-    let failed = flip_frames(
+    let out = flip_frames(
         screen,
         100,
         pool,
@@ -1055,7 +1067,7 @@ fn run_flip(
     );
     done.store(true, Ordering::Relaxed);
     guard.join().unwrap();
-    failed
+    out
 }
 
 /// Offer drawn buffers `idxs` of `pool` (arrived in the past: due at once with no wait).
@@ -1864,4 +1876,29 @@ fn a_screen_its_source_left_keeps_its_last_picture() {
     drawer.join().unwrap();
     assert!(next.is_none(), "nothing replaces the last picture");
     drop(shown);
+}
+
+/// vstack#79 review (kept when black-on-leave was removed): the buffer still scanned out when
+/// the flip side returns is handed back, not freed: the drawer, still running until it is
+/// stopped and joined, must never draw into what the output shows.
+#[test]
+fn the_flip_side_hands_back_the_buffer_on_screen_unfreed() {
+    let screen = fake_screen(None, 1);
+    let pool = Pool::new(3, 6);
+    assert_eq!(pool.acquire(), crate::present::Acquire::Free(1));
+    let shared = Shared::default();
+    let c = Counters::default();
+    offer_drawn(&shared, &pool, &[1], &c);
+    let want = ScreenConfig::default();
+    let (failed, on_screen) = run_flip_held(&screen, &pool, &want, want.clone(), &shared, &c);
+    assert!(!failed);
+    assert_eq!(*screen.flips.lock().unwrap(), vec![1]);
+    assert_eq!(on_screen.as_ref().map(|d| d.idx), Some(1), "handed back");
+    assert_eq!(
+        pool.free_count(),
+        2,
+        "0 freed when 1 replaced it, 1 not yet"
+    );
+    drop(on_screen);
+    assert_eq!(pool.free_count(), 3, "freed by the caller");
 }
