@@ -449,3 +449,22 @@ fn off_stops_every_screen_and_receiver_and_on_brings_them_back() {
         .values()
         .all(|c| !c.enabled));
 }
+
+/// vstack#75 review: the config is read under the screens' lock, so the one read last is the
+/// one that runs and is kept for on.
+#[test]
+fn apply_latest_runs_and_keeps_the_config_read_under_the_lock() {
+    let s = Screens::new(Arc::new(Count::default()));
+    let one = config(&[("HDMI-A-1", screen(PGM, VideoBandwidth::Full))]);
+    let two = config(&[
+        ("HDMI-A-1", screen(IK, VideoBandwidth::Full)),
+        ("HDMI-A-2", screen(IK, VideoBandwidth::Full)),
+    ]);
+    s.apply(&one);
+    s.apply_latest(|| two.clone());
+    assert_eq!(s.running().len(), 2);
+    s.set_power(PowerState::Off);
+    s.set_power(PowerState::On);
+    assert_eq!(s.running().len(), 2, "on brings back the config read last");
+    assert_eq!(s.receivers()[0].source.as_deref(), IK);
+}

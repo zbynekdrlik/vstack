@@ -1319,13 +1319,7 @@ async fn the_state_turns_every_screen_off_and_on_and_is_saved() {
     );
     assert_eq!(st["screens"]["auto"]["enabled"], true);
     use crate::config::rig::PowerState::{Off, On};
-    // told on a blocking thread (the finder may wait for a listing)
-    for _ in 0..100 {
-        if told.lock().unwrap().len() == 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    // told before the answer, in the order the changes came
     assert_eq!(*told.lock().unwrap(), vec![Off, On]);
 }
 

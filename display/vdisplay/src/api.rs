@@ -481,11 +481,10 @@ async fn put_state(
     s.screens.set_power(want);
     // the config the API holds now, also one a PUT saved that `follow` has not applied yet: on
     // brings back that one, never an older one (vstack#75 review)
-    let cfg = s.config.borrow().clone();
-    s.screens.apply(&cfg);
-    // the finder waits for a listing in progress: never on an async worker
-    let on_power = s.on_power.clone();
-    tokio::task::spawn_blocking(move || on_power(want));
+    s.screens.apply_latest(|| s.config.borrow().clone());
+    // never waits (a listing in progress lets the finder go itself), so it runs here, in the
+    // order the changes come under `put_lock`
+    (s.on_power)(want);
     tracing::info!(
         "{}",
         state_line(&who(&ext, &headers), before, want, &s.state_path)

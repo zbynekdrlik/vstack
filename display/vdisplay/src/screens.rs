@@ -230,9 +230,17 @@ impl Screens {
 
     /// Bring the running screens and receivers to `cfg` (all dark while off).
     pub fn apply(&self, cfg: &Config) {
+        self.apply_latest(|| cfg.clone());
+    }
+
+    /// Apply the config `read` gives, read under the screens' lock (vstack#75 review): the API's
+    /// state change and `follow` both read the watch here, so the later of the two applies the
+    /// newer config and an older one read before can never overwrite it.
+    pub fn apply_latest(&self, read: impl FnOnce() -> Config) {
         let mut st = self.lock();
-        st.last = Some(cfg.clone());
-        let run = effective(cfg, st.power);
+        let cfg = read();
+        let run = effective(&cfg, st.power);
+        st.last = Some(cfg);
         self.reconcile(&mut st, &run);
     }
 
@@ -370,8 +378,7 @@ impl Screens {
     /// Apply every config `rx` sees, until its sender is gone.
     pub async fn follow(self, mut rx: watch::Receiver<Config>) {
         while rx.changed().await.is_ok() {
-            let cfg = rx.borrow_and_update().clone();
-            self.apply(&cfg);
+            self.apply_latest(|| rx.borrow_and_update().clone());
         }
     }
 }
