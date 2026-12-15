@@ -2152,3 +2152,45 @@ fn a_kept_picture_goes_on_a_give_away_or_a_final_leave() {
     leave(7, &s);
     assert_eq!(s.arrivals.epoch(), 2, "cut once");
 }
+
+/// vstack#79, ROZHODNUTÉ (owner 15.12.2026): a screen whose source leaves or is switched to one
+/// that sends nothing keeps the old source's LAST frame on the output, never a black picture:
+/// nothing new is offered until the new source sends one.
+#[test]
+fn a_screen_its_source_left_keeps_its_last_picture() {
+    let s = sink("HDMI-A-1");
+    let opts = recv_options(&VideoSettings::default(), false);
+    assign(&s, 7);
+    join(7, &s, "STRIH-SNV (2ME PGM)", opts, VideoBandwidth::Full);
+    let pool = Pool::new(3, 4);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (p, sh, a, cc, st) = (
+        pool.clone(),
+        s.shared.clone(),
+        s.arrivals.clone(),
+        s.counters.clone(),
+        stop.clone(),
+    );
+    let drawer = std::thread::spawn(move || draw_frames(&LoopCanvas, &p, &a, &sh, &cc, &st));
+    s.arrivals.put(bgrx(1), Instant::now(), &s.counters);
+    let (shown, _, _) = s
+        .shared
+        .take(Duration::from_secs(5), &s.counters)
+        .expect("the source's picture");
+    // switched to a source that sends nothing: the last picture stays, nothing replaces it
+    leave(7, &s);
+    assign(&s, 8);
+    join(
+        8,
+        &s,
+        "RESOLUME-SNV (SP-program)",
+        opts,
+        VideoBandwidth::Full,
+    );
+    let next = s.shared.take(Duration::from_millis(500), &s.counters);
+    stop.store(true, Ordering::Relaxed);
+    s.arrivals.wake();
+    drawer.join().unwrap();
+    assert!(next.is_none(), "nothing replaces the last picture");
+    drop(shown);
+}
