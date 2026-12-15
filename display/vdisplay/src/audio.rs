@@ -68,6 +68,9 @@ pub struct Queue {
     pub rate: AtomicU32,
     /// The device's delay from a callback to playback (µs).
     pub device_delay_us: AtomicI64,
+    /// A delay reading the device cannot hold (µs, 0 = none since the stream opened): the
+    /// stream's timestamps jumped (vstack#77), it is reopened.
+    pub refused_delay_us: AtomicU64,
     /// The device is taking sound; underruns count only then.
     pub playing: AtomicBool,
     /// The callback thread set its own priority (once per stream).
@@ -148,6 +151,26 @@ impl WindowMax {
 }
 
 impl Queue {
+    /// Take a callback's device delay (vstack#77): a plausible one is stored; one longer than
+    /// the device can hold is not, it is kept in `refused_delay_us` and `false` asks the caller
+    /// to reopen the stream (cpal's non-decreasing `playback` stays broken until then).
+    pub fn note_device_delay(&self, delay: Duration, latency_ms: u32) -> bool {
+        match plausible_delay(delay, latency_ms) {
+            Some(d) => {
+                self.device_delay_us
+                    .store(d.as_micros() as i64, Ordering::Relaxed);
+                true
+            }
+            None => {
+                self.refused_delay_us.store(
+                    delay.as_micros().min(u64::MAX as u128) as u64,
+                    Ordering::Relaxed,
+                );
+                false
+            }
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<f32>> {
         self.samples.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -456,6 +479,8 @@ pub fn run_output(
     running: Arc<AtomicBool>,
 ) {
     let mut warned: Option<String> = None;
+    // a refused delay was logged and no stream has played past STABLE since (vstack#77)
+    let mut refused_logged = false;
     // across reopens: a source that flaps must not log more than one line per period
     let mut last_underrun_log = None;
     while running.load(Ordering::Relaxed) {
@@ -506,6 +531,13 @@ pub fn run_output(
                 queue.priority_set.store(false, Ordering::Relaxed);
                 queue.playing.store(false, Ordering::Relaxed);
                 queue.device_delay_us.store(0, Ordering::Relaxed);
+                let refused = queue.refused_delay_us.swap(0, Ordering::Relaxed);
+                let played_on = opened.elapsed() >= STABLE;
+                if let Some(line) =
+                    refused_to_log(refused, cfg.latency_ms, played_on, &mut refused_logged)
+                {
+                    tracing::warn!("{line}");
+                }
                 queue.channels.store(0, Ordering::Relaxed);
                 counters.limiter_reduction_mdb.store(0, Ordering::Relaxed);
                 tracing::info!("audio: {} closed (config, rate or stream change)", cfg.pcm);
@@ -554,9 +586,15 @@ fn open_stream(
     };
     queue.clear();
     let stream = match default.sample_format() {
-        cpal::SampleFormat::F32 => build::<f32>(&device, config, queue, counters, failed),
-        cpal::SampleFormat::I16 => build::<i16>(&device, config, queue, counters, failed),
-        cpal::SampleFormat::I32 => build::<i32>(&device, config, queue, counters, failed),
+        cpal::SampleFormat::F32 => {
+            build::<f32>(&device, config, cfg.latency_ms, queue, counters, failed)
+        }
+        cpal::SampleFormat::I16 => {
+            build::<i16>(&device, config, cfg.latency_ms, queue, counters, failed)
+        }
+        cpal::SampleFormat::I32 => {
+            build::<i32>(&device, config, cfg.latency_ms, queue, counters, failed)
+        }
         f => anyhow::bail!("sample format {f} not supported"),
     }?;
     stream
@@ -579,26 +617,30 @@ fn open_stream(
 fn build<T: SizedSample + FromSample<f32>>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
+    latency_ms: u32,
     queue: &Arc<Queue>,
     counters: &Arc<Counters>,
     failed: &Arc<AtomicBool>,
 ) -> anyhow::Result<cpal::Stream> {
-    let (q, c, f) = (queue.clone(), counters.clone(), failed.clone());
+    let (q, c, f, f2) = (
+        queue.clone(),
+        counters.clone(),
+        failed.clone(),
+        failed.clone(),
+    );
     device
         .build_output_stream(
             config,
             move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
                 q.raise_priority_once();
                 let ts = info.timestamp();
-                let delay = ts.playback.duration_since(ts.callback);
-                q.device_delay_us
-                    .store(delay.as_micros() as i64, Ordering::Relaxed);
+                take_device_delay(&q, ts.playback.duration_since(ts.callback), latency_ms, &f);
                 let short = q.fill(out);
                 q.note_fill(short, &c);
             },
             move |e: cpal::Error| {
                 tracing::warn!("audio: stream error: {e}");
-                f.store(true, Ordering::Relaxed);
+                f2.store(true, Ordering::Relaxed);
             },
             None,
         )
@@ -619,6 +661,59 @@ pub fn raise_priority() -> i64 {
         // The errno setpriority just set (read before anything else can overwrite it).
         (unsafe { *libc::__errno_location() }) as i64
     }
+}
+
+/// The longest device delay (callback to playback) a reading may show for a stream opened at
+/// `latency_ms`: never less than 1 s, else 8 device buffers (cpal's ALSA buffer is 2 periods of
+/// `latency_ms`; an `hdmi:`/`plughw:` plugin may add to it). A longer reading is not a delay
+/// (vstack#77): cpal keeps `playback` non-decreasing, so after its timestamp clock steps back
+/// `playback - callback` reads the step until the stream is reopened. A step shorter than this
+/// bound is not caught, and needs no reopen: the inflated reading falls 1 s per s, so it is gone
+/// within the bound itself.
+pub fn max_device_delay(latency_ms: u32) -> Duration {
+    Duration::from_secs(1).max(Duration::from_millis(latency_ms as u64 * 8))
+}
+
+/// The device delay a callback read, or `None` when it is longer than the device can hold
+/// ([`max_device_delay`]): the stream's timestamps are broken until it is reopened.
+pub fn plausible_delay(delay: Duration, latency_ms: u32) -> Option<Duration> {
+    (delay <= max_device_delay(latency_ms)).then_some(delay)
+}
+
+/// A callback's device delay (vstack#77): stored, or, when the device cannot hold it, the stream
+/// is marked failed so the output thread reopens it (a new stream, a new cpal clamp floor).
+pub fn take_device_delay(q: &Queue, delay: Duration, latency_ms: u32, failed: &AtomicBool) {
+    if !q.note_device_delay(delay, latency_ms) {
+        failed.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Whether a refused delay is logged now, for a stream that just closed (vstack#77): once until
+/// a stream plays past `STABLE` (`played_on`), so a lasting jump reopened every `RETRY` does not
+/// log each time, and a new jump after a stream that played on logs again. Returns the line.
+pub fn refused_to_log(
+    refused_us: u64,
+    latency_ms: u32,
+    played_on: bool,
+    logged: &mut bool,
+) -> Option<String> {
+    if played_on {
+        *logged = false;
+    }
+    if refused_us == 0 || *logged {
+        return None;
+    }
+    *logged = true;
+    Some(refused_line(Duration::from_micros(refused_us), latency_ms))
+}
+
+/// The log line of a refused delay reading (vstack#77).
+pub fn refused_line(delay: Duration, latency_ms: u32) -> String {
+    format!(
+        "audio: the device's timestamps jumped (a delay of {:.1} s read, at most {} ms possible): reopening the stream",
+        delay.as_secs_f64(),
+        max_device_delay(latency_ms).as_millis()
+    )
 }
 
 /// The device buffer for `latency_ms` at `rate`, at least 64 frames.

@@ -541,3 +541,82 @@ fn the_logged_floor_is_at_the_streams_own_rate() {
     assert_eq!(q.floor_duration(0, 2), Duration::ZERO);
     assert_eq!(q.floor_duration(48_000, 0), Duration::ZERO);
 }
+
+/// vstack#77: after the timestamp clock steps back, cpal's non-decreasing `playback` makes a
+/// callback read the step as its delay (+3795 s on besiedka). Such a reading is refused; a real
+/// one, up to what the device can hold, is taken as it is.
+#[test]
+fn a_delay_longer_than_the_device_can_hold_is_refused() {
+    let ms = Duration::from_millis;
+    assert_eq!(plausible_delay(ms(60), 60), Some(ms(60)));
+    assert_eq!(plausible_delay(ms(0), 60), Some(ms(0)));
+    assert_eq!(
+        plausible_delay(ms(1000), 60),
+        Some(ms(1000)),
+        "1 s is the floor"
+    );
+    assert_eq!(plausible_delay(ms(1001), 60), None);
+    assert_eq!(plausible_delay(Duration::from_secs(3795), 60), None);
+    // a long buffer: 8 buffers
+    assert_eq!(max_device_delay(250), ms(2000));
+    assert_eq!(plausible_delay(ms(2000), 250), Some(ms(2000)));
+    assert_eq!(plausible_delay(ms(2001), 250), None);
+    assert_eq!(max_device_delay(0), ms(1000));
+}
+
+/// vstack#77: a callback's reading is stored when the device can hold it; a refused one leaves
+/// the last delay, is kept for the log and asks for a reopen.
+#[test]
+fn a_refused_delay_is_kept_for_the_log_and_asks_for_a_reopen() {
+    let q = Queue::default();
+    assert!(q.note_device_delay(Duration::from_millis(60), 60));
+    assert_eq!(q.device_delay_us.load(Ordering::Relaxed), 60_000);
+    assert!(!q.note_device_delay(Duration::from_secs(3795), 60));
+    assert_eq!(
+        q.device_delay_us.load(Ordering::Relaxed),
+        60_000,
+        "not stored"
+    );
+    assert_eq!(q.refused_delay_us.load(Ordering::Relaxed), 3_795_000_000);
+    assert_eq!(
+        refused_line(Duration::from_secs(3795), 60),
+        "audio: the device's timestamps jumped (a delay of 3795.0 s read, at most 1000 ms possible): reopening the stream"
+    );
+}
+
+/// vstack#77: the callback's decision: a delay the device can hold is stored and the stream
+/// plays on; one it cannot hold marks the stream failed (reopened by the output thread).
+#[test]
+fn a_refused_delay_marks_the_stream_failed_and_a_real_one_does_not() {
+    let q = Queue::default();
+    let failed = AtomicBool::new(false);
+    take_device_delay(&q, Duration::from_millis(120), 60, &failed);
+    assert!(!failed.load(Ordering::Relaxed));
+    assert_eq!(q.device_delay_us.load(Ordering::Relaxed), 120_000);
+    take_device_delay(&q, Duration::from_secs(3795), 60, &failed);
+    assert!(failed.load(Ordering::Relaxed), "reopened");
+    assert_eq!(q.device_delay_us.load(Ordering::Relaxed), 120_000);
+}
+
+/// vstack#77: a lasting jump reopened every RETRY (each stream refused before STABLE) logs
+/// once; a jump after a stream that played past STABLE logs again; no refusal logs nothing.
+#[test]
+fn a_refused_delay_is_logged_once_until_a_stream_plays_on() {
+    let mut logged = false;
+    assert_eq!(refused_to_log(0, 60, false, &mut logged), None);
+    assert!(!logged);
+    let line = refused_to_log(3_795_000_000, 60, false, &mut logged).expect("the first");
+    assert!(line.contains("3795.0 s"), "{line}");
+    assert!(logged);
+    assert_eq!(
+        refused_to_log(3_793_000_000, 60, false, &mut logged),
+        None,
+        "not again"
+    );
+    // the stream that played past STABLE and was then refused: a new jump, logged
+    assert!(refused_to_log(5_000_000, 60, true, &mut logged).is_some());
+    assert!(logged);
+    // a stream that played on with no refusal clears it too
+    assert_eq!(refused_to_log(0, 60, true, &mut logged), None);
+    assert!(!logged);
+}

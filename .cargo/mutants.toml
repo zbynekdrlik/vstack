@@ -19,7 +19,9 @@ exclude_re = [
   # The primary plane's formats and the ADDFB2 view of a dumb buffer (vstack#51): ioctls on a
   # DRM card; the format decision on them is draw::choose_format / format_attempts, tested.
   '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: (replace (primary_plane|<impl [a-z:]*PlanarBuffer for Packed<[^>]*>>::[a-z]+) -> .*|.* in primary_plane)$',
-  '^display/vdisplay/src/audio\.rs:[0-9]+:[0-9]+: .* in (run_output|open_stream)$',
+  # build: the cpal stream and its callback glue (needs an ALSA device); every decision the
+  # callback makes is a tested function (take_device_delay, fill, note_fill: vstack#77).
+  '^display/vdisplay/src/audio\.rs:[0-9]+:[0-9]+: .* in (run_output|open_stream|build)$',
   '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: .* in (run_feed|run_video)$',
   # vstack#67: the service's threads of a screen and a receiver (thread spawn, a panic's exit
   # for a restart). What runs is Screens::apply's decision, tested through a counting Launch;
