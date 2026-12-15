@@ -405,3 +405,47 @@ fn apply_gives_each_screen_to_its_receiver_also_when_moved_away_and_back() {
         "back to the program receiver"
     );
 }
+
+/// vstack#75: off stops every screen and receiver and keeps the config; on brings it back
+/// (launching anew); an off set before the first config starts nothing at all.
+#[test]
+fn off_stops_every_screen_and_receiver_and_on_brings_them_back() {
+    let count = Arc::new(Count::default());
+    let s = Screens::new(count.clone());
+    s.set_power(PowerState::Off);
+    assert_eq!(s.power(), PowerState::Off);
+    let cfg = config(&[
+        (
+            "HDMI-A-1",
+            screen(Some("STRIH-SNV (program)"), VideoBandwidth::Full),
+        ),
+        (
+            "HDMI-A-2",
+            screen(Some("STRIH-SNV (program)"), VideoBandwidth::Full),
+        ),
+    ]);
+    s.apply(&cfg);
+    assert!(s.running().is_empty() && s.receivers().is_empty());
+    assert!(
+        count.screens.lock().unwrap().is_empty(),
+        "nothing ever launched while off"
+    );
+    s.set_power(PowerState::On);
+    assert_eq!(s.running().len(), 2);
+    assert_eq!(s.receivers().len(), 1);
+    let first: Vec<_> = s.running();
+    s.set_power(PowerState::Off);
+    assert!(s.running().is_empty() && s.receivers().is_empty());
+    assert!(
+        first.iter().all(|sc| !sc.running.load(Ordering::Relaxed)),
+        "their threads end"
+    );
+    s.set_power(PowerState::On);
+    assert_eq!(s.running().len(), 2);
+    // the effective config: off darkens every screen, on is the config itself
+    assert_eq!(effective(&cfg, PowerState::On), cfg);
+    assert!(effective(&cfg, PowerState::Off)
+        .screens
+        .values()
+        .all(|c| !c.enabled));
+}

@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
+use vdisplay_config::rig::PowerState;
 
 /// One running screen.
 pub struct Screen {
@@ -190,6 +191,22 @@ pub trait Launch: Send + Sync {
 struct State {
     screens: BTreeMap<String, (ScreenConfig, Arc<Screen>)>,
     feeders: BTreeMap<Feed, Arc<Feeder>>,
+    /// The service's own on/off (vstack#75): off runs no screen and no receiver.
+    power: PowerState,
+    /// The last config applied (`None` before the first): what turning on brings back.
+    last: Option<Config>,
+}
+
+/// What runs under `power`: the config itself, or with every screen dark when off (vstack#75:
+/// off holds no output, no sound device, no receiver).
+pub fn effective(cfg: &Config, power: PowerState) -> Config {
+    let mut out = cfg.clone();
+    if power == PowerState::Off {
+        for s in out.screens.values_mut() {
+            s.enabled = false;
+        }
+    }
+    out
 }
 
 /// The process's screens and receivers.
@@ -211,9 +228,31 @@ impl Screens {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Bring the running screens and receivers to `cfg`.
+    /// Bring the running screens and receivers to `cfg` (all dark while off).
     pub fn apply(&self, cfg: &Config) {
         let mut st = self.lock();
+        st.last = Some(cfg.clone());
+        let run = effective(cfg, st.power);
+        self.reconcile(&mut st, &run);
+    }
+
+    /// Turn the service's function on or off (vstack#75): the last config is brought back, or
+    /// every screen and receiver stops. Before any config was applied it is only remembered.
+    pub fn set_power(&self, power: PowerState) {
+        let mut st = self.lock();
+        st.power = power;
+        if let Some(cfg) = st.last.clone() {
+            let run = effective(&cfg, power);
+            self.reconcile(&mut st, &run);
+        }
+    }
+
+    /// The service's own on/off now.
+    pub fn power(&self) -> PowerState {
+        self.lock().power
+    }
+
+    fn reconcile(&self, st: &mut State, cfg: &Config) {
         let running: BTreeMap<String, ScreenConfig> = st
             .screens
             .iter()

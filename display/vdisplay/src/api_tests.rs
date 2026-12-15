@@ -63,6 +63,10 @@ fn state(dir: &tempfile::TempDir) -> (AppState, watch::Receiver<Config>) {
         usage: Arc::new(crate::usage::UsageStore::open(
             dir.path().join("ui-usage.json"),
         )),
+        machine_path: dir.path().join("machine.json"),
+        state_path: dir.path().join("state.json"),
+        state_error: Arc::default(),
+        on_power: Arc::new(|_| {}),
     };
     (s, rx)
 }
@@ -1219,4 +1223,161 @@ async fn a_put_with_the_retired_null_dante_channel_is_taken_and_not_saved_back()
     let audio = &file["screens"]["auto"]["audio"];
     assert_eq!(audio["gain_db"], 2.0, "{file}");
     assert!(audio.get("dante_channel").is_none(), "{file}");
+}
+
+/// vstack#75 §2: the status declares contract 2 and the machine from mediabox's identity file,
+/// read on each status (mediabox may write it later); none without the file, a warn when it is
+/// refused.
+#[tokio::test]
+async fn the_status_names_the_contract_and_the_machine_from_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    let (_, st) = call(&s, "GET", "/api/status", "").await;
+    assert_eq!(st["contract"], 2);
+    assert_eq!(st["machine"], serde_json::Value::Null);
+    assert_eq!(st["machine_error"], serde_json::Value::Null);
+    assert_eq!(st["switchable"], true);
+    std::fs::write(
+        &s.machine_path,
+        r#"{"name": "mediabox-besiedka-snv", "venue": "snv", "addresses": ["10.77.7.27", "127.0.0.1"]}"#,
+    )
+    .unwrap();
+    let (_, st) = call(&s, "GET", "/api/status", "").await;
+    assert_eq!(
+        st["machine"],
+        serde_json::json!({"name": "mediabox-besiedka-snv", "addresses": ["10.77.7.27"]})
+    );
+    std::fs::write(&s.machine_path, r#"{"addresses": []}"#).unwrap();
+    let (_, st) = call(&s, "GET", "/api/status", "").await;
+    assert_eq!(st["machine"], serde_json::Value::Null);
+    let problems = st["problems"].to_string();
+    assert!(
+        problems.contains("machine identity not read") && problems.contains("missing field"),
+        "{problems}"
+    );
+    // a path that is no file (a directory) is an error, not "none"
+    let (m, e) = read_machine(dir.path());
+    assert!(m.is_none() && e.is_some());
+}
+
+/// vstack#75 §3: `PUT /api/state` turns the service off and on: 202 and the status read back,
+/// saved first (off survives a restart), every screen and receiver stopped while off (no
+/// output, no sound device, no NDI receiver) and brought back on; a dark screen is ok while off.
+#[tokio::test]
+async fn the_state_turns_every_screen_off_and_on_and_is_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let t = told.clone();
+    let s = AppState {
+        on_power: Arc::new(move |p| t.lock().unwrap().push(p)),
+        ..s
+    };
+    let (_, st) = call(&s, "GET", "/api/status", "").await;
+    assert_eq!(st["state"], "on");
+    assert_eq!(s.screens.running().len(), 1);
+    let (code, st) = call(&s, "PUT", "/api/state", r#"{"state": "off"}"#).await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    assert_eq!(st["state"], "off");
+    assert!(s.screens.running().is_empty(), "no screen runs while off");
+    assert!(
+        s.screens.receivers().is_empty(),
+        "no receiver runs while off"
+    );
+    assert_eq!(st["screens"]["auto"]["enabled"], false);
+    assert_eq!(st["health"], "ok", "{st}");
+    assert_eq!(
+        std::fs::read_to_string(&s.state_path).unwrap(),
+        r#"{"state":"off"}"#
+    );
+    assert_eq!(
+        read_state(&s.state_path),
+        (crate::config::rig::PowerState::Off, None)
+    );
+    // a config PUT while off is saved and kept, nothing starts
+    let mut cfg = Config::default();
+    auto(&mut cfg).video.ndi_source = Some("STRIH-SNV (program)".into());
+    let (code, _) = call(&s, "PUT", "/api/config", &cfg.to_json()).await;
+    assert_eq!(code, StatusCode::OK);
+    s.screens.apply(&cfg);
+    assert!(s.screens.running().is_empty());
+    // on: the last config comes back
+    let (code, st) = call(&s, "PUT", "/api/state", r#"{"state":"on"}"#).await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    assert_eq!(st["state"], "on");
+    assert_eq!(s.screens.running().len(), 1);
+    assert_eq!(
+        s.screens.receivers()[0].source.as_deref(),
+        Some("STRIH-SNV (program)")
+    );
+    assert_eq!(st["screens"]["auto"]["enabled"], true);
+    use crate::config::rig::PowerState::{Off, On};
+    assert_eq!(*told.lock().unwrap(), vec![Off, On]);
+}
+
+/// vstack#75 §3: a body other than on/off is 400 and changes nothing; a change while another
+/// runs is 409 (nothing queues); a state that cannot be saved is not applied and is named.
+#[tokio::test]
+async fn a_bad_or_concurrent_or_unsaved_state_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _rx) = state(&dir);
+    for bad in [r#"{"state": "standby"}"#, "", r#"{"state":"off","x":1}"#] {
+        let (code, body) = call(&s, "PUT", "/api/state", bad).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{bad}");
+        assert!(body["error"].as_str().unwrap().starts_with("state: "));
+    }
+    assert!(!s.state_path.exists());
+    let held = s.put_lock.clone().lock_owned().await;
+    let (code, body) = call(&s, "PUT", "/api/state", r#"{"state":"off"}"#).await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert!(body["error"].as_str().unwrap().contains("another change"));
+    drop(held);
+    assert_eq!(s.screens.power(), crate::config::rig::PowerState::On);
+    // a state file that cannot be written: refused, the service stays on, the status says why
+    let s = AppState {
+        state_path: dir.path().join("missing-dir").join("state.json"),
+        ..s
+    };
+    let (code, body) = call(&s, "PUT", "/api/state", r#"{"state":"off"}"#).await;
+    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(body["error"].as_str().unwrap().contains("state not saved"));
+    assert_eq!(s.screens.power(), crate::config::rig::PowerState::On);
+    let (_, st) = call(&s, "GET", "/api/status", "").await;
+    assert!(st["problems"]
+        .to_string()
+        .contains("on/off state: state not saved"));
+}
+
+/// vstack#75: the saved state is read at start: none = on; an unreadable or refused file =
+/// on, with why.
+#[test]
+fn the_saved_state_reads_off_or_on_with_why() {
+    use crate::config::rig::PowerState::{Off, On};
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("state.json");
+    assert_eq!(read_state(&p), (On, None));
+    std::fs::write(&p, r#"{"state":"off"}"#).unwrap();
+    assert_eq!(read_state(&p), (Off, None));
+    std::fs::write(&p, "garbage").unwrap();
+    let (power, e) = read_state(&p);
+    assert_eq!(power, On);
+    assert!(e.unwrap().contains("refused, running on"));
+    let (power, e) = read_state(dir.path());
+    assert_eq!(power, On);
+    assert!(e.unwrap().contains("not read, running on"));
+}
+
+/// vstack#75 §5: each applied on/off is logged with its caller, before and after.
+#[test]
+fn a_state_change_line_names_who_before_and_after() {
+    use crate::config::rig::PowerState::{Off, On};
+    let p = std::path::Path::new("/var/lib/vdisplay/state.json");
+    assert_eq!(
+        state_line("10.77.9.25:6000 \"dcontroller\"", On, Off, p),
+        "api: state changed by 10.77.9.25:6000 \"dcontroller\", saved to /var/lib/vdisplay/state.json: on -> off"
+    );
+    assert_eq!(
+        state_line("x", Off, Off, p),
+        "api: state from x saved to /var/lib/vdisplay/state.json, unchanged: off"
+    );
 }

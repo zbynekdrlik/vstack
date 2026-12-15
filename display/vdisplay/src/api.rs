@@ -57,6 +57,50 @@ pub struct AppState {
     pub cpus: Arc<crate::cpus::Affinity>,
     /// The page's usage log (vstack#66): `POST /api/ui-usage`, `GET /api/ui-usage/summary`.
     pub usage: Arc<crate::usage::UsageStore>,
+    /// mediabox's machine identity file (vstack#75, [`crate::config::rig::MACHINE_FILE`]), read
+    /// on each status: mediabox may write it after the service started.
+    pub machine_path: PathBuf,
+    /// Where the service's own on/off is kept (vstack#75): off survives a restart.
+    pub state_path: PathBuf,
+    /// Why the saved on/off could not be read at start or written by the last `PUT /api/state`.
+    pub state_error: Arc<Mutex<Option<String>>>,
+    /// Told each on/off applied (the process lets its NDI finder go while off).
+    pub on_power: Arc<dyn Fn(crate::config::rig::PowerState) + Send + Sync>,
+}
+
+/// The machine from the identity file at `path` (vstack#75): `None` without one, the error when
+/// it exists but is refused.
+pub fn read_machine(
+    path: &std::path::Path,
+) -> (Option<crate::config::rig::Machine>, Option<String>) {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match crate::config::rig::machine_from_json(&text) {
+            Ok(m) => (Some(m), None),
+            Err(e) => (None, Some(e)),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
+        Err(e) => (None, Some(format!("{}: {e}", path.display()))),
+    }
+}
+
+/// The saved on/off at `path` (vstack#75): on when there is none; on, with the error, when it
+/// cannot be read (the API stays up to set it again).
+pub fn read_state(path: &std::path::Path) -> (crate::config::rig::PowerState, Option<String>) {
+    use crate::config::rig::{state_from_json, PowerState};
+    match std::fs::read_to_string(path) {
+        Ok(text) => match state_from_json(&text) {
+            Ok(p) => (p, None),
+            Err(e) => (
+                PowerState::On,
+                Some(format!("{} refused, running on: {e}", path.display())),
+            ),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (PowerState::On, None),
+        Err(e) => (
+            PowerState::On,
+            Some(format!("{} not read, running on: {e}", path.display())),
+        ),
+    }
 }
 
 /// A run's id: when it started (ms since the epoch) and its pid, both hex.
@@ -88,6 +132,8 @@ pub fn measured_ms(us: &std::sync::atomic::AtomicI64) -> Option<f64> {
 impl AppState {
     pub fn status(&self) -> Status {
         let config = self.config.borrow().clone();
+        let power = self.screens.power();
+        let on = power == crate::config::rig::PowerState::On;
         let running = self.screens.running();
         let mut screens = std::collections::BTreeMap::new();
         for (key, sc) in &config.screens {
@@ -97,8 +143,13 @@ impl AppState {
                 .find(|r| &r.key == key)
                 .map(|r| r.status())
                 .unwrap_or_default();
-            st.enabled = sc.enabled;
-            (st.health, st.problems) = crate::config::judge_screen(&st, sc);
+            // off (vstack#75): every screen is dark, and a dark screen that is fine is ok
+            st.enabled = sc.enabled && on;
+            let runs = crate::config::ScreenConfig {
+                enabled: st.enabled,
+                ..sc.clone()
+            };
+            (st.health, st.problems) = crate::config::judge_screen(&st, &runs);
             screens.insert(key.clone(), st);
         }
         // the process's own figures: every screen's rates carry the same (getrusage)
@@ -115,6 +166,7 @@ impl AppState {
                 .clone()
         });
         let (cpus, cpus_error) = self.cpus.status();
+        let (machine, machine_error) = read_machine(&self.machine_path);
         let mut s = Status {
             app: "vdisplay".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -137,6 +189,16 @@ impl AppState {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .map(|t| t.elapsed().as_secs_f64()),
+            contract: crate::config::rig::CONTRACT,
+            machine,
+            machine_error,
+            state: power,
+            switchable: true,
+            state_error: self
+                .state_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             screens,
             receivers: self.screens.receivers(),
         };
@@ -148,6 +210,7 @@ impl AppState {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/status", get(get_status))
+        .route("/api/state", axum::routing::put(put_state))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/ws", get(ws))
         .route("/api/sources", get(get_sources))
@@ -231,7 +294,7 @@ pub fn sources_from(
 
 /// What `/` says in a build without the page.
 pub const NO_PAGE: &str =
-    "vdisplay: the API is /api/status, /api/config, /api/sources, /api/schema, /api/ws and /api/ui-usage/summary; the page is not in this build";
+    "vdisplay: the API is /api/status, /api/state, /api/config, /api/sources, /api/schema, /api/ws and /api/ui-usage/summary; the page is not in this build";
 
 async fn get_status(State(s): State<AppState>) -> Json<Status> {
     Json(s.status())
@@ -383,6 +446,65 @@ fn who(ext: &axum::http::Extensions, headers: &axum::http::HeaderMap) -> String 
         Some(agent) => format!("{addr} {agent:?}"),
         None => addr,
     }
+}
+
+/// `PUT /api/state` (vstack#75, rig-service contract §3): `{"state": "on"|"off"}` turns the
+/// service's function on or off. Saved first (off survives a restart), then applied, logged
+/// with its caller; 202 + the status read back. 400 for another body, 409 while another change
+/// (this or a config PUT) runs: nothing queues.
+async fn put_state(
+    State(s): State<AppState>,
+    ext: axum::http::Extensions,
+    headers: axum::http::HeaderMap,
+    body: String,
+) -> Response {
+    use crate::config::rig::{state_from_json, state_json};
+    let want = match state_from_json(&body) {
+        Ok(p) => p,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+    };
+    let Ok(_one_at_a_time) = s.put_lock.try_lock() else {
+        return error(
+            StatusCode::CONFLICT,
+            "another change is running; try again".into(),
+        );
+    };
+    if let Err(e) = write_atomic(&s.state_path, state_json(want).as_bytes()).await {
+        let msg = format!("state not saved to {}: {e}", s.state_path.display());
+        *s.state_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
+        return error(StatusCode::INTERNAL_SERVER_ERROR, msg);
+    }
+    *s.state_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let before = s.screens.power();
+    s.screens.set_power(want);
+    (s.on_power)(want);
+    tracing::info!(
+        "{}",
+        state_line(&who(&ext, &headers), before, want, &s.state_path)
+    );
+    (StatusCode::ACCEPTED, Json(s.status())).into_response()
+}
+
+/// The log line of an applied on/off: who, before and after.
+pub fn state_line(
+    who: &str,
+    before: crate::config::rig::PowerState,
+    after: crate::config::rig::PowerState,
+    path: &std::path::Path,
+) -> String {
+    if before == after {
+        return format!(
+            "api: state from {who} saved to {}, unchanged: {}",
+            path.display(),
+            after.name()
+        );
+    }
+    format!(
+        "api: state changed by {who}, saved to {}: {} -> {}",
+        path.display(),
+        before.name(),
+        after.name()
+    )
 }
 
 /// The most of a client's User-Agent a change line keeps (chars).

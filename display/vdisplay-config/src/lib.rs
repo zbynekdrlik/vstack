@@ -6,6 +6,7 @@
 pub mod cpus;
 pub mod form;
 pub mod health;
+pub mod rig;
 pub mod schema;
 pub mod usage;
 
@@ -627,6 +628,24 @@ pub struct Status {
     /// a wait for a blocking thread included), `None` when none runs: a large value is a wedged
     /// device call holding every later listing off.
     pub listing_busy_s: Option<f64>,
+    /// The rig-service contract version (vstack#75, dcontroller's rig-service-contract.md).
+    #[serde(default)]
+    pub contract: u32,
+    /// The machine the service runs on, from mediabox's identity file (§2); `None` without one.
+    #[serde(default)]
+    pub machine: Option<rig::Machine>,
+    /// Why the identity file could not be read (it exists but is refused); `None` = read or none.
+    #[serde(default)]
+    pub machine_error: Option<String>,
+    /// The service's own on/off (§3): off holds no output, sound device or receiver.
+    #[serde(default)]
+    pub state: rig::PowerState,
+    /// It takes `PUT /api/state` (§3).
+    #[serde(default)]
+    pub switchable: bool,
+    /// Why the saved on/off could not be read or written; `None` = fine.
+    #[serde(default)]
+    pub state_error: Option<String>,
     /// Each screen of the config, by its key.
     #[serde(default)]
     pub screens: std::collections::BTreeMap<String, ScreenStatus>,

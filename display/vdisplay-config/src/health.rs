@@ -117,6 +117,15 @@ pub fn judge(s: &Status) -> (Health, Vec<String>) {
             format!("CPU cores from the config not applied: {e}"),
         ));
     }
+    if let Some(e) = &s.machine_error {
+        out.push((
+            Health::Warn,
+            format!("machine identity not read, dcontroller cannot place this service: {e}"),
+        ));
+    }
+    if let Some(e) = &s.state_error {
+        out.push((Health::Warn, format!("on/off state: {e}")));
+    }
     if let Some(busy) = s.listing_busy_s.filter(|b| *b >= LISTING_WAIT_S as f64) {
         out.push((
             Health::Warn,
@@ -274,6 +283,12 @@ mod tests {
             cpus: None,
             cpus_error: None,
             listing_busy_s: None,
+            contract: 2,
+            machine: None,
+            machine_error: None,
+            state: crate::rig::PowerState::On,
+            switchable: true,
+            state_error: None,
             screens: [("HDMI-A-1".to_string(), good())].into(),
             receivers: vec![],
         };
@@ -529,6 +544,12 @@ mod tests {
                 cpus: None,
                 cpus_error: None,
                 listing_busy_s: None,
+                contract: 2,
+                machine: None,
+                machine_error: None,
+                state: crate::rig::PowerState::On,
+                switchable: true,
+                state_error: None,
                 screens: Default::default(),
                 receivers: vec![],
             }
@@ -642,5 +663,27 @@ mod tests {
         assert_eq!(w.secs, 5.0);
         // a lost connection (None) is a change too
         assert_eq!(ring.push(13.0, totals(250, 0), 0, None), None);
+    }
+
+    /// vstack#75: a refused machine file or an unreadable/unsaved on/off warns; off itself is
+    /// not a problem.
+    #[test]
+    fn a_machine_or_state_error_warns_and_off_alone_is_ok() {
+        let (h, p) = process(|s| s.machine_error = Some("no name".into()));
+        assert_eq!(h, Health::Warn);
+        assert_eq!(
+            p,
+            vec!["machine identity not read, dcontroller cannot place this service: no name"]
+        );
+        let (h, p) = process(|s| s.state_error = Some("state not saved".into()));
+        assert_eq!(
+            (h, p),
+            (
+                Health::Warn,
+                vec!["on/off state: state not saved".to_string()]
+            )
+        );
+        let (h, p) = process(|s| s.state = crate::rig::PowerState::Off);
+        assert_eq!((h, p), (Health::Ok, vec![]));
     }
 }

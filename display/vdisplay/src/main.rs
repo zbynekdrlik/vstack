@@ -25,10 +25,30 @@ struct Args {
     /// The page's usage log (vstack#66). Missing = an empty log, created on the first batch.
     #[arg(long, default_value = vdisplay::usage::DEFAULT_PATH)]
     usage: PathBuf,
+    /// The service's own on/off (vstack#75). Missing = on.
+    #[arg(long, default_value = "/var/lib/vdisplay/state.json")]
+    state: PathBuf,
+    /// mediabox's machine identity (vstack#75). Missing = no `machine` in the status.
+    #[arg(long, default_value = vdisplay::config::rig::MACHINE_FILE)]
+    machine: PathBuf,
 }
 
-/// One NDI finder for the process's life (av-ndi's NdiFinder), made on the first listing.
+/// One NDI finder for the process's life (av-ndi's NdiFinder), made on the first listing; let go
+/// while the service is off (vstack#75: off sends nothing to the rig).
 static FINDER: std::sync::Mutex<Option<av_ndi::ndi::NdiFinder>> = std::sync::Mutex::new(None);
+
+/// The service is off (vstack#75): a listing makes no NDI finder.
+static OFF: AtomicBool = AtomicBool::new(false);
+
+/// An on/off applied: while off, the finder goes and no listing makes another.
+fn on_power(power: vdisplay::config::rig::PowerState) {
+    let off = power == vdisplay::config::rig::PowerState::Off;
+    OFF.store(off, Ordering::Relaxed);
+    if off {
+        let gone = FINDER.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(gone);
+    }
+}
 
 /// What the box can show and play from: the NDI sources it sees, its ALSA devices, its DRM cards.
 fn list_sources() -> vdisplay::config::Sources {
@@ -42,6 +62,9 @@ fn list_sources() -> vdisplay::config::Sources {
 /// The NDI sources the process's finder sees. The lock is held over a new finder's first wait
 /// (1.5 s): a listing that comes meanwhile waits for it, once in the process's life.
 fn list_ndi() -> Result<Vec<vdisplay::config::NdiSource>, String> {
+    if OFF.load(Ordering::Relaxed) {
+        return Err("ndi: the service is off, no NDI listing".into());
+    }
     let mut finder = FINDER.lock().unwrap_or_else(|e| e.into_inner());
     let wait = vdisplay::api::ndi_wait_ms(finder.is_none());
     if finder.is_none() {
@@ -114,6 +137,18 @@ async fn main() -> Result<()> {
     // every screen of the config, each on its own HDMI output; one receiver per source
     // (vstack#67), brought to each config the API applies
     let screens = Screens::new(Arc::new(Threads));
+    // off survives a restart (vstack#75): the saved on/off before any screen starts
+    let (power, state_error) = vdisplay::api::read_state(&args.state);
+    if let Some(e) = &state_error {
+        tracing::error!("{e}");
+    }
+    tracing::info!(
+        "vdisplay: state {} ({})",
+        power.name(),
+        args.state.display()
+    );
+    on_power(power);
+    screens.set_power(power);
     screens.apply(&config);
     tokio::spawn(screens.clone().follow(rx));
     let state = AppState {
@@ -131,6 +166,10 @@ async fn main() -> Result<()> {
         listing_since: Arc::default(),
         cpus,
         usage: Arc::new(vdisplay::usage::UsageStore::open(args.usage)),
+        machine_path: args.machine,
+        state_path: args.state,
+        state_error: Arc::new(Mutex::new(state_error)),
+        on_power: Arc::new(on_power),
     };
     let running = state.running.clone();
     // systemd stops a unit with SIGTERM; a terminal with SIGINT.
