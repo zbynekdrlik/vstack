@@ -57,8 +57,7 @@ pub struct AudioPath {
     cfg: AudioSettings,
     processor: Option<(u32, Processor)>,
     last_reduction: Instant,
-    /// The side the sound lay on (+1 late, -1 early) on the last frames needing a move, and how
-    /// many in a row.
+    /// The side of the move the last frames needed ([`Move::side`]), and how many in a row.
     streak: Option<(i64, u32)>,
 }
 
@@ -143,10 +142,8 @@ impl AudioPath {
             path_us,
             hold_us,
         );
-        // the side of the move (- = sound earlier against the picture, + = later): a streak
-        // counts only frames needing a move the same way
-        let side =
-            (m.pad.as_micros() as i64 - m.drop.as_micros() as i64 - (m.hold_us - hold_us)).signum();
+        // a streak counts only frames needing a move to the same side
+        let side = m.side(hold_us);
         self.streak = if m.is_keep(hold_us) {
             None
         } else {
@@ -215,6 +212,21 @@ pub struct Move {
 }
 
 impl Move {
+    /// The side of the move against the current hold `hold_us` (-1 = the sound earlier against
+    /// the picture, +1 = later): the sound's own move when it moves (a drop -1, a pad +1), else
+    /// the picture's wait (a longer one -1, a shorter one +1). Never the net effect on the A/V
+    /// offset (vstack#73): a `lowest_latency` trim drops the excess and cuts the wait by as
+    /// much, that net is ~0 and its sign flipped on µs rounding, so the trim never confirmed.
+    pub fn side(&self, hold_us: i64) -> i64 {
+        if !self.drop.is_zero() {
+            -1
+        } else if !self.pad.is_zero() {
+            1
+        } else {
+            -(self.hold_us - hold_us).signum()
+        }
+    }
+
     /// Nothing to do against the current hold `hold_us`.
     pub fn is_keep(&self, hold_us: i64) -> bool {
         self.drop.is_zero() && self.pad.is_zero() && self.hold_us == hold_us

@@ -1947,3 +1947,26 @@ fn after_an_arrival_gap_the_lowest_latency_trims_back_to_the_floor() {
         "queued {after} µs at 30 s, {before} µs before the gap"
     );
 }
+
+/// vstack#73: a move's side is the sound's own move when it moves, else the picture's wait's;
+/// a trim (a drop with the wait cut by as much) is -1 however the sizes round.
+#[test]
+fn a_moves_side_is_the_sounds_move_else_the_waits() {
+    let mv = |drop_us: u64, pad_us: u64, hold_us: i64| Move {
+        drop: Duration::from_micros(drop_us),
+        pad: Duration::from_micros(pad_us),
+        hold_us,
+    };
+    assert_eq!(mv(30_000, 0, 70_000).side(100_000), -1, "a trim");
+    assert_eq!(
+        mv(30_000, 0, 130_000).side(100_000),
+        -1,
+        "a drop, a longer wait"
+    );
+    assert_eq!(mv(1, 0, 100_000).side(100_000), -1, "a drop alone");
+    assert_eq!(mv(0, 20_000, 100_000).side(100_000), 1, "a pad");
+    assert_eq!(mv(0, 1, 50_000).side(100_000), 1, "a pad, a shorter wait");
+    assert_eq!(mv(0, 0, 130_000).side(100_000), -1, "a longer wait");
+    assert_eq!(mv(0, 0, 70_000).side(100_000), 1, "a shorter wait");
+    assert_eq!(mv(0, 0, 100_000).side(100_000), 0, "nothing");
+}
