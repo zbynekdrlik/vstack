@@ -1960,7 +1960,7 @@ fn a_reconnect_to_the_same_source_keeps_its_last_picture() {
     s.arrivals.put(bgrx(1), Instant::now(), &s.counters);
     let shown = s.shared.take(Duration::from_secs(5), &s.counters);
     assert!(shown.is_some());
-    leave_reconnecting(7, &s);
+    leave_reconnecting(7, &s, "STRIH-SNV (2ME PGM)");
     assert_eq!(s.arrivals.epoch(), 0, "no cut");
     assert!(
         s.shared
@@ -1973,7 +1973,7 @@ fn a_reconnect_to_the_same_source_keeps_its_last_picture() {
     join(7, &s, "STRIH-SNV (2ME PGM)", opts, VideoBandwidth::Full);
     // given to receiver 8 while 7 reconnects: 7's picture goes
     assign(&s, 8);
-    leave_reconnecting(7, &s);
+    leave_reconnecting(7, &s, "STRIH-SNV (2ME PGM)");
     assert_eq!(s.arrivals.epoch(), 1);
     let (black, _, _) = s
         .shared
@@ -2090,4 +2090,31 @@ fn only_a_drawn_picture_moves_the_wait() {
     shared.offer(Drawn::new(1, 100, &pool), t2, &c);
     let (_, _, due) = shared.take(Duration::ZERO, &c).expect("picture");
     assert_eq!(due, t2 + Duration::from_micros(HOLD_STEP_US as u64));
+}
+
+/// vstack#79 review 2: a picture kept over a reconnect is cut when the next join is of another
+/// source (the fleet default resolved elsewhere) or by another receiver (the supervisor moved
+/// the screen while the old receiver reconnected); the same receiver and source keep it.
+#[test]
+fn a_kept_picture_is_cut_by_another_source_or_receiver() {
+    let opts = recv_options(&VideoSettings::default(), false);
+    let full = VideoBandwidth::Full;
+    let s = sink("HDMI-A-1");
+    assign(&s, 7);
+    join(7, &s, "STRIH-SNV (2ME PGM)", opts, full);
+    leave_reconnecting(7, &s, "STRIH-SNV (2ME PGM)");
+    join(7, &s, "STRIH-SNV (2ME PGM)", opts, full);
+    assert_eq!(s.arrivals.epoch(), 0, "the same source: kept");
+    leave_reconnecting(7, &s, "STRIH-SNV (2ME PGM)");
+    join(7, &s, "STRIH-SNV (interkom)", opts, full);
+    assert_eq!(s.arrivals.epoch(), 1, "another source: cut");
+    leave_reconnecting(7, &s, "STRIH-SNV (interkom)");
+    assign(&s, 8);
+    join(8, &s, "STRIH-SNV (interkom)", opts, full);
+    assert_eq!(s.arrivals.epoch(), 2, "another receiver: cut");
+    // what a join cut is forgotten: a later plain leave and join cut once each
+    leave(8, &s);
+    assert_eq!(s.arrivals.epoch(), 3);
+    join(8, &s, "STRIH-SNV (interkom)", opts, full);
+    assert_eq!(s.arrivals.epoch(), 3, "nothing kept, nothing to cut");
 }

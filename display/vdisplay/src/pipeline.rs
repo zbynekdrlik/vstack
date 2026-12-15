@@ -733,6 +733,19 @@ struct OwnerState {
     /// state for the screen (its sound path) is stale when this moved past what it saw, whichever
     /// step (picture or sound) took the screen up.
     taken: u64,
+    /// The receiver that left the screen to reconnect and kept its last picture on it (0 =
+    /// none), and its source's name (hashed, [`source_key`]): a join by another receiver or of
+    /// another source cuts that picture (vstack#79 review 2).
+    kept_by: u64,
+    kept_source: u64,
+}
+
+/// A source name as [`OwnerState::kept_source`] holds it.
+fn source_key(source: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    source.hash(&mut h);
+    h.finish()
 }
 
 impl Owner {
@@ -826,11 +839,17 @@ fn feeding<F, R>(
     }
     if owner.shown != id {
         owner.taken += 1;
+        let kept = owner.kept_by;
         if owner.shown != 0 {
             // the receiver it left had not left it yet: its pictures and measurements go, and
             // its last picture with them (vstack#79)
             reset(sink, true);
+        } else if kept != 0 && (kept != id || owner.kept_source != source_key(show.source)) {
+            // a picture kept over a reconnect, but another receiver or another source (the
+            // fleet default resolved elsewhere) takes the screen: not its picture (vstack#79)
+            sink.arrivals.cut();
         }
+        owner.kept_by = 0;
         owner.shown = id;
         sink.counters
             .set_receive(Some((show.options.color.name(), show.bandwidth)));
@@ -863,23 +882,34 @@ pub fn join<F>(
 /// black until a next source's frame (vstack#79). A screen another receiver shows meanwhile is
 /// left alone; the assignment is the supervisor's and stays.
 pub fn leave<F>(id: u64, sink: &Sink<F>) {
-    gone(id, sink, false);
+    gone(id, sink, None);
 }
 
-/// [`leave`] for a reconnect to the same source (a silent gap, a failed capture, a new format):
-/// its last picture stays on screen meanwhile, no black flicker. A screen given to another
-/// receiver meanwhile still turns black.
-pub fn leave_reconnecting<F>(id: u64, sink: &Sink<F>) {
-    gone(id, sink, true);
+/// [`leave`] for a reconnect to `source` (a silent gap, a failed capture, a new format): its
+/// last picture stays on screen meanwhile, no black flicker. A screen given to another receiver
+/// meanwhile still turns black, and so does one the next join gives to another receiver or
+/// source ([`OwnerState::kept_by`]).
+pub fn leave_reconnecting<F>(id: u64, sink: &Sink<F>, source: &str) {
+    gone(id, sink, Some(source));
 }
 
-fn gone<F>(id: u64, sink: &Sink<F>, reconnecting: bool) {
+fn gone<F>(id: u64, sink: &Sink<F>, reconnecting: Option<&str>) {
     let mut owner = sink.owner.lock();
     if owner.shown != id {
         return;
     }
     owner.shown = 0;
-    reset(sink, !reconnecting || owner.assigned != id);
+    match reconnecting {
+        Some(source) if owner.assigned == id => {
+            owner.kept_by = id;
+            owner.kept_source = source_key(source);
+            reset(sink, false);
+        }
+        _ => {
+            owner.kept_by = 0;
+            reset(sink, true);
+        }
+    }
 }
 
 /// Nothing of the source the screen showed stays (the owner lock is held); `black`: nor its last
@@ -1190,7 +1220,7 @@ pub fn run_feed(
         let reconnecting = running.load(Ordering::Relaxed);
         for f in &fed {
             if reconnecting {
-                leave_reconnecting(id, &f.sink);
+                leave_reconnecting(id, &f.sink, &name);
             } else {
                 leave(id, &f.sink);
             }
