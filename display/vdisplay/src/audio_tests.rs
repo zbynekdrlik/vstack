@@ -154,7 +154,7 @@ fn the_audio_delay_is_the_queue_plus_the_device() {
     let q = queue(2);
     q.push(&[0.0; 960], 2, 48_000, &c);
     q.device_delay_us.store(25_000, Ordering::Relaxed);
-    assert_eq!(audio_delay_us(&q), 35_000);
+    assert_eq!(audio_delay_us(&q, std::time::Instant::now()), 35_000);
 }
 
 #[test]
@@ -454,7 +454,7 @@ fn the_underrun_line_names_the_gap_the_floor_and_the_device() {
     };
     assert_eq!(
         underrun_line(u, Duration::from_millis(63), Duration::from_micros(61_500)),
-        "audio: 2 underrun(s): no sound pushed for 87 ms (queue floor 63 ms, device delay 61 ms)"
+        "audio: 2 underrun(s): the device took 87 ms since the last push (queue floor 63 ms, device delay 61 ms)"
     );
 }
 
@@ -619,4 +619,154 @@ fn a_refused_delay_is_logged_once_until_a_stream_plays_on() {
     // a stream that played on with no refusal clears it too
     assert_eq!(refused_to_log(0, 60, true, &mut logged), None);
     assert!(!logged);
+}
+
+/// The cam1 box test of 16.12.2026 replayed (vstack#51): 1024-sample NDI audio frames, each up
+/// to `late_ms` late, against a device that takes a whole `latency_ms` per callback. Returns the
+/// underruns after the first `settle_ms` and the silent callbacks before the first sound.
+fn replay(latency_ms: u64, late_ms: u64, settle_ms: u64) -> (u64, u64) {
+    let c = Counters::default();
+    let q = queue(2);
+    let t0 = std::time::Instant::now();
+    let frame = vec![0.5f32; 2_048];
+    let mut out = vec![0f32; buffer_frames(48_000, latency_ms as u32) as usize * 2];
+    let (mut pushed, mut next_callback_us) = (0u64, 0u64);
+    let (mut settled, mut silent, mut heard) = (0, 0, false);
+    // a fixed spread of lateness (LCG), never reordering frames
+    let (mut seed, mut arrival_us) = (7u64, 0u64);
+    for us in (0..120_000_000u64).step_by(250) {
+        if us >= arrival_us {
+            q.push(&frame, 2, 48_000, &c);
+            pushed += 1;
+            seed = (seed * 1_103_515_245 + 12_345) % (1 << 31);
+            let late = (seed >> 8) % (late_ms * 1_000 + 1);
+            arrival_us = (pushed * 1_024 * 1_000_000 / 48_000 + late).max(us);
+        }
+        if us >= next_callback_us {
+            next_callback_us += latency_ms * 1_000;
+            q.play(&mut out, t0 + Duration::from_micros(us), &c);
+            heard |= out[0] != 0.0;
+            silent += u64::from(!heard);
+        }
+        if us == settle_ms * 1_000 {
+            settled = c.audio_underruns.load(Ordering::Relaxed);
+        }
+    }
+    (c.audio_underruns.load(Ordering::Relaxed) - settled, silent)
+}
+
+#[test]
+fn jittered_frames_never_underrun_at_any_latency() {
+    for latency_ms in [20, 30, 40, 50, 60] {
+        let (underruns, silent) = replay(latency_ms, 18, 0);
+        assert_eq!(underruns, 0, "latency_ms {latency_ms}");
+        assert!(
+            silent * latency_ms <= 200,
+            "latency_ms {latency_ms}: the sound starts within 200 ms, not {silent} callbacks"
+        );
+    }
+}
+
+#[test]
+fn the_sound_starts_only_with_a_callback_a_frame_and_the_margin_queued() {
+    let c = Counters::default();
+    let q = queue(2);
+    let t = std::time::Instant::now();
+    let ten_ms = vec![0.5f32; 960];
+    let mut out = vec![9f32; 1_920]; // a 20 ms callback
+                                     // 20 ms callback + 10 ms frame + 20 ms margin = 50 ms
+    for _ in 0..4 {
+        q.push(&ten_ms, 2, 48_000, &c);
+    }
+    q.play(&mut out, t, &c);
+    assert!(out.iter().all(|s| *s == 0.0), "silence at 40 ms");
+    assert_eq!(q.queued(), Duration::from_millis(40), "nothing taken");
+    q.push(&ten_ms, 2, 48_000, &c);
+    q.play(&mut out, t, &c);
+    assert!(out.iter().all(|s| *s == 0.5), "plays at 50 ms");
+    assert_eq!(q.queued(), Duration::from_millis(30));
+    assert_eq!(c.audio_underruns.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn after_an_underrun_the_queue_fills_again_before_it_plays() {
+    let c = Counters::default();
+    let q = queue(2);
+    let t = std::time::Instant::now();
+    let ten_ms = vec![0.5f32; 960];
+    let mut out = vec![0f32; 1_920];
+    for _ in 0..5 {
+        q.push(&ten_ms, 2, 48_000, &c);
+    }
+    for _ in 0..3 {
+        q.play(&mut out, t, &c); // 20 + 20 + the last 10 ms: short
+    }
+    assert_eq!(c.audio_underruns.load(Ordering::Relaxed), 1);
+    assert_eq!(out[959], 0.5, "what was left still plays");
+    assert_eq!(out[960], 0.0);
+    // filling again: silent, and no further underrun counted
+    q.push(&ten_ms, 2, 48_000, &c);
+    q.push(&ten_ms, 2, 48_000, &c);
+    for _ in 0..3 {
+        q.play(&mut out, t, &c);
+        assert!(out.iter().all(|s| *s == 0.0));
+    }
+    assert_eq!(q.queued(), Duration::from_millis(20));
+    assert_eq!(c.audio_underruns.load(Ordering::Relaxed), 1);
+    // the 60 ms gap just seen + the margin: plays again at 80 ms
+    for _ in 0..5 {
+        q.push(&ten_ms, 2, 48_000, &c);
+    }
+    q.play(&mut out, t, &c);
+    assert!(out.iter().all(|s| *s == 0.0), "70 ms is not enough");
+    q.push(&ten_ms, 2, 48_000, &c);
+    q.play(&mut out, t, &c);
+    assert!(out.iter().all(|s| *s == 0.5));
+}
+
+#[test]
+fn a_long_outage_never_holds_the_start_back() {
+    // 5 s without a push: the gap counts at most START_GAP_MAX towards the start
+    let c = Counters::default();
+    let q = queue(2);
+    let t = std::time::Instant::now();
+    let ten_ms = vec![0.5f32; 960];
+    let mut out = vec![0f32; 1_920];
+    for _ in 0..5 {
+        q.push(&ten_ms, 2, 48_000, &c);
+    }
+    for _ in 0..250 {
+        q.play(&mut out, t, &c);
+    }
+    let mut frames = 0;
+    out.fill(0.0);
+    while out[0] == 0.0 {
+        assert!(frames < 100, "never plays again");
+        q.push(&ten_ms, 2, 48_000, &c);
+        frames += 1;
+        q.play(&mut out, t, &c);
+    }
+    assert_eq!(frames, 22, "200 ms + the 20 ms margin");
+}
+
+#[test]
+fn the_audio_delay_counts_the_callback_written_and_falls_as_it_plays() {
+    let c = Counters::default();
+    let q = queue(2);
+    let t = std::time::Instant::now();
+    for _ in 0..10 {
+        q.push(&[0.5; 960], 2, 48_000, &c);
+    }
+    let mut out = vec![0f32; 1_920];
+    q.device_delay_us.store(20_000, Ordering::Relaxed);
+    q.play(&mut out, t, &c);
+    // 80 ms queued + 20 ms in the device before the callback + its own 20 ms
+    assert_eq!(audio_delay_us(&q, t), 120_000);
+    assert_eq!(audio_delay_us(&q, t + Duration::from_millis(15)), 105_000);
+    // a push at the moment the next callback is due reads the same total less the time played
+    assert_eq!(
+        audio_delay_us(&q, t + Duration::from_secs(1)),
+        80_000,
+        "never below the queue itself"
+    );
 }

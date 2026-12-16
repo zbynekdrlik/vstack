@@ -379,6 +379,17 @@ impl Queue {
         short
     }
 
+    /// One device callback at `now`: fill `out` and count an underrun.
+    pub fn play<T: SizedSample + FromSample<f32>>(
+        &self,
+        out: &mut [T],
+        _now: std::time::Instant,
+        counters: &Counters,
+    ) {
+        let short = self.fill(out);
+        self.note_fill(short, counters);
+    }
+
     /// After a device callback: a short fill is an underrun once the device has played (a full
     /// one marked it playing in `fill`).
     pub fn note_fill(&self, short: bool, counters: &Counters) {
@@ -635,8 +646,7 @@ fn build<T: SizedSample + FromSample<f32>>(
                 q.raise_priority_once();
                 let ts = info.timestamp();
                 take_device_delay(&q, ts.playback.duration_since(ts.callback), latency_ms, &f);
-                let short = q.fill(out);
-                q.note_fill(short, &c);
+                q.play(out, std::time::Instant::now(), &c);
             },
             move |e: cpal::Error| {
                 tracing::warn!("audio: stream error: {e}");
@@ -735,7 +745,7 @@ pub fn list_pcms() -> (Vec<String>, Vec<String>) {
 }
 
 /// When the sound plays relative to the picture now (µs, + = late).
-pub fn audio_delay_us(queue: &Queue) -> i64 {
+pub fn audio_delay_us(queue: &Queue, _now: std::time::Instant) -> i64 {
     queue.queued().as_micros() as i64 + queue.device_delay_us.load(Ordering::Relaxed)
 }
 
