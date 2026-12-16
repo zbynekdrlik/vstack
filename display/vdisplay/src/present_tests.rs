@@ -432,6 +432,7 @@ fn while_the_picture_waits_the_sdk_frame_goes_back_once_drawn() {
         .draw(&out, &pool, f, Duration::from_millis(100), &c)
         .expect("drawn");
     assert!(back.load(Ordering::Relaxed), "the SDK frame is back");
+    assert_eq!(c.ndi_frame().as_deref(), Some("1920x1080"));
     assert_eq!(d.idx, 1);
     assert_eq!(d.bytes, out.buffer_bytes());
     // paced: drawn in its strips, into the buffer the pool gave
@@ -523,6 +524,8 @@ fn an_undrawable_frame_is_counted_and_said_once_per_fourcc() {
         assert!(back.load(Ordering::Relaxed));
     }
     assert_eq!(c.video_unreadable.load(Ordering::Relaxed), 2);
+    // vstack#51: the source's frame size is noted even for a frame that cannot be drawn
+    assert_eq!(c.ndi_frame().as_deref(), Some("1920x1080"));
     assert_eq!(drawer.warned_fourcc, Some(FOURCC_UYVY));
     assert!(out.strips.borrow().is_empty());
     // no buffer was taken for it

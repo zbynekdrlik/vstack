@@ -114,6 +114,9 @@ pub struct Counters {
     pub receive: std::sync::Mutex<Option<(&'static str, VideoBandwidth)>>,
     /// The open HDMI output's buffer format (`None` while no output is open, vstack#51).
     pub output_format: std::sync::Mutex<Option<&'static str>>,
+    /// The size of the last NDI frame given to the drawer, `width << 32 | height` (0 = none since
+    /// the source connected, vstack#51): a size other than the output's is a scaled draw.
+    pub ndi_frame: AtomicU64,
     /// The open output as the log names it, `card connector WxH@Hz` (`None` while none is
     /// open, vstack#67).
     pub output: std::sync::Mutex<Option<String>>,
@@ -152,6 +155,21 @@ impl Counters {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Note the size of a frame the source sent (each frame: one relaxed store); `None` = none
+    /// since the source connected.
+    pub fn set_ndi_frame(&self, size: Option<(usize, usize)>) {
+        let packed = size.map_or(0, |(w, h)| ((w as u64) << 32) + h as u64);
+        self.ndi_frame.store(packed, Ordering::Relaxed);
+    }
+
+    /// The last frame's size as the status shows it, `WxH`; `None` while none arrived.
+    pub fn ndi_frame(&self) -> Option<String> {
+        match self.ndi_frame.load(Ordering::Relaxed) {
+            0 => None,
+            p => Some(format!("{}x{}", p >> 32, p & 0xffff_ffff)),
+        }
     }
 
     pub fn output_format(&self) -> Option<&'static str> {
@@ -338,6 +356,14 @@ mod tests {
         );
         c.set_output(None);
         assert_eq!(c.output(), None);
+        // vstack#51: the source's frame size, which tells a scaled draw
+        assert_eq!(c.ndi_frame(), None);
+        c.set_ndi_frame(Some((1280, 720)));
+        assert_eq!(c.ndi_frame().as_deref(), Some("1280x720"));
+        c.set_ndi_frame(Some((3840, 2160)));
+        assert_eq!(c.ndi_frame().as_deref(), Some("3840x2160"));
+        c.set_ndi_frame(None);
+        assert_eq!(c.ndi_frame(), None);
     }
 
     #[test]

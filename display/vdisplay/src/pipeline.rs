@@ -877,6 +877,7 @@ fn reset<F>(sink: &Sink<F>) {
     let c = &sink.counters;
     c.set_source(None);
     c.set_receive(None);
+    c.set_ndi_frame(None);
     // the old source's frames go with it (an SDK buffer holds its receiver open)
     sink.arrivals.clear();
     sink.shared.clear();

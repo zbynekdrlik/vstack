@@ -363,6 +363,9 @@ impl Drawer {
     ) -> Option<Drawn> {
         let format = out.format();
         let fourcc = frame.fourcc();
+        // the source's frame size, for the status: one other than the output's is a scaled draw
+        let pic = frame.picture();
+        counters.set_ndi_frame(Some((pic.width, pic.height)));
         if !drawable(fourcc, format) {
             // UYVY on an XRGB8888 output (the input reconnects for BGRX), or a FourCC the
             // receiver never asks for.

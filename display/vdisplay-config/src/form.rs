@@ -251,16 +251,18 @@ pub fn saved(status: u16, body: &str) -> Saved {
     }
 }
 
-/// What the picture travels as (vstack#51): the receiver's pixel format and stream, and the
-/// output's buffer format; each part only while it is known, empty when neither is.
+/// What the picture travels as (vstack#51): the receiver's pixel format and stream, the
+/// source's frame size (one other than the output's is drawn scaled), and the output's buffer
+/// format; each part only while it is known, empty when none is.
 pub fn formats(s: &crate::ScreenStatus) -> String {
     let ndi = s
         .ndi_color
         .as_deref()
         .zip(s.ndi_bandwidth)
         .map(|(c, b)| format!("NDI {c}, {} stream", b.name()));
+    let frame = s.ndi_frame.as_deref().map(|f| format!("frame {f}"));
     let out = s.output_format.as_deref().map(|f| format!("output {f}"));
-    [ndi, out]
+    [ndi, frame, out]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
@@ -501,6 +503,15 @@ mod tests {
         assert_eq!(formats(&s), "NDI UYVY_BGRA, preview stream · output UYVY");
         s.output_format = None;
         assert_eq!(formats(&s), "NDI UYVY_BGRA, preview stream");
+        // the source's frame size, between the two (it tells a scaled draw)
+        s.ndi_frame = Some("1280x720".into());
+        s.output_format = Some("UYVY".into());
+        assert_eq!(
+            formats(&s),
+            "NDI UYVY_BGRA, preview stream · frame 1280x720 · output UYVY"
+        );
+        s.ndi_color = None;
+        assert_eq!(formats(&s), "frame 1280x720 · output UYVY");
     }
 
     #[test]

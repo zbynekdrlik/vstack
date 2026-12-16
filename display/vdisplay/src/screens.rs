@@ -76,6 +76,7 @@ impl Screen {
             ndi_connected: source.is_some(),
             ndi_source_name: source,
             ndi_color: receive.map(|r| r.0.to_string()),
+            ndi_frame: c.ndi_frame(),
             ndi_bandwidth: receive.map(|r| r.1),
             output_format: c.output_format().map(str::to_string),
             totals: c.totals(),
