@@ -23,8 +23,8 @@ pub const ALIGN_TOLERANCE_US: i64 = 20_000;
 /// What a drop leaves in the queue above the largest source frame and the largest device
 /// callback: room for a frame that arrives late (NDI audio comes in bursts of a frame or two).
 pub const FLOOR_MARGIN: Duration = Duration::from_millis(20);
-/// The longest gap between two pushes the queue fills up for before it plays: a source's outage
-/// must not delay the sound by its own length afterwards.
+/// The longest gap between two pushes the queue fills up for before it plays. A longer one is an
+/// outage or a pause: it never raises the start, and sound waiting that long for more plays out.
 pub const START_GAP_MAX: Duration = Duration::from_millis(200);
 /// How often a missing device or a failed stream is retried.
 pub const RETRY: Duration = Duration::from_secs(2);
@@ -93,6 +93,8 @@ pub struct Queue {
     since_push: AtomicUsize,
     /// The last source frame queued (samples, all channels).
     last_frame: AtomicUsize,
+    /// What the open stream takes per callback (samples, all channels), kept through a `clear`.
+    device_chunk: AtomicUsize,
     /// The largest device callback since the queue was cleared (samples, all channels).
     largest_chunk: AtomicUsize,
     /// Underruns since the output thread last took them (vstack#73: one log line each).
@@ -315,13 +317,13 @@ impl Queue {
     /// The most samples this queue holds: [`QUEUE_MAX_MS`], or what two of the device's
     /// callbacks and a frame's margin need where that is more (`latency_ms` past 450).
     pub fn bound(&self, rate: u32, ch: usize) -> usize {
-        let chunk = self.largest_chunk.load(Ordering::Relaxed);
+        let chunk = self.device_chunk.load(Ordering::Relaxed);
         Self::max_samples(rate, ch).max(2 * chunk + Self::margin(rate, ch))
     }
 
     /// The device will take `n` samples per callback (known when the stream opens).
     pub fn expect_chunk(&self, n: usize) {
-        self.largest_chunk.fetch_max(n, Ordering::Relaxed);
+        self.device_chunk.store(n, Ordering::Relaxed);
     }
 
     /// Move the queued sound by `a`; padding never grows it past the queue's bound. `true` when
@@ -399,11 +401,12 @@ impl Queue {
     /// What must be queued before a callback of `chunk` samples starts to play (vstack#51, cam1
     /// 16.12.2026: started with less, every frame a few ms late was an underrun, at any
     /// `latency_ms`): the callback and the frame due before the next one, or a burst's gap if
-    /// that is longer (one seen at least twice, at most [`START_GAP_MAX`]), and [`FLOOR_MARGIN`].
+    /// that is longer (one seen at least twice, up to [`START_GAP_MAX`]), and [`FLOOR_MARGIN`].
     /// A one-off outage is left out: `lip_sync` would keep the delay it adds for good.
     pub fn start_samples(&self, chunk: usize, rate: u32, ch: usize) -> usize {
         let samples = |d: Duration| (rate as u64 * d.as_micros() as u64 / 1_000_000) as usize * ch;
-        let gap = self.between_lock().repeated().min(samples(START_GAP_MAX));
+        let gap = self.between_lock().repeated();
+        let gap = if gap > samples(START_GAP_MAX) { 0 } else { gap };
         let need = (chunk + self.last_frame.load(Ordering::Relaxed)).max(gap);
         (need + samples(FLOOR_MARGIN)).min(self.bound(rate, ch))
     }
@@ -463,13 +466,14 @@ impl Queue {
         let mut filling = false;
         if !self.playing.load(Ordering::Relaxed) {
             let level = self.start_samples(out.len(), rate, ch);
-            filling = q.len() < level;
-            let excess = q.len().saturating_sub(level);
-            q.drain(..excess);
             let gap_max = (rate as u64 * START_GAP_MAX.as_millis() as u64 / 1000) as usize * ch;
-            if filling && waited > gap_max.max(out.len()) {
-                // The source's sound stopped: a rest too short to start on is not played later.
-                q.clear();
+            // Nothing pushed for that long: what waits (too short to start on) plays out now.
+            let paused = waited > gap_max.max(out.len()) && !q.is_empty();
+            filling = q.len() < level && !paused;
+            // Bursts further apart than the level counts on need all they bring.
+            if self.between_lock().repeated() <= gap_max {
+                let excess = q.len().saturating_sub(level);
+                q.drain(..excess);
             }
         }
         if filling {

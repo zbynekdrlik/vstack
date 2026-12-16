@@ -630,6 +630,7 @@ fn replay(latency_ms: u64, late_ms: u64, settle_ms: u64) -> (u64, u64) {
     let t0 = std::time::Instant::now();
     let frame = vec![0.5f32; 2_048];
     let mut out = vec![0f32; buffer_frames(48_000, latency_ms as u32) as usize * 2];
+    q.expect_chunk(out.len()); // as `open_stream`
     let (mut pushed, mut next_callback_us) = (0u64, 0u64);
     let (mut settled, mut silent, mut heard) = (0, 0, false);
     // a fixed spread of lateness (LCG), never reordering frames
