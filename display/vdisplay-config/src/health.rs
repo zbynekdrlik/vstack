@@ -224,6 +224,7 @@ mod tests {
             ndi_connected: true,
             ndi_source_name: Some("STRIH-SNV (program)".into()),
             ndi_color: Some("UYVY_BGRA".into()),
+            ndi_frame: Some("1920x1080".into()),
             ndi_bandwidth: Some(crate::VideoBandwidth::Full),
             output_format: Some("UYVY".into()),
             totals: Default::default(),

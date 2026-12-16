@@ -222,7 +222,12 @@ test("the formats line is empty while nothing is connected or open", async ({ pa
   await expect(page.locator("#health")).toHaveText("bad");
   const status = await (await request.get("/api/status")).json();
   const auto = status.screens.auto;
-  expect([auto.ndi_color, auto.ndi_bandwidth, auto.output_format]).toEqual([null, null, null]);
+  expect([auto.ndi_color, auto.ndi_bandwidth, auto.ndi_frame, auto.output_format]).toEqual([
+    null,
+    null,
+    null,
+    null,
+  ]);
   await expect(page.locator("#screen-auto .formats")).toHaveText("");
   expect(consoleLines).toEqual([]);
 });

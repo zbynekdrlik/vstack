@@ -1411,6 +1411,7 @@ fn a_screen_is_cleared_only_by_the_receiver_showing_it() {
         .limiter_reduction_mdb
         .store(-3000, Ordering::Relaxed);
     s.shared.hold_us.store(40_000, Ordering::Relaxed);
+    s.counters.set_ndi_frame(Some((1280, 720)));
     s.arrivals.put(frame(1), Instant::now(), &s.counters);
     // the screen moved to receiver 8: it shows its own source, and nothing of 7's stays
     assign(&s, 8);
@@ -1418,6 +1419,7 @@ fn a_screen_is_cleared_only_by_the_receiver_showing_it() {
     assert_eq!(s.counters.source().as_deref(), Some("STRIH-SNV (interkom)"));
     assert_eq!(s.counters.av_offset_us.load(Ordering::Relaxed), 0);
     assert_eq!(s.shared.hold_us.load(Ordering::Relaxed), 0);
+    assert_eq!(s.counters.ndi_frame(), None, "7's frame size went");
     assert!(
         s.arrivals.take(Duration::ZERO).is_none(),
         "7's picture went"
@@ -1606,6 +1608,9 @@ fn a_receiver_puts_nothing_into_a_screen_given_to_another() {
         s.arrivals.take(Duration::ZERO).is_none(),
         "no picture into S"
     );
+    // vstack#51: the frame size is noted for the screen fed only
+    assert_eq!(s.counters.ndi_frame(), None);
+    assert_eq!(kept.counters.ndi_frame().as_deref(), Some("1x1"));
     assert_eq!(s.counters.video_received.load(Ordering::Relaxed), 0);
     assert!(
         kept.arrivals.take(Duration::ZERO).is_some(),

@@ -206,6 +206,7 @@ fn a_screen_reports_its_counters_output_and_rates() {
     c.set_receive(Some(("UYVY_BGRA", VideoBandwidth::Preview)));
     c.set_output(Some("/dev/dri/card0 HDMI-A-2 1920x1080@50".into()));
     c.set_output_format(Some("UYVY"));
+    c.set_ndi_frame(Some((1280, 720)));
     c.av_offset_us.store(-1500, Ordering::Relaxed);
     c.sound_delay_us.store(123_500, Ordering::Relaxed);
     c.picture_delay_us.store(97_250, Ordering::Relaxed);
@@ -217,6 +218,7 @@ fn a_screen_reports_its_counters_output_and_rates() {
     assert!(st.ndi_connected);
     assert_eq!(st.ndi_source_name.as_deref(), PGM);
     assert_eq!(st.ndi_color.as_deref(), Some("UYVY_BGRA"));
+    assert_eq!(st.ndi_frame.as_deref(), Some("1280x720"));
     assert_eq!(st.ndi_bandwidth, Some(VideoBandwidth::Preview));
     assert_eq!(
         st.output.as_deref(),

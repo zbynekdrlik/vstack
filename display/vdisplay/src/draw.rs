@@ -215,9 +215,17 @@ pub fn draw_frame_rows(
         (FOURCC_BGRX | FOURCC_BGRA, OutFormat::Xrgb8888) => {
             draw_with_rows(src, dst, width, height, pitch, &mut maps.rgb, rows)
         }
-        (FOURCC_UYVY, OutFormat::Uyvy | OutFormat::Yuyv) => {
-            draw_packed_rows(src, dst, width, height, pitch, swap, &mut maps.yuv, rows)
-        }
+        (FOURCC_UYVY, OutFormat::Uyvy | OutFormat::Yuyv) => draw_packed_scratch(
+            src,
+            dst,
+            width,
+            height,
+            pitch,
+            swap,
+            &mut maps.yuv,
+            &mut maps.row,
+            rows,
+        ),
         (FOURCC_BGRX | FOURCC_BGRA, OutFormat::Uyvy | OutFormat::Yuyv) => {
             draw_rgb_as_yuv_rows(src, dst, width, height, pitch, swap, &mut maps.yuv, rows)
         }
@@ -231,6 +239,8 @@ pub fn draw_frame_rows(
 pub struct ColumnMaps {
     pub rgb: Vec<usize>,
     pub yuv: Vec<usize>,
+    /// The scaled UYVY draw's row, built once per source row ([`draw_packed_scratch`]).
+    pub row: Vec<u8>,
 }
 
 /// `src`'s rows and `dst` fit their claimed sizes, for `bpp` source and `dst_bpp` output bytes a
@@ -293,12 +303,31 @@ pub fn draw_packed(
     swap: bool,
     xs: &mut Vec<usize>,
 ) -> bool {
-    draw_packed_rows(src, dst, width, height, pitch, swap, xs, 0..height)
+    draw_packed_scratch(
+        src,
+        dst,
+        width,
+        height,
+        pitch,
+        swap,
+        xs,
+        &mut Vec::new(),
+        0..height,
+    )
 }
 
-/// [`draw_packed`] over the output rows `rows` only (cut to the height; vstack#51).
+/// [`draw_packed`] over the output rows `rows` only (cut to the height; vstack#51), with the
+/// scaled row built in `row`, kept across calls (vstack#51: no
+/// allocation per frame). The output is byte for byte the per-pair nearest-neighbour draw; it
+/// only gets there with less work (STRIH-PP's scaled draw cost 13-14 ms p99 a frame on cam1):
+/// - the same width (any height) maps each pair to its own macropixel: a row copy of the
+///   source row each output row maps to (the pair swap for YUYV), no column map;
+/// - else each source row is scaled ONCE into `row` (cached memory) and copied out whole, so an
+///   output row that maps to the same source row as the one before it in this call (an
+///   upscale repeats rows) is only a copy. The destination is a write-combined dumb buffer on a
+///   box: it is never read back, and the copy writes it in wide sequential stores.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_packed_rows(
+pub fn draw_packed_scratch(
     src: Picture<'_>,
     dst: &mut [u8],
     width: usize,
@@ -306,32 +335,28 @@ pub fn draw_packed_rows(
     pitch: usize,
     swap: bool,
     xs: &mut Vec<usize>,
+    row: &mut Vec<u8>,
     rows: Range<usize>,
 ) -> bool {
     let rows = rows.start.min(height)..rows.end.min(height);
     if width % 2 == 1 || !fits(&src, 2, dst, width, height, pitch, 2) {
         return false;
     }
-    let pairs = width / 2;
-    if src.width == width && src.height == height {
-        for y in rows.clone() {
-            let s = &src.data[y * src.stride..y * src.stride + width * 2];
-            let d = &mut dst[y * pitch..y * pitch + width * 2];
-            if swap {
-                for (o, i) in d
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(s.as_chunks::<4>().0)
-                {
-                    *o = swap_pairs(u32::from_le_bytes(*i)).to_le_bytes();
-                }
-            } else {
-                d.copy_from_slice(s);
-            }
+    let out_row = width * 2;
+    // the source row output row `y` maps to (nearest neighbour), by its index
+    let source_y = |y: usize| y * src.height / height;
+    let source_row = |sy: usize| &src.data[sy * src.stride..sy * src.stride + src.width * 2];
+    if src.width == width {
+        for y in rows {
+            copy_packed(
+                source_row(source_y(y)),
+                &mut dst[y * pitch..y * pitch + out_row],
+                swap,
+            );
         }
         return true;
     }
+    let pairs = width / 2;
     let last_macro = src.width / 2 - 1;
     let map = column_map(xs, [1, src.width, width], |m| {
         for p in 0..pairs {
@@ -339,20 +364,51 @@ pub fn draw_packed_rows(
             m.extend([(x0 / 2).min(last_macro) * 4, luma_at(x0), luma_at(x1)]);
         }
     });
-    for y in rows.clone() {
-        let s = &src.data[(y * src.height / height) * src.stride..];
-        let d = &mut dst[y * pitch..y * pitch + width * 2];
-        for (px, m) in d
+    row.resize(out_row, 0);
+    let mut built = None;
+    for y in rows {
+        let sy = source_y(y);
+        if built != Some(sy) {
+            if swap {
+                scale_row::<true>(source_row(sy), map, row);
+            } else {
+                scale_row::<false>(source_row(sy), map, row);
+            }
+            built = Some(sy);
+        }
+        dst[y * pitch..y * pitch + out_row].copy_from_slice(row);
+    }
+    true
+}
+
+/// One UYVY row `s` onto `d` of the same length: copied, or each byte pair swapped into YUYV.
+fn copy_packed(s: &[u8], d: &mut [u8], swap: bool) {
+    if swap {
+        for (o, i) in d
             .as_chunks_mut::<4>()
             .0
             .iter_mut()
-            .zip(map.as_chunks::<3>().0)
+            .zip(s.as_chunks::<4>().0)
         {
-            let (u, v, y0, y1) = (s[m[0]], s[m[0] + 2], s[m[1]], s[m[2]]);
-            *px = if swap { [y0, u, y1, v] } else { [u, y0, v, y1] };
+            *o = swap_pairs(u32::from_le_bytes(*i)).to_le_bytes();
         }
+    } else {
+        d.copy_from_slice(s);
     }
-    true
+}
+
+/// One source row `s` scaled into `row` through the column `map` (three entries a pair: the
+/// macropixel, each pixel's luma), as UYVY, or YUYV when `SWAP`.
+fn scale_row<const SWAP: bool>(s: &[u8], map: &[usize], row: &mut [u8]) {
+    for (px, m) in row
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(map.as_chunks::<3>().0)
+    {
+        let (u, v, y0, y1) = (s[m[0]], s[m[0] + 2], s[m[1]], s[m[2]]);
+        *px = if SWAP { [y0, u, y1, v] } else { [u, y0, v, y1] };
+    }
 }
 
 /// BT.709 limited-range luma of a BGRX/BGRA pixel (8-bit, x256 integer coefficients).
@@ -472,3 +528,7 @@ pub fn clear(buf: &mut [u8], format: OutFormat) {
 #[cfg(test)]
 #[path = "draw_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "draw_scaled_tests.rs"]
+mod scaled_tests;

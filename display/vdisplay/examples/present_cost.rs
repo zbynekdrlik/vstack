@@ -10,6 +10,8 @@
 //!   XRGB8888 (8 MB), UYVY into UYVY (4 MB, a row copy), UYVY into YUYV (4 MB, byte pairs
 //!   swapped), BGRA into UYVY (the per-frame fallback for a frame with alpha), with the bytes a
 //!   frame moves through the draw and the scanout.
+//! - scaled (v1.9.2): a UYVY source that is not 1920x1080 drawn into a 1080p UYVY / YUYV buffer
+//!   (nearest-neighbour, the path a source like STRIH-PP takes), per source size.
 //!
 //! `cargo run --release -p vdisplay --example present_cost [frames]`
 
@@ -46,7 +48,7 @@ fn main() -> anyhow::Result<()> {
         }
         let us = t.elapsed().as_secs_f64() * 1e6 / frames as f64;
         let per = (minor_faults() - faults) as f64 / frames as f64;
-        println!("{name:>10}: {per:8.1} minor faults/frame, {us:8.1} µs/frame ({frames} frames)");
+        println!("{name:>18}: {per:8.1} minor faults/frame, {us:8.1} µs/frame ({frames} frames)");
     };
 
     run("per-frame", &mut || {
@@ -124,12 +126,42 @@ fn main() -> anyhow::Result<()> {
             ));
         });
         println!(
-            "{:>10}  {:.1} MB read + {:.1} MB written per frame; scanout {:.0} MB/s at 60 Hz",
+            "{:>18}  {:.1} MB read + {:.1} MB written per frame; scanout {:.0} MB/s at 60 Hz",
             "",
             (W * bpp * H) as f64 / 1e6,
             (pitch * H) as f64 / 1e6,
             (pitch * H * 60) as f64 / 1e6
         );
+    }
+
+    // v1.9.2: the scaled UYVY draw, a source of each size into the 1080p buffer
+    for (sw, sh, out) in [
+        (1280, 720, OutFormat::Uyvy),
+        (1280, 720, OutFormat::Yuyv),
+        (720, 576, OutFormat::Uyvy),
+        (1920, 1200, OutFormat::Uyvy),
+        (3840, 2160, OutFormat::Uyvy),
+    ] {
+        let src: Vec<u8> = (0..sw * 2 * sh).map(|i| (i * 7) as u8).collect();
+        let pic = Picture {
+            data: &src,
+            width: sw,
+            height: sh,
+            stride: sw * 2,
+        };
+        let name = format!("{sw}x{sh}->{}", out.name());
+        run(&name, &mut || {
+            assert!(draw_frame(
+                FOURCC_UYVY,
+                pic,
+                out,
+                held.bytes(),
+                W,
+                H,
+                W * 2,
+                &mut maps
+            ));
+        });
     }
     Ok(())
 }

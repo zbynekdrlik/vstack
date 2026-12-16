@@ -674,6 +674,10 @@ pub struct ScreenStatus {
     /// vstack#51); `None` while not connected.
     #[serde(default)]
     pub ndi_color: Option<String>,
+    /// The size of the last frame the source sent, `WxH` (vstack#51): one other than the
+    /// output's mode is drawn scaled. `None` while no frame has arrived from the source.
+    #[serde(default)]
+    pub ndi_frame: Option<String>,
     /// The stream the connected receiver takes; `None` while not connected.
     #[serde(default)]
     pub ndi_bandwidth: Option<VideoBandwidth>,
