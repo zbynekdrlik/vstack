@@ -755,19 +755,19 @@ fn the_audio_delay_counts_the_callback_written_and_falls_as_it_plays() {
     let c = Counters::default();
     let q = queue(2);
     let t = std::time::Instant::now();
-    for _ in 0..10 {
+    for _ in 0..5 {
         q.push(&[0.5; 960], 2, 48_000, &c);
     }
     let mut out = vec![0f32; 1_920];
     q.device_delay_us.store(20_000, Ordering::Relaxed);
     q.play(&mut out, t, &c);
-    // 80 ms queued + 20 ms in the device before the callback + its own 20 ms
-    assert_eq!(audio_delay_us(&q, t), 120_000);
-    assert_eq!(audio_delay_us(&q, t + Duration::from_millis(15)), 105_000);
+    // 30 ms queued + 20 ms in the device before the callback + its own 20 ms
+    assert_eq!(audio_delay_us(&q, t), 70_000);
+    assert_eq!(audio_delay_us(&q, t + Duration::from_millis(15)), 55_000);
     // a push at the moment the next callback is due reads the same total less the time played
     assert_eq!(
         audio_delay_us(&q, t + Duration::from_secs(1)),
-        80_000,
+        30_000,
         "never below the queue itself"
     );
 }
