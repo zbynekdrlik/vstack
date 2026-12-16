@@ -467,8 +467,10 @@ impl Queue {
         if !self.playing.load(Ordering::Relaxed) {
             let level = self.start_samples(out.len(), rate, ch);
             let gap_max = (rate as u64 * START_GAP_MAX.as_millis() as u64 / 1000) as usize * ch;
+            // a callback longer than the cap makes every gap as long as itself
+            let gap_max = gap_max.max(out.len());
             // Nothing pushed for that long: what waits (too short to start on) plays out now.
-            let paused = waited > gap_max.max(out.len()) && !q.is_empty();
+            let paused = waited > gap_max && !q.is_empty();
             filling = q.len() < level && !paused;
             // Bursts further apart than the level counts on need all they bring.
             if self.between_lock().repeated() <= gap_max {
