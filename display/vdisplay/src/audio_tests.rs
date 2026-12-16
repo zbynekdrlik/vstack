@@ -725,7 +725,7 @@ fn after_an_underrun_the_queue_fills_again_before_it_plays() {
 }
 
 #[test]
-fn an_outage_adds_to_the_start_only_when_it_repeats_and_at_most_its_cap() {
+fn outages_never_hold_the_next_start_back() {
     // one 5 s outage must not leave the sound (and with lip_sync the picture) later for good
     let c = Counters::default();
     let q = queue(2);
@@ -747,7 +747,7 @@ fn an_outage_adds_to_the_start_only_when_it_repeats_and_at_most_its_cap() {
     };
     assert_eq!(restart(), 5, "the first start: 20 + 10 + 20 ms");
     assert_eq!(restart(), 5, "a one-off outage adds nothing");
-    assert_eq!(restart(), 22, "a repeated one: 200 ms + the margin");
+    assert_eq!(restart(), 5, "nor does a repeated one");
 }
 
 #[test]
@@ -830,8 +830,8 @@ fn jittered_frames_never_underrun_at_the_shortest_and_longest_latency() {
 }
 
 #[test]
-fn sound_left_while_filling_is_not_kept_for_later() {
-    // a source that pauses its sound: the piece too short to start on goes
+fn sound_left_while_filling_plays_once_the_source_pauses() {
+    // a piece too short to start on is neither thrown away nor kept until the next one comes
     let c = Counters::default();
     let q = queue(2);
     let t = std::time::Instant::now();
@@ -841,9 +841,81 @@ fn sound_left_while_filling_is_not_kept_for_later() {
     }
     for _ in 0..11 {
         q.play(&mut out, t, &c); // 220 ms without a push
+        assert!(out.iter().all(|s| *s == 0.0));
     }
-    assert_eq!(q.queued(), Duration::from_millis(30), "kept for a gap");
     q.play(&mut out, t, &c);
+    assert!(out.iter().all(|s| *s == 0.5));
+    q.play(&mut out, t, &c);
+    assert_eq!((out[959], out[960]), (0.5, 0.0), "the last 10 ms");
     assert_eq!(q.queued(), Duration::ZERO);
-    assert_eq!(c.audio_underruns.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn only_a_burst_gap_up_to_the_cap_raises_the_start() {
+    for (gap_ms, level_ms) in [(200, 220), (220, 50)] {
+        let c = Counters::default();
+        let q = queue(2);
+        let mut out = vec![0f32; 1_920];
+        q.push(&[0.5; 960], 2, 48_000, &c);
+        for _ in 0..2 {
+            for _ in 0..gap_ms / 20 {
+                q.fill(&mut out);
+            }
+            q.push(&[0.5; 960], 2, 48_000, &c);
+        }
+        assert_eq!(q.start_samples(1_920, 48_000, 2) / 96, level_ms, "{gap_ms}");
+    }
+}
+
+/// `on_ms` of sound every `period_ms` for 60 s, pushed as 10 ms frames: as it plays (`burst`
+/// false) or all at once (`burst`, then a sound as long as the period). The share (%) played.
+fn share_played(on_ms: u64, period_ms: u64, burst: bool) -> u64 {
+    let c = Counters::default();
+    let q = queue(2);
+    let t0 = std::time::Instant::now();
+    let mut out = vec![0f32; 1_920]; // 20 ms
+    let (mut sent, mut played) = (0u64, 0u64);
+    for ms in (0..60_000u64).step_by(10) {
+        let at = ms % period_ms;
+        let frames = match burst {
+            true if at == 0 => on_ms / 10,
+            false if at < on_ms => 1,
+            _ => 0,
+        };
+        for _ in 0..frames {
+            q.push(&[0.5; 960], 2, 48_000, &c);
+            sent += 960;
+        }
+        if ms % 20 == 0 {
+            q.play(&mut out, t0 + Duration::from_millis(ms), &c);
+            played += out.iter().filter(|s| **s != 0.0).count() as u64;
+        }
+    }
+    played * 100 / sent
+}
+
+#[test]
+fn short_sounds_with_pauses_and_long_bursts_still_play() {
+    // a gated talk source, and a source whose bursts are further apart than START_GAP_MAX
+    for (on, period, burst) in [
+        (100, 400, false),
+        (150, 500, false),
+        (200, 600, false),
+        (260, 260, true),
+        (320, 320, true),
+        (500, 500, true),
+    ] {
+        let share = share_played(on, period, burst);
+        assert!(share >= 97, "{on}/{period} ms, burst {burst}: {share} %");
+    }
+}
+
+#[test]
+fn the_bound_keeps_the_devices_callback_through_a_clear() {
+    let q = queue(2);
+    q.expect_chunk(96_000);
+    q.clear();
+    assert_eq!(q.bound(48_000, 2), 2 * 96_000 + 9_600);
+    q.expect_chunk(960); // reopened at a shorter latency
+    assert_eq!(q.bound(48_000, 2), 96_000);
 }
