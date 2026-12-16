@@ -154,10 +154,14 @@ fn the_pool_bound_is_the_delay_lines_plus_three() {
 }
 
 #[test]
-fn the_pace_is_the_wait_less_the_margin_at_most_the_max() {
-    assert_eq!(pace(Duration::ZERO), Duration::ZERO);
-    assert_eq!(pace(PACE_MARGIN), Duration::ZERO);
-    assert_eq!(pace(Duration::from_millis(3)), Duration::ZERO);
+fn the_pace_is_the_wait_less_the_margin_between_the_min_and_the_max() {
+    // vstack#51: no wait (the sound off) is still paced, over PACE_MIN, never one burst
+    assert_eq!(PACE_MIN, Duration::from_millis(3));
+    assert_eq!(pace(Duration::ZERO), PACE_MIN);
+    assert_eq!(pace(PACE_MARGIN), PACE_MIN);
+    assert_eq!(pace(Duration::from_millis(3)), PACE_MIN);
+    assert_eq!(pace(PACE_MARGIN + PACE_MIN), PACE_MIN);
+    assert_eq!(pace(Duration::from_millis(9)), Duration::from_millis(4));
     assert_eq!(pace(Duration::from_millis(10)), Duration::from_millis(5));
     assert_eq!(pace(PACE_MARGIN + PACE_MAX), PACE_MAX);
     assert_eq!(pace(Duration::from_millis(108)), PACE_MAX);
@@ -443,13 +447,29 @@ fn while_the_picture_waits_the_sdk_frame_goes_back_once_drawn() {
 }
 
 #[test]
-fn with_no_wait_the_frame_is_drawn_at_once() {
+fn with_no_wait_the_frame_is_still_drawn_in_strips_over_the_min_pace() {
+    // vstack#51: the sound off (hold 0) no longer means one burst into the write-combined buffer
     let out = FakeCanvas::new(OutFormat::Uyvy);
     let pool = Pool::new(2, 4);
     let c = Counters::default();
-    let (f, _) = lent(FOURCC_UYVY, vec![1; 16]);
-    assert!(quiet().draw(&out, &pool, f, Duration::ZERO, &c).is_some());
-    assert_eq!(*out.strips.borrow(), vec![(1, 0..1080)]);
+    let (f, back) = lent(FOURCC_UYVY, vec![1; 16]);
+    static WAITS: std::sync::Mutex<Vec<Duration>> = std::sync::Mutex::new(Vec::new());
+    let mut drawer = Drawer {
+        sleep: |d| WAITS.lock().unwrap().push(d),
+        ..Drawer::default()
+    };
+    assert!(drawer.draw(&out, &pool, f, Duration::ZERO, &c).is_some());
+    assert!(back.load(Ordering::Relaxed));
+    let want: Vec<_> = strips(1080).map(|r| (1, r)).collect();
+    assert_eq!(*out.strips.borrow(), want);
+    // the sleeps here pass no time: each strip waits for its own start, i/8 of PACE_MIN
+    let waits = WAITS.lock().unwrap();
+    assert_eq!(waits.len(), PACE_STRIPS - 1, "{waits:?}");
+    let last = *waits.last().unwrap();
+    assert!(
+        last > PACE_MIN * 6 / 8 && last <= PACE_MIN * 7 / 8,
+        "{last:?} of {PACE_MIN:?}"
+    );
 }
 
 #[test]

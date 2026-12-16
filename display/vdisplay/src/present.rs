@@ -4,7 +4,8 @@
 //! frame is drawn into an output buffer the moment it arrives and its SDK buffer goes back at
 //! once; the DRAWN buffers are the delay line ([`crate::pipeline::Shared`] of [`Drawn`]), and a
 //! flip thread scans the due one out. The copy is paced in strips across the slack the wait
-//! gives ([`pace`]), so it is not one memory burst.
+//! gives ([`pace`]), and across [`PACE_MIN`] when there is none, so it is never one memory
+//! burst.
 //!
 //! The pure parts live here: the arrival [`Mailbox`], the buffer [`Pool`] and its [`Drawn`]
 //! token, [`pool_max`], [`pace`], [`strips`] and [`draw_paced`]. The ioctls stay in `kms.rs`.
@@ -240,11 +241,20 @@ pub const PACE_MAX: Duration = Duration::from_millis(8);
 pub const PACE_MARGIN: Duration = Duration::from_millis(5);
 /// The strips a paced copy is made of.
 pub const PACE_STRIPS: usize = 8;
+/// The least a copy is spread over, also when the picture waits for nothing (vstack#51, cam1
+/// 16.12.2026: with the sound off the hold is 0, and every frame went into the write-combined
+/// buffer in one burst, three outputs at once, while camera-box's capture lost frames). The
+/// latency it costs is small: the drawn buffer reaches the delay line at most this much later,
+/// and the frame is flipped at the next vblank anyway (16.7-20 ms apart at 60/50 Hz), so only a
+/// frame that arrives within ~3 ms of a vblank can move to the next one. The pacing only waits
+/// while the copy is AHEAD of its share of the pace: a slow (scaled) draw is never slowed.
+pub const PACE_MIN: Duration = Duration::from_millis(3);
 
-/// How long a copy may be spread over when the picture waits `hold` for the sound: the wait less
-/// [`PACE_MARGIN`], at most [`PACE_MAX`]; no wait = one burst (the frame is due at once).
+/// How long a copy is spread over when the picture waits `hold` for the sound: the wait less
+/// [`PACE_MARGIN`], at least [`PACE_MIN`] (no wait included: never one burst), at most
+/// [`PACE_MAX`].
 pub fn pace(hold: Duration) -> Duration {
-    hold.saturating_sub(PACE_MARGIN).min(PACE_MAX)
+    hold.saturating_sub(PACE_MARGIN).clamp(PACE_MIN, PACE_MAX)
 }
 
 /// `height` rows in [`PACE_STRIPS`] strips (fewer for a short picture), in order, each non-empty,
