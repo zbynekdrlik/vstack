@@ -121,7 +121,7 @@ impl AudioPath {
             self.streak = None;
             return;
         }
-        let audio_us = audio::audio_delay_us(queue);
+        let audio_us = audio::audio_delay_us(queue, now);
         counters.sound_delay_us.store(audio_us, Ordering::Relaxed);
         let path_us = picture.video_delay_us.load(Ordering::Relaxed);
         if path_us == NO_DELAY {
@@ -177,7 +177,7 @@ impl AudioPath {
             }
             self.streak = None;
         }
-        let audio_us = audio::audio_delay_us(queue);
+        let audio_us = audio::audio_delay_us(queue, now);
         counters.sound_delay_us.store(audio_us, Ordering::Relaxed);
         counters.av_offset_us.store(
             audio_us - path_us - picture.hold_us.load(Ordering::Relaxed),

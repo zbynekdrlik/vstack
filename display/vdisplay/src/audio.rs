@@ -23,6 +23,9 @@ pub const ALIGN_TOLERANCE_US: i64 = 20_000;
 /// What a drop leaves in the queue above the largest source frame and the largest device
 /// callback: room for a frame that arrives late (NDI audio comes in bursts of a frame or two).
 pub const FLOOR_MARGIN: Duration = Duration::from_millis(20);
+/// The longest gap between two pushes the queue fills up for before it plays. A longer one is an
+/// outage or a pause: it never raises the start, and sound waiting that long for more plays out.
+pub const START_GAP_MAX: Duration = Duration::from_millis(200);
 /// How often a missing device or a failed stream is retried.
 pub const RETRY: Duration = Duration::from_secs(2);
 /// A stream that fails sooner than this after opening is retried after [`RETRY`], not at once.
@@ -71,7 +74,12 @@ pub struct Queue {
     /// A delay reading the device cannot hold (µs, 0 = none since the stream opened): the
     /// stream's timestamps jumped (vstack#77), it is reopened.
     pub refused_delay_us: AtomicU64,
-    /// The device is taking sound; underruns count only then.
+    /// The sound the last callback wrote into the device (µs): it plays after `device_delay_us`.
+    written_us: AtomicU64,
+    /// When that was ([`clock_us`]; 0 = no callback yet).
+    written_at_us: AtomicU64,
+    /// The device is taking sound; underruns count only then. Cleared by an underrun: the queue
+    /// fills to [`Queue::start_samples`] before it plays again.
     pub playing: AtomicBool,
     /// The callback thread set its own priority (once per stream).
     pub priority_set: AtomicBool,
@@ -79,10 +87,14 @@ pub struct Queue {
     pub priority_result: AtomicI64,
     /// What the queue must last between two pushes: the larger of a frame and the sound the
     /// device took since the push before (a burst's gap), over the last windows (samples, all
-    /// channels). Only the input thread touches it.
+    /// channels). Taken alone or inside the `samples` lock, never the other way round.
     between: Mutex<WindowMax>,
     /// The sound the device took since the last push (samples, all channels).
     since_push: AtomicUsize,
+    /// The last source frame queued (samples, all channels).
+    last_frame: AtomicUsize,
+    /// What the open stream takes per callback (samples, all channels), kept through a `clear`.
+    device_chunk: AtomicUsize,
     /// The largest device callback since the queue was cleared (samples, all channels).
     largest_chunk: AtomicUsize,
     /// Underruns since the output thread last took them (vstack#73: one log line each).
@@ -96,7 +108,8 @@ pub struct Queue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Underrun {
     pub count: u64,
-    /// How long the device had been taking sound since the last push, at the latest one.
+    /// The sound the device took since the last push, at the latest one, the short callback
+    /// included: one callback (`latency_ms`) = the queue was low, more = the frames came late.
     pub since_push: Duration,
 }
 
@@ -114,7 +127,7 @@ pub fn underrun_log_due(last: Option<std::time::Instant>, now: std::time::Instan
 /// The log line for `u`, with the queue's floor and the device's delay at that moment.
 pub fn underrun_line(u: Underrun, floor: Duration, device: Duration) -> String {
     format!(
-        "audio: {} underrun(s): no sound pushed for {} ms (queue floor {} ms, device delay {} ms)",
+        "audio: {} underrun(s): the device took {} ms since the last push (queue floor {} ms, device delay {} ms)",
         u.count,
         u.since_push.as_millis(),
         floor.as_millis(),
@@ -131,22 +144,36 @@ pub const SIZE_WINDOW: u32 = 300;
 pub struct WindowMax {
     cur: usize,
     prev: usize,
+    /// The second largest value of each window.
+    cur_second: usize,
+    prev_second: usize,
     n: u32,
 }
 
 impl WindowMax {
     pub fn note(&mut self, v: usize) {
+        self.cur_second = self.cur_second.max(v.min(self.cur));
         self.cur = self.cur.max(v);
         self.n += 1;
         if self.n == SIZE_WINDOW {
             self.prev = self.cur;
+            self.prev_second = self.cur_second;
             self.cur = 0;
+            self.cur_second = 0;
             self.n = 0;
         }
     }
 
     pub fn get(&self) -> usize {
         self.cur.max(self.prev)
+    }
+
+    /// The second largest value over both windows: what came at least twice, so a burst's gap
+    /// but not a one-off outage.
+    pub fn repeated(&self) -> usize {
+        self.cur_second
+            .max(self.prev_second)
+            .max(self.cur.min(self.prev))
     }
 }
 
@@ -232,10 +259,17 @@ impl Queue {
         // Make room first, so the queue never grows past its bound (no reallocation under the
         // lock, whatever the frame's length): the oldest sound goes, then a frame longer than the
         // whole bound keeps only its newest part.
-        let max = Self::max_samples(rate, ch);
+        let max = self.bound(rate, ch);
         let took = self.since_push.swap(0, Ordering::Relaxed);
         // a frame past the bound is cut to it below: it never holds the floor above the bound
-        self.between_lock().note(mapped.len().min(max).max(took));
+        let frame = mapped.len().min(max);
+        self.last_frame.store(frame, Ordering::Relaxed);
+        {
+            let mut between = self.between_lock();
+            // before the first push of a stream there is no gap, only the wait for the source
+            let took = if between.get() == 0 { 0 } else { took };
+            between.note(frame.max(took));
+        }
         let mut mapped = mapped;
         let over = (q.len() + mapped.len()).saturating_sub(max);
         let from_queue = over.min(q.len());
@@ -264,7 +298,7 @@ impl Queue {
     /// frame's margin), so neither a push nor a pad ever reallocates under the lock.
     pub fn reserve_for(&self, rate: u32, ch: usize) {
         let mut q = self.lock();
-        let want = Self::max_samples(rate, ch) + Self::margin(rate, ch);
+        let want = self.bound(rate, ch) + Self::margin(rate, ch);
         let more = want.saturating_sub(q.len());
         q.reserve(more);
     }
@@ -278,6 +312,18 @@ impl Queue {
     /// The most samples the queue holds at `rate` and `ch` channels.
     pub fn max_samples(rate: u32, ch: usize) -> usize {
         (rate as u64 * QUEUE_MAX_MS as u64 / 1000) as usize * ch
+    }
+
+    /// The most samples this queue holds: [`QUEUE_MAX_MS`], or what two of the device's
+    /// callbacks and a frame's margin need where that is more (`latency_ms` past 450).
+    pub fn bound(&self, rate: u32, ch: usize) -> usize {
+        let chunk = self.device_chunk.load(Ordering::Relaxed);
+        Self::max_samples(rate, ch).max(2 * chunk + Self::margin(rate, ch))
+    }
+
+    /// The device will take `n` samples per callback (known when the stream opens).
+    pub fn expect_chunk(&self, n: usize) {
+        self.device_chunk.store(n, Ordering::Relaxed);
     }
 
     /// Move the queued sound by `a`; padding never grows it past the queue's bound. `true` when
@@ -298,7 +344,7 @@ impl Queue {
                 n > 0
             }
             Align::Pad(d) => {
-                let max = Self::max_samples(rate as u32, ch);
+                let max = self.bound(rate as u32, ch);
                 let want = samples(d).min(max);
                 // Allocate the silence with the lock released, sized for the whole queue too, then
                 // one move under it with no reallocation: the device callback waits on this lock
@@ -352,10 +398,24 @@ impl Queue {
         self.between_lock().get() + self.largest_chunk.load(Ordering::Relaxed) + margin
     }
 
+    /// What must be queued before a callback of `chunk` samples starts to play (vstack#51, cam1
+    /// 16.12.2026: started with less, every frame a few ms late was an underrun, at any
+    /// `latency_ms`): the callback and the frame due before the next one, or a burst's gap if
+    /// that is longer (one seen at least twice, up to [`START_GAP_MAX`]), and [`FLOOR_MARGIN`].
+    /// A one-off outage is left out: `lip_sync` would keep the delay it adds for good.
+    pub fn start_samples(&self, chunk: usize, rate: u32, ch: usize) -> usize {
+        let samples = |d: Duration| (rate as u64 * d.as_micros() as u64 / 1_000_000) as usize * ch;
+        let gap = self.between_lock().repeated();
+        let gap = if gap > samples(START_GAP_MAX) { 0 } else { gap };
+        let need = (chunk + self.last_frame.load(Ordering::Relaxed)).max(gap);
+        (need + samples(FLOOR_MARGIN)).min(self.bound(rate, ch))
+    }
+
     /// Forget the sizes the floor is built from (a new source sends its own frame sizes).
     pub fn forget_sizes(&self) {
         *self.between_lock() = WindowMax::default();
         self.since_push.store(0, Ordering::Relaxed);
+        self.last_frame.store(0, Ordering::Relaxed);
         self.largest_chunk.store(0, Ordering::Relaxed);
     }
 
@@ -363,7 +423,15 @@ impl Queue {
     pub fn fill<T: SizedSample + FromSample<f32>>(&self, out: &mut [T]) -> bool {
         self.largest_chunk.fetch_max(out.len(), Ordering::Relaxed);
         self.since_push.fetch_add(out.len(), Ordering::Relaxed);
-        let mut q = self.lock();
+        self.fill_from(&mut self.lock(), out)
+    }
+
+    /// [`Self::fill`] from the samples its caller has locked.
+    fn fill_from<T: SizedSample + FromSample<f32>>(
+        &self,
+        q: &mut VecDeque<f32>,
+        out: &mut [T],
+    ) -> bool {
         let mut short = false;
         for o in out.iter_mut() {
             *o = T::from_sample(q.pop_front().unwrap_or_else(|| {
@@ -377,6 +445,60 @@ impl Queue {
             self.playing.store(true, Ordering::Relaxed);
         }
         short
+    }
+
+    /// One device callback at `now`: silence while the queue fills up ([`Self::start_samples`],
+    /// at the start and after an underrun), else the queued sound; a short one is an underrun.
+    /// It starts at that level exactly: the queue is looked at once per callback, so what came
+    /// above it would stay as a delay of up to one callback more.
+    pub fn play<T: SizedSample + FromSample<f32>>(
+        &self,
+        out: &mut [T],
+        now: std::time::Instant,
+        counters: &Counters,
+    ) {
+        let rate = self.rate.load(Ordering::Relaxed);
+        self.largest_chunk.fetch_max(out.len(), Ordering::Relaxed);
+        let waited = self.since_push.fetch_add(out.len(), Ordering::Relaxed);
+        // One lock for the drain and the device's reading: `audio_delay_us` reads both under it.
+        let mut q = self.lock();
+        let ch = self.channels.load(Ordering::Relaxed) as usize;
+        let mut filling = false;
+        if !self.playing.load(Ordering::Relaxed) {
+            let level = self.start_samples(out.len(), rate, ch);
+            let gap_max = (rate as u64 * START_GAP_MAX.as_millis() as u64 / 1000) as usize * ch;
+            // a callback longer than the cap makes every gap as long as itself
+            let gap_max = gap_max.max(out.len());
+            // Nothing pushed for that long: what waits (too short to start on) plays out now.
+            let paused = waited > gap_max && !q.is_empty();
+            filling = q.len() < level && !paused;
+            // Bursts further apart than the level counts on need all they bring.
+            if self.between_lock().repeated() <= gap_max {
+                let excess = q.len().saturating_sub(level);
+                q.drain(..excess);
+            }
+        }
+        if filling {
+            out.fill(T::from_sample(0.0));
+        } else if self.fill_from(&mut q, out) {
+            self.note_fill(true, counters);
+            self.playing.store(false, Ordering::Relaxed);
+        }
+        let written = self.samples_duration(out.len()).as_micros() as u64;
+        self.written_us.store(written, Ordering::Relaxed);
+        self.written_at_us.store(clock_us(now), Ordering::Relaxed);
+    }
+
+    /// The sound still in the device at `now` (µs): what the last callback found there and what
+    /// it wrote, less the time played since.
+    fn in_device_us(&self, now: std::time::Instant) -> i64 {
+        let held = self.device_delay_us.load(Ordering::Relaxed)
+            + self.written_us.load(Ordering::Relaxed) as i64;
+        let played = match self.written_at_us.load(Ordering::Relaxed) {
+            0 => 0,
+            at => clock_us(now).saturating_sub(at) as i64,
+        };
+        (held - played).max(0)
     }
 
     /// After a device callback: a short fill is an underrun once the device has played (a full
@@ -531,6 +653,8 @@ pub fn run_output(
                 queue.priority_set.store(false, Ordering::Relaxed);
                 queue.playing.store(false, Ordering::Relaxed);
                 queue.device_delay_us.store(0, Ordering::Relaxed);
+                queue.written_us.store(0, Ordering::Relaxed);
+                queue.written_at_us.store(0, Ordering::Relaxed);
                 let refused = queue.refused_delay_us.swap(0, Ordering::Relaxed);
                 let played_on = opened.elapsed() >= STABLE;
                 if let Some(line) =
@@ -585,6 +709,7 @@ fn open_stream(
         buffer_size: cpal::BufferSize::Fixed(frames),
     };
     queue.clear();
+    queue.expect_chunk(frames as usize * channels as usize);
     let stream = match default.sample_format() {
         cpal::SampleFormat::F32 => {
             build::<f32>(&device, config, cfg.latency_ms, queue, counters, failed)
@@ -635,8 +760,7 @@ fn build<T: SizedSample + FromSample<f32>>(
                 q.raise_priority_once();
                 let ts = info.timestamp();
                 take_device_delay(&q, ts.playback.duration_since(ts.callback), latency_ms, &f);
-                let short = q.fill(out);
-                q.note_fill(short, &c);
+                q.play(out, std::time::Instant::now(), &c);
             },
             move |e: cpal::Error| {
                 tracing::warn!("audio: stream error: {e}");
@@ -734,9 +858,18 @@ pub fn list_pcms() -> (Vec<String>, Vec<String>) {
     )
 }
 
-/// When the sound plays relative to the picture now (µs, + = late).
-pub fn audio_delay_us(queue: &Queue) -> i64 {
-    queue.queued().as_micros() as i64 + queue.device_delay_us.load(Ordering::Relaxed)
+/// `t` as µs on the process's own monotonic scale, never 0 (an atomic holds it; 0 = unset).
+fn clock_us(t: std::time::Instant) -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = *START.get_or_init(|| t);
+    t.saturating_duration_since(start).as_micros() as u64 + 1
+}
+
+/// How long a sound queued at `now` takes to reach the device's output (µs).
+pub fn audio_delay_us(queue: &Queue, now: std::time::Instant) -> i64 {
+    let q = queue.lock();
+    let queued = queue.samples_duration(q.len()).as_micros() as i64;
+    queued + queue.in_device_us(now)
 }
 
 #[cfg(test)]
