@@ -920,3 +920,24 @@ fn the_bound_keeps_the_devices_callback_through_a_clear() {
     q.expect_chunk(960); // reopened at a shorter latency
     assert_eq!(q.bound(48_000, 2), 96_000);
 }
+
+#[test]
+fn the_start_drops_its_excess_at_a_callback_past_the_gap_cap_too() {
+    // latency_ms 300: every gap between pushes is one callback, longer than START_GAP_MAX
+    let c = Counters::default();
+    let q = queue(2);
+    let t = std::time::Instant::now();
+    let mut out = vec![0f32; 28_800];
+    q.expect_chunk(out.len());
+    q.push(&[0.5; 960], 2, 48_000, &c);
+    for _ in 0..2 {
+        q.play(&mut out, t, &c);
+        q.push(&[0.5; 960], 2, 48_000, &c);
+    }
+    for _ in 0..50 {
+        q.push(&[0.5; 960], 2, 48_000, &c); // 530 ms queued, the level is 330
+    }
+    q.play(&mut out, t, &c);
+    assert!(out.iter().all(|s| *s == 0.5));
+    assert_eq!(q.queued(), Duration::from_millis(30));
+}
