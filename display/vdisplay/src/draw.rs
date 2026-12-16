@@ -357,14 +357,13 @@ pub fn draw_packed_scratch(
         return false;
     }
     let out_row = width * 2;
-    let source_row = |y: usize| {
-        let at = (y * src.height / height) * src.stride;
-        &src.data[at..at + src.width * 2]
-    };
+    // the source row output row `y` maps to (nearest neighbour), by its index
+    let source_y = |y: usize| y * src.height / height;
+    let source_row = |sy: usize| &src.data[sy * src.stride..sy * src.stride + src.width * 2];
     if src.width == width {
         for y in rows {
             copy_packed(
-                source_row(y),
+                source_row(source_y(y)),
                 &mut dst[y * pitch..y * pitch + out_row],
                 swap,
             );
@@ -382,12 +381,12 @@ pub fn draw_packed_scratch(
     row.resize(out_row, 0);
     let mut built = None;
     for y in rows {
-        let sy = y * src.height / height;
+        let sy = source_y(y);
         if built != Some(sy) {
             if swap {
-                scale_row::<true>(source_row(y), map, row);
+                scale_row::<true>(source_row(sy), map, row);
             } else {
-                scale_row::<false>(source_row(y), map, row);
+                scale_row::<false>(source_row(sy), map, row);
             }
             built = Some(sy);
         }
