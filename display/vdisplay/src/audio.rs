@@ -298,6 +298,16 @@ impl Queue {
         (rate as u64 * QUEUE_MAX_MS as u64 / 1000) as usize * ch
     }
 
+    /// The most samples this queue holds.
+    pub fn bound(&self, rate: u32, ch: usize) -> usize {
+        Self::max_samples(rate, ch)
+    }
+
+    /// The device will take `n` samples per callback.
+    pub fn expect_chunk(&self, n: usize) {
+        self.largest_chunk.fetch_max(n, Ordering::Relaxed);
+    }
+
     /// Move the queued sound by `a`; padding never grows it past the queue's bound. `true` when
     /// something moved (a drop finds only the queued sound: the device's own buffer stays).
     pub fn apply(&self, a: Align) -> bool {

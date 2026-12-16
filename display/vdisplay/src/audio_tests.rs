@@ -713,7 +713,7 @@ fn after_an_underrun_the_queue_fills_again_before_it_plays() {
     }
     assert_eq!(q.queued(), Duration::from_millis(20));
     assert_eq!(c.audio_underruns.load(Ordering::Relaxed), 1);
-    // the 60 ms gap just seen + the margin: plays again at 80 ms
+    // a 60 ms gap seen twice + the margin: plays again at 80 ms
     for _ in 0..5 {
         q.push(&ten_ms, 2, 48_000, &c);
     }
@@ -725,28 +725,29 @@ fn after_an_underrun_the_queue_fills_again_before_it_plays() {
 }
 
 #[test]
-fn a_long_outage_never_holds_the_start_back() {
-    // 5 s without a push: the gap counts at most START_GAP_MAX towards the start
+fn an_outage_adds_to_the_start_only_when_it_repeats_and_at_most_its_cap() {
+    // one 5 s outage must not leave the sound (and with lip_sync the picture) later for good
     let c = Counters::default();
     let q = queue(2);
     let t = std::time::Instant::now();
     let ten_ms = vec![0.5f32; 960];
     let mut out = vec![0f32; 1_920];
-    for _ in 0..5 {
-        q.push(&ten_ms, 2, 48_000, &c);
-    }
-    for _ in 0..250 {
-        q.play(&mut out, t, &c);
-    }
-    let mut frames = 0;
-    out.fill(0.0);
-    while out[0] == 0.0 {
-        assert!(frames < 100, "never plays again");
-        q.push(&ten_ms, 2, 48_000, &c);
-        frames += 1;
-        q.play(&mut out, t, &c);
-    }
-    assert_eq!(frames, 22, "200 ms + the 20 ms margin");
+    let mut restart = || {
+        for _ in 0..250 {
+            q.play(&mut out, t, &c);
+        }
+        let mut frames = 0;
+        while out[0] == 0.0 {
+            assert!(frames < 100, "never plays again");
+            q.push(&ten_ms, 2, 48_000, &c);
+            frames += 1;
+            q.play(&mut out, t, &c);
+        }
+        frames
+    };
+    assert_eq!(restart(), 5, "the first start: 20 + 10 + 20 ms");
+    assert_eq!(restart(), 5, "a one-off outage adds nothing");
+    assert_eq!(restart(), 22, "a repeated one: 200 ms + the margin");
 }
 
 #[test]
@@ -769,4 +770,80 @@ fn the_audio_delay_counts_the_callback_written_and_falls_as_it_plays() {
         80_000,
         "never below the queue itself"
     );
+}
+
+#[test]
+fn the_sound_starts_at_its_level_and_drops_what_came_above_it() {
+    // checked once per callback, the queue can be almost a callback past the level: the oldest
+    // goes, so the delay does not depend on the callback's phase
+    let c = Counters::default();
+    let q = queue(2);
+    let t = std::time::Instant::now();
+    for i in 1..=8 {
+        q.push(&[i as f32; 960], 2, 48_000, &c); // 10 ms each, 80 ms
+    }
+    let mut out = vec![0f32; 1_920]; // level 20 + 10 + 20 = 50 ms
+    q.play(&mut out, t, &c);
+    assert_eq!((out[0], out[1_919]), (4.0, 5.0), "the oldest 30 ms went");
+    assert_eq!(q.queued(), Duration::from_millis(30));
+}
+
+#[test]
+fn the_start_level_takes_the_callback_the_frame_the_gap_and_the_margin() {
+    let c = Counters::default();
+    let q = queue(2);
+    let mut out = vec![0f32; 1_920]; // 20 ms
+                                     // callbacks before the first push are the wait for the source, not a gap
+    for _ in 0..4 {
+        q.play(&mut out, std::time::Instant::now(), &c);
+    }
+    q.push(&[0.5; 960], 2, 48_000, &c);
+    let ms = |q: &Queue, chunk| q.start_samples(chunk, 48_000, 2) / 96;
+    assert_eq!(ms(&q, 1_920), 50);
+    // the callbacks while filling count into the floor
+    assert_eq!(q.floor_duration(48_000, 2), Duration::from_millis(50));
+    // a new source forgets the old one's frame
+    q.forget_sizes();
+    assert_eq!(ms(&q, 1_920), 40);
+    // a 2 s frame: never more than the queue can hold
+    q.push(&vec![0.5; 192_000], 2, 48_000, &c);
+    assert_eq!(ms(&q, 1_920), 1_000);
+}
+
+#[test]
+fn the_bound_leaves_room_for_the_longest_callback() {
+    let q = queue(2);
+    assert_eq!(q.bound(48_000, 2), 96_000);
+    q.expect_chunk(96_000); // latency_ms 1000
+    assert_eq!(q.bound(48_000, 2), 2 * 96_000 + 9_600);
+    q.reserve_for(48_000, 2);
+    assert!(q.lock().capacity() >= 2 * 96_000 + 2 * 9_600);
+}
+
+#[test]
+fn jittered_frames_never_underrun_at_the_shortest_and_longest_latency() {
+    for latency_ms in [5, 10, 500, 1_000] {
+        let (underruns, silent) = replay(latency_ms, 12, 0);
+        assert_eq!(underruns, 0, "latency_ms {latency_ms}");
+        assert!(silent <= 3 + 100 / latency_ms, "{latency_ms}: {silent}");
+    }
+}
+
+#[test]
+fn sound_left_while_filling_is_not_kept_for_later() {
+    // a source that pauses its sound: the piece too short to start on goes
+    let c = Counters::default();
+    let q = queue(2);
+    let t = std::time::Instant::now();
+    let mut out = vec![0f32; 1_920];
+    for _ in 0..3 {
+        q.push(&[0.5; 960], 2, 48_000, &c); // 30 ms, the level is 50
+    }
+    for _ in 0..11 {
+        q.play(&mut out, t, &c); // 220 ms without a push
+    }
+    assert_eq!(q.queued(), Duration::from_millis(30), "kept for a gap");
+    q.play(&mut out, t, &c);
+    assert_eq!(q.queued(), Duration::ZERO);
+    assert_eq!(c.audio_underruns.load(Ordering::Relaxed), 0);
 }
