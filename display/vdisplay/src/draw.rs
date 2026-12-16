@@ -303,21 +303,6 @@ pub fn draw_packed(
     swap: bool,
     xs: &mut Vec<usize>,
 ) -> bool {
-    draw_packed_rows(src, dst, width, height, pitch, swap, xs, 0..height)
-}
-
-/// [`draw_packed`] over the output rows `rows` only (cut to the height; vstack#51).
-#[allow(clippy::too_many_arguments)]
-pub fn draw_packed_rows(
-    src: Picture<'_>,
-    dst: &mut [u8],
-    width: usize,
-    height: usize,
-    pitch: usize,
-    swap: bool,
-    xs: &mut Vec<usize>,
-    rows: Range<usize>,
-) -> bool {
     draw_packed_scratch(
         src,
         dst,
@@ -327,11 +312,12 @@ pub fn draw_packed_rows(
         swap,
         xs,
         &mut Vec::new(),
-        rows,
+        0..height,
     )
 }
 
-/// [`draw_packed_rows`] with the scaled row built in `row`, kept across calls (vstack#51: no
+/// [`draw_packed`] over the output rows `rows` only (cut to the height; vstack#51), with the
+/// scaled row built in `row`, kept across calls (vstack#51: no
 /// allocation per frame). The output is byte for byte the per-pair nearest-neighbour draw; it
 /// only gets there with less work (STRIH-PP's scaled draw cost 13-14 ms p99 a frame on cam1):
 /// - the same width (any height) maps each pair to its own macropixel: a row copy of the
@@ -542,3 +528,7 @@ pub fn clear(buf: &mut [u8], format: OutFormat) {
 #[cfg(test)]
 #[path = "draw_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "draw_scaled_tests.rs"]
+mod scaled_tests;

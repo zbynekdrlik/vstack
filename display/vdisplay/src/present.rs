@@ -265,7 +265,8 @@ pub fn strips(height: usize) -> impl Iterator<Item = Range<usize>> {
 }
 
 /// Draw `height` rows through `draw_rows` (a strip each call, `false` = not drawable: stop): all
-/// at once with no `pace`, else strip by strip with `sleep` between them so the copy ends around
+/// at once with no `pace` (kept for a caller that wants one burst; the drawer's [`pace`] is never
+/// zero since v1.9.2), else strip by strip with `sleep` between them so the copy ends around
 /// `pace` after it started. `Some(copy time)` (the strips' own time) or `None`.
 pub fn draw_paced(
     height: usize,
@@ -343,6 +344,8 @@ pub struct Drawer {
     noted_conversion: bool,
     warned_grow: bool,
     sleep: fn(Duration),
+    /// The clock the pacing reads (a test runs it on its own).
+    now: fn() -> Instant,
 }
 
 impl Default for Drawer {
@@ -353,6 +356,7 @@ impl Default for Drawer {
             noted_conversion: false,
             warned_grow: false,
             sleep: std::thread::sleep,
+            now: Instant::now,
         }
     }
 }
@@ -373,9 +377,6 @@ impl Drawer {
     ) -> Option<Drawn> {
         let format = out.format();
         let fourcc = frame.fourcc();
-        // the source's frame size, for the status: one other than the output's is a scaled draw
-        let pic = frame.picture();
-        counters.set_ndi_frame(Some((pic.width, pic.height)));
         if !drawable(fourcc, format) {
             // UYVY on an XRGB8888 output (the input reconnects for BGRX), or a FourCC the
             // receiver never asks for.
@@ -423,11 +424,12 @@ impl Drawer {
         // taken before the draw: a failed one gives the buffer back when it drops
         let mut drawn = Drawn::new(idx, out.buffer_bytes(), pool);
         let maps = &mut self.maps;
-        let copy = draw_paced(
+        let copy = draw_paced_by(
             out.height(),
             pace(hold),
             |rows| out.draw_rows(idx, fourcc, frame.picture(), rows, maps),
             self.sleep,
+            self.now,
         );
         // the SDK's buffer goes back the moment it is drawn
         drop(frame);

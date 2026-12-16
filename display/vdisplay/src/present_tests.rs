@@ -436,7 +436,6 @@ fn while_the_picture_waits_the_sdk_frame_goes_back_once_drawn() {
         .draw(&out, &pool, f, Duration::from_millis(100), &c)
         .expect("drawn");
     assert!(back.load(Ordering::Relaxed), "the SDK frame is back");
-    assert_eq!(c.ndi_frame().as_deref(), Some("1920x1080"));
     assert_eq!(d.idx, 1);
     assert_eq!(d.bytes, out.buffer_bytes());
     // paced: drawn in its strips, into the buffer the pool gave
@@ -453,23 +452,25 @@ fn with_no_wait_the_frame_is_still_drawn_in_strips_over_the_min_pace() {
     let pool = Pool::new(2, 4);
     let c = Counters::default();
     let (f, back) = lent(FOURCC_UYVY, vec![1; 16]);
-    static WAITS: std::sync::Mutex<Vec<Duration>> = std::sync::Mutex::new(Vec::new());
+    // a clock of its own: a wait passes exactly the time it asks, the copy none
+    static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    static PASSED: Mutex<Duration> = Mutex::new(Duration::ZERO);
+    static WAITS: Mutex<Vec<Duration>> = Mutex::new(Vec::new());
     let mut drawer = Drawer {
-        sleep: |d| WAITS.lock().unwrap().push(d),
+        sleep: |d| {
+            WAITS.lock().unwrap().push(d);
+            *PASSED.lock().unwrap() += d;
+        },
+        now: || *BASE.get_or_init(Instant::now) + *PASSED.lock().unwrap(),
         ..Drawer::default()
     };
     assert!(drawer.draw(&out, &pool, f, Duration::ZERO, &c).is_some());
     assert!(back.load(Ordering::Relaxed));
     let want: Vec<_> = strips(1080).map(|r| (1, r)).collect();
     assert_eq!(*out.strips.borrow(), want);
-    // the sleeps here pass no time: each strip waits for its own start, i/8 of PACE_MIN
-    let waits = WAITS.lock().unwrap();
-    assert_eq!(waits.len(), PACE_STRIPS - 1, "{waits:?}");
-    let last = *waits.last().unwrap();
-    assert!(
-        last > PACE_MIN * 6 / 8 && last <= PACE_MIN * 7 / 8,
-        "{last:?} of {PACE_MIN:?}"
-    );
+    // each strip after the first starts its 1/8 of PACE_MIN after the one before
+    assert_eq!(*WAITS.lock().unwrap(), vec![PACE_MIN / 8; PACE_STRIPS - 1]);
+    assert_eq!(*PASSED.lock().unwrap(), PACE_MIN * 7 / 8);
 }
 
 #[test]
@@ -544,8 +545,6 @@ fn an_undrawable_frame_is_counted_and_said_once_per_fourcc() {
         assert!(back.load(Ordering::Relaxed));
     }
     assert_eq!(c.video_unreadable.load(Ordering::Relaxed), 2);
-    // vstack#51: the source's frame size is noted even for a frame that cannot be drawn
-    assert_eq!(c.ndi_frame().as_deref(), Some("1920x1080"));
     assert_eq!(drawer.warned_fourcc, Some(FOURCC_UYVY));
     assert!(out.strips.borrow().is_empty());
     // no buffer was taken for it

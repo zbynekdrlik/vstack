@@ -923,7 +923,7 @@ pub fn assign<F>(sink: &Sink<F>, id: u64) {
 /// an `Arc` when several show it, never a copy, and no allocation for one screen. The check and
 /// the put are one step under each screen's owner lock: a screen given to another receiver
 /// gets nothing (a stale count only means a share that drops).
-pub fn deliver_video<'a, T: 'a>(
+pub fn deliver_video<'a, T: VideoFrame + 'a>(
     id: u64,
     sinks: impl Iterator<Item = &'a Sink<Frame<T>>> + Clone,
     show: &Show<'_>,
@@ -938,6 +938,10 @@ pub fn deliver_video<'a, T: 'a>(
         };
         feeding(id, s, show, |_| {
             Counters::add(&s.counters.video_received, 1);
+            // the source's frame size, for the status (one other than the output's is a scaled
+            // draw): noted under the owner lock, so a reset never leaves a stale one
+            let p = one.picture();
+            s.counters.set_ndi_frame(Some((p.width, p.height)));
             s.arrivals.put(one, at, &s.counters);
         });
     });
