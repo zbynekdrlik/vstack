@@ -1120,7 +1120,10 @@ async fn run_capture_loop(
         let mut capture_phase = camera_box::capture_phase::CapturePhase::new();
         // vstack#93 -- the pictures missing in the capture timestamps beyond the sequence gaps
         // (the loss video.json serves; the tracker's hidden drops are a stamping heuristic).
-        let mut picture_gaps = camera_box::picture_gaps::PictureGaps::new();
+        let mut picture_gaps =
+            camera_box::picture_gaps::PictureGaps::new((frame_rate.numerator > 0).then(|| {
+                1e9 * f64::from(frame_rate.denominator) / f64::from(frame_rate.numerator)
+            }));
         // #1242 — how long the PREVIOUS emitted iteration slept for its send stagger (ms). The
         // sleep shortens the next V4L2 dequeue wait, so the #1131 buffered-queue signal adds it
         // back (`send_stagger::idle_wait_ms`); taken (reset) once per loop iteration, BEFORE the
