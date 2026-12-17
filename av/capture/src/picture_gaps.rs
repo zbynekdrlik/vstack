@@ -103,7 +103,11 @@ impl PictureGaps {
             self.intervals.push_back(capture_ns - last_ns);
         }
         let mean = (self.intervals.len() == RING).then(|| {
-            let mut sorted: Vec<u64> = self.intervals.iter().copied().collect();
+            // on the capture path: a copy on the stack, never an allocation per frame
+            let mut sorted = [0u64; RING];
+            for (slot, dt) in sorted.iter_mut().zip(&self.intervals) {
+                *slot = *dt;
+            }
             sorted.sort_unstable();
             let kept = &sorted[TRIM..RING - TRIM];
             kept.iter().sum::<u64>() as f64 / kept.len() as f64
