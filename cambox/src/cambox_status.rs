@@ -48,14 +48,15 @@ impl Health {
     }
 }
 
-/// The health and its problems for one snapshot at `now_ms` (unix ms): every problem listed, the
-/// worst one sets the health.
+/// The health and its problems for one snapshot: every problem listed, the worst one sets the
+/// health. Only the NEWEST windows count, timed on the counters' monotonic clock
+/// (`CounterSnapshot::now_mono_ms`, 0 = the run's start): a sender that stops after a good hour,
+/// or a stepped wall clock, must change or keep the verdict as it really is.
 pub fn judge(meta: &NodeMeta, s: &CounterSnapshot) -> (Health, Vec<String>) {
-    let now_ms = meta.run_start_unix_ms + s.now_mono_ms;
     let mut found: Vec<(Health, String)> = Vec::new();
-    let up_ms = now_ms.saturating_sub(meta.run_start_unix_ms);
-    match s.window_at_ms {
-        None if up_ms <= STATUS_GRACE_MS => found.push((
+    let now = s.now_mono_ms;
+    match s.window_mono_ms {
+        None if now <= STATUS_GRACE_MS => found.push((
             Health::Warn,
             "the capture is starting: no 5-s window yet".to_string(),
         )),
@@ -63,66 +64,108 @@ pub fn judge(meta: &NodeMeta, s: &CounterSnapshot) -> (Health, Vec<String>) {
             Health::Bad,
             format!(
                 "the capture delivered no 5-s window in {} s since the start",
-                up_ms / 1000
+                now / 1000
             ),
         )),
-        Some(at) if now_ms.saturating_sub(at) > WINDOW_STALE_MS => found.push((
+        Some(at) if now.saturating_sub(at) > WINDOW_STALE_MS => found.push((
             Health::Bad,
             format!(
                 "the capture stopped: its newest window ended {} s ago",
-                now_ms.saturating_sub(at) / 1000
+                now.saturating_sub(at) / 1000
             ),
         )),
-        Some(_) => {
-            if let (Some(got), Some(want)) = (s.window_fps_milli, s.capture_fps_milli) {
-                let share = got as f64 / want.max(1) as f64;
-                let health = if share < RATE_WARN {
-                    Some(Health::Bad)
-                } else if share < RATE_OK {
-                    Some(Health::Warn)
-                } else {
-                    None
-                };
-                if let Some(h) = health {
-                    found.push((
-                        h,
-                        format!(
-                            "the capture runs at {:.2} fps of the {:.2} negotiated",
-                            got as f64 / 1000.0,
-                            want as f64 / 1000.0
-                        ),
-                    ));
-                }
-            }
-            if let Some(p99) = s.window_luma_p99 {
-                if crate::luma_levels::is_black(p99.min(u64::from(u8::MAX)) as u8) {
-                    found.push((
-                        Health::Bad,
-                        format!("the picture is black (luma p99 {p99})"),
-                    ));
-                }
-            }
-            if s.capture_frames > 0 && s.emit_frames == 0 {
+        Some(_) => judge_window(meta, s, &mut found),
+    }
+    if let Some(target) = &meta.jxs_target {
+        judge_jxs(target, s, &mut found);
+    }
+    let health = found.iter().map(|(h, _)| *h).max().unwrap_or(Health::Ok);
+    (health, found.into_iter().map(|(_, p)| p).collect())
+}
+
+/// The newest capture window, fresh: its rate, its picture, its NDI send.
+fn judge_window(meta: &NodeMeta, s: &CounterSnapshot, found: &mut Vec<(Health, String)>) {
+    match (s.window_fps_milli, s.capture_fps_milli) {
+        (Some(got), Some(want)) if want > 0 => {
+            let share = got as f64 / want as f64;
+            let health = if share < RATE_WARN {
+                Some(Health::Bad)
+            } else if share < RATE_OK {
+                Some(Health::Warn)
+            } else {
+                None
+            };
+            if let Some(h) = health {
                 found.push((
-                    Health::Bad,
+                    h,
                     format!(
-                        "{} frames captured, none sent to NDI as {}",
-                        s.capture_frames, meta.ndi_name
+                        "the capture runs at {:.2} fps of the {:.2} negotiated",
+                        got as f64 / 1000.0,
+                        want as f64 / 1000.0
                     ),
                 ));
             }
         }
+        (Some(got), _) => found.push((
+            Health::Warn,
+            format!(
+                "the capture runs at {:.2} fps with no negotiated rate to judge it by",
+                got as f64 / 1000.0
+            ),
+        )),
+        (None, _) => {}
     }
-    if let Some(target) = &meta.jxs_target {
-        if s.jxs_connected_at_ms.is_none() && up_ms > STATUS_GRACE_MS {
+    if let Some(p99) = s.window_luma_p99 {
+        if crate::luma_levels::is_black(p99.min(u64::from(u8::MAX)) as u8) {
+            found.push((
+                Health::Bad,
+                format!("the picture is black (luma p99 {p99})"),
+            ));
+        }
+    }
+    if let (Some(captured), Some(0)) = (s.window_captured, s.window_sent) {
+        if captured > 0 {
+            found.push((
+                Health::Bad,
+                format!(
+                    "{captured} frames captured in the newest window, none sent to NDI as {}",
+                    meta.ndi_name
+                ),
+            ));
+        }
+    }
+}
+
+/// The JPEG XS link to `target`: up within the grace, and its newest window fresh and not empty.
+fn judge_jxs(target: &str, s: &CounterSnapshot, found: &mut Vec<(Health, String)>) {
+    let now = s.now_mono_ms;
+    if s.jxs_connected_at_ms.is_none() {
+        if now > STATUS_GRACE_MS {
             found.push((
                 Health::Warn,
                 format!("the JPEG XS link to {target} is not up"),
             ));
         }
+        return;
     }
-    let health = found.iter().map(|(h, _)| *h).max().unwrap_or(Health::Ok);
-    (health, found.into_iter().map(|(_, p)| p).collect())
+    match (s.jxs_window_mono_ms, s.jxs_window_frames) {
+        (Some(at), _) if now.saturating_sub(at) > WINDOW_STALE_MS => found.push((
+            Health::Warn,
+            format!(
+                "the JPEG XS sender to {target} stopped: its newest window is {} s old",
+                now.saturating_sub(at) / 1000
+            ),
+        )),
+        (Some(_), Some(0)) => found.push((
+            Health::Warn,
+            format!("the JPEG XS link to {target} sent no frame in its newest window"),
+        )),
+        (None, _) if now > STATUS_GRACE_MS => found.push((
+            Health::Warn,
+            format!("the JPEG XS link to {target} is up but reports no window"),
+        )),
+        _ => {}
+    }
 }
 
 /// The machine identity file: `(machine, error)`; a missing file is neither (§7: dcontroller
@@ -138,7 +181,8 @@ pub fn read_machine(path: &std::path::Path) -> (Option<Machine>, Option<String>)
     }
 }
 
-/// The status document: the contract's fields, judged at `now_ms`. A refused machine file warns.
+/// The status document: the contract's fields, judged from the snapshot. A refused machine file
+/// warns.
 /// `switchable: false`: the capture is camera-box's systemd unit, never switched by this API.
 pub fn render_status(
     meta: &NodeMeta,
@@ -173,11 +217,11 @@ pub fn render_route(
     path: &str,
     meta: &NodeMeta,
     s: &CounterSnapshot,
-    now_ms: u64,
+    now_unix_ms: u64,
     machine_file: &std::path::Path,
 ) -> Option<String> {
     if path == crate::cambox_video_stats::PATH {
-        Some(crate::cambox_video_stats::render_json(meta, s, now_ms).to_string())
+        Some(crate::cambox_video_stats::render_json(meta, s, now_unix_ms).to_string())
     } else if path == PATH {
         Some(render_status(meta, s, read_machine(machine_file)).to_string())
     } else {

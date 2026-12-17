@@ -37,13 +37,16 @@ paths:
   comes as a vstack issue.
 - **`GET :8896/api/status` (vstack#91, camera-box#1600):** dcontroller's rig-service contract v2 on
   the same std server as `/video.json` (`cambox_video_http::route` / `spawn_routes`, the body from
-  `cambox_status::render_route`). `cambox_status::judge` is pure over one `CounterSnapshot`: bad =
-  no 5-s window after `STATUS_GRACE_MS` (15 s), the newest window older than `WINDOW_STALE_MS`
-  (15 s: the capture loop ends a window only when it gets frames), a black window
-  (`luma_levels::is_black`), the rate below `RATE_WARN` (50 %), frames captured and none sent to
-  NDI; warn = starting, the rate below `RATE_OK` (95 %: a source clock 119 ppm slow is fine), a
-  JPEG XS target whose link never came up, an unreadable `/etc/mediabox/machine.json`.
-  `switchable: false` (camera-box's systemd unit owns on/off). The machine file is read per
-  request; its parsing is the shared `rig-service` crate (vdisplay re-exports it as
-  `vdisplay_config::rig`). Loss rates stay in `/video.json`: the status has no per-reader window.
-
+  `cambox_status::render_route`). `cambox_status::judge` is pure over one `CounterSnapshot` and reads
+  only the NEWEST windows, timed on the counters' monotonic clock (`now_mono_ms`, `window_mono_ms`,
+  `jxs_window_mono_ms`; 0 = the counters' creation before the capture loop): run totals and the
+  once-set `jxs_connected_at_ms` would keep a sender that stops after a good hour `ok`, and a
+  stepped wall clock would move the verdict (PR 92 review). bad = no 5-s window after
+  `STATUS_GRACE_MS` (15 s), the newest window older than `WINDOW_STALE_MS` (15 s: the capture loop
+  ends a window only when it gets frames), a black window (`luma_levels::is_black`), the rate below
+  `RATE_WARN` (50 %), the newest window captured frames and sent none to NDI; warn = starting, the
+  rate below `RATE_OK` (95 %: a source clock 119 ppm slow is fine) or no negotiated rate, a JPEG XS
+  link not up after the grace, its newest window stale (> 15 s, windows every 5 s) or with 0 frames,
+  an unreadable `/etc/mediabox/machine.json`. `switchable: false` (camera-box's systemd unit owns
+  on/off). The machine file is read per request; its parsing is the shared `rig-service` crate
+  (vdisplay re-exports it as `vdisplay_config::rig`). Loss rates stay in `/video.json`.
