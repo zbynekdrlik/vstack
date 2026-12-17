@@ -34,6 +34,13 @@ pub struct Response {
 /// The answer to a request head (`GET /video.json HTTP/1.1 ...`); `render` builds the JSON body
 /// only for a matching GET/HEAD. `None` head = an oversize or unreadable request.
 pub fn respond(head: Option<&str>, render: impl FnOnce() -> String) -> (Response, bool) {
+    route(head, |path| {
+        (path == crate::cambox_video_stats::PATH).then(render)
+    })
+}
+
+/// The answer to a request head, `render` building the body for a path it serves (`None` = 404).
+pub fn route(head: Option<&str>, render: impl FnOnce(&str) -> Option<String>) -> (Response, bool) {
     let bad = || Response {
         status: 400,
         reason: "Bad Request",
@@ -58,7 +65,7 @@ pub fn respond(head: Option<&str>, render: impl FnOnce() -> String) -> (Response
             false,
         );
     }
-    if path != crate::cambox_video_stats::PATH {
+    let Some(body) = render(path) else {
         return (
             Response {
                 status: 404,
@@ -67,12 +74,12 @@ pub fn respond(head: Option<&str>, render: impl FnOnce() -> String) -> (Response
             },
             false,
         );
-    }
+    };
     (
         Response {
             status: 200,
             reason: "OK",
-            body: render(),
+            body,
         },
         head_only,
     )
@@ -109,11 +116,14 @@ fn read_head(stream: &mut TcpStream, deadline: Instant) -> Option<String> {
     }
 }
 
-fn serve_one(mut stream: TcpStream, render: &dyn Fn() -> String) -> std::io::Result<()> {
+fn serve_one(
+    mut stream: TcpStream,
+    render: &dyn Fn(&str) -> Option<String>,
+) -> std::io::Result<()> {
     let deadline = Instant::now() + CONNECTION_DEADLINE;
     stream.set_write_timeout(Some(CONNECTION_DEADLINE))?;
     let head = read_head(&mut stream, deadline);
-    let (r, head_only) = respond(head.as_deref(), render);
+    let (r, head_only) = route(head.as_deref(), render);
     let content_type = if r.status == 200 {
         "application/json"
     } else {
@@ -141,6 +151,13 @@ fn serve_one(mut stream: TcpStream, render: &dyn Fn() -> String) -> std::io::Res
 /// Serve `listener` forever, one connection at a time, `render` building each 200 body. A failed
 /// accept or a broken client is logged at debug level and the loop goes on.
 pub fn serve(listener: TcpListener, render: impl Fn() -> String) {
+    serve_routes(listener, move |path| {
+        (path == crate::cambox_video_stats::PATH).then(&render)
+    })
+}
+
+/// Serve `listener` forever, `render` building the 200 body of each path it serves.
+pub fn serve_routes(listener: TcpListener, render: impl Fn(&str) -> Option<String>) {
     for conn in listener.incoming() {
         match conn {
             Ok(stream) => {
