@@ -335,3 +335,26 @@ fn frames_worked_off_back_to_back_after_a_stall_are_no_loss() {
     feed(&mut g, &frames);
     assert_eq!(settle(&mut g, s + 4, t + 4.0 * P, 100), 0);
 }
+
+#[test]
+fn a_loss_inside_a_stall_worked_off_back_to_back_still_counts() {
+    // slots t, t+P (lost), t+2P, t+3P: the three delivered ones come together at t+3.5P
+    let (mut g, s, t) = running();
+    let at = t + 3.5 * P;
+    feed(&mut g, &[(s, at), (s + 1, at + 1e5), (s + 2, at + 2e5)]);
+    assert_eq!(settle(&mut g, s + 3, t + 4.0 * P, 100), 1);
+}
+
+#[test]
+fn a_fall_takes_back_only_the_newest_raises() {
+    // a real loss, then (inside the hold) a stall whose frames come back to back: the stall's
+    // raise goes, the loss stays
+    let (mut g, s, t) = running();
+    feed(&mut g, &steady(s, t + P, P, 10));
+    let late = t + 11.0 * P + 2.5 * P;
+    feed(
+        &mut g,
+        &[(s + 10, late), (s + 11, late + 1e5), (s + 12, late + 2e5)],
+    );
+    assert_eq!(settle(&mut g, s + 13, t + 14.0 * P, 100), 1);
+}

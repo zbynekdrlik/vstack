@@ -58,8 +58,12 @@ paths:
   (`av_capture::picture_gaps`: a slot line seeded from the negotiated rate and locked to the
   source; slots beyond the sequence step are missing pictures, counted only once `CONFIRM` (3)
   frames in a row show them and `HOLD` (64) frames passed without a rate change; a rate change
-  relocks on the ring's trimmed mean and drops what it raised; a stall or a no-signal pause counts
-  all its periods). PR 94 review: pairwise interval cancels counted a late frame whose successor
+  relocks on the ring's trimmed mean, only when its kept intervals are one rate (a burst of losses
+  is not), and drops what it raised; a fall takes back held raises, so frames worked off back to
+  back after a stall are no loss; a stall or a no-signal pause counts all its periods). It cannot
+  tell: jitter past ~0.2 P (false losses), a phase step later than half a period (one), a loss
+  within 64 frames before a rate change (dropped), and latch-halving (30 of 60 fps for good relocks
+  and reads 0: `capture_fps` and the status show it). PR 94 review: pairwise interval cancels counted a late frame whose successor
   was also late, and a median-seeded period never recovered from a wrong seed (and heavy jitter
   pulled the median to 2 P). Never use the phase
   tracker's `hidden_drops` for loss: it is a stamping heuristic (a frame one period late counts one,

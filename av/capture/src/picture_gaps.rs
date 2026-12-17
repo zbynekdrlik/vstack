@@ -2,7 +2,7 @@
 //! show (camera-box#1387: `capture_lost` read a source clock 119 ppm slow as a steady loss).
 //!
 //! The counter keeps the source's slot line: the time of the slot the newest frame sat on and the
-//! period, seeded from the negotiated rate (or the median of the first [`RING`] intervals) and
+//! period, seeded from the negotiated rate (or the trimmed mean of the first [`RING`] intervals) and
 //! locked to the source's own clock (phase and period follow each frame within [`INLIER`] of a
 //! slot). Each frame moves the line by the whole slots its time spans; slots beyond its sequence
 //! step are pictures the device never delivered. Their running total (`excess`) rises only for
@@ -12,7 +12,15 @@
 //! intervals more than [`RELOCK`] off the period), the line is re-seeded at that rate and the held
 //! raises are dropped, since every frame of a slower source spans more than one old slot (a change
 //! takes two such relocks: a few frames in, then one ring later). The level falls
-//! only when [`CONFIRM`] frames are all below it (a faster source), never for one early frame.
+//! only when [`CONFIRM`] frames are all below it (a faster source), never for one early frame, and
+//! a fall takes back raises still held (frames worked off back to back after a stall). The ring
+//! relocks only when its kept intervals are [`TIGHT`] (one rate), so a burst of single losses is
+//! counted, not taken for a slower source.
+//!
+//! What it cannot tell: a phase step later than half a period reads as one lost picture; jitter
+//! past ~0.2 P (3 ms at 60 fps) reads false losses; a real loss within [`HOLD`] frames before a
+//! rate change is dropped; a source delivering half its negotiated rate for good (latch-halving)
+//! relocks and reads none (the capture rate shows it).
 //!
 //! A pause without signal counts all its periods: those pictures never came.
 
@@ -34,6 +42,10 @@ pub const TRIM: usize = 4;
 
 /// The share of a period a frame may sit off its slot and still steer the line.
 pub const INLIER: f64 = 0.25;
+
+/// The kept intervals of a ring at one rate lie within this share of their mean: a ring mixing
+/// periods (a burst of losses, a rate change half way through) never re-seeds the line.
+pub const TIGHT: f64 = 0.25;
 
 /// The share off the period at which the ring's trimmed mean re-seeds the line (60 -> 50 fps is
 /// 20 %; a source clock is off by ppm).
@@ -102,16 +114,20 @@ impl PictureGaps {
             }
             self.intervals.push_back(capture_ns - last_ns);
         }
-        let mean = (self.intervals.len() == RING).then(|| {
-            // on the capture path: a copy on the stack, never an allocation per frame
-            let mut sorted = [0u64; RING];
-            for (slot, dt) in sorted.iter_mut().zip(&self.intervals) {
-                *slot = *dt;
-            }
-            sorted.sort_unstable();
-            let kept = &sorted[TRIM..RING - TRIM];
-            kept.iter().sum::<u64>() as f64 / kept.len() as f64
-        });
+        let mean = (self.intervals.len() == RING)
+            .then(|| {
+                // on the capture path: a copy on the stack, never an allocation per frame
+                let mut sorted = [0u64; RING];
+                for (slot, dt) in sorted.iter_mut().zip(&self.intervals) {
+                    *slot = *dt;
+                }
+                sorted.sort_unstable();
+                let kept = &sorted[TRIM..RING - TRIM];
+                let mean = kept.iter().sum::<u64>() as f64 / kept.len() as f64;
+                // only a ring of one rate: a mix of P and 2 P intervals is a burst of losses
+                ((kept[kept.len() - 1] - kept[0]) as f64 <= TIGHT * mean).then_some(mean)
+            })
+            .flatten();
         let period = match (self.period_ns, mean) {
             (Some(p), Some(m)) if !(1.0 - RELOCK..=1.0 + RELOCK).contains(&(m / p)) => None,
             (Some(p), _) => Some(p),
@@ -148,6 +164,14 @@ impl PictureGaps {
             let low = self.recent.iter().copied().min().unwrap_or(self.level);
             let high = self.recent.iter().copied().max().unwrap_or(self.level);
             let next = self.level.clamp(low, high);
+            // a fall takes back the raises still held, newest first: frames worked off back to
+            // back after a stall rise above the level and fall again
+            let mut fall = (self.level - next).max(0) as u64;
+            for (_, n) in self.held.iter_mut().rev() {
+                let back = fall.min(*n);
+                *n -= back;
+                fall -= back;
+            }
             self.held
                 .push_back((self.frames, (next - self.level).max(0) as u64));
             self.level = next;
