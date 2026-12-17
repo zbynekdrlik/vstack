@@ -163,9 +163,8 @@ fn an_unreadable_machine_file_warns_and_a_missing_one_does_not() {
 
 #[test]
 fn the_machine_file_is_read_missing_or_refused() {
-    let dir = std::env::temp_dir().join(format!("cambox-status-91-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let f = dir.join("machine.json");
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("machine.json");
     assert_eq!(read_machine(&f), (None, None));
     std::fs::write(
         &f,
@@ -177,7 +176,6 @@ fn the_machine_file_is_read_missing_or_refused() {
     std::fs::write(&f, "{").unwrap();
     let (m, e) = read_machine(&f);
     assert!(m.is_none() && e.is_some());
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
