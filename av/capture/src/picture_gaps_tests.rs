@@ -113,3 +113,127 @@ fn frames_without_a_timestamp_or_out_of_order_are_skipped() {
     g.note(s + 4, (t + 5.0 * P) as u64);
     assert_eq!(g.missing(), 0);
 }
+
+#[test]
+fn the_seed_is_the_median_so_an_odd_interval_in_it_does_not_skew_the_period() {
+    let mut g = PictureGaps::new();
+    // the seed holds one half and one one-and-a-half period interval
+    let mut t = 1e9;
+    g.note(1, t as u64);
+    for i in 0..SEED_INTERVALS as u32 {
+        t += match i {
+            3 => 0.5 * P,
+            4 => 1.5 * P,
+            _ => P,
+        };
+        g.note(2 + i, t as u64);
+    }
+    assert!(
+        (g.period_ns().unwrap() - P).abs() < 2.0,
+        "{:?}",
+        g.period_ns()
+    );
+    feed(&mut g, &steady(2 + SEED_INTERVALS as u32, t + P, P, 50));
+    assert_eq!(g.missing(), 0);
+}
+
+#[test]
+fn the_period_follows_a_source_that_changes_slowly_but_not_a_sequence_gap() {
+    let (mut g, s, t) = seeded();
+    // 2000 frames at 1 % longer: the period follows
+    feed(&mut g, &steady(s, t, P * 1.01, 2_000));
+    assert!(
+        (g.period_ns().unwrap() / (P * 1.01) - 1.0).abs() < 1e-4,
+        "{:?}",
+        g.period_ns()
+    );
+    // intervals of two periods with a sequence step of two leave it where it is
+    let (mut g, s, t) = seeded();
+    let frames: Vec<(u32, f64)> = (0..200u32)
+        .map(|i| (s + 2 * i, t + 2.0 * f64::from(i) * P))
+        .collect();
+    feed(&mut g, &frames);
+    assert!(
+        (g.period_ns().unwrap() - P).abs() < 2.0,
+        "{:?}",
+        g.period_ns()
+    );
+    // nor does an interval that held a missing picture
+    let (mut g, s, t) = seeded();
+    for k in 0..50u32 {
+        let base = t + f64::from(k) * 3.0 * P;
+        feed(
+            &mut g,
+            &[(s + 2 * k, base), (s + 2 * k + 1, base + 2.0 * P)],
+        );
+    }
+    assert!(
+        (g.period_ns().unwrap() - P).abs() < 2.0,
+        "{:?}",
+        g.period_ns()
+    );
+}
+
+#[test]
+fn a_repeated_sequence_number_is_a_new_start_not_a_picture() {
+    let (mut g, s, t) = seeded();
+    feed(
+        &mut g,
+        &[
+            (s, t),
+            (s, t + P),
+            (s + 1, t + 2.0 * P),
+            (s + 2, t + 3.0 * P),
+        ],
+    );
+    assert_eq!(g.missing(), 0);
+}
+
+#[test]
+fn a_new_start_settles_what_waited() {
+    // a missing picture waits for the next interval; a step back, or a time that did not
+    // advance, counts it instead of reading an interval across the break
+    for (seq, dt) in [(0u32, 3.0), (2, 2.0)] {
+        let (mut g, s, t) = seeded();
+        g.note(s, (t + P) as u64); // one picture missing, waiting
+        let next = if seq == 0 { s.wrapping_sub(5) } else { s + 1 };
+        let time = if seq == 0 { t + dt * P } else { t + P };
+        g.note(next, time as u64);
+        assert_eq!(g.missing(), 1, "{seq}");
+    }
+}
+
+#[test]
+fn only_the_part_a_short_interval_cancels_is_no_loss() {
+    // one picture lost and the next frame a period late (two missing), then a frame right
+    // behind it: the late one cancels, the lost one stays
+    let (mut g, s, t) = seeded();
+    feed(&mut g, &[(s, t + 2.0 * P), (s + 1, t + 2.1 * P)]);
+    feed(&mut g, &steady(s + 2, t + 3.0 * P, P, 5));
+    assert_eq!(g.missing(), 1);
+    // an early frame, then an interval with two missing: one of them is the early frame's
+    let (mut g, s, t) = seeded();
+    feed(&mut g, &[(s, t - 0.6 * P), (s + 1, t + 2.0 * P)]);
+    feed(&mut g, &steady(s + 2, t + 3.0 * P, P, 5));
+    assert_eq!(g.missing(), 1);
+}
+
+#[test]
+fn a_huge_forward_sequence_step_is_a_new_start() {
+    let (mut g, s, t) = seeded();
+    g.note(s, (t + P) as u64); // waiting: one missing
+    g.note(s + MAX_STEP + 1, (t + 2.0 * P) as u64);
+    assert_eq!(
+        g.missing(),
+        1,
+        "settled by the new start, not cancelled by a huge negative"
+    );
+    let (mut g, s, t) = seeded();
+    g.note(s, (t + P) as u64);
+    g.note(s + MAX_STEP, (t + 2.0 * P) as u64);
+    assert_eq!(
+        g.missing(),
+        0,
+        "read as an interval: the step covers the missing picture"
+    );
+}

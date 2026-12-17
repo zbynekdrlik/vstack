@@ -14,6 +14,9 @@ pub const SEED_INTERVALS: usize = 16;
 /// The period follows each on-time interval by 1/`PERIOD_FOLLOW` of its difference.
 pub const PERIOD_FOLLOW: f64 = 64.0;
 
+/// A larger forward sequence step is a new start (a stream restart), not an interval.
+pub const MAX_STEP: u32 = 1 << 16;
+
 /// Pictures missing in a capture's timestamps beyond its sequence gaps.
 #[derive(Debug, Clone, Default)]
 pub struct PictureGaps {
@@ -44,7 +47,7 @@ impl PictureGaps {
             return;
         };
         let step = sequence.wrapping_sub(last_seq);
-        if step == 0 || step > i32::MAX as u32 || capture_ns <= last_ns {
+        if step == 0 || step > MAX_STEP || capture_ns <= last_ns {
             self.settle();
             self.last = Some((sequence, capture_ns));
             return;
@@ -65,13 +68,14 @@ impl PictureGaps {
             self.period_ns = Some(period + (dt as f64 - period) / PERIOD_FOLLOW);
         }
         // a late frame's long interval and the short one after it (or the other way round)
-        // cancel; what is left of the earlier one is settled
-        let mut now = missing;
-        if self.unsettled.signum() * now.signum() < 0 {
-            let cancel = self.unsettled.abs().min(now.abs());
-            self.unsettled -= cancel * self.unsettled.signum();
-            now -= cancel * now.signum();
-        }
+        // cancel; what is left of the earlier one is settled, of the new one waits
+        let both = self.unsettled + missing;
+        let (earlier, now) = match (self.unsettled.signum(), missing.signum()) {
+            (1, -1) => (both.max(0), both.min(0)),
+            (-1, 1) => (0, both.max(0)),
+            _ => (self.unsettled, missing),
+        };
+        self.unsettled = earlier;
         self.settle();
         self.unsettled = now;
     }
