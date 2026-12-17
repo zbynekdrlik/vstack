@@ -31,7 +31,7 @@ fn doc(c: &CamboxVideoCounters) -> Value {
 
 #[test]
 fn a_slow_source_clock_repeats_pictures_but_loses_none() {
-    // cam7, 15.12.2026: every few windows the grid repeats one picture, no device gap
+    // a source 119 ppm slow: every few windows the grid repeats one picture, no device gap
     let c = CamboxVideoCounters::default();
     c.note_capture_window(&window(299, 300, 0));
     c.note_capture_clock(0, Some(-119.2));

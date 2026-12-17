@@ -1,5 +1,5 @@
 //! vstack#93: pictures missing in a capture's own timestamps, the loss a V4L2 sequence gap does not
-//! show (camera-box#1387: `capture_lost` read a source clock 119 ppm slow as a steady loss).
+//! show (camera-box#1387: `capture_lost` counts a slow source clock and a lost picture alike).
 //!
 //! The counter keeps the source's slot line: the time of the slot the newest frame sat on and the
 //! period, seeded from the negotiated rate (or the trimmed mean of the first [`RING`] intervals) and

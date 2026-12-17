@@ -34,14 +34,14 @@
 //! `capture_window_at` (when that window ended, so a reader can tell a stalled capture). Null until
 //! known. Additive keys: the schema stays 1 (dcontroller refuses a newer one).
 //!
-//! vstack#93 (camera-box#1387) tells a slow source clock apart from lost pictures: `capture_lost`
-//! is the emit grid's repeats whatever their cause (cam7's source, 119 ppm slow, repeats one picture
-//! every few windows). The top level also carries `capture_gap_pictures` (pictures missing in the
+//! vstack#93 (camera-box#1387) tells the grid's repeats apart from lost pictures: `capture_lost` is
+//! the emit grid's repeats whatever their cause (a source clock slower than the grid, or a picture
+//! the card never delivered). The top level also carries `capture_gap_pictures` (pictures missing in the
 //! capture timestamps beyond the sequence gaps, `av_capture::picture_gaps`: a late frame is no
 //! loss, a stall is all its periods), `capture_lost_pictures` (`capture_dropped` +
 //! `capture_gap_pictures`: the pictures the device never delivered; corrupted buffers are
 //! `capture_corrupted`) and `source_rate_ppm`: the source's frame rate against the EMIT grid,
-//! negative = slower (cam7 -119), +1 000 000 on a box that captures 60 and emits 30; `null` with no
+//! negative = slower, +1 000 000 on a box that captures 60 and emits 30; `null` with no
 //! genlock grid and for the first minute after the phase fit (re-)seeds. A loss gate reads
 //! `capture_lost_pictures`.
 

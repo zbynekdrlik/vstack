@@ -52,8 +52,12 @@ paths:
   on/off). The machine file is read per request; its parsing is the shared `rig-service` crate
   (vdisplay re-exports it as `vdisplay_config::rig`). Loss rates stay in `/video.json`.
 - **`capture_lost` is not a picture loss (vstack#93, camera-box#1387):** it is the emit grid's
-  repeats (`sent - captured` per window), so a source whose clock is slower than the grid
-  (cam7, -119 ppm) raises it evenly with nothing lost. The pictures the device never delivered are
+  repeats (`sent - captured` per window), so a source whose clock is slower than the grid raises it
+  evenly with nothing lost. cam7's 28 an hour were first read as such a clock (119 ppm slow); its
+  journal says otherwise (15.-16.12.2026): `src_ppm` +7, 126 `hidden_drops`, and their times wander
+  7.5 slots off an even rate (two clocks stay within one), so the card really delivered nothing
+  there. Check `src_ppm` and the spacing of the `hidden drop` lines before calling a steady loss a
+  clock. The pictures the device never delivered are
   `capture_lost_pictures` = `capture_dropped` (V4L2 sequence gaps) + `capture_gap_pictures`
   (`av_capture::picture_gaps`: a slot line seeded from the negotiated rate and locked to the
   source; slots beyond the sequence step are missing pictures, counted only once `CONFIRM` (3)
