@@ -369,9 +369,8 @@ impl CamboxVideoCounters {
             .store(gap_pictures_total, Ordering::Relaxed);
         let milli = source_rate_ppm
             .filter(|p| p.is_finite())
-            .map_or(PPM_NONE, |p| {
-                ((p * 1000.0).round() as i64).max(PPM_NONE + 1)
-            });
+            // an absurd reading saturates to PPM_NONE: unknown
+            .map_or(PPM_NONE, |p| (p * 1000.0).round() as i64);
         self.source_rate_ppm_milli.store(milli, Ordering::Relaxed);
     }
 
