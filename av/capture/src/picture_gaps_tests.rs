@@ -130,7 +130,7 @@ fn compressed_start_up_intervals_do_not_count() {
 }
 
 #[test]
-fn without_a_rate_the_median_of_the_first_intervals_seeds_the_period() {
+fn without_a_rate_the_trimmed_mean_of_the_first_intervals_seeds_the_period() {
     let mut g = PictureGaps::new(None);
     let mut t = 1e9;
     g.note(1, t as u64);
@@ -284,4 +284,54 @@ fn an_on_time_frame_moves_the_line_an_eighth_of_its_offset() {
     g.note(s, (t + 0.2 * P) as u64);
     let moved = g.line_ns - (before + P);
     assert!((moved / (0.2 * P) - PHASE_GAIN).abs() < 1e-3, "{moved}");
+}
+
+#[test]
+fn a_burst_of_real_losses_is_no_rate_change() {
+    // single pictures missing close together leave 2 P intervals among P ones: never a relock
+    for (losses, every) in [(6u32, 5u32), (12, 2), (200, 3)] {
+        let (mut g, s, t) = running();
+        let mut frames = Vec::new();
+        let (mut seq, mut slot) = (s, 0.0);
+        for i in 0..losses * every {
+            if i % every == 0 {
+                slot += 1.0; // this slot's picture never came
+            }
+            frames.push((seq, t + slot * P));
+            seq += 1;
+            slot += 1.0;
+        }
+        feed(&mut g, &frames);
+        assert_eq!(
+            settle(&mut g, seq, t + slot * P, 100),
+            u64::from(losses),
+            "{losses}/{every}"
+        );
+    }
+}
+
+#[test]
+fn frames_worked_off_back_to_back_after_a_stall_are_no_loss() {
+    // the frames due at t, t+P, ... held up and delivered together, then on time again
+    for (late, n) in [(1.5, 2u32), (2.5, 3), (3.5, 4)] {
+        let (mut g, s, t) = running();
+        let frames: Vec<(u32, f64)> = (0..n)
+            .map(|i| (s + i, t + late * P + f64::from(i) * 1e5))
+            .collect();
+        feed(&mut g, &frames);
+        assert_eq!(
+            settle(&mut g, s + n, t + f64::from(n) * P, 100),
+            0,
+            "{late}"
+        );
+    }
+    // delays decaying 0.9 / 0.7 / 0.55 / 0.3 P
+    let (mut g, s, t) = running();
+    let frames: Vec<(u32, f64)> = [0.9, 0.7, 0.55, 0.3]
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (s + i as u32, t + (i as f64 + d) * P))
+        .collect();
+    feed(&mut g, &frames);
+    assert_eq!(settle(&mut g, s + 4, t + 4.0 * P, 100), 0);
 }
