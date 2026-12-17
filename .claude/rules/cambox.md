@@ -51,3 +51,10 @@ paths:
   nothing to NDI only warns (the first window's clock starts before the device streams). `switchable: false` (camera-box's systemd unit owns
   on/off). The machine file is read per request; its parsing is the shared `rig-service` crate
   (vdisplay re-exports it as `vdisplay_config::rig`). Loss rates stay in `/video.json`.
+- **`capture_lost` is not a picture loss (vstack#93, camera-box#1387):** it is the emit grid's
+  repeats (`sent - captured` per window), so a source whose clock is slower than the grid
+  (cam7, -119 ppm) raises it evenly with nothing lost. The pictures really missing at the device
+  are `capture_lost_pictures` = `capture_dropped` (V4L2 sequence gaps) + `capture_hidden_drops`
+  (the phase tracker's frames skipped without a sequence step, `CapturePhase::hidden_drops`);
+  `source_rate_ppm` is `CapturePhase::source_rate_ppm`. Read a loss from `capture_lost_pictures`.
+

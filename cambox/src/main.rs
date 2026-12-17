@@ -1825,6 +1825,12 @@ async fn run_capture_loop(
                         );
                         // Issue 1592 -- and its input: the captured rate and the newest luma sample
                         // (a black input reads `p99=0`, the 12.12 cam1 / cam3 / cam4 windows).
+                        // vstack#93 -- and what tells a slow source clock apart from lost
+                        // pictures: the phase tracker's hidden drops and the source's rate.
+                        video_counters.note_capture_clock(
+                            capture_phase.hidden_drops(),
+                            capture_phase.source_rate_ppm(out_interval_ns),
+                        );
                         video_counters.note_capture_input(
                             &camera_box::cambox_video_stats::InputWindow {
                                 fps: cap_fps,

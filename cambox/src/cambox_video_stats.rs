@@ -33,6 +33,14 @@
 //! newest 5-s window's `capture_fps`, `luma_p99`, `black` ([`crate::luma_levels::is_black`]) and
 //! `capture_window_at` (when that window ended, so a reader can tell a stalled capture). Null until
 //! known. Additive keys: the schema stays 1 (dcontroller refuses a newer one).
+//!
+//! vstack#93 (camera-box#1387) tells a slow source clock apart from lost pictures: `capture_lost`
+//! is the emit grid's repeats whatever their cause (cam7's source, 119 ppm slow, repeats one picture
+//! every few windows), so the top level also carries `capture_hidden_drops` (frames the device
+//! skipped without a sequence step, the phase tracker's count), `capture_lost_pictures`
+//! (`capture_dropped` + `capture_hidden_drops`: the pictures really missing at the device) and
+//! `source_rate_ppm` (the source against the emit grid, `null` until the fit spans its minute).
+//! A loss gate reads `capture_lost_pictures`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -349,7 +357,14 @@ impl CamboxVideoCounters {
 
     /// vstack#93: at each window, the phase tracker's cumulative hidden drops and the source
     /// clock against the emit grid.
-    pub fn note_capture_clock(&self, _hidden_drops_total: u64, _source_rate_ppm: Option<f64>) {}
+    pub fn note_capture_clock(&self, hidden_drops_total: u64, source_rate_ppm: Option<f64>) {
+        self.capture_hidden_drops
+            .store(hidden_drops_total, Ordering::Relaxed);
+        let milli = source_rate_ppm
+            .filter(|p| p.is_finite())
+            .map_or(NONE, |p| (p * 1000.0).round() as i64 as u64);
+        self.source_rate_ppm_milli.store(milli, Ordering::Relaxed);
+    }
 
     /// ms on the counters' monotonic clock (0 = when they were made).
     fn mono_ms(&self) -> u64 {
@@ -467,8 +482,8 @@ impl CamboxVideoCounters {
             window_sent: opt(&self.window_sent),
             jxs_window_mono_ms: opt(&self.jxs_window_mono_ms),
             jxs_window_frames: opt(&self.jxs_window_frames),
-            capture_hidden_drops: 0,
-            source_rate_ppm_milli: None,
+            capture_hidden_drops: get(&self.capture_hidden_drops),
+            source_rate_ppm_milli: opt(&self.source_rate_ppm_milli).map(|m| m as i64),
         }
     }
 }
@@ -724,6 +739,12 @@ pub fn render_json(meta: &NodeMeta, s: &CounterSnapshot, read_at_unix_ms: u64) -
         "capture_lost": s.capture_lost,
         "capture_dropped": s.capture_dropped,
         "capture_corrupted": s.capture_corrupted,
+        // vstack#93: `capture_lost` is the emit grid's repeats, whatever their cause (a source
+        // clock slower than the grid repeats a picture now and then); the pictures really
+        // missing at the device are its sequence gaps plus the frames it skipped without one.
+        "capture_hidden_drops": s.capture_hidden_drops,
+        "capture_lost_pictures": s.capture_dropped.saturating_add(s.capture_hidden_drops),
+        "source_rate_ppm": s.source_rate_ppm_milli.map(|m| m as f64 / 1000.0),
         "emit_frames": s.emit_frames,
         "send_dropped_busy": s.jxs_dropped_busy,
         "capture_format": capture_format,
