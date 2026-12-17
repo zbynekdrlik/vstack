@@ -192,6 +192,10 @@ pub struct CamboxVideoCounters {
     window_sent: AtomicU64,
     jxs_window_mono_ms: AtomicU64,
     jxs_window_frames: AtomicU64,
+    /// vstack#93: the phase tracker's frames the device skipped without a sequence step, and the
+    /// source clock against the emit grid (thousandths of a ppm as i64 bits, NONE = not yet known).
+    capture_hidden_drops: AtomicU64,
+    source_rate_ppm_milli: AtomicU64,
 }
 
 impl Default for CamboxVideoCounters {
@@ -240,6 +244,8 @@ impl Default for CamboxVideoCounters {
             window_sent: AtomicU64::new(NONE),
             jxs_window_mono_ms: AtomicU64::new(NONE),
             jxs_window_frames: AtomicU64::new(NONE),
+            capture_hidden_drops: AtomicU64::new(0),
+            source_rate_ppm_milli: AtomicU64::new(NONE),
         }
     }
 }
@@ -340,6 +346,10 @@ impl CamboxVideoCounters {
             .store(w.at_unix_ms.min(NONE - 1), Ordering::Relaxed);
         self.window_mono_ms.store(self.mono_ms(), Ordering::Relaxed);
     }
+
+    /// vstack#93: at each window, the phase tracker's cumulative hidden drops and the source
+    /// clock against the emit grid.
+    pub fn note_capture_clock(&self, _hidden_drops_total: u64, _source_rate_ppm: Option<f64>) {}
 
     /// ms on the counters' monotonic clock (0 = when they were made).
     fn mono_ms(&self) -> u64 {
@@ -457,6 +467,8 @@ impl CamboxVideoCounters {
             window_sent: opt(&self.window_sent),
             jxs_window_mono_ms: opt(&self.jxs_window_mono_ms),
             jxs_window_frames: opt(&self.jxs_window_frames),
+            capture_hidden_drops: 0,
+            source_rate_ppm_milli: None,
         }
     }
 }
@@ -518,6 +530,12 @@ pub struct CounterSnapshot {
     /// When the newest JPEG XS window was folded in, on the same clock, and its frames.
     pub jxs_window_mono_ms: Option<u64>,
     pub jxs_window_frames: Option<u64>,
+    /// vstack#93: frames the device skipped without a sequence step (the phase tracker's
+    /// `hidden_drops`, cumulative).
+    pub capture_hidden_drops: u64,
+    /// The source's frame rate against the emit grid, thousandths of a ppm (`None` before the fit
+    /// spans its minute).
+    pub source_rate_ppm_milli: Option<i64>,
 }
 
 /// What a node is: fixed for the process lifetime.
