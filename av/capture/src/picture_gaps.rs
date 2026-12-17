@@ -10,17 +10,23 @@
 //! behind it, fall back to the line by themselves. A raise is held [`HOLD`] frames before it
 //! counts: if the source's rate changed in that time (the trimmed mean of the last [`RING`]
 //! intervals more than [`RELOCK`] off the period), the line is re-seeded at that rate and the held
-//! raises are dropped, since every frame of a slower source spans more than one old slot (a change
-//! takes two such relocks: a few frames in, then one ring later). The level falls
-//! only when [`CONFIRM`] frames are all below it (a faster source), never for one early frame, and
-//! a fall takes back raises still held (frames worked off back to back after a stall). The ring
-//! relocks only when its kept intervals are [`TIGHT`] (one rate), so a burst of single losses is
-//! counted, not taken for a slower source.
+//! raises are dropped, since every frame of a slower source spans more than one old slot. The ring
+//! relocks only when its kept intervals are [`TIGHT`] (one rate): a burst of single losses is
+//! counted, not taken for a slower source, and a rate change relocks once the ring is all new. The
+//! level falls only when [`CONFIRM`] frames are all below it (a faster source), never for one early
+//! frame, and a fall takes back raises still held (frames worked off back to back after a stall).
 //!
-//! What it cannot tell: a phase step later than half a period reads as one lost picture; jitter
-//! past ~0.2 P (3 ms at 60 fps) reads false losses; a real loss within [`HOLD`] frames before a
-//! rate change is dropped; a source delivering half its negotiated rate for good (latch-halving)
-//! relocks and reads none (the capture rate shows it).
+//! What timestamps cannot tell (PR 94 reviews):
+//! - a phase step later than half a period reads as one lost picture, and one earlier within
+//!   [`HOLD`] frames of a real loss takes that loss back;
+//! - jitter past ~0.2 P (3 ms at 60 fps) reads false losses, and 1 ms or more of it can leak a few
+//!   around a 60 -> 50 fps change (the ring turns tight after the hold);
+//! - a real loss within [`HOLD`] frames before a rate change is dropped;
+//! - half the pictures missing for 28 frames or more (latch-halving) is a rate change: it reads
+//!   none from then on (the capture rate shows it);
+//! - a source whose intervals alternate (50 fps on 60 Hz slots, 24 fps as 2:3) never relocks and
+//!   counts every empty slot of the negotiated rate;
+//! - a card on its own clock that skips a slot when a slower source has no new picture.
 //!
 //! A pause without signal counts all its periods: those pictures never came.
 
@@ -30,7 +36,7 @@ use std::collections::VecDeque;
 pub const CONFIRM: usize = 3;
 
 /// Frames a confirmed raise waits before it counts (a rate change in that time drops it): longer
-/// than the two relocks a rate change takes (a few frames, then one whole [`RING`]).
+/// than the one [`RING`] a rate change takes to relock.
 pub const HOLD: u64 = 64;
 
 /// Intervals (sequence step 1) the period is checked against (and seeded from, with no rate).
