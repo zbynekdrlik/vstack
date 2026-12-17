@@ -8,9 +8,11 @@
 //! step are pictures the device never delivered. Their running total (`excess`) rises only for
 //! good once [`CONFIRM`] frames in a row show it: a frame delivered late, and the smaller delays
 //! behind it, fall back to the line by themselves. A raise is held [`HOLD`] frames before it
-//! counts: if the source's rate changed in that time (the median of the last [`RING`] intervals
-//! more than [`RELOCK`] off the period), the line is re-seeded at the new rate and the held raises
-//! are dropped, since every frame of a slower source spans more than one old slot.
+//! counts: if the source's rate changed in that time (the trimmed mean of the last [`RING`]
+//! intervals more than [`RELOCK`] off the period), the line is re-seeded at that rate and the held
+//! raises are dropped, since every frame of a slower source spans more than one old slot (a change
+//! takes two such relocks: a few frames in, then one ring later). The level falls
+//! only when [`CONFIRM`] frames are all below it (a faster source), never for one early frame.
 //!
 //! A pause without signal counts all its periods: those pictures never came.
 
@@ -19,24 +21,30 @@ use std::collections::VecDeque;
 /// Frames in a row that must show a raise of the missing total before it is real.
 pub const CONFIRM: usize = 3;
 
-/// Frames a confirmed raise waits before it counts (a rate change in that time drops it).
-pub const HOLD: u64 = 32;
+/// Frames a confirmed raise waits before it counts (a rate change in that time drops it): longer
+/// than the two relocks a rate change takes (a few frames, then one whole [`RING`]).
+pub const HOLD: u64 = 64;
 
 /// Intervals (sequence step 1) the period is checked against (and seeded from, with no rate).
 pub const RING: usize = 32;
 
+/// The shortest and the longest [`TRIM`] intervals of the ring are left out of its mean (a stall,
+/// a late frame's long and short interval, heavy jitter).
+pub const TRIM: usize = 4;
+
 /// The share of a period a frame may sit off its slot and still steer the line.
 pub const INLIER: f64 = 0.25;
 
-/// The share off the period at which the recent intervals' median re-seeds the line.
-pub const RELOCK: f64 = 0.25;
+/// The share off the period at which the ring's trimmed mean re-seeds the line (60 -> 50 fps is
+/// 20 %; a source clock is off by ppm).
+pub const RELOCK: f64 = 0.05;
 
 /// A larger forward sequence step is a new start (a stream restart), not an interval.
 pub const MAX_STEP: u32 = 1 << 16;
 
 /// How much of a frame's offset from its slot moves the line's phase, and its period.
-const PHASE_GAIN: f64 = 1.0 / 8.0;
-const PERIOD_GAIN: f64 = 1.0 / 256.0;
+const PHASE_GAIN: f64 = 0.125;
+const PERIOD_GAIN: f64 = 0.004;
 
 /// Pictures missing in a capture's timestamps beyond its sequence gaps.
 #[derive(Debug, Clone)]
@@ -74,7 +82,89 @@ impl PictureGaps {
     /// One delivered frame: its V4L2 sequence and its capture time (monotonic ns, 0 = none). A
     /// frame with no time, a sequence that steps back or jumps past [`MAX_STEP`], and a time that
     /// did not advance start a new run on that frame (raises already confirmed still count).
-    pub fn note(&mut self, _sequence: u32, _capture_ns: u64) {}
+    pub fn note(&mut self, sequence: u32, capture_ns: u64) {
+        if capture_ns == 0 {
+            self.last = None;
+            return;
+        }
+        let Some((last_seq, last_ns)) = self.last.replace((sequence, capture_ns)) else {
+            self.new_run(capture_ns);
+            return;
+        };
+        let step = sequence.wrapping_sub(last_seq);
+        if step == 0 || step > MAX_STEP || capture_ns <= last_ns {
+            self.new_run(capture_ns);
+            return;
+        }
+        if step == 1 {
+            if self.intervals.len() == RING {
+                self.intervals.pop_front();
+            }
+            self.intervals.push_back(capture_ns - last_ns);
+        }
+        let mean = (self.intervals.len() == RING).then(|| {
+            let mut sorted: Vec<u64> = self.intervals.iter().copied().collect();
+            sorted.sort_unstable();
+            let kept = &sorted[TRIM..RING - TRIM];
+            kept.iter().sum::<u64>() as f64 / kept.len() as f64
+        });
+        let period = match (self.period_ns, mean) {
+            (Some(p), Some(m)) if !(1.0 - RELOCK..=1.0 + RELOCK).contains(&(m / p)) => None,
+            (Some(p), _) => Some(p),
+            (None, _) => None,
+        };
+        let Some(period) = period else {
+            // no rate yet, or the source's rate changed: seed the line here, drop what it raised,
+            // and read the next ring on the new line only
+            if let Some(m) = mean {
+                self.period_ns = Some(m);
+                self.held.clear();
+                self.intervals.clear();
+                self.new_run(capture_ns);
+            }
+            return;
+        };
+        self.frames += 1;
+        let t = capture_ns as f64;
+        let slots = ((t - self.line_ns) / period).round().max(0.0);
+        self.line_ns += slots * period;
+        let off = t - self.line_ns;
+        if (-INLIER * period..INLIER * period).contains(&off) {
+            self.line_ns += off * PHASE_GAIN;
+            self.period_ns = Some(period + off * PERIOD_GAIN);
+        }
+        self.excess += slots as i64 - i64::from(step);
+        if self.recent.len() == CONFIRM {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(self.excess);
+        if self.recent.len() == CONFIRM {
+            // a level moves only when all CONFIRM frames are past it: up = pictures missing,
+            // down = a faster source (an early frame alone moves nothing)
+            let low = self.recent.iter().copied().min().unwrap_or(self.level);
+            let high = self.recent.iter().copied().max().unwrap_or(self.level);
+            let next = self.level.clamp(low, high);
+            self.held
+                .push_back((self.frames, (next - self.level).max(0) as u64));
+            self.level = next;
+        }
+        while let Some(&(at, n)) = self.held.front() {
+            if at + HOLD > self.frames {
+                break;
+            }
+            self.missing += n;
+            self.held.pop_front();
+        }
+    }
+
+    /// A new run starts on the frame at `capture_ns`: its line, the raises confirmed so far count.
+    fn new_run(&mut self, capture_ns: u64) {
+        self.missing += self.held.drain(..).map(|(_, n)| n).sum::<u64>();
+        self.line_ns = capture_ns as f64;
+        self.excess = 0;
+        self.level = 0;
+        self.recent.clear();
+    }
 
     /// Pictures missing so far that have counted.
     pub fn missing(&self) -> u64 {

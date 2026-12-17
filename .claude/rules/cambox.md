@@ -55,8 +55,13 @@ paths:
   repeats (`sent - captured` per window), so a source whose clock is slower than the grid
   (cam7, -119 ppm) raises it evenly with nothing lost. The pictures the device never delivered are
   `capture_lost_pictures` = `capture_dropped` (V4L2 sequence gaps) + `capture_gap_pictures`
-  (`av_capture::picture_gaps`: each interval read as `round(dt / period) - sequence step`, a late
-  frame's long and short intervals cancel, a stall counts all its periods). Never use the phase
+  (`av_capture::picture_gaps`: a slot line seeded from the negotiated rate and locked to the
+  source; slots beyond the sequence step are missing pictures, counted only once `CONFIRM` (3)
+  frames in a row show them and `HOLD` (64) frames passed without a rate change; a rate change
+  relocks on the ring's trimmed mean and drops what it raised; a stall or a no-signal pause counts
+  all its periods). PR 94 review: pairwise interval cancels counted a late frame whose successor
+  was also late, and a median-seeded period never recovered from a wrong seed (and heavy jitter
+  pulled the median to 2 P). Never use the phase
   tracker's `hidden_drops` for loss: it is a stamping heuristic (a frame one period late counts one,
   a stall past `MAX_SEQ_ADVANCE` re-seeds and counts none; PR 94 review). `source_rate_ppm` =
   `CapturePhase::source_rate_ppm`, against the EMIT grid, null without genlock and a minute after a

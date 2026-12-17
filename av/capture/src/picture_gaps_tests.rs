@@ -50,7 +50,7 @@ fn one_missing_picture_counts_once_confirmed_and_held() {
 fn a_stall_of_nine_periods_is_nine_pictures() {
     let (mut g, s, t) = running();
     feed(&mut g, &steady(s, t + 9.0 * P, P, 5));
-    assert_eq!(settle(&mut g, s + 5, t + 14.0 * P, 40), 9);
+    assert_eq!(settle(&mut g, s + 5, t + 14.0 * P, 100), 9);
 }
 
 #[test]
@@ -59,7 +59,7 @@ fn late_frames_and_the_delays_behind_them_are_no_loss() {
     for (a, b) in [(1.0, 0.0), (0.6, 0.3), (0.55, 0.52), (0.7, 0.6), (0.9, 0.7)] {
         let (mut g, s, t) = running();
         feed(&mut g, &[(s, t + a * P), (s + 1, t + (1.0 + b) * P)]);
-        assert_eq!(settle(&mut g, s + 2, t + 2.0 * P, 60), 0, "{a} {b}");
+        assert_eq!(settle(&mut g, s + 2, t + 2.0 * P, 100), 0, "{a} {b}");
     }
 }
 
@@ -75,21 +75,21 @@ fn a_stall_whose_frames_come_back_to_back_is_no_loss() {
             (s + 2, t + 1.5 * P + 2e5),
         ],
     );
-    assert_eq!(settle(&mut g, s + 3, t + 3.0 * P, 60), 0);
+    assert_eq!(settle(&mut g, s + 3, t + 3.0 * P, 100), 0);
 }
 
 #[test]
 fn an_early_frame_then_a_late_one_is_no_loss() {
     let (mut g, s, t) = running();
     feed(&mut g, &[(s, t - 0.6 * P), (s + 1, t + 1.6 * P)]);
-    assert_eq!(settle(&mut g, s + 2, t + 2.0 * P, 60), 0);
+    assert_eq!(settle(&mut g, s + 2, t + 2.0 * P, 100), 0);
 }
 
 #[test]
 fn a_sequence_gap_is_not_counted_again() {
     // the device's own count of skipped frames is `capture_dropped`
     let (mut g, s, t) = running();
-    assert_eq!(settle(&mut g, s + 2, t + 2.0 * P, 60), 0);
+    assert_eq!(settle(&mut g, s + 2, t + 2.0 * P, 100), 0);
 }
 
 #[test]
@@ -116,7 +116,7 @@ fn a_rate_change_relocks_and_drops_what_it_raised() {
         // and a real loss on the new rate still counts
         let s2 = s + 600;
         let t2 = t + 600.0 * P * to;
-        feed(&mut g, &steady(s2, t2 + 3.0 * P * to, P * to, 60));
+        feed(&mut g, &steady(s2, t2 + 3.0 * P * to, P * to, 100));
         assert_eq!(g.missing(), 3, "to {to}");
     }
 }
@@ -147,7 +147,7 @@ fn without_a_rate_the_median_of_the_first_intervals_seeds_the_period() {
         "{:?}",
         g.period_ns()
     );
-    assert_eq!(settle(&mut g, RING as u32 + 2, t + P, 60), 0);
+    assert_eq!(settle(&mut g, RING as u32 + 2, t + P, 100), 0);
     assert_eq!(PictureGaps::new(Some(0.0)).period_ns(), None);
 }
 
@@ -159,11 +159,11 @@ fn a_new_start_reads_no_interval_across_the_break() {
     g.note(s, (t + 9.0 * P) as u64); // a step back
     g.note(s + 1, (t + 9.0 * P) as u64); // a time that did not advance
     g.note(s + 2 + MAX_STEP, (t + 10.0 * P) as u64); // a jump past MAX_STEP
-    assert_eq!(settle(&mut g, s + 3 + MAX_STEP, t + 11.0 * P, 60), 0);
+    assert_eq!(settle(&mut g, s + 3 + MAX_STEP, t + 11.0 * P, 100), 0);
     // a step of exactly MAX_STEP is an interval
     let (mut g, s, t) = running();
     feed(&mut g, &steady(s + MAX_STEP - 1, t, P, 1));
-    assert_eq!(settle(&mut g, s + MAX_STEP, t + P, 60), 0);
+    assert_eq!(settle(&mut g, s + MAX_STEP, t + P, 100), 0);
 }
 
 #[test]
@@ -178,5 +178,110 @@ fn a_confirmed_loss_still_counts_after_a_new_start() {
 fn a_pause_without_signal_counts_its_periods() {
     let (mut g, s, t) = running();
     feed(&mut g, &steady(s, t + 60.0 * P, P, 5));
-    assert_eq!(settle(&mut g, s + 5, t + 65.0 * P, 40), 60);
+    assert_eq!(settle(&mut g, s + 5, t + 65.0 * P, 100), 60);
+}
+
+#[test]
+fn a_wrong_negotiated_rate_is_corrected_by_the_source() {
+    // rate detection failed: 30000/1001 negotiated, the source runs 60
+    let mut g = PictureGaps::new(Some(1e9 * 1001.0 / 30000.0));
+    feed(&mut g, &steady(1, 1e9, P, 300));
+    assert_eq!(g.missing(), 0);
+    assert!(
+        (g.period_ns().unwrap() / P - 1.0).abs() < 0.01,
+        "{:?}",
+        g.period_ns()
+    );
+    feed(&mut g, &steady(301, 1e9 + 302.0 * P, P, 100));
+    assert_eq!(g.missing(), 2);
+}
+
+#[test]
+fn a_loss_counts_exactly_hold_frames_after_it_is_confirmed() {
+    let (mut g, s, t) = running();
+    // the first frame after one missing picture, then on time: confirmed on the third
+    for i in 0..(CONFIRM as u32 - 1 + HOLD as u32) {
+        g.note(s + i, (t + f64::from(i + 1) * P) as u64);
+        assert_eq!(g.missing(), 0, "frame {i}");
+    }
+    let n = CONFIRM as u32 - 1 + HOLD as u32;
+    g.note(s + n, (t + f64::from(n + 1) * P) as u64);
+    assert_eq!(g.missing(), 1);
+}
+
+#[test]
+fn two_losses_apart_count_two() {
+    let (mut g, s, t) = running();
+    feed(&mut g, &steady(s, t + P, P, 100));
+    feed(&mut g, &steady(s + 100, t + 102.0 * P, P, 100));
+    assert_eq!(g.missing(), 2);
+}
+
+#[test]
+fn after_a_sequence_jump_without_a_time_gap_a_loss_still_counts() {
+    // the device skipped 2 numbers in one period (the level falls by 2), then one picture is lost
+    let (mut g, s, t) = running();
+    feed(&mut g, &steady(s + 2, t, P, 20));
+    feed(&mut g, &steady(s + 22, t + 21.0 * P, P, 100));
+    assert_eq!(g.missing(), 1);
+}
+
+#[test]
+fn outliers_never_steer_the_line_and_inliers_keep_it_on_the_source() {
+    let (mut g, s, t) = running();
+    let p0 = g.period_ns().unwrap();
+    let late: Vec<(u32, f64)> = (0..600u32)
+        .map(|i| {
+            (
+                s + i,
+                t + f64::from(i) * P + if i % 2 == 0 { 0.45 } else { -0.45 } * P,
+            )
+        })
+        .collect();
+    feed(&mut g, &late);
+    assert_eq!(
+        g.period_ns().unwrap(),
+        p0,
+        "only outliers: the period never moved"
+    );
+    // inlier jitter of +-0.2 P keeps the period within 0.1 % and loses nothing
+    let (mut g, s, t) = running();
+    let wobble: Vec<(u32, f64)> = (0..3000u32)
+        .map(|i| {
+            (
+                s + i,
+                t + f64::from(i) * P + [0.2, -0.1, 0.15, -0.2, 0.05][i as usize % 5] * P,
+            )
+        })
+        .collect();
+    feed(&mut g, &wobble);
+    assert_eq!(g.missing(), 0);
+    assert!(
+        (g.period_ns().unwrap() / P - 1.0).abs() < 1e-3,
+        "{:?}",
+        g.period_ns()
+    );
+}
+
+#[test]
+fn a_step_of_max_step_is_an_interval_and_one_past_it_a_new_start() {
+    let (mut g, s, t) = running();
+    let gap = f64::from(MAX_STEP) + 2.0;
+    feed(
+        &mut g,
+        &steady(s + MAX_STEP - 1, t + (gap - 1.0) * P, P, 100),
+    );
+    assert_eq!(g.missing(), 2);
+    let (mut g, s, t) = running();
+    feed(&mut g, &steady(s + MAX_STEP, t + gap * P, P, 100));
+    assert_eq!(g.missing(), 0);
+}
+
+#[test]
+fn an_on_time_frame_moves_the_line_an_eighth_of_its_offset() {
+    let (mut g, s, t) = running();
+    let before = g.line_ns;
+    g.note(s, (t + 0.2 * P) as u64);
+    let moved = g.line_ns - (before + P);
+    assert!((moved / (0.2 * P) - PHASE_GAIN).abs() < 1e-3, "{moved}");
 }
