@@ -306,9 +306,14 @@ fn a_jpeg_xs_link_that_stops_or_sends_nothing_after_connecting_warns() {
     let (h, p) = judge(&m, &s);
     assert_eq!(h, Health::Warn);
     assert!(p[0].contains("sent no frame"), "{p:?}");
-    // connected, no window read yet inside the window's own period: fine
+    // connected, no window read yet: fine inside the grace, a warning after it
+    let mut early = read_at(4_000, 5_000);
+    early.jxs_connected_at_ms = Some(START + 1_000);
+    assert_eq!(judge(&m, &early).0, Health::Ok);
     (s.jxs_window_mono_ms, s.jxs_window_frames) = (None, None);
-    assert_eq!(judge(&m, &read_at(4_000, 5_000)).0, Health::Ok);
+    let (h, p) = judge(&m, &s);
+    assert_eq!(h, Health::Warn);
+    assert!(p[0].contains("no window"), "{p:?}");
 }
 
 #[test]
