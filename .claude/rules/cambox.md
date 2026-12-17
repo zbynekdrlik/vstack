@@ -35,3 +35,15 @@ paths:
 - Not here: the box setup and systemd units (camera-box / mediabox), the rig tooling and its
   harness tests (dcontroller), the vendored OBS tree (obs). A release-blocking camera-box fix
   comes as a vstack issue.
+- **`GET :8896/api/status` (vstack#91, camera-box#1600):** dcontroller's rig-service contract v2 on
+  the same std server as `/video.json` (`cambox_video_http::route` / `spawn_routes`, the body from
+  `cambox_status::render_route`). `cambox_status::judge` is pure over one `CounterSnapshot`: bad =
+  no 5-s window after `STATUS_GRACE_MS` (15 s), the newest window older than `WINDOW_STALE_MS`
+  (15 s: the capture loop ends a window only when it gets frames), a black window
+  (`luma_levels::is_black`), the rate below `RATE_WARN` (50 %), frames captured and none sent to
+  NDI; warn = starting, the rate below `RATE_OK` (95 %: a source clock 119 ppm slow is fine), a
+  JPEG XS target whose link never came up, an unreadable `/etc/mediabox/machine.json`.
+  `switchable: false` (camera-box's systemd unit owns on/off). The machine file is read per
+  request; its parsing is the shared `rig-service` crate (vdisplay re-exports it as
+  `vdisplay_config::rig`). Loss rates stay in `/video.json`: the status has no per-reader window.
+
