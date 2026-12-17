@@ -40,34 +40,34 @@ fn a_slow_source_clock_repeats_pictures_but_loses_none() {
     c.note_capture_clock(0, Some(-119.4));
     let v = doc(&c);
     assert_eq!(v["capture_lost"], 2);
-    assert_eq!(v["capture_hidden_drops"], 0);
+    assert_eq!(v["capture_gap_pictures"], 0);
     assert_eq!(v["capture_lost_pictures"], 0);
     assert_eq!(v["source_rate_ppm"], -119.4);
 }
 
 #[test]
-fn lost_pictures_are_the_device_gaps_plus_the_hidden_drops() {
+fn lost_pictures_are_the_sequence_gaps_plus_the_timestamp_gaps() {
     let c = CamboxVideoCounters::default();
     c.note_capture_window(&window(297, 300, 1));
     c.note_capture_clock(2, None);
     let s = c.snapshot();
-    assert_eq!((s.capture_hidden_drops, s.source_rate_ppm_milli), (2, None));
+    assert_eq!((s.capture_gap_pictures, s.source_rate_ppm_milli), (2, None));
     let v = doc(&c);
     assert_eq!(v["capture_lost"], 3);
     assert_eq!(v["capture_dropped"], 1);
-    assert_eq!(v["capture_hidden_drops"], 2);
+    assert_eq!(v["capture_gap_pictures"], 2);
     assert_eq!(v["capture_lost_pictures"], 3);
     assert_eq!(v["source_rate_ppm"], Value::Null);
 }
 
 #[test]
-fn the_hidden_drops_are_the_trackers_total_and_the_ppm_its_newest() {
+fn the_gap_pictures_are_the_counters_total_and_the_ppm_its_newest() {
     let c = CamboxVideoCounters::default();
     c.note_capture_clock(3, Some(12.5));
     c.note_capture_clock(5, Some(-0.25));
     let s = c.snapshot();
     assert_eq!(
-        (s.capture_hidden_drops, s.source_rate_ppm_milli),
+        (s.capture_gap_pictures, s.source_rate_ppm_milli),
         (5, Some(-250))
     );
     // a fit not ready again (a re-seed) forgets the old reading
@@ -76,10 +76,13 @@ fn the_hidden_drops_are_the_trackers_total_and_the_ppm_its_newest() {
     // a non-finite reading is no reading
     c.note_capture_clock(5, Some(f64::NAN));
     assert_eq!(c.snapshot().source_rate_ppm_milli, None);
+    // a source locked to the grid reads a tiny negative, never "unknown"
+    c.note_capture_clock(5, Some(-0.001));
+    assert_eq!(c.snapshot().source_rate_ppm_milli, Some(-1));
 }
 
 #[test]
-fn the_capture_loop_hands_the_phase_trackers_facts_to_the_counters() {
+fn the_capture_loop_hands_its_gap_count_and_source_rate_to_the_counters() {
     let main =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs")).unwrap();
     assert_eq!(
@@ -88,7 +91,9 @@ fn the_capture_loop_hands_the_phase_trackers_facts_to_the_counters() {
     );
     let at = main.find("video_counters.note_capture_clock(").unwrap();
     let call = &main[at..at + 300];
-    assert!(call.contains("capture_phase.hidden_drops()"), "{call}");
+    assert!(call.contains("picture_gaps.missing()"), "{call}");
+    // every delivered frame feeds the gap counter, once
+    assert_eq!(main.matches("picture_gaps.note(").count(), 1);
     assert!(
         call.contains("capture_phase.source_rate_ppm(out_interval_ns)"),
         "{call}"
