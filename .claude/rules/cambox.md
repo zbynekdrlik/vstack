@@ -75,3 +75,8 @@ paths:
   a stall past `MAX_SEQ_ADVANCE` re-seeds and counts none; PR 94 review). `source_rate_ppm` =
   `CapturePhase::source_rate_ppm`, against the EMIT grid, null without genlock and a minute after a
   re-seed.
+- **The test painter's buffers are mapped once (vstack#95, camera-box#1614):** `KmsPresenter`'s two
+  dumb buffers each hold a `rig_core::mapping::Mapping` from `make_slot` to `destroy_slot`. Never
+  `drm`'s `map_dumb_buffer` in a per-frame path: its mapping borrows the buffer, so it is an mmap,
+  ~2000 page faults, a munmap and a TLB shootdown per frame, beside the USB capture of the same box
+  (vdisplay's finding, vstack#51; cam2 lost ~2 frames a minute with the painter on).

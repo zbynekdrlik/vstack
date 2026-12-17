@@ -96,6 +96,8 @@ alsa = "0.11"
 evdev = "0.12"
 # DRM/KMS page-flip presenter for the tear-free 1:1 painter (#79, Linux-only, probe).
 drm = { version = "0.15", optional = true }
+# The MAP_DUMB offset of a painter buffer, so it is mapped once (vstack#95); drm 0.15 links 0.9.
+drm-ffi = { version = "0.9.1", optional = true }
 # Issue 1387: the JPEG XS link's codec (SVT-JPEG-XS, vendored in vstack and built statically by its
 # jxs/sys/build.rs: cmake + nasm). Behind the `jxs` feature so a default build needs neither; CI's
 # deployed camera-box-linux-amd64 is built WITH it (ci.yml `build`).
@@ -118,7 +120,7 @@ criterion = { version = "0.5", features = ["html_reports"] }
 # build) `dep:drm` resolves to nothing because the dependency does not exist there,
 # so the probe feature still activates the cross-platform crates (image/rqrr/…) while
 # the KMS/fb modules that need drm are cfg(target_os="linux")-gated out.
-probe = ["dep:crc", "dep:qrcode", "dep:rqrr", "dep:image", "dep:drm", "dep:lz4_flex"]
+probe = ["dep:crc", "dep:qrcode", "dep:rqrr", "dep:image", "dep:drm", "dep:drm-ffi", "dep:lz4_flex"]
 # Issue 1387: the JPEG XS link's encoder/decoder (the cambox sender + the jxs-recv-probe bin).
 # Linux-only dependency, like drm above: on another target the feature enables nothing.
 jxs = ["dep:svt-jpegxs-sys", "camera-box-jxs/jxs"]

@@ -376,6 +376,7 @@ dependencies = [
  "crc",
  "criterion",
  "drm",
+ "drm-ffi",
  "evdev",
  "image",
  "intercom-vban",

@@ -290,6 +290,7 @@ mod hw {
         PageFlipFlags,
     };
     use drm::Device as DrmDevice;
+    use rig_core::mapping::Mapping;
     use std::fs::{File, OpenOptions};
     use std::os::unix::io::{AsFd, BorrowedFd};
     use std::time::{Duration, Instant};
@@ -306,10 +307,12 @@ mod hw {
     impl DrmDevice for Card {}
     impl ControlDevice for Card {}
 
-    /// One double-buffer slot: a dumb BO plus its framebuffer handle.
+    /// One double-buffer slot: a dumb BO, its framebuffer handle and its mapping, held for the
+    /// slot's life (vstack#95: a map per frame took frames from the capture on the same box).
     struct Slot {
         db: DumbBuffer,
         fb: framebuffer::Handle,
+        map: Mapping,
     }
 
     /// Live DRM/KMS page-flip presenter (see module docs).
@@ -320,7 +323,8 @@ mod hw {
         mode: Mode,
         width: u32,
         height: u32,
-        slots: [Slot; 2],
+        /// The two buffers; emptied only by `Drop`.
+        slots: Vec<Slot>,
         /// Index of the BO currently scanned out (front buffer).
         front: usize,
         /// Whether the chosen mode runs at exactly the target refresh, so the
@@ -543,7 +547,7 @@ mod hw {
             let slot1 = match Self::make_slot(&card, width, height) {
                 Ok(s) => s,
                 Err(e) => {
-                    Self::destroy_slot(&card, &slot0);
+                    Self::destroy_slot(&card, slot0);
                     return Err((card, e));
                 }
             };
@@ -553,8 +557,8 @@ mod hw {
                 .set_crtc(crtc, Some(slot0.fb), (0, 0), &[connector], Some(mode))
                 .context("set initial CRTC scanout")
             {
-                Self::destroy_slot(&card, &slot0);
-                Self::destroy_slot(&card, &slot1);
+                Self::destroy_slot(&card, slot0);
+                Self::destroy_slot(&card, slot1);
                 return Err((card, e));
             }
 
@@ -584,7 +588,7 @@ mod hw {
                 mode,
                 width,
                 height,
-                slots: [slot0, slot1],
+                slots: vec![slot0, slot1],
                 front: 0,
                 phase_locked,
                 detached_fbcon,
@@ -676,7 +680,7 @@ mod hw {
         }
 
         fn make_slot(card: &Card, width: u32, height: u32) -> Result<Slot> {
-            let mut db = card
+            let db = card
                 .create_dumb_buffer((width, height), DrmFourcc::Xrgb8888, 32)
                 .context("create dumb buffer")?;
             // From here, any failure must destroy `db` or it leaks (it is only
@@ -688,27 +692,31 @@ mod hw {
                     return Err(anyhow::Error::from(e).context("add framebuffer for dumb buffer"));
                 }
             };
-            // Clear to white so the first frame before paint is not garbage.
-            if let Err(e) = (|| -> Result<()> {
-                let mut map = card
-                    .map_dumb_buffer(&mut db)
-                    .context("map dumb buffer for clear")?;
-                for b in map.as_mut() {
-                    *b = 0xFF;
+            // DRM_IOCTL_MODE_MAP_DUMB gives the offset to mmap; the kernel sized the buffer at
+            // least pitch x height.
+            let len = db.pitch() as usize * height as usize;
+            let mapped = drm_ffi::mode::dumbbuffer::map(card.as_fd(), db.handle().into(), 0, 0)
+                // SAFETY: the card's fd backs the whole buffer at that offset, and the slot
+                // unmaps it before the buffer is destroyed.
+                .and_then(|m| unsafe { Mapping::new(card.as_fd(), m.offset, len) });
+            let mut map = match mapped {
+                Ok(map) => map,
+                Err(e) => {
+                    let _ = card.destroy_framebuffer(fb);
+                    let _ = card.destroy_dumb_buffer(db);
+                    return Err(anyhow::Error::from(e).context("map dumb buffer"));
                 }
-                Ok(())
-            })() {
-                let _ = card.destroy_framebuffer(fb);
-                let _ = card.destroy_dumb_buffer(db);
-                return Err(e);
-            }
-            Ok(Slot { db, fb })
+            };
+            // Clear to white so the first frame before paint is not garbage.
+            map.bytes().fill(0xFF);
+            Ok(Slot { db, fb, map })
         }
 
-        /// Destroy a slot's framebuffer AND its backing dumb buffer (the GEM BO).
+        /// Unmap a slot, then destroy its framebuffer AND its backing dumb buffer (the GEM BO).
         /// Used by both the `build` error paths and `Drop` so the two-object
         /// teardown lives in one place (`DumbBuffer` is `Copy`, no `Drop`).
-        fn destroy_slot(card: &Card, slot: &Slot) {
+        fn destroy_slot(card: &Card, slot: Slot) {
+            drop(slot.map);
             let _ = card.destroy_framebuffer(slot.fb);
             let _ = card.destroy_dumb_buffer(slot.db);
         }
@@ -767,14 +775,9 @@ mod hw {
         fn present(&mut self, bgra: &[u8]) -> Result<()> {
             let back = next_bo_index(self.front);
             let (w, h) = (self.width, self.height);
-            let pitch = self.slots[back].db.pitch();
-            {
-                let mut map = self
-                    .card
-                    .map_dumb_buffer(&mut self.slots[back].db)
-                    .context("map back dumb buffer")?;
-                copy_bgra_into(map.as_mut(), bgra, w, h, pitch)?;
-            }
+            let slot = &mut self.slots[back];
+            let pitch = slot.db.pitch();
+            copy_bgra_into(slot.map.bytes(), bgra, w, h, pitch)?;
             // Flip the back BO in at the next vblank, requesting the completion
             // event, then block on it so the painter advances exactly one id per
             // vblank (tear-free + 1:1).
@@ -813,7 +816,7 @@ mod hw {
                                                             // (metadata) AND the backing dumb buffer (the GEM BO). `drm` 0.15's
                                                             // `DumbBuffer` has no `Drop`, so omitting `destroy_dumb_buffer`
                                                             // leaks the ~8 MB (1080p XRGB) kernel allocation on every teardown.
-            for slot in &self.slots {
+            for slot in std::mem::take(&mut self.slots) {
                 Self::destroy_slot(&self.card, slot);
             }
             if self.held_master {
