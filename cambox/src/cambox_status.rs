@@ -83,13 +83,21 @@ pub fn judge(meta: &NodeMeta, s: &CounterSnapshot) -> (Health, Vec<String>) {
     (health, found.into_iter().map(|(_, p)| p).collect())
 }
 
-/// The newest capture window, fresh: its rate, its picture, its NDI send.
+/// The newest capture window, fresh: its rate, its picture, its NDI send. Inside the grace a slow
+/// rate or an NDI that has not sent yet only warns: the first window's clock starts before the
+/// device streams, and the NDI sender may still be warming up (the #944 emit watchdog waits for the
+/// first emit too).
 fn judge_window(meta: &NodeMeta, s: &CounterSnapshot, found: &mut Vec<(Health, String)>) {
+    let worst = if s.now_mono_ms <= STATUS_GRACE_MS {
+        Health::Warn
+    } else {
+        Health::Bad
+    };
     match (s.window_fps_milli, s.capture_fps_milli) {
         (Some(got), Some(want)) if want > 0 => {
             let share = got as f64 / want as f64;
             let health = if share < RATE_WARN {
-                Some(Health::Bad)
+                Some(worst)
             } else if share < RATE_OK {
                 Some(Health::Warn)
             } else {
@@ -126,7 +134,7 @@ fn judge_window(meta: &NodeMeta, s: &CounterSnapshot, found: &mut Vec<(Health, S
     if let (Some(captured), Some(0)) = (s.window_captured, s.window_sent) {
         if captured > 0 {
             found.push((
-                Health::Bad,
+                worst,
                 format!(
                     "{captured} frames captured in the newest window, none sent to NDI as {}",
                     meta.ndi_name

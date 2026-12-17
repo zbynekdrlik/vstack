@@ -47,6 +47,7 @@ paths:
   `RATE_WARN` (50 %), the newest window captured frames and sent none to NDI; warn = starting, the
   rate below `RATE_OK` (95 %: a source clock 119 ppm slow is fine) or no negotiated rate, a JPEG XS
   link not up after the grace, its newest window stale (> 15 s, windows every 5 s) or with 0 frames,
-  an unreadable `/etc/mediabox/machine.json`. `switchable: false` (camera-box's systemd unit owns
+  an unreadable `/etc/mediabox/machine.json`. Inside the grace a slow rate or a window that sent
+  nothing to NDI only warns (the first window's clock starts before the device streams). `switchable: false` (camera-box's systemd unit owns
   on/off). The machine file is read per request; its parsing is the shared `rig-service` crate
   (vdisplay re-exports it as `vdisplay_config::rig`). Loss rates stay in `/video.json`.
