@@ -387,6 +387,7 @@ dependencies = [
  "qpsk-marker",
  "qrcode",
  "rig-core",
+ "rig-service",
  "rqrr",
  "serde",
  "serde_json",
@@ -2007,6 +2008,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rig-service"
+version = "1.9.4"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rqrr"
 version = "0.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2733,6 +2742,7 @@ dependencies = [
 name = "vdisplay-config"
 version = "1.9.4"
 dependencies = [
+ "rig-service",
  "serde",
  "serde_json",
 ]

@@ -1,6 +1,7 @@
 //! The rig-service contract v2 (vstack#75, dcontroller's docs/rig-service-contract.md §2-§3):
-//! the machine the service runs on and its own on/off. Plain serde, no I/O: the service reads
-//! the files, these decide what they say.
+//! the machine the service runs on and its own on/off, for every vstack service (vdisplay, the
+//! camera-box capture program). Plain serde, no I/O: the service reads the files, these decide
+//! what they say.
 
 use serde::{Deserialize, Serialize};
 
