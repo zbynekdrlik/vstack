@@ -370,3 +370,46 @@ fn the_counters_keep_the_newest_windows_on_their_own_clock() {
     assert_eq!(s.jxs_window_frames, Some(150));
     assert!(s.jxs_window_mono_ms.expect("noted") <= s.now_mono_ms);
 }
+
+#[test]
+fn a_zero_negotiated_rate_counts_as_none() {
+    let mut s = running(NOW);
+    s.capture_fps_milli = Some(0);
+    let (h, p) = judge(&meta(None), &s);
+    assert_eq!(h, Health::Warn);
+    assert!(p[0].contains("no negotiated rate"), "{p:?}");
+}
+
+#[test]
+fn a_connected_jpeg_xs_link_has_the_whole_grace_to_report_a_window() {
+    let m = meta(Some("10.77.9.80:6000"));
+    let at = |now| {
+        let mut s = read_at(now - 1_000, now);
+        s.jxs_connected_at_ms = Some(START + 1_000);
+        judge(&m, &s).0
+    };
+    assert_eq!(at(STATUS_GRACE_MS), Health::Ok);
+    assert_eq!(at(STATUS_GRACE_MS + 1), Health::Warn);
+}
+
+#[test]
+fn the_counters_clock_runs() {
+    let c = camera_box::cambox_video_stats::CamboxVideoCounters::default();
+    let first = c.snapshot().now_mono_ms;
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(c.snapshot().now_mono_ms >= first + 20);
+}
+
+#[test]
+fn a_slow_start_or_ndi_warming_up_only_warns_inside_the_grace() {
+    // the first window's clock starts before the device streams, and NDI may not have sent yet
+    let mut s = read_at(5_000, 6_000);
+    s.window_fps_milli = Some(20_000);
+    s.window_sent = Some(0);
+    let (h, p) = judge(&meta(None), &s);
+    assert_eq!(h, Health::Warn, "{p:?}");
+    assert_eq!(p.len(), 2, "{p:?}");
+    let mut s = read_at(STATUS_GRACE_MS, STATUS_GRACE_MS + 1);
+    s.window_fps_milli = Some(20_000);
+    assert_eq!(judge(&meta(None), &s).0, Health::Bad);
+}
