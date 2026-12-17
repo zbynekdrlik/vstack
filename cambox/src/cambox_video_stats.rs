@@ -307,10 +307,8 @@ impl CamboxVideoCounters {
         add(&self.capture_lost, w.sent.saturating_sub(w.captured));
         add(&self.ndi_duplicated, w.starvation_repeats);
         add(&self.ndi_skipped, w.blind_shed);
-        self.window_captured
-            .store(w.captured.min(NONE - 1), Ordering::Relaxed);
-        self.window_sent
-            .store(w.sent.min(NONE - 1), Ordering::Relaxed);
+        self.window_captured.store(w.captured, Ordering::Relaxed);
+        self.window_sent.store(w.sent, Ordering::Relaxed);
         // the device counters are cumulative already: the newest value
         self.capture_dropped
             .store(w.capture_dropped_total, Ordering::Relaxed);
@@ -345,7 +343,8 @@ impl CamboxVideoCounters {
 
     /// ms on the counters' monotonic clock (0 = when they were made).
     fn mono_ms(&self) -> u64 {
-        (self.origin.elapsed().as_millis() as u64).min(NONE - 1)
+        // ms since this process made its counters: far below the NONE sentinel
+        self.origin.elapsed().as_millis() as u64
     }
 
     /// The JPEG XS link socket is up (its counters start here). Only the first call counts.
@@ -370,8 +369,7 @@ impl CamboxVideoCounters {
         add(&self.jxs_windows, 1);
         self.jxs_window_mono_ms
             .store(self.mono_ms(), Ordering::Relaxed);
-        self.jxs_window_frames
-            .store(w.frames.min(NONE - 1), Ordering::Relaxed);
+        self.jxs_window_frames.store(w.frames, Ordering::Relaxed);
         add(&self.jxs_frames, w.frames);
         add(&self.jxs_slices, w.slices);
         add(&self.jxs_bytes, w.bytes);
