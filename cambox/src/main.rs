@@ -1118,6 +1118,9 @@ async fn run_capture_loop(
         // Issue 1367 D2 — the capture phase tracker (`camera_box::capture_phase`): a slot-edge
         // crossing costs one duplicate or one missing slot, never a burst of random flips.
         let mut capture_phase = camera_box::capture_phase::CapturePhase::new();
+        // vstack#93 -- the pictures missing in the capture timestamps beyond the sequence gaps
+        // (the loss video.json serves; the tracker's hidden drops are a stamping heuristic).
+        let mut picture_gaps = camera_box::picture_gaps::PictureGaps::new();
         // #1242 — how long the PREVIOUS emitted iteration slept for its send stagger (ms). The
         // sleep shortens the next V4L2 dequeue wait, so the #1131 buffered-queue signal adds it
         // back (`send_stagger::idle_wait_ms`); taken (reset) once per loop iteration, BEFORE the
@@ -1174,6 +1177,10 @@ async fn run_capture_loop(
                 let mono_to_real_offset_100ns = stamp_offset.offset_100ns();
                 // Issue 1367 D2 — track every good frame; `Some` = the tracker drives this frame's
                 // stamp and gate decision, `None` = today's raw stamp and poll-time gate.
+                picture_gaps.note(
+                    info.sequence,
+                    (info.capture_monotonic_100ns.max(0) as u64) * 100,
+                );
                 let phase_slot_ns = capture_phase.stamp_frame(
                     info.sequence,
                     (info.capture_monotonic_100ns.max(0) as u64) * 100,
@@ -1826,9 +1833,9 @@ async fn run_capture_loop(
                         // Issue 1592 -- and its input: the captured rate and the newest luma sample
                         // (a black input reads `p99=0`, the 12.12 cam1 / cam3 / cam4 windows).
                         // vstack#93 -- and what tells a slow source clock apart from lost
-                        // pictures: the phase tracker's hidden drops and the source's rate.
+                        // pictures: the pictures missing in the timestamps and the source's rate.
                         video_counters.note_capture_clock(
-                            capture_phase.hidden_drops(),
+                            picture_gaps.missing(),
                             capture_phase.source_rate_ppm(out_interval_ns),
                         );
                         video_counters.note_capture_input(

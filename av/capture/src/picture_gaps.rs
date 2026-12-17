@@ -32,8 +32,55 @@ impl PictureGaps {
         }
     }
 
-    /// One delivered frame: its V4L2 sequence and its capture time (monotonic ns, 0 = none).
-    pub fn note(&mut self, _sequence: u32, _capture_ns: u64) {}
+    /// One delivered frame: its V4L2 sequence and its capture time (monotonic ns, 0 = none). A
+    /// frame with no time, a sequence that steps back and a time that did not advance start a
+    /// new run (no interval is read across them); the period is kept.
+    pub fn note(&mut self, sequence: u32, capture_ns: u64) {
+        if capture_ns == 0 {
+            self.last = None;
+            return;
+        }
+        let Some((last_seq, last_ns)) = self.last.replace((sequence, capture_ns)) else {
+            return;
+        };
+        let step = sequence.wrapping_sub(last_seq);
+        if step == 0 || step > i32::MAX as u32 || capture_ns <= last_ns {
+            self.settle();
+            self.last = Some((sequence, capture_ns));
+            return;
+        }
+        let dt = capture_ns - last_ns;
+        let Some(period) = self.period_ns else {
+            if step == 1 {
+                self.seed.push(dt);
+                if self.seed.len() == SEED_INTERVALS {
+                    self.seed.sort_unstable();
+                    self.period_ns = Some(self.seed[SEED_INTERVALS / 2] as f64);
+                }
+            }
+            return;
+        };
+        let missing = (dt as f64 / period).round() as i64 - i64::from(step);
+        if step == 1 && missing == 0 {
+            self.period_ns = Some(period + (dt as f64 - period) / PERIOD_FOLLOW);
+        }
+        // a late frame's long interval and the short one after it (or the other way round)
+        // cancel; what is left of the earlier one is settled
+        let mut now = missing;
+        if self.unsettled.signum() * now.signum() < 0 {
+            let cancel = self.unsettled.abs().min(now.abs());
+            self.unsettled -= cancel * self.unsettled.signum();
+            now -= cancel * now.signum();
+        }
+        self.settle();
+        self.unsettled = now;
+    }
+
+    /// The interval waiting for the next one counts now (only a positive one is pictures).
+    fn settle(&mut self) {
+        self.missing += self.unsettled.max(0) as u64;
+        self.unsettled = 0;
+    }
 
     /// Pictures missing so far, settled (an interval counts once the next one has come).
     pub fn missing(&self) -> u64 {

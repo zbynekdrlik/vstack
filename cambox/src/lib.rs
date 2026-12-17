@@ -492,6 +492,8 @@ mod genlock_n2_grid_bench;
 // 1:1. Crate-root + std-only (Tier-0).
 // Issue 1487: lives in vstack's av-capture (with `source_phase`).
 pub use av_capture::capture_phase;
+// vstack#93: pictures missing in the capture timestamps beyond the sequence gaps.
+pub use av_capture::picture_gaps;
 
 // Issue 1367 slice D2 — the two-clock bench of the capture phase tracker: a +-16 ppm camera with
 // the measured crossing-burst jitter through the REAL poll-time gate (today) and the stamp-driven

@@ -36,11 +36,14 @@
 //!
 //! vstack#93 (camera-box#1387) tells a slow source clock apart from lost pictures: `capture_lost`
 //! is the emit grid's repeats whatever their cause (cam7's source, 119 ppm slow, repeats one picture
-//! every few windows), so the top level also carries `capture_hidden_drops` (frames the device
-//! skipped without a sequence step, the phase tracker's count), `capture_lost_pictures`
-//! (`capture_dropped` + `capture_hidden_drops`: the pictures really missing at the device) and
-//! `source_rate_ppm` (the source against the emit grid, `null` until the fit spans its minute).
-//! A loss gate reads `capture_lost_pictures`.
+//! every few windows). The top level also carries `capture_gap_pictures` (pictures missing in the
+//! capture timestamps beyond the sequence gaps, `av_capture::picture_gaps`: a late frame is no
+//! loss, a stall is all its periods), `capture_lost_pictures` (`capture_dropped` +
+//! `capture_gap_pictures`: the pictures the device never delivered; corrupted buffers are
+//! `capture_corrupted`) and `source_rate_ppm`: the source's frame rate against the EMIT grid,
+//! negative = slower (cam7 -119), +1 000 000 on a box that captures 60 and emits 30; `null` with no
+//! genlock grid and for the first minute after the phase fit (re-)seeds. A loss gate reads
+//! `capture_lost_pictures`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -50,6 +53,9 @@ use serde_json::{json, Value};
 /// added key does not (issue 1543 added the jumbo keys to the `jxs` record under schema 1: a
 /// reader ignores a key it does not know).
 pub const SCHEMA: u32 = 1;
+
+/// No source rate known (an `i64` sentinel, so a tiny negative rate is never read as none).
+const PPM_NONE: i64 = i64::MIN;
 
 /// The port the endpoint listens on unless `CAMERA_BOX_VIDEO_STATS_PORT` says otherwise.
 pub const DEFAULT_PORT: u16 = 8896;
@@ -200,10 +206,11 @@ pub struct CamboxVideoCounters {
     window_sent: AtomicU64,
     jxs_window_mono_ms: AtomicU64,
     jxs_window_frames: AtomicU64,
-    /// vstack#93: the phase tracker's frames the device skipped without a sequence step, and the
-    /// source clock against the emit grid (thousandths of a ppm as i64 bits, NONE = not yet known).
-    capture_hidden_drops: AtomicU64,
-    source_rate_ppm_milli: AtomicU64,
+    /// vstack#93: pictures missing in the capture timestamps beyond the sequence gaps
+    /// (`av_capture::picture_gaps`), and the source against the emit grid (thousandths of a ppm,
+    /// [`PPM_NONE`] = not known).
+    capture_gap_pictures: AtomicU64,
+    source_rate_ppm_milli: std::sync::atomic::AtomicI64,
 }
 
 impl Default for CamboxVideoCounters {
@@ -252,8 +259,8 @@ impl Default for CamboxVideoCounters {
             window_sent: AtomicU64::new(NONE),
             jxs_window_mono_ms: AtomicU64::new(NONE),
             jxs_window_frames: AtomicU64::new(NONE),
-            capture_hidden_drops: AtomicU64::new(0),
-            source_rate_ppm_milli: AtomicU64::new(NONE),
+            capture_gap_pictures: AtomicU64::new(0),
+            source_rate_ppm_milli: std::sync::atomic::AtomicI64::new(PPM_NONE),
         }
     }
 }
@@ -355,14 +362,16 @@ impl CamboxVideoCounters {
         self.window_mono_ms.store(self.mono_ms(), Ordering::Relaxed);
     }
 
-    /// vstack#93: at each window, the phase tracker's cumulative hidden drops and the source
-    /// clock against the emit grid.
-    pub fn note_capture_clock(&self, hidden_drops_total: u64, source_rate_ppm: Option<f64>) {
-        self.capture_hidden_drops
-            .store(hidden_drops_total, Ordering::Relaxed);
+    /// vstack#93: at each window, the pictures missing in the timestamps so far and the source
+    /// against the emit grid (`CapturePhase::source_rate_ppm`).
+    pub fn note_capture_clock(&self, gap_pictures_total: u64, source_rate_ppm: Option<f64>) {
+        self.capture_gap_pictures
+            .store(gap_pictures_total, Ordering::Relaxed);
         let milli = source_rate_ppm
             .filter(|p| p.is_finite())
-            .map_or(NONE, |p| (p * 1000.0).round() as i64 as u64);
+            .map_or(PPM_NONE, |p| {
+                ((p * 1000.0).round() as i64).max(PPM_NONE + 1)
+            });
         self.source_rate_ppm_milli.store(milli, Ordering::Relaxed);
     }
 
@@ -482,8 +491,9 @@ impl CamboxVideoCounters {
             window_sent: opt(&self.window_sent),
             jxs_window_mono_ms: opt(&self.jxs_window_mono_ms),
             jxs_window_frames: opt(&self.jxs_window_frames),
-            capture_hidden_drops: get(&self.capture_hidden_drops),
-            source_rate_ppm_milli: opt(&self.source_rate_ppm_milli).map(|m| m as i64),
+            capture_gap_pictures: get(&self.capture_gap_pictures),
+            source_rate_ppm_milli: Some(self.source_rate_ppm_milli.load(Ordering::Relaxed))
+                .filter(|m| *m != PPM_NONE),
         }
     }
 }
@@ -545,9 +555,9 @@ pub struct CounterSnapshot {
     /// When the newest JPEG XS window was folded in, on the same clock, and its frames.
     pub jxs_window_mono_ms: Option<u64>,
     pub jxs_window_frames: Option<u64>,
-    /// vstack#93: frames the device skipped without a sequence step (the phase tracker's
-    /// `hidden_drops`, cumulative).
-    pub capture_hidden_drops: u64,
+    /// vstack#93: pictures missing in the capture timestamps beyond the sequence gaps
+    /// (`av_capture::picture_gaps`, cumulative).
+    pub capture_gap_pictures: u64,
     /// The source's frame rate against the emit grid, thousandths of a ppm (`None` before the fit
     /// spans its minute).
     pub source_rate_ppm_milli: Option<i64>,
@@ -742,8 +752,8 @@ pub fn render_json(meta: &NodeMeta, s: &CounterSnapshot, read_at_unix_ms: u64) -
         // vstack#93: `capture_lost` is the emit grid's repeats, whatever their cause (a source
         // clock slower than the grid repeats a picture now and then); the pictures really
         // missing at the device are its sequence gaps plus the frames it skipped without one.
-        "capture_hidden_drops": s.capture_hidden_drops,
-        "capture_lost_pictures": s.capture_dropped.saturating_add(s.capture_hidden_drops),
+        "capture_gap_pictures": s.capture_gap_pictures,
+        "capture_lost_pictures": s.capture_dropped.saturating_add(s.capture_gap_pictures),
         "source_rate_ppm": s.source_rate_ppm_milli.map(|m| m as f64 / 1000.0),
         "emit_frames": s.emit_frames,
         "send_dropped_busy": s.jxs_dropped_busy,

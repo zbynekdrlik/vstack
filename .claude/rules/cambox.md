@@ -53,8 +53,11 @@ paths:
   (vdisplay re-exports it as `vdisplay_config::rig`). Loss rates stay in `/video.json`.
 - **`capture_lost` is not a picture loss (vstack#93, camera-box#1387):** it is the emit grid's
   repeats (`sent - captured` per window), so a source whose clock is slower than the grid
-  (cam7, -119 ppm) raises it evenly with nothing lost. The pictures really missing at the device
-  are `capture_lost_pictures` = `capture_dropped` (V4L2 sequence gaps) + `capture_hidden_drops`
-  (the phase tracker's frames skipped without a sequence step, `CapturePhase::hidden_drops`);
-  `source_rate_ppm` is `CapturePhase::source_rate_ppm`. Read a loss from `capture_lost_pictures`.
-
+  (cam7, -119 ppm) raises it evenly with nothing lost. The pictures the device never delivered are
+  `capture_lost_pictures` = `capture_dropped` (V4L2 sequence gaps) + `capture_gap_pictures`
+  (`av_capture::picture_gaps`: each interval read as `round(dt / period) - sequence step`, a late
+  frame's long and short intervals cancel, a stall counts all its periods). Never use the phase
+  tracker's `hidden_drops` for loss: it is a stamping heuristic (a frame one period late counts one,
+  a stall past `MAX_SEQ_ADVANCE` re-seeds and counts none; PR 94 review). `source_rate_ppm` =
+  `CapturePhase::source_rate_ppm`, against the EMIT grid, null without genlock and a minute after a
+  re-seed.
