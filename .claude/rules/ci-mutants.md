@@ -8,7 +8,7 @@ paths:
 # CI and mutation testing (vstack#6)
 
 - `cargo mutants --shard k/n` counts from 0: k runs 0..n-1, and `n/n` exits 1.
-- The diff gate runs 4 shards (`mutants-shard`) and one gathering job named `Mutation Testing (diff)`,
+- The diff gate runs 8 shards (`mutants-shard`, 4 until vstack#91) and one gathering job named `Mutation Testing (diff)`,
   the required check. Before a large move, run the gate locally on the batch diff: a moved module
   often has mutants only camera-box's parity tests (which stay there) killed. Kill them with unit
   tests in vstack, or split the batch across tags. Never lower the cap.
@@ -53,3 +53,13 @@ paths:
 - `jxs_send::tests::a_1080p_stream_splits_its_slowest_frame_and_prices_the_readings` asserts `probe_ns_max < 5 ms` and fails on a loaded box (a parallel nextest or cargo build): a local `cargo mutants` baseline run beside other work dies on it ("cargo test failed in an unmutated tree"). Once the tree was proven green by a quiet full run, use `--baseline=skip` locally (vstack#58).
 - cargo-mutants skips only a plain `#[cfg(test)]` module: `#[cfg(all(test, feature = "jxs"))]` gets its test helpers mutated (missed mutants in a `tests::run` loop, vstack#58). Gate the parent module on the feature and keep `#[cfg(test)]` on the tests. Bit-packed flags (`1 << 63 | a << 48 | ...`) give equivalent `|`/`^` mutants: keep such a value in a `Mutex<Option<T>>` instead.
 - **Runners are pinned to `ubuntu-24.04` (vstack#67, 9.12.2026):** `ubuntu-latest` moved to the ubuntu-26.04 image (20261207), where some runners' `apt-get update` fetched only packages.microsoft.com (no Ubuntu archive), so `nasm`/`libasound2-dev` were "Unable to locate" and a random job failed in 3 runs out of 4. 24.04 is also the boxes' release (noble). Move to a newer image only on purpose, with one full green run.
+- **cambox mutants (vstack#91):** camera-box's whole suite (2912 tests) takes 473 s at the
+  `mutants` profile's 2 threads, so every cambox mutant hit the 120 s timeout (run 50030646999;
+  camera-box itself ran mutants only on demand). The `mutants` profile's `default-filter` in
+  `.config/nextest.toml` leaves out the cambox tests of 0.5 s or more, listed by name (fixture
+  decodes, the painter, the 8-hour benches): the rest runs in ~40 s on dev1. They still run in
+  `Test (cambox)`. A mutant only such a slow test kills shows as MISSED: write a fast unit test
+  for it. A new slow cambox test, or a TIMEOUT again: re-measure with `NEXTEST_PROFILE=mutants
+  cargo nextest run -p camera-box --all-features --all-targets --status-level pass` and regenerate
+  the list.
+
