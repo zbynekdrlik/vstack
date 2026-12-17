@@ -30,6 +30,8 @@ drm = "0.15.0"
 # mapped once (vstack#51) (drm 0.15 builds on drm-ffi 0.9).
 drm-ffi = "0.9.1"
 libc = "0.2"
+# The held file mapping of a dumb buffer (vstack#95: shared with the test painter).
+rig-core = { path = "../../rig/core" }
 av-ndi = { path = "../../av/ndi" }
 vdisplay-config = { path = "../vdisplay-config" }
 clap = { version = "4", features = ["derive"] }

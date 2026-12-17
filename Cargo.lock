@@ -2726,6 +2726,7 @@ dependencies = [
  "futures-util",
  "http-body-util",
  "libc",
+ "rig-core",
  "rust-embed",
  "serde",
  "serde_json",

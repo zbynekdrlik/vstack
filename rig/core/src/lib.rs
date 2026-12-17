@@ -7,7 +7,10 @@
 
 #[cfg(target_os = "linux")]
 pub mod affinity;
+// A file mapping held for life (a DRM dumb buffer): vdisplay (vstack#51), the test painter (#95).
 pub mod camera_number;
+#[cfg(target_os = "linux")]
+pub mod mapping;
 // The genlock FIFO's backlog-storm threshold, made latency-relative (camera-box #859). The C
 // `GENLOCK_QDEPTH_RELOCK` in obs-source.c derives from here.
 pub mod genlock_backlog;
