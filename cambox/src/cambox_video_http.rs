@@ -34,6 +34,13 @@ pub struct Response {
 /// The answer to a request head (`GET /video.json HTTP/1.1 ...`); `render` builds the JSON body
 /// only for a matching GET/HEAD. `None` head = an oversize or unreadable request.
 pub fn respond(head: Option<&str>, render: impl FnOnce() -> String) -> (Response, bool) {
+    route(head, |path| {
+        (path == crate::cambox_video_stats::PATH).then(render)
+    })
+}
+
+/// The answer to a request head, `render` building the body for a path it serves (`None` = 404).
+pub fn route(head: Option<&str>, render: impl FnOnce(&str) -> Option<String>) -> (Response, bool) {
     let bad = || Response {
         status: 400,
         reason: "Bad Request",
@@ -58,7 +65,7 @@ pub fn respond(head: Option<&str>, render: impl FnOnce() -> String) -> (Response
             false,
         );
     }
-    if path != crate::cambox_video_stats::PATH {
+    let Some(body) = render(path) else {
         return (
             Response {
                 status: 404,
@@ -67,12 +74,12 @@ pub fn respond(head: Option<&str>, render: impl FnOnce() -> String) -> (Response
             },
             false,
         );
-    }
+    };
     (
         Response {
             status: 200,
             reason: "OK",
-            body: render(),
+            body,
         },
         head_only,
     )
@@ -109,11 +116,14 @@ fn read_head(stream: &mut TcpStream, deadline: Instant) -> Option<String> {
     }
 }
 
-fn serve_one(mut stream: TcpStream, render: &dyn Fn() -> String) -> std::io::Result<()> {
+fn serve_one(
+    mut stream: TcpStream,
+    render: &dyn Fn(&str) -> Option<String>,
+) -> std::io::Result<()> {
     let deadline = Instant::now() + CONNECTION_DEADLINE;
     stream.set_write_timeout(Some(CONNECTION_DEADLINE))?;
     let head = read_head(&mut stream, deadline);
-    let (r, head_only) = respond(head.as_deref(), render);
+    let (r, head_only) = route(head.as_deref(), render);
     let content_type = if r.status == 200 {
         "application/json"
     } else {
@@ -141,6 +151,13 @@ fn serve_one(mut stream: TcpStream, render: &dyn Fn() -> String) -> std::io::Res
 /// Serve `listener` forever, one connection at a time, `render` building each 200 body. A failed
 /// accept or a broken client is logged at debug level and the loop goes on.
 pub fn serve(listener: TcpListener, render: impl Fn() -> String) {
+    serve_routes(listener, move |path| {
+        (path == crate::cambox_video_stats::PATH).then(&render)
+    })
+}
+
+/// Serve `listener` forever, `render` building the 200 body of each path it serves.
+pub fn serve_routes(listener: TcpListener, render: impl Fn(&str) -> Option<String>) {
     for conn in listener.incoming() {
         match conn {
             Ok(stream) => {
@@ -173,14 +190,28 @@ pub fn start_from_env(
             stats::DEFAULT_PORT
         }
     };
-    spawn(port, move || {
-        stats::render_json(&meta, &counters.snapshot(), stats::now_unix_ms()).to_string()
+    spawn_routes(port, move |path| {
+        crate::cambox_status::render_route(
+            path,
+            &meta,
+            &counters.snapshot(),
+            stats::now_unix_ms(),
+            std::path::Path::new(rig_service::MACHINE_FILE),
+        )
     })
 }
 
 /// Bind `0.0.0.0:port` and serve it on a `video-stats-http` thread. A bind or spawn failure is
 /// one WARN: the appliance keeps running without the endpoint.
 pub fn spawn(port: u16, render: impl Fn() -> String + Send + 'static) -> bool {
+    spawn_routes(port, move |path| {
+        (path == crate::cambox_video_stats::PATH).then(&render)
+    })
+}
+
+/// Bind `0.0.0.0:port` and serve every path `render` answers (vstack#91: `/video.json` and
+/// `/api/status`) on a `video-stats-http` thread. A bind or spawn failure is one WARN.
+pub fn spawn_routes(port: u16, render: impl Fn(&str) -> Option<String> + Send + 'static) -> bool {
     let listener = match TcpListener::bind(("0.0.0.0", port)) {
         Ok(l) => l,
         Err(e) => {
@@ -193,12 +224,13 @@ pub fn spawn(port: u16, render: impl Fn() -> String + Send + 'static) -> bool {
     };
     match std::thread::Builder::new()
         .name("video-stats-http".into())
-        .spawn(move || serve(listener, render))
+        .spawn(move || serve_routes(listener, render))
     {
         Ok(_) => {
             tracing::info!(
-                "video stats http: serving GET :{port}{} (issue 1540)",
-                crate::cambox_video_stats::PATH
+                "video stats http: serving GET :{port}{} and {} (issue 1540, vstack#91)",
+                crate::cambox_video_stats::PATH,
+                crate::cambox_status::PATH
             );
             true
         }

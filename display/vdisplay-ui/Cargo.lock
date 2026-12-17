@@ -1116,6 +1116,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "rig-service"
+version = "1.9.4"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rstml"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1589,15 +1597,16 @@ dependencies = [
 
 [[package]]
 name = "vdisplay-config"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
+ "rig-service",
  "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "vdisplay-ui"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "console_error_panic_hook",
  "futures",

@@ -40,6 +40,8 @@ av-capture = { path = "../av/capture" }
 # vstack v0.1.10: the NDI side (ndi, send_stagger, reannounce, preview_source), re-exported at the
 # old paths in src/lib.rs. `ndi` is Linux only there; the three decision modules build for Windows.
 av-ndi = { path = "../av/ndi" }
+# vstack#91: dcontroller's rig-service contract (machine identity) for `GET :8896/api/status`.
+rig-service = { path = "../rig/service" }
 
 # Dynamic library loading (for NDI SDK at runtime)
 libloading = "0.8"

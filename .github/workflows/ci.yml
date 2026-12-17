@@ -256,19 +256,21 @@ jobs:
           --fail-under-lines 90
 
   mutants-shard:
-    name: Mutation Testing (diff) shard ${{ matrix.shard }} of 0-3
+    name: Mutation Testing (diff) shard ${{ matrix.shard }} of 0-7
     # Issue 6: camera-box no longer mutates these crates; vstack does, on the lines a change
     # touches. dev: everything not yet on main. main: the merge itself (first parent = old main).
     # The whole tree is mutated only on demand, by mutation-full.yml.
     # vstack#8: a moved batch of ~800 mutants needed ~20 min in one job, so the diff is sharded
     # (cargo-mutants numbers shards from 0). Each shard keeps the 20 min cap.
+    # vstack#91: 8 shards: a cambox mutant rebuilds camera-box and runs its per-mutant suite
+    # (~40 s locally, the slow tests left out by .config/nextest.toml), ~85 mutants per change.
     needs: [test, cambox-test]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -304,7 +306,7 @@ jobs:
       - name: Mutation testing (fails on a missed mutant)
         env:
           NEXTEST_PROFILE: mutants
-        run: cargo mutants --in-diff "$RUNNER_TEMP/change.diff" --shard ${{ matrix.shard }}/4 --baseline=skip --timeout 120 --jobs 2 --all-features -- --all-targets
+        run: cargo mutants --in-diff "$RUNNER_TEMP/change.diff" --shard ${{ matrix.shard }}/8 --baseline=skip --timeout 120 --jobs 2 --all-features -- --all-targets
       - name: Upload the mutants report
         if: failure()
         uses: actions/upload-artifact@v4

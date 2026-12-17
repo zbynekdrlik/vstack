@@ -6,7 +6,8 @@
 pub mod cpus;
 pub mod form;
 pub mod health;
-pub mod rig;
+// The rig-service contract v2 (vstack#75), shared with the camera-box capture program (vstack#91).
+pub use rig_service as rig;
 pub mod schema;
 pub mod usage;
 

@@ -1,0 +1,238 @@
+//! vstack#91 -- the capture program's own health on dcontroller's rig-service contract v2
+//! (`GET :8896/api/status`, camera-box#1600), beside `/video.json` on the same server
+//! ([`crate::cambox_video_http`]).
+//!
+//! Judged from one snapshot of the counters the capture loop already folds in
+//! ([`crate::cambox_video_stats`]): the newest 5-s window's time, rate and luma, the negotiated
+//! format, the NDI emit count and the JPEG XS link. No new thread, no state, nothing on the
+//! capture path. Rates of loss stay in `/video.json` (they need a window per reader).
+
+use crate::cambox_video_stats::{CounterSnapshot, NodeMeta};
+use rig_service::Machine;
+use serde_json::{json, Value};
+
+/// The contract's path on the video server's port.
+pub const PATH: &str = "/api/status";
+
+/// The `app` the status names.
+pub const APP: &str = "camera-box";
+
+/// How long after the start the first capture window may take before its absence is `bad`.
+pub const STATUS_GRACE_MS: u64 = 15_000;
+
+/// How old the newest capture window may be (windows end every 5 s) before the capture counts
+/// as stopped.
+pub const WINDOW_STALE_MS: u64 = 15_000;
+
+/// The share of the negotiated rate a window must reach to be `ok` ...
+pub const RATE_OK: f64 = 0.95;
+
+/// ... and to be only `warn` (below it the capture is `bad`).
+pub const RATE_WARN: f64 = 0.5;
+
+/// The contract's three verdicts, worst last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Health {
+    Ok,
+    Warn,
+    Bad,
+}
+
+impl Health {
+    pub fn name(self) -> &'static str {
+        match self {
+            Health::Ok => "ok",
+            Health::Warn => "warn",
+            Health::Bad => "bad",
+        }
+    }
+}
+
+/// The health and its problems for one snapshot: every problem listed, the worst one sets the
+/// health. Only the NEWEST windows count, timed on the counters' monotonic clock
+/// (`CounterSnapshot::now_mono_ms`, 0 = the run's start): a sender that stops after a good hour,
+/// or a stepped wall clock, must change or keep the verdict as it really is.
+pub fn judge(meta: &NodeMeta, s: &CounterSnapshot) -> (Health, Vec<String>) {
+    let mut found: Vec<(Health, String)> = Vec::new();
+    let now = s.now_mono_ms;
+    match s.window_mono_ms {
+        None if now <= STATUS_GRACE_MS => found.push((
+            Health::Warn,
+            "the capture is starting: no 5-s window yet".to_string(),
+        )),
+        None => found.push((
+            Health::Bad,
+            format!(
+                "the capture delivered no 5-s window in {} s since the start",
+                now / 1000
+            ),
+        )),
+        Some(at) if now.saturating_sub(at) > WINDOW_STALE_MS => found.push((
+            Health::Bad,
+            format!(
+                "the capture stopped: its newest window ended {} s ago",
+                now.saturating_sub(at) / 1000
+            ),
+        )),
+        Some(_) => judge_window(meta, s, &mut found),
+    }
+    if let Some(target) = &meta.jxs_target {
+        judge_jxs(target, s, &mut found);
+    }
+    let health = found.iter().map(|(h, _)| *h).max().unwrap_or(Health::Ok);
+    (health, found.into_iter().map(|(_, p)| p).collect())
+}
+
+/// The newest capture window, fresh: its rate, its picture, its NDI send. Inside the grace a slow
+/// rate or an NDI that has not sent yet only warns: the first window's clock starts before the
+/// device streams, and the NDI sender may still be warming up (the #944 emit watchdog waits for the
+/// first emit too).
+fn judge_window(meta: &NodeMeta, s: &CounterSnapshot, found: &mut Vec<(Health, String)>) {
+    let worst = if s.now_mono_ms <= STATUS_GRACE_MS {
+        Health::Warn
+    } else {
+        Health::Bad
+    };
+    match (s.window_fps_milli, s.capture_fps_milli) {
+        (Some(got), Some(want)) if want > 0 => {
+            let share = got as f64 / want as f64;
+            let health = if share < RATE_WARN {
+                Some(worst)
+            } else if share < RATE_OK {
+                Some(Health::Warn)
+            } else {
+                None
+            };
+            if let Some(h) = health {
+                found.push((
+                    h,
+                    format!(
+                        "the capture runs at {:.2} fps of the {:.2} negotiated",
+                        got as f64 / 1000.0,
+                        want as f64 / 1000.0
+                    ),
+                ));
+            }
+        }
+        (Some(got), _) => found.push((
+            Health::Warn,
+            format!(
+                "the capture runs at {:.2} fps with no negotiated rate to judge it by",
+                got as f64 / 1000.0
+            ),
+        )),
+        (None, _) => {}
+    }
+    if let Some(p99) = s.window_luma_p99 {
+        if crate::luma_levels::is_black(p99.min(u64::from(u8::MAX)) as u8) {
+            found.push((
+                Health::Bad,
+                format!("the picture is black (luma p99 {p99})"),
+            ));
+        }
+    }
+    if let (Some(captured), Some(0)) = (s.window_captured, s.window_sent) {
+        if captured > 0 {
+            found.push((
+                worst,
+                format!(
+                    "{captured} frames captured in the newest window, none sent to NDI as {}",
+                    meta.ndi_name
+                ),
+            ));
+        }
+    }
+}
+
+/// The JPEG XS link to `target`: up within the grace, and its newest window fresh and not empty.
+fn judge_jxs(target: &str, s: &CounterSnapshot, found: &mut Vec<(Health, String)>) {
+    let now = s.now_mono_ms;
+    if s.jxs_connected_at_ms.is_none() {
+        if now > STATUS_GRACE_MS {
+            found.push((
+                Health::Warn,
+                format!("the JPEG XS link to {target} is not up"),
+            ));
+        }
+        return;
+    }
+    match (s.jxs_window_mono_ms, s.jxs_window_frames) {
+        (Some(at), _) if now.saturating_sub(at) > WINDOW_STALE_MS => found.push((
+            Health::Warn,
+            format!(
+                "the JPEG XS sender to {target} stopped: its newest window is {} s old",
+                now.saturating_sub(at) / 1000
+            ),
+        )),
+        (Some(_), Some(0)) => found.push((
+            Health::Warn,
+            format!("the JPEG XS link to {target} sent no frame in its newest window"),
+        )),
+        (None, _) if now > STATUS_GRACE_MS => found.push((
+            Health::Warn,
+            format!("the JPEG XS link to {target} is up but reports no window"),
+        )),
+        _ => {}
+    }
+}
+
+/// The machine identity file: `(machine, error)`; a missing file is neither (§7: dcontroller
+/// then groups the node by its address).
+pub fn read_machine(path: &std::path::Path) -> (Option<Machine>, Option<String>) {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match rig_service::machine_from_json(&text) {
+            Ok(m) => (Some(m), None),
+            Err(e) => (None, Some(e)),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
+        Err(e) => (None, Some(format!("{}: {e}", path.display()))),
+    }
+}
+
+/// The status document: the contract's fields, judged from the snapshot. A refused machine file
+/// warns.
+/// `switchable: false`: the capture is camera-box's systemd unit, never switched by this API.
+pub fn render_status(
+    meta: &NodeMeta,
+    s: &CounterSnapshot,
+    machine: (Option<Machine>, Option<String>),
+) -> Value {
+    let (mut health, mut problems) = judge(meta, s);
+    let (machine, machine_error) = machine;
+    if let Some(e) = &machine_error {
+        health = health.max(Health::Warn);
+        problems.push(format!("the machine identity is unreadable: {e}"));
+    }
+    json!({
+        "app": APP,
+        "version": meta.version,
+        "run_id": meta.run_id,
+        "health": health.name(),
+        "problems": problems,
+        "contract": rig_service::CONTRACT,
+        "machine": machine,
+        "machine_error": machine_error,
+        "state": "on",
+        "switchable": false,
+        "node": meta.node,
+    })
+}
+
+/// The body of each path the `:8896` server answers: `/video.json` and [`PATH`], both from the
+/// same snapshot; `None` = 404. The machine file is read per status request (mediabox may write
+/// it after the start).
+pub fn render_route(
+    path: &str,
+    meta: &NodeMeta,
+    s: &CounterSnapshot,
+    now_unix_ms: u64,
+    machine_file: &std::path::Path,
+) -> Option<String> {
+    if path == crate::cambox_video_stats::PATH {
+        Some(crate::cambox_video_stats::render_json(meta, s, now_unix_ms).to_string())
+    } else if path == PATH {
+        Some(render_status(meta, s, read_machine(machine_file)).to_string())
+    } else {
+        None
+    }
+}
