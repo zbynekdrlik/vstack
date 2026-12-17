@@ -190,14 +190,28 @@ pub fn start_from_env(
             stats::DEFAULT_PORT
         }
     };
-    spawn(port, move || {
-        stats::render_json(&meta, &counters.snapshot(), stats::now_unix_ms()).to_string()
+    spawn_routes(port, move |path| {
+        crate::cambox_status::render_route(
+            path,
+            &meta,
+            &counters.snapshot(),
+            stats::now_unix_ms(),
+            std::path::Path::new(rig_service::MACHINE_FILE),
+        )
     })
 }
 
 /// Bind `0.0.0.0:port` and serve it on a `video-stats-http` thread. A bind or spawn failure is
 /// one WARN: the appliance keeps running without the endpoint.
 pub fn spawn(port: u16, render: impl Fn() -> String + Send + 'static) -> bool {
+    spawn_routes(port, move |path| {
+        (path == crate::cambox_video_stats::PATH).then(&render)
+    })
+}
+
+/// Bind `0.0.0.0:port` and serve every path `render` answers (vstack#91: `/video.json` and
+/// `/api/status`) on a `video-stats-http` thread. A bind or spawn failure is one WARN.
+pub fn spawn_routes(port: u16, render: impl Fn(&str) -> Option<String> + Send + 'static) -> bool {
     let listener = match TcpListener::bind(("0.0.0.0", port)) {
         Ok(l) => l,
         Err(e) => {
@@ -210,12 +224,13 @@ pub fn spawn(port: u16, render: impl Fn() -> String + Send + 'static) -> bool {
     };
     match std::thread::Builder::new()
         .name("video-stats-http".into())
-        .spawn(move || serve(listener, render))
+        .spawn(move || serve_routes(listener, render))
     {
         Ok(_) => {
             tracing::info!(
-                "video stats http: serving GET :{port}{} (issue 1540)",
-                crate::cambox_video_stats::PATH
+                "video stats http: serving GET :{port}{} and {} (issue 1540, vstack#91)",
+                crate::cambox_video_stats::PATH,
+                crate::cambox_status::PATH
             );
             true
         }
