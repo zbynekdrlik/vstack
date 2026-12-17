@@ -895,6 +895,27 @@ pub mod fbcon {
 mod tests {
     use super::*;
 
+    /// vstack#95: mapping a buffer per painted frame (60 a second) cost ~2000 page faults and a
+    /// TLB shootdown each, and took frames from the USB capture on the same box (cam2). A DRM
+    /// card is needed to run `present`, so this reads the source: the one map is in `make_slot`.
+    #[test]
+    fn each_painter_buffer_is_mapped_once_for_its_life() {
+        let src = include_str!("kms.rs");
+        let code = &src[..src.find("mod tests {").expect("the tests module")];
+        assert!(
+            !code.contains(".map_dumb_buffer("),
+            "drm's map borrows its buffer: it can only live for one frame"
+        );
+        assert_eq!(code.matches("Mapping::new(").count(), 1, "one map");
+        let at = |s: &str| code.find(s).unwrap_or_else(|| panic!("{s}"));
+        let map = at("Mapping::new(");
+        assert!(at("fn make_slot(") < map && map < at("fn destroy_slot("));
+        let destroy = &code[at("fn destroy_slot(")..at("fn wait_flip_complete(")];
+        let unmap = destroy.find("drop(slot.map)").expect("unmapped");
+        let free = destroy.find("destroy_dumb_buffer(").expect("freed");
+        assert!(unmap < free, "unmapped before the buffer goes");
+    }
+
     fn m(width: u32, height: u32, refresh_mhz: u32, preferred: bool) -> ModeCandidate {
         ModeCandidate {
             width,
