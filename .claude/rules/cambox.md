@@ -51,3 +51,27 @@ paths:
   nothing to NDI only warns (the first window's clock starts before the device streams). `switchable: false` (camera-box's systemd unit owns
   on/off). The machine file is read per request; its parsing is the shared `rig-service` crate
   (vdisplay re-exports it as `vdisplay_config::rig`). Loss rates stay in `/video.json`.
+- **`capture_lost` is not a picture loss (vstack#93, camera-box#1387):** it is the emit grid's
+  repeats (`sent - captured` per window), so a source whose clock is slower than the grid raises it
+  evenly with nothing lost. cam7's 28 an hour were first read as such a clock (119 ppm slow); its
+  journal says otherwise (15.-16.12.2026): `src_ppm` +7, 126 `hidden_drops`, and their times wander
+  7.5 slots off an even rate (two clocks stay within one), so the card really delivered nothing
+  there. Check `src_ppm` and the spacing of the `hidden drop` lines before calling a steady loss a
+  clock. The pictures the device never delivered are
+  `capture_lost_pictures` = `capture_dropped` (V4L2 sequence gaps) + `capture_gap_pictures`
+  (`av_capture::picture_gaps`: a slot line seeded from the negotiated rate and locked to the
+  source; slots beyond the sequence step are missing pictures, counted only once `CONFIRM` (3)
+  frames in a row show them and `HOLD` (64) frames passed without a rate change; a rate change
+  relocks on the ring's trimmed mean, only when its kept intervals are one rate (a burst of losses
+  is not), and drops what it raised; a fall takes back held raises, so frames worked off back to
+  back after a stall are no loss; a stall or a no-signal pause counts all its periods). The module
+  doc lists what timestamps cannot tell; the two that matter on the rig: latch-halving (30 of 60 fps
+  for 28 frames or more) relocks and reads 0 (`capture_fps` and the status show it), and a card on
+  its own clock that skips a slot for a slow source reads a loss (then `source_rate_ppm` is near 0
+  and the count rises evenly). PR 94 review: pairwise interval cancels counted a late frame whose successor
+  was also late, and a median-seeded period never recovered from a wrong seed (and heavy jitter
+  pulled the median to 2 P). Never use the phase
+  tracker's `hidden_drops` for loss: it is a stamping heuristic (a frame one period late counts one,
+  a stall past `MAX_SEQ_ADVANCE` re-seeds and counts none; PR 94 review). `source_rate_ppm` =
+  `CapturePhase::source_rate_ppm`, against the EMIT grid, null without genlock and a minute after a
+  re-seed.

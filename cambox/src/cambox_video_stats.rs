@@ -33,6 +33,17 @@
 //! newest 5-s window's `capture_fps`, `luma_p99`, `black` ([`crate::luma_levels::is_black`]) and
 //! `capture_window_at` (when that window ended, so a reader can tell a stalled capture). Null until
 //! known. Additive keys: the schema stays 1 (dcontroller refuses a newer one).
+//!
+//! vstack#93 (camera-box#1387) tells the grid's repeats apart from lost pictures: `capture_lost` is
+//! the emit grid's repeats whatever their cause (a source clock slower than the grid, or a picture
+//! the card never delivered). The top level also carries `capture_gap_pictures` (pictures missing in the
+//! capture timestamps beyond the sequence gaps, `av_capture::picture_gaps`: a late frame is no
+//! loss, a stall is all its periods), `capture_lost_pictures` (`capture_dropped` +
+//! `capture_gap_pictures`: the pictures the device never delivered; corrupted buffers are
+//! `capture_corrupted`) and `source_rate_ppm`: the source's frame rate against the EMIT grid,
+//! negative = slower, +1 000 000 on a box that captures 60 and emits 30; `null` with no
+//! genlock grid and for the first minute after the phase fit (re-)seeds. A loss gate reads
+//! `capture_lost_pictures`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -42,6 +53,9 @@ use serde_json::{json, Value};
 /// added key does not (issue 1543 added the jumbo keys to the `jxs` record under schema 1: a
 /// reader ignores a key it does not know).
 pub const SCHEMA: u32 = 1;
+
+/// No source rate known (an `i64` sentinel, so a tiny negative rate is never read as none).
+const PPM_NONE: i64 = i64::MIN;
 
 /// The port the endpoint listens on unless `CAMERA_BOX_VIDEO_STATS_PORT` says otherwise.
 pub const DEFAULT_PORT: u16 = 8896;
@@ -192,6 +206,11 @@ pub struct CamboxVideoCounters {
     window_sent: AtomicU64,
     jxs_window_mono_ms: AtomicU64,
     jxs_window_frames: AtomicU64,
+    /// vstack#93: pictures missing in the capture timestamps beyond the sequence gaps
+    /// (`av_capture::picture_gaps`), and the source against the emit grid (thousandths of a ppm,
+    /// [`PPM_NONE`] = not known).
+    capture_gap_pictures: AtomicU64,
+    source_rate_ppm_milli: std::sync::atomic::AtomicI64,
 }
 
 impl Default for CamboxVideoCounters {
@@ -240,6 +259,8 @@ impl Default for CamboxVideoCounters {
             window_sent: AtomicU64::new(NONE),
             jxs_window_mono_ms: AtomicU64::new(NONE),
             jxs_window_frames: AtomicU64::new(NONE),
+            capture_gap_pictures: AtomicU64::new(0),
+            source_rate_ppm_milli: std::sync::atomic::AtomicI64::new(PPM_NONE),
         }
     }
 }
@@ -339,6 +360,18 @@ impl CamboxVideoCounters {
         self.window_at_ms
             .store(w.at_unix_ms.min(NONE - 1), Ordering::Relaxed);
         self.window_mono_ms.store(self.mono_ms(), Ordering::Relaxed);
+    }
+
+    /// vstack#93: at each window, the pictures missing in the timestamps so far and the source
+    /// against the emit grid (`CapturePhase::source_rate_ppm`).
+    pub fn note_capture_clock(&self, gap_pictures_total: u64, source_rate_ppm: Option<f64>) {
+        self.capture_gap_pictures
+            .store(gap_pictures_total, Ordering::Relaxed);
+        let milli = source_rate_ppm
+            .filter(|p| p.is_finite())
+            // an absurd reading saturates to PPM_NONE: unknown
+            .map_or(PPM_NONE, |p| (p * 1000.0).round() as i64);
+        self.source_rate_ppm_milli.store(milli, Ordering::Relaxed);
     }
 
     /// ms on the counters' monotonic clock (0 = when they were made).
@@ -457,6 +490,9 @@ impl CamboxVideoCounters {
             window_sent: opt(&self.window_sent),
             jxs_window_mono_ms: opt(&self.jxs_window_mono_ms),
             jxs_window_frames: opt(&self.jxs_window_frames),
+            capture_gap_pictures: get(&self.capture_gap_pictures),
+            source_rate_ppm_milli: Some(self.source_rate_ppm_milli.load(Ordering::Relaxed))
+                .filter(|m| *m != PPM_NONE),
         }
     }
 }
@@ -518,6 +554,12 @@ pub struct CounterSnapshot {
     /// When the newest JPEG XS window was folded in, on the same clock, and its frames.
     pub jxs_window_mono_ms: Option<u64>,
     pub jxs_window_frames: Option<u64>,
+    /// vstack#93: pictures missing in the capture timestamps beyond the sequence gaps
+    /// (`av_capture::picture_gaps`, cumulative).
+    pub capture_gap_pictures: u64,
+    /// The source's frame rate against the emit grid, thousandths of a ppm (`None` before the fit
+    /// spans its minute).
+    pub source_rate_ppm_milli: Option<i64>,
 }
 
 /// What a node is: fixed for the process lifetime.
@@ -706,6 +748,12 @@ pub fn render_json(meta: &NodeMeta, s: &CounterSnapshot, read_at_unix_ms: u64) -
         "capture_lost": s.capture_lost,
         "capture_dropped": s.capture_dropped,
         "capture_corrupted": s.capture_corrupted,
+        // vstack#93: `capture_lost` is the emit grid's repeats, whatever their cause (a source
+        // clock slower than the grid repeats a picture now and then); the pictures really
+        // missing at the device are its sequence gaps plus the frames it skipped without one.
+        "capture_gap_pictures": s.capture_gap_pictures,
+        "capture_lost_pictures": s.capture_dropped.saturating_add(s.capture_gap_pictures),
+        "source_rate_ppm": s.source_rate_ppm_milli.map(|m| m as f64 / 1000.0),
         "emit_frames": s.emit_frames,
         "send_dropped_busy": s.jxs_dropped_busy,
         "capture_format": capture_format,
