@@ -184,6 +184,14 @@ pub struct CamboxVideoCounters {
     window_fps_milli: AtomicU64,
     window_luma_p99: AtomicU64,
     window_at_ms: AtomicU64,
+    /// vstack#91: the status judges the NEWEST windows on a monotonic clock (ms since `origin`),
+    /// never the run's totals or the wall clock (a stepped clock must not move the verdict).
+    origin: std::time::Instant,
+    window_mono_ms: AtomicU64,
+    window_captured: AtomicU64,
+    window_sent: AtomicU64,
+    jxs_window_mono_ms: AtomicU64,
+    jxs_window_frames: AtomicU64,
 }
 
 impl Default for CamboxVideoCounters {
@@ -226,6 +234,12 @@ impl Default for CamboxVideoCounters {
             window_fps_milli: AtomicU64::new(NONE),
             window_luma_p99: AtomicU64::new(NONE),
             window_at_ms: AtomicU64::new(NONE),
+            origin: std::time::Instant::now(),
+            window_mono_ms: AtomicU64::new(NONE),
+            window_captured: AtomicU64::new(NONE),
+            window_sent: AtomicU64::new(NONE),
+            jxs_window_mono_ms: AtomicU64::new(NONE),
+            jxs_window_frames: AtomicU64::new(NONE),
         }
     }
 }
@@ -425,6 +439,12 @@ impl CamboxVideoCounters {
             window_fps_milli: opt(&self.window_fps_milli),
             window_luma_p99: opt(&self.window_luma_p99),
             window_at_ms: opt(&self.window_at_ms),
+            now_mono_ms: 0,
+            window_mono_ms: opt(&self.window_mono_ms),
+            window_captured: opt(&self.window_captured),
+            window_sent: opt(&self.window_sent),
+            jxs_window_mono_ms: opt(&self.jxs_window_mono_ms),
+            jxs_window_frames: opt(&self.jxs_window_frames),
         }
     }
 }
@@ -475,6 +495,17 @@ pub struct CounterSnapshot {
     pub window_luma_p99: Option<u64>,
     /// When the newest report window ended, unix milliseconds.
     pub window_at_ms: Option<u64>,
+    /// vstack#91: when this snapshot was read, ms on the counters' monotonic clock (0 = when the
+    /// counters were made, before the capture loop).
+    pub now_mono_ms: u64,
+    /// When the newest capture window ended, on the same clock.
+    pub window_mono_ms: Option<u64>,
+    /// The newest capture window's captured and NDI-sent frames.
+    pub window_captured: Option<u64>,
+    pub window_sent: Option<u64>,
+    /// When the newest JPEG XS window was folded in, on the same clock, and its frames.
+    pub jxs_window_mono_ms: Option<u64>,
+    pub jxs_window_frames: Option<u64>,
 }
 
 /// What a node is: fixed for the process lifetime.

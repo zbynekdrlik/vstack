@@ -50,7 +50,8 @@ impl Health {
 
 /// The health and its problems for one snapshot at `now_ms` (unix ms): every problem listed, the
 /// worst one sets the health.
-pub fn judge(meta: &NodeMeta, s: &CounterSnapshot, now_ms: u64) -> (Health, Vec<String>) {
+pub fn judge(meta: &NodeMeta, s: &CounterSnapshot) -> (Health, Vec<String>) {
+    let now_ms = meta.run_start_unix_ms + s.now_mono_ms;
     let mut found: Vec<(Health, String)> = Vec::new();
     let up_ms = now_ms.saturating_sub(meta.run_start_unix_ms);
     match s.window_at_ms {
@@ -142,10 +143,9 @@ pub fn read_machine(path: &std::path::Path) -> (Option<Machine>, Option<String>)
 pub fn render_status(
     meta: &NodeMeta,
     s: &CounterSnapshot,
-    now_ms: u64,
     machine: (Option<Machine>, Option<String>),
 ) -> Value {
-    let (mut health, mut problems) = judge(meta, s, now_ms);
+    let (mut health, mut problems) = judge(meta, s);
     let (machine, machine_error) = machine;
     if let Some(e) = &machine_error {
         health = health.max(Health::Warn);
@@ -179,7 +179,7 @@ pub fn render_route(
     if path == crate::cambox_video_stats::PATH {
         Some(crate::cambox_video_stats::render_json(meta, s, now_ms).to_string())
     } else if path == PATH {
-        Some(render_status(meta, s, now_ms, read_machine(machine_file)).to_string())
+        Some(render_status(meta, s, read_machine(machine_file)).to_string())
     } else {
         None
     }
