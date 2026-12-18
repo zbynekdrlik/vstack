@@ -48,7 +48,9 @@ fn in_child(child: impl FnOnce(), parent: impl FnOnce(libc::pid_t)) -> (String, 
     install().expect("installed");
     let mut fds = [0 as c_int; 2];
     // SAFETY: a valid array for the two ends.
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    // O_CLOEXEC: no other process this test binary spawns keeps the write end open (dup2 clears
+    // the flag on the child's stderr)
+    assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
     // SAFETY: the child only redirects stderr and runs `child`, which ends it.
     let pid = unsafe { libc::fork() };
     assert!(pid >= 0, "fork");
@@ -64,6 +66,20 @@ fn in_child(child: impl FnOnce(), parent: impl FnOnce(libc::pid_t)) -> (String, 
     }
     // SAFETY: the parent's copy of the write end, closed so EOF comes when the child dies.
     unsafe { libc::close(fds[1]) };
+    // a panic in `parent` must not leave the child running: killed and reaped on unwind
+    struct Reap(libc::pid_t, bool);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            if self.1 {
+                // SAFETY: our child, killed and reaped once.
+                unsafe {
+                    libc::kill(self.0, libc::SIGKILL);
+                    libc::waitpid(self.0, std::ptr::null_mut(), 0);
+                }
+            }
+        }
+    }
+    let mut reap = Reap(pid, true);
     parent(pid);
     // a child that never dies (a handler that swallows the signal) is killed after 5 s, so a
     // broken handler fails here instead of hanging the test
@@ -102,6 +118,7 @@ fn in_child(child: impl FnOnce(), parent: impl FnOnce(libc::pid_t)) -> (String, 
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    reap.1 = false;
     f.read_to_string(&mut out).expect("read");
     (out, status)
 }

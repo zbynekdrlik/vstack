@@ -506,8 +506,9 @@ impl FrameAssembler {
             s.seg = seg;
             s.need = segment_mask(grid, slice_len);
             s.mask = 0;
-            // vstack#98: grow only, never zero-fill: every byte below `slice_len` is written by
-            // its datagram before the slice is complete, and only a complete slice is delivered
+            // vstack#98: grow only (zero-filling only what the buffer grows by, never the whole
+            // slice each frame): every byte below `slice_len` is written by its datagram before
+            // the slice is complete, and only a complete slice is delivered
             s.data.resize(s.data.len().max(slice_len), 0);
         } else if s.len != slice_len || s.seg != seg {
             // another length, or the other grid (a slice of up to 1456 bytes always reads as
