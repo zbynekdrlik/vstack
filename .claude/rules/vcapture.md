@@ -1,32 +1,43 @@
 ---
 paths:
-  - "cambox/**"
+  - "vcapture/**"
 ---
 
-# cambox: camera-box's capture program and measuring tools (vstack#72)
+# vcapture: the camera capture program and its measuring tools (vstack#72)
 
-- Package, binary and lib keep camera-box's names (`camera-box`, `camera_box`, features `probe`
-  and `jxs`). Imported with its history from camera-box@50571bddc2 (release v1.8.32) by
-  `git filter-branch --index-filter` (crate paths only, moved under `cambox/`) and one merge
-  commit. The import's second parent `e4191ff5fc` is the imported freeze tree.
-- `camera-box --version` prints `X.Y.Z+g<10 hex>`: the workspace version plus vstack's commit
+- **Named vcapture (owner 18.12.2026):** the crate dir `vcapture/`, the package and the binary
+  `vcapture`, `vcapture --version`, the release assets `vcapture-linux-amd64.tar.gz` and
+  `vcapture-probe-tools-linux-amd64.tar.gz` (with `vcapture-probe`, the probe-featured binary). The
+  lib keeps its internal name `camera_box` (no one outside the crate sees it, and renaming it
+  touched ~1000 lines for nothing). Kept on purpose: the `CAMERA_BOX_*` environment and
+  `/etc/camera-box/config.toml` (camera-box's units and boxes set them), and the CI check names
+  `... (cambox)` (the main ruleset requires them by name; renaming them needs the ruleset changed
+  first). Imported with its history from camera-box@50571bddc2 (release v1.8.32) by
+  `git filter-branch --index-filter` (crate paths only, moved under `cambox/`, renamed `vcapture/`
+  in v1.9.7) and one merge commit. The import's second parent `e4191ff5fc` is the imported freeze
+  tree. Features `probe` and `jxs`.
+- **No in-program intercom (camera-box issue 1566, v1.9.7):** every camera runs
+  intercom-cambox.service. The power button stays (`power_button.rs`: its double press flips the
+  cameraman preview; a single press is only logged). The cameras' config.toml still carry an
+  `[intercom]` table: it loads, ignored (serde without `deny_unknown_fields`; keep it that way).
+- `vcapture --version` prints `vcapture X.Y.Z+g<10 hex>`: the workspace version plus vstack's commit
   (`build.rs` runs `git rev-parse` in the checkout, else `GITHUB_SHA`, else `nogit`). The installers
   and rig gates read it; keep the format.
 - Tests read files from camera-box that never enter vstack's history: `vendor/` (the OBS and
-  DistroAV C of the 29 parity tests) and five rig scripts. `scripts/fetch-cambox-vendor.sh` puts the
-  freeze commit's copies into gitignored `cambox/vendor/` and `cambox/scripts/`; run it once before
-  `cargo nextest run -p camera-box --all-features` (CI does). A new test that reads another
+  DistroAV C of the 29 parity tests) and five rig scripts. `scripts/fetch-vcapture-vendor.sh` puts the
+  freeze commit's copies into gitignored `vcapture/vendor/` and `vcapture/scripts/`; run it once before
+  `cargo nextest run -p vcapture --all-features` (CI does). A new test that reads another
   camera-box file: add the path to the script's list and to `.gitignore`, or the test fails.
 - The Test job also needs ffmpeg (`recording_decode`), libsimde-dev and libv4l-dev. CI installs the
   static ffmpeg by `scripts/install-ci-ffmpeg.sh`; locally the system ffmpeg works.
 - One workspace links one `alsa-sys`: cambox uses `alsa` at vdisplay's cpal version (0.11). Moving
   vdisplay's cpal moves cambox's `alsa` with it.
 - The capture program's gates are their own jobs: `Test (cambox)` (about 2900 tests, ~3 min on 16
-  cores), `Code Coverage (cambox)` (47 % of `cambox/src` lines, camera-box's floor and ignores; the
+  cores), `Code Coverage (cambox)` (47 % of `vcapture/src` lines, camera-box's floor and ignores; the
   workspace 93 % job excludes camera-box), `Build (cambox, ubuntu-22.04)` (glibc 2.35, the release
   tarballs) and the windows-2022 probe build. The release-tag waits for all four.
 - Mutation: camera-box's `-e` / `--exclude-re` set is in `.cargo/mutants.toml`, anchored to
-  `cambox/src`. camera-box ran mutants only on demand, so cambox code that was never gated meets the
+  `vcapture/src`. camera-box ran mutants only on demand, so cambox code that was never gated meets the
   diff gate the first time vstack edits it: expect to write tests for what an edit touches.
 - `scripts/mutants-diff.sh` diffs `cambox/` against the imported freeze while the base lacks the
   import, so the import PR mutated only vstack's own edits; afterwards every diff is plain.

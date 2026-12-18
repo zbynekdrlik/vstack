@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-/// The bins the `release-cambox` job puts in `probe-tools-linux-amd64.tar.gz`, read from its
+/// The bins the `release-cambox` job puts in `vcapture-probe-tools-linux-amd64.tar.gz`, read from its
 /// `gates="…"` line and its explicit `--bin` builds.
 fn probe_tools_bins() -> Vec<String> {
     let ci = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/ci.yml");

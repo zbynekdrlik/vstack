@@ -1,7 +1,7 @@
 //! issue 1593: the build identity of this binary.
 //!
 //! `CAMERA_BOX_BUILD` is stamped by `build.rs` (`g<10 hex>` = the commit, or `nogit`). The version
-//! carries it as semver build metadata, so `camera-box --version` reads `camera-box X.Y.Z+g<commit>`:
+//! carries it as semver build metadata, so `vcapture --version` reads `vcapture X.Y.Z+g<commit>`:
 //! two different builds never read the same, and a reader that wants the release stops at `+`.
 
 /// The commit this binary was built from (`g<10 hex>`), or `nogit`.

@@ -2,7 +2,7 @@
 //!
 //! `g<10 hex>` from the git checkout the binary is built in, else from `GITHUB_SHA`, else `nogit`
 //! (a source copy without `.git`, e.g. a mutation-testing scratch tree). `src/build_id.rs` turns it
-//! into the `--version` line `camera-box X.Y.Z+g<commit>`, so two builds never read the same.
+//! into the `--version` line `vcapture X.Y.Z+g<commit>`, so two builds never read the same.
 
 use std::path::Path;
 use std::process::Command;

@@ -275,7 +275,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    tracing::info!("camera-box starting...");
+    tracing::info!("vcapture {} starting...", camera_box::build_id::VERSION);
 
     // Load configuration
     let config = Config::load(&args.config)?;
@@ -2250,7 +2250,7 @@ async fn run_capture_loop(
         let _ = handle.join();
     }
 
-    tracing::info!("camera-box stopped");
+    tracing::info!("vcapture stopped");
 
     Ok(())
 }

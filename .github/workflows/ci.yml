@@ -127,15 +127,15 @@ jobs:
       - name: Install ffmpeg (static, sha256-checked)
         run: scripts/install-ci-ffmpeg.sh
       - name: Fetch camera-box's vendor/ and rig scripts at the freeze (the parity tests read them)
-        run: scripts/fetch-cambox-vendor.sh
+        run: scripts/fetch-vcapture-vendor.sh
       - uses: taiki-e/install-action@cargo-nextest
       - uses: Swatinem/rust-cache@v2
         with:
           key: cambox-test
-      - name: Run tests (camera-box, all features)
-        run: cargo nextest run --locked -p camera-box --all-features
+      - name: Run tests (vcapture, all features)
+        run: cargo nextest run --locked -p vcapture --all-features
       - name: Build the benches (compile check)
-        run: cargo bench --locked -p camera-box --no-run
+        run: cargo bench --locked -p vcapture --no-run
 
   page-e2e:
     name: The vdisplay page in a real browser (Playwright)
@@ -217,12 +217,12 @@ jobs:
       # Lines measured 93.39% on the first run (41440116096); the gate holds that floor and moves
       # only by a commit. cambox keeps its own floor in `Code Coverage (cambox)` (vstack#72).
       - name: Coverage (fails under the threshold)
-        run: cargo llvm-cov nextest --locked --workspace --exclude camera-box --all-features --fail-under-lines 93
+        run: cargo llvm-cov nextest --locked --workspace --exclude vcapture --all-features --fail-under-lines 93
 
   cambox-coverage:
     name: Code Coverage (cambox)
     # vstack#72: camera-box's gate as it was (47 % of lines, repo variable unset), measured over
-    # cambox/src only. Ignored as there: the probe's hardware glue (painter/reader/run/fb/kms/
+    # vcapture/src only. Ignored as there: the probe's hardware glue (painter/reader/run/fb/kms/
     # multi_reader/colour_sample drive /dev/fb0, DRM and NDI) and the probe CLIs, plus the other
     # vstack crates (their floor is the job above).
     runs-on: ubuntu-24.04
@@ -243,16 +243,16 @@ jobs:
       - name: Install ffmpeg (static, sha256-checked)
         run: scripts/install-ci-ffmpeg.sh
       - name: Fetch camera-box's vendor/ and rig scripts at the freeze (the parity tests read them)
-        run: scripts/fetch-cambox-vendor.sh
+        run: scripts/fetch-vcapture-vendor.sh
       - uses: taiki-e/install-action@cargo-llvm-cov
       - uses: taiki-e/install-action@cargo-nextest
       - uses: Swatinem/rust-cache@v2
         with:
           key: cambox-coverage
-      - name: Coverage (fails under 90 % of cambox/src lines)
+      - name: Coverage (fails under 90 % of vcapture/src lines)
         run: >-
-          cargo llvm-cov nextest --locked -p camera-box --all-features
-          --ignore-filename-regex '(^|/)(av|jxs|rig|display)/[^/]+/(src|tests|benches|examples)/|cambox/src/probe/(painter|reader|run|fb|kms|multi_reader|colour_sample)\.rs|cambox/src/bin/(frame-probe|recording-probe|recording-verdict|jxs-recv-probe)\.rs'
+          cargo llvm-cov nextest --locked -p vcapture --all-features
+          --ignore-filename-regex '(^|/)(av|jxs|rig|display)/[^/]+/(src|tests|benches|examples)/|vcapture/src/probe/(painter|reader|run|fb|kms|multi_reader|colour_sample)\.rs|vcapture/src/bin/(frame-probe|recording-probe|recording-verdict|jxs-recv-probe)\.rs'
           --fail-under-lines 90
 
   mutants-shard:
@@ -292,7 +292,7 @@ jobs:
       - name: Install ffmpeg (static, sha256-checked)
         run: scripts/install-ci-ffmpeg.sh
       - name: Fetch camera-box's vendor/ and rig scripts at the freeze (the parity tests read them)
-        run: scripts/fetch-cambox-vendor.sh
+        run: scripts/fetch-vcapture-vendor.sh
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants@27.1.0,cargo-nextest
@@ -382,9 +382,9 @@ jobs:
   cambox-build:
     name: Build (cambox, ubuntu-22.04)
     # vstack#72: the release binaries camera-box's `build` job made, on the same image: ubuntu-22.04
-    # (glibc 2.35), so they run on every box. camera-box-linux-amd64 is the deployed capture
-    # program (`jxs`: the JPEG XS link, off unless CAMERA_BOX_JXS_TARGET is set); probe-tools are
-    # the rig test's tools. Each tarball gets a .sha256 (`sha256sum` format).
+    # (glibc 2.35), so they run on every box. vcapture-linux-amd64 is the deployed capture
+    # program (`jxs`: the JPEG XS link, off unless CAMERA_BOX_JXS_TARGET is set); the probe tools are
+    # the rig test's tools. The check names keep "(cambox)": the main ruleset requires them by name. Each tarball gets a .sha256 (`sha256sum` format).
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     steps:
@@ -402,30 +402,30 @@ jobs:
       - name: Build the capture program (jxs)
         run: |
           set -euo pipefail
-          cargo build --locked --release -p camera-box --features jxs --bin camera-box
+          cargo build --locked --release -p vcapture --features jxs --bin vcapture
           mkdir -p "$RUNNER_TEMP/app" "$RUNNER_TEMP/probe"
-          cp target/release/camera-box "$RUNNER_TEMP/app/camera-box"
-      # The probe-featured camera-box carries the capture burn: named camera-box-probe so it is
-      # never taken for the production binary.
+          cp target/release/vcapture "$RUNNER_TEMP/app/vcapture"
+      # The probe-featured vcapture carries the capture burn: named vcapture-probe so it is never
+      # taken for the production binary.
       - name: Build the probe tools
         run: |
           set -euo pipefail
-          cargo build --locked --release -p camera-box --features probe,jxs \
-            --bin recording-verdict --bin frame-probe --bin camera-box
-          cp target/release/camera-box "$RUNNER_TEMP/probe/camera-box-probe"
+          cargo build --locked --release -p vcapture --features probe,jxs \
+            --bin recording-verdict --bin frame-probe --bin vcapture
+          cp target/release/vcapture "$RUNNER_TEMP/probe/vcapture-probe"
           cp target/release/recording-verdict target/release/frame-probe "$RUNNER_TEMP/probe/"
-          cargo build --locked --release -p camera-box --features jxs --bin jxs-recv-probe
+          cargo build --locked --release -p vcapture --features jxs --bin jxs-recv-probe
           cp target/release/jxs-recv-probe "$RUNNER_TEMP/probe/"
           gates="frozen-camera-gate render-budget-gate obs-watchdog-gate av-restart-sync-gate zero-loss-restart-gate phase-sync-gate mv-fps-gate ndi-recv-probe genlock-jitter-report phase-sync-active-floor-gate"
-          cargo build --locked --release -p camera-box $(printf -- '--bin %s ' $gates)
+          cargo build --locked --release -p vcapture $(printf -- '--bin %s ' $gates)
           for b in $gates; do cp "target/release/$b" "$RUNNER_TEMP/probe/"; done
           ls -l "$RUNNER_TEMP/probe"
       - name: The binary names this release and this commit
         run: |
           set -euo pipefail
           ver="$(scripts/release-version.sh read Cargo.toml)"
-          want="camera-box ${ver}+g${GITHUB_SHA:0:10}"
-          for b in "$RUNNER_TEMP/app/camera-box" "$RUNNER_TEMP/probe/camera-box-probe"; do
+          want="vcapture ${ver}+g${GITHUB_SHA:0:10}"
+          for b in "$RUNNER_TEMP/app/vcapture" "$RUNNER_TEMP/probe/vcapture-probe"; do
             got="$("$b" --version)"
             echo "$b: ${got}"
             [ "$got" = "$want" ] || { echo "::error::$b --version is '${got}', want '${want}'"; exit 1; }
@@ -434,14 +434,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          tar -czf dist/camera-box-linux-amd64.tar.gz -C "$RUNNER_TEMP/app" camera-box
-          tar -czf dist/probe-tools-linux-amd64.tar.gz -C "$RUNNER_TEMP/probe" .
+          tar -czf dist/vcapture-linux-amd64.tar.gz -C "$RUNNER_TEMP/app" vcapture
+          tar -czf dist/vcapture-probe-tools-linux-amd64.tar.gz -C "$RUNNER_TEMP/probe" .
           cd dist
-          for f in camera-box-linux-amd64.tar.gz probe-tools-linux-amd64.tar.gz; do
+          for f in vcapture-linux-amd64.tar.gz vcapture-probe-tools-linux-amd64.tar.gz; do
             sha256sum "$f" > "$f.sha256"
             cat "$f.sha256"
           done
-          tar -tzf probe-tools-linux-amd64.tar.gz
+          tar -tzf vcapture-probe-tools-linux-amd64.tar.gz
       - uses: actions/upload-artifact@v4
         with:
           name: cambox-linux-amd64
@@ -464,7 +464,7 @@ jobs:
         with:
           key: cambox-windows
       - name: Build recording-verdict.exe, obs-watchdog-gate.exe, obs-self-heal-gate.exe
-        run: cargo build --locked --release -p camera-box --features probe --bin recording-verdict --bin obs-watchdog-gate --bin obs-self-heal-gate
+        run: cargo build --locked --release -p vcapture --features probe --bin recording-verdict --bin obs-watchdog-gate --bin obs-self-heal-gate
       - name: Smoke-check the binaries run
         shell: pwsh
         run: |
@@ -624,7 +624,7 @@ jobs:
           if ! gh release view "v${ver}" >/dev/null 2>&1; then
             # release-cambox may create it at the same moment: create, else it exists.
             gh release create "v${ver}" --verify-tag --title "v${ver}" \
-              --notes "vstack v${ver}: vdisplay (vstack#51), camera-box and its probe tools (vstack#72)." \
+              --notes "vstack v${ver}: vdisplay (vstack#51), vcapture (the camera capture program) and its probe tools (vstack#72)." \
               || gh release view "v${ver}" >/dev/null
           fi
           gh release upload "v${ver}" --clobber \
@@ -632,7 +632,7 @@ jobs:
           gh release view "v${ver}" --json assets --jq '.assets[].name'
 
   release-cambox:
-    name: Release the camera-box binaries (main only)
+    name: Release the vcapture binaries (main only)
     # vstack#72: camera-box (mediabox) installs the capture program, and the rig test (dcontroller)
     # its tools, from the tag's GitHub release: this run's gated build artifacts, never a second
     # build. Idempotent: a re-run replaces the assets.
@@ -657,7 +657,7 @@ jobs:
         run: |
           set -euo pipefail
           ls -l
-          for f in camera-box-linux-amd64.tar.gz probe-tools-linux-amd64.tar.gz \
+          for f in vcapture-linux-amd64.tar.gz vcapture-probe-tools-linux-amd64.tar.gz \
                    recording-verdict.exe obs-watchdog-gate.exe obs-self-heal-gate.exe; do
             sha256sum -c "$f.sha256"
           done
@@ -670,13 +670,13 @@ jobs:
           # release-vdisplay may create the release at the same moment: create, else it exists.
           if ! gh release view "v${ver}" >/dev/null 2>&1; then
             gh release create "v${ver}" --verify-tag --title "v${ver}" \
-              --notes "vstack v${ver}: vdisplay (vstack#51), camera-box and its probe tools (vstack#72)." \
+              --notes "vstack v${ver}: vdisplay (vstack#51), vcapture (the camera capture program) and its probe tools (vstack#72)." \
               || gh release view "v${ver}" >/dev/null
           fi
           cd dist
           gh release upload "v${ver}" --clobber \
-            camera-box-linux-amd64.tar.gz camera-box-linux-amd64.tar.gz.sha256 \
-            probe-tools-linux-amd64.tar.gz probe-tools-linux-amd64.tar.gz.sha256 \
+            vcapture-linux-amd64.tar.gz vcapture-linux-amd64.tar.gz.sha256 \
+            vcapture-probe-tools-linux-amd64.tar.gz vcapture-probe-tools-linux-amd64.tar.gz.sha256 \
             recording-verdict.exe recording-verdict.exe.sha256 \
             obs-watchdog-gate.exe obs-watchdog-gate.exe.sha256 \
             obs-self-heal-gate.exe obs-self-heal-gate.exe.sha256

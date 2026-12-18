@@ -363,44 +363,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
-name = "camera-box"
-version = "1.9.7"
-dependencies = [
- "alsa",
- "anyhow",
- "av-capture",
- "av-ndi",
- "burn-geom",
- "camera-box-jxs",
- "clap",
- "crc",
- "criterion",
- "drm",
- "drm-ffi",
- "evdev",
- "image",
- "libc",
- "libloading",
- "lz4_flex",
- "pretty_assertions",
- "proptest",
- "qpsk-marker",
- "qrcode",
- "rig-core",
- "rig-service",
- "rqrr",
- "serde",
- "serde_json",
- "svt-jpegxs-sys",
- "tempfile",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
- "v4l",
-]
-
-[[package]]
 name = "camera-box-jxs"
 version = "1.9.7"
 dependencies = [
@@ -2703,6 +2665,44 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+
+[[package]]
+name = "vcapture"
+version = "1.9.7"
+dependencies = [
+ "alsa",
+ "anyhow",
+ "av-capture",
+ "av-ndi",
+ "burn-geom",
+ "camera-box-jxs",
+ "clap",
+ "crc",
+ "criterion",
+ "drm",
+ "drm-ffi",
+ "evdev",
+ "image",
+ "libc",
+ "libloading",
+ "lz4_flex",
+ "pretty_assertions",
+ "proptest",
+ "qpsk-marker",
+ "qrcode",
+ "rig-core",
+ "rig-service",
+ "rqrr",
+ "serde",
+ "serde_json",
+ "svt-jpegxs-sys",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "v4l",
+]
 
 [[package]]
 name = "vdisplay"
