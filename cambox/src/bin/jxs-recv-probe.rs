@@ -81,14 +81,13 @@ fn main() -> anyhow::Result<()> {
     cfg.send_reports = !args.no_report;
     cfg.window = Duration::from_secs_f64(args.window_s.max(0.001));
     let mut rx = JxsReceiver::bind(cfg)?;
-    let sock = rx.socket();
-    let (gro, ts) = sock.features();
+    let (gro, ts) = rx.socket_features();
     println!(
         "jxs recv: listening on {} (GRO {}, kernel timestamps {}, receive buffer {} bytes) (issue 1387)",
-        sock.local_addr()?,
+        rx.local_addr()?,
         if gro { "on" } else { "OFF" },
         if ts { "on" } else { "OFF" },
-        sock.recv_buffer()
+        rx.recv_buffer()
     );
     if args.dump_png > 0 {
         std::fs::create_dir_all(&args.dump_dir)?;
