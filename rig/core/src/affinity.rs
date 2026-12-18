@@ -399,7 +399,7 @@ fn read_isolated_cores() -> Vec<usize> {
 /// plus the RT-only `/sys/kernel/realtime` flag. Both reads are best-effort — an
 /// absent/unreadable file just contributes nothing, so a stock kernel reads as
 /// non-RT (the conservative default: route the capture IRQ off the grab core).
-fn read_kernel_is_preempt_rt() -> bool {
+pub fn read_kernel_is_preempt_rt() -> bool {
     let proc_version = std::fs::read_to_string("/proc/version").unwrap_or_default();
     let sys_realtime = std::fs::read_to_string("/sys/kernel/realtime").ok();
     kernel_is_preempt_rt(&proc_version, sys_realtime.as_deref())

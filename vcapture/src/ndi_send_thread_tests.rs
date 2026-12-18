@@ -366,16 +366,43 @@ fn a_send_busy_for_the_limit_is_wedged() {
 /// vstack#97 regression (PP cam6 18.12.2026, v1.9.12): `ndi-send` at FIFO 60 on the general
 /// cores 0,1 took 54 % CPU for the NDI encode and preempted the JPEG XS encoders and packet
 /// thread (SCHED_OTHER there), so cam6/cam7 lost slices at strih-pp. In 1.9.9 that encode ran
-/// on the capture core 3. It belongs there, SCHED_OTHER: the capture (FIFO 90) preempts it on
-/// every frame anyway, and at FIFO it would starve a PREEMPT_RT kernel's capture IRQ threads
-/// (FIFO 50, on the capture core there) and run the core into RT throttling.
+/// on the capture core 3. It belongs there (its priority: `ndi_send_takes_fifo_on_the_capture_core`).
 #[test]
-fn ndi_send_runs_on_the_capture_core_without_fifo() {
+fn ndi_send_runs_on_the_capture_core() {
     assert_eq!(ndi_send_cores(Some(3)), Some(vec![3]));
 }
 
-/// A single-core box has no capture core: the thread stays where it is, SCHED_OTHER.
+/// A single-core box has no capture core: the thread stays where it is.
 #[test]
-fn on_a_single_core_box_ndi_send_stays_sched_other() {
+fn on_a_single_core_box_ndi_send_stays_where_it_is() {
     assert_eq!(ndi_send_cores(None), None);
+}
+
+/// vstack#97, PP cam6 18.12.2026 on 1.9.14: SCHED_OTHER on the capture core got 44 % of the
+/// ~53 % the NDI encode needs (the capture and the NDI SDK's `ndis:*` threads share the core),
+/// and ~14 % of the NDI frames were dropped (27-66 per 5-s window). SCHED_OTHER on the general
+/// cores still dropped 13-29 a window. Live test 2 (core 3, FIFO 45): 1 frame in 10 min and
+/// 0 lost JPEG XS slices on all cameras. FIFO 45 stays below the capture and below a
+/// PREEMPT_RT kernel's IRQ threads.
+#[test]
+fn ndi_send_takes_fifo_on_the_capture_core() {
+    assert_eq!(ndi_send_fifo(true, false), Some(NDI_SEND_FIFO_PRIORITY));
+    assert_eq!(NDI_SEND_FIFO_PRIORITY, 45);
+}
+
+/// Not pinned to the capture core (none, or the pin failed), it shares the JPEG XS cores, where
+/// FIFO would preempt them.
+#[test]
+fn off_the_capture_core_ndi_send_takes_no_fifo() {
+    assert_eq!(ndi_send_fifo(false, false), None);
+    assert_eq!(ndi_send_fifo(false, true), None);
+}
+
+/// Review of 506e5d7e: on a PREEMPT_RT kernel the capture core's deferred work runs in threads
+/// below 45 (`ktimers/N` and `rcuc/N` at FIFO 1, `ksoftirqd/N`), including the qdisc watchdog
+/// the paced egress needs; a ~9-44 ms FIFO 45 encode would hold them off. No RT box was
+/// measured, so there it stays SCHED_OTHER.
+#[test]
+fn on_a_preempt_rt_kernel_ndi_send_takes_no_fifo() {
+    assert_eq!(ndi_send_fifo(true, true), None);
 }
