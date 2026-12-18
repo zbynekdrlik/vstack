@@ -64,3 +64,20 @@ fn the_binary_uses_these_directives() {
     assert!(main.contains("EnvFilter::new(camera_box::log_filter::directives(args.debug))"));
     assert!(!main.contains("EnvFilter::new(\"camera_box"));
 }
+
+/// vstack#72 (18.12.2026, camera-box's deploy gate): since the rename the binary's own lines are
+/// logged under its crate name `vcapture` (main.rs: "Streaming: ...", "NDI sender ready", "#707",
+/// "#944"), which the lib's `camera_box` directive never matched. They must reach the journal at
+/// both levels: camera-box's deploy gate, verify-device and the watchdogs read them.
+#[test]
+fn the_binarys_own_lines_reach_the_journal_at_both_levels() {
+    for debug in [false, true] {
+        let text = logged_through_the_filter(debug, || {
+            tracing::info!(target: "vcapture", "Streaming: 60.0 fps emitted");
+        });
+        assert!(
+            text.contains("Streaming: 60.0 fps emitted"),
+            "debug={debug}: the binary's own line was filtered out: {text:?}"
+        );
+    }
+}
