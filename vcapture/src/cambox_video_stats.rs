@@ -97,6 +97,12 @@ pub struct CaptureWindow {
     pub starvation_repeats: u64,
     /// Blind-pacing sheds in the window (a unique captured frame not emitted).
     pub blind_shed: u64,
+    /// vstack#97: NDI frames the `ndi-send` thread finished in the window; None when the frames
+    /// went out where they were emitted (the cam1 burn thread), so `sent` is what NDI sent.
+    pub ndi_sent: Option<u64>,
+    /// vstack#97: NDI frames a newer frame replaced while they waited for a late send (in `sent`,
+    /// never on the wire; the capture and JPEG XS lost none of them).
+    pub ndi_dropped: u64,
 }
 
 /// Issue 1592: the input side of one finished capture report window.
@@ -250,6 +256,7 @@ pub struct CamboxVideoCounters {
     ndi_duplicated: AtomicU64,
     ndi_skipped: AtomicU64,
     ndi_dropped_busy: AtomicU64,
+    ndi_sent: AtomicU64,
     jxs_connected_at_ms: AtomicU64,
     jxs_frames: AtomicU64,
     jxs_slices: AtomicU64,
@@ -308,6 +315,7 @@ impl Default for CamboxVideoCounters {
             ndi_duplicated: z(),
             ndi_skipped: z(),
             ndi_dropped_busy: z(),
+            ndi_sent: z(),
             jxs_connected_at_ms: AtomicU64::new(NONE),
             jxs_frames: z(),
             jxs_slices: z(),
@@ -413,8 +421,13 @@ impl CamboxVideoCounters {
         add(&self.capture_lost, w.sent.saturating_sub(w.captured));
         add(&self.ndi_duplicated, w.starvation_repeats);
         add(&self.ndi_skipped, w.blind_shed);
+        // vstack#97: one counter for what NDI sent, so `frames_sent` never steps back
+        let ndi_sent = w.ndi_sent.unwrap_or(w.sent);
+        add(&self.ndi_sent, ndi_sent);
+        add(&self.ndi_dropped_busy, w.ndi_dropped);
         self.window_captured.store(w.captured, Ordering::Relaxed);
-        self.window_sent.store(w.sent, Ordering::Relaxed);
+        // the status judges the NDI output by what actually went out (vstack#97)
+        self.window_sent.store(ndi_sent, Ordering::Relaxed);
         // the device counters are cumulative already: the newest value
         self.capture_dropped
             .store(w.capture_dropped_total, Ordering::Relaxed);
@@ -523,12 +536,6 @@ impl CamboxVideoCounters {
             .store(j.counts.probes_answered, Ordering::Relaxed);
     }
 
-    /// vstack#97: NDI frames the `ndi-send` thread could not send because the receiver was late
-    /// (counted in the windows' `sent`, never on the wire; the capture and JPEG XS lost none).
-    pub fn note_ndi_dropped(&self, frames: u64) {
-        add(&self.ndi_dropped_busy, frames);
-    }
-
     /// One poll of the JPEG XS link while it is up: the link counts as connected from now, and a
     /// window not yet read (vstack `take_window`: `(sequence, window)`) is folded in.
     pub fn note_jxs_poll(&self, window: Option<(u64, crate::jxs_link::SendWindow)>) {
@@ -549,6 +556,7 @@ impl CamboxVideoCounters {
             ndi_duplicated: get(&self.ndi_duplicated),
             ndi_skipped: get(&self.ndi_skipped),
             ndi_dropped_busy: get(&self.ndi_dropped_busy),
+            ndi_sent: get(&self.ndi_sent),
             jxs_connected_at_ms: opt(&self.jxs_connected_at_ms),
             jxs_frames: get(&self.jxs_frames),
             jxs_slices: get(&self.jxs_slices),
@@ -601,8 +609,10 @@ pub struct CounterSnapshot {
     pub emit_frames: u64,
     pub ndi_duplicated: u64,
     pub ndi_skipped: u64,
-    /// vstack#97: NDI frames not sent because the receiver was late.
+    /// vstack#97: NDI frames not sent because the send had not finished the previous one.
     pub ndi_dropped_busy: u64,
+    /// vstack#97: NDI frames sent (by the `ndi-send` thread, or where they were emitted).
+    pub ndi_sent: u64,
     pub jxs_connected_at_ms: Option<u64>,
     pub jxs_frames: u64,
     pub jxs_slices: u64,
@@ -790,7 +800,7 @@ pub fn render_json(meta: &NodeMeta, s: &CounterSnapshot, read_at_unix_ms: u64) -
         "kind": "ndi",
         "direction": "out",
         "latency_ms": Value::Null,
-        "frames_sent": s.emit_frames.saturating_sub(s.ndi_dropped_busy),
+        "frames_sent": s.ndi_sent,
         "frames_duplicated": s.ndi_duplicated,
         "frames_skipped": s.ndi_skipped,
         "frames_dropped_busy": s.ndi_dropped_busy,

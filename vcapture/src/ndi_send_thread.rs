@@ -11,11 +11,17 @@
 //! The capture thread copies an emitted frame into a pooled buffer and hands it over with its
 //! timecodes. That is [`NdiHandoff::offer`], which never waits. The `ndi-send` thread
 //! ([`spawn`]) sends the frame. At most one frame waits; a newer one replaces it. A replaced frame
-//! is an NDI-only loss, counted in [`NdiHandoff::take_dropped`]. The capture and JPEG XS lose
-//! nothing.
+//! is an NDI-only loss, counted in [`NdiHandoff::take_window`] with the frames that went out. The
+//! capture and JPEG XS lose nothing.
+//!
+//! The thread runs at [`NDI_SEND_FIFO_PRIORITY`], so the JPEG XS encoders' load cannot starve it
+//! into drops a timely receiver did not cause. A send that never returns ([`NDI_SEND_WEDGE`]) is
+//! a wedged NDI SDK: vcapture exits with [`NDI_SEND_WEDGE_EXIT_CODE`] and systemd restarts it, as
+//! the #945 capture wedge (25 s, exit 79) did while the send ran on the capture thread.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// Free buffers kept for reuse: one being sent, one waiting, one being filled.
 pub const POOL_CAP: usize = 3;
@@ -23,6 +29,35 @@ pub const POOL_CAP: usize = 3;
 /// How long the send thread waits for a frame before it runs its `tick` anyway (the NDI
 /// re-announce check runs while no frame comes).
 pub const IDLE_TICK: Duration = Duration::from_millis(500);
+
+/// SCHED_FIFO priority of the `ndi-send` thread: above the JPEG XS encoders, whose load would
+/// otherwise starve it, and below the capture thread, which it must never preempt.
+pub const NDI_SEND_FIFO_PRIORITY: i32 = 60;
+const _: () = assert!(NDI_SEND_FIFO_PRIORITY > crate::affinity::JXS_ENCODER_FIFO_PRIORITY);
+const _: () = assert!(NDI_SEND_FIFO_PRIORITY < crate::affinity::CAPTURE_FIFO_PRIORITY);
+
+/// One frame's sends (with its repeats) still running after this long: the NDI SDK is wedged.
+pub const NDI_SEND_WEDGE: Duration = Duration::from_secs(25);
+
+/// The exit code of a wedged NDI send (77-81 are taken by the other watchdogs).
+pub const NDI_SEND_WEDGE_EXIT_CODE: i32 = 82;
+
+/// Whether a send busy for `busy_for` (None = idle) is wedged.
+pub fn is_wedged(busy_for: Option<Duration>) -> bool {
+    busy_for.is_some_and(|d| d >= NDI_SEND_WEDGE)
+}
+
+/// The CRITICAL line logged before the wedge exit.
+pub fn wedge_message(busy_for: Duration) -> String {
+    format!(
+        "vstack#97 NDI send WEDGED: one frame's NDI send has not returned for {:.1} s (limit {} s); \
+         the capture and JPEG XS kept running, NDI sent nothing — exiting now (code {}) so \
+         systemd restarts vcapture with a fresh NDI sender",
+        busy_for.as_secs_f64(),
+        NDI_SEND_WEDGE.as_secs(),
+        NDI_SEND_WEDGE_EXIT_CODE
+    )
+}
 
 /// One emitted frame for the NDI send.
 #[derive(Debug)]
@@ -40,8 +75,19 @@ struct Slot<I> {
     waiting: Option<NdiJob<I>>,
     free: Vec<Vec<u8>>,
     stopping: bool,
-    /// NDI frames (timecodes) replaced while waiting, since the last `take_dropped`.
+    /// NDI frames (timecodes) replaced while waiting, since the last `take_window`.
     dropped: u64,
+    /// NDI frames (timecodes) the send thread finished, since the last `take_window`.
+    sent: u64,
+    /// When the send thread took the frame it is sending; None while it waits for one.
+    busy_since: Option<Instant>,
+}
+
+/// The NDI send's 5 s window: what went out and what a newer frame replaced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NdiWindow {
+    pub sent: u64,
+    pub dropped: u64,
 }
 
 type Shared<I> = Arc<(Mutex<Slot<I>>, Condvar)>;
@@ -88,6 +134,8 @@ pub fn channel<I>() -> (NdiHandoff<I>, NdiReceiver<I>) {
             free: Vec::new(),
             stopping: false,
             dropped: 0,
+            sent: 0,
+            busy_since: None,
         }),
         Condvar::new(),
     ));
@@ -124,9 +172,21 @@ impl<I> NdiHandoff<I> {
         was
     }
 
-    /// The NDI frames dropped since the last call (the 5 s window).
-    pub fn take_dropped(&self) -> u64 {
-        std::mem::take(&mut lock(&self.shared).dropped)
+    /// The NDI frames sent and dropped since the last call (the 5 s window). A frame still being
+    /// sent counts in the window its send finishes in.
+    pub fn take_window(&self) -> NdiWindow {
+        let mut s = lock(&self.shared);
+        NdiWindow {
+            sent: std::mem::take(&mut s.sent),
+            dropped: std::mem::take(&mut s.dropped),
+        }
+    }
+
+    /// How long the send thread has been sending its current frame at `now`; None while idle.
+    pub fn busy_for(&self, now: Instant) -> Option<Duration> {
+        lock(&self.shared)
+            .busy_since
+            .map(|t| now.saturating_duration_since(t))
     }
 }
 
@@ -138,7 +198,8 @@ impl<I> Drop for NdiHandoff<I> {
 }
 
 impl<I> NdiReceiver<I> {
-    /// The waiting frame, waiting up to `wait` for one.
+    /// The waiting frame, waiting up to `wait` for one. Once the handoff is dropped it is `Stop`,
+    /// even with a frame waiting: a send at shutdown could block behind a late receiver.
     pub fn next(&self, wait: Duration) -> Next<I> {
         let s = lock(&self.shared);
         let (mut s, _) = self
@@ -146,24 +207,29 @@ impl<I> NdiReceiver<I> {
             .1
             .wait_timeout_while(s, wait, |s| s.waiting.is_none() && !s.stopping)
             .unwrap_or_else(|p| p.into_inner());
-        if let Some(job) = s.waiting.take() {
-            Next::Job(job)
-        } else if s.stopping {
+        if s.stopping {
             Next::Stop
+        } else if let Some(job) = s.waiting.take() {
+            s.busy_since = Some(Instant::now());
+            Next::Job(job)
         } else {
             Next::Idle
         }
     }
 
-    /// A sent frame's buffer, back for reuse.
-    pub fn give_back(&self, buf: Vec<u8>) {
-        keep(&mut lock(&self.shared).free, buf);
+    /// A frame's sends are done: its `sent` timecodes count, its buffer goes back for reuse.
+    pub fn finish(&self, buf: Vec<u8>, sent: u64) {
+        let mut s = lock(&self.shared);
+        s.sent += sent;
+        s.busy_since = None;
+        keep(&mut s.free, buf);
     }
 }
 
 /// The send loop: each handed-over frame goes out once per timecode through `send`, and `tick`
 /// runs after each frame and on every idle wait (the NDI re-announce check). Both get `state`
 /// (the NDI sender). It ends when the handoff is dropped; a frame still waiting then is not sent.
+/// Every timecode handed to `send` counts as sent (a send error is the sender's to log).
 pub fn run<I, S>(
     rx: NdiReceiver<I>,
     mut state: S,
@@ -176,7 +242,7 @@ pub fn run<I, S>(
                 for &tc in &job.timecodes {
                     send(&mut state, &job.buf, &job.info, tc);
                 }
-                rx.give_back(job.buf);
+                rx.finish(job.buf, job.timecodes.len() as u64);
                 tick(&mut state);
             }
             Next::Idle => tick(&mut state),
@@ -199,6 +265,31 @@ pub fn spawn<I: Send + 'static, S: Send + 'static>(
             setup();
             run(rx, state, send, tick);
         })
+}
+
+/// How [`join_within`] ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Joined {
+    Done,
+    Panicked,
+    /// Still running after the limit (a send blocked behind a hung receiver): left detached.
+    StillRunning,
+}
+
+/// Joins the send thread, waiting at most `limit`, so a wedged send never blocks the shutdown
+/// (the self-heal exits and the stats sidecar come after it).
+pub fn join_within(h: JoinHandle<()>, limit: Duration) -> Joined {
+    let deadline = Instant::now() + limit;
+    while !h.is_finished() {
+        if Instant::now() >= deadline {
+            return Joined::StillRunning;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    match h.join() {
+        Ok(()) => Joined::Done,
+        Err(_) => Joined::Panicked,
+    }
 }
 
 #[cfg(test)]

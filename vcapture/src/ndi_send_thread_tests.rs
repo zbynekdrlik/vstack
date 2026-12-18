@@ -3,13 +3,12 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 /// Joins the send thread, failing (never hanging) if it does not stop within 2 s.
-fn join_within(h: std::thread::JoinHandle<()>) {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !h.is_finished() {
-        assert!(Instant::now() < deadline, "the send thread did not stop");
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    h.join().unwrap();
+fn join_ok(h: std::thread::JoinHandle<()>) {
+    assert_eq!(
+        join_within(h, Duration::from_secs(2)),
+        Joined::Done,
+        "the send thread stops"
+    );
 }
 
 /// A frame's bytes: `n` repeated.
@@ -25,6 +24,7 @@ fn frame(n: u8) -> Vec<u8> {
 fn a_stuck_send_never_holds_up_the_capture_thread() {
     let (tx, rx) = channel::<u32>();
     let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
     let (sent_tx, sent_rx) = mpsc::channel::<(u8, i64)>();
     let worker = spawn(
         rx,
@@ -33,6 +33,7 @@ fn a_stuck_send_never_holds_up_the_capture_thread() {
         move |_, buf, _info, tc| {
             if buf[0] == 1 {
                 // the receiver is late: the first frame's send blocks until released
+                entered_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
             }
             sent_tx.send((buf[0], tc)).unwrap();
@@ -41,8 +42,8 @@ fn a_stuck_send_never_holds_up_the_capture_thread() {
     )
     .unwrap();
     assert!(!tx.offer(&frame(1), 0, vec![10]));
-    // let the send thread take frame 1 and block in its send
-    std::thread::sleep(Duration::from_millis(50));
+    // the send thread took frame 1 and blocks in its send
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     let started = Instant::now();
     for n in 2..=5u8 {
         tx.offer(&frame(n), 0, vec![i64::from(n) * 10]);
@@ -53,10 +54,17 @@ fn a_stuck_send_never_holds_up_the_capture_thread() {
         "four hand-offs behind a stuck send took {took:?}: the capture thread waited"
     );
     assert_eq!(
-        tx.take_dropped(),
-        3,
-        "frames 2, 3 and 4 were replaced while waiting"
+        tx.take_window(),
+        NdiWindow {
+            sent: 0,
+            dropped: 3
+        },
+        "frames 2, 3 and 4 were replaced while waiting; frame 1 is still in its send"
     );
+    std::thread::sleep(Duration::from_millis(20));
+    let at = Instant::now();
+    let busy = tx.busy_for(at).expect("frame 1 is in its send");
+    assert!(busy >= at - started, "busy since frame 1 was taken");
     release_tx.send(()).unwrap();
     assert_eq!(
         sent_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -67,8 +75,20 @@ fn a_stuck_send_never_holds_up_the_capture_thread() {
         (5, 50),
         "the newest frame goes out next"
     );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while tx.busy_for(Instant::now()).is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(tx.busy_for(Instant::now()), None, "idle again");
+    assert_eq!(
+        tx.take_window(),
+        NdiWindow {
+            sent: 2,
+            dropped: 0
+        }
+    );
     drop(tx);
-    join_within(worker);
+    join_ok(worker);
     assert!(sent_rx.try_recv().is_err(), "nothing else was sent");
 }
 
@@ -107,7 +127,7 @@ fn every_frame_and_repeat_goes_out_when_the_send_keeps_up() {
         }
     }
     drop(tx);
-    join_within(worker);
+    join_ok(worker);
 }
 
 #[test]
@@ -139,9 +159,20 @@ fn the_order_and_the_bytes_survive_the_hand_off() {
             (want_bytes, u32::from(n), i64::from(n) + 1000)
         );
     }
-    assert_eq!(tx.take_dropped(), 0);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while tx.busy_for(Instant::now()).is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        tx.take_window(),
+        NdiWindow {
+            sent: 12,
+            dropped: 0
+        },
+        "six frames of two timecodes each went out"
+    );
     drop(tx);
-    join_within(worker);
+    join_ok(worker);
 }
 
 #[test]
@@ -152,8 +183,8 @@ fn a_replaced_frame_counts_each_of_its_timecodes_and_the_count_resets() {
         tx.offer(&frame(2), (), vec![4]),
         "frame 1 was still waiting"
     );
-    assert_eq!(tx.take_dropped(), 3);
-    assert_eq!(tx.take_dropped(), 0, "per window");
+    assert_eq!(tx.take_window().dropped, 3);
+    assert_eq!(tx.take_window(), NdiWindow::default(), "per window");
     match rx.next(Duration::ZERO) {
         Next::Job(j) => {
             assert_eq!(j.buf, frame(2));
@@ -171,7 +202,7 @@ fn buffers_are_reused_and_the_pool_is_bounded() {
         panic!("a job")
     };
     let at = j.buf.as_ptr();
-    rx.give_back(j.buf);
+    rx.finish(j.buf, 1);
     tx.offer(&vec![8u8; 4096], (), vec![2]);
     let Next::Job(j) = rx.next(Duration::ZERO) else {
         panic!("a job")
@@ -179,7 +210,7 @@ fn buffers_are_reused_and_the_pool_is_bounded() {
     assert_eq!(j.buf.as_ptr(), at, "the same allocation, refilled");
     assert_eq!(j.buf, vec![8u8; 4096]);
     for _ in 0..10 {
-        rx.give_back(vec![0u8; 16]);
+        rx.finish(vec![0u8; 16], 0);
     }
     assert_eq!(lock(&rx.shared).free.len(), POOL_CAP);
     // a replaced frame's buffer goes back to the pool too, up to the cap
@@ -230,7 +261,7 @@ fn tick_runs_after_each_frame_and_the_thread_ends_with_the_handoff() {
     assert!(ticks.load(std::sync::atomic::Ordering::SeqCst) >= 1);
     let stopped = Instant::now();
     drop(tx);
-    join_within(worker);
+    join_ok(worker);
     assert!(
         stopped.elapsed() < Duration::from_secs(1),
         "the drop wakes the thread"
@@ -258,5 +289,72 @@ fn setup_runs_on_the_send_thread_first() {
         "ndi-send"
     );
     drop(tx);
-    join_within(worker);
+    join_ok(worker);
+}
+
+/// A frame still waiting when the capture loop ends is not sent: that send could block the
+/// shutdown behind a late receiver.
+#[test]
+fn a_dropped_handoff_stops_even_with_a_frame_waiting() {
+    let (tx, rx) = channel::<()>();
+    tx.offer(&frame(1), (), vec![1]);
+    drop(tx);
+    assert!(matches!(rx.next(Duration::ZERO), Next::Stop));
+}
+
+/// The shutdown never waits for a send blocked behind a hung receiver longer than its limit.
+#[test]
+fn the_join_gives_up_on_a_send_that_never_returns() {
+    let (tx, rx) = channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let worker = spawn(
+        rx,
+        || {},
+        (),
+        move |_, _, _, _| {
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        },
+        |_| {},
+    )
+    .unwrap();
+    tx.offer(&frame(1), (), vec![1]);
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    drop(tx);
+    let started = Instant::now();
+    assert_eq!(
+        join_within(worker, Duration::from_millis(100)),
+        Joined::StillRunning
+    );
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(100) && took < Duration::from_secs(1),
+        "{took:?}"
+    );
+    release_tx.send(()).unwrap();
+}
+
+#[test]
+fn a_panicked_send_thread_is_reported() {
+    let (tx, rx) = channel::<()>();
+    let worker = spawn(rx, || {}, (), |_, _, _, _| panic!("send"), |_| {}).unwrap();
+    tx.offer(&frame(1), (), vec![1]);
+    assert_eq!(
+        join_within(worker, Duration::from_secs(2)),
+        Joined::Panicked
+    );
+}
+
+/// The wedge limit: a send idle or busy below 25 s is fine; at 25 s it is wedged.
+#[test]
+fn a_send_busy_for_the_limit_is_wedged() {
+    assert!(!is_wedged(None));
+    assert!(!is_wedged(Some(NDI_SEND_WEDGE - Duration::from_millis(1))));
+    assert!(is_wedged(Some(NDI_SEND_WEDGE)));
+    assert_eq!(NDI_SEND_WEDGE, Duration::from_secs(25));
+    let m = wedge_message(Duration::from_millis(25_400));
+    assert!(m.contains("25.4 s"), "{m}");
+    assert!(m.contains("code 82"), "{m}");
+    assert!(m.contains("vstack#97"), "{m}");
 }
