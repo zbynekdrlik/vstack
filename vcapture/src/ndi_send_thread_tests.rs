@@ -322,6 +322,11 @@ fn the_join_gives_up_on_a_send_that_never_returns() {
     tx.offer(&frame(1), (), vec![1]);
     entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     drop(tx);
+    // the hung send returns after 1 s: a join that waited for it fails here instead of hanging
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        let _ = release_tx.send(());
+    });
     let started = Instant::now();
     assert_eq!(
         join_within(worker, Duration::from_millis(100)),
@@ -329,10 +334,9 @@ fn the_join_gives_up_on_a_send_that_never_returns() {
     );
     let took = started.elapsed();
     assert!(
-        took >= Duration::from_millis(100) && took < Duration::from_secs(1),
+        took >= Duration::from_millis(100) && took < Duration::from_millis(900),
         "{took:?}"
     );
-    release_tx.send(()).unwrap();
 }
 
 #[test]
