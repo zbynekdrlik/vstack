@@ -67,7 +67,9 @@ fn an_unplugged_monitor_reads_not_connected_and_no_source() {
     assert!(!s.connected());
     assert_eq!(s.source, None, "nothing is shown without a monitor");
     assert_eq!(s.to_json()["state"], "no_monitor");
-    // an unknown sysfs layout renders (the display thread's own gate), so it reads connected
+    // an unknown sysfs layout renders (the display thread's own gate) once the framebuffer is
+    // open, so it reads connected
+    d.note_framebuffer("/dev/fb0", 1920, 1080);
     d.note_connectors(None);
     let s = d.snapshot(Instant::now());
     assert!(s.connected());
