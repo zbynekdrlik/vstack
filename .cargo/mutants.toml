@@ -25,6 +25,9 @@ exclude_re = [
   # vstack#97, equivalent: WAKE_FLAGS ORs two flags with no bit in common (EFD_CLOEXEC,
   # EFD_NONBLOCK), so `^` gives the same value; the fcntl test pins both flags.
   '^jxs/link/src/jxs_recv/receiver\.rs:[0-9]+:[0-9]+: replace \| with \^$',
+  # vstack#101, equivalent the same way: SA_SIGINFO | SA_RESETHAND share no bit; the fork tests
+  # pin both (the handler runs, and the signal still kills).
+  '^vcapture/src/abort_trace\.rs:[0-9]+:[0-9]+: replace \| with \^ in install$',
   # vstack#51 vdisplay, device-bound plumbing (not equivalent: CI has no DRM card, ALSA device or
   # NDI source). Each function's decisions live in pure, tested code (pick_connector, pick_mode,
   # draw, draw_frame, draw_frame_rows, present::Drawer, choose_format, format_attempts, cea_timing, Mapping, Queue, buffer_frames, AudioPath, plan, silent, Shared, config::load, sources_from, card_nodes); what is left

@@ -25,6 +25,9 @@ pub mod grab_record;
 // and the VBAN intercom left this crate with camera-box issue 1566 (intercom-cambox.service).
 #[cfg(target_os = "linux")]
 pub mod power_button;
+// vstack#101: a SIGABRT says who sent it and where it hit before the process dies.
+#[cfg(target_os = "linux")]
+pub mod abort_trace;
 pub use rig_core::irq_offload;
 // Issue 1487: the NDI sender/receiver lives in vstack's av-ndi (Linux only there).
 #[cfg(target_os = "linux")]
