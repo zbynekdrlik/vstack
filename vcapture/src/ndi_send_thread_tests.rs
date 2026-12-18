@@ -366,22 +366,24 @@ fn a_send_busy_for_the_limit_is_wedged() {
 /// vstack#97 regression (PP cam6 18.12.2026, v1.9.12): `ndi-send` at FIFO 60 on the general
 /// cores 0,1 took 54 % CPU for the NDI encode and preempted the JPEG XS encoders and packet
 /// thread (SCHED_OTHER there), so cam6/cam7 lost slices at strih-pp. In 1.9.9 that encode ran
-/// on the capture core 3. It belongs there, below the capture, which preempts it per frame.
+/// on the capture core 3. It belongs there, SCHED_OTHER: the capture (FIFO 90) preempts it on
+/// every frame anyway, and at FIFO it would starve a PREEMPT_RT kernel's capture IRQ threads
+/// (FIFO 50, on the capture core there) and run the core into RT throttling.
 #[test]
-fn ndi_send_runs_on_the_capture_core_below_the_capture() {
+fn ndi_send_runs_on_the_capture_core_without_fifo() {
     let p = ndi_send_placement(Some(3));
     assert_eq!(
         p,
         NdiSendPlacement {
             cores: Some(vec![3]),
-            fifo: Some(NDI_SEND_FIFO_PRIORITY),
+            fifo: None,
         }
     );
 }
 
-/// No capture core: the thread stays where it is, SCHED_OTHER, so it never preempts JPEG XS.
+/// A single-core box has no capture core: the thread stays where it is, SCHED_OTHER.
 #[test]
-fn without_a_capture_core_ndi_send_never_preempts_jpeg_xs() {
+fn on_a_single_core_box_ndi_send_stays_sched_other() {
     let p = ndi_send_placement(None);
     assert_eq!(
         p,
