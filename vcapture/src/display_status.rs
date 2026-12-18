@@ -1,0 +1,189 @@
+//! vstack#106: the cameraman HDMI preview's state, served as video.json's `display` object, so
+//! dcontroller's rig readiness check (dcontroller#294) can read "the cameraman screen is on and
+//! showing" for each camera.
+//!
+//! The display thread (`ndi_display::run_display_loop`) notes what it does: the phase it is in,
+//! the framebuffer it opened, the connected DRM connectors, the source it shows, each frame it
+//! presented and each failed write. The HTTP thread reads a [`DisplaySnapshot`]. A frame
+//! presented within [`DRAWING_WITHIN`] counts as drawing: on and showing = `connected` and
+//! `drawing`. Pure std, no I/O.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+/// A frame presented within this long counts as drawing. The preview shows 30-60 fps, and the
+/// display thread reconnects after 10 s without frames.
+pub const DRAWING_WITHIN: Duration = Duration::from_secs(2);
+
+/// Where the display thread is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayPhase {
+    /// The framebuffer device does not open yet (no display driver or monitor at boot).
+    WaitingForFramebuffer,
+    /// No DRM connector reports a monitor: nothing is pulled or drawn.
+    NoMonitor,
+    /// Looking for the NDI preview source (or connecting to it).
+    Searching,
+    /// Receiving the NDI preview source.
+    Connected,
+    /// Showing the local camera (the power button's double press, issue 1501).
+    Local,
+}
+
+impl DisplayPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DisplayPhase::WaitingForFramebuffer => "waiting_for_framebuffer",
+            DisplayPhase::NoMonitor => "no_monitor",
+            DisplayPhase::Searching => "searching",
+            DisplayPhase::Connected => "connected",
+            DisplayPhase::Local => "local",
+        }
+    }
+}
+
+/// The framebuffer the preview draws into.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Framebuffer {
+    pub device: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    phase: Option<DisplayPhase>,
+    framebuffer: Option<Framebuffer>,
+    connectors: Option<Vec<String>>,
+    source: Option<String>,
+    last_presented: Option<Instant>,
+    last_error: Option<String>,
+}
+
+/// Written by the display thread, read by the HTTP thread.
+#[derive(Debug, Default)]
+pub struct DisplayStatus {
+    inner: Mutex<Inner>,
+    frames_presented: AtomicU64,
+    write_errors: AtomicU64,
+}
+
+/// One read of [`DisplayStatus`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DisplaySnapshot {
+    /// None: the display thread never started.
+    pub phase: Option<DisplayPhase>,
+    pub framebuffer: Option<Framebuffer>,
+    /// The connected DRM connectors (`HDMI-A-1`); None: the sysfs layout is unknown.
+    pub connectors: Option<Vec<String>>,
+    /// The NDI source shown, `local` for the local camera, None while nothing is shown.
+    pub source: Option<String>,
+    pub last_frame_age_ms: Option<u64>,
+    pub frames_presented: u64,
+    pub write_errors: u64,
+    pub last_error: Option<String>,
+}
+
+impl DisplayStatus {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        // a poisoned lock still holds a valid state: the panic was elsewhere
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn note_phase(&self, phase: DisplayPhase) {
+        let mut i = self.lock();
+        i.phase = Some(phase);
+        match phase {
+            DisplayPhase::Connected => {}
+            DisplayPhase::Local => i.source = Some("local".into()),
+            _ => i.source = None,
+        }
+    }
+
+    /// The NDI source the display thread connected to (phase [`DisplayPhase::Connected`]).
+    pub fn note_connected(&self, source: &str) {
+        let mut i = self.lock();
+        i.phase = Some(DisplayPhase::Connected);
+        i.source = Some(source.to_string());
+    }
+
+    pub fn note_framebuffer(&self, device: &str, width: u32, height: u32) {
+        self.lock().framebuffer = Some(Framebuffer {
+            device: device.to_string(),
+            width,
+            height,
+        });
+    }
+
+    pub fn note_connectors(&self, connectors: Option<Vec<String>>) {
+        self.lock().connectors = connectors;
+    }
+
+    /// One frame drawn into the framebuffer at `now`.
+    pub fn note_presented(&self, now: Instant) {
+        self.frames_presented.fetch_add(1, Ordering::Relaxed);
+        self.lock().last_presented = Some(now);
+    }
+
+    /// One failed framebuffer write.
+    pub fn note_write_error(&self, error: &str) {
+        self.write_errors.fetch_add(1, Ordering::Relaxed);
+        self.lock().last_error = Some(error.to_string());
+    }
+
+    pub fn snapshot(&self, now: Instant) -> DisplaySnapshot {
+        let i = self.lock();
+        DisplaySnapshot {
+            phase: i.phase,
+            framebuffer: i.framebuffer.clone(),
+            connectors: i.connectors.clone(),
+            source: i.source.clone(),
+            last_frame_age_ms: i
+                .last_presented
+                .map(|t| now.saturating_duration_since(t).as_millis() as u64),
+            frames_presented: self.frames_presented.load(Ordering::Relaxed),
+            write_errors: self.write_errors.load(Ordering::Relaxed),
+            last_error: i.last_error.clone(),
+        }
+    }
+}
+
+impl DisplaySnapshot {
+    /// A monitor on any connector; None when the sysfs layout is unknown.
+    pub fn connected(&self) -> Option<bool> {
+        self.connectors.as_ref().map(|c| !c.is_empty())
+    }
+
+    /// A frame was presented within [`DRAWING_WITHIN`].
+    pub fn drawing(&self) -> bool {
+        self.last_frame_age_ms
+            .is_some_and(|a| a <= DRAWING_WITHIN.as_millis() as u64)
+    }
+
+    /// video.json's `display` object.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "state": self.phase.map_or("off", DisplayPhase::as_str),
+            "connected": self.connected(),
+            "connectors": self.connectors,
+            "framebuffer": self.framebuffer.as_ref().map(|f| json!({
+                "device": f.device,
+                "width": f.width,
+                "height": f.height,
+            })),
+            "source": self.source,
+            "drawing": self.drawing(),
+            "last_frame_age_ms": self.last_frame_age_ms,
+            "frames_presented": self.frames_presented,
+            "write_errors": self.write_errors,
+            "last_error": self.last_error,
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "display_status_tests.rs"]
+mod tests;

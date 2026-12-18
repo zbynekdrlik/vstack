@@ -8,7 +8,8 @@ use anyhow::Result;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::display::{any_connector_connected, FramebufferDisplay};
+use crate::display::{connected_connectors, FramebufferDisplay};
+use crate::display_status::{DisplayPhase, DisplayStatus};
 use crate::ndi::NdiReceiver;
 use crate::preview_source::{
     pick_preview_source, preview_log_level, preview_log_line, resolve_followed_preview_source,
@@ -141,6 +142,23 @@ pub fn follows_strih_lan(preferred: &str) -> bool {
     preferred == crate::preview_source::DEFAULT_PREVIEW_SOURCE
 }
 
+/// vstack#106: read the connectors, note them for video.json, and whether to render (`None`, an
+/// unknown sysfs layout, renders: never silently go dark).
+fn poll_connectors(status: &DisplayStatus) -> bool {
+    let connectors = connected_connectors(DRM_CLASS_DIR);
+    let present = connectors.as_ref().is_none_or(|c| !c.is_empty());
+    status.note_connectors(connectors);
+    present
+}
+
+/// vstack#106: one framebuffer write, noted for video.json (a frame presented, or the error).
+fn note_write(status: &DisplayStatus, result: &Result<()>) {
+    match result {
+        Ok(()) => status.note_presented(std::time::Instant::now()),
+        Err(e) => status.note_write_error(&e.to_string()),
+    }
+}
+
 /// Run the NDI display loop with automatic reconnection
 /// This should be called from a low-priority thread
 /// Issue 1501: show the local camera from `tap` while its switch says local. Returns when the
@@ -152,14 +170,16 @@ fn render_local_preview(
     running: &AtomicBool,
     connector_present: &mut bool,
     logged_connector_state: &mut Option<bool>,
+    status: &DisplayStatus,
 ) {
     tracing::info!("preview: showing the LOCAL camera (double press, issue 1501)");
+    status.note_phase(DisplayPhase::Local);
     let mut frame = TapFrame::default();
     let mut shown: u64 = 0;
     let mut last_check = std::time::Instant::now();
     while running.load(Ordering::Relaxed) && tap.switch().source() == PreviewSource::Local {
         if last_check.elapsed() >= std::time::Duration::from_secs(1) {
-            *connector_present = any_connector_connected(DRM_CLASS_DIR).unwrap_or(true);
+            *connector_present = poll_connectors(status);
             log_connector_state(*connector_present, logged_connector_state);
             last_check = std::time::Instant::now();
         }
@@ -167,8 +187,9 @@ fn render_local_preview(
             std::thread::sleep(std::time::Duration::from_millis(10));
             continue;
         }
-        if let Err(e) = display.display_frame(&frame.data, frame.width, frame.height, frame.fourcc)
-        {
+        let written = display.display_frame(&frame.data, frame.width, frame.height, frame.fourcc);
+        note_write(status, &written);
+        if let Err(e) = written {
             if shown.is_multiple_of(300) {
                 tracing::warn!("Display write failed (monitor disconnected?): {}", e);
             }
@@ -189,7 +210,9 @@ pub fn run_display_loop(
     config: NdiDisplayConfig,
     running: Arc<AtomicBool>,
     tap: Arc<PreviewTap>,
+    status: Arc<DisplayStatus>,
 ) -> Result<()> {
+    status.note_phase(DisplayPhase::WaitingForFramebuffer);
     tracing::info!(
         "NDI display starting, searching for source: {}",
         config.source_name
@@ -223,6 +246,7 @@ pub fn run_display_loop(
         }
     }
     let (fb_width, fb_height) = display.dimensions();
+    status.note_framebuffer(&config.fb_device, fb_width, fb_height);
 
     // #135/#244: connector presence + the last presence we LOGGED persist ACROSS reconnects.
     // Read + log the initial state ONCE here — so even a cam that never receives a frame (or whose
@@ -231,7 +255,7 @@ pub fn run_display_loop(
     // emits on an actual CHANGE, so a reconnect with an unchanged connector does NOT re-log — the
     // diagnostic is never spammed per reconnect (anti-flood, #130).
     // `None` (unknown sysfs layout) → render (never silently go dark).
-    let mut connector_present = any_connector_connected(DRM_CLASS_DIR).unwrap_or(true);
+    let mut connector_present = poll_connectors(&status);
     let mut logged_connector_state: Option<bool> = None;
     log_connector_state(connector_present, &mut logged_connector_state);
 
@@ -251,6 +275,7 @@ pub fn run_display_loop(
                 &running,
                 &mut connector_present,
                 &mut logged_connector_state,
+                &status,
             );
             continue;
         }
@@ -259,9 +284,10 @@ pub fn run_display_loop(
         // unconditionally and only gated the *render*, wasting network/decode on every box
         // regardless of whether a monitor is attached). `None` (unknown sysfs layout) => treat
         // as present, same fail-safe as everywhere else in this function (never silently go dark).
-        connector_present = any_connector_connected(DRM_CLASS_DIR).unwrap_or(true);
+        connector_present = poll_connectors(&status);
         log_connector_state(connector_present, &mut logged_connector_state);
         if !should_pull_ndi(connector_present) {
+            status.note_phase(DisplayPhase::NoMonitor);
             // No monitor plugged in anywhere on this box — idle-poll cheaply instead of
             // connecting/pulling NDI. Picks up automatically the moment a monitor appears
             // (plugged in, or moved here from another cambox).
@@ -286,6 +312,7 @@ pub fn run_display_loop(
                 last_strih_lan = Some(strih_ip);
             }
         }
+        status.note_phase(DisplayPhase::Searching);
         tracing::info!(
             "NDI display: connecting to preview source (preferred '{}')...",
             preferred
@@ -319,6 +346,7 @@ pub fn run_display_loop(
             },
         ) {
             Ok(r) => {
+                status.note_connected(r.source_name());
                 tracing::info!(
                     "NDI display: connected to '{}' -> framebuffer {}x{}",
                     r.source_name(),
@@ -351,7 +379,7 @@ pub fn run_display_loop(
         // (re)connect (a monitor may have been (un)plugged during the gap); the shared
         // `logged_connector_state` (hoisted above the outer loop) means this only re-logs on
         // an actual change, never once per reconnect.
-        connector_present = any_connector_connected(DRM_CLASS_DIR).unwrap_or(true);
+        connector_present = poll_connectors(&status);
         log_connector_state(connector_present, &mut logged_connector_state);
 
         // Inner display loop - runs until source disappears
@@ -369,7 +397,7 @@ pub fn run_display_loop(
 
                     // #135: re-poll connector presence ~once/sec.
                     if frames_this_connection.is_multiple_of(CONNECTOR_RECHECK_FRAMES) {
-                        connector_present = any_connector_connected(DRM_CLASS_DIR).unwrap_or(true);
+                        connector_present = poll_connectors(&status);
                     }
 
                     // Debug: log fourcc on first frame
@@ -407,9 +435,10 @@ pub fn run_display_loop(
                     }
 
                     // Display the frame (ignore errors - display may be disconnected)
-                    if let Err(e) =
-                        display.display_frame(&frame.data, frame.width, frame.height, frame.fourcc)
-                    {
+                    let written =
+                        display.display_frame(&frame.data, frame.width, frame.height, frame.fourcc);
+                    note_write(&status, &written);
+                    if let Err(e) = written {
                         // Only log occasionally to avoid spam
                         if frame_count.is_multiple_of(300) {
                             tracing::warn!("Display write failed (monitor disconnected?): {}", e);

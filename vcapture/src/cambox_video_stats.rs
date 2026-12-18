@@ -248,6 +248,8 @@ const NONE: u64 = u64::MAX;
 /// The running totals, shared between the capture thread (writer) and the HTTP thread (reader).
 #[derive(Debug)]
 pub struct CamboxVideoCounters {
+    /// vstack#106: the cameraman HDMI preview, written by the display thread.
+    display: std::sync::Arc<crate::display_status::DisplayStatus>,
     capture_frames: AtomicU64,
     capture_lost: AtomicU64,
     capture_dropped: AtomicU64,
@@ -307,6 +309,7 @@ impl Default for CamboxVideoCounters {
     fn default() -> Self {
         let z = || AtomicU64::new(0);
         Self {
+            display: std::sync::Arc::default(),
             capture_frames: z(),
             capture_lost: z(),
             capture_dropped: z(),
@@ -413,6 +416,14 @@ fn word(a: &AtomicU64, words: &[&'static str]) -> Option<&'static str> {
 }
 
 impl CamboxVideoCounters {
+    /// Counters that serve `display`, the state the display thread writes (vstack#106).
+    pub fn with_display(display: std::sync::Arc<crate::display_status::DisplayStatus>) -> Self {
+        Self {
+            display,
+            ..Self::default()
+        }
+    }
+
     /// Fold one finished capture report window in. `capture_lost` adds the window's frame-loss
     /// term `max(0, sent - captured)` (the leg-health definition: an over-rate window is no loss).
     pub fn note_capture_window(&self, w: &CaptureWindow) {
@@ -548,6 +559,7 @@ impl CamboxVideoCounters {
     /// The current totals.
     pub fn snapshot(&self) -> CounterSnapshot {
         CounterSnapshot {
+            display: self.display.snapshot(std::time::Instant::now()),
             capture_frames: get(&self.capture_frames),
             capture_lost: get(&self.capture_lost),
             capture_dropped: get(&self.capture_dropped),
@@ -600,8 +612,10 @@ impl CamboxVideoCounters {
 }
 
 /// A plain copy of [`CamboxVideoCounters`] at one read.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CounterSnapshot {
+    /// vstack#106: the cameraman HDMI preview at this read.
+    pub display: crate::display_status::DisplaySnapshot,
     pub capture_frames: u64,
     pub capture_lost: u64,
     pub capture_dropped: u64,
@@ -878,6 +892,8 @@ pub fn render_json(meta: &NodeMeta, s: &CounterSnapshot, read_at_unix_ms: u64) -
         "luma_p99": s.window_luma_p99,
         "black": black,
         "capture_window_at": s.window_at_ms.map(ts),
+        // vstack#106: the cameraman screen, for dcontroller's rig readiness (dcontroller#294)
+        "display": s.display.to_json(),
         "connections": connections,
     })
 }

@@ -1,0 +1,56 @@
+//! vstack#106: video.json serves the cameraman HDMI preview (`display`), so dcontroller's rig
+//! readiness check (dcontroller#294) reads "the cameraman screen is on and showing" per camera:
+//! `display.connected` and `display.drawing`.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use camera_box::cambox_video_stats::{render_json, CamboxVideoCounters, NodeMeta};
+use camera_box::display_status::{DisplayPhase, DisplayStatus};
+
+fn meta() -> NodeMeta {
+    NodeMeta {
+        node: "cam4".into(),
+        ndi_name: "usb".into(),
+        jxs_target: None,
+        jxs_target_name: None,
+        run_start_unix_ms: 1_795_142_950_000,
+        run_id: None,
+        version: "1.9.13".into(),
+    }
+}
+
+#[test]
+fn video_json_serves_what_the_display_thread_noted() {
+    let status = Arc::new(DisplayStatus::default());
+    let counters = CamboxVideoCounters::with_display(Arc::clone(&status));
+    status.note_framebuffer("/dev/fb0", 1920, 1080);
+    status.note_connectors(Some(vec!["HDMI-A-1".into()]));
+    status.note_connected("STRIH-PP (interkom)");
+    status.note_presented(Instant::now());
+    let doc = render_json(&meta(), &counters.snapshot(), 1_795_142_960_000);
+    let d = &doc["display"];
+    assert_eq!(d["state"], "connected");
+    assert_eq!(d["connected"], true);
+    assert_eq!(d["drawing"], true);
+    assert_eq!(d["source"], "STRIH-PP (interkom)");
+    assert_eq!(d["frames_presented"], 1);
+    assert_eq!(d["framebuffer"]["width"], 1920);
+    // the display thread moves on: the next read shows it
+    status.note_connectors(Some(vec![]));
+    status.note_phase(DisplayPhase::NoMonitor);
+    let doc = render_json(&meta(), &counters.snapshot(), 1_795_142_961_000);
+    assert_eq!(doc["display"]["state"], "no_monitor");
+    assert_eq!(doc["display"]["connected"], false);
+}
+
+#[test]
+fn counters_without_a_display_thread_serve_it_off() {
+    let doc = render_json(
+        &meta(),
+        &CamboxVideoCounters::default().snapshot(),
+        1_795_142_960_000,
+    );
+    assert_eq!(doc["display"]["state"], "off");
+    assert_eq!(doc["display"]["drawing"], false);
+}

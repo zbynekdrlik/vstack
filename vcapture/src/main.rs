@@ -356,17 +356,21 @@ async fn run_capture_loop(
         std::thread::spawn(move || camera_box::power_button::run_power_button_monitor(p, r));
     }
 
+    // vstack#106: what the cameraman preview does, served on video.json's `display`.
+    let display_status = Arc::new(camera_box::display_status::DisplayStatus::default());
+
     // Start display thread if configured (LOW PRIORITY - different core)
     let display_handle = if let Some(config) = display_config {
         let running_clone = Arc::clone(&running);
         let tap = Arc::clone(&preview_tap);
+        let status = Arc::clone(&display_status);
         tracing::info!("Starting NDI display for source: {}", config.source_name);
 
         Some(std::thread::spawn(move || {
             // Apply low priority settings BEFORE doing anything
             ndi_display::apply_low_priority();
 
-            if let Err(e) = ndi_display::run_display_loop(config, running_clone, tap) {
+            if let Err(e) = ndi_display::run_display_loop(config, running_clone, tap, status) {
                 tracing::error!("NDI display error: {}", e);
             }
         }))
@@ -519,7 +523,11 @@ async fn run_capture_loop(
     // Issue 1540 slice 2 -- the cumulative video counters for dcontroller, served read-only on
     // `:8896/video.json` by their own SCHED_OTHER thread. The capture loop folds each finished
     // 5-s window in (atomics, never per frame) and polls the JPEG XS window once a second.
-    let video_counters = Arc::new(camera_box::cambox_video_stats::CamboxVideoCounters::default());
+    let video_counters = Arc::new(
+        camera_box::cambox_video_stats::CamboxVideoCounters::with_display(Arc::clone(
+            &display_status,
+        )),
+    );
     // Issue 1592 -- the input format negotiated at the open (the 12.12 cam4 ran 1280x720 @ 25 from
     // its Teradek receiver and nothing outside the box could tell): the EVENT check grades it.
     video_counters.note_capture_format(width, height, frame_rate.numerator, frame_rate.denominator);

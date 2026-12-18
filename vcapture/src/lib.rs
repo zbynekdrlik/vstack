@@ -861,6 +861,8 @@ pub use av_capture::capture_wedge;
 // frame has been emitted for the threshold). The emit-side sibling of `capture_wedge` (#945); no
 // probe deps, so it unit-tests Tier-0. `src/main.rs`'s capture loop stamps the emit heartbeat and
 // the #945 watchdog thread polls this decision.
+/// vstack#106: the cameraman HDMI preview's state on video.json.
+pub mod display_status;
 pub mod emit_freeze;
 /// vstack#97 item 5: the production NDI send on its own thread.
 pub mod ndi_send_thread;
