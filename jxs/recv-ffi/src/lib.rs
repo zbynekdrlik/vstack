@@ -469,7 +469,7 @@ fn strict_cpulist(text: &str) -> Option<Vec<usize>> {
 /// `rx` is NULL or a live receiver from `cbjxs_open`.
 #[no_mangle]
 pub unsafe extern "C" fn cbjxs_recv_buffer_bytes(rx: *const CbjxsReceiver) -> i64 {
-    rx.as_ref().map_or(-1, |r| r.rx.socket().recv_buffer())
+    rx.as_ref().map_or(-1, |r| r.rx.recv_buffer())
 }
 
 /// # Safety

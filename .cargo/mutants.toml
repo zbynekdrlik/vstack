@@ -19,6 +19,12 @@ exclude_globs = [
 # target; at corr == -MAX_SLEW_NS it returns stock - MAX_SLEW_NS, also target. Moving either
 # boundary by one changes no output, so no test can catch them.
 exclude_re = [
+  # vstack#97, equivalent: an elapsed Instant never equals the report period or the window
+  # exactly, so `<` and `<=` behave the same on every run.
+  '^jxs/link/src/jxs_recv/receiver\.rs:[0-9]+:[0-9]+: replace < with <= in RecvCore::(maybe_report|maybe_roll_window)$',
+  # vstack#97, equivalent: WAKE_FLAGS ORs two flags with no bit in common (EFD_CLOEXEC,
+  # EFD_NONBLOCK), so `^` gives the same value; the fcntl test pins both flags.
+  '^jxs/link/src/jxs_recv/receiver\.rs:[0-9]+:[0-9]+: replace \| with \^$',
   # vstack#51 vdisplay, device-bound plumbing (not equivalent: CI has no DRM card, ALSA device or
   # NDI source). Each function's decisions live in pure, tested code (pick_connector, pick_mode,
   # draw, draw_frame, draw_frame_rows, present::Drawer, choose_format, format_attempts, cea_timing, Mapping, Queue, buffer_frames, AudioPath, plan, silent, Shared, config::load, sources_from, card_nodes); what is left
@@ -65,10 +71,10 @@ exclude_re = [
   '^display/vdisplay/src/main\.rs:[0-9]+:[0-9]+: replace main -> .*$',
   # vstack#51 equivalents, pinned to line:col. cea_mode: PHSYNC (1) and PVSYNC (4) share no bit,
   # so `|` and `^` give the same 5.
-  '^display/vdisplay/src/kms\.rs:136:46: replace \| with \^ in cea_mode$',
+  '^display/vdisplay/src/kms\.rs:135:46: replace \| with \^ in cea_mode$',
   # Mapping's Drop: munmap of the range mmap gave never fails; `==` only logs a warning on the
   # success, the range is unmapped either way (a_mapping_is_unmapped_when_dropped).
-  '^display/vdisplay/src/kms\.rs:279:72: replace != with == in <impl Drop for Mapping>::drop$',
+  '^rig/core/src/mapping\.rs:62:72: replace != with == in <impl Drop for Mapping>::drop$',
   # swap_pairs: the two shifted halves are masked to disjoint bits (0xff00ff00 and 0x00ff00ff),
   # so `|` and `^` give the same word.
   '^display/vdisplay/src/draw\.rs:280:30: replace \| with \^ in swap_pairs$',

@@ -38,6 +38,12 @@ pub struct JxsRecvSocket {
     last_ifindex: u32,
 }
 
+impl AsRawFd for JxsRecvSocket {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.sock.as_raw_fd()
+    }
+}
+
 const CTRL_LEN: usize = 128;
 
 impl JxsRecvSocket {
@@ -276,10 +282,13 @@ pub use decode::{DecodeSink, FINISH_TIMEOUT};
 // Issue 1387 slice 2: the one receive loop the probe and the strih OBS source (jxs/recv-ffi) run.
 #[cfg(feature = "jxs")]
 mod receiver;
+// vstack#97: the receiver keeps its hold on time whatever the caller does.
+#[cfg(all(test, feature = "jxs"))]
+mod receiver_thread_tests;
 #[cfg(feature = "jxs")]
 pub use receiver::{
     late_ms_for_latency, DecodedFrame, HoldStats, JxsReceiver, ReceiverConfig, ReceiverTotals,
-    MAX_READY_FRAMES,
+    MAX_FEED_FRAMES, MAX_READY_FRAMES,
 };
 
 #[cfg(feature = "jxs")]

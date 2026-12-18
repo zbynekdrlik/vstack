@@ -538,65 +538,6 @@ fn memfd(len: usize) -> std::fs::File {
     f
 }
 
-/// Whether `addr` is mapped from the file of inode `ino` (another test thread may map something
-/// else at the same address once it is unmapped: the address alone would flake).
-fn mapped(addr: usize, ino: u64) -> bool {
-    std::fs::read_to_string("/proc/self/maps")
-        .unwrap()
-        .lines()
-        .filter_map(|l| {
-            let mut f = l.split_whitespace();
-            let (a, b) = f.next()?.split_once('-')?;
-            let inode = f.nth(3)?.parse::<u64>().ok()?;
-            Some((a, b, inode))
-        })
-        .any(|(a, b, inode)| {
-            let (a, b) = (
-                usize::from_str_radix(a, 16).unwrap(),
-                usize::from_str_radix(b, 16).unwrap(),
-            );
-            inode == ino && (a..b).contains(&addr)
-        })
-}
-
-/// vstack#51: the mapping is the file's memory, both ways, at the offset asked for.
-#[test]
-fn a_mapping_is_the_files_memory_at_its_offset() {
-    use std::os::unix::fs::FileExt;
-    let f = memfd(3 * 4096);
-    let mut m = unsafe { Mapping::new(f.as_fd(), 4096, 2 * 4096) }.unwrap();
-    assert_eq!(m.bytes().len(), 2 * 4096);
-    m.bytes()[0] = 0xAB;
-    m.bytes()[2 * 4096 - 1] = 0xCD;
-    let mut b = [0u8; 1];
-    f.read_exact_at(&mut b, 4096).unwrap();
-    assert_eq!(b, [0xAB]);
-    f.read_exact_at(&mut b, 3 * 4096 - 1).unwrap();
-    assert_eq!(b, [0xCD]);
-    f.write_all_at(&[0x11], 4097).unwrap();
-    assert_eq!(m.bytes()[1], 0x11);
-}
-
-#[test]
-fn a_mapping_is_unmapped_when_dropped() {
-    let f = memfd(4096);
-    let mut m = unsafe { Mapping::new(f.as_fd(), 0, 4096) }.unwrap();
-    let addr = m.bytes().as_ptr() as usize;
-    let ino = std::os::unix::fs::MetadataExt::ino(&f.metadata().unwrap());
-    assert!(mapped(addr, ino));
-    drop(m);
-    assert!(!mapped(addr, ino), "unmapped on drop");
-}
-
-#[test]
-fn an_empty_or_failed_mapping_is_an_error() {
-    let f = memfd(4096);
-    assert!(unsafe { Mapping::new(f.as_fd(), 0, 0) }.is_err());
-    // an offset that is not page aligned: mmap refuses it
-    assert!(unsafe { Mapping::new(f.as_fd(), 1, 4096) }.is_err());
-    assert!(unsafe { Mapping::new(f.as_fd(), u64::MAX, 4096) }.is_err());
-}
-
 /// vstack#51, the point of mapping once: drawing frame after frame into a held mapping takes no
 /// page faults after the first touch, where a map + unmap per frame faulted on every page.
 #[test]

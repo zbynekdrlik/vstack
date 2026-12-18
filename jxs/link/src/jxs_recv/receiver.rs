@@ -5,18 +5,24 @@
 //! `jxs-recv-probe` and the strih OBS source (through `jxs/recv-ffi`, a C ABI over this type)
 //! both run exactly this code, so the probe's measurements describe what OBS receives.
 //!
-//! [`JxsReceiver::poll`] blocks up to a timeout and returns the next decoded frame, borrowed
-//! until the next call. Frames decoded faster than the caller polls queue up to
-//! [`MAX_READY_FRAMES`]; past that the OLDEST is dropped and counted (`dropped_unread`), so a slow
-//! caller always gets the newest pictures. The socket is read only inside `poll`, so between two
-//! polls the kernel receive buffer (`SO_RCVBUF`, capped by `net.core.rmem_max`) holds what
-//! arrives; a caller that polls again within a frame never comes near it. A frame
-//! the decoder gave up on never reaches the caller: it is counted (`undecodable_frames`) and
-//! reported to the sender as a loss, exactly as the probe always did.
+//! vstack#97: the receive side runs on a thread of its own from the first [`JxsReceiver::poll`]:
+//! the socket, the assembler and its hold (the deadlines and the resend requests), the FEC, the
+//! probe answers, the report and the window. It never decodes and never waits for the caller, so
+//! a caller busy elsewhere (OBS handing a frame on) or a slow decode can no longer push a held
+//! frame past its deadline before its loss was asked for. The reassembled packets go to the
+//! caller through a short feed; [`JxsReceiver::poll`] decodes them on the caller's thread and
+//! returns the next decoded frame, borrowed until the next call. Frames decoded faster than the
+//! caller polls queue up to [`MAX_READY_FRAMES`]; reassembled frames not yet decoded up to
+//! [`MAX_FEED_FRAMES`]; past either the OLDEST is dropped and counted (`dropped_unread`), so a
+//! slow caller always gets the newest pictures. A frame the decoder gave up on never reaches the
+//! caller: it is counted (`undecodable_frames`) and reported to the sender as a loss, exactly as
+//! the probe always did.
 
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{realtime_100ns, DecodeSink, JxsRecvSocket};
@@ -24,6 +30,7 @@ use crate::jxs_link::congestion_meter::{CongestionMeter, WallSteps};
 use crate::jxs_link::fec::{FecRepair, FEC_MAGIC};
 use crate::jxs_link::{
     self, FrameAssembler, FrameReport, PacketHeader, PushOutcome, RecvWindow, ReportWindow,
+    SliceSink,
 };
 use svt_jpegxs_sys::{ChromaFormat, YuvPlanes};
 
@@ -159,13 +166,14 @@ impl ReceiverTotals {
     }
 }
 
-/// Filled by the decoder callback, drained by the loop (one thread; the lock is uncontended and
-/// only makes the receiver `Send`).
+/// Filled by the decoder callback on the caller's thread; its events are drained by the receiver
+/// thread (the report and the window), its frames by the caller.
 #[derive(Default)]
 struct Outbox {
-    /// Every finished frame: its report, when it was decoded, whether it decoded, and whether it
-    /// came through a decoder open from the whole frame (vstack #21).
-    events: Vec<(FrameReport, i64, bool, bool)>,
+    /// Every finished frame: its report, when it was decoded, whether it decoded, whether it
+    /// came through a decoder open from the whole frame (vstack #21), and its sender epoch
+    /// (vstack#97, [`Feed::epoch`]).
+    events: Vec<(FrameReport, i64, bool, bool, u64)>,
     ready: VecDeque<DecodedFrame>,
     /// Plane buffers to reuse.
     pool: Vec<YuvPlanes>,
@@ -234,12 +242,234 @@ pub(crate) fn report_decode_us(
     (!opened).then(|| ((decoded_at_100ns - last_arrival_100ns).max(0) / 10) as u32)
 }
 
+/// Reassembled frames waiting for the caller's decode (vstack#97). Past this many whole frames
+/// not yet begun, the oldest is dropped and counted (`dropped_unread`): a caller that stops
+/// polling never makes the receiver thread hold more than a few frames.
+pub const MAX_FEED_FRAMES: usize = 3;
+/// Packet buffers kept for reuse between the receiver thread and the caller.
+const MAX_SPARE_PACKETS: usize = 1024;
+/// The pause after a failed receive before the receiver thread tries again (a socket error
+/// repeats at once; the caller sees each one through [`JxsReceiver::poll`]).
+const ERROR_PAUSE: Duration = Duration::from_millis(10);
+
+/// One packet in the feed: index, packet count, the bytes (`None` = lost, conceal it).
+type FeedPacket = (u8, u8, Option<Vec<u8>>);
+/// A frame's end in the feed: its report and the sender epoch it belongs to.
+type FeedDone = (FrameReport, u64);
+/// What one take from the feed hands the decoder: the frame's timecode and its end, if it came.
+type Taken = (u64, Option<FeedDone>);
+
+/// One reassembled frame on its way from the receiver thread to the caller's decoder.
+struct FeedFrame {
+    timecode: u64,
+    /// Packets in index order.
+    packets: VecDeque<FeedPacket>,
+    /// The frame's end, once the assembler finished it.
+    done: Option<FeedDone>,
+    /// The caller has fed some of its packets to the decoder: it is never dropped any more.
+    begun: bool,
+}
+
+/// What the receiver thread hands to the caller (vstack#97).
+#[derive(Default)]
+struct Feed {
+    frames: VecDeque<FeedFrame>,
+    spare: Vec<Vec<u8>>,
+    /// Whole frames dropped because the caller did not poll in time.
+    dropped: u64,
+    /// Their ends: the path facts (loss, spread, missing datagrams) still reach the window, the
+    /// report and the meter on the receiver thread, only the decode is skipped.
+    dropped_ends: Vec<FeedDone>,
+    /// Bumped when [`JxsReceiver::set_sender`] refuses the host the frames came from: a frame
+    /// of an older epoch still counts in the window, never in the report or the meter.
+    epoch: u64,
+    /// The newest receive error, handed out once by the next poll.
+    error: Option<std::io::Error>,
+    /// The receiver thread panicked: the receiver is dead.
+    panicked: bool,
+}
+
+impl Feed {
+    /// Drop the oldest whole frames no decode has begun while more than [`MAX_FEED_FRAMES`]
+    /// wait; their buffers are kept for reuse.
+    fn drop_excess(&mut self) {
+        let waiting = |f: &FeedFrame| f.done.is_some() && !f.begun;
+        while self.frames.iter().filter(|f| waiting(f)).count() > MAX_FEED_FRAMES {
+            let Some(i) = self.frames.iter().position(waiting) else {
+                return;
+            };
+            if let Some(f) = self.frames.remove(i) {
+                self.dropped_ends.extend(f.done);
+                self.keep_spare(f.packets.into_iter().filter_map(|(_, _, b)| b));
+            }
+            self.dropped += 1;
+        }
+    }
+
+    fn keep_spare(&mut self, bufs: impl IntoIterator<Item = Vec<u8>>) {
+        for b in bufs {
+            if self.spare.len() >= MAX_SPARE_PACKETS {
+                return;
+            }
+            self.spare.push(b);
+        }
+    }
+}
+
+struct FeedShared {
+    feed: Mutex<Feed>,
+    /// Signalled after every receive step and on an error or a panic.
+    ready: Condvar,
+}
+
+fn lock_feed(f: &FeedShared) -> std::sync::MutexGuard<'_, Feed> {
+    // A panic while holding the lock leaves plain buffers and counters: keep using them.
+    f.feed.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The receiver thread's [`SliceSink`]: copies each packet into the feed for the caller's
+/// decoder (vstack#97: the decode never runs on the thread that keeps the hold on time).
+struct ForwardSink {
+    shared: Arc<FeedShared>,
+}
+
+impl SliceSink for ForwardSink {
+    fn packet(&mut self, timecode: u64, index: u8, count: u8, bytes: Option<&[u8]>) {
+        let mut f = lock_feed(&self.shared);
+        let copy = bytes.map(|b| {
+            let mut v = f.spare.pop().unwrap_or_default();
+            v.clear();
+            v.extend_from_slice(b);
+            v
+        });
+        let open = f
+            .frames
+            .back()
+            .is_some_and(|fr| fr.timecode == timecode && fr.done.is_none());
+        if !open {
+            f.frames.push_back(FeedFrame {
+                timecode,
+                packets: VecDeque::new(),
+                done: None,
+                begun: false,
+            });
+        }
+        if let Some(fr) = f.frames.back_mut() {
+            fr.packets.push_back((index, count, copy));
+        }
+    }
+
+    fn frame_done(&mut self, report: &FrameReport) {
+        let mut f = lock_feed(&self.shared);
+        let epoch = f.epoch;
+        match f.frames.back_mut() {
+            Some(fr) if fr.timecode == report.timecode && fr.done.is_none() => {
+                fr.done = Some((*report, epoch));
+            }
+            _ => f.frames.push_back(FeedFrame {
+                timecode: report.timecode,
+                packets: VecDeque::new(),
+                done: Some((*report, epoch)),
+                begun: false,
+            }),
+        }
+        f.drop_excess();
+    }
+}
+
 /// One camera's JPEG XS receiver (see the module doc).
 pub struct JxsReceiver {
+    core: Arc<Mutex<RecvCore>>,
+    feed: Arc<FeedShared>,
+    out: Arc<Mutex<Outbox>>,
+    /// The decoder, run by the caller's [`Self::poll`].
+    sink: DecodeSink<Callback>,
+    /// The sender epoch of the frame being decoded (the decoder callback tags its event).
+    decoding_epoch: Arc<AtomicU64>,
+    current: Option<DecodedFrame>,
+    /// The packets taken from the feed, reused.
+    taken: Vec<FeedPacket>,
+    thread: Option<RecvThread>,
+}
+
+struct RecvThread {
+    stop: Arc<AtomicBool>,
+    /// Written on drop so the thread's wait ends at once (dropped after the join).
+    wake: std::os::fd::OwnedFd,
+    handle: std::thread::JoinHandle<()>,
+}
+
+/// The wake fd's flags: closed on exec, never blocking its writer.
+const WAKE_FLAGS: libc::c_int = libc::EFD_CLOEXEC | libc::EFD_NONBLOCK;
+
+/// The receiver thread's wake: an eventfd with [`WAKE_FLAGS`].
+fn wake_fd() -> std::io::Result<std::os::fd::OwnedFd> {
+    // SAFETY: plain syscall; its descriptor is owned at once.
+    owned(unsafe { libc::eventfd(0, WAKE_FLAGS) })
+}
+
+/// A syscall's new descriptor, owned (`fd < 0` = its failure).
+fn owned(fd: libc::c_int) -> std::io::Result<std::os::fd::OwnedFd> {
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a fresh descriptor nothing else owns (the caller's syscall just made it).
+    Ok(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) })
+}
+
+/// Wait up to `timeout` for a datagram (or a socket error) on `sock` or a write to `wake`,
+/// receiving nothing. `Ok(true)` = the socket has something to read.
+fn wait_readable(
+    sock: std::os::fd::RawFd,
+    wake: std::os::fd::RawFd,
+    timeout: Duration,
+) -> std::io::Result<bool> {
+    let mut fds = [
+        libc::pollfd {
+            fd: sock,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+    // SAFETY: two valid pollfds for the call.
+    let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) };
+    let err = (n < 0).then(std::io::Error::last_os_error);
+    readiness(err, fds[0].revents)
+}
+
+/// What one `poll(2)` of the socket says: `err` its failure, `revents` the socket's events.
+fn readiness(err: Option<std::io::Error>, revents: libc::c_short) -> std::io::Result<bool> {
+    if let Some(e) = err {
+        // a signal ended the wait early: nothing to read yet
+        return match e.raw_os_error() {
+            Some(libc::EINTR) => Ok(false),
+            _ => Err(e),
+        };
+    }
+    let hung = revents & libc::POLLNVAL != 0 || revents & libc::POLLHUP != 0;
+    if hung && revents & libc::POLLIN == 0 {
+        // would wake the thread at once forever: an error, which pauses
+        return Err(std::io::Error::other(format!(
+            "the receive socket cannot be waited on (revents {revents:#x})"
+        )));
+    }
+    Ok(revents & libc::POLLIN != 0 || revents & libc::POLLERR != 0)
+}
+
+/// The receive side (vstack#97): the socket, the assembler and its hold, the FEC, the probe
+/// answers, the report and the statistics window. It runs on the receiver thread from the
+/// first [`JxsReceiver::poll`]; the caller's calls lock it briefly, never across a wait.
+struct RecvCore {
     cfg: ReceiverConfig,
     sock: JxsRecvSocket,
     assembler: FrameAssembler,
-    sink: DecodeSink<Callback>,
+    sink: ForwardSink,
     out: Arc<Mutex<Outbox>>,
     camera: Option<u8>,
     sender: Option<SocketAddr>,
@@ -249,9 +479,7 @@ pub struct JxsReceiver {
     window_start: Instant,
     window_line: Option<String>,
     totals: ReceiverTotals,
-    timeout: Option<Duration>,
-    current: Option<DecodedFrame>,
-    /// The newest failed report send, handed out once by [`Self::take_last_error`].
+    /// The newest failed report send, handed out once by [`JxsReceiver::take_last_error`].
     report_error: Option<String>,
     /// The interface the slices arrive on (its index and name) and its speed, read once per
     /// report (issue 1387: the report carries it, the sender paces to it).
@@ -275,13 +503,15 @@ pub struct JxsReceiver {
     hold_start: jxs_link::HoldCounts,
     requests_sent: u64,
     /// Requests sent and the most datagrams one frame missed since the last
-    /// [`Self::take_hold_stats`] (vstack#38).
+    /// [`JxsReceiver::take_hold_stats`] (vstack#38).
     requests_total: u64,
     max_missing_take: u32,
     /// The assembler's skipped frames at the window's start.
     skipped_start: u64,
-    /// A datagram was received: the hold can no longer change ([`Self::set_hold_ms`]).
+    /// A datagram was received: the hold can no longer change ([`JxsReceiver::set_hold_ms`]).
     started: bool,
+    /// The sender epoch the report and the meter take frames of (see [`Feed::epoch`]).
+    epoch: u64,
 }
 
 /// What a receiver's hold did (vstack#38), for a caller without a log of its own.
@@ -305,7 +535,7 @@ const _: fn() = || {
     is_send::<JxsReceiver>();
 };
 
-fn lock(m: &Mutex<Outbox>) -> std::sync::MutexGuard<'_, Outbox> {
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     // A panic while holding the lock leaves plain counters and buffers: keep using them.
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -313,7 +543,7 @@ fn lock(m: &Mutex<Outbox>) -> std::sync::MutexGuard<'_, Outbox> {
 /// Hand one datagram (received or rebuilt by the FEC) to the assembler and count its outcome.
 fn push_one(
     assembler: &mut FrameAssembler,
-    sink: &mut DecodeSink<Callback>,
+    sink: &mut ForwardSink,
     window: &mut RecvWindow,
     h: &PacketHeader,
     datagram: &[u8],
@@ -337,256 +567,72 @@ fn assembler_for(cfg: &ReceiverConfig) -> FrameAssembler {
     ))
 }
 
-impl JxsReceiver {
-    /// Bind the listening socket. Nothing is received until the first [`Self::poll`].
-    pub fn bind(mut cfg: ReceiverConfig) -> std::io::Result<Self> {
-        cfg.hold_ms = cfg.hold_ms.min(jxs_link::assembler::MAX_HOLD_MS);
-        let sock = JxsRecvSocket::bind(cfg.listen)?;
-        let out = Arc::new(Mutex::new(Outbox::default()));
-        let sink_out = Arc::clone(&out);
-        let callback: Callback = Box::new(move |report, planes, opened| {
-            let at = realtime_100ns();
-            let mut o = lock(&sink_out);
-            o.events.push((*report, at, planes.is_some(), opened));
-            if let Some(p) = planes {
-                o.decoded(report, at, p);
+/// The receiver thread (vstack#97): wait for a datagram or the hold's next timer with no lock
+/// held, then take the batch and run the hold, the report and the window under the core's lock.
+fn run_receiver(
+    core: &Mutex<RecvCore>,
+    feed: &FeedShared,
+    stop: &AtomicBool,
+    wake: std::os::fd::RawFd,
+) {
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        while !stop.load(Ordering::Relaxed) {
+            let (fd, wait) = {
+                let c = lock(core);
+                (c.sock.as_raw_fd(), c.wait_slice())
+            };
+            let stepped =
+                wait_readable(fd, wake, wait).and_then(|readable| lock(core).step(readable));
+            if let Err(e) = stepped {
+                lock_feed(feed).error = Some(e);
+                feed.ready.notify_all();
+                std::thread::sleep(ERROR_PAUSE);
             }
+        }
+    }));
+    if ran.is_err() {
+        lock_feed(feed).panicked = true;
+        feed.ready.notify_all();
+    }
+}
+
+impl RecvCore {
+    /// How long the receiver thread waits for a datagram: until a held frame's deadline, quiet
+    /// timer or retry (whole ms up), at most [`RECV_SLICE`] so the report and the window roll
+    /// stay on time.
+    fn wait_slice(&self) -> Duration {
+        let hold_wake = self.assembler.next_wake_ns().map(|w| {
+            let ns = w.saturating_sub(self.origin.elapsed().as_nanos() as u64);
+            Duration::from_millis(ns.div_ceil(1_000_000))
         });
-        let now = Instant::now();
-        Ok(Self {
-            cfg,
-            sock,
-            assembler: assembler_for(&cfg),
-            sink: DecodeSink::new(callback),
-            out,
-            camera: cfg.camera,
-            sender: None,
-            report: ReportWindow::default(),
-            last_report: now,
-            window: RecvWindow::default(),
-            window_start: now,
-            window_line: None,
-            totals: ReceiverTotals::default(),
-            timeout: None,
-            current: None,
-            report_error: None,
-            link_iface: None,
-            link_mbps: None,
-            meter: CongestionMeter::default(),
-            wall_steps: WallSteps::default(),
-            fec: FecRepair::default(),
-            rebuilt: Vec::with_capacity(jxs_link::DATAGRAM_MAX_LEN),
-            acks: Vec::new(),
-            origin: now,
-            requests: Vec::new(),
-            request_bytes: Vec::with_capacity(jxs_link::resend::MAX_RESEND_LEN),
-            hold_start: jxs_link::HoldCounts::default(),
-            requests_sent: 0,
-            requests_total: 0,
-            max_missing_take: 0,
-            skipped_start: 0,
-            started: false,
-        })
+        hold_wake
+            .unwrap_or(RECV_SLICE)
+            .min(RECV_SLICE)
+            .max(Duration::from_millis(1))
     }
 
-    /// vstack#38: set the reserve (ms, 0 = off, clamped to `MAX_HOLD_MS`). Only before the first
-    /// datagram: the reserve never changes while frames flow (`Err` then, nothing changed).
-    pub fn set_hold_ms(&mut self, hold_ms: u32) -> Result<(), &'static str> {
-        if self.started {
-            return Err("the reserve is fixed once the first datagram has come");
+    /// One receiver step: the batch the socket holds (when `readable`), then the frame
+    /// bookkeeping, the report and the window roll.
+    fn step(&mut self, readable: bool) -> std::io::Result<()> {
+        if readable {
+            self.receive_batch()?;
+            // the caller decodes the new packets while this step goes on
+            self.sink.shared.ready.notify_all();
         }
-        self.cfg.hold_ms = hold_ms.min(jxs_link::assembler::MAX_HOLD_MS);
-        self.assembler = assembler_for(&self.cfg);
+        self.answer_probes();
+        self.hold_step();
+        if self.assembler.hold().is_some() {
+            // the hold may have finished frames
+            self.sink.shared.ready.notify_all();
+        }
+        self.note_frames();
+        self.maybe_report();
+        self.maybe_roll_window();
         Ok(())
     }
 
-    /// vstack#38: the hold's counters, and the most datagrams one frame missed since the last
-    /// take (taking restarts that maximum).
-    pub fn take_hold_stats(&mut self) -> HoldStats {
-        HoldStats {
-            hold_ms: self.assembler.hold().map_or(0, |_| self.cfg.hold_ms),
-            counts: self.assembler.hold_counts(),
-            requests_sent: self.requests_total,
-            max_missing_dgrams: std::mem::take(&mut self.max_missing_take),
-            frames_skipped: self.assembler.frames_skipped(),
-        }
-    }
-
-    /// vstack#38: what the hold did since the receiver opened (`None` = no hold).
-    pub fn hold_counts(&self) -> Option<jxs_link::HoldCounts> {
-        self.assembler.hold().map(|_| self.assembler.hold_counts())
-    }
-
-    /// The report the receiver has gathered since its last one, taken now (tests).
-    #[cfg(test)]
-    pub(crate) fn take_report(&mut self) -> jxs_link::ReceiverReport {
-        self.report
-            .take(self.camera.unwrap_or(0), self.cfg.max_bpp as u32)
-    }
-
-    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.sock.local_addr()
-    }
-
-    pub fn socket(&self) -> &JxsRecvSocket {
-        &self.sock
-    }
-
-    pub fn config(&self) -> &ReceiverConfig {
-        &self.cfg
-    }
-
-    /// Change the highest bpp this receiver takes (0 = no limit): the next report carries it. The
-    /// socket, the decoder and the report sequence stay as they are, so the sender's auto bpp
-    /// steps at once (a receiver cap) without a reopen.
-    pub fn set_max_bpp(&mut self, max_bpp: u8) {
-        self.cfg.max_bpp = max_bpp;
-    }
-
-    /// Change the bound past which a decoded frame counts as late in the report (ms after its
-    /// timecode); the next report carries the new count.
-    pub fn set_late_ms(&mut self, late_ms: f64) {
-        self.cfg.late_ms = late_ms;
-    }
-
-    /// The cores the decoder's library threads run on from the next decoder open (empty = the
-    /// polling thread's own). A decoder already open keeps its threads where they are (vstack#30:
-    /// on strih-snv the decoders shared every core with the program encoder at OBS start).
-    pub fn set_decoder_cores(&mut self, cores: Vec<usize>) {
-        self.sink.cores = cores;
-    }
-
-    /// The cores the next decoder open runs on (empty = the polling thread's own).
-    pub fn decoder_cores(&self) -> &[usize] {
-        &self.sink.cores
-    }
-
-    /// The speed of the link the slices arrive on (Mb/s), as the last report carried it (`None` =
-    /// unknown: no datagram yet, or a device with no speed and no lower device that has one).
-    pub fn link_mbps(&self) -> Option<u32> {
-        self.link_mbps
-    }
-
-    /// The name of the interface the slices arrive on (`None` = none yet).
-    pub fn link_iface(&self) -> Option<&str> {
-        self.link_iface.as_ref().map(|(_, n)| n.as_str())
-    }
-
-    /// Re-read the receiving interface's speed (its name is looked up again only when the slices
-    /// start arriving on another interface).
-    fn refresh_link(&mut self) {
-        let Some(idx) = self.sock.last_ifindex() else {
-            return;
-        };
-        if self.link_iface.as_ref().map(|(i, _)| *i) != Some(idx) {
-            self.link_iface = jxs_link::link_speed::iface_name(idx).map(|n| (idx, n));
-        }
-        self.link_mbps = self
-            .link_iface
-            .as_ref()
-            .and_then(|(_, n)| jxs_link::link_speed::link_speed_mbps(n));
-    }
-
-    /// vstack#47: take datagrams only from `sender` (any port; `None` = from anyone). Takes effect
-    /// with the next datagram. What was learnt from a source the new setting refuses is
-    /// forgotten: the report target (no report goes there any more) and, when no camera was
-    /// configured, the camera id it locked, so the declared sender's own camera is taken next.
-    /// The refused host's open frames are finished (their missing slices as lost in the window
-    /// and, with a hold, as `too_late`) and its FEC groups dropped: an open slot of another
-    /// camera would refuse every datagram of the declared one as malformed. What it put into the
-    /// next report and the congestion meter is dropped too, so the declared sender never reacts
-    /// to another host's losses or delays.
-    pub fn set_sender(&mut self, sender: Option<Ipv4Addr>) {
-        self.cfg.sender = sender;
-        if !from_expected(sender, self.sender) {
-            self.sender = None;
-            self.camera = self.cfg.camera;
-            self.assembler.flush(&mut self.sink);
-            self.fec.forget();
-            self.note_frames();
-            // the report's seq moves on: the sender only skips a seq it has seen already
-            let _ = self.report.take(0, 0);
-            let _ = self.meter.take();
-        }
-    }
-
-    /// The camera id being taken (`None` until the first datagram when none was configured).
-    pub fn camera(&self) -> Option<u8> {
-        self.camera
-    }
-
-    /// The address the taken camera's slices come from (the report goes there).
-    pub fn sender(&self) -> Option<SocketAddr> {
-        self.sender
-    }
-
-    /// The counters since the receiver opened, the current window included.
-    pub fn totals(&self) -> ReceiverTotals {
-        let mut t = self.totals;
-        t.add_window(&self.window);
-        t.header_changes = self.sink.header_changes;
-        t.decoder_opens = self.sink.opens;
-        t.dropped_unread = lock(&self.out).dropped_unread;
-        t
-    }
-
-    /// The newest decoder error and the newest failed report send, each once.
-    pub fn take_last_error(&mut self) -> Option<String> {
-        let decoder = self.sink.last_error.take().map(|e| format!("decoder: {e}"));
-        let report = self.report_error.take();
-        match (decoder, report) {
-            (Some(d), Some(r)) => Some(format!("{d}; {r}")),
-            (d, r) => d.or(r),
-        }
-    }
-
-    /// The status line of the last finished window (`jxs recv: fps= ...`), once.
-    pub fn take_window_line(&mut self) -> Option<String> {
-        self.window_line.take()
-    }
-
-    /// Receive until a decoded frame is ready or `timeout` has passed. `Ok(None)` = none in time.
-    /// The frame is borrowed until the next call. Reports and the statistics window are kept
-    /// on time while it waits.
-    pub fn poll(&mut self, timeout: Duration) -> std::io::Result<Option<&DecodedFrame>> {
-        if let Some(done) = self.current.take() {
-            lock(&self.out).pool.push(done.planes);
-        }
-        let deadline = Instant::now() + timeout;
-        // A zero timeout still receives once (a non-blocking caller must never starve).
-        let mut received = false;
-        loop {
-            let next = lock(&self.out).ready.pop_front();
-            if let Some(f) = next {
-                self.current = Some(f);
-                return Ok(self.current.as_ref());
-            }
-            let now = Instant::now();
-            if now >= deadline && received {
-                return Ok(None);
-            }
-            // a held frame's deadline, quiet timer or retry wakes the receiver on time (whole ms
-            // up, so the socket timeout is not set anew for every nanosecond of drift)
-            let hold_wake = self.assembler.next_wake_ns().map(|w| {
-                let ns = w.saturating_sub(self.origin.elapsed().as_nanos() as u64);
-                Duration::from_millis(ns.div_ceil(1_000_000))
-            });
-            let slice = deadline
-                .saturating_duration_since(now)
-                .min(RECV_SLICE)
-                .min(hold_wake.unwrap_or(RECV_SLICE))
-                .max(Duration::from_millis(1));
-            if self.timeout != Some(slice) {
-                self.sock.set_timeout(Some(slice))?;
-                self.timeout = Some(slice);
-            }
-            self.receive_once()?;
-            received = true;
-        }
-    }
-
-    /// One `recvmmsg` batch, then the frame bookkeeping, the report and the window roll.
-    fn receive_once(&mut self) -> std::io::Result<()> {
+    /// One `recvmmsg` batch into the assembler.
+    fn receive_batch(&mut self) -> std::io::Result<()> {
         let Self {
             sock,
             assembler,
@@ -681,12 +727,14 @@ impl JxsReceiver {
                 }
             }
         })?;
-        self.answer_probes();
-        self.hold_step();
-        self.note_frames();
-        self.maybe_report();
-        self.maybe_roll_window();
         Ok(())
+    }
+
+    /// The report the receiver has gathered since its last one, taken now (tests).
+    #[cfg(test)]
+    fn take_report(&mut self) -> jxs_link::ReceiverReport {
+        self.report
+            .take(self.camera.unwrap_or(0), self.cfg.max_bpp as u32)
     }
 
     /// The late bound of the report: the configured one plus what a hold may add (a held frame
@@ -742,12 +790,18 @@ impl JxsReceiver {
         }
     }
 
+    /// Count the frames the caller decoded since the last step (their events come back through
+    /// the outbox) in the window, and those of the current sender epoch in the report and the
+    /// congestion meter.
     fn note_frames(&mut self) {
         let events = std::mem::take(&mut lock(&self.out).events);
         let ms = |t: i64| t as f64 / 10_000.0;
         let steps = self.wall_steps.steps_100ns();
-        for (r, decoded_at, ok, opened) in &events {
+        for (r, decoded_at, ok, opened, epoch) in &events {
             let tc = r.timecode as i64;
+            // a frame of a host set_sender refused since: the window keeps it, the declared
+            // sender's report and meter never see it
+            let current = *epoch == self.epoch;
             // A frame joined mid-way (the first after open or a resync) says nothing of the path:
             // its missing slices went by before the receiver listened (vstack#52), and its
             // arrival and span are cut short. It is no loss and never reaches the congestion
@@ -758,12 +812,9 @@ impl JxsReceiver {
                 self.window.max_missing_dgrams =
                     self.window.max_missing_dgrams.max(r.missing_dgrams);
                 self.max_missing_take = self.max_missing_take.max(r.missing_dgrams);
-                self.meter.note_frame(
-                    r.timecode,
-                    r.first_arrival - steps,
-                    r.last_arrival - steps,
-                    r.lost_slices,
-                );
+                if current {
+                    self.note_meter(r, steps);
+                }
             }
             if *ok {
                 let no_codec = no_codec_sample(*opened, r.joined);
@@ -777,28 +828,65 @@ impl JxsReceiver {
                 // a held frame's decode time includes its wait for a resend: no codec sample
                 let decode_us =
                     report_decode_us(*decoded_at, r.last_arrival, no_codec).filter(|_| !r.held);
-                self.report.note_frame(
-                    lost,
-                    r.timecode,
-                    reports_late(latency_ms, self.late_bound_ms(), no_codec),
-                    decode_us,
-                );
+                if current {
+                    self.report.note_frame(
+                        lost,
+                        r.timecode,
+                        reports_late(latency_ms, self.late_bound_ms(), no_codec),
+                        decode_us,
+                    );
+                }
             } else {
                 self.window.undecodable_frames += 1;
                 self.window.lost_slices += lost as u64;
                 // a frame the decoder gave up on reached the screen as nothing: a loss, unless it
                 // is the joined one, which never was whole on this receiver
                 let loss = if r.joined { 0 } else { r.lost_slices.max(1) };
-                self.report.note_frame(loss, r.timecode, false, None);
+                if current {
+                    self.report.note_frame(loss, r.timecode, false, None);
+                }
             }
         }
         // hand the (now empty) buffer back so the callback never reallocates it
         let mut events = events;
         events.clear();
-        let mut o = lock(&self.out);
-        if o.events.is_empty() {
-            o.events = events;
+        {
+            let mut o = lock(&self.out);
+            if o.events.is_empty() {
+                o.events = events;
+            }
         }
+        let dropped = std::mem::take(&mut lock_feed(&self.sink.shared).dropped_ends);
+        for (r, epoch) in &dropped {
+            self.note_dropped(r, *epoch == self.epoch);
+        }
+    }
+
+    /// A frame dropped before its decode (the caller did not poll in time): what the path did
+    /// to it still counts (its loss in the window and, for the current sender, in the report and
+    /// the meter); it has no decode time and is never late.
+    fn note_dropped(&mut self, r: &FrameReport, current: bool) {
+        if r.joined {
+            return;
+        }
+        self.window.max_missing_dgrams = self.window.max_missing_dgrams.max(r.missing_dgrams);
+        self.max_missing_take = self.max_missing_take.max(r.missing_dgrams);
+        self.window.lost_slices += r.lost_slices as u64;
+        if current {
+            self.note_meter(r, self.wall_steps.steps_100ns());
+            self.report
+                .note_frame(r.lost_slices, r.timecode, false, None);
+        }
+    }
+
+    /// A frame's arrivals and loss in the congestion meter, on the wall clock minus its `steps`.
+    fn note_meter(&mut self, r: &FrameReport, steps: i64) {
+        self.meter.note_frame(
+            r.timecode,
+            r.first_arrival - steps,
+            r.last_arrival - steps,
+            r.lost_slices,
+        );
     }
 
     fn maybe_report(&mut self) {
@@ -826,6 +914,21 @@ impl JxsReceiver {
         }
     }
 
+    /// Re-read the receiving interface's speed (its name is looked up again only when the slices
+    /// start arriving on another interface).
+    fn refresh_link(&mut self) {
+        let Some(idx) = self.sock.last_ifindex() else {
+            return;
+        };
+        if self.link_iface.as_ref().map(|(i, _)| *i) != Some(idx) {
+            self.link_iface = jxs_link::link_speed::iface_name(idx).map(|n| (idx, n));
+        }
+        self.link_mbps = self
+            .link_iface
+            .as_ref()
+            .and_then(|(_, n)| jxs_link::link_speed::link_speed_mbps(n));
+    }
+
     fn maybe_roll_window(&mut self) {
         let el = self.window_start.elapsed();
         if el < self.cfg.window {
@@ -849,9 +952,860 @@ impl JxsReceiver {
     }
 }
 
+/// Take the packets of the front frame that are there (and its end, if it came) into `taken`:
+/// `None` = nothing to take yet.
+fn take_front(f: &mut Feed, taken: &mut Vec<FeedPacket>) -> Option<Taken> {
+    // a frame that will never end (another began behind it) is dropped from the front; if the
+    // decoder had begun it, the next frame's first packet starts the decoder over (it fails the
+    // unfinished frame and reopens), which needs a whole frame reordered on the path
+    while f.frames.len() > 1
+        && f.frames
+            .front()
+            .is_some_and(|fr| fr.packets.is_empty() && fr.done.is_none())
+    {
+        f.frames.pop_front();
+    }
+    let fr = f.frames.front_mut()?;
+    if fr.packets.is_empty() && fr.done.is_none() {
+        return None;
+    }
+    fr.begun = true;
+    let tc = fr.timecode;
+    taken.extend(fr.packets.drain(..));
+    let done = fr.done.take();
+    if done.is_some() {
+        f.frames.pop_front();
+    }
+    Some((tc, done))
+}
+
+impl JxsReceiver {
+    /// Bind the listening socket. Nothing is received until the first [`Self::poll`], which
+    /// starts the receiver thread.
+    pub fn bind(mut cfg: ReceiverConfig) -> std::io::Result<Self> {
+        cfg.hold_ms = cfg.hold_ms.min(jxs_link::assembler::MAX_HOLD_MS);
+        let sock = JxsRecvSocket::bind(cfg.listen)?;
+        // the thread receives only once poll(2) says a datagram is there: the timeout is a
+        // bound for a wake with nothing to read, never a wait
+        sock.set_timeout(Some(Duration::from_millis(1)))?;
+        let out = Arc::new(Mutex::new(Outbox::default()));
+        let sink_out = Arc::clone(&out);
+        let decoding_epoch = Arc::new(AtomicU64::new(0));
+        let epoch_of = Arc::clone(&decoding_epoch);
+        let callback: Callback = Box::new(move |report, planes, opened| {
+            let at = realtime_100ns();
+            let epoch = epoch_of.load(Ordering::Relaxed);
+            let mut o = lock(&sink_out);
+            o.events
+                .push((*report, at, planes.is_some(), opened, epoch));
+            if let Some(p) = planes {
+                o.decoded(report, at, p);
+            }
+        });
+        let feed = Arc::new(FeedShared {
+            feed: Mutex::new(Feed::default()),
+            ready: Condvar::new(),
+        });
+        let now = Instant::now();
+        let core = RecvCore {
+            cfg,
+            sock,
+            assembler: assembler_for(&cfg),
+            sink: ForwardSink {
+                shared: Arc::clone(&feed),
+            },
+            out: Arc::clone(&out),
+            camera: cfg.camera,
+            sender: None,
+            report: ReportWindow::default(),
+            last_report: now,
+            window: RecvWindow::default(),
+            window_start: now,
+            window_line: None,
+            totals: ReceiverTotals::default(),
+            report_error: None,
+            link_iface: None,
+            link_mbps: None,
+            meter: CongestionMeter::default(),
+            wall_steps: WallSteps::default(),
+            fec: FecRepair::default(),
+            rebuilt: Vec::with_capacity(jxs_link::DATAGRAM_MAX_LEN),
+            acks: Vec::new(),
+            origin: now,
+            requests: Vec::new(),
+            request_bytes: Vec::with_capacity(jxs_link::resend::MAX_RESEND_LEN),
+            hold_start: jxs_link::HoldCounts::default(),
+            requests_sent: 0,
+            requests_total: 0,
+            max_missing_take: 0,
+            skipped_start: 0,
+            started: false,
+            epoch: 0,
+        };
+        Ok(Self {
+            core: Arc::new(Mutex::new(core)),
+            feed,
+            out,
+            sink: DecodeSink::new(callback),
+            decoding_epoch,
+            current: None,
+            taken: Vec::new(),
+            thread: None,
+        })
+    }
+
+    fn core(&self) -> std::sync::MutexGuard<'_, RecvCore> {
+        lock(&self.core)
+    }
+
+    /// The report the receiver has gathered since its last one, taken now (tests).
+    #[cfg(test)]
+    pub(crate) fn take_report(&mut self) -> jxs_link::ReceiverReport {
+        self.core().take_report()
+    }
+
+    /// vstack#38: set the reserve (ms, 0 = off, clamped to `MAX_HOLD_MS`). Only before the first
+    /// datagram: the reserve never changes while frames flow (`Err` then, nothing changed).
+    pub fn set_hold_ms(&mut self, hold_ms: u32) -> Result<(), &'static str> {
+        let mut c = self.core();
+        if c.started {
+            return Err("the reserve is fixed once the first datagram has come");
+        }
+        c.cfg.hold_ms = hold_ms.min(jxs_link::assembler::MAX_HOLD_MS);
+        c.assembler = assembler_for(&c.cfg);
+        Ok(())
+    }
+
+    /// vstack#38: the hold's counters, and the most datagrams one frame missed since the last
+    /// take (taking restarts that maximum).
+    pub fn take_hold_stats(&mut self) -> HoldStats {
+        let mut c = self.core();
+        HoldStats {
+            hold_ms: c.assembler.hold().map_or(0, |_| c.cfg.hold_ms),
+            counts: c.assembler.hold_counts(),
+            requests_sent: c.requests_total,
+            max_missing_dgrams: std::mem::take(&mut c.max_missing_take),
+            frames_skipped: c.assembler.frames_skipped(),
+        }
+    }
+
+    /// vstack#38: what the hold did since the receiver opened (`None` = no hold).
+    pub fn hold_counts(&self) -> Option<jxs_link::HoldCounts> {
+        let c = self.core();
+        c.assembler.hold().map(|_| c.assembler.hold_counts())
+    }
+
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.core().sock.local_addr()
+    }
+
+    /// The probe's start line: where it listens, whether UDP GRO and kernel receive timestamps
+    /// were accepted, and the effective receive buffer.
+    pub fn listen_line(&self) -> std::io::Result<String> {
+        let c = self.core();
+        let (gro, ts) = c.sock.features();
+        let on = |b: bool| if b { "on" } else { "OFF" };
+        Ok(format!(
+            "jxs recv: listening on {} (GRO {}, kernel timestamps {}, receive buffer {} bytes) (issue 1387)",
+            c.sock.local_addr()?,
+            on(gro),
+            on(ts),
+            c.sock.recv_buffer()
+        ))
+    }
+
+    /// The socket's effective receive buffer (bytes, as the kernel reports it).
+    pub fn recv_buffer(&self) -> i64 {
+        self.core().sock.recv_buffer()
+    }
+
+    pub fn config(&self) -> ReceiverConfig {
+        self.core().cfg
+    }
+
+    /// Change the highest bpp this receiver takes (0 = no limit): the next report carries it. The
+    /// socket, the decoder and the report sequence stay as they are, so the sender's auto bpp
+    /// steps at once (a receiver cap) without a reopen.
+    pub fn set_max_bpp(&mut self, max_bpp: u8) {
+        self.core().cfg.max_bpp = max_bpp;
+    }
+
+    /// Change the bound past which a decoded frame counts as late in the report (ms after its
+    /// timecode); the next report carries the new count.
+    pub fn set_late_ms(&mut self, late_ms: f64) {
+        self.core().cfg.late_ms = late_ms;
+    }
+
+    /// The cores the decoder's library threads run on from the next decoder open (empty = the
+    /// polling thread's own). A decoder already open keeps its threads where they are (vstack#30:
+    /// on strih-snv the decoders shared every core with the program encoder at OBS start).
+    pub fn set_decoder_cores(&mut self, cores: Vec<usize>) {
+        self.sink.cores = cores;
+    }
+
+    /// The cores the next decoder open runs on (empty = the polling thread's own).
+    pub fn decoder_cores(&self) -> &[usize] {
+        &self.sink.cores
+    }
+
+    /// The speed of the link the slices arrive on (Mb/s), as the last report carried it (`None` =
+    /// unknown: no datagram yet, or a device with no speed and no lower device that has one).
+    pub fn link_mbps(&self) -> Option<u32> {
+        self.core().link_mbps
+    }
+
+    /// The name of the interface the slices arrive on (`None` = none yet).
+    pub fn link_iface(&self) -> Option<String> {
+        self.core().link_iface.as_ref().map(|(_, n)| n.clone())
+    }
+
+    /// vstack#47: take datagrams only from `sender` (any port; `None` = from anyone). Takes effect
+    /// with the next datagram. What was learnt from a source the new setting refuses is
+    /// forgotten: the report target (no report goes there any more) and, when no camera was
+    /// configured, the camera id it locked, so the declared sender's own camera is taken next.
+    /// The refused host's open frames are finished (their missing slices as lost in the window
+    /// and, with a hold, as `too_late`) and its FEC groups dropped: an open slot of another
+    /// camera would refuse every datagram of the declared one as malformed. What it put into the
+    /// next report and the congestion meter is dropped too, so the declared sender never reacts
+    /// to another host's losses or delays (its frames still on their way to the decoder count
+    /// in the window only).
+    pub fn set_sender(&mut self, sender: Option<Ipv4Addr>) {
+        let mut guard = self.core();
+        guard.cfg.sender = sender;
+        if !from_expected(sender, guard.sender) {
+            let c = &mut *guard;
+            c.sender = None;
+            c.camera = c.cfg.camera;
+            c.assembler.flush(&mut c.sink);
+            c.fec.forget();
+            // the flushed frames carry the refused host's epoch: the report never takes them
+            let mut f = lock_feed(&self.feed);
+            f.epoch += 1;
+            c.epoch = f.epoch;
+            drop(f);
+            // the report's seq moves on: the sender only skips a seq it has seen already
+            let _ = c.report.take(0, 0);
+            let _ = c.meter.take();
+            drop(guard);
+            // the refused host's frames count in the window now, as they always did
+            self.drain_feed();
+        }
+    }
+
+    /// The camera id being taken (`None` until the first datagram when none was configured).
+    pub fn camera(&self) -> Option<u8> {
+        self.core().camera
+    }
+
+    /// The address the taken camera's slices come from (the report goes there).
+    pub fn sender(&self) -> Option<SocketAddr> {
+        self.core().sender
+    }
+
+    /// The counters since the receiver opened, the current window included.
+    pub fn totals(&self) -> ReceiverTotals {
+        let mut t = {
+            let c = self.core();
+            let mut t = c.totals;
+            t.add_window(&c.window);
+            t
+        };
+        t.header_changes = self.sink.header_changes;
+        t.decoder_opens = self.sink.opens;
+        t.dropped_unread = lock(&self.out).dropped_unread + lock_feed(&self.feed).dropped;
+        t
+    }
+
+    /// The newest decoder error and the newest failed report send, each once.
+    pub fn take_last_error(&mut self) -> Option<String> {
+        let decoder = self.sink.last_error.take().map(|e| format!("decoder: {e}"));
+        let report = self.core().report_error.take();
+        match (decoder, report) {
+            (Some(d), Some(r)) => Some(format!("{d}; {r}")),
+            (d, r) => d.or(r),
+        }
+    }
+
+    /// The status line of the last finished window (`jxs recv: fps= ...`), once.
+    pub fn take_window_line(&mut self) -> Option<String> {
+        self.core().window_line.take()
+    }
+
+    /// Start the receiver thread (once).
+    fn start(&mut self) -> std::io::Result<()> {
+        if self.thread.is_some() {
+            return Ok(());
+        }
+        let wake = wake_fd()?;
+        let fd = wake.as_raw_fd();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (core, feed, halt) = (
+            Arc::clone(&self.core),
+            Arc::clone(&self.feed),
+            Arc::clone(&stop),
+        );
+        let handle = std::thread::Builder::new()
+            .name("jxs-recv".into())
+            .spawn(move || run_receiver(&core, &feed, &halt, fd))?;
+        self.thread = Some(RecvThread { stop, wake, handle });
+        Ok(())
+    }
+
+    /// Wait until `deadline` for packets of the front frame (and its end): `Ok(None)` = none in
+    /// time. Takes them into `self.taken`; the frame's report comes back when it ended.
+    fn take_feed(&mut self, deadline: Instant) -> std::io::Result<Option<Taken>> {
+        let mut f = lock_feed(&self.feed);
+        loop {
+            if f.panicked {
+                drop(f);
+                panic!("the JPEG XS receiver thread panicked");
+            }
+            if let Some(e) = f.error.take() {
+                return Err(e);
+            }
+            if let Some(got) = take_front(&mut f, &mut self.taken) {
+                return Ok(Some(got));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            f = self
+                .feed
+                .ready
+                .wait_timeout(f, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    /// Decode every frame the feed holds now, without waiting (a receive error stays for the
+    /// next poll).
+    fn drain_feed(&mut self) {
+        // each take ends a frame or empties the front one: one more take than frames is enough
+        let frames = lock_feed(&self.feed).frames.len();
+        for _ in 0..=frames {
+            let got = take_front(&mut lock_feed(&self.feed), &mut self.taken);
+            match got {
+                Some((tc, done)) => self.decode_taken(tc, done),
+                None => break,
+            }
+        }
+        self.core().note_frames();
+    }
+
+    /// Feed the taken packets to the decoder, then the frame's end when it came.
+    fn decode_taken(&mut self, tc: u64, done: Option<FeedDone>) {
+        let mut spare = Vec::with_capacity(self.taken.len());
+        for (index, count, bytes) in self.taken.drain(..) {
+            self.sink.packet(tc, index, count, bytes.as_deref());
+            spare.extend(bytes);
+        }
+        lock_feed(&self.feed).keep_spare(spare);
+        if let Some((report, epoch)) = done {
+            self.decoding_epoch.store(epoch, Ordering::Relaxed);
+            self.sink.frame_done(&report);
+            // the frame counts in the window and the report at once when the thread is not in a
+            // step; else the thread's next step takes it, at most one wait (50 ms) later (the
+            // picture never waits for a step)
+            match self.core.try_lock() {
+                Ok(mut c) => c.note_frames(),
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().note_frames(),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+        }
+    }
+
+    /// Decode until a frame is ready or `timeout` has passed. `Ok(None)` = none in time. The
+    /// frame is borrowed until the next call. The receiver thread (started by the first call)
+    /// receives, holds and reports whether the caller polls or not (vstack#97).
+    pub fn poll(&mut self, timeout: Duration) -> std::io::Result<Option<&DecodedFrame>> {
+        if let Some(done) = self.current.take() {
+            lock(&self.out).pool.push(done.planes);
+        }
+        self.start()?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let next = lock(&self.out).ready.pop_front();
+            if let Some(f) = next {
+                self.current = Some(f);
+                return Ok(self.current.as_ref());
+            }
+            match self.take_feed(deadline)? {
+                Some((tc, done)) => self.decode_taken(tc, done),
+                None => return Ok(None),
+            }
+            // packets that keep coming never hold the caller past its timeout
+            if Instant::now() >= deadline && lock(&self.out).ready.is_empty() {
+                return Ok(None);
+            }
+        }
+    }
+}
+
+impl Drop for JxsReceiver {
+    fn drop(&mut self) {
+        if let Some(t) = self.thread.take() {
+            t.stop.store(true, Ordering::Relaxed);
+            let one = 1u64.to_ne_bytes();
+            // SAFETY: 8 bytes to the eventfd the thread waits on; a failed write leaves the wait
+            // to end within RECV_SLICE
+            let _ = unsafe { libc::write(t.wake.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+            // a panicked thread is already gone
+            let _ = t.handle.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // vstack#97: the feed between the receiver thread and the caller's decoder.
+
+    fn feed_sink() -> (ForwardSink, Arc<FeedShared>) {
+        let shared = Arc::new(FeedShared {
+            feed: Mutex::new(Feed::default()),
+            ready: Condvar::new(),
+        });
+        (
+            ForwardSink {
+                shared: Arc::clone(&shared),
+            },
+            shared,
+        )
+    }
+
+    fn whole_frame(sink: &mut ForwardSink, tc: u64) {
+        sink.packet(tc, 0, 2, Some(&[tc as u8; 4]));
+        sink.packet(tc, 1, 2, None);
+        sink.frame_done(&report(tc));
+    }
+
+    #[test]
+    fn the_feed_drops_the_oldest_whole_frame_and_keeps_its_end() {
+        let (mut sink, shared) = feed_sink();
+        for tc in 1..=MAX_FEED_FRAMES as u64 {
+            whole_frame(&mut sink, tc);
+        }
+        assert_eq!(
+            lock_feed(&shared).dropped,
+            0,
+            "{MAX_FEED_FRAMES} frames may wait"
+        );
+        whole_frame(&mut sink, 9);
+        let f = lock_feed(&shared);
+        assert_eq!(f.dropped, 1);
+        let tcs: Vec<u64> = f.frames.iter().map(|fr| fr.timecode).collect();
+        assert_eq!(tcs, [2, 3, 9], "the oldest goes");
+        let ends: Vec<u64> = f.dropped_ends.iter().map(|(r, _)| r.timecode).collect();
+        assert_eq!(ends, [1], "its end is kept for the path's counters");
+        assert_eq!(f.spare.len(), 1, "its one packet buffer is reused");
+    }
+
+    #[test]
+    fn a_frame_the_decoder_has_begun_is_never_dropped() {
+        let (mut sink, shared) = feed_sink();
+        let mut taken = Vec::new();
+        sink.packet(1, 0, 2, Some(&[1; 4]));
+        assert_eq!(
+            take_front(&mut lock_feed(&shared), &mut taken),
+            Some((1, None))
+        );
+        sink.packet(1, 1, 2, Some(&[1; 4]));
+        sink.frame_done(&report(1));
+        for tc in 2..=5 {
+            whole_frame(&mut sink, tc);
+        }
+        let f = lock_feed(&shared);
+        let tcs: Vec<u64> = f.frames.iter().map(|fr| fr.timecode).collect();
+        assert_eq!(
+            tcs,
+            [1, 3, 4, 5],
+            "the begun frame stays, the oldest waiting one goes"
+        );
+        assert_eq!(f.dropped, 1);
+    }
+
+    #[test]
+    fn a_frame_taken_in_two_parts_comes_whole_and_in_order_with_one_end() {
+        let (mut sink, shared) = feed_sink();
+        let mut taken = Vec::new();
+        sink.packet(7, 0, 3, Some(&[0; 2]));
+        sink.packet(7, 1, 3, None);
+        assert_eq!(
+            take_front(&mut lock_feed(&shared), &mut taken),
+            Some((7, None))
+        );
+        sink.packet(7, 2, 3, Some(&[2; 2]));
+        sink.frame_done(&report(7));
+        let got = take_front(&mut lock_feed(&shared), &mut taken);
+        assert_eq!(
+            got.map(|(tc, d)| (tc, d.map(|(r, e)| (r.timecode, e)))),
+            Some((7, Some((7, 0))))
+        );
+        let order: Vec<u8> = taken.iter().map(|(i, _, _)| *i).collect();
+        assert_eq!(order, [0, 1, 2]);
+        assert!(taken[1].2.is_none(), "a lost packet stays lost");
+        assert_eq!(
+            take_front(&mut lock_feed(&shared), &mut taken),
+            None,
+            "nothing more"
+        );
+        assert!(lock_feed(&shared).frames.is_empty());
+    }
+
+    #[test]
+    fn a_frame_that_never_ends_gives_way_to_the_next() {
+        let (mut sink, shared) = feed_sink();
+        let mut taken = Vec::new();
+        sink.packet(1, 0, 2, Some(&[1; 2]));
+        assert_eq!(
+            take_front(&mut lock_feed(&shared), &mut taken),
+            Some((1, None))
+        );
+        assert_eq!(
+            take_front(&mut lock_feed(&shared), &mut taken),
+            None,
+            "it may still end: wait"
+        );
+        assert_eq!(lock_feed(&shared).frames.len(), 1, "and it stays");
+        sink.packet(2, 0, 2, Some(&[2; 2]));
+        assert_eq!(
+            take_front(&mut lock_feed(&shared), &mut taken),
+            Some((2, None))
+        );
+    }
+
+    #[test]
+    fn a_frames_end_never_lands_on_another_frame() {
+        let (mut sink, shared) = feed_sink();
+        // the end of a frame of which no packet came, after a finished one
+        whole_frame(&mut sink, 1);
+        sink.frame_done(&report(2));
+        // the end of a newer frame while an older one is still open
+        sink.packet(3, 0, 2, Some(&[3; 2]));
+        sink.frame_done(&report(4));
+        let f = lock_feed(&shared);
+        let got: Vec<(u64, Option<u64>)> = f
+            .frames
+            .iter()
+            .map(|fr| (fr.timecode, fr.done.map(|(r, _)| r.timecode)))
+            .collect();
+        assert_eq!(got, [(1, Some(1)), (2, Some(2)), (3, None), (4, Some(4))]);
+    }
+
+    /// The receiver thread's wait: a datagram, a hung socket, a signal, an error.
+    #[test]
+    fn the_wait_says_when_to_receive() {
+        assert!(!readiness(None, 0).unwrap(), "nothing came");
+        assert!(readiness(None, libc::POLLIN).unwrap());
+        assert!(readiness(None, libc::POLLERR).unwrap(), "receive the error");
+        assert!(
+            readiness(None, libc::POLLHUP | libc::POLLIN).unwrap(),
+            "data first"
+        );
+        for hung in [libc::POLLHUP, libc::POLLNVAL] {
+            assert!(readiness(None, hung).is_err(), "{hung:#x} would spin");
+        }
+        let eintr = std::io::Error::from_raw_os_error(libc::EINTR);
+        assert!(!readiness(Some(eintr), 0).unwrap(), "a signal: wait again");
+        let ebadf = std::io::Error::from_raw_os_error(libc::EBADF);
+        assert!(readiness(Some(ebadf), 0).is_err());
+    }
+
+    /// The wake fd never leaks into a child and never blocks its writer.
+    #[test]
+    fn the_wake_fd_is_closed_on_exec_and_never_blocks() {
+        let wake = wake_fd().unwrap();
+        let fd = wake.as_raw_fd();
+        let fdflags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        let flflags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert_ne!(fdflags & libc::FD_CLOEXEC, 0, "closed on exec");
+        assert_ne!(flflags & libc::O_NONBLOCK, 0, "never blocks");
+        // a failed syscall is its error; descriptor 0 is a descriptor
+        assert!(owned(-1).is_err());
+        std::mem::forget(owned(0).expect("0 is valid"));
+    }
+
+    /// A write to the wake fd ends the wait at once; with nothing to read it says so.
+    #[test]
+    fn the_wait_ends_on_a_wake_or_a_datagram() {
+        // the receiver's own socket: its fd is the one the thread waits on
+        let rx = JxsRecvSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let wake = wake_fd().unwrap();
+        let start = Instant::now();
+        assert!(
+            !wait_readable(rx.as_raw_fd(), wake.as_raw_fd(), Duration::from_millis(20)).unwrap()
+        );
+        assert!(start.elapsed() >= Duration::from_millis(15), "it waited");
+        let one = 1u64.to_ne_bytes();
+        assert_eq!(
+            unsafe { libc::write(wake.as_raw_fd(), one.as_ptr().cast(), 8) },
+            8
+        );
+        let start = Instant::now();
+        assert!(!wait_readable(rx.as_raw_fd(), wake.as_raw_fd(), Duration::from_secs(5)).unwrap());
+        assert!(start.elapsed() < Duration::from_secs(1), "woken at once");
+        // take the wake back: the datagram alone must end the next wait
+        let mut got = [0u8; 8];
+        assert_eq!(
+            unsafe { libc::read(wake.as_raw_fd(), got.as_mut_ptr().cast(), 8) },
+            8
+        );
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.send_to(b"x", rx.local_addr().unwrap()).unwrap();
+        assert!(wait_readable(rx.as_raw_fd(), wake.as_raw_fd(), Duration::from_secs(5)).unwrap());
+    }
+
+    #[test]
+    fn the_oldest_frame_is_taken_first_whatever_follows() {
+        let (mut sink, shared) = feed_sink();
+        let mut taken = Vec::new();
+        // a frame not yet taken, with a newer one behind it
+        sink.packet(1, 0, 2, Some(&[1; 2]));
+        sink.packet(2, 0, 2, Some(&[2; 2]));
+        assert_eq!(
+            take_front(&mut lock_feed(&shared), &mut taken),
+            Some((1, None))
+        );
+        // an end with no packet, with a newer frame behind it
+        let (mut sink, shared) = feed_sink();
+        sink.frame_done(&report(5));
+        sink.packet(6, 0, 2, Some(&[6; 2]));
+        let got = take_front(&mut lock_feed(&shared), &mut taken);
+        assert_eq!(got.map(|(tc, d)| (tc, d.is_some())), Some((5, true)));
+    }
+
+    #[test]
+    fn the_spare_buffers_are_capped() {
+        let mut f = Feed::default();
+        f.keep_spare((0..MAX_SPARE_PACKETS + 10).map(|_| Vec::new()));
+        assert_eq!(f.spare.len(), MAX_SPARE_PACKETS);
+    }
+
+    /// A frame dropped before its decode still tells the window and the declared sender what the
+    /// path did to it; one of a refused host only the window.
+    #[test]
+    fn a_dropped_frames_loss_still_counts() {
+        let mut rx =
+            JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let mut lossy = report(50);
+        lossy.lost_slices = 2;
+        lossy.missing_dgrams = 43;
+        // its first datagram 2 ms after its timecode
+        lossy.first_arrival = 20_050;
+        lossy.last_arrival = 30_050;
+        let mut joined = report(60);
+        joined.lost_slices = 1;
+        joined.joined = true;
+        let mut refused = report(70);
+        refused.lost_slices = 4;
+        refused.first_arrival = 90_070;
+        {
+            let mut f = lock_feed(&rx.feed);
+            f.dropped_ends.push((lossy, 0));
+            f.dropped_ends.push((joined, 0));
+            f.dropped_ends.push((refused, 1));
+        }
+        rx.core().epoch = 0;
+        rx.core().note_frames();
+        assert_eq!(
+            rx.totals().lost_slices,
+            6,
+            "the window: both hosts, not the joined frame"
+        );
+        assert_eq!(rx.take_hold_stats().max_missing_dgrams, 43);
+        let r = rx.core().take_report();
+        assert_eq!((r.lost_slices, r.last_timecode_100ns), (2, 50), "{r:?}");
+        let m = rx.core().meter.take();
+        // 2 ms, give or take the wall clock's read jitter (its steps are taken out)
+        let delay = m.delay_mean_us.expect("the declared sender's frame");
+        assert!(
+            (1_990..=2_010).contains(&delay),
+            "the meter: the declared sender's frame only: {delay}"
+        );
+        assert!(
+            lock_feed(&rx.feed).dropped_ends.is_empty(),
+            "each counted once"
+        );
+    }
+
+    #[test]
+    fn the_totals_count_both_kinds_of_dropped_frames() {
+        let rx = JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        lock(&rx.out).dropped_unread = 2;
+        lock_feed(&rx.feed).dropped = 3;
+        assert_eq!(rx.totals().dropped_unread, 5, "decoded and not decoded");
+    }
+
+    /// The link speed is read from the interface the slices arrive on.
+    #[test]
+    fn the_receiving_interface_is_named_from_the_slices() {
+        let mut rx =
+            JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.send_to(b"x", rx.local_addr().unwrap()).unwrap();
+        // well inside the first report period: only the call below names the interface
+        let start = Instant::now();
+        while rx.totals().malformed == 0 && start.elapsed() < Duration::from_millis(500) {
+            let _ = rx.poll(Duration::from_millis(5));
+        }
+        assert_eq!(rx.totals().malformed, 1, "the datagram came");
+        rx.core().refresh_link();
+        assert_eq!(rx.link_iface().as_deref(), Some("lo"));
+    }
+
+    /// Once a report period has passed, the report goes to the sender and counts; a send the
+    /// kernel refuses is a counted, named error; before the period ends nothing goes.
+    #[test]
+    fn a_report_goes_to_the_sender_once_a_period() {
+        let rx = JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let past = || Instant::now() - Duration::from_millis(jxs_link::REPORT_PERIOD_MS + 1);
+        {
+            let mut c = rx.core();
+            c.sender = Some(tx.local_addr().unwrap());
+            c.camera = Some(5);
+            c.cfg.max_bpp = 6;
+            c.last_report = past();
+            c.maybe_report();
+        }
+        let mut b = [0u8; 512];
+        let n = tx.recv(&mut b).expect("the report came");
+        let r = jxs_link::ReceiverReport::decode(&b[..n]).unwrap();
+        assert_eq!((r.camera_id, r.max_bpp), (5, 6), "{r:?}");
+        assert_eq!(
+            (rx.totals().reports_sent, rx.totals().report_errors),
+            (1, 0)
+        );
+        rx.core().maybe_report();
+        assert_eq!(rx.totals().reports_sent, 1, "not before the next period");
+        {
+            let mut c = rx.core();
+            // broadcast without SO_BROADCAST: the kernel refuses the send (EACCES)
+            c.sender = Some("255.255.255.255:9".parse().unwrap());
+            c.last_report = past();
+            c.maybe_report();
+        }
+        assert_eq!(
+            (rx.totals().reports_sent, rx.totals().report_errors),
+            (1, 1)
+        );
+        let mut rx = rx;
+        let err = rx.take_last_error().expect("named");
+        assert!(err.contains("report to 255.255.255.255:9"), "{err}");
+    }
+
+    /// The accessors read the receiver thread's core.
+    #[test]
+    fn the_accessors_read_the_core() {
+        let mut rx =
+            JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let buffer = rx.core().sock.recv_buffer();
+        assert!(buffer > 1, "{buffer}");
+        assert_eq!(rx.recv_buffer(), buffer);
+        let (gro, ts) = rx.core().sock.features();
+        let on = |b: bool| if b { "on" } else { "OFF" };
+        let line = rx.listen_line().unwrap();
+        let addr = rx.local_addr().unwrap();
+        assert_eq!(
+            line,
+            format!(
+                "jxs recv: listening on {addr} (GRO {}, kernel timestamps {}, receive buffer {buffer} bytes) (issue 1387)",
+                on(gro),
+                on(ts)
+            )
+        );
+        rx.set_max_bpp(6);
+        assert_eq!(rx.config().max_bpp, 6);
+        rx.set_late_ms(250.0);
+        assert_eq!(rx.config().late_ms, 250.0);
+        assert_eq!(rx.core().late_bound_ms(), 250.0);
+        assert_eq!(rx.link_mbps(), None);
+        rx.core().link_mbps = Some(2500);
+        assert_eq!(rx.link_mbps(), Some(2500));
+        assert_eq!(
+            rx.core().wait_slice(),
+            RECV_SLICE,
+            "no hold: the longest wait"
+        );
+    }
+
+    /// One poll waits for a whole picture whose packets come one by one, and returns it.
+    #[test]
+    fn one_poll_waits_for_the_picture_its_packets_make() {
+        use svt_jpegxs_sys::{Encoder, EncoderSettings};
+        let mut enc = Encoder::open(EncoderSettings::issue_1387(256, 64)).expect("encoder");
+        let mut packets = Vec::new();
+        enc.encode_frame(|_, b, _| packets.push(b.to_vec()))
+            .expect("encode");
+        let mut rx =
+            JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let to = rx.local_addr().unwrap();
+        let count = packets.len() as u8;
+        let sender = std::thread::spawn(move || {
+            let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            for (i, p) in packets.iter().enumerate() {
+                // the poll below is already waiting and takes each packet on its own
+                std::thread::sleep(Duration::from_millis(20));
+                let mut buf = Vec::new();
+                jxs_link::build_slice_datagrams(
+                    PacketHeader {
+                        camera_id: 5,
+                        timecode_100ns: 500,
+                        slice_index: i as u8,
+                        slice_count: count,
+                        offset: 0,
+                        slice_len: 0,
+                    },
+                    p,
+                    &mut buf,
+                )
+                .unwrap();
+                for d in buf.chunks(jxs_link::DATAGRAM_LEN) {
+                    tx.send_to(d, to).unwrap();
+                }
+            }
+        });
+        let f = rx
+            .poll(Duration::from_secs(5))
+            .unwrap()
+            .map(|f| f.timecode_100ns);
+        sender.join().unwrap();
+        assert_eq!(f, Some(500), "one poll, one picture: {:?}", rx.totals());
+    }
+
+    /// A dropped receiver's thread is gone with it: its socket is closed, the port free again.
+    #[test]
+    fn a_dropped_receiver_frees_its_socket() {
+        let mut rx =
+            JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let addr = rx.local_addr().unwrap();
+        let _ = rx.poll(Duration::from_millis(1));
+        drop(rx);
+        assert!(std::net::UdpSocket::bind(addr).is_ok(), "the port is free");
+    }
+
+    /// Dropping a receiver ends its thread at once, not after its wait.
+    #[test]
+    fn a_dropped_receiver_stops_its_thread_at_once() {
+        let fastest = (0..3)
+            .map(|_| {
+                let mut rx =
+                    JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+                let _ = rx.poll(Duration::from_millis(1));
+                // the thread is in its wait now
+                std::thread::sleep(Duration::from_millis(5));
+                let start = Instant::now();
+                drop(rx);
+                start.elapsed()
+            })
+            .min()
+            .unwrap();
+        assert!(fastest < RECV_SLICE / 2, "{fastest:?}");
+    }
 
     /// vstack#58: only a datagram longer than 1472 counts as jumbo (a full 1472 one does not).
     #[test]
@@ -899,17 +1853,19 @@ mod tests {
             len: 8972,
         };
         // broadcast without SO_BROADCAST: the kernel refuses the send (EACCES)
-        rx.acks.push(("255.255.255.255:9".parse().unwrap(), ack));
-        rx.answer_probes();
+        rx.core()
+            .acks
+            .push(("255.255.255.255:9".parse().unwrap(), ack));
+        rx.core().answer_probes();
         assert_eq!((rx.totals().report_errors, rx.totals().probes), (1, 0));
         let err = rx.take_last_error().expect("the refusal is named");
         assert!(
             err.contains("jumbo probe answer to 255.255.255.255:9"),
             "{err}"
         );
-        rx.acks.push(("127.0.0.1:9".parse().unwrap(), ack));
-        rx.acks.push(("127.0.0.1:9".parse().unwrap(), ack));
-        rx.answer_probes();
+        rx.core().acks.push(("127.0.0.1:9".parse().unwrap(), ack));
+        rx.core().acks.push(("127.0.0.1:9".parse().unwrap(), ack));
+        rx.core().answer_probes();
         assert_eq!((rx.totals().report_errors, rx.totals().probes), (1, 2));
     }
 
@@ -1047,11 +2003,11 @@ mod tests {
     fn a_hold_widens_the_late_bound_by_its_span_and_reserve() {
         let mut cfg = ReceiverConfig::new("127.0.0.1:0".parse().unwrap());
         let rx = JxsReceiver::bind(cfg).unwrap();
-        assert_eq!(rx.late_bound_ms(), 100.0);
+        assert_eq!(rx.core().late_bound_ms(), 100.0);
         assert_eq!(rx.hold_counts(), None);
         cfg.hold_ms = 33;
         let rx = JxsReceiver::bind(cfg).unwrap();
-        assert!((rx.late_bound_ms() - (100.0 + 33.333_334 + 33.0)).abs() < 1e-6);
+        assert!((rx.core().late_bound_ms() - (100.0 + 33.333_334 + 33.0)).abs() < 1e-6);
         assert_eq!(rx.hold_counts(), Some(jxs_link::HoldCounts::default()));
     }
 
@@ -1250,8 +2206,8 @@ mod tests {
     fn declaring_a_sender_forgets_what_a_refused_host_set() {
         let mut rx =
             JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
-        rx.sender = Some("10.0.0.6:4000".parse().unwrap());
-        rx.camera = Some(100);
+        rx.core().sender = Some("10.0.0.6:4000".parse().unwrap());
+        rx.core().camera = Some(100);
         rx.set_sender(Some("10.0.0.6".parse().unwrap()));
         assert_eq!(rx.sender(), Some("10.0.0.6:4000".parse().unwrap()), "kept");
         assert_eq!(rx.camera(), Some(100), "kept with its sender");
@@ -1263,8 +2219,8 @@ mod tests {
             "the camera the refused host locked is forgotten too"
         );
         assert_eq!(rx.config().sender, Some("10.0.0.5".parse().unwrap()));
-        rx.sender = Some("10.0.0.7:4000".parse().unwrap());
-        rx.camera = Some(100);
+        rx.core().sender = Some("10.0.0.7:4000".parse().unwrap());
+        rx.core().camera = Some(100);
         rx.set_sender(None);
         assert_eq!(
             rx.sender(),
@@ -1274,14 +2230,14 @@ mod tests {
         assert_eq!(rx.camera(), Some(100));
         assert_eq!(rx.config().sender, None);
         // a camera learnt without a source address is no declared sender's either
-        rx.sender = None;
+        rx.core().sender = None;
         rx.set_sender(Some("10.0.0.5".parse().unwrap()));
         assert_eq!(rx.camera(), None);
         // a configured camera stays whatever the sender
         let mut cfg = ReceiverConfig::new("127.0.0.1:0".parse().unwrap());
         cfg.camera = Some(7);
         let mut rx = JxsReceiver::bind(cfg).unwrap();
-        rx.sender = Some("10.0.0.6:4000".parse().unwrap());
+        rx.core().sender = Some("10.0.0.6:4000".parse().unwrap());
         rx.set_sender(Some("10.0.0.5".parse().unwrap()));
         assert_eq!((rx.sender(), rx.camera()), (None, Some(7)));
     }
@@ -1318,7 +2274,7 @@ mod tests {
                 let _ = rx.poll(Duration::from_millis(5));
             }
         };
-        let period_start = rx.last_report;
+        let period_start = rx.core().last_report;
         // joined mid-frame: slice 0 of frame 500 went by before the receiver listened
         send(500, 1);
         send(500, 2);
@@ -1329,7 +2285,7 @@ mod tests {
             send(1_500, i);
         }
         run(&mut rx);
-        assert_eq!(rx.last_report, period_start, "one report period");
+        assert_eq!(rx.core().last_report, period_start, "one report period");
         assert_eq!(
             rx.totals().lost_slices,
             0,
@@ -1340,7 +2296,7 @@ mod tests {
         // nothing: 3 undecodable frames, 2 losses reported.
         assert_eq!(rx.totals().undecodable_frames, 3);
         assert_eq!(
-            rx.take_report().lost_slices,
+            rx.core().take_report().lost_slices,
             2,
             "the sender hears of no loss for the joined frame"
         );
@@ -1385,7 +2341,10 @@ mod tests {
             .as_nanos() as u64
             / 100;
         // as if the wall clock had stepped 10 s forward since the receiver opened
-        rx.wall_steps = rx.wall_steps.stepped(100_000_000);
+        {
+            let mut c = rx.core();
+            c.wall_steps = c.wall_steps.stepped(100_000_000);
+        }
         for k in 0..3u64 {
             for i in 0..3 {
                 send(now + k * 333_333, i);
@@ -1395,7 +2354,7 @@ mod tests {
         while start.elapsed() < Duration::from_millis(100) {
             let _ = rx.poll(Duration::from_millis(5));
         }
-        let m = rx.meter.take();
+        let m = rx.core().meter.take();
         // arrivals minus the 10 s step: about 10 s early (the frames' wall arrival never stepped)
         let delay = m.delay_mean_us.expect("frames were noted");
         assert!((-10_500_000..-9_000_000).contains(&delay), "{m:?}");
@@ -1472,7 +2431,7 @@ mod tests {
         // a declared other host flushes the assembler, then ours is declared again (no flush)
         rx.set_sender(Some("127.0.0.3".parse().unwrap()));
         rx.set_sender(Some("127.0.0.2".parse().unwrap()));
-        let _ = rx.take_report();
+        let _ = rx.core().take_report();
         let before = rx.totals();
         // the joined frame (late, slice 2 missing), then two whole frames that close it
         send(t0 + 2 * step, Some(2));
@@ -1487,7 +2446,7 @@ mod tests {
             0,
             "it decoded"
         );
-        let r = rx.take_report();
+        let r = rx.core().take_report();
         // the two closing frames are late; the joined one is not counted
         assert_eq!((r.lost_slices, r.late_frames), (0, 2), "{r:?}");
         // a frame's first arrival is read from its timecode: ~3 s here (the frames are that old)
@@ -1546,7 +2505,7 @@ mod tests {
                 let _ = rx.poll(Duration::from_millis(5));
             }
         };
-        let period_start = rx.last_report;
+        let period_start = rx.core().last_report;
         // camera 9 from the old host: a whole frame, then one whose tail never comes (without a
         // hold nothing closes it until a newer frame of camera 9)
         for i in 0..3 {
@@ -1565,17 +2524,18 @@ mod tests {
         run(&mut rx);
         // no report period ended in the meantime (it would have emptied the window this checks)
         assert_eq!(
-            rx.last_report, period_start,
+            rx.core().last_report,
+            period_start,
             "the test ran under one report period"
         );
-        let r = rx.take_report();
+        let r = rx.core().take_report();
         assert_eq!(
             (r.frames, r.lost_slices, r.last_timecode_100ns),
             (0, 0, 0),
             "nothing of the refused host reaches the declared sender's report"
         );
         assert_eq!(
-            rx.meter.take(),
+            rx.core().meter.take(),
             crate::jxs_link::congestion_meter::CongestionSample::default(),
             "nor its congestion signal"
         );
@@ -1648,8 +2608,8 @@ mod tests {
         cfg.hold_ms = 20;
         let mut rx = JxsReceiver::bind(cfg).unwrap();
         // port 0 is no destination: the kernel refuses the send at once
-        rx.sender = Some("127.0.0.1:0".parse().unwrap());
-        rx.requests.push(jxs_link::resend::ResendRequest {
+        rx.core().sender = Some("127.0.0.1:0".parse().unwrap());
+        rx.core().requests.push(jxs_link::resend::ResendRequest {
             camera_id: 5,
             timecode_100ns: 1,
             wants: vec![jxs_link::resend::Want {
@@ -1658,7 +2618,7 @@ mod tests {
                 mask: 0,
             }],
         });
-        rx.hold_step();
+        rx.core().hold_step();
         assert_eq!(rx.totals().report_errors, 1);
         assert_eq!(rx.take_hold_stats().requests_sent, 0);
         assert!(rx

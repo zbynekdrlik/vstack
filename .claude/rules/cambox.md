@@ -75,3 +75,15 @@ paths:
   a stall past `MAX_SEQ_ADVANCE` re-seeds and counts none; PR 94 review). `source_rate_ppm` =
   `CapturePhase::source_rate_ppm`, against the EMIT grid, null without genlock and a minute after a
   re-seed.
+- **The test painter touches as little memory as it can (vstack#95, camera-box#1614):** it runs on
+  the box whose USB capture it measures (cam2), and its card re-timed ~470 times an hour with the
+  painter on, 0 in 80 s with it off. `probe::scene::Scene` keeps the dual-QR canvas and redraws only
+  the changed QR, aux mark and ball; `Stale` keeps what each of the two screen buffers still lacks, so
+  `KmsPresenter` copies 4.0 MB a frame to the screen instead of 8.3 (dev1: 1.3 ms a frame instead of
+  2.7). The picture is byte for byte the one from scratch (`scene_tests.rs`): a new layer goes into
+  `Scene` in the painter's order and into `from_scratch` there. Each screen buffer is mapped once
+  (`rig_core::mapping::Mapping`), the flip wait is one `poll`, and the list of painted frames is kept
+  only for a run that reads it. Mapping once alone did not stop the loss in vdisplay (vstack#51:
+  0 faults, 58.6-58.9 of 60 fps); less memory traffic did. Whether this is all of cam2's
+  disturbance is open until it is read there (the USB marker sound is the other suspect:
+  `--audio-marker=false`).

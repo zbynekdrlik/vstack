@@ -264,6 +264,9 @@ jobs:
     # (cargo-mutants numbers shards from 0). Each shard keeps the 20 min cap.
     # vstack#91: 8 shards: a cambox mutant rebuilds camera-box and runs its per-mutant suite
     # (~40 s locally, the slow tests left out by .config/nextest.toml), ~85 mutants per change.
+    # vstack#97: round-robin sharding. The default slice put a change's 36 cambox mutants into
+    # one shard, which hit the 20 min cap while the jxs shards were done in 5; round-robin
+    # spreads each file's mutants over all eight.
     needs: [test, cambox-test]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -306,7 +309,7 @@ jobs:
       - name: Mutation testing (fails on a missed mutant)
         env:
           NEXTEST_PROFILE: mutants
-        run: cargo mutants --in-diff "$RUNNER_TEMP/change.diff" --shard ${{ matrix.shard }}/8 --baseline=skip --timeout 120 --jobs 2 --all-features -- --all-targets
+        run: cargo mutants --in-diff "$RUNNER_TEMP/change.diff" --shard ${{ matrix.shard }}/8 --sharding round-robin --baseline=skip --timeout 120 --jobs 2 --all-features -- --all-targets
       - name: Upload the mutants report
         if: failure()
         uses: actions/upload-artifact@v4

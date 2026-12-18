@@ -1,7 +1,7 @@
 //! Orchestrate painter + reader for a fixed duration, then analyze.
 
 use crate::probe::analyzer::{analyze, AnalysisInput, AnalysisReport, Observed, PaintMode};
-use crate::probe::painter::{run_painter, PaintParams};
+use crate::probe::painter::{run_painter, Emitted, PaintParams};
 use crate::probe::presenter::PresenterKind;
 use crate::probe::reader::{run_reader, ReadParams};
 use anyhow::{Context, Result};
@@ -219,7 +219,9 @@ pub fn run(cfg: RunConfig) -> Result<AnalysisReport> {
             colour_scale: cfg.colour_scale,
             motion_sweep: cfg.motion_sweep,
         };
-        std::thread::spawn(move || run_painter(params, start, stop, emitted, None, None, heartbeat))
+        std::thread::spawn(move || {
+            run_painter(params, start, stop, Some(emitted), None, None, heartbeat)
+        })
     };
 
     // Run for the duration, but stop early if either thread dies (e.g. the
@@ -310,7 +312,8 @@ pub fn run_paint_only(cfg: &RunConfig) -> Result<u64> {
     crate::painter_priority::raise_painter_priority();
     let start = Instant::now();
     let stop = Arc::new(AtomicBool::new(false));
-    let emitted: Arc<Mutex<Vec<(u32, i64, i64)>>> = Arc::new(Mutex::new(Vec::new()));
+    // The painted frames, only for the CSV (vstack#95: the list grows for the whole run).
+    let emitted: Option<Emitted> = cfg.paint_log.as_ref().map(|_| Arc::default());
 
     // #188: shared atomics published by the painter each iteration so the audio-marker
     // thread can read the current frame id and refresh tick without touching the
@@ -519,7 +522,7 @@ pub fn run_paint_only(cfg: &RunConfig) -> Result<u64> {
         std::thread::sleep(Duration::from_millis(100));
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    painter_handle.join().expect("painter panicked")?;
+    let painted = painter_handle.join().expect("painter panicked")?;
 
     // Join the audio emitter and write its log before returning. #1172: union the markers
     // accumulated across any re-spawns (dropped dead emitters) with the last live emitter's log, so
@@ -545,16 +548,16 @@ pub fn run_paint_only(cfg: &RunConfig) -> Result<u64> {
         }
     }
 
-    let emitted_vec = emitted.lock().unwrap();
     // Write the cam→strih ground-truth CSV (#105) when a path was given, BEFORE
     // returning, so the recording-verdict has the painted-tick set this run
     // actually displayed (a strih tick the painter never painted = real phantom).
-    if let Some(path) = &cfg.paint_log {
+    if let (Some(path), Some(emitted)) = (&cfg.paint_log, emitted) {
+        let emitted_vec = emitted.lock().unwrap();
         std::fs::write(path, serialize_painter_log(&emitted_vec))
             .with_context(|| format!("write painter log {path}"))?;
         tracing::info!(path = %path, ticks = emitted_vec.len(), "painter log written");
     }
-    Ok(emitted_vec.len() as u64)
+    Ok(painted)
 }
 
 #[cfg(test)]

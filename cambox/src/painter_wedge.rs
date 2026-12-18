@@ -2,8 +2,8 @@
 //!
 //! `KmsPresenter::present()` (`src/probe/kms.rs`) issues a blocking `drmModePageFlip` ioctl, then
 //! waits (bounded, 500ms non-blocking poll) for the flip-complete event. That 500ms bound only
-//! covers the EVENT WAIT — it cannot bound the ioctl call itself, nor `map_dumb_buffer()`'s
-//! mmap+copy, nor the one-time `acquire_master_lock()` at open. Live incident (issue 930 paired
+//! covers the EVENT WAIT — it cannot bound the ioctl call itself, nor the copy into the mapped
+//! buffer, nor the one-time `acquire_master_lock()` at open. Live incident (issue 930 paired
 //! run, 2026-08-02): the rig's `--paint-only --dual-qr` TEST-mode painter on cam2 SURVIVED both a
 //! bare SIGTERM and a follow-up SIGKILL (the already-merged `e14bfc432` escalation) while wedged,
 //! kept flipping KMS pages with the dual-QR frozen on screen, and the whole paired lipsync

@@ -19,7 +19,8 @@
 use crate::probe::clock_ns;
 use crate::probe::payload::Payload;
 use crate::probe::presenter::{open_presenter, Presenter, PresenterKind};
-use crate::probe::qr::{render_qr_bgra, render_qr_dual_bgra};
+use crate::probe::qr::render_qr_bgra;
+use crate::probe::scene::{Layout, Scene};
 use anyhow::Result;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -126,6 +127,17 @@ struct VernierGenTs {
     right: i64,
 }
 
+/// The painted frames of a run, `(frame_id, gen_ts_ns, flip_ts_ns)` each.
+pub type Emitted = Arc<Mutex<Vec<(u32, i64, i64)>>>;
+
+/// What the painter keeps from one frame to the next: the dual-QR stamps and the dual-QR picture,
+/// redrawn only where it changed (vstack#95).
+#[derive(Debug, Default)]
+struct PaintState {
+    vernier_gen: VernierGenTs,
+    scene: Scene,
+}
+
 /// Render + present ONE frame and return `(logical_id, gen_ts_ns, flip_ts_ns)`.
 ///
 /// The ORDER is the #194 contract, and is the whole point of this helper being testable:
@@ -152,13 +164,14 @@ fn paint_one_frame(
     start: Instant,
     frame_id: u32,
     refresh_tick: u64,
-    vernier_gen: &mut VernierGenTs,
+    state: &mut PaintState,
 ) -> Result<(u32, i64, i64)> {
     let gen_ts_ns = clock_ns(start, params.wall_clock);
 
     // The logical id is decided + the QR rendered here (pre-flip); the id is what the
     // camera reads from the QR.
-    let (logical_id, mut bgra) = if params.dual_qr {
+    let logical_id = if params.dual_qr {
+        let vernier_gen = &mut state.vernier_gen;
         // Vernier anti-blur: LEFT carries the latest EVEN tick, RIGHT the latest ODD
         // tick. Exactly one half changes per refresh — the other is settled (sharp).
         let (l, r) = vernier_ids(refresh_tick);
@@ -186,80 +199,53 @@ fn paint_one_frame(
             frame_id: r,
             gen_ts_ns: vernier_gen.right,
         };
-        let mut canvas = render_qr_dual_bgra(
-            &left_payload,
-            &right_payload,
-            params.canvas_w,
-            params.canvas_h,
-            params.qr_size,
-        );
-        // issue 1196: additionally blit the aux Vernier tick pair into the bottom burn-free
-        // gaps — the vertical tick redundancy the projection-tap tear detector needs (a
-        // horizontal scanout seam between the bands then yields a clean generation in EACH
-        // band). Same even/odd discipline (frame_ids l/r), reserved AUX_TICK_RUN_ID,
-        // gen_ts_ns = 0 (constant) — so exactly like the primary pair at most ONE aux mark's
-        // pixels change per refresh, and the settled one is byte-identical with no extra state.
-        let aux_left = Payload {
+        // issue 1196: additionally the aux Vernier tick pair in the bottom burn-free gaps — the
+        // vertical tick redundancy the projection-tap tear detector needs (a horizontal scanout
+        // seam between the bands then yields a clean generation in EACH band). Same even/odd
+        // discipline (frame_ids l/r), reserved AUX_TICK_RUN_ID, gen_ts_ns = 0 (constant) — so
+        // exactly like the primary pair at most ONE aux mark's pixels change per refresh, and the
+        // settled one is byte-identical with no extra state.
+        let aux = |frame_id| Payload {
             run_id: crate::probe::recording_latency::AUX_TICK_RUN_ID,
-            frame_id: l,
+            frame_id,
             gen_ts_ns: 0,
         };
-        let aux_right = Payload {
-            run_id: crate::probe::recording_latency::AUX_TICK_RUN_ID,
-            frame_id: r,
-            gen_ts_ns: 0,
+        // #367/#364: the colour-reference scale (a VERTICAL column in the central gap BETWEEN the
+        // two dual-QR halves — where the camera reliably captures it), derived from the SAME
+        // qr_size/top_margin, so painter and gate agree. #751: the motion sweep LAST, over the
+        // blank bottom band, its position a pure function of `refresh_tick`.
+        let layout = Layout {
+            canvas_w: params.canvas_w,
+            canvas_h: params.canvas_h,
+            qr_size: params.qr_size,
+            colour_scale: params.colour_scale,
+            motion_sweep: params.motion_sweep,
         };
-        crate::probe::qr::blit_aux_tick_bgra(
-            &mut canvas,
-            params.canvas_w,
-            params.canvas_h,
-            params.qr_size,
-            crate::probe::qr::TOP_MARGIN_PX,
-            &aux_left,
-            &aux_right,
-        );
-        (logical_id, canvas)
+        let marks = [left_payload, right_payload, aux(l), aux(r)];
+        let (bgra, damage) = state.scene.draw(layout, marks, refresh_tick);
+        // For KMS this blocks until the vblank flip completes — that block IS the 1:1 pacing
+        // (one new id per HDMI vblank). For fbdev it returns at once.
+        presenter.present_damaged(bgra, damage)?;
+        logical_id
     } else {
         let payload = Payload {
             run_id: params.run_id,
             frame_id,
             gen_ts_ns,
         };
-        (
-            frame_id,
-            render_qr_bgra(&payload, params.canvas_w, params.canvas_h, params.qr_size),
-        )
+        let (w, h, qr) = (params.canvas_w, params.canvas_h, params.qr_size);
+        let mut bgra = render_qr_bgra(&payload, w, h, qr);
+        if params.colour_scale {
+            let top = crate::probe::qr::TOP_MARGIN_PX;
+            crate::probe::qr::blit_colour_scale_bgra(&mut bgra, w, h, qr, top);
+        }
+        if params.motion_sweep {
+            crate::probe::qr::blit_motion_sweep_bgra(&mut bgra, w, h, refresh_tick);
+        }
+        presenter.present(&bgra)?;
+        frame_id
     };
 
-    // #367/#364: paint the colour-reference scale onto the SAME frame (a VERTICAL column in the
-    // central gap BETWEEN the two dual-QR halves — where the camera reliably captures it), so the
-    // displayed monitor + the recording carry it alongside the dual-QR. The column is derived from
-    // the SAME qr_size/top_margin the dual-QR was rendered with, so painter and gate agree.
-    if params.colour_scale {
-        crate::probe::qr::blit_colour_scale_bgra(
-            &mut bgra,
-            params.canvas_w,
-            params.canvas_h,
-            params.qr_size,
-            crate::probe::qr::TOP_MARGIN_PX,
-        );
-    }
-
-    // #751 — paint the motion sweep LAST (over the blank bottom band, clear of every decode zone),
-    // keyed on `refresh_tick` (the per-frame counter that advances in BOTH single- and dual-QR
-    // modes), so its position is a pure function of the painter frame index.
-    if params.motion_sweep {
-        crate::probe::qr::blit_motion_sweep_bgra(
-            &mut bgra,
-            params.canvas_w,
-            params.canvas_h,
-            refresh_tick,
-        );
-    }
-
-    // For KMS this blocks until the vblank flip completes — that block IS the 1:1 pacing
-    // (one new id per HDMI vblank). For fbdev it returns at once.
-    presenter.present(&bgra)?;
     // #194: present() has returned ⇒ the frame is now ON SCREEN (the page-flip completed for
     // KMS). Stamp the flip-complete instant on the SAME clock domain as gen_ts so cam2→cam1 =
     // cam1_capture − flip_ts is the true display→capture latency, not the inflated capture −
@@ -268,8 +254,9 @@ fn paint_one_frame(
     Ok((logical_id, gen_ts_ns, flip_ts_ns))
 }
 
-/// Paint until `stop` is set. Records `(frame_id, gen_ts_ns, flip_ts_ns)` of every
-/// emitted frame.
+/// Paint until `stop` is set; returns how many frames were painted. With `emitted`, records
+/// `(frame_id, gen_ts_ns, flip_ts_ns)` of every one: 24 bytes a frame, ~124 MB a day, so only a
+/// run that reads the list passes it (vstack#95; the permanent painter unit runs for months).
 ///
 /// `gen_ts_ns` is stamped at frame GENERATION (the top of the iteration) — it is the
 /// value baked into the QR, which is necessarily a pre-flip stamp (the QR is rendered
@@ -291,11 +278,11 @@ pub fn run_painter(
     params: PaintParams,
     start: Instant,
     stop: Arc<AtomicBool>,
-    emitted: Arc<Mutex<Vec<(u32, i64, i64)>>>,
+    emitted: Option<Emitted>,
     current_id: Option<Arc<AtomicU32>>,
     refresh_out: Option<Arc<AtomicU64>>,
     heartbeat: Arc<AtomicU64>,
-) -> Result<()> {
+) -> Result<u64> {
     // #289 — keep the QR painter OFF the isolated capture core (onto the general
     // cores 0-2) so on the painter box (.62) generation can never steal from the
     // capture core. The non-capture cores are derived from /sys (never hardcoded).
@@ -357,8 +344,9 @@ pub fn run_painter(
 
     // Dual-QR Vernier: counts refreshes so vernier_ids can assign stable left/right ids.
     let mut refresh_tick: u64 = 0;
-    // #854: per-side last-stamped gen_ts_ns, persisted across ticks — see VernierGenTs.
-    let mut vernier_gen = VernierGenTs::default();
+    // #854: per-side last-stamped gen_ts_ns, persisted across ticks — see VernierGenTs; and the
+    // picture itself (vstack#95).
+    let mut state = PaintState::default();
 
     // #1186: break the paint loop on a graceful shutdown signal (SIGTERM/SIGINT/SIGHUP, e.g.
     // `systemctl stop cam2-painter.service`) as well as the local `stop` flag. Breaking cleanly
@@ -377,16 +365,15 @@ pub fn run_painter(
             start,
             frame_id,
             refresh_tick,
-            &mut vernier_gen,
+            &mut state,
         )?;
         // #936: progress proof for the painter-wedge watchdog — stamped the INSTANT
         // paint_one_frame() (render + present()) returns, unconditional on mode, mirroring
         // #945's "immediately after process_frame() returns" placement.
         heartbeat.store(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        emitted
-            .lock()
-            .unwrap()
-            .push((logical_id, gen_ts_ns, flip_ts_ns));
+        if let Some(ref e) = emitted {
+            e.lock().unwrap().push((logical_id, gen_ts_ns, flip_ts_ns));
+        }
         refresh_tick = refresh_tick.wrapping_add(1);
         if let Some(ref c) = current_id {
             c.store(logical_id, Ordering::Relaxed);
@@ -419,13 +406,13 @@ pub fn run_painter(
             }
         }
     }
-    tracing::info!("painter: emitted {} frames", emitted.lock().unwrap().len());
-    Ok(())
+    tracing::info!("painter: emitted {refresh_tick} frames");
+    Ok(refresh_tick)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{paint_one_frame, vernier_ids, PaintParams, VernierGenTs};
+    use super::{paint_one_frame, vernier_ids, PaintParams, PaintState};
     use crate::probe::presenter::{Presenter, PresenterKind};
     use anyhow::Result;
     use std::time::{Duration, Instant};
@@ -482,7 +469,7 @@ mod tests {
         let params = test_params();
         let start = Instant::now();
         let (id, gen_ts, flip_ts) =
-            paint_one_frame(&mut p, &params, start, 0, 0, &mut VernierGenTs::default()).unwrap();
+            paint_one_frame(&mut p, &params, start, 0, 0, &mut PaintState::default()).unwrap();
         assert_eq!(id, 0, "single-QR logical id is the frame_id");
         assert!(flip_ts >= gen_ts, "flip_ts >= gen_ts always");
         let gap_ms = (flip_ts - gen_ts) as f64 / 1_000_000.0;
@@ -505,7 +492,7 @@ mod tests {
         params.dual_qr = true;
         let start = Instant::now();
         let (id, gen_ts, flip_ts) =
-            paint_one_frame(&mut p, &params, start, 0, 4, &mut VernierGenTs::default()).unwrap();
+            paint_one_frame(&mut p, &params, start, 0, 4, &mut PaintState::default()).unwrap();
         // refresh_tick 4 ⇒ vernier_ids(4) = (4, 3) ⇒ logical_id = max = 4.
         assert_eq!(
             id, 4,
@@ -592,12 +579,12 @@ mod tests {
         params.canvas_h = h;
         params.qr_size = qr;
         let start = Instant::now();
-        let mut vernier = VernierGenTs::default();
+        let mut state = PaintState::default();
 
-        let (_, gen2, _) = paint_one_frame(&mut p, &params, start, 0, 2, &mut vernier).unwrap();
+        let (_, gen2, _) = paint_one_frame(&mut p, &params, start, 0, 2, &mut state).unwrap();
         let bgra2 = p.last.clone().unwrap();
         std::thread::sleep(Duration::from_micros(1));
-        let (_, gen3, _) = paint_one_frame(&mut p, &params, start, 0, 3, &mut vernier).unwrap();
+        let (_, gen3, _) = paint_one_frame(&mut p, &params, start, 0, 3, &mut state).unwrap();
         let bgra3 = p.last.clone().unwrap();
 
         let left2 = decode_payload(&bgra2, w, h, params.run_id, 2);
@@ -664,10 +651,10 @@ mod tests {
         params.canvas_h = h;
         params.qr_size = qr;
         let start = Instant::now();
-        let mut vernier = VernierGenTs::default();
+        let mut state = PaintState::default();
         // tick 4 → vernier_ids(4) = (4, 3): primary left fresh (4), right settled (3); the aux
         // pair mirrors the same ids under AUX_TICK_RUN_ID.
-        let (_, gen, _) = paint_one_frame(&mut p, &params, start, 0, 4, &mut vernier).unwrap();
+        let (_, gen, _) = paint_one_frame(&mut p, &params, start, 0, 4, &mut state).unwrap();
         let bgra = p.last.clone().unwrap();
 
         let aux = crate::probe::recording_latency::AUX_TICK_RUN_ID;
@@ -726,11 +713,11 @@ mod tests {
         params.canvas_h = h;
         params.qr_size = qr;
         let start = Instant::now();
-        let mut vernier = VernierGenTs::default();
+        let mut state = PaintState::default();
         // tick 4 → vernier_ids(4) = (4, 3): left=4 (fresh), right=3 (settled). Both halves must
         // decode to their own payloads from the scaled-geometry render.
         let (logical_id, gen, _) =
-            paint_one_frame(&mut p, &params, start, 0, 4, &mut vernier).unwrap();
+            paint_one_frame(&mut p, &params, start, 0, 4, &mut state).unwrap();
         assert_eq!(
             logical_id, 4,
             "dual-QR logical id is the freshly-painted (max) half"
