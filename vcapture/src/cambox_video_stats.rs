@@ -128,6 +128,14 @@ pub struct JxsWindow {
     /// Issue 1543 / vstack#58: the link's datagram size and its jumbo probes and switches,
     /// CUMULATIVE since the link opened (stored, never summed).
     pub jumbo: crate::jxs_link::JumboWindow,
+    /// vstack#98: the window's length, whether the bpp is automatic, the slices the receiver's
+    /// reports say it lost in the window, the receiver's cap (0 = none), and the automatic bpp's
+    /// last step DOWN reason while it has not stepped up since (`None` = clean or fixed).
+    pub window_s: f64,
+    pub auto: bool,
+    pub rx_slices_lost: u64,
+    pub rx_bpp_cap: u32,
+    pub stepped_down: Option<&'static str>,
 }
 
 impl JxsWindow {
@@ -147,13 +155,49 @@ impl JxsWindow {
             pace_mbps: w.pace_mbps,
             encode_ms_sum: w.encode_ms_sum,
             jumbo: w.jumbo,
+            window_s: w.window_s,
+            auto: w.auto,
+            rx_slices_lost: w.rx_slices_lost,
+            rx_bpp_cap: w.rx_bpp_cap,
+            stepped_down: w.bpp_reason.and_then(step_down_word),
         }
+    }
+
+    /// The window's frames a second, `None` for a window of no length.
+    pub fn fps(&self) -> Option<f64> {
+        (self.window_s > 0.0).then(|| self.frames as f64 / self.window_s)
     }
 
     /// The window's mean encode-to-last-send delay in microseconds, `None` without a frame.
     pub fn latency_us(&self) -> Option<u64> {
         (self.frames > 0).then(|| (self.encode_ms_sum * 1000.0 / self.frames as f64).round() as u64)
     }
+}
+
+/// vstack#98: the automatic bpp's step-down reasons, as its status line names them (a step up is
+/// `clean-<n>s`, no step down).
+pub const STEP_DOWN_REASONS: [&str; 6] = [
+    "dropped-frame",
+    "encode-slow",
+    "receiver-loss",
+    "receiver-late",
+    "receiver-cap",
+    "congestion",
+];
+
+/// The word of a step reason that is a step down (`None` for a step up).
+fn step_down_word(r: crate::jxs_auto_bpp::StepReason) -> Option<&'static str> {
+    use crate::jxs_auto_bpp::StepReason;
+    let i = match r {
+        StepReason::Clean { .. } => return None,
+        StepReason::DroppedFrame => 0,
+        StepReason::EncodeSlow => 1,
+        StepReason::ReceiverLoss => 2,
+        StepReason::ReceiverLate => 3,
+        StepReason::ReceiverCap => 4,
+        StepReason::Congestion => 5,
+    };
+    Some(STEP_DOWN_REASONS[i])
 }
 
 /// "No value" in the atomics that hold an optional number.
@@ -206,6 +250,14 @@ pub struct CamboxVideoCounters {
     window_sent: AtomicU64,
     jxs_window_mono_ms: AtomicU64,
     jxs_window_frames: AtomicU64,
+    /// vstack#98: the newest JPEG XS window's frames a second (thousandths), the loss its receiver
+    /// reported, whether the bpp is automatic (1) or fixed (0), the receiver's cap (0 = none) and
+    /// the step-down reason (an index into [`STEP_DOWN_REASONS`], [`NONE`] = none).
+    jxs_window_fps_milli: AtomicU64,
+    jxs_window_lost: AtomicU64,
+    jxs_auto: AtomicU64,
+    jxs_rx_cap: AtomicU64,
+    jxs_stepped_down: AtomicU64,
     /// vstack#93: pictures missing in the capture timestamps beyond the sequence gaps
     /// (`av_capture::picture_gaps`), and the source against the emit grid (thousandths of a ppm,
     /// [`PPM_NONE`] = not known).
@@ -259,6 +311,11 @@ impl Default for CamboxVideoCounters {
             window_sent: AtomicU64::new(NONE),
             jxs_window_mono_ms: AtomicU64::new(NONE),
             jxs_window_frames: AtomicU64::new(NONE),
+            jxs_window_fps_milli: AtomicU64::new(NONE),
+            jxs_window_lost: AtomicU64::new(NONE),
+            jxs_auto: AtomicU64::new(NONE),
+            jxs_rx_cap: AtomicU64::new(NONE),
+            jxs_stepped_down: AtomicU64::new(NONE),
             capture_gap_pictures: AtomicU64::new(0),
             source_rate_ppm_milli: std::sync::atomic::AtomicI64::new(PPM_NONE),
         }
@@ -403,6 +460,21 @@ impl CamboxVideoCounters {
         self.jxs_window_mono_ms
             .store(self.mono_ms(), Ordering::Relaxed);
         self.jxs_window_frames.store(w.frames, Ordering::Relaxed);
+        self.jxs_window_fps_milli.store(
+            w.fps().map_or(NONE, |f| (f * 1000.0).round() as u64),
+            Ordering::Relaxed,
+        );
+        self.jxs_window_lost
+            .store(w.rx_slices_lost, Ordering::Relaxed);
+        self.jxs_auto.store(u64::from(w.auto), Ordering::Relaxed);
+        self.jxs_rx_cap
+            .store(u64::from(w.rx_bpp_cap), Ordering::Relaxed);
+        self.jxs_stepped_down.store(
+            w.stepped_down
+                .and_then(|d| STEP_DOWN_REASONS.iter().position(|r| *r == d))
+                .map_or(NONE, |i| i as u64),
+            Ordering::Relaxed,
+        );
         add(&self.jxs_frames, w.frames);
         add(&self.jxs_slices, w.slices);
         add(&self.jxs_bytes, w.bytes);
@@ -490,6 +562,11 @@ impl CamboxVideoCounters {
             window_sent: opt(&self.window_sent),
             jxs_window_mono_ms: opt(&self.jxs_window_mono_ms),
             jxs_window_frames: opt(&self.jxs_window_frames),
+            jxs_window_fps_milli: opt(&self.jxs_window_fps_milli),
+            jxs_window_lost: opt(&self.jxs_window_lost),
+            jxs_auto: opt(&self.jxs_auto).map(|a| a == 1),
+            jxs_rx_cap: opt(&self.jxs_rx_cap),
+            jxs_stepped_down: word(&self.jxs_stepped_down, &STEP_DOWN_REASONS),
             capture_gap_pictures: get(&self.capture_gap_pictures),
             source_rate_ppm_milli: Some(self.source_rate_ppm_milli.load(Ordering::Relaxed))
                 .filter(|m| *m != PPM_NONE),
@@ -554,6 +631,14 @@ pub struct CounterSnapshot {
     /// When the newest JPEG XS window was folded in, on the same clock, and its frames.
     pub jxs_window_mono_ms: Option<u64>,
     pub jxs_window_frames: Option<u64>,
+    /// vstack#98: the newest JPEG XS window's frames a second (thousandths), the slices its
+    /// receiver reported lost, automatic or fixed bpp, the receiver's cap (0 = none) and the
+    /// automatic bpp's step-down reason (`None` = not stepped down); all `None` before a window.
+    pub jxs_window_fps_milli: Option<u64>,
+    pub jxs_window_lost: Option<u64>,
+    pub jxs_auto: Option<bool>,
+    pub jxs_rx_cap: Option<u64>,
+    pub jxs_stepped_down: Option<&'static str>,
     /// vstack#93: pictures missing in the capture timestamps beyond the sequence gaps
     /// (`av_capture::picture_gaps`, cumulative).
     pub capture_gap_pictures: u64,

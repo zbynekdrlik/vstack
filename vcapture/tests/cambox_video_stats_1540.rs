@@ -94,6 +94,7 @@ fn jxs_windows_sum_and_a_skipped_sequence_is_counted_unread() {
         encode_ms_sum: 150.0 * 6.5,
         // issue 1543: the jumbo state is stored, not summed (tests/cambox_video_jumbo_1543.rs)
         jumbo: Default::default(),
+        ..Default::default()
     };
     c.note_jxs_window(1, &w);
     c.note_jxs_window(2, &w);

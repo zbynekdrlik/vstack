@@ -139,7 +139,7 @@ fn the_status_carries_the_contract_fields() {
     let machine =
         rig_service::machine_from_json(r#"{"name": "cam2", "addresses": ["10.77.9.62"]}"#).unwrap();
     let v = render_status(&meta(None), &running(NOW), (Some(machine), None));
-    assert_eq!(v["app"], "camera-box");
+    assert_eq!(v["app"], "vcapture");
     assert_eq!(v["version"], "1.9.4+g0123456789");
     assert_eq!(v["run_id"], "b0a1:12345");
     assert_eq!(v["health"], "ok");
@@ -193,7 +193,7 @@ fn the_server_answers_the_status_beside_the_counters() {
     let v: Value = serde_json::from_str(&status).unwrap();
     assert_eq!(
         (v["app"].as_str(), v["health"].as_str()),
-        (Some("camera-box"), Some("ok"))
+        (Some("vcapture"), Some("ok"))
     );
     let video = render_route("/video.json", &meta(None), &s, START + NOW, f).expect("video");
     assert_eq!(
@@ -277,7 +277,7 @@ fn start_from_env_is_off_at_port_zero_and_serves_the_status_otherwise() {
     let mut out = String::new();
     c.read_to_string(&mut out).unwrap();
     assert!(
-        out.starts_with("HTTP/1.1 200") && out.contains("\"app\":\"camera-box\""),
+        out.starts_with("HTTP/1.1 200") && out.contains("\"app\":\"vcapture\""),
         "{out}"
     );
 }
@@ -412,4 +412,175 @@ fn a_slow_start_or_ndi_warming_up_only_warns_inside_the_grace() {
     let mut s = read_at(STATUS_GRACE_MS, STATUS_GRACE_MS + 1);
     s.window_fps_milli = Some(20_000);
     assert_eq!(judge(&meta(None), &s).0, Health::Bad);
+}
+
+// vstack#98: the JPEG XS link this node sends, as the contract's `links` entry (v2 §1.6).
+
+/// A link up since the start whose newest window ended at `NOW - 2000`: 6 bpp automatic, 30 fps,
+/// nothing lost, no cap.
+fn linked() -> CounterSnapshot {
+    let mut s = running(NOW - 2_000);
+    s.jxs_connected_at_ms = Some(START + 1_000);
+    s.jxs_window_mono_ms = Some(NOW - 2_000);
+    s.jxs_window_frames = Some(150);
+    s.jxs_bpp = Some(6);
+    s.jxs_window_fps_milli = Some(30_000);
+    s.jxs_window_lost = Some(0);
+    s.jxs_auto = Some(true);
+    s.jxs_rx_cap = Some(0);
+    s
+}
+
+fn link(s: &CounterSnapshot) -> Value {
+    camera_box::cambox_status::jxs_link(&meta(Some("strih.lan:7002")), s).expect("a link")
+}
+
+#[test]
+fn a_clean_automatic_link_is_ok_and_says_its_quality() {
+    let l = link(&linked());
+    assert_eq!(l["id"], "jxs");
+    assert_eq!(l["to"], "strih.lan", "the target's host");
+    assert_eq!(l["kind"], "jpeg-xs");
+    assert_eq!(l["direction"], "up");
+    assert_eq!(l["health"], "ok", "{l}");
+    assert_eq!(l["problems"], serde_json::json!([]));
+    assert_eq!(l["detail"], "6 bpp (auto) · 30.0 fps · lost 0/5 s");
+}
+
+#[test]
+fn a_capped_lossy_or_stepped_down_link_warns_and_the_node_stays_ok() {
+    let mut s = linked();
+    s.jxs_rx_cap = Some(4);
+    s.jxs_bpp = Some(4);
+    let l = link(&s);
+    assert_eq!(
+        (l["health"].as_str(), l["detail"].as_str()),
+        (Some("warn"), Some("4 bpp (cap 4) · 30.0 fps · lost 0/5 s"))
+    );
+    assert!(
+        l["problems"][0]
+            .as_str()
+            .unwrap()
+            .contains("caps the link at 4 bpp"),
+        "{l}"
+    );
+    assert_eq!(
+        judge(&meta(Some("strih.lan:7002")), &s).0,
+        Health::Ok,
+        "quality stays on the link"
+    );
+
+    let mut s = linked();
+    s.jxs_window_lost = Some(3);
+    let l = link(&s);
+    assert_eq!(l["health"], "warn");
+    assert!(
+        l["problems"][0].as_str().unwrap().contains("lost 3 slices"),
+        "{l}"
+    );
+    assert!(l["detail"].as_str().unwrap().ends_with("lost 3/5 s"), "{l}");
+
+    let mut s = linked();
+    s.jxs_stepped_down = Some("receiver-loss");
+    s.jxs_bpp = Some(5);
+    let l = link(&s);
+    assert_eq!(l["health"], "warn");
+    assert!(
+        l["problems"][0]
+            .as_str()
+            .unwrap()
+            .contains("stepped down to 5 (receiver-loss)"),
+        "{l}"
+    );
+}
+
+#[test]
+fn a_link_with_no_picture_is_bad_and_a_starting_one_warns() {
+    let mut s = linked();
+    s.jxs_window_frames = Some(0);
+    assert_eq!(link(&s)["health"], "bad", "a window of no frame");
+    let mut s = linked();
+    s.jxs_window_mono_ms = Some(NOW - WINDOW_STALE_MS - 1);
+    assert_eq!(link(&s)["health"], "bad", "stopped");
+    let mut s = read_at(1_000, 5_000);
+    s.jxs_connected_at_ms = Some(START + 1_000);
+    let l = link(&s);
+    assert_eq!(l["health"], "warn", "inside the grace: {l}");
+    assert!(
+        l["problems"][0].as_str().unwrap().contains("starting"),
+        "{l}"
+    );
+    assert_eq!(l["detail"], "no window yet");
+    let mut s = linked();
+    s.jxs_auto = Some(false);
+    assert!(link(&s)["detail"]
+        .as_str()
+        .unwrap()
+        .starts_with("6 bpp (fixed)"));
+}
+
+#[test]
+fn the_status_carries_its_links_and_names_vcapture() {
+    let m = meta(Some("strih.lan:7002"));
+    let v = render_status(&m, &linked(), (None, None));
+    assert_eq!(v["app"], "vcapture");
+    assert_eq!(v["links"].as_array().map(Vec::len), Some(1));
+    assert_eq!(v["links"][0]["to"], "strih.lan");
+    let v = render_status(&meta(None), &running(NOW), (None, None));
+    assert_eq!(v["links"], serde_json::json!([]), "no link, no entry");
+}
+
+#[test]
+fn a_send_window_carries_the_links_quality_into_the_snapshot() {
+    use camera_box::cambox_video_stats::{CamboxVideoCounters, JxsWindow};
+    let c = CamboxVideoCounters::default();
+    let s = c.snapshot();
+    assert_eq!(
+        (
+            s.jxs_window_fps_milli,
+            s.jxs_window_lost,
+            s.jxs_auto,
+            s.jxs_rx_cap,
+            s.jxs_stepped_down
+        ),
+        (None, None, None, None, None)
+    );
+    let mut sw = camera_box::jxs_link::SendWindow {
+        frames: 150,
+        window_s: 5.0,
+        bpp: 4,
+        auto: true,
+        rx_slices_lost: 7,
+        rx_bpp_cap: 4,
+        bpp_reason: Some(camera_box::jxs_auto_bpp::StepReason::ReceiverCap),
+        ..Default::default()
+    };
+    c.note_jxs_window(1, &JxsWindow::from_send_window(&sw));
+    let s = c.snapshot();
+    assert_eq!(
+        (
+            s.jxs_window_fps_milli,
+            s.jxs_window_lost,
+            s.jxs_auto,
+            s.jxs_rx_cap,
+            s.jxs_stepped_down
+        ),
+        (
+            Some(30_000),
+            Some(7),
+            Some(true),
+            Some(4),
+            Some("receiver-cap")
+        )
+    );
+    // a step up clears the step down; a window of no length has no rate
+    sw.bpp_reason = Some(camera_box::jxs_auto_bpp::StepReason::Clean { needed_s: 10 });
+    sw.window_s = 0.0;
+    sw.auto = false;
+    c.note_jxs_window(2, &JxsWindow::from_send_window(&sw));
+    let s = c.snapshot();
+    assert_eq!(
+        (s.jxs_window_fps_milli, s.jxs_auto, s.jxs_stepped_down),
+        (None, Some(false), None)
+    );
 }

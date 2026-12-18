@@ -14,8 +14,8 @@ use serde_json::{json, Value};
 /// The contract's path on the video server's port.
 pub const PATH: &str = "/api/status";
 
-/// The `app` the status names.
-pub const APP: &str = "camera-box";
+/// The `app` the status names (vstack#72: the capture program is vcapture, owner 18.12.2026).
+pub const APP: &str = "vcapture";
 
 /// How long after the start the first capture window may take before its absence is `bad`.
 pub const STATUS_GRACE_MS: u64 = 15_000;
@@ -176,6 +176,72 @@ fn judge_jxs(target: &str, s: &CounterSnapshot, found: &mut Vec<(Health, String)
     }
 }
 
+/// vstack#98 (contract v2 §1.6): the JPEG XS link this node sends, as one `links` entry, `None`
+/// without a link. `detail` reads `<bpp> bpp (cap <n>|auto|fixed) · <fps> fps · lost <n>/5 s` from
+/// the newest send window. Bad when it carries no picture (not up after the grace, stopped, a
+/// window of no frame); warn while it starts, when the receiver lost slices in the window, caps
+/// the bpp, or the automatic bpp stepped down. These quality warnings stay on the link: the
+/// node's own health judges only whether the link runs ([`judge`]).
+pub fn jxs_link(meta: &NodeMeta, s: &CounterSnapshot) -> Option<Value> {
+    let target = meta.jxs_target.as_ref()?;
+    let to = target
+        .rsplit_once(':')
+        .map_or(target.as_str(), |(host, _)| host);
+    let mut found = Vec::new();
+    judge_jxs(target, s, &mut found);
+    let mut health = if found.is_empty() {
+        Health::Ok
+    } else {
+        Health::Bad
+    };
+    let mut problems: Vec<String> = found.into_iter().map(|(_, p)| p).collect();
+    let mut warns = Vec::new();
+    if s.jxs_window_mono_ms.is_none() && problems.is_empty() {
+        warns.push(format!("the JPEG XS link to {to} is starting"));
+    }
+    if let Some(lost) = s.jxs_window_lost.filter(|l| *l > 0) {
+        warns.push(format!(
+            "the receiver lost {lost} slices in the last window"
+        ));
+    }
+    if let Some(cap) = s.jxs_rx_cap.filter(|c| *c > 0) {
+        warns.push(format!("the receiver caps the link at {cap} bpp"));
+    }
+    if let (Some(why), Some(bpp)) = (s.jxs_stepped_down, s.jxs_bpp) {
+        warns.push(format!("the automatic bpp stepped down to {bpp} ({why})"));
+    }
+    if !warns.is_empty() {
+        health = health.max(Health::Warn);
+        problems.extend(warns);
+    }
+    Some(json!({
+        "id": "jxs",
+        "to": to,
+        "kind": "jpeg-xs",
+        "direction": "up",
+        "health": health.name(),
+        "problems": problems,
+        "detail": jxs_detail(s),
+    }))
+}
+
+/// The link's one-line quality, from the newest send window.
+fn jxs_detail(s: &CounterSnapshot) -> String {
+    let Some(bpp) = s.jxs_bpp else {
+        return "no window yet".to_string();
+    };
+    let mode = match (s.jxs_rx_cap.filter(|c| *c > 0), s.jxs_auto) {
+        (Some(cap), _) => format!("cap {cap}"),
+        (None, Some(true)) => "auto".to_string(),
+        (None, _) => "fixed".to_string(),
+    };
+    let fps = s
+        .jxs_window_fps_milli
+        .map_or("-".to_string(), |m| format!("{:.1}", m as f64 / 1000.0));
+    let lost = s.jxs_window_lost.map_or("-".to_string(), |l| l.to_string());
+    format!("{bpp} bpp ({mode}) · {fps} fps · lost {lost}/5 s")
+}
+
 /// The machine identity file: `(machine, error)`; a missing file is neither (§7: dcontroller
 /// then groups the node by its address).
 pub fn read_machine(path: &std::path::Path) -> (Option<Machine>, Option<String>) {
@@ -215,6 +281,7 @@ pub fn render_status(
         "state": "on",
         "switchable": false,
         "node": meta.node,
+        "links": jxs_link(meta, s).into_iter().collect::<Vec<_>>(),
     })
 }
 
