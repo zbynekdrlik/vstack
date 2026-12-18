@@ -399,11 +399,13 @@ struct RecvThread {
     handle: std::thread::JoinHandle<()>,
 }
 
-/// The receiver thread's wake: an eventfd, closed on exec, never blocking its writer.
+/// The wake fd's flags: closed on exec, never blocking its writer.
+const WAKE_FLAGS: libc::c_int = libc::EFD_CLOEXEC | libc::EFD_NONBLOCK;
+
+/// The receiver thread's wake: an eventfd with [`WAKE_FLAGS`].
 fn wake_fd() -> std::io::Result<std::os::fd::OwnedFd> {
-    const FLAGS: libc::c_int = libc::EFD_CLOEXEC | libc::EFD_NONBLOCK;
     // SAFETY: plain syscall; its descriptor is owned at once.
-    owned(unsafe { libc::eventfd(0, FLAGS) })
+    owned(unsafe { libc::eventfd(0, WAKE_FLAGS) })
 }
 
 /// A syscall's new descriptor, owned (`fd < 0` = its failure).
