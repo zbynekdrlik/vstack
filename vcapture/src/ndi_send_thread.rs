@@ -54,7 +54,7 @@ pub fn ndi_send_placement(capture_core: Option<usize>) -> NdiSendPlacement {
     match capture_core {
         Some(core) => NdiSendPlacement {
             cores: Some(vec![core]),
-            fifo: Some(NDI_SEND_FIFO_PRIORITY),
+            fifo: None,
         },
         None => NdiSendPlacement {
             cores: None,
