@@ -267,6 +267,10 @@ async fn main() -> Result<()> {
     // Initialize logging
     let filter = EnvFilter::new(camera_box::log_filter::directives(args.debug));
     tracing_subscriber::fmt().with_env_filter(filter).init();
+    // vstack#101: an abort (cam7 18.12.2026: SIGABRT and not one line) says who and where
+    if let Err(e) = camera_box::abort_trace::install() {
+        tracing::warn!("abort trace: SIGABRT handler not installed: {e}");
+    }
 
     // #289 — ExecStartPre helper: route the USB capture IRQ(s) onto the isolated
     // core, then exit (a oneshot before the main service process starts).

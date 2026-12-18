@@ -306,6 +306,26 @@ impl Feed {
         }
     }
 
+    /// One packet of frame `timecode`: onto the newest frame if it is that one and still open,
+    /// else onto a new one.
+    fn push_packet(&mut self, timecode: u64, packet: FeedPacket) {
+        let open = self
+            .frames
+            .back()
+            .is_some_and(|fr| fr.timecode == timecode && fr.done.is_none());
+        if !open {
+            self.frames.push_back(FeedFrame {
+                timecode,
+                packets: VecDeque::new(),
+                done: None,
+                begun: false,
+            });
+        }
+        if let Some(fr) = self.frames.back_mut() {
+            fr.packets.push_back(packet);
+        }
+    }
+
     fn keep_spare(&mut self, bufs: impl IntoIterator<Item = Vec<u8>>) {
         for b in bufs {
             if self.spare.len() >= MAX_SPARE_PACKETS {
@@ -342,21 +362,16 @@ impl SliceSink for ForwardSink {
             v.extend_from_slice(b);
             v
         });
-        let open = f
-            .frames
-            .back()
-            .is_some_and(|fr| fr.timecode == timecode && fr.done.is_none());
-        if !open {
-            f.frames.push_back(FeedFrame {
-                timecode,
-                packets: VecDeque::new(),
-                done: None,
-                begun: false,
-            });
-        }
-        if let Some(fr) = f.frames.back_mut() {
-            fr.packets.push_back((index, count, copy));
-        }
+        f.push_packet(timecode, (index, count, copy));
+    }
+
+    /// vstack#98: the slice's own buffer goes into the feed, no copy; a spare goes back to the
+    /// assembler (none yet: it grows a new one).
+    fn packet_owned(&mut self, timecode: u64, index: u8, count: u8, bytes: Vec<u8>) -> Vec<u8> {
+        let mut f = lock_feed(&self.shared);
+        let spare = f.spare.pop().unwrap_or_default();
+        f.push_packet(timecode, (index, count, Some(bytes)));
+        spare
     }
 
     fn frame_done(&mut self, report: &FrameReport) {
@@ -1575,6 +1590,32 @@ mod tests {
         sink.packet(6, 0, 2, Some(&[6; 2]));
         let got = take_front(&mut lock_feed(&shared), &mut taken);
         assert_eq!(got.map(|(tc, d)| (tc, d.is_some())), Some((5, true)));
+    }
+
+    /// vstack#98: a received packet's own buffer goes into the feed (no copy), and a spare goes
+    /// back to the assembler, an empty one while there is none.
+    #[test]
+    fn an_owned_packet_moves_into_the_feed_and_a_spare_goes_back() {
+        let (mut sink, shared) = feed_sink();
+        let bytes = vec![7u8; 100];
+        let at = bytes.as_ptr();
+        let back = sink.packet_owned(9, 0, 2, bytes);
+        assert!(back.is_empty(), "no spare yet");
+        lock_feed(&shared).keep_spare([vec![1u8; 30]]);
+        let back = sink.packet_owned(9, 1, 2, vec![8u8; 50]);
+        assert_eq!(back, vec![1u8; 30], "the spare goes back");
+        let mut taken = Vec::new();
+        assert_eq!(
+            take_front(&mut lock_feed(&shared), &mut taken),
+            Some((9, None))
+        );
+        let first = taken[0].2.as_ref().expect("bytes");
+        assert_eq!(
+            (first.as_ptr(), first.len()),
+            (at, 100),
+            "the same buffer, not a copy"
+        );
+        assert_eq!(taken[1].2.as_deref(), Some(&[8u8; 50][..]));
     }
 
     #[test]

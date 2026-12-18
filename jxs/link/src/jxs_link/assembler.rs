@@ -48,6 +48,14 @@ pub trait SliceSink {
     fn packet(&mut self, timecode: u64, index: u8, count: u8, bytes: Option<&[u8]>);
     /// Every packet of the frame was handed on.
     fn frame_done(&mut self, report: &FrameReport);
+    /// vstack#98: [`Self::packet`] for a received packet, with its own buffer (exactly the
+    /// packet's bytes): the sink may keep it and hands back a buffer the assembler fills with the
+    /// slice's next frame (any length; it only grows). The default borrows and hands the same
+    /// buffer back, as before.
+    fn packet_owned(&mut self, timecode: u64, index: u8, count: u8, bytes: Vec<u8>) -> Vec<u8> {
+        self.packet(timecode, index, count, Some(&bytes));
+        bytes
+    }
 }
 
 /// One finished frame.
@@ -498,8 +506,10 @@ impl FrameAssembler {
             s.seg = seg;
             s.need = segment_mask(grid, slice_len);
             s.mask = 0;
-            s.data.clear();
-            s.data.resize(slice_len, 0);
+            // vstack#98: grow only (zero-filling only what the buffer grows by, never the whole
+            // slice each frame): every byte below `slice_len` is written by its datagram before
+            // the slice is complete, and only a complete slice is delivered
+            s.data.resize(s.data.len().max(slice_len), 0);
         } else if s.len != slice_len || s.seg != seg {
             // another length, or the other grid (a slice of up to 1456 bytes always reads as
             // 1472: the same single datagram on both)
@@ -611,14 +621,13 @@ impl FrameAssembler {
             let slot = &mut self.slots[old];
             while slot.next < slot.count {
                 let i = slot.next;
-                let s = &slot.slices[i];
+                let s = &mut slot.slices[i];
                 if s.complete() {
-                    sink.packet(
-                        slot.timecode,
-                        i as u8,
-                        slot.count as u8,
-                        Some(&s.data[..s.len]),
-                    );
+                    // vstack#98: the slice's buffer itself goes on, no copy; the sink hands one
+                    // back for the slice's next frame
+                    let mut bytes = std::mem::take(&mut s.data);
+                    bytes.truncate(s.len);
+                    s.data = sink.packet_owned(slot.timecode, i as u8, slot.count as u8, bytes);
                 } else if slot.finalized {
                     slot.lost += 1;
                     if s.asks > 0 {
@@ -703,6 +712,78 @@ mod tests {
     fn push(a: &mut FrameAssembler, d: &[u8], at: i64, r: &mut Rec) -> PushOutcome {
         let h = PacketHeader::decode(d).unwrap();
         a.push(&h, &d[HEADER_LEN..], at, r)
+    }
+
+    /// vstack#98: a sink that keeps the packets' own buffers and hands back the buffer it is
+    /// given in `back` (garbage of any length).
+    struct Owning {
+        events: Vec<(u64, u8, Vec<u8>)>,
+        back: Vec<Vec<u8>>,
+        done: usize,
+    }
+
+    impl SliceSink for Owning {
+        fn packet(&mut self, _tc: u64, _index: u8, _count: u8, bytes: Option<&[u8]>) {
+            assert!(bytes.is_none(), "a received packet comes owned");
+        }
+        fn frame_done(&mut self, _r: &FrameReport) {
+            self.done += 1;
+        }
+        fn packet_owned(&mut self, tc: u64, index: u8, _count: u8, bytes: Vec<u8>) -> Vec<u8> {
+            self.events.push((tc, index, bytes));
+            self.back.pop().unwrap_or_default()
+        }
+    }
+
+    /// The slice's buffer goes on whole, exactly its bytes; the one handed back is refilled for
+    /// the next frame whatever it held, longer or shorter, and no stale byte leaks into it.
+    #[test]
+    fn a_received_slice_goes_on_in_its_own_buffer_and_a_spare_comes_back() {
+        let mut a = FrameAssembler::new();
+        let mut sink = Owning {
+            events: Vec::new(),
+            // handed back after frame 1's two packets: a longer garbage buffer, a shorter one
+            back: vec![vec![0xEE; 7], vec![0xDD; 9000]],
+            done: 0,
+        };
+        let push_all = |a: &mut FrameAssembler, sink: &mut Owning, tc: u64, sizes: &[usize]| {
+            for d in frame(tc, sizes).iter().flatten() {
+                let h = PacketHeader::decode(d).unwrap();
+                a.push(&h, &d[HEADER_LEN..], 1, sink);
+            }
+        };
+        // frames of other lengths after each other: each slot's buffers are refilled from what
+        // went back (garbage, longer and shorter) with no stale byte; the newest frame stays open
+        let sizes: [&[usize]; 5] = [
+            &[50, 3000],
+            &[40, 2000],
+            &[60, 4000],
+            &[30, 1000],
+            &[30, 1000],
+        ];
+        for (k, sz) in sizes.iter().enumerate() {
+            push_all(&mut a, &mut sink, 1000 * (k as u64 + 1), sz);
+        }
+        let got: Vec<(u64, u8, usize, bool)> = sink
+            .events
+            .iter()
+            .map(|(tc, i, b)| (*tc, *i, b.len(), b.iter().all(|x| *x == i + 1)))
+            .collect();
+        assert_eq!(
+            got[..8],
+            [
+                (1000, 0, 50, true),
+                (1000, 1, 3000, true),
+                (2000, 0, 40, true),
+                (2000, 1, 2000, true),
+                (3000, 0, 60, true),
+                (3000, 1, 4000, true),
+                (4000, 0, 30, true),
+                (4000, 1, 1000, true)
+            ],
+            "each packet exactly its own bytes, refilled buffers included"
+        );
+        assert!(sink.back.is_empty(), "the spares were taken");
     }
 
     #[test]
