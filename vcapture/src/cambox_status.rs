@@ -7,7 +7,7 @@
 //! format, the NDI emit count and the JPEG XS link. No new thread, no state, nothing on the
 //! capture path. Rates of loss stay in `/video.json` (they need a window per reader).
 
-use crate::cambox_video_stats::{CounterSnapshot, NodeMeta};
+use crate::cambox_video_stats::{CounterSnapshot, JxsQuality, NodeMeta};
 use rig_service::Machine;
 use serde_json::{json, Value};
 
@@ -177,43 +177,59 @@ fn judge_jxs(target: &str, s: &CounterSnapshot, found: &mut Vec<(Health, String)
 }
 
 /// vstack#98 (contract v2 §1.6): the JPEG XS link this node sends, as one `links` entry, `None`
-/// without a link. `detail` reads `<bpp> bpp (cap <n>|auto|fixed) · <fps> fps · lost <n>/5 s` from
-/// the newest send window. Bad when it carries no picture (not up after the grace, stopped, a
-/// window of no frame); warn while it starts, when the receiver lost slices in the window, caps
-/// the bpp, or the automatic bpp stepped down. These quality warnings stay on the link: the
-/// node's own health judges only whether the link runs ([`judge`]).
+/// without a link. `to` is the receiving machine's rig name (`CAMERA_BOX_JXS_TARGET_NAME`). `detail` reads `<bpp> bpp (cap <n>|auto|fixed) · <fps> fps · lost <n>/<w> s`
+/// from the newest send window. Bad when it carries no picture (not up after the grace, stopped, a
+/// window of no frame): then the detail names only the last bpp and no quality is claimed. Warn
+/// while it starts, when the receiver reported loss in the window, when the receiver's cap holds
+/// an automatic link at its bpp (a fixed sender ignoring a lower cap is named too), or when the
+/// automatic bpp stepped down. These quality warnings stay on the link: the node's own health
+/// judges only whether the link runs ([`judge`]).
 pub fn jxs_link(meta: &NodeMeta, s: &CounterSnapshot) -> Option<Value> {
     let target = meta.jxs_target.as_ref()?;
-    let to = target
-        .rsplit_once(':')
-        .map_or(target.as_str(), |(host, _)| host);
+    // dcontroller's map matches `to` by name: the receiver's rig name, else the target's host
+    // (which matches nothing there, so the link says its name is missing)
+    let to = meta.jxs_target_name.as_deref().unwrap_or_else(|| {
+        target
+            .rsplit_once(':')
+            .map_or(target.as_str(), |(host, _)| host)
+    });
     let mut found = Vec::new();
     judge_jxs(target, s, &mut found);
-    let mut health = if found.is_empty() {
-        Health::Ok
+    let q = s.jxs_quality;
+    let (health, problems, detail) = if !found.is_empty() {
+        let detail = match q {
+            Some(q) => format!("no picture · last {} bpp", q.bpp),
+            None => "no picture".to_string(),
+        };
+        (
+            Health::Bad,
+            found.into_iter().map(|(_, p)| p).collect(),
+            detail,
+        )
     } else {
-        Health::Bad
+        match q {
+            None => (
+                Health::Warn,
+                vec![format!("the JPEG XS link to {to} is starting")],
+                "no window yet".to_string(),
+            ),
+            Some(q) => {
+                let mut warns = link_warnings(&q);
+                if meta.jxs_target_name.is_none() {
+                    warns.push(
+                        "the receiving machine's name is not set (CAMERA_BOX_JXS_TARGET_NAME)"
+                            .to_string(),
+                    );
+                }
+                let health = if warns.is_empty() {
+                    Health::Ok
+                } else {
+                    Health::Warn
+                };
+                (health, warns, jxs_detail(&q))
+            }
+        }
     };
-    let mut problems: Vec<String> = found.into_iter().map(|(_, p)| p).collect();
-    let mut warns = Vec::new();
-    if s.jxs_window_mono_ms.is_none() && problems.is_empty() {
-        warns.push(format!("the JPEG XS link to {to} is starting"));
-    }
-    if let Some(lost) = s.jxs_window_lost.filter(|l| *l > 0) {
-        warns.push(format!(
-            "the receiver lost {lost} slices in the last window"
-        ));
-    }
-    if let Some(cap) = s.jxs_rx_cap.filter(|c| *c > 0) {
-        warns.push(format!("the receiver caps the link at {cap} bpp"));
-    }
-    if let (Some(why), Some(bpp)) = (s.jxs_stepped_down, s.jxs_bpp) {
-        warns.push(format!("the automatic bpp stepped down to {bpp} ({why})"));
-    }
-    if !warns.is_empty() {
-        health = health.max(Health::Warn);
-        problems.extend(warns);
-    }
     Some(json!({
         "id": "jxs",
         "to": to,
@@ -221,25 +237,57 @@ pub fn jxs_link(meta: &NodeMeta, s: &CounterSnapshot) -> Option<Value> {
         "direction": "up",
         "health": health.name(),
         "problems": problems,
-        "detail": jxs_detail(s),
+        "detail": detail,
     }))
 }
 
-/// The link's one-line quality, from the newest send window.
-fn jxs_detail(s: &CounterSnapshot) -> String {
-    let Some(bpp) = s.jxs_bpp else {
-        return "no window yet".to_string();
-    };
-    let mode = match (s.jxs_rx_cap.filter(|c| *c > 0), s.jxs_auto) {
+/// The receiver's cap holds an automatic link at its bpp (a cap above it limits nothing).
+fn capped(q: &JxsQuality) -> Option<u32> {
+    (q.auto && q.cap > 0 && q.bpp >= q.cap).then_some(q.cap)
+}
+
+/// A running link's quality warnings.
+fn link_warnings(q: &JxsQuality) -> Vec<String> {
+    let mut warns = Vec::new();
+    if let Some(lost) = q.lost.filter(|l| *l > 0) {
+        warns.push(format!(
+            "the receiver lost {lost} slices in the last window"
+        ));
+    }
+    if let Some(cap) = capped(q) {
+        warns.push(format!("the receiver caps the link at {cap} bpp"));
+    } else if !q.auto && q.cap > 0 && q.bpp > q.cap {
+        warns.push(format!(
+            "the receiver asks for at most {} bpp, the fixed sender sends {}",
+            q.cap, q.bpp
+        ));
+    }
+    // a step down to the receiver's cap is the cap, already named
+    if let Some(why) = q.stepped_down.filter(|w| *w != "receiver-cap") {
+        warns.push(format!(
+            "the automatic bpp stepped down to {} ({why})",
+            q.bpp
+        ));
+    }
+    warns
+}
+
+/// A running link's one-line quality.
+fn jxs_detail(q: &JxsQuality) -> String {
+    let mode = match (capped(q), q.auto) {
         (Some(cap), _) => format!("cap {cap}"),
-        (None, Some(true)) => "auto".to_string(),
-        (None, _) => "fixed".to_string(),
+        (None, true) => "auto".to_string(),
+        (None, false) => "fixed".to_string(),
     };
-    let fps = s
-        .jxs_window_fps_milli
+    let fps = q
+        .fps_milli
         .map_or("-".to_string(), |m| format!("{:.1}", m as f64 / 1000.0));
-    let lost = s.jxs_window_lost.map_or("-".to_string(), |l| l.to_string());
-    format!("{bpp} bpp ({mode}) · {fps} fps · lost {lost}/5 s")
+    let lost = q.lost.map_or("-".to_string(), |l| l.to_string());
+    let window_s = (q.window_ms + 500) / 1000;
+    format!(
+        "{} bpp ({mode}) · {fps} fps · lost {lost}/{window_s} s",
+        q.bpp
+    )
 }
 
 /// The machine identity file: `(machine, error)`; a missing file is neither (§7: dcontroller

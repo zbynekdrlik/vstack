@@ -165,7 +165,8 @@ impl BppControl {
         w.reports = std::mem::take(&mut self.reports);
         w.fec_repaired = std::mem::take(&mut self.fec_repaired);
         w.rx_slices_lost = std::mem::take(&mut self.rx_slices_lost);
-        w.rx_bpp_cap = self.rx_bpp_cap;
+        // a window with no report knows no cap: the newest one may be long gone
+        w.rx_bpp_cap = if w.reports > 0 { self.rx_bpp_cap } else { 0 };
         w.bpp = self.session_bpp;
         w.auto = self.ctl.is_some();
         w.bpp_reason = self.ctl.as_ref().and_then(|c| c.last_reason());
@@ -206,6 +207,11 @@ mod tests {
         let mut w = SendWindow::default();
         c.fill(&mut w);
         assert_eq!((w.rx_slices_lost, w.rx_bpp_cap), (0, 0), "the cap lifted");
+        c.poll_report(Some(report(1, 5)), &stats);
+        let mut w = SendWindow::default();
+        c.fill(&mut w);
+        assert_eq!((w.rx_slices_lost, w.rx_bpp_cap), (1, 5));
+        // a window with no report knows neither: no cap carried over from an old report
         c.poll_report(None, &stats);
         let mut w = SendWindow::default();
         c.fill(&mut w);

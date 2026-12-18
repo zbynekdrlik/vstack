@@ -18,6 +18,7 @@ fn meta(jxs: Option<&str>) -> NodeMeta {
         node: "cam2".into(),
         ndi_name: "CAM2 (usb)".into(),
         jxs_target: jxs.map(str::to_string),
+        jxs_target_name: None,
         // 2026-11-20T02:49:10Z
         run_start_unix_ms: 1_795_142_950_000,
         run_id: Some("b0a1:12345".into()),
