@@ -34,6 +34,8 @@ fn window(captured: u64, sent: u64) -> CaptureWindow {
         corrupted_total: 0,
         starvation_repeats: 0,
         blind_shed: 0,
+        ndi_sent: None,
+        ndi_dropped: 0,
     }
 }
 
@@ -47,6 +49,8 @@ fn capture_windows_accumulate_and_the_loss_term_is_never_negative() {
         corrupted_total: 1,
         starvation_repeats: 1,
         blind_shed: 0,
+        ndi_sent: None,
+        ndi_dropped: 0,
     });
     // an over-rate window (captured more than sent) is no loss
     c.note_capture_window(&CaptureWindow {
@@ -56,6 +60,8 @@ fn capture_windows_accumulate_and_the_loss_term_is_never_negative() {
         corrupted_total: 1,
         starvation_repeats: 0,
         blind_shed: 2,
+        ndi_sent: None,
+        ndi_dropped: 0,
     });
     // a window that sent 4 frames the device never delivered
     c.note_capture_window(&CaptureWindow {
@@ -65,6 +71,8 @@ fn capture_windows_accumulate_and_the_loss_term_is_never_negative() {
         corrupted_total: 3,
         starvation_repeats: 4,
         blind_shed: 1,
+        ndi_sent: None,
+        ndi_dropped: 0,
     });
     let s = c.snapshot();
     assert_eq!(s.capture_frames, 906);
@@ -188,6 +196,8 @@ fn the_document_carries_the_draft_fields() {
         corrupted_total: 3,
         starvation_repeats: 4,
         blind_shed: 1,
+        ndi_sent: None,
+        ndi_dropped: 0,
     });
     c.note_jxs_connected(1_795_142_952_000);
     c.note_jxs_window(

@@ -473,9 +473,16 @@ pub fn connector_is_connected(status: &str, enabled: &str, _modes: &str) -> bool
 /// scopes the check to the connector actually scanning out to the fb, so a second
 /// connector's monitor on a multi-connector box cannot defeat the phantom-fb gate.
 pub fn any_connector_connected(drm_class_dir: &str) -> Option<bool> {
+    connected_connectors(drm_class_dir).map(|c| !c.is_empty())
+}
+
+/// vstack#106: the sysfs names (`card1-HDMI-A-1`: two cards can both have an `HDMI-A-1`) of the
+/// connectors that drive the framebuffer with a real monitor, by [`connector_is_connected`]. `Some(vec![])` when connectors
+/// are readable and none is; `None` when no connector status could be read at all.
+pub fn connected_connectors(drm_class_dir: &str) -> Option<Vec<String>> {
     let entries = std::fs::read_dir(drm_class_dir).ok()?;
     let mut saw_any_status = false;
-    let mut connected = false;
+    let mut connected = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         // Connector dirs are like `cardN-HDMI-A-1`; they contain a `status` file.
@@ -485,15 +492,12 @@ pub fn any_connector_connected(drm_class_dir: &str) -> Option<bool> {
             let enabled = std::fs::read_to_string(path.join("enabled")).unwrap_or_default();
             let modes = std::fs::read_to_string(path.join("modes")).unwrap_or_default();
             if connector_is_connected(&status, &enabled, &modes) {
-                connected = true;
+                connected.push(entry.file_name().to_string_lossy().into_owned());
             }
         }
     }
-    if saw_any_status {
-        Some(connected)
-    } else {
-        None
-    }
+    connected.sort();
+    saw_any_status.then_some(connected)
 }
 
 #[cfg(test)]
@@ -664,6 +668,29 @@ mod tests {
         std::fs::create_dir_all(tmp.join("version")).unwrap();
         assert_eq!(any_connector_connected(tmp.to_str().unwrap()), None);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn connected_connectors_names_the_ones_driving_a_monitor() {
+        // vstack#106: the live cam2 layout again, by name
+        let tmp = std::env::temp_dir().join(format!("cb-drm-names-{}", std::process::id()));
+        write_connector(&tmp, "card1-HDMI-A-3", "connected\n", "enabled\n");
+        write_connector(&tmp, "card1-HDMI-A-1", "disconnected\n", "disabled\n");
+        write_connector(&tmp, "card1-HDMI-A-2", "connected\n", "enabled\n");
+        std::fs::create_dir_all(tmp.join("renderD128")).unwrap();
+        assert_eq!(
+            connected_connectors(tmp.to_str().unwrap()),
+            Some(vec![
+                "card1-HDMI-A-2".to_string(),
+                "card1-HDMI-A-3".to_string()
+            ])
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+        let tmp = std::env::temp_dir().join(format!("cb-drm-names0-{}", std::process::id()));
+        write_connector(&tmp, "card0-DP-1", "disconnected\n", "disabled\n");
+        assert_eq!(connected_connectors(tmp.to_str().unwrap()), Some(vec![]));
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(connected_connectors("/no/such/drm/dir/xyz"), None);
     }
 
     #[test]

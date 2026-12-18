@@ -97,6 +97,12 @@ pub struct CaptureWindow {
     pub starvation_repeats: u64,
     /// Blind-pacing sheds in the window (a unique captured frame not emitted).
     pub blind_shed: u64,
+    /// vstack#97: NDI frames the `ndi-send` thread finished in the window; None when the frames
+    /// went out where they were emitted (the cam1 burn thread), so `sent` is what NDI sent.
+    pub ndi_sent: Option<u64>,
+    /// vstack#97: NDI frames a newer frame replaced while they waited for a late send (in `sent`,
+    /// never on the wire; the capture and JPEG XS lost none of them).
+    pub ndi_dropped: u64,
 }
 
 /// Issue 1592: the input side of one finished capture report window.
@@ -242,6 +248,8 @@ const NONE: u64 = u64::MAX;
 /// The running totals, shared between the capture thread (writer) and the HTTP thread (reader).
 #[derive(Debug)]
 pub struct CamboxVideoCounters {
+    /// vstack#106: the cameraman HDMI preview, written by the display thread.
+    display: std::sync::Arc<crate::display_status::DisplayStatus>,
     capture_frames: AtomicU64,
     capture_lost: AtomicU64,
     capture_dropped: AtomicU64,
@@ -249,6 +257,8 @@ pub struct CamboxVideoCounters {
     emit_frames: AtomicU64,
     ndi_duplicated: AtomicU64,
     ndi_skipped: AtomicU64,
+    ndi_dropped_busy: AtomicU64,
+    ndi_sent: AtomicU64,
     jxs_connected_at_ms: AtomicU64,
     jxs_frames: AtomicU64,
     jxs_slices: AtomicU64,
@@ -299,6 +309,7 @@ impl Default for CamboxVideoCounters {
     fn default() -> Self {
         let z = || AtomicU64::new(0);
         Self {
+            display: std::sync::Arc::default(),
             capture_frames: z(),
             capture_lost: z(),
             capture_dropped: z(),
@@ -306,6 +317,8 @@ impl Default for CamboxVideoCounters {
             emit_frames: z(),
             ndi_duplicated: z(),
             ndi_skipped: z(),
+            ndi_dropped_busy: z(),
+            ndi_sent: z(),
             jxs_connected_at_ms: AtomicU64::new(NONE),
             jxs_frames: z(),
             jxs_slices: z(),
@@ -403,6 +416,14 @@ fn word(a: &AtomicU64, words: &[&'static str]) -> Option<&'static str> {
 }
 
 impl CamboxVideoCounters {
+    /// Counters that serve `display`, the state the display thread writes (vstack#106).
+    pub fn with_display(display: std::sync::Arc<crate::display_status::DisplayStatus>) -> Self {
+        Self {
+            display,
+            ..Self::default()
+        }
+    }
+
     /// Fold one finished capture report window in. `capture_lost` adds the window's frame-loss
     /// term `max(0, sent - captured)` (the leg-health definition: an over-rate window is no loss).
     pub fn note_capture_window(&self, w: &CaptureWindow) {
@@ -411,8 +432,13 @@ impl CamboxVideoCounters {
         add(&self.capture_lost, w.sent.saturating_sub(w.captured));
         add(&self.ndi_duplicated, w.starvation_repeats);
         add(&self.ndi_skipped, w.blind_shed);
+        // vstack#97: one counter for what NDI sent, so `frames_sent` never steps back
+        let ndi_sent = w.ndi_sent.unwrap_or(w.sent);
+        add(&self.ndi_sent, ndi_sent);
+        add(&self.ndi_dropped_busy, w.ndi_dropped);
         self.window_captured.store(w.captured, Ordering::Relaxed);
-        self.window_sent.store(w.sent, Ordering::Relaxed);
+        // the status judges the NDI output by what actually went out (vstack#97)
+        self.window_sent.store(ndi_sent, Ordering::Relaxed);
         // the device counters are cumulative already: the newest value
         self.capture_dropped
             .store(w.capture_dropped_total, Ordering::Relaxed);
@@ -533,6 +559,7 @@ impl CamboxVideoCounters {
     /// The current totals.
     pub fn snapshot(&self) -> CounterSnapshot {
         CounterSnapshot {
+            display: self.display.snapshot(std::time::Instant::now()),
             capture_frames: get(&self.capture_frames),
             capture_lost: get(&self.capture_lost),
             capture_dropped: get(&self.capture_dropped),
@@ -540,6 +567,8 @@ impl CamboxVideoCounters {
             emit_frames: get(&self.emit_frames),
             ndi_duplicated: get(&self.ndi_duplicated),
             ndi_skipped: get(&self.ndi_skipped),
+            ndi_dropped_busy: get(&self.ndi_dropped_busy),
+            ndi_sent: get(&self.ndi_sent),
             jxs_connected_at_ms: opt(&self.jxs_connected_at_ms),
             jxs_frames: get(&self.jxs_frames),
             jxs_slices: get(&self.jxs_slices),
@@ -583,8 +612,10 @@ impl CamboxVideoCounters {
 }
 
 /// A plain copy of [`CamboxVideoCounters`] at one read.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CounterSnapshot {
+    /// vstack#106: the cameraman HDMI preview at this read.
+    pub display: crate::display_status::DisplaySnapshot,
     pub capture_frames: u64,
     pub capture_lost: u64,
     pub capture_dropped: u64,
@@ -592,6 +623,10 @@ pub struct CounterSnapshot {
     pub emit_frames: u64,
     pub ndi_duplicated: u64,
     pub ndi_skipped: u64,
+    /// vstack#97: NDI frames not sent because the send had not finished the previous one.
+    pub ndi_dropped_busy: u64,
+    /// vstack#97: NDI frames sent (by the `ndi-send` thread, or where they were emitted).
+    pub ndi_sent: u64,
     pub jxs_connected_at_ms: Option<u64>,
     pub jxs_frames: u64,
     pub jxs_slices: u64,
@@ -779,9 +814,10 @@ pub fn render_json(meta: &NodeMeta, s: &CounterSnapshot, read_at_unix_ms: u64) -
         "kind": "ndi",
         "direction": "out",
         "latency_ms": Value::Null,
-        "frames_sent": s.emit_frames,
+        "frames_sent": s.ndi_sent,
         "frames_duplicated": s.ndi_duplicated,
         "frames_skipped": s.ndi_skipped,
+        "frames_dropped_busy": s.ndi_dropped_busy,
         "counters_since": run_start,
     })];
     if let Some(target) = &meta.jxs_target {
@@ -856,6 +892,8 @@ pub fn render_json(meta: &NodeMeta, s: &CounterSnapshot, read_at_unix_ms: u64) -
         "luma_p99": s.window_luma_p99,
         "black": black,
         "capture_window_at": s.window_at_ms.map(ts),
+        // vstack#106: the cameraman screen, for dcontroller's rig readiness (dcontroller#294)
+        "display": s.display.to_json(),
         "connections": connections,
     })
 }

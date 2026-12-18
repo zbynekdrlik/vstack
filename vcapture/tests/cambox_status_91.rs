@@ -350,6 +350,8 @@ fn the_counters_keep_the_newest_windows_on_their_own_clock() {
         corrupted_total: 0,
         starvation_repeats: 0,
         blind_shed: 0,
+        ndi_sent: None,
+        ndi_dropped: 0,
     });
     c.note_capture_input(&InputWindow {
         fps: 50.0,

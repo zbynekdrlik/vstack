@@ -306,10 +306,14 @@ jobs:
           echo "mutating the diff against $base: $(wc -l < "$RUNNER_TEMP/change.diff") lines"
       # --baseline=skip: the test and cambox-test jobs already proved the unmutated tree green. The config in
       # .cargo/mutants.toml picks the mutants profile, nextest and the excludes.
+      # --timeout 240 (120 until vstack#97): each of the two build dirs' FIRST test phase waits
+      # ~105 s before nextest starts its first test (cold test binaries; 2-3 s on every later
+      # mutant), so 120 s left the first two mutants ~15 s of tests and a caught mutant timed out
+      # (run 50359049580 shard 2: 106 s and 110 s before the first test, then failed at 13.6 s).
       - name: Mutation testing (fails on a missed mutant)
         env:
           NEXTEST_PROFILE: mutants
-        run: cargo mutants --in-diff "$RUNNER_TEMP/change.diff" --shard ${{ matrix.shard }}/8 --sharding round-robin --baseline=skip --timeout 120 --jobs 2 --all-features -- --all-targets
+        run: cargo mutants --in-diff "$RUNNER_TEMP/change.diff" --shard ${{ matrix.shard }}/8 --sharding round-robin --baseline=skip --timeout 240 --jobs 2 --all-features -- --all-targets
       - name: Upload the mutants report
         if: failure()
         uses: actions/upload-artifact@v4

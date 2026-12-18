@@ -23,6 +23,8 @@ fn window(captured: u64, sent: u64, dropped_total: u64) -> CaptureWindow {
         corrupted_total: 0,
         starvation_repeats: 0,
         blind_shed: 0,
+        ndi_sent: None,
+        ndi_dropped: 0,
     }
 }
 
