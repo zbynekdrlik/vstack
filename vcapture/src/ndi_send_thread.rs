@@ -43,6 +43,23 @@ pub fn ndi_send_cores(capture_core: Option<usize>) -> Option<Vec<usize>> {
     capture_core.map(|core| vec![core])
 }
 
+/// The priority of a PREEMPT_RT kernel's threaded IRQ handlers (the kernel's default, 50). On
+/// such a kernel the capture IRQs are on the capture core.
+pub const PREEMPT_RT_IRQ_THREAD_PRIORITY: i32 = 50;
+
+/// SCHED_FIFO priority of the `ndi-send` thread on the capture core.
+pub const NDI_SEND_FIFO_PRIORITY: i32 = 45;
+const _: () = assert!(NDI_SEND_FIFO_PRIORITY < PREEMPT_RT_IRQ_THREAD_PRIORITY);
+// `affinity` is Linux only; the probe tools also build for Windows.
+#[cfg(target_os = "linux")]
+const _: () = assert!(NDI_SEND_FIFO_PRIORITY < crate::affinity::CAPTURE_FIFO_PRIORITY);
+
+/// The `ndi-send` thread's SCHED_FIFO priority on a box with `capture_core` (None: SCHED_OTHER).
+pub fn ndi_send_fifo(capture_core: Option<usize>) -> Option<i32> {
+    let _ = capture_core;
+    None
+}
+
 /// One frame's sends (with its repeats) still running after this long: the NDI SDK is wedged.
 pub const NDI_SEND_WEDGE: Duration = Duration::from_secs(25);
 

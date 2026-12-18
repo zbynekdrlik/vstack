@@ -379,3 +379,21 @@ fn ndi_send_runs_on_the_capture_core_without_fifo() {
 fn on_a_single_core_box_ndi_send_stays_sched_other() {
     assert_eq!(ndi_send_cores(None), None);
 }
+
+/// vstack#97, PP cam6 18.12.2026 on 1.9.14: SCHED_OTHER on the capture core got 44 % of the
+/// ~53 % the NDI encode needs (the capture and the NDI SDK's `ndis:*` threads share the core),
+/// and ~14 % of the NDI frames were dropped (27-66 per 5-s window). SCHED_OTHER on the general
+/// cores still dropped 13-29 a window. Live test 2 (core 3, FIFO 45): 1 frame in 10 min and
+/// 0 lost JPEG XS slices on all cameras. FIFO 45 stays below the capture and below a
+/// PREEMPT_RT kernel's IRQ threads.
+#[test]
+fn ndi_send_takes_fifo_on_the_capture_core() {
+    assert_eq!(ndi_send_fifo(Some(3)), Some(NDI_SEND_FIFO_PRIORITY));
+    assert_eq!(NDI_SEND_FIFO_PRIORITY, 45);
+}
+
+/// Without a capture core the thread shares the JPEG XS cores, where FIFO would preempt them.
+#[test]
+fn without_a_capture_core_ndi_send_takes_no_fifo() {
+    assert_eq!(ndi_send_fifo(None), None);
+}
