@@ -206,4 +206,10 @@ exclude_re = [
   # colour-gate ffmpeg pass. The pure decisions they drive are mutated and tested.
   '^vcapture/src/.*(NdiSender::send_frame_data|NdiSender::set_external_pacing|\bwall_clock_ns\b|\brun_capture_loop\b|\bclock_ns\b|KmsPresenter|fbcon::)',
   '^vcapture/src/.*(\bdecode_for\b|\bextract_partial\b|\brun_merge\b|RecordingPartial::save|RecordingPartial::load|\breport_recording_diag\b|\bbuild_node_colour_fail\b)',
+  # vstack#72 (v1.9.7), device-bound, not equivalent: the capture binary's entry (config, the V4L2
+  # device, NDI and its threads; its pure parts, Args and resolve_display_config, are tested) and
+  # the power button's device discovery (opens /dev/input/event*, none in CI; the loop it starts,
+  # run_power_button_loop, is driven by tests/power_button_1539.rs through pipes).
+  '^vcapture/src/main\.rs:[0-9]+:[0-9]+: replace main -> .*$',
+  '^vcapture/src/power_button\.rs:[0-9]+:[0-9]+: replace run_power_button_monitor with \(\)$',
 ]
