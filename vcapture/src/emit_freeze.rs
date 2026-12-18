@@ -133,6 +133,87 @@ pub fn emit_freeze_message(
     )
 }
 
+/// What tripped the watchdog: how long no good frame has reached NDI, and whether this process
+/// ever emitted one (vstack#104: a stream corrupted from its first buffer).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EmitFreezeTrip {
+    pub seconds_without_good_frame: f64,
+    pub never_emitted: bool,
+}
+
+/// The emit-liveness state the capture loop stamps and the watchdog thread polls (lock-free).
+/// Nanoseconds since the watchdog's epoch; 0 = not set.
+#[derive(Debug, Default)]
+pub struct EmitLiveness {
+    /// The last good frame dispatched to NDI; 0 = none yet.
+    last_emit_ns: std::sync::atomic::AtomicU64,
+    /// vstack#104: the first corrupted buffer before any good emit; 0 = none.
+    armed_ns: std::sync::atomic::AtomicU64,
+}
+
+impl EmitLiveness {
+    /// A good frame was dispatched to NDI.
+    pub fn note_emit(&self, now_ns: u64) {
+        self.last_emit_ns
+            .store(now_ns.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The device delivered a corrupted buffer (V4L2_BUF_FLAG_ERROR) and it was dropped.
+    pub fn note_corrupted(&self, _now_ns: u64) {}
+
+    /// The last good emit, if any (the 5 s `last-emit-age` line).
+    pub fn last_emit_ns(&self) -> Option<u64> {
+        match self.last_emit_ns.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            v => Some(v),
+        }
+    }
+
+    /// The watchdog's poll: `Some` when the output is frozen ([`evaluate_emit_freeze`] against
+    /// the last good emit, or, before any, the first corrupted buffer); `None` while disarmed.
+    pub fn check(
+        &self,
+        now_ns: u64,
+        seconds_since_last_capture_return: f64,
+    ) -> Option<EmitFreezeTrip> {
+        let last = self.last_emit_ns();
+        let armed = self.armed_ns.load(std::sync::atomic::Ordering::Relaxed);
+        let base = last.or((armed != 0).then_some(armed))?;
+        let seconds = now_ns.saturating_sub(base) as f64 / 1_000_000_000.0;
+        (evaluate_emit_freeze(
+            seconds,
+            seconds_since_last_capture_return,
+            EMIT_FREEZE_THRESHOLD_S,
+            CAPTURE_FRESH_BOUND_S,
+        ) == EmitFreezeVerdict::Frozen)
+            .then_some(EmitFreezeTrip {
+                seconds_without_good_frame: seconds,
+                never_emitted: last.is_none(),
+            })
+    }
+}
+
+/// The CRITICAL line for a trip: [`emit_freeze_message`], told apart when this process never
+/// emitted a good frame at all (vstack#104).
+pub fn emit_freeze_trip_message(
+    trip: EmitFreezeTrip,
+    seconds_since_last_capture_return: f64,
+) -> String {
+    let m = emit_freeze_message(
+        trip.seconds_without_good_frame,
+        seconds_since_last_capture_return,
+        EMIT_FREEZE_THRESHOLD_S,
+    );
+    if trip.never_emitted {
+        format!(
+            "{m} vstack#104: this process has emitted NO good frame since it opened the device \
+             (every buffer corrupted from the start, as after a card re-plug); a fresh open heals it."
+        )
+    } else {
+        m
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,5 +401,87 @@ mod tests {
             EMIT_FREEZE_EXIT_CODE,
             crate::painter_wedge::PAINTER_WEDGE_EXIT_CODE
         );
+    }
+
+    // ---- EmitLiveness — vstack#104 --------------------------------------------------------------
+
+    const S: u64 = 1_000_000_000;
+
+    /// vstack#104 (PP cam4 18.12.2026): after a card re-plug the restarted process got only
+    /// corrupted buffers from its first dequeue, never emitted, and the watchdog never armed.
+    #[test]
+    fn a_stream_corrupted_from_its_first_buffer_trips_after_the_threshold() {
+        let l = EmitLiveness::default();
+        for k in 0..470u64 {
+            l.note_corrupted(S + k * S / 30);
+        }
+        assert_eq!(l.check(15 * S, 0.03), None, "not yet 15 s");
+        let trip = l
+            .check(16 * S + S / 2, 0.03)
+            .expect("frozen since the first buffer");
+        assert!(trip.never_emitted);
+        assert!(
+            (trip.seconds_without_good_frame - 15.5).abs() < 1e-9,
+            "{trip:?}"
+        );
+    }
+
+    #[test]
+    fn one_corrupted_buffer_then_good_frames_never_trips_and_later_counts_from_the_last_emit() {
+        let l = EmitLiveness::default();
+        l.note_corrupted(S);
+        for k in 1..=1800u64 {
+            l.note_emit(S + k * S / 60);
+        }
+        assert_eq!(l.check(31 * S, 0.02), None);
+        // frames stop at t=31 s: frozen 15 s after the LAST EMIT, not after the early corruption
+        assert_eq!(l.check(45 * S, 0.02), None);
+        let trip = l.check(46 * S + S / 2, 0.02).expect("frozen");
+        assert!(!trip.never_emitted);
+        assert!(
+            (trip.seconds_without_good_frame - 15.5).abs() < 1e-9,
+            "{trip:?}"
+        );
+    }
+
+    #[test]
+    fn nothing_corrupted_and_nothing_emitted_stays_disarmed() {
+        // a device that delivers nothing is #945's; boot warmup without corruption never fires
+        assert_eq!(EmitLiveness::default().check(1000 * S, 0.01), None);
+    }
+
+    #[test]
+    fn the_arm_is_the_first_corrupted_buffer_and_a_wedge_is_left_to_945() {
+        let l = EmitLiveness::default();
+        l.note_corrupted(S);
+        l.note_corrupted(10 * S);
+        assert!(
+            l.check(16 * S + S / 2, 0.03).is_some(),
+            "armed at the first one"
+        );
+        assert_eq!(
+            l.check(30 * S, 6.0),
+            None,
+            "a stale dequeue is a #945 wedge"
+        );
+    }
+
+    #[test]
+    fn the_trip_message_says_when_no_frame_was_ever_emitted() {
+        let never = EmitFreezeTrip {
+            seconds_without_good_frame: 15.5,
+            never_emitted: true,
+        };
+        let m = emit_freeze_trip_message(never, 0.03);
+        assert!(
+            m.contains("vstack#104") && m.contains("#944") && m.contains("15.5"),
+            "{m}"
+        );
+        let after = EmitFreezeTrip {
+            never_emitted: false,
+            ..never
+        };
+        let m = emit_freeze_trip_message(after, 0.03);
+        assert!(!m.contains("vstack#104") && m.contains("15.5"), "{m}");
     }
 }

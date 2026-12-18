@@ -627,10 +627,10 @@ async fn run_capture_loop(
     // box is #945's + the #747 frozen-camera preflight's domain, not this watchdog's). Polled by
     // the SAME watchdog thread, AFTER the #945 wedge check, so a true dequeue wedge is diagnosed
     // by #945 and only a capture-alive-but-emit-dead freeze trips this. See `emit_freeze`.
-    let emit_heartbeat_ns = Arc::new(AtomicU64::new(0));
+    let emit_liveness = Arc::new(camera_box::emit_freeze::EmitLiveness::default());
     {
         let heartbeat = Arc::clone(&wedge_heartbeat_ns);
-        let emit_heartbeat = Arc::clone(&emit_heartbeat_ns);
+        let emit_liveness_watchdog = Arc::clone(&emit_liveness);
         let running_watchdog = Arc::clone(&running);
         std::thread::Builder::new()
             .name("capture-wedge-watchdog".into())
@@ -673,32 +673,22 @@ async fn run_capture_loop(
                     // discriminates a frozen OUTPUT (dequeue returning, no good frame emitted — e.g.
                     // a corrupted-buffer stream) from a thread wedge (#945's domain). Disarmed until
                     // the first emit (heartbeat == 0).
-                    let last_emit_ns = emit_heartbeat.load(Ordering::Relaxed);
-                    if last_emit_ns != 0 {
-                        let seconds_since_last_emit =
-                            now_ns.saturating_sub(last_emit_ns) as f64 / 1_000_000_000.0;
-                        if camera_box::emit_freeze::evaluate_emit_freeze(
-                            seconds_since_last_emit,
-                            seconds_since_last_progress,
-                            camera_box::emit_freeze::EMIT_FREEZE_THRESHOLD_S,
-                            camera_box::emit_freeze::CAPTURE_FRESH_BOUND_S,
-                        ) == camera_box::emit_freeze::EmitFreezeVerdict::Frozen
-                        {
-                            tracing::error!(
-                                "{}",
-                                camera_box::emit_freeze::emit_freeze_message(
-                                    seconds_since_last_emit,
-                                    seconds_since_last_progress,
-                                    camera_box::emit_freeze::EMIT_FREEZE_THRESHOLD_S,
-                                )
-                            );
-                            // The capture thread is alive but the NDI output is frozen — a graceful
-                            // in-process teardown of the sender is not cleanly reachable from here
-                            // (it may be owned by the burn thread), so exit immediately. systemd's
-                            // Restart=always tears the sender down (source goes gone, not frozen)
-                            // and re-opens the device — the same recovery shape as #945.
-                            std::process::exit(camera_box::emit_freeze::EMIT_FREEZE_EXIT_CODE);
-                        }
+                    if let Some(trip) =
+                        emit_liveness_watchdog.check(now_ns, seconds_since_last_progress)
+                    {
+                        tracing::error!(
+                            "{}",
+                            camera_box::emit_freeze::emit_freeze_trip_message(
+                                trip,
+                                seconds_since_last_progress,
+                            )
+                        );
+                        // The capture thread is alive but the NDI output is frozen — a graceful
+                        // in-process teardown of the sender is not cleanly reachable from here
+                        // (it may be owned by the burn thread), so exit immediately. systemd's
+                        // Restart=always tears the sender down (source goes gone, not frozen)
+                        // and re-opens the device — the same recovery shape as #945.
+                        std::process::exit(camera_box::emit_freeze::EMIT_FREEZE_EXIT_CODE);
                     }
                 }
             })
@@ -709,7 +699,7 @@ async fn run_capture_loop(
     let running_capture = Arc::clone(&running);
     // #944 — the capture loop stamps this on every actual emit; `wedge_watchdog_epoch` (Copy)
     // moves into the closure so both the stamp here and the watchdog poll share one epoch.
-    let emit_heartbeat_capture = Arc::clone(&emit_heartbeat_ns);
+    let emit_liveness_capture = Arc::clone(&emit_liveness);
     let preview_tap_capture = Arc::clone(&preview_tap);
     let capture_handle = tokio::task::spawn_blocking(move || {
         // Apply real-time optimizations BEFORE entering the capture loop
@@ -1545,6 +1535,13 @@ async fn run_capture_loop(
             if out_interval_ns > 0 && capture.corrupted_frames() > corrupted_before {
                 decimation_gate.note_corrupted_frame();
             }
+            // vstack#104 — a corrupted buffer before any good emit arms the #944 emit-freeze
+            // watchdog, so a stream corrupted from its first buffer (a re-plugged card) restarts
+            // and re-opens the device instead of staying black.
+            if capture.corrupted_frames() > corrupted_before {
+                emit_liveness_capture
+                    .note_corrupted(wedge_watchdog_epoch.elapsed().as_nanos() as u64);
+            }
 
             match result {
                 Ok(()) => {
@@ -1566,10 +1563,8 @@ async fn run_capture_loop(
                     // any frozen-output stream — exactly the signal #945's return-based heartbeat
                     // cannot see. Shared #945 watchdog epoch so the poll can subtract it.
                     if frame_dispatched {
-                        emit_heartbeat_capture.store(
-                            wedge_watchdog_epoch.elapsed().as_nanos() as u64,
-                            Ordering::Relaxed,
-                        );
+                        emit_liveness_capture
+                            .note_emit(wedge_watchdog_epoch.elapsed().as_nanos() as u64);
                     }
                     let now_mono_ns = ring_epoch.elapsed().as_nanos() as u64;
                     for bucket in emit_ring.observe(now_mono_ns, emitted_this, 1) {
@@ -1771,10 +1766,7 @@ async fn run_capture_loop(
                         // cadence so a frozen output is visible in journald directly, without
                         // diffing successive `Streaming:` timestamps. Computed from the same u64
                         // heartbeat + shared #945 watchdog epoch the emit-freeze watchdog polls.
-                        let last_emit_hb_ns = emit_heartbeat_capture.load(Ordering::Relaxed);
-                        if last_emit_hb_ns == 0 {
-                            tracing::info!("#944 last-emit-age: n/a (no frame emitted yet)");
-                        } else {
+                        if let Some(last_emit_hb_ns) = emit_liveness_capture.last_emit_ns() {
                             let now_hb_ns = wedge_watchdog_epoch.elapsed().as_nanos() as u64;
                             let last_emit_age_s =
                                 now_hb_ns.saturating_sub(last_emit_hb_ns) as f64 / 1_000_000_000.0;
@@ -1783,6 +1775,8 @@ async fn run_capture_loop(
                                 last_emit_age_s,
                                 camera_box::emit_freeze::EMIT_FREEZE_THRESHOLD_S,
                             );
+                        } else {
+                            tracing::info!("#944 last-emit-age: n/a (no frame emitted yet)");
                         }
 
                         // #752 — ONE aggregated emit-gate-skip WARN per report window (drains +
