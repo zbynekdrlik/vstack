@@ -135,3 +135,19 @@ fn a_display_waiting_for_its_framebuffer_is_connected_only_by_what_it_read() {
     assert!(s.connected(), "a monitor plugged in before /dev/fb0 exists");
     assert_eq!(s.to_json()["state"], "waiting_for_framebuffer");
 }
+
+/// Review of the fix (vstack#106): a box without a DRM driver has no /dev/fb0 and no connector
+/// status files, so the read gives an unknown layout (None). Nothing renders without a
+/// framebuffer, so that is not connected.
+#[test]
+fn an_unknown_layout_without_a_framebuffer_is_not_connected() {
+    let d = DisplayStatus::default();
+    d.note_phase(DisplayPhase::WaitingForFramebuffer);
+    d.note_connectors(None);
+    let s = d.snapshot(Instant::now());
+    assert!(!s.connected(), "no framebuffer, nothing renders");
+    assert_eq!(s.to_json()["connected"], false);
+    assert_eq!(s.to_json()["connectors"], Value::Null);
+    d.note_framebuffer("/dev/fb0", 1920, 1080);
+    assert!(d.snapshot(Instant::now()).connected());
+}
