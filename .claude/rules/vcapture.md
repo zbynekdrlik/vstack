@@ -105,3 +105,15 @@ paths:
   0 faults, 58.6-58.9 of 60 fps); less memory traffic did. Whether this is all of cam2's
   disturbance is open until it is read there (the USB marker sound is the other suspect:
   `--audio-marker=false`).
+- **A re-plugged card can deliver only corrupted buffers until a fresh open (vstack#104, PP cam4
+  18.12.2026):** every buffer carried V4L2_BUF_FLAG_ERROR at 30 Hz instead of 60, and a restart of
+  vcapture healed it. The #944 emit-freeze watchdog (`emit_freeze::EmitLiveness`) is armed by the
+  first good emit or, before any, by the first corrupted buffer, so this restarts after 15 s
+  (exit 81). To read why uvcvideo flags a buffer, use a one-second trace:
+  `echo 0x480 > /sys/module/uvcvideo/parameters/trace; sleep 1; echo 0 > ...`.
+  - "Marking buffer as bad (error bit set)" means the device set the UVC error bit.
+  - Clean "Frame complete (EOF found)" lines mean a payload size other than `dwMaxVideoFrameSize`
+    (`uvc_video_validate_buffer`).
+  - To see the card's own output, stop vcapture for a few seconds and run
+    `v4l2-ctl -d /dev/videoN --set-fmt-video=... --set-parm=60 --stream-mmap=4 --stream-count=6
+    --verbose`. It prints each buffer's `bytesused` and flags.
