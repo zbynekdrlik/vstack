@@ -59,9 +59,6 @@ struct Inner {
     phase: Option<DisplayPhase>,
     framebuffer: Option<Framebuffer>,
     connectors: Option<Vec<String>>,
-    /// The connectors were read at least once (`connectors` None before that is no knowledge,
-    /// after it an unknown sysfs layout).
-    connectors_read: bool,
     source: Option<String>,
     last_presented: Option<Instant>,
     last_error: Option<(String, Instant)>,
@@ -83,8 +80,6 @@ pub struct DisplaySnapshot {
     pub framebuffer: Option<Framebuffer>,
     /// The connected DRM connectors (`card1-HDMI-A-1`); None: the sysfs layout is unknown.
     pub connectors: Option<Vec<String>>,
-    /// The display thread read the connectors at least once.
-    pub connectors_read: bool,
     /// The NDI source shown, `local` for the local camera, None while nothing is shown.
     pub source: Option<String>,
     pub last_frame_age_ms: Option<u64>,
@@ -126,9 +121,7 @@ impl DisplayStatus {
     }
 
     pub fn note_connectors(&self, connectors: Option<Vec<String>>) {
-        let mut i = self.lock();
-        i.connectors = connectors;
-        i.connectors_read = true;
+        self.lock().connectors = connectors;
     }
 
     /// One frame drawn into the framebuffer at `now`.
@@ -149,7 +142,6 @@ impl DisplayStatus {
             phase: i.phase,
             framebuffer: i.framebuffer.clone(),
             connectors: i.connectors.clone(),
-            connectors_read: i.connectors_read,
             source: i.source.clone(),
             last_frame_age_ms: i
                 .last_presented
@@ -167,10 +159,14 @@ impl DisplayStatus {
 
 impl DisplaySnapshot {
     /// A monitor the preview renders to, by the display thread's own gate: a connected connector,
-    /// or an unknown sysfs layout (`connectors` null after a read), where it renders rather than
-    /// go dark. False until the display thread read the connectors.
+    /// or an unknown sysfs layout (`connectors` null) with the framebuffer open, where it renders
+    /// rather than go dark. Without a framebuffer nothing renders: no DRM driver gives an unknown
+    /// layout too, and before the first read `connectors` is null as well.
     pub fn connected(&self) -> bool {
-        self.connectors_read && self.connectors.as_ref().is_none_or(|c| !c.is_empty())
+        match &self.connectors {
+            Some(c) => !c.is_empty(),
+            None => self.framebuffer.is_some(),
+        }
     }
 
     /// A frame was presented within [`DRAWING_WITHIN`].
