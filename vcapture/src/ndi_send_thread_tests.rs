@@ -369,7 +369,7 @@ fn a_send_busy_for_the_limit_is_wedged() {
 /// on the capture core 3. It belongs there, below the capture, which preempts it per frame.
 #[test]
 fn ndi_send_runs_on_the_capture_core_below_the_capture() {
-    let p = ndi_send_placement(Some(3), &[0, 1]);
+    let p = ndi_send_placement(Some(3));
     assert_eq!(
         p,
         NdiSendPlacement {
@@ -382,7 +382,7 @@ fn ndi_send_runs_on_the_capture_core_below_the_capture() {
 /// No capture core: the thread stays where it is, SCHED_OTHER, so it never preempts JPEG XS.
 #[test]
 fn without_a_capture_core_ndi_send_never_preempts_jpeg_xs() {
-    let p = ndi_send_placement(None, &[0, 1, 2, 3]);
+    let p = ndi_send_placement(None);
     assert_eq!(
         p,
         NdiSendPlacement {

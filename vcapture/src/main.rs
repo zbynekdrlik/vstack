@@ -1031,8 +1031,7 @@ async fn run_capture_loop(
                     rx,
                     || {
                         let (general, capture, _) = camera_box::affinity::off_capture_split();
-                        let place =
-                            camera_box::ndi_send_thread::ndi_send_placement(capture, &general);
+                        let place = camera_box::ndi_send_thread::ndi_send_placement(capture);
                         match &place.cores {
                             Some(cores) if camera_box::affinity::pin_current_thread_to(cores) => {
                                 tracing::info!(

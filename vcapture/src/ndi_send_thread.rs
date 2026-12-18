@@ -45,15 +45,12 @@ pub struct NdiSendPlacement {
     pub fifo: Option<i32>,
 }
 
-/// The `ndi-send` thread's placement on a box with `capture_core` and the `general` cores the
-/// auxiliary threads share (vstack#97). The NDI SDK's encode inside the send costs about half a
+/// The `ndi-send` thread's placement on a box with `capture_core` (vstack#97). The NDI SDK's encode inside the send costs about half a
 /// core. On the capture core it runs where 1.9.9's capture thread ran it, below the capture. On
 /// the general cores at FIFO it preempted the JPEG XS encoders and packet thread, and the paced
 /// slices went out late (PP cam6/cam7, 1.9.12). Without a capture core it stays SCHED_OTHER on
-/// its own cores, so it never preempts JPEG XS. `general` is not used: it is in the signature so
-/// a caller passes the whole split.
-pub fn ndi_send_placement(capture_core: Option<usize>, general: &[usize]) -> NdiSendPlacement {
-    let _ = general;
+/// its own cores, so it never preempts JPEG XS.
+pub fn ndi_send_placement(capture_core: Option<usize>) -> NdiSendPlacement {
     match capture_core {
         Some(core) => NdiSendPlacement {
             cores: Some(vec![core]),
