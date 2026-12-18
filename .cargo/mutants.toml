@@ -19,6 +19,9 @@ exclude_globs = [
 # target; at corr == -MAX_SLEW_NS it returns stock - MAX_SLEW_NS, also target. Moving either
 # boundary by one changes no output, so no test can catch them.
 exclude_re = [
+  # vstack#97, equivalent: an elapsed Instant never equals the report period or the window
+  # exactly, so `<` and `<=` behave the same on every run.
+  '^jxs/link/src/jxs_recv/receiver\.rs:[0-9]+:[0-9]+: replace < with <= in RecvCore::(maybe_report|maybe_roll_window)$',
   # vstack#51 vdisplay, device-bound plumbing (not equivalent: CI has no DRM card, ALSA device or
   # NDI source). Each function's decisions live in pure, tested code (pick_connector, pick_mode,
   # draw, draw_frame, draw_frame_rows, present::Drawer, choose_format, format_attempts, cea_timing, Mapping, Queue, buffer_frames, AudioPath, plan, silent, Shared, config::load, sources_from, card_nodes); what is left

@@ -399,6 +399,22 @@ struct RecvThread {
     handle: std::thread::JoinHandle<()>,
 }
 
+/// The receiver thread's wake: an eventfd, closed on exec, never blocking its writer.
+fn wake_fd() -> std::io::Result<std::os::fd::OwnedFd> {
+    const FLAGS: libc::c_int = libc::EFD_CLOEXEC | libc::EFD_NONBLOCK;
+    // SAFETY: plain syscall; its descriptor is owned at once.
+    owned(unsafe { libc::eventfd(0, FLAGS) })
+}
+
+/// A syscall's new descriptor, owned (`fd < 0` = its failure).
+fn owned(fd: libc::c_int) -> std::io::Result<std::os::fd::OwnedFd> {
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a fresh descriptor nothing else owns (the caller's syscall just made it).
+    Ok(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) })
+}
+
 /// Wait up to `timeout` for a datagram (or a socket error) on `sock` or a write to `wake`,
 /// receiving nothing. `Ok(true)` = the socket has something to read.
 fn wait_readable(
@@ -1218,13 +1234,8 @@ impl JxsReceiver {
         if self.thread.is_some() {
             return Ok(());
         }
-        // SAFETY: plain syscall; a valid fd is owned at once below.
-        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: `fd` is a fresh descriptor nothing else owns.
-        let wake = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+        let wake = wake_fd()?;
+        let fd = wake.as_raw_fd();
         let stop = Arc::new(AtomicBool::new(false));
         let (core, feed, halt) = (
             Arc::clone(&self.core),
@@ -1501,13 +1512,26 @@ mod tests {
         assert!(readiness(Some(ebadf), 0).is_err());
     }
 
+    /// The wake fd never leaks into a child and never blocks its writer.
+    #[test]
+    fn the_wake_fd_is_closed_on_exec_and_never_blocks() {
+        let wake = wake_fd().unwrap();
+        let fd = wake.as_raw_fd();
+        let fdflags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        let flflags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert_ne!(fdflags & libc::FD_CLOEXEC, 0, "closed on exec");
+        assert_ne!(flflags & libc::O_NONBLOCK, 0, "never blocks");
+        // a failed syscall is its error; descriptor 0 is a descriptor
+        assert!(owned(-1).is_err());
+        std::mem::forget(owned(0).expect("0 is valid"));
+    }
+
     /// A write to the wake fd ends the wait at once; with nothing to read it says so.
     #[test]
     fn the_wait_ends_on_a_wake_or_a_datagram() {
-        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        assert!(fd >= 0);
-        let wake = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+        // the receiver's own socket: its fd is the one the thread waits on
+        let rx = JxsRecvSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let wake = wake_fd().unwrap();
         let start = Instant::now();
         assert!(
             !wait_readable(rx.as_raw_fd(), wake.as_raw_fd(), Duration::from_millis(20)).unwrap()
@@ -1630,6 +1654,48 @@ mod tests {
         assert_eq!(rx.link_iface().as_deref(), Some("lo"));
     }
 
+    /// Once a report period has passed, the report goes to the sender and counts; a send the
+    /// kernel refuses is a counted, named error; before the period ends nothing goes.
+    #[test]
+    fn a_report_goes_to_the_sender_once_a_period() {
+        let rx = JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let past = || Instant::now() - Duration::from_millis(jxs_link::REPORT_PERIOD_MS + 1);
+        {
+            let mut c = rx.core();
+            c.sender = Some(tx.local_addr().unwrap());
+            c.camera = Some(5);
+            c.cfg.max_bpp = 6;
+            c.last_report = past();
+            c.maybe_report();
+        }
+        let mut b = [0u8; 512];
+        let n = tx.recv(&mut b).expect("the report came");
+        let r = jxs_link::ReceiverReport::decode(&b[..n]).unwrap();
+        assert_eq!((r.camera_id, r.max_bpp), (5, 6), "{r:?}");
+        assert_eq!(
+            (rx.totals().reports_sent, rx.totals().report_errors),
+            (1, 0)
+        );
+        rx.core().maybe_report();
+        assert_eq!(rx.totals().reports_sent, 1, "not before the next period");
+        {
+            let mut c = rx.core();
+            // broadcast without SO_BROADCAST: the kernel refuses the send (EACCES)
+            c.sender = Some("255.255.255.255:9".parse().unwrap());
+            c.last_report = past();
+            c.maybe_report();
+        }
+        assert_eq!(
+            (rx.totals().reports_sent, rx.totals().report_errors),
+            (1, 1)
+        );
+        let mut rx = rx;
+        let err = rx.take_last_error().expect("named");
+        assert!(err.contains("report to 255.255.255.255:9"), "{err}");
+    }
+
     /// The accessors read the receiver thread's core.
     #[test]
     fn the_accessors_read_the_core() {
@@ -1650,6 +1716,8 @@ mod tests {
                 on(ts)
             )
         );
+        rx.set_max_bpp(6);
+        assert_eq!(rx.config().max_bpp, 6);
         rx.set_late_ms(250.0);
         assert_eq!(rx.config().late_ms, 250.0);
         assert_eq!(rx.core().late_bound_ms(), 250.0);
