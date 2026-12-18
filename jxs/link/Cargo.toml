@@ -31,3 +31,9 @@ tempfile = "3.9"
 [[example]]
 name = "jxs_resend_bench"
 required-features = ["jxs"]
+
+# vstack#98: the receive side's CPU per frame (`cargo run --release -p camera-box-jxs --features
+# jxs --example recv_cost [cameras] [seconds]`), to measure the receive-copy rework.
+[[example]]
+name = "recv_cost"
+required-features = ["jxs"]
