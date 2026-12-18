@@ -33,7 +33,10 @@ pub const IDLE_TICK: Duration = Duration::from_millis(500);
 /// SCHED_FIFO priority of the `ndi-send` thread: above the JPEG XS encoders, whose load would
 /// otherwise starve it, and below the capture thread, which it must never preempt.
 pub const NDI_SEND_FIFO_PRIORITY: i32 = 60;
+// `affinity` is Linux only; the probe tools also build for Windows.
+#[cfg(target_os = "linux")]
 const _: () = assert!(NDI_SEND_FIFO_PRIORITY > crate::affinity::JXS_ENCODER_FIFO_PRIORITY);
+#[cfg(target_os = "linux")]
 const _: () = assert!(NDI_SEND_FIFO_PRIORITY < crate::affinity::CAPTURE_FIFO_PRIORITY);
 
 /// One frame's sends (with its repeats) still running after this long: the NDI SDK is wedged.
