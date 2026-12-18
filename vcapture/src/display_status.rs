@@ -59,6 +59,9 @@ struct Inner {
     phase: Option<DisplayPhase>,
     framebuffer: Option<Framebuffer>,
     connectors: Option<Vec<String>>,
+    /// The connectors were read at least once (`connectors` None before that is no knowledge,
+    /// after it an unknown sysfs layout).
+    connectors_read: bool,
     source: Option<String>,
     last_presented: Option<Instant>,
     last_error: Option<(String, Instant)>,
@@ -80,6 +83,8 @@ pub struct DisplaySnapshot {
     pub framebuffer: Option<Framebuffer>,
     /// The connected DRM connectors (`card1-HDMI-A-1`); None: the sysfs layout is unknown.
     pub connectors: Option<Vec<String>>,
+    /// The display thread read the connectors at least once.
+    pub connectors_read: bool,
     /// The NDI source shown, `local` for the local camera, None while nothing is shown.
     pub source: Option<String>,
     pub last_frame_age_ms: Option<u64>,
@@ -121,7 +126,9 @@ impl DisplayStatus {
     }
 
     pub fn note_connectors(&self, connectors: Option<Vec<String>>) {
-        self.lock().connectors = connectors;
+        let mut i = self.lock();
+        i.connectors = connectors;
+        i.connectors_read = true;
     }
 
     /// One frame drawn into the framebuffer at `now`.
@@ -142,6 +149,7 @@ impl DisplayStatus {
             phase: i.phase,
             framebuffer: i.framebuffer.clone(),
             connectors: i.connectors.clone(),
+            connectors_read: i.connectors_read,
             source: i.source.clone(),
             last_frame_age_ms: i
                 .last_presented
@@ -159,10 +167,10 @@ impl DisplayStatus {
 
 impl DisplaySnapshot {
     /// A monitor the preview renders to, by the display thread's own gate: a connected connector,
-    /// or an unknown sysfs layout (`connectors` null), where it renders rather than go dark. False
-    /// while the display thread never started.
+    /// or an unknown sysfs layout (`connectors` null after a read), where it renders rather than
+    /// go dark. False until the display thread read the connectors.
     pub fn connected(&self) -> bool {
-        self.phase.is_some() && self.connectors.as_ref().is_none_or(|c| !c.is_empty())
+        self.connectors_read && self.connectors.as_ref().is_none_or(|c| !c.is_empty())
     }
 
     /// A frame was presented within [`DRAWING_WITHIN`].
