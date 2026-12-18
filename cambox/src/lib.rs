@@ -3,12 +3,12 @@
 //! This module exports the public APIs for testing and benchmarking.
 
 // #193: the camera APPLIANCE modules are Linux-only — they bind v4l (capture/config/ndi),
-// the /dev/fb0 framebuffer + libc ioctl (display/ndi_display), and ALSA/cpal/evdev
-// (intercom). The cameras are x86_64 Ubuntu, so these only ever build on Linux. Gating
+// the /dev/fb0 framebuffer + libc ioctl (display/ndi_display), and evdev (the power
+// button). The cameras are x86_64 Ubuntu, so these only ever build on Linux. Gating
 // them on cfg(target_os="linux") lets the PROBE tooling (recording-verdict, src/bin) build
 // for Windows, so the #193 recording decode runs ON stream.lan where the video lives — never
 // downloaded to dev1. grab_record calls crate::capture::yuyv_to_gray8, so it is gated in
-// lock-step. vban (pure UDP) and the probe tree (which the verdict needs) stay cross-platform.
+// lock-step. The probe tree (which the verdict needs) stays cross-platform.
 #[cfg(target_os = "linux")]
 pub use rig_core::affinity;
 // Issue 1487: the V4L2 capture device lives in vstack's av-capture (Linux only, like v4l).
@@ -21,8 +21,10 @@ pub mod config;
 pub mod display;
 #[cfg(target_os = "linux")]
 pub mod grab_record;
+// Issue 1501: the power button (its double press flips the cameraman preview). The microphone
+// and the VBAN intercom left this crate with camera-box issue 1566 (intercom-cambox.service).
 #[cfg(target_os = "linux")]
-pub mod intercom;
+pub mod power_button;
 pub use rig_core::irq_offload;
 // Issue 1487: the NDI sender/receiver lives in vstack's av-ndi (Linux only there).
 #[cfg(target_os = "linux")]
@@ -47,23 +49,6 @@ pub use rig_core::genlock_stamp;
 pub mod dupe_decimation;
 #[cfg(target_os = "linux")]
 pub mod ndi_display;
-pub mod vban;
-
-// #1345 M1b — the pure appliance-side intercom-target env override (`resolve_intercom_target`).
-// The dev cambox root fs is read-only, so `config.toml` can't be edited to repoint the VBAN
-// intercom at the Linux strih-snv hub; a `CAMERA_BOX_INTERCOM_TARGET` env override (carried by a
-// /run systemd drop-in) is the only seam. No I/O — the caller passes the raw env value in — so it
-// unit-tests Tier-0; cross-platform (un-gated) like `vban`.
-pub mod intercom_target;
-
-// Issue 1539 — the pure intercom playback stall detector (consumption per check window from
-// written frames + `snd_pcm_delay`, the headset card's re-enumeration). No I/O, so it unit-tests
-// on default features; `intercom` feeds it and re-opens the playback PCM on its verdict.
-pub mod playback_stall;
-
-// Issue 1539 — the pure watch that reports once when the intercom's VBAN packets stop and once when
-// they return. No I/O, so it unit-tests on default features; `intercom` feeds it per status window.
-pub mod receive_watch;
 
 // #464 — the pure Auto-fallback PRESENTER decision (`resolve_presenter_kind`), extracted out of
 // `probe::presenter::open_presenter`'s hardware I/O. No probe deps, so it unit-tests Tier-0;

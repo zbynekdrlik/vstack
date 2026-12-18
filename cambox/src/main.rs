@@ -8,10 +8,6 @@ use tracing_subscriber::EnvFilter;
 
 use camera_box::capture::VideoCapture;
 use camera_box::config::{Config, DisplayConfig};
-use camera_box::intercom;
-use camera_box::intercom_target::{
-    intercom_switched_off, resolve_intercom_target, INTERCOM_SWITCH_ENV, INTERCOM_TARGET_ENV,
-};
 use camera_box::ndi::NdiSender;
 use camera_box::ndi_display::{self, NdiDisplayConfig};
 #[cfg(feature = "probe")]
@@ -244,14 +240,6 @@ struct Args {
     #[arg(long)]
     debug: bool,
 
-    /// Enable VBAN intercom (stream name, e.g., "cam1")
-    #[arg(long = "intercom")]
-    intercom_stream: Option<String>,
-
-    /// VBAN intercom target host (default: strih.lan)
-    #[arg(long, default_value = "strih.lan")]
-    intercom_target: String,
-
     /// #105 node 2 — cam1 GRAB-RECORD (TEST mode, OFF by default). Stream the gray8
     /// luma of each EMITTED frame to `tcp://HOST:PORT` (dev1, which encodes ffv1) so
     /// the recording-based 4-node verdict can decode cam1's grab WITHOUT an NDI tap.
@@ -330,72 +318,12 @@ async fn main() -> Result<()> {
         no_display_opt_out,
     );
 
-    // Determine intercom config (CLI overrides config)
-    let intercom_config = if let Some(ref stream) = args.intercom_stream {
-        Some(intercom::IntercomConfig {
-            stream_name: stream.clone(),
-            target_host: args.intercom_target.clone(),
-            sample_rate: 48000,
-            channels: 2,
-            sidetone_gain: 100.0,
-            mic_gain: 12.0,       // +22dB boost for outbound mic
-            headphone_gain: 15.0, // Headphone volume from network
-            limiter_enabled: true,
-            limiter_threshold: 0.5, // -6dB ceiling
-        })
-    } else {
-        config.intercom.as_ref().map(|ic| intercom::IntercomConfig {
-            stream_name: ic.stream.clone(),
-            target_host: ic.target.clone(),
-            sample_rate: ic.sample_rate,
-            channels: ic.channels,
-            sidetone_gain: ic.sidetone_gain,
-            mic_gain: ic.mic_gain,
-            headphone_gain: ic.headphone_gain,
-            limiter_enabled: ic.limiter_enabled,
-            limiter_threshold: ic.limiter_threshold,
-        })
-    };
-
-    // #1345 M1b — env override for the intercom target host (precedence: env > CLI flag >
-    // config.toml). The dev cambox root fs is READ-ONLY, so config.toml can't be edited to repoint
-    // the VBAN intercom at the new Linux strih-snv hub; a `/run` systemd drop-in carrying
-    // CAMERA_BOX_INTERCOM_TARGET (scripts/lib/intercom-target-dropin.sh) is the only appliance-side
-    // seam. Applied AFTER the CLI-vs-config resolution above so the env wins. cam2-7 stay on the
-    // Windows strih until M4.
-    let intercom_config = intercom_config.map(|mut ic| {
-        let (target_host, note) = resolve_intercom_target(
-            std::env::var(INTERCOM_TARGET_ENV).ok().as_deref(),
-            &ic.target_host,
-        );
-        if let Some(note) = note {
-            tracing::info!("{}", note);
-        }
-        ic.target_host = target_host;
-        ic
-    });
-    // Issue 1482: the SNV rig's direct mode gives cam2's USB jack to the QPSK marker; rig-mode TEST
-    // sets CAMERA_BOX_INTERCOM=off in its /run drop-in, EVENT removes it.
-    let intercom_config = if intercom_switched_off(
-        std::env::var(INTERCOM_SWITCH_ENV).ok().as_deref(),
-    ) {
-        if intercom_config.is_some() {
-            tracing::info!(
-                "intercom OFF: {INTERCOM_SWITCH_ENV}=off (the rig's direct mode gives the USB jack to the QPSK marker, issue 1482)"
-            );
-        }
-        None
-    } else {
-        intercom_config
-    };
-
-    // Run the capture loop with optional display and intercom
+    // Run the capture loop with optional display
     run_capture_loop(
         &device_path,
         &config.ndi_name,
         &config.hostname,
         display_config,
-        intercom_config,
         args.record_grab.clone(),
         args.record_grab_ts.clone(),
     )
@@ -409,26 +337,19 @@ async fn run_capture_loop(
     // per-model capture-rate tolerance (see `capture_rate_health::grabber_model_for_hostname`).
     hostname: &str,
     display_config: Option<NdiDisplayConfig>,
-    intercom_config: Option<intercom::IntercomConfig>,
     record_grab: Option<String>,
     record_grab_ts: String,
 ) -> Result<()> {
     // Shared flag for graceful shutdown
     let running = Arc::new(AtomicBool::new(true));
 
-    // Issue 1501: the power button. Single press = the microphone (shared with the intercom
-    // thread, starts MUTED), double press = the cameraman preview's source (strih NDI feed after
-    // every start, the local camera on a double press). Its own thread on every box.
-    let muted = Arc::new(AtomicBool::new(true));
+    // Issue 1501: the power button. A double press flips the cameraman preview's source (strih
+    // NDI feed after every start, the local camera on a double press). Its own thread on every box.
     let preview_switch = camera_box::preview_tap::PreviewSwitch::new();
     let preview_tap = camera_box::preview_tap::PreviewTap::new(Arc::clone(&preview_switch));
     {
-        let (m, p, r) = (
-            Arc::clone(&muted),
-            Arc::clone(&preview_switch),
-            Arc::clone(&running),
-        );
-        std::thread::spawn(move || intercom::run_power_button_monitor(m, p, r));
+        let (p, r) = (Arc::clone(&preview_switch), Arc::clone(&running));
+        std::thread::spawn(move || camera_box::power_button::run_power_button_monitor(p, r));
     }
 
     // Start display thread if configured (LOW PRIORITY - different core)
@@ -443,24 +364,6 @@ async fn run_capture_loop(
 
             if let Err(e) = ndi_display::run_display_loop(config, running_clone, tap) {
                 tracing::error!("NDI display error: {}", e);
-            }
-        }))
-    } else {
-        None
-    };
-
-    // Start intercom thread if configured
-    let intercom_handle = if let Some(config) = intercom_config {
-        let running_clone = Arc::clone(&running);
-        tracing::info!(
-            "Starting VBAN intercom: stream={}, target={}",
-            config.stream_name,
-            config.target_host
-        );
-
-        Some(std::thread::spawn(move || {
-            if let Err(e) = intercom::run_intercom(config, running_clone, muted) {
-                tracing::error!("Intercom error: {}", e);
             }
         }))
     } else {
@@ -2347,11 +2250,6 @@ async fn run_capture_loop(
         let _ = handle.join();
     }
 
-    // Wait for intercom thread if running
-    if let Some(handle) = intercom_handle {
-        let _ = handle.join();
-    }
-
     tracing::info!("camera-box stopped");
 
     Ok(())
@@ -2385,8 +2283,6 @@ mod tests {
         assert!(args.display_source.is_none());
         assert_eq!(args.fb_device, "/dev/fb0");
         assert!(!args.debug);
-        assert!(args.intercom_stream.is_none());
-        assert_eq!(args.intercom_target, "strih.lan");
         // #289 — the IRQ-affinity ExecStartPre helper flag is OFF by default
         // (a normal `camera-box` run never touches /proc/irq).
         assert!(!args.setup_irq_affinity);
@@ -2412,20 +2308,6 @@ mod tests {
             args.display_source,
             Some("STRIH-SNV (interkom)".to_string())
         );
-    }
-
-    #[test]
-    fn test_args_parse_with_intercom() {
-        let args = Args::try_parse_from([
-            "camera-box",
-            "--intercom",
-            "cam1",
-            "--intercom-target",
-            "192.168.1.100",
-        ])
-        .unwrap();
-        assert_eq!(args.intercom_stream, Some("cam1".to_string()));
-        assert_eq!(args.intercom_target, "192.168.1.100");
     }
 
     #[test]
@@ -2481,10 +2363,6 @@ mod tests {
             "--fb-device",
             "/dev/fb1",
             "--debug",
-            "--intercom",
-            "cam2",
-            "--intercom-target",
-            "host.lan",
         ])
         .unwrap();
 
@@ -2493,8 +2371,12 @@ mod tests {
         assert_eq!(args.display_source, Some("NDI Source".to_string()));
         assert_eq!(args.fb_device, "/dev/fb1");
         assert!(args.debug);
-        assert_eq!(args.intercom_stream, Some("cam2".to_string()));
-        assert_eq!(args.intercom_target, "host.lan");
+    }
+
+    /// camera-box issue 1566: the in-program intercom left the crate; its flags are gone.
+    #[test]
+    fn the_intercom_flags_are_gone() {
+        assert!(Args::try_parse_from(["camera-box", "--intercom", "cam2"]).is_err());
     }
 
     // --- #528: resolve_display_config — the HDMI cameraman preview is UNCONDITIONAL ------------
