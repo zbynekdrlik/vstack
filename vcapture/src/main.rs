@@ -1053,8 +1053,10 @@ async fn run_capture_loop(
                                 false
                             }
                         };
-                        let fifo = camera_box::ndi_send_thread::ndi_send_fifo(capture)
-                            .filter(|_| pinned);
+                        let fifo = camera_box::ndi_send_thread::ndi_send_fifo(
+                            pinned,
+                            camera_box::affinity::read_kernel_is_preempt_rt(),
+                        );
                         if let Some(prio) = fifo {
                             if camera_box::affinity::set_current_thread_fifo_reset_on_fork(prio) {
                                 tracing::info!(

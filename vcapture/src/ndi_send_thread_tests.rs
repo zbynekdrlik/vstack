@@ -386,12 +386,23 @@ fn on_a_single_core_box_ndi_send_stays_where_it_is() {
 /// PREEMPT_RT kernel's IRQ threads.
 #[test]
 fn ndi_send_takes_fifo_on_the_capture_core() {
-    assert_eq!(ndi_send_fifo(Some(3)), Some(NDI_SEND_FIFO_PRIORITY));
+    assert_eq!(ndi_send_fifo(true, false), Some(NDI_SEND_FIFO_PRIORITY));
     assert_eq!(NDI_SEND_FIFO_PRIORITY, 45);
 }
 
-/// Without a capture core the thread shares the JPEG XS cores, where FIFO would preempt them.
+/// Not pinned to the capture core (none, or the pin failed), it shares the JPEG XS cores, where
+/// FIFO would preempt them.
 #[test]
-fn without_a_capture_core_ndi_send_takes_no_fifo() {
-    assert_eq!(ndi_send_fifo(None), None);
+fn off_the_capture_core_ndi_send_takes_no_fifo() {
+    assert_eq!(ndi_send_fifo(false, false), None);
+    assert_eq!(ndi_send_fifo(false, true), None);
+}
+
+/// Review of 506e5d7e: on a PREEMPT_RT kernel the capture core's deferred work runs in threads
+/// below 45 (`ktimers/N` and `rcuc/N` at FIFO 1, `ksoftirqd/N`), including the qdisc watchdog
+/// the paced egress needs; a ~9-44 ms FIFO 45 encode would hold them off. No RT box was
+/// measured, so there it stays SCHED_OTHER.
+#[test]
+fn on_a_preempt_rt_kernel_ndi_send_takes_no_fifo() {
+    assert_eq!(ndi_send_fifo(true, true), None);
 }

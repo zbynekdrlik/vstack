@@ -53,15 +53,16 @@ const _: () = assert!(NDI_SEND_FIFO_PRIORITY < PREEMPT_RT_IRQ_THREAD_PRIORITY);
 #[cfg(target_os = "linux")]
 const _: () = assert!(NDI_SEND_FIFO_PRIORITY < crate::affinity::CAPTURE_FIFO_PRIORITY);
 
-/// The `ndi-send` thread's SCHED_FIFO priority on a box with `capture_core` (None: SCHED_OTHER).
+/// The `ndi-send` thread's SCHED_FIFO priority (None: SCHED_OTHER), once the setup knows whether
+/// the thread is `pinned_to_capture_core` and the kernel is `preempt_rt`.
 ///
 /// On the capture core it takes [`NDI_SEND_FIFO_PRIORITY`]. At SCHED_OTHER it shared the core
 /// with the NDI SDK's own `ndis:*` threads and got 44 % of the ~53 % it needs: 14 % of the NDI
-/// frames were dropped (PP cam6, 1.9.14). The capture still preempts it, and a PREEMPT_RT
-/// kernel's capture IRQ threads too. Without a capture core it shares the JPEG XS cores, where
-/// FIFO would preempt them: SCHED_OTHER. The caller raises it only once the pin succeeded.
-pub fn ndi_send_fifo(capture_core: Option<usize>) -> Option<i32> {
-    capture_core.map(|_| NDI_SEND_FIFO_PRIORITY)
+/// frames were dropped (PP cam6, 1.9.14). The capture still preempts it. Not pinned there (no
+/// capture core, or the pin failed), it shares the JPEG XS cores, where FIFO would preempt them.
+pub fn ndi_send_fifo(pinned_to_capture_core: bool, preempt_rt: bool) -> Option<i32> {
+    let _ = preempt_rt;
+    pinned_to_capture_core.then_some(NDI_SEND_FIFO_PRIORITY)
 }
 
 /// One frame's sends (with its repeats) still running after this long: the NDI SDK is wedged.
