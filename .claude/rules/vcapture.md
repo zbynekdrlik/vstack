@@ -62,6 +62,13 @@ paths:
   nothing to NDI only warns (the first window's clock starts before the device streams). `switchable: false` (camera-box's systemd unit owns
   on/off). The machine file is read per request; its parsing is the shared `rig-service` crate
   (vdisplay re-exports it as `vdisplay_config::rig`). Loss rates stay in `/video.json`.
+- **The JPEG XS link in the status (vstack#98, contract v2 §1.6):** `/api/status` carries `links`,
+  one `{id: "jxs", to: <target host>, kind: "jpeg-xs", direction: "up", health, problems, detail}`
+  per sender. `detail` = `<bpp> bpp (cap <n>|auto|fixed) · <fps> fps · lost <n>/5 s` from the newest
+  send window (`rx_slices_lost` / `rx_bpp_cap` come from the receiver's reports through
+  `jxs_send::control`). Bad = no picture on the link (`judge_jxs`'s problems); warn = starting,
+  reported loss, a receiver cap, or a step down. These warnings stay on the link, never on the
+  node's health: a camera capped at 4 bpp is still a healthy camera. The status `app` is `vcapture`.
 - **`capture_lost` is not a picture loss (vstack#93, camera-box#1387):** it is the emit grid's
   repeats (`sent - captured` per window), so a source whose clock is slower than the grid raises it
   evenly with nothing lost. cam7's 28 an hour were first read as such a clock (119 ppm slow); its

@@ -15,6 +15,7 @@ fn meta() -> NodeMeta {
         node: "cam5".into(),
         ndi_name: "CAM5 (usb)".into(),
         jxs_target: Some("10.77.9.202:7000".into()),
+        jxs_target_name: None,
         run_start_unix_ms: 1_795_142_950_000,
         run_id: None,
         version: "1.8.26".into(),

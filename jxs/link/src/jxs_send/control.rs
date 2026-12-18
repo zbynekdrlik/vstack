@@ -27,6 +27,10 @@ pub(super) struct BppControl {
     reports: u64,
     /// Datagrams the receiver's reports say its FEC rebuilt, since the last status line.
     fec_repaired: u64,
+    /// vstack#98: the slices the receiver's reports say it lost since the last status line, and
+    /// its newest bpp cap (0 = none).
+    rx_slices_lost: u64,
+    rx_bpp_cap: u32,
     /// The automatic pace (issue 1387): fed the receiver's link from every report.
     pub(super) pace: PaceControl,
 }
@@ -58,6 +62,8 @@ impl BppControl {
             last_report_at: None,
             reports: 0,
             fec_repaired: 0,
+            rx_slices_lost: 0,
+            rx_bpp_cap: 0,
             pace: PaceControl::new(opts.pace_mbps, own_iface),
         }
     }
@@ -116,6 +122,8 @@ impl BppControl {
             self.last_report_at = Some(now);
             self.reports += 1;
             self.fec_repaired += r.fec_repaired as u64;
+            self.rx_slices_lost += r.lost_slices as u64;
+            self.rx_bpp_cap = r.max_bpp;
             let now_s = now.duration_since(self.origin).as_secs_f64();
             self.pace.on_report(&r, now_s);
             if let Some(c) = self.ctl.as_mut() {
@@ -156,10 +164,57 @@ impl BppControl {
     pub(super) fn fill(&mut self, w: &mut SendWindow) {
         w.reports = std::mem::take(&mut self.reports);
         w.fec_repaired = std::mem::take(&mut self.fec_repaired);
+        w.rx_slices_lost = std::mem::take(&mut self.rx_slices_lost);
+        // a window with no report knows no cap: the newest one may be long gone
+        w.rx_bpp_cap = if w.reports > 0 { self.rx_bpp_cap } else { 0 };
         w.bpp = self.session_bpp;
         w.auto = self.ctl.is_some();
         w.bpp_reason = self.ctl.as_ref().and_then(|c| c.last_reason());
         w.report_age_s = self.last_report_at.map(|t| t.elapsed().as_secs_f64());
         self.pace.fill(w);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jxs_send::BppMode;
+
+    fn report(lost_slices: u32, max_bpp: u32) -> jxs_link::ReceiverReport {
+        jxs_link::ReceiverReport {
+            lost_slices,
+            max_bpp,
+            ..Default::default()
+        }
+    }
+
+    /// vstack#98: a window carries the loss its receiver reports and the receiver's newest cap;
+    /// the loss restarts with each window, the cap stays until a report changes it.
+    #[test]
+    fn a_window_carries_the_reported_loss_and_the_receivers_cap() {
+        let mut c = BppControl::new(
+            SenderOptions::new(BppMode::Fixed(6), None),
+            Arc::new(AtomicU32::new(6)),
+            None,
+        );
+        let stats = Stats::default();
+        c.poll_report(Some(report(2, 4)), &stats);
+        c.poll_report(Some(report(5, 4)), &stats);
+        let mut w = SendWindow::default();
+        c.fill(&mut w);
+        assert_eq!((w.rx_slices_lost, w.rx_bpp_cap, w.reports), (7, 4, 2));
+        c.poll_report(Some(report(0, 0)), &stats);
+        let mut w = SendWindow::default();
+        c.fill(&mut w);
+        assert_eq!((w.rx_slices_lost, w.rx_bpp_cap), (0, 0), "the cap lifted");
+        c.poll_report(Some(report(1, 5)), &stats);
+        let mut w = SendWindow::default();
+        c.fill(&mut w);
+        assert_eq!((w.rx_slices_lost, w.rx_bpp_cap), (1, 5));
+        // a window with no report knows neither: no cap carried over from an old report
+        c.poll_report(None, &stats);
+        let mut w = SendWindow::default();
+        c.fill(&mut w);
+        assert_eq!((w.rx_slices_lost, w.rx_bpp_cap, w.reports), (0, 0, 0));
     }
 }

@@ -17,6 +17,7 @@ fn meta(jxs: Option<&str>) -> NodeMeta {
         node: "cam2".into(),
         ndi_name: "CAM2 (usb)".into(),
         jxs_target: jxs.map(str::to_string),
+        jxs_target_name: None,
         run_start_unix_ms: START,
         run_id: Some("b0a1:12345".into()),
         version: "1.9.4+g0123456789".into(),
@@ -139,7 +140,7 @@ fn the_status_carries_the_contract_fields() {
     let machine =
         rig_service::machine_from_json(r#"{"name": "cam2", "addresses": ["10.77.9.62"]}"#).unwrap();
     let v = render_status(&meta(None), &running(NOW), (Some(machine), None));
-    assert_eq!(v["app"], "camera-box");
+    assert_eq!(v["app"], "vcapture");
     assert_eq!(v["version"], "1.9.4+g0123456789");
     assert_eq!(v["run_id"], "b0a1:12345");
     assert_eq!(v["health"], "ok");
@@ -193,7 +194,7 @@ fn the_server_answers_the_status_beside_the_counters() {
     let v: Value = serde_json::from_str(&status).unwrap();
     assert_eq!(
         (v["app"].as_str(), v["health"].as_str()),
-        (Some("camera-box"), Some("ok"))
+        (Some("vcapture"), Some("ok"))
     );
     let video = render_route("/video.json", &meta(None), &s, START + NOW, f).expect("video");
     assert_eq!(
@@ -277,7 +278,7 @@ fn start_from_env_is_off_at_port_zero_and_serves_the_status_otherwise() {
     let mut out = String::new();
     c.read_to_string(&mut out).unwrap();
     assert!(
-        out.starts_with("HTTP/1.1 200") && out.contains("\"app\":\"camera-box\""),
+        out.starts_with("HTTP/1.1 200") && out.contains("\"app\":\"vcapture\""),
         "{out}"
     );
 }
@@ -412,4 +413,269 @@ fn a_slow_start_or_ndi_warming_up_only_warns_inside_the_grace() {
     let mut s = read_at(STATUS_GRACE_MS, STATUS_GRACE_MS + 1);
     s.window_fps_milli = Some(20_000);
     assert_eq!(judge(&meta(None), &s).0, Health::Bad);
+}
+
+// vstack#98: the JPEG XS link this node sends, as the contract's `links` entry (v2 §1.6).
+
+use camera_box::cambox_video_stats::JxsQuality;
+
+/// A clean 5-s window: 6 bpp automatic, 30 fps, reports read, nothing lost, no cap.
+fn clean() -> JxsQuality {
+    JxsQuality {
+        bpp: 6,
+        fps_milli: Some(30_000),
+        lost: Some(0),
+        auto: true,
+        cap: 0,
+        stepped_down: None,
+        window_ms: 5_000,
+    }
+}
+
+/// A link up since the start whose newest window, `q`, ended at `NOW - 2000`.
+fn linked_with(q: JxsQuality) -> CounterSnapshot {
+    let mut s = running(NOW - 2_000);
+    s.jxs_connected_at_ms = Some(START + 1_000);
+    s.jxs_window_mono_ms = Some(NOW - 2_000);
+    s.jxs_window_frames = Some(150);
+    s.jxs_bpp = Some(u64::from(q.bpp));
+    s.jxs_quality = Some(q);
+    s
+}
+
+fn m() -> NodeMeta {
+    NodeMeta {
+        jxs_target_name: Some("strih-snv".into()),
+        ..meta(Some("10.77.9.22:7002"))
+    }
+}
+
+fn link(s: &CounterSnapshot) -> Value {
+    camera_box::cambox_status::jxs_link(&m(), s).expect("a link")
+}
+
+fn problems(l: &Value) -> Vec<String> {
+    l["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn a_clean_automatic_link_is_ok_and_says_its_quality() {
+    let l = link(&linked_with(clean()));
+    assert_eq!(l["id"], "jxs");
+    assert_eq!(l["to"], "strih-snv", "the receiving machine's rig name");
+    assert_eq!(l["kind"], "jpeg-xs");
+    assert_eq!(l["direction"], "up");
+    assert_eq!(l["health"], "ok", "{l}");
+    assert!(problems(&l).is_empty());
+    assert_eq!(l["detail"], "6 bpp (auto) · 30.0 fps · lost 0/5 s");
+}
+
+#[test]
+fn a_cap_holding_an_automatic_link_warns_and_a_cap_above_it_does_not() {
+    let s = linked_with(JxsQuality {
+        bpp: 4,
+        cap: 4,
+        ..clean()
+    });
+    let l = link(&s);
+    assert_eq!(
+        (l["health"].as_str(), l["detail"].as_str()),
+        (Some("warn"), Some("4 bpp (cap 4) · 30.0 fps · lost 0/5 s"))
+    );
+    assert_eq!(problems(&l), ["the receiver caps the link at 4 bpp"]);
+    assert_eq!(judge(&m(), &s).0, Health::Ok, "quality stays on the link");
+    // a cap above the bpp limits nothing
+    let l = link(&linked_with(JxsQuality { cap: 8, ..clean() }));
+    assert_eq!(
+        (l["health"].as_str(), l["detail"].as_str()),
+        (Some("ok"), Some("6 bpp (auto) · 30.0 fps · lost 0/5 s"))
+    );
+    // a fixed sender above the receiver's cap ignores it: named, never shown as a cap
+    let l = link(&linked_with(JxsQuality {
+        auto: false,
+        cap: 4,
+        ..clean()
+    }));
+    assert_eq!(l["health"], "warn");
+    assert!(
+        l["detail"].as_str().unwrap().starts_with("6 bpp (fixed)"),
+        "{l}"
+    );
+    assert_eq!(
+        problems(&l),
+        ["the receiver asks for at most 4 bpp, the fixed sender sends 6"]
+    );
+}
+
+#[test]
+fn reported_loss_or_a_step_down_warns_and_the_node_stays_ok() {
+    let s = linked_with(JxsQuality {
+        lost: Some(3),
+        ..clean()
+    });
+    let l = link(&s);
+    assert_eq!(l["health"], "warn");
+    assert_eq!(
+        problems(&l),
+        ["the receiver lost 3 slices in the last window"]
+    );
+    assert!(l["detail"].as_str().unwrap().ends_with("lost 3/5 s"), "{l}");
+    assert_eq!(judge(&m(), &s).0, Health::Ok);
+    let s = linked_with(JxsQuality {
+        bpp: 5,
+        stepped_down: Some("receiver-loss"),
+        ..clean()
+    });
+    let l = link(&s);
+    assert_eq!(l["health"], "warn");
+    assert_eq!(
+        problems(&l),
+        ["the automatic bpp stepped down to 5 (receiver-loss)"]
+    );
+    assert_eq!(judge(&m(), &s).0, Health::Ok);
+    // a step down to the receiver's cap is named once, as the cap
+    let l = link(&linked_with(JxsQuality {
+        bpp: 4,
+        cap: 4,
+        stepped_down: Some("receiver-cap"),
+        ..clean()
+    }));
+    assert_eq!(problems(&l), ["the receiver caps the link at 4 bpp"]);
+}
+
+#[test]
+fn a_window_without_a_report_claims_no_loss_and_no_cap() {
+    let l = link(&linked_with(JxsQuality {
+        lost: None,
+        ..clean()
+    }));
+    assert_eq!(l["health"], "ok");
+    assert_eq!(l["detail"], "6 bpp (auto) · 30.0 fps · lost -/5 s");
+    // a longer window says its own length; a window of no length has no rate
+    let l = link(&linked_with(JxsQuality {
+        fps_milli: None,
+        window_ms: 7_400,
+        ..clean()
+    }));
+    assert_eq!(l["detail"], "6 bpp (auto) · - fps · lost 0/7 s");
+}
+
+#[test]
+fn a_link_with_no_picture_is_bad_and_claims_no_quality() {
+    let mut s = linked_with(JxsQuality {
+        lost: Some(12),
+        cap: 4,
+        bpp: 4,
+        ..clean()
+    });
+    s.jxs_window_mono_ms = Some(NOW - WINDOW_STALE_MS - 1);
+    let l = link(&s);
+    assert_eq!(l["health"], "bad", "stopped");
+    assert_eq!(l["detail"], "no picture · last 4 bpp");
+    assert_eq!(problems(&l).len(), 1, "only why it carries nothing: {l}");
+    let mut s = linked_with(clean());
+    s.jxs_window_frames = Some(0);
+    assert_eq!(link(&s)["health"], "bad", "a window of no frame");
+    // starting: connected inside the grace, no window yet
+    let mut s = read_at(1_000, 5_000);
+    s.jxs_connected_at_ms = Some(START + 1_000);
+    let l = link(&s);
+    assert_eq!(l["health"], "warn", "{l}");
+    assert!(problems(&l)[0].contains("starting"), "{l}");
+    assert_eq!(l["detail"], "no window yet");
+    // not up after the grace
+    let s = read_at(NOW - 2_000, NOW);
+    let l = link(&s);
+    assert_eq!(
+        (l["health"].as_str(), l["detail"].as_str()),
+        (Some("bad"), Some("no picture"))
+    );
+}
+
+#[test]
+fn the_status_carries_its_links_and_names_vcapture() {
+    let v = render_status(&m(), &linked_with(clean()), (None, None));
+    assert_eq!(v["app"], "vcapture");
+    assert_eq!(v["links"].as_array().map(Vec::len), Some(1));
+    assert_eq!(v["links"][0]["to"], "strih-snv");
+    let v = render_status(&meta(None), &running(NOW), (None, None));
+    assert_eq!(v["links"], serde_json::json!([]), "no link, no entry");
+}
+
+#[test]
+fn a_send_window_publishes_its_quality_whole() {
+    use camera_box::cambox_video_stats::{CamboxVideoCounters, JxsWindow};
+    let c = CamboxVideoCounters::default();
+    assert_eq!(c.snapshot().jxs_quality, None);
+    let mut sw = camera_box::jxs_link::SendWindow {
+        frames: 150,
+        window_s: 5.0,
+        bpp: 4,
+        auto: true,
+        reports: 5,
+        rx_slices_lost: 7,
+        rx_bpp_cap: 4,
+        bpp_reason: Some(camera_box::jxs_auto_bpp::StepReason::ReceiverCap),
+        ..Default::default()
+    };
+    c.note_jxs_window(1, &JxsWindow::from_send_window(&sw));
+    assert_eq!(
+        c.snapshot().jxs_quality,
+        Some(JxsQuality {
+            bpp: 4,
+            fps_milli: Some(30_000),
+            lost: Some(7),
+            auto: true,
+            cap: 4,
+            stepped_down: Some("receiver-cap"),
+            window_ms: 5_000,
+        })
+    );
+    // a step up clears the step down; no report: neither loss nor cap; no length: no rate
+    sw.bpp_reason = Some(camera_box::jxs_auto_bpp::StepReason::Clean { needed_s: 10 });
+    sw.window_s = 0.0;
+    sw.auto = false;
+    sw.reports = 0;
+    c.note_jxs_window(2, &JxsWindow::from_send_window(&sw));
+    let q = c.snapshot().jxs_quality.expect("published");
+    assert_eq!(
+        (q.fps_milli, q.auto, q.stepped_down, q.lost, q.cap),
+        (None, false, None, None, 0)
+    );
+}
+
+/// dcontroller matches `to` by name only: without the receiver's rig name the link names the
+/// target's host and says the name is missing.
+#[test]
+fn a_link_without_the_receivers_name_says_so() {
+    let s = linked_with(clean());
+    let l =
+        camera_box::cambox_status::jxs_link(&meta(Some("10.77.9.22:7002")), &s).expect("a link");
+    assert_eq!(
+        (l["to"].as_str(), l["health"].as_str()),
+        (Some("10.77.9.22"), Some("warn"))
+    );
+    assert_eq!(
+        problems(&l),
+        ["the receiving machine's name is not set (CAMERA_BOX_JXS_TARGET_NAME)"]
+    );
+}
+
+#[test]
+fn the_receivers_name_comes_with_the_target() {
+    use camera_box::cambox_video_stats::jxs_target;
+    assert_eq!(
+        jxs_target(true, Some(" strih-pp ")),
+        Some("strih-pp".into())
+    );
+    assert_eq!(
+        jxs_target(false, Some("strih-pp")),
+        None,
+        "no link, no name"
+    );
 }
