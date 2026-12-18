@@ -2,6 +2,16 @@ use super::*;
 use std::sync::mpsc;
 use std::time::Instant;
 
+/// Joins the send thread, failing (never hanging) if it does not stop within 2 s.
+fn join_within(h: std::thread::JoinHandle<()>) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !h.is_finished() {
+        assert!(Instant::now() < deadline, "the send thread did not stop");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    h.join().unwrap();
+}
+
 /// A frame's bytes: `n` repeated.
 fn frame(n: u8) -> Vec<u8> {
     vec![n; 64]
@@ -58,7 +68,7 @@ fn a_stuck_send_never_holds_up_the_capture_thread() {
         "the newest frame goes out next"
     );
     drop(tx);
-    worker.join().unwrap();
+    join_within(worker);
     assert!(sent_rx.try_recv().is_err(), "nothing else was sent");
 }
 
@@ -97,7 +107,7 @@ fn every_frame_and_repeat_goes_out_when_the_send_keeps_up() {
         }
     }
     drop(tx);
-    worker.join().unwrap();
+    join_within(worker);
 }
 
 #[test]
@@ -131,7 +141,7 @@ fn the_order_and_the_bytes_survive_the_hand_off() {
     }
     assert_eq!(tx.take_dropped(), 0);
     drop(tx);
-    worker.join().unwrap();
+    join_within(worker);
 }
 
 #[test]
@@ -187,7 +197,10 @@ fn nothing_waiting_is_idle_and_a_dropped_handoff_stops() {
     assert!(matches!(rx.next(Duration::from_millis(30)), Next::Idle));
     assert!(started.elapsed() >= Duration::from_millis(25), "it waited");
     drop(tx);
-    assert!(matches!(rx.next(Duration::from_secs(5)), Next::Stop));
+    assert!(
+        matches!(rx.next(Duration::from_millis(300)), Next::Stop),
+        "dropping the handoff stops the receiver"
+    );
 }
 
 /// `tick` (the NDI re-announce check) runs after each frame and while no frame comes, and the
@@ -217,7 +230,7 @@ fn tick_runs_after_each_frame_and_the_thread_ends_with_the_handoff() {
     assert!(ticks.load(std::sync::atomic::Ordering::SeqCst) >= 1);
     let stopped = Instant::now();
     drop(tx);
-    worker.join().unwrap();
+    join_within(worker);
     assert!(
         stopped.elapsed() < Duration::from_secs(1),
         "the drop wakes the thread"
@@ -245,5 +258,5 @@ fn setup_runs_on_the_send_thread_first() {
         "ndi-send"
     );
     drop(tx);
-    worker.join().unwrap();
+    join_within(worker);
 }

@@ -46,6 +46,13 @@ struct Slot<I> {
 
 type Shared<I> = Arc<(Mutex<Slot<I>>, Condvar)>;
 
+/// A buffer back into the free list, up to [`POOL_CAP`] (a surplus one is freed).
+fn keep(free: &mut Vec<Vec<u8>>, buf: Vec<u8>) {
+    if free.len() < POOL_CAP {
+        free.push(buf);
+    }
+}
+
 fn lock<I>(s: &Shared<I>) -> MutexGuard<'_, Slot<I>> {
     // a poisoned slot still holds valid buffers and counts: the panic was elsewhere
     s.0.lock().unwrap_or_else(|p| p.into_inner())
@@ -110,9 +117,7 @@ impl<I> NdiHandoff<I> {
         let was = replaced.is_some();
         if let Some(old) = replaced {
             s.dropped += old.timecodes.len() as u64;
-            if s.free.len() < POOL_CAP {
-                s.free.push(old.buf);
-            }
+            keep(&mut s.free, old.buf);
         }
         drop(s);
         self.shared.1.notify_one();
@@ -152,10 +157,7 @@ impl<I> NdiReceiver<I> {
 
     /// A sent frame's buffer, back for reuse.
     pub fn give_back(&self, buf: Vec<u8>) {
-        let mut s = lock(&self.shared);
-        if s.free.len() < POOL_CAP {
-            s.free.push(buf);
-        }
+        keep(&mut lock(&self.shared).free, buf);
     }
 }
 
