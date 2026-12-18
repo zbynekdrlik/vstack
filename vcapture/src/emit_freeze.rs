@@ -27,6 +27,10 @@
 //! frozen — the maintainer's resolved design decision) and re-opens the device. Recovery is
 //! external, exactly like `#945`.
 //!
+//! vstack#104: the watchdog is armed by the first good emit, OR by the first corrupted buffer
+//! before any (a re-plugged card can deliver only corrupted buffers from the first dequeue on, and
+//! only a fresh open heals it). A device that delivers nothing at all stays `#945`'s.
+//!
 //! Per `.claude/rules/self-heal-frozen-leg-attribution.md`'s "one distinct event per condition"
 //! rule, this module owns a distinctly-worded CRITICAL line and a dedicated exit code
 //! ([`EMIT_FREEZE_EXIT_CODE`], distinct from `capture_wedge`'s 79, `painter_wedge`'s 80, and
@@ -158,8 +162,17 @@ impl EmitLiveness {
             .store(now_ns.max(1), std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The device delivered a corrupted buffer (V4L2_BUF_FLAG_ERROR) and it was dropped.
-    pub fn note_corrupted(&self, _now_ns: u64) {}
+    /// The device delivered a corrupted buffer (V4L2_BUF_FLAG_ERROR) and it was dropped. Before
+    /// any good emit the first one arms the watchdog (vstack#104): a stream corrupted from its
+    /// first buffer is frozen too, and only a fresh open of the device heals it.
+    pub fn note_corrupted(&self, now_ns: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.last_emit_ns.load(Relaxed) == 0 {
+            let _ = self
+                .armed_ns
+                .compare_exchange(0, now_ns.max(1), Relaxed, Relaxed);
+        }
+    }
 
     /// The last good emit, if any (the 5 s `last-emit-age` line).
     pub fn last_emit_ns(&self) -> Option<u64> {

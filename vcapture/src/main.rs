@@ -622,9 +622,10 @@ async fn run_capture_loop(
     let wedge_heartbeat_ns = Arc::new(AtomicU64::new(0));
     let wedge_watchdog_epoch = std::time::Instant::now();
     // #944 — emit-liveness heartbeat, stamped by the capture loop ONLY when a good frame is
-    // actually emitted (below). 0 = "no frame emitted yet" (disarmed): the emit-freeze check is
-    // skipped until the first emit, so boot/NDI warmup never false-fires (a never-emits-from-boot
-    // box is #945's + the #747 frozen-camera preflight's domain, not this watchdog's). Polled by
+    // actually emitted (below). Disarmed until the first emit, so boot/NDI warmup never
+    // false-fires — or until the first CORRUPTED buffer before any emit (vstack#104: a re-plugged
+    // card delivering only corrupted buffers from its first dequeue stayed black forever). A
+    // never-emits-from-boot box with nothing corrupted is #945's + the #747 preflight's domain. Polled by
     // the SAME watchdog thread, AFTER the #945 wedge check, so a true dequeue wedge is diagnosed
     // by #945 and only a capture-alive-but-emit-dead freeze trips this. See `emit_freeze`.
     let emit_liveness = Arc::new(camera_box::emit_freeze::EmitLiveness::default());
