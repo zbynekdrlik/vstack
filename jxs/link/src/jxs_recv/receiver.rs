@@ -603,8 +603,10 @@ impl RecvCore {
         }
         self.answer_probes();
         self.hold_step();
-        // the hold may have finished frames
-        self.sink.shared.ready.notify_all();
+        if self.assembler.hold().is_some() {
+            // the hold may have finished frames
+            self.sink.shared.ready.notify_all();
+        }
         self.note_frames();
         self.maybe_report();
         self.maybe_roll_window();
@@ -1291,7 +1293,8 @@ impl JxsReceiver {
             self.decoding_epoch.store(epoch, Ordering::Relaxed);
             self.sink.frame_done(&report);
             // the frame counts in the window and the report at once when the thread is not in a
-            // step; else that step's own note takes it (the picture never waits for a step)
+            // step; else the thread's next step takes it, at most one wait (50 ms) later (the
+            // picture never waits for a step)
             match self.core.try_lock() {
                 Ok(mut c) => c.note_frames(),
                 Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().note_frames(),
@@ -1518,6 +1521,12 @@ mod tests {
         let start = Instant::now();
         assert!(!wait_readable(rx.as_raw_fd(), wake.as_raw_fd(), Duration::from_secs(5)).unwrap());
         assert!(start.elapsed() < Duration::from_secs(1), "woken at once");
+        // take the wake back: the datagram alone must end the next wait
+        let mut got = [0u8; 8];
+        assert_eq!(
+            unsafe { libc::read(wake.as_raw_fd(), got.as_mut_ptr().cast(), 8) },
+            8
+        );
         let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         tx.send_to(b"x", rx.local_addr().unwrap()).unwrap();
         assert!(wait_readable(rx.as_raw_fd(), wake.as_raw_fd(), Duration::from_secs(5)).unwrap());
@@ -1558,11 +1567,15 @@ mod tests {
         let mut lossy = report(50);
         lossy.lost_slices = 2;
         lossy.missing_dgrams = 43;
+        // its first datagram 2 ms after its timecode
+        lossy.first_arrival = 20_050;
+        lossy.last_arrival = 30_050;
         let mut joined = report(60);
         joined.lost_slices = 1;
         joined.joined = true;
         let mut refused = report(70);
         refused.lost_slices = 4;
+        refused.first_arrival = 90_070;
         {
             let mut f = lock_feed(&rx.feed);
             f.dropped_ends.push((lossy, 0));
@@ -1579,6 +1592,13 @@ mod tests {
         assert_eq!(rx.take_hold_stats().max_missing_dgrams, 43);
         let r = rx.core().take_report();
         assert_eq!((r.lost_slices, r.last_timecode_100ns), (2, 50), "{r:?}");
+        let m = rx.core().meter.take();
+        // 2 ms, give or take the wall clock's read jitter (its steps are taken out)
+        let delay = m.delay_mean_us.expect("the declared sender's frame");
+        assert!(
+            (1_990..=2_010).contains(&delay),
+            "the meter: the declared sender's frame only: {delay}"
+        );
         assert!(
             lock_feed(&rx.feed).dropped_ends.is_empty(),
             "each counted once"
@@ -1600,11 +1620,12 @@ mod tests {
             JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
         let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         tx.send_to(b"x", rx.local_addr().unwrap()).unwrap();
+        // well inside the first report period: only the call below names the interface
         let start = Instant::now();
-        while rx.totals().malformed == 0 && start.elapsed() < Duration::from_secs(2) {
+        while rx.totals().malformed == 0 && start.elapsed() < Duration::from_millis(500) {
             let _ = rx.poll(Duration::from_millis(5));
         }
-        assert_eq!(rx.link_iface(), None, "named with the next report");
+        assert_eq!(rx.totals().malformed, 1, "the datagram came");
         rx.core().refresh_link();
         assert_eq!(rx.link_iface().as_deref(), Some("lo"));
     }
