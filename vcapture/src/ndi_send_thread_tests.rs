@@ -371,25 +371,11 @@ fn a_send_busy_for_the_limit_is_wedged() {
 /// (FIFO 50, on the capture core there) and run the core into RT throttling.
 #[test]
 fn ndi_send_runs_on_the_capture_core_without_fifo() {
-    let p = ndi_send_placement(Some(3));
-    assert_eq!(
-        p,
-        NdiSendPlacement {
-            cores: Some(vec![3]),
-            fifo: None,
-        }
-    );
+    assert_eq!(ndi_send_cores(Some(3)), Some(vec![3]));
 }
 
 /// A single-core box has no capture core: the thread stays where it is, SCHED_OTHER.
 #[test]
 fn on_a_single_core_box_ndi_send_stays_sched_other() {
-    let p = ndi_send_placement(None);
-    assert_eq!(
-        p,
-        NdiSendPlacement {
-            cores: None,
-            fifo: None,
-        }
-    );
+    assert_eq!(ndi_send_cores(None), None);
 }

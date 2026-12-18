@@ -1031,35 +1031,19 @@ async fn run_capture_loop(
                     rx,
                     || {
                         let (general, capture, _) = camera_box::affinity::off_capture_split();
-                        let place = camera_box::ndi_send_thread::ndi_send_placement(capture);
-                        match &place.cores {
-                            Some(cores) if camera_box::affinity::pin_current_thread_to(cores) => {
+                        // vstack#97: SCHED_OTHER on the capture core, never FIFO on the general
+                        // cores, where the JPEG XS threads run SCHED_OTHER
+                        match camera_box::ndi_send_thread::ndi_send_cores(capture) {
+                            Some(cores) if camera_box::affinity::pin_current_thread_to(&cores) => {
                                 tracing::info!(
-                                    "vstack#97 ndi-send thread pinned to cores {cores:?} (capture core={capture:?}, general={general:?})"
+                                    "vstack#97 ndi-send thread pinned to the capture core {cores:?}, SCHED_OTHER (the capture preempts it; general={general:?})"
                                 )
                             }
                             Some(cores) => tracing::warn!(
-                                "vstack#97 could not pin the ndi-send thread to cores {cores:?}"
+                                "vstack#97 could not pin the ndi-send thread to the capture core {cores:?}; it stays SCHED_OTHER on its cores"
                             ),
                             None => tracing::info!(
-                                "vstack#97 ndi-send thread left on its cores (no capture core, general={general:?})"
-                            ),
-                        }
-                        match place.fifo {
-                            Some(prio)
-                                if camera_box::affinity::set_current_thread_fifo_reset_on_fork(
-                                    prio,
-                                ) =>
-                            {
-                                tracing::info!(
-                                    "vstack#97 ndi-send thread SCHED_FIFO prio {prio} (below the capture)"
-                                )
-                            }
-                            Some(prio) => tracing::warn!(
-                                "vstack#97 could not set the ndi-send thread to SCHED_FIFO prio {prio} (need CAP_SYS_NICE); it stays SCHED_OTHER"
-                            ),
-                            None => tracing::info!(
-                                "vstack#97 ndi-send thread stays SCHED_OTHER (it never preempts JPEG XS)"
+                                "vstack#97 no capture core: the ndi-send thread stays SCHED_OTHER on its cores (general={general:?})"
                             ),
                         }
                     },
