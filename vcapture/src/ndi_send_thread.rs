@@ -39,6 +39,24 @@ const _: () = assert!(NDI_SEND_FIFO_PRIORITY > crate::affinity::JXS_ENCODER_FIFO
 #[cfg(target_os = "linux")]
 const _: () = assert!(NDI_SEND_FIFO_PRIORITY < crate::affinity::CAPTURE_FIFO_PRIORITY);
 
+/// Where the `ndi-send` thread runs: the cores it is pinned to (None: as it is) and its
+/// SCHED_FIFO priority (None: SCHED_OTHER).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NdiSendPlacement {
+    pub cores: Option<Vec<usize>>,
+    pub fifo: Option<i32>,
+}
+
+/// The `ndi-send` thread's placement on a box with `capture_core` and the `general` cores the
+/// auxiliary threads share.
+pub fn ndi_send_placement(capture_core: Option<usize>, general: &[usize]) -> NdiSendPlacement {
+    let _ = capture_core;
+    NdiSendPlacement {
+        cores: Some(general.to_vec()),
+        fifo: Some(NDI_SEND_FIFO_PRIORITY),
+    }
+}
+
 /// One frame's sends (with its repeats) still running after this long: the NDI SDK is wedged.
 pub const NDI_SEND_WEDGE: Duration = Duration::from_secs(25);
 
