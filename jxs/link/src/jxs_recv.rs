@@ -88,31 +88,6 @@ impl JxsRecvSocket {
         self.sock.local_addr()
     }
 
-    /// Wait up to `timeout` for a datagram (or a socket error) to be ready without receiving it
-    /// (vstack#97: the receiver thread waits here with no lock held). `Ok(false)` = none in time.
-    pub fn wait_readable(
-        fd: std::os::fd::RawFd,
-        timeout: std::time::Duration,
-    ) -> std::io::Result<bool> {
-        let mut p = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
-        // SAFETY: one valid pollfd for the call.
-        let n = unsafe { libc::poll(&mut p, 1, ms) };
-        if n < 0 {
-            let e = std::io::Error::last_os_error();
-            return if e.raw_os_error() == Some(libc::EINTR) {
-                Ok(false)
-            } else {
-                Err(e)
-            };
-        }
-        Ok(n > 0 && p.revents & (libc::POLLIN | libc::POLLERR) != 0)
-    }
-
     /// Whether UDP GRO and kernel receive timestamps were accepted.
     pub fn features(&self) -> (bool, bool) {
         (self.gro, self.timestamps)
