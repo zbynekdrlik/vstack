@@ -60,9 +60,10 @@ const _: () = assert!(NDI_SEND_FIFO_PRIORITY < crate::affinity::CAPTURE_FIFO_PRI
 /// with the NDI SDK's own `ndis:*` threads and got 44 % of the ~53 % it needs: 14 % of the NDI
 /// frames were dropped (PP cam6, 1.9.14). The capture still preempts it. Not pinned there (no
 /// capture core, or the pin failed), it shares the JPEG XS cores, where FIFO would preempt them.
+/// On a PREEMPT_RT kernel it stays SCHED_OTHER: the capture core's timer, RCU and softirq
+/// threads run below 45 there, and no RT box was measured.
 pub fn ndi_send_fifo(pinned_to_capture_core: bool, preempt_rt: bool) -> Option<i32> {
-    let _ = preempt_rt;
-    pinned_to_capture_core.then_some(NDI_SEND_FIFO_PRIORITY)
+    (pinned_to_capture_core && !preempt_rt).then_some(NDI_SEND_FIFO_PRIORITY)
 }
 
 /// One frame's sends (with its repeats) still running after this long: the NDI SDK is wedged.
