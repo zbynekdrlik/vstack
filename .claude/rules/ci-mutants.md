@@ -62,4 +62,4 @@ paths:
   for it. A new slow cambox test, or a TIMEOUT again: re-measure with `NEXTEST_PROFILE=mutants
   cargo nextest run -p camera-box --all-features --all-targets --status-level pass` and regenerate
   the list.
-
+- cargo-mutants also mutates the operators in module-level `const` items, with no `in <fn>` suffix on the mutant's name. An OR of flags with no bit in common (`EFD_CLOEXEC | EFD_NONBLOCK`) gives the same value with `^`. Exclude it in `.cargo/mutants.toml` with that reason, pinned by the file and the exact operator (vstack#97).
