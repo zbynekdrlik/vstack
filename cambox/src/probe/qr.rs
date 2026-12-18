@@ -1,6 +1,7 @@
 //! Render a payload to a centered QR on a white BGRA canvas, and decode a payload
 //! from a grayscale image.
 
+use crate::colour_scale::Rect;
 use crate::probe::burn_echo::{self, LocatedPayload};
 use crate::probe::luma::{bgra_to_luma, crop_center_luma, crop_top, uyvy_to_luma};
 use crate::probe::payload::Payload;
@@ -163,7 +164,7 @@ fn blit_qr_bgra(
     payload: &Payload,
     qr_size: u32,
     anchor: VAnchor,
-) {
+) -> Rect {
     let qr = render_payload_qr(payload, qr_size);
     let (qw, qh) = (qr.width().min(band_w), qr.height().min(canvas_h));
     let ox = band_x + (band_w - qw) / 2;
@@ -178,6 +179,39 @@ fn blit_qr_bgra(
             canvas[ci + 3] = 255;
         }
     }
+    Rect {
+        x: ox,
+        y: oy,
+        w: qw,
+        h: qh,
+    }
+}
+
+/// One half of the dual-QR top band (`right` = the right one), the rectangle it drew.
+pub(crate) fn blit_dual_half_bgra(
+    canvas: &mut [u8],
+    canvas_w: u32,
+    canvas_h: u32,
+    qr_size: u32,
+    right: bool,
+    payload: &Payload,
+) -> Rect {
+    let half = canvas_w / 2;
+    let (x, w) = if right {
+        (half, canvas_w - half)
+    } else {
+        (0, half)
+    };
+    blit_qr_bgra(
+        canvas,
+        canvas_w,
+        canvas_h,
+        x,
+        w,
+        payload,
+        qr_size,
+        VAnchor::Top,
+    )
 }
 
 /// Render `payload` as a QR (EC level H), centered on a white BGRA canvas.
@@ -208,27 +242,8 @@ pub fn render_qr_dual_bgra(
     qr_size: u32,
 ) -> Vec<u8> {
     let mut canvas = vec![255u8; (canvas_w * canvas_h * 4) as usize];
-    let half = canvas_w / 2;
-    blit_qr_bgra(
-        &mut canvas,
-        canvas_w,
-        canvas_h,
-        0,
-        half,
-        left,
-        qr_size,
-        VAnchor::Top,
-    );
-    blit_qr_bgra(
-        &mut canvas,
-        canvas_w,
-        canvas_h,
-        half,
-        canvas_w - half,
-        right,
-        qr_size,
-        VAnchor::Top,
-    );
+    blit_dual_half_bgra(&mut canvas, canvas_w, canvas_h, qr_size, false, left);
+    blit_dual_half_bgra(&mut canvas, canvas_w, canvas_h, qr_size, true, right);
     canvas
 }
 
@@ -270,14 +285,7 @@ pub fn blit_colour_scale_bgra(
 
 /// Fill a pixel `rect` of a BGRA `canvas` (`canvas_w` wide) with an opaque `(b, g, r)` colour.
 /// Every write is bounds-checked so a short/odd buffer is never indexed out of range.
-fn fill_rect_bgra(
-    canvas: &mut [u8],
-    canvas_w: u32,
-    rect: &crate::colour_scale::Rect,
-    b: u8,
-    g: u8,
-    r: u8,
-) {
+pub(crate) fn fill_rect_bgra(canvas: &mut [u8], canvas_w: u32, rect: &Rect, b: u8, g: u8, r: u8) {
     let x_end = rect.x + rect.w;
     let y_end = rect.y + rect.h;
     for y in rect.y..y_end {
@@ -302,10 +310,19 @@ fn fill_rect_bgra(
 pub fn blit_motion_sweep_bgra(canvas: &mut [u8], canvas_w: u32, canvas_h: u32, frame_idx: u64) {
     let band = crate::motion_sweep::sweep_band(canvas_w, canvas_h);
     let ball = crate::motion_sweep::ball_rect(frame_idx, canvas_w, canvas_h);
-    // Dark track background first, then the bright ball on top (BGRA(0,255,255) = bright yellow —
-    // max contrast on the dark track, and not a QR-like pattern).
-    fill_rect_bgra(canvas, canvas_w, &band, 32, 32, 32);
-    fill_rect_bgra(canvas, canvas_w, &ball, 0, 255, 255);
+    // Dark track background first, then the bright ball on top.
+    fill_track_bgra(canvas, canvas_w, &band);
+    fill_ball_bgra(canvas, canvas_w, &ball);
+}
+
+/// The motion sweep's dark track over `rect`.
+pub(crate) fn fill_track_bgra(canvas: &mut [u8], canvas_w: u32, rect: &Rect) {
+    fill_rect_bgra(canvas, canvas_w, rect, 32, 32, 32);
+}
+
+/// The motion sweep's ball: bright yellow, max contrast on the dark track, not a QR-like pattern.
+pub(crate) fn fill_ball_bgra(canvas: &mut [u8], canvas_w: u32, ball: &Rect) {
+    fill_rect_bgra(canvas, canvas_w, ball, 0, 255, 255);
 }
 
 /// issue 1196 — blit the aux Vernier tick pair (two small EC-H QRs) into the bottom burn-free
@@ -332,21 +349,26 @@ pub fn blit_aux_tick_bgra(
         return;
     };
     for (rect, payload) in rects.iter().zip([left, right]) {
-        let qr = render_payload_qr(payload, rect.w.min(rect.h));
-        let (qw, qh) = (qr.width().min(rect.w), qr.height().min(rect.h));
-        // Center the (possibly module-rounded, slightly smaller) rendered QR inside its proven
-        // rectangle — mirrors blit_qr_bgra's band-centering, keeps the clearances symmetric.
-        let (ox, oy) = (rect.x + (rect.w - qw) / 2, rect.y + (rect.h - qh) / 2);
-        for y in 0..qh {
-            for x in 0..qw {
-                let lum = qr.get_pixel(x, y)[0];
-                let ci = (((oy + y) * canvas_w + (ox + x)) * 4) as usize;
-                if ci + 3 < canvas.len() {
-                    canvas[ci] = lum;
-                    canvas[ci + 1] = lum;
-                    canvas[ci + 2] = lum;
-                    canvas[ci + 3] = 255;
-                }
+        blit_aux_mark_bgra(canvas, canvas_w, rect, payload);
+    }
+}
+
+/// One aux mark inside its proven rectangle `rect`.
+pub(crate) fn blit_aux_mark_bgra(canvas: &mut [u8], canvas_w: u32, rect: &Rect, payload: &Payload) {
+    let qr = render_payload_qr(payload, rect.w.min(rect.h));
+    let (qw, qh) = (qr.width().min(rect.w), qr.height().min(rect.h));
+    // Center the (possibly module-rounded, slightly smaller) rendered QR inside its proven
+    // rectangle — mirrors blit_qr_bgra's band-centering, keeps the clearances symmetric.
+    let (ox, oy) = (rect.x + (rect.w - qw) / 2, rect.y + (rect.h - qh) / 2);
+    for y in 0..qh {
+        for x in 0..qw {
+            let lum = qr.get_pixel(x, y)[0];
+            let ci = (((oy + y) * canvas_w + (ox + x)) * 4) as usize;
+            if ci + 3 < canvas.len() {
+                canvas[ci] = lum;
+                canvas[ci + 1] = lum;
+                canvas[ci + 2] = lum;
+                canvas[ci + 3] = 255;
             }
         }
     }

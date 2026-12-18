@@ -65,7 +65,7 @@ exclude_re = [
   '^display/vdisplay/src/main\.rs:[0-9]+:[0-9]+: replace main -> .*$',
   # vstack#51 equivalents, pinned to line:col. cea_mode: PHSYNC (1) and PVSYNC (4) share no bit,
   # so `|` and `^` give the same 5.
-  '^display/vdisplay/src/kms\.rs:136:46: replace \| with \^ in cea_mode$',
+  '^display/vdisplay/src/kms\.rs:135:46: replace \| with \^ in cea_mode$',
   # Mapping's Drop: munmap of the range mmap gave never fails; `==` only logs a warning on the
   # success, the range is unmapped either way (a_mapping_is_unmapped_when_dropped).
   '^rig/core/src/mapping\.rs:62:72: replace != with == in <impl Drop for Mapping>::drop$',

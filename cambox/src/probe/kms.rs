@@ -47,6 +47,7 @@
 //! to copy a BGRA frame into a (possibly padded) dumb-buffer pitch — are pure
 //! functions unit-tested in CI below.
 
+use crate::colour_scale::Rect;
 use crate::probe::presenter::Presenter;
 use anyhow::{anyhow, bail, Context, Result};
 
@@ -237,6 +238,36 @@ pub fn copy_plan(src_len: usize, width: u32, height: u32, pitch: u32) -> Result<
     }
 }
 
+/// Copy only `rects` of a tightly-packed BGRA `src` into `dst` (vstack#95: the screen buffer is
+/// write-combined memory, and most of a painted frame is what the buffer already holds). The
+/// sizes are checked as by [`copy_bgra_into`]; a rectangle is cut to the frame.
+pub fn copy_bgra_rects_into(
+    dst: &mut [u8],
+    src: &[u8],
+    width: u32,
+    height: u32,
+    pitch: u32,
+    rects: &[Rect],
+) -> Result<()> {
+    copy_plan(src.len(), width, height, pitch)?;
+    let (row_bytes, pitch) = (width as usize * 4, pitch as usize);
+    if (height as usize).saturating_mul(pitch) > dst.len() {
+        bail!(
+            "destination buffer {} bytes too small for {height} rows of pitch {pitch}",
+            dst.len()
+        );
+    }
+    for r in rects {
+        let x = r.x.min(width) as usize * 4;
+        let end = r.x.saturating_add(r.w).min(width) as usize * 4;
+        for y in r.y.min(height) as usize..r.y.saturating_add(r.h).min(height) as usize {
+            dst[y * pitch + x..y * pitch + end]
+                .copy_from_slice(&src[y * row_bytes + x..y * row_bytes + end]);
+        }
+    }
+    Ok(())
+}
+
 /// Copy a tightly-packed BGRA `src` into a (possibly padded-pitch) destination
 /// `dst` for a `width`×`height` frame, per [`copy_plan`]. Shared by the live
 /// presenter and the tests so the stride math has one verified implementation.
@@ -284,6 +315,7 @@ pub const TARGET_REFRESH_MHZ: u32 = 60_000;
 #[cfg(target_os = "linux")]
 mod hw {
     use super::*;
+    use crate::probe::scene::{Lacks, Stale};
     use drm::buffer::{Buffer, DrmFourcc};
     use drm::control::{
         connector, crtc, dumbbuffer::DumbBuffer, framebuffer, Device as ControlDevice, Event, Mode,
@@ -292,7 +324,7 @@ mod hw {
     use drm::Device as DrmDevice;
     use rig_core::mapping::Mapping;
     use std::fs::{File, OpenOptions};
-    use std::os::unix::io::{AsFd, BorrowedFd};
+    use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd};
     use std::time::{Duration, Instant};
 
     /// A DRM device node wrapping an owned `File` — the `AsFd` glue the `drm`
@@ -308,7 +340,7 @@ mod hw {
     impl ControlDevice for Card {}
 
     /// One double-buffer slot: a dumb BO, its framebuffer handle and its mapping, held for the
-    /// slot's life (vstack#95: a map per frame took frames from the capture on the same box).
+    /// slot's life (vstack#95: never a map and unmap per painted frame).
     struct Slot {
         db: DumbBuffer,
         fb: framebuffer::Handle,
@@ -325,6 +357,8 @@ mod hw {
         height: u32,
         /// The two buffers; emptied only by `Drop`.
         slots: Vec<Slot>,
+        /// What each slot still lacks of the newest frame (vstack#95).
+        stale: Stale,
         /// Index of the BO currently scanned out (front buffer).
         front: usize,
         /// Whether the chosen mode runs at exactly the target refresh, so the
@@ -589,6 +623,7 @@ mod hw {
                 width,
                 height,
                 slots: vec![slot0, slot1],
+                stale: Stale::default(),
                 front: 0,
                 phase_locked,
                 detached_fbcon,
@@ -721,19 +756,62 @@ mod hw {
             let _ = card.destroy_dumb_buffer(slot.db);
         }
 
+        /// Bring the back buffer up to the newest frame and flip to it at the next vblank.
+        fn show(&mut self, bgra: &[u8], damage: Option<&[Rect]>) -> Result<()> {
+            let back = next_bo_index(self.front);
+            let (w, h) = (self.width, self.height);
+            self.stale.note(damage);
+            let slot = &mut self.slots[back];
+            let pitch = slot.db.pitch();
+            match self.stale.of(back) {
+                Lacks::All => copy_bgra_into(slot.map.bytes(), bgra, w, h, pitch)?,
+                Lacks::These(rects) => {
+                    copy_bgra_rects_into(slot.map.bytes(), bgra, w, h, pitch, rects)?
+                }
+            }
+            self.stale.settle(back);
+            // Flip the back BO in at the next vblank, requesting the completion
+            // event, then block on it so the painter advances exactly one id per
+            // vblank (tear-free + 1:1).
+            self.card
+                .page_flip(self.crtc, self.slots[back].fb, PageFlipFlags::EVENT, None)
+                .context("drmModePageFlip")?;
+            self.wait_flip_complete()?;
+            self.front = back;
+            Ok(())
+        }
+
         /// Block until the next page-flip completes (vblank), with a timeout so a
         /// stuck flip surfaces as an error rather than hanging the run forever.
         ///
-        /// The fd is O_NONBLOCK (see `open_inner`), so `receive_events()` returns
-        /// EAGAIN/`WouldBlock` when nothing is queued — we treat that as "no
-        /// event yet, sleep and re-check the deadline", which is what lets the
-        /// timeout actually fire on a wedged flip (a blocking read would never
-        /// return control to the deadline check).
+        /// The wait is one `poll` on the card up to the deadline (vstack#95: it was a 200 µs
+        /// sleep and a read in turn, 3000-5000 wakeups a second). The fd is O_NONBLOCK (see
+        /// `open_inner`), so a read with nothing queued returns `WouldBlock` and the deadline is
+        /// checked again.
         fn wait_flip_complete(&self) -> Result<()> {
             let deadline = Instant::now() + Duration::from_millis(500);
             loop {
-                if Instant::now() >= deadline {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
                     bail!("timed out waiting for DRM page-flip completion event");
+                }
+                let mut pfd = libc::pollfd {
+                    fd: self.card.as_fd().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // Round up: a sub-millisecond remainder must still wait, not spin.
+                let ms = left.as_micros().div_ceil(1000) as libc::c_int;
+                // SAFETY: one valid pollfd, for the length of the call.
+                if unsafe { libc::poll(&mut pfd, 1, ms) } < 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(anyhow::Error::from(e).context("poll the DRM card"));
+                }
+                if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                    bail!("the DRM card reported poll events {:#x}", pfd.revents);
                 }
                 match self.card.receive_events() {
                     Ok(events) => {
@@ -743,13 +821,10 @@ mod hw {
                             }
                         }
                     }
-                    // No event ready yet on the non-blocking fd — fall through to
-                    // the sleep and re-check the deadline next iteration.
+                    // No event ready yet on the non-blocking fd: check the deadline again.
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                     Err(e) => return Err(anyhow::Error::from(e).context("receive DRM events")),
                 }
-                // No event yet; brief sleep so we don't spin the CPU.
-                std::thread::sleep(Duration::from_micros(200));
             }
         }
     }
@@ -773,20 +848,11 @@ mod hw {
         }
 
         fn present(&mut self, bgra: &[u8]) -> Result<()> {
-            let back = next_bo_index(self.front);
-            let (w, h) = (self.width, self.height);
-            let slot = &mut self.slots[back];
-            let pitch = slot.db.pitch();
-            copy_bgra_into(slot.map.bytes(), bgra, w, h, pitch)?;
-            // Flip the back BO in at the next vblank, requesting the completion
-            // event, then block on it so the painter advances exactly one id per
-            // vblank (tear-free + 1:1).
-            self.card
-                .page_flip(self.crtc, self.slots[back].fb, PageFlipFlags::EVENT, None)
-                .context("drmModePageFlip")?;
-            self.wait_flip_complete()?;
-            self.front = back;
-            Ok(())
+            self.show(bgra, None)
+        }
+
+        fn present_damaged(&mut self, bgra: &[u8], damage: &[Rect]) -> Result<()> {
+            self.show(bgra, Some(damage))
         }
     }
 
@@ -898,15 +964,15 @@ pub mod fbcon {
 mod tests {
     use super::*;
 
-    /// vstack#95: mapping a buffer per painted frame (60 a second) cost ~2000 page faults and a
-    /// TLB shootdown each, and took frames from the USB capture on the same box (cam2). A DRM
-    /// card is needed to run `present`, so this reads the source: the one map is in `make_slot`.
+    /// vstack#95: no mmap, faults and munmap per painted frame (60 a second) beside the USB capture
+    /// of the same box. A DRM card is needed to run the presenter, so this reads the source: the
+    /// one map is in `make_slot`.
     #[test]
     fn each_painter_buffer_is_mapped_once_for_its_life() {
         let src = include_str!("kms.rs");
         let code = &src[..src.find("mod tests {").expect("the tests module")];
         assert!(
-            !code.contains(".map_dumb_buffer("),
+            !code.contains("map_dumb_buffer("),
             "drm's map borrows its buffer: it can only live for one frame"
         );
         assert_eq!(code.matches("Mapping::new(").count(), 1, "one map");
@@ -917,6 +983,34 @@ mod tests {
         let unmap = destroy.find("drop(slot.map)").expect("unmapped");
         let free = destroy.find("destroy_dumb_buffer(").expect("freed");
         assert!(unmap < free, "unmapped before the buffer goes");
+    }
+
+    /// vstack#95: only the rectangles are copied, cut to the frame, rows at the buffer's pitch.
+    #[test]
+    fn rects_are_copied_and_nothing_else() {
+        let (w, h, pitch) = (4u32, 3u32, 20u32);
+        let src: Vec<u8> = (0..w * h * 4).map(|i| i as u8 + 1).collect();
+        let mut dst = vec![0u8; (pitch * h) as usize];
+        let r = |x, y, w, h| Rect { x, y, w, h };
+        let rects = [r(1, 0, 2, 2), r(3, 2, 9, 9), r(7, 7, 1, 1)];
+        copy_bgra_rects_into(&mut dst, &src, w, h, pitch, &rects).unwrap();
+        for y in 0..h {
+            for x in 0..pitch / 4 {
+                let inside = ((1..3).contains(&x) && y < 2) || (x == 3 && y == 2);
+                let (d, s) = ((y * pitch + x * 4) as usize, ((y * w + x) * 4) as usize);
+                let want = if inside {
+                    src[s..s + 4].to_vec()
+                } else {
+                    vec![0; 4]
+                };
+                assert_eq!(dst[d..d + 4], want[..], "{x},{y}");
+            }
+        }
+        let whole = [r(0, 0, w, h)];
+        let mut short = vec![0u8; (pitch * h) as usize - 1];
+        assert!(copy_bgra_rects_into(&mut short, &src, w, h, pitch, &whole).is_err());
+        assert!(copy_bgra_rects_into(&mut dst, &src[1..], w, h, pitch, &whole).is_err());
+        assert!(copy_bgra_rects_into(&mut dst, &src, w, h, 12, &whole).is_err());
     }
 
     fn m(width: u32, height: u32, refresh_mhz: u32, preferred: bool) -> ModeCandidate {

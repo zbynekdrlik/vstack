@@ -8,6 +8,7 @@
 //! `/dev/dri/card*` it can drive; where that is unavailable the painter falls
 //! back to fbdev with no behaviour change.
 
+use crate::colour_scale::Rect;
 use crate::probe::fb::VsyncFb;
 use anyhow::Result;
 
@@ -32,6 +33,13 @@ pub trait Presenter: Send {
 
     /// Present a full BGRA frame (`width*height*4` bytes), tear-free.
     fn present(&mut self, bgra: &[u8]) -> Result<()>;
+
+    /// Present `bgra`, which differs from the frame presented before it only inside `damage`
+    /// (vstack#95). A presenter that does not track its buffers presents it whole.
+    fn present_damaged(&mut self, bgra: &[u8], damage: &[Rect]) -> Result<()> {
+        let _ = damage;
+        self.present(bgra)
+    }
 
     /// Whether [`present`](Presenter::present) blocks until the next vblank and
     /// thus paces the painter itself (one new id per vblank). `true` for the KMS

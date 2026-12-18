@@ -7,8 +7,9 @@ use std::ptr::NonNull;
 /// A shared read-write mapping of `len` bytes of a file at `offset`, unmapped on drop (vstack#51).
 /// Each dumb buffer is mapped once for its whole life: mapping it per frame (drm 0.15's
 /// `map_dumb_buffer`, whose `DumbMapping` borrows its buffer and so cannot be held beside it)
-/// cost an mmap + munmap, ~2000 first-touch page faults and a TLB shootdown on every CPU per
-/// 1080p frame, kernel work that took frames from camera-box's USB capture on a cambox.
+/// cost an mmap, the faults that fill it (~2000 on a memfd, measured on dev1) and a munmap with its
+/// TLB shootdown per 1080p frame. That work is gone; it was not what took frames from camera-box's
+/// USB capture on cam1 (vstack#51, v0.1.38: 0 faults, the loss stayed): memory traffic was.
 pub struct Mapping {
     ptr: NonNull<u8>,
     len: usize,

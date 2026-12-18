@@ -67,6 +67,8 @@ pub mod qpsk_emit;
 pub mod reader;
 #[cfg(target_os = "linux")]
 pub mod run;
+// vstack#95: the dual-QR picture kept between frames, redrawn only where it changed.
+pub mod scene;
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 

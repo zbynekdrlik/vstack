@@ -7,8 +7,8 @@
 
 #[cfg(target_os = "linux")]
 pub mod affinity;
-// A file mapping held for life (a DRM dumb buffer): vdisplay (vstack#51), the test painter (#95).
 pub mod camera_number;
+// A file mapping held for life (a DRM dumb buffer): vdisplay (vstack#51), the test painter (#95).
 #[cfg(target_os = "linux")]
 pub mod mapping;
 // The genlock FIFO's backlog-storm threshold, made latency-relative (camera-box #859). The C
