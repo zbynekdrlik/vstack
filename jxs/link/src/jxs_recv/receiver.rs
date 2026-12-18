@@ -421,22 +421,27 @@ fn wait_readable(
     let ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
     // SAFETY: two valid pollfds for the call.
     let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) };
-    if n < 0 {
-        let e = std::io::Error::last_os_error();
-        return if e.raw_os_error() == Some(libc::EINTR) {
-            Ok(false)
-        } else {
-            Err(e)
+    let err = (n < 0).then(std::io::Error::last_os_error);
+    readiness(err, fds[0].revents)
+}
+
+/// What one `poll(2)` of the socket says: `err` its failure, `revents` the socket's events.
+fn readiness(err: Option<std::io::Error>, revents: libc::c_short) -> std::io::Result<bool> {
+    if let Some(e) = err {
+        // a signal ended the wait early: nothing to read yet
+        return match e.raw_os_error() {
+            Some(libc::EINTR) => Ok(false),
+            _ => Err(e),
         };
     }
-    let r = fds[0].revents;
-    if r & (libc::POLLNVAL | libc::POLLHUP) != 0 && r & libc::POLLIN == 0 {
+    let hung = revents & libc::POLLNVAL != 0 || revents & libc::POLLHUP != 0;
+    if hung && revents & libc::POLLIN == 0 {
         // would wake the thread at once forever: an error, which pauses
         return Err(std::io::Error::other(format!(
-            "the receive socket cannot be waited on (revents {r:#x})"
+            "the receive socket cannot be waited on (revents {revents:#x})"
         )));
     }
-    Ok(r & (libc::POLLIN | libc::POLLERR) != 0)
+    Ok(revents & libc::POLLIN != 0 || revents & libc::POLLERR != 0)
 }
 
 /// The receive side (vstack#97): the socket, the assembler and its hold, the FEC, the probe
@@ -788,12 +793,7 @@ impl RecvCore {
                     self.window.max_missing_dgrams.max(r.missing_dgrams);
                 self.max_missing_take = self.max_missing_take.max(r.missing_dgrams);
                 if current {
-                    self.meter.note_frame(
-                        r.timecode,
-                        r.first_arrival - steps,
-                        r.last_arrival - steps,
-                        r.lost_slices,
-                    );
+                    self.note_meter(r, steps);
                 }
             }
             if *ok {
@@ -853,16 +853,20 @@ impl RecvCore {
         self.max_missing_take = self.max_missing_take.max(r.missing_dgrams);
         self.window.lost_slices += r.lost_slices as u64;
         if current {
-            let steps = self.wall_steps.steps_100ns();
-            self.meter.note_frame(
-                r.timecode,
-                r.first_arrival - steps,
-                r.last_arrival - steps,
-                r.lost_slices,
-            );
+            self.note_meter(r, self.wall_steps.steps_100ns());
             self.report
                 .note_frame(r.lost_slices, r.timecode, false, None);
         }
+    }
+
+    /// A frame's arrivals and loss in the congestion meter, on the wall clock minus its `steps`.
+    fn note_meter(&mut self, r: &FrameReport, steps: i64) {
+        self.meter.note_frame(
+            r.timecode,
+            r.first_arrival - steps,
+            r.last_arrival - steps,
+            r.lost_slices,
+        );
     }
 
     fn maybe_report(&mut self) {
@@ -1075,9 +1079,19 @@ impl JxsReceiver {
         self.core().sock.local_addr()
     }
 
-    /// Whether UDP GRO and kernel receive timestamps were accepted.
-    pub fn socket_features(&self) -> (bool, bool) {
-        self.core().sock.features()
+    /// The probe's start line: where it listens, whether UDP GRO and kernel receive timestamps
+    /// were accepted, and the effective receive buffer.
+    pub fn listen_line(&self) -> std::io::Result<String> {
+        let c = self.core();
+        let (gro, ts) = c.sock.features();
+        let on = |b: bool| if b { "on" } else { "OFF" };
+        Ok(format!(
+            "jxs recv: listening on {} (GRO {}, kernel timestamps {}, receive buffer {} bytes) (issue 1387)",
+            c.sock.local_addr()?,
+            on(gro),
+            on(ts),
+            c.sock.recv_buffer()
+        ))
     }
 
     /// The socket's effective receive buffer (bytes, as the kernel reports it).
@@ -1237,14 +1251,14 @@ impl JxsReceiver {
             if let Some(got) = take_front(&mut f, &mut self.taken) {
                 return Ok(Some(got));
             }
-            let now = Instant::now();
-            if now >= deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
                 return Ok(None);
             }
             f = self
                 .feed
                 .ready
-                .wait_timeout(f, deadline - now)
+                .wait_timeout(f, left)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
@@ -1253,16 +1267,16 @@ impl JxsReceiver {
     /// Decode every frame the feed holds now, without waiting (a receive error stays for the
     /// next poll).
     fn drain_feed(&mut self) {
-        loop {
+        // each take ends a frame or empties the front one: one more take than frames is enough
+        let frames = lock_feed(&self.feed).frames.len();
+        for _ in 0..=frames {
             let got = take_front(&mut lock_feed(&self.feed), &mut self.taken);
             match got {
                 Some((tc, done)) => self.decode_taken(tc, done),
-                None => {
-                    self.core().note_frames();
-                    return;
-                }
+                None => break,
             }
         }
+        self.core().note_frames();
     }
 
     /// Feed the taken packets to the decoder, then the frame's end when it came.
@@ -1304,6 +1318,10 @@ impl JxsReceiver {
             match self.take_feed(deadline)? {
                 Some((tc, done)) => self.decode_taken(tc, done),
                 None => return Ok(None),
+            }
+            // packets that keep coming never hold the caller past its timeout
+            if Instant::now() >= deadline && lock(&self.out).ready.is_empty() {
+                return Ok(None);
             }
         }
     }
@@ -1435,11 +1453,93 @@ mod tests {
             None,
             "it may still end: wait"
         );
+        assert_eq!(lock_feed(&shared).frames.len(), 1, "and it stays");
         sink.packet(2, 0, 2, Some(&[2; 2]));
         assert_eq!(
             take_front(&mut lock_feed(&shared), &mut taken),
             Some((2, None))
         );
+    }
+
+    #[test]
+    fn a_frames_end_never_lands_on_another_frame() {
+        let (mut sink, shared) = feed_sink();
+        // the end of a frame of which no packet came, after a finished one
+        whole_frame(&mut sink, 1);
+        sink.frame_done(&report(2));
+        // the end of a newer frame while an older one is still open
+        sink.packet(3, 0, 2, Some(&[3; 2]));
+        sink.frame_done(&report(4));
+        let f = lock_feed(&shared);
+        let got: Vec<(u64, Option<u64>)> = f
+            .frames
+            .iter()
+            .map(|fr| (fr.timecode, fr.done.map(|(r, _)| r.timecode)))
+            .collect();
+        assert_eq!(got, [(1, Some(1)), (2, Some(2)), (3, None), (4, Some(4))]);
+    }
+
+    /// The receiver thread's wait: a datagram, a hung socket, a signal, an error.
+    #[test]
+    fn the_wait_says_when_to_receive() {
+        assert!(!readiness(None, 0).unwrap(), "nothing came");
+        assert!(readiness(None, libc::POLLIN).unwrap());
+        assert!(readiness(None, libc::POLLERR).unwrap(), "receive the error");
+        assert!(
+            readiness(None, libc::POLLHUP | libc::POLLIN).unwrap(),
+            "data first"
+        );
+        for hung in [libc::POLLHUP, libc::POLLNVAL] {
+            assert!(readiness(None, hung).is_err(), "{hung:#x} would spin");
+        }
+        let eintr = std::io::Error::from_raw_os_error(libc::EINTR);
+        assert!(!readiness(Some(eintr), 0).unwrap(), "a signal: wait again");
+        let ebadf = std::io::Error::from_raw_os_error(libc::EBADF);
+        assert!(readiness(Some(ebadf), 0).is_err());
+    }
+
+    /// A write to the wake fd ends the wait at once; with nothing to read it says so.
+    #[test]
+    fn the_wait_ends_on_a_wake_or_a_datagram() {
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        assert!(fd >= 0);
+        let wake = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+        let start = Instant::now();
+        assert!(
+            !wait_readable(rx.as_raw_fd(), wake.as_raw_fd(), Duration::from_millis(20)).unwrap()
+        );
+        assert!(start.elapsed() >= Duration::from_millis(15), "it waited");
+        let one = 1u64.to_ne_bytes();
+        assert_eq!(
+            unsafe { libc::write(wake.as_raw_fd(), one.as_ptr().cast(), 8) },
+            8
+        );
+        let start = Instant::now();
+        assert!(!wait_readable(rx.as_raw_fd(), wake.as_raw_fd(), Duration::from_secs(5)).unwrap());
+        assert!(start.elapsed() < Duration::from_secs(1), "woken at once");
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.send_to(b"x", rx.local_addr().unwrap()).unwrap();
+        assert!(wait_readable(rx.as_raw_fd(), wake.as_raw_fd(), Duration::from_secs(5)).unwrap());
+    }
+
+    #[test]
+    fn the_oldest_frame_is_taken_first_whatever_follows() {
+        let (mut sink, shared) = feed_sink();
+        let mut taken = Vec::new();
+        // a frame not yet taken, with a newer one behind it
+        sink.packet(1, 0, 2, Some(&[1; 2]));
+        sink.packet(2, 0, 2, Some(&[2; 2]));
+        assert_eq!(
+            take_front(&mut lock_feed(&shared), &mut taken),
+            Some((1, None))
+        );
+        // an end with no packet, with a newer frame behind it
+        let (mut sink, shared) = feed_sink();
+        sink.frame_done(&report(5));
+        sink.packet(6, 0, 2, Some(&[6; 2]));
+        let got = take_front(&mut lock_feed(&shared), &mut taken);
+        assert_eq!(got.map(|(tc, d)| (tc, d.is_some())), Some((5, true)));
     }
 
     #[test]
@@ -1483,6 +1583,118 @@ mod tests {
             lock_feed(&rx.feed).dropped_ends.is_empty(),
             "each counted once"
         );
+    }
+
+    #[test]
+    fn the_totals_count_both_kinds_of_dropped_frames() {
+        let rx = JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        lock(&rx.out).dropped_unread = 2;
+        lock_feed(&rx.feed).dropped = 3;
+        assert_eq!(rx.totals().dropped_unread, 5, "decoded and not decoded");
+    }
+
+    /// The link speed is read from the interface the slices arrive on.
+    #[test]
+    fn the_receiving_interface_is_named_from_the_slices() {
+        let mut rx =
+            JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.send_to(b"x", rx.local_addr().unwrap()).unwrap();
+        let start = Instant::now();
+        while rx.totals().malformed == 0 && start.elapsed() < Duration::from_secs(2) {
+            let _ = rx.poll(Duration::from_millis(5));
+        }
+        assert_eq!(rx.link_iface(), None, "named with the next report");
+        rx.core().refresh_link();
+        assert_eq!(rx.link_iface().as_deref(), Some("lo"));
+    }
+
+    /// The accessors read the receiver thread's core.
+    #[test]
+    fn the_accessors_read_the_core() {
+        let mut rx =
+            JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let buffer = rx.core().sock.recv_buffer();
+        assert!(buffer > 1, "{buffer}");
+        assert_eq!(rx.recv_buffer(), buffer);
+        let (gro, ts) = rx.core().sock.features();
+        let on = |b: bool| if b { "on" } else { "OFF" };
+        let line = rx.listen_line().unwrap();
+        let addr = rx.local_addr().unwrap();
+        assert_eq!(
+            line,
+            format!(
+                "jxs recv: listening on {addr} (GRO {}, kernel timestamps {}, receive buffer {buffer} bytes) (issue 1387)",
+                on(gro),
+                on(ts)
+            )
+        );
+        rx.set_late_ms(250.0);
+        assert_eq!(rx.config().late_ms, 250.0);
+        assert_eq!(rx.core().late_bound_ms(), 250.0);
+        assert_eq!(rx.link_mbps(), None);
+        rx.core().link_mbps = Some(2500);
+        assert_eq!(rx.link_mbps(), Some(2500));
+        assert_eq!(
+            rx.core().wait_slice(),
+            RECV_SLICE,
+            "no hold: the longest wait"
+        );
+    }
+
+    /// One poll waits for a whole picture whose packets come one by one, and returns it.
+    #[test]
+    fn one_poll_waits_for_the_picture_its_packets_make() {
+        use svt_jpegxs_sys::{Encoder, EncoderSettings};
+        let mut enc = Encoder::open(EncoderSettings::issue_1387(256, 64)).expect("encoder");
+        let mut packets = Vec::new();
+        enc.encode_frame(|_, b, _| packets.push(b.to_vec()))
+            .expect("encode");
+        let mut rx =
+            JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let to = rx.local_addr().unwrap();
+        let count = packets.len() as u8;
+        let sender = std::thread::spawn(move || {
+            let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            for (i, p) in packets.iter().enumerate() {
+                // the poll below is already waiting and takes each packet on its own
+                std::thread::sleep(Duration::from_millis(20));
+                let mut buf = Vec::new();
+                jxs_link::build_slice_datagrams(
+                    PacketHeader {
+                        camera_id: 5,
+                        timecode_100ns: 500,
+                        slice_index: i as u8,
+                        slice_count: count,
+                        offset: 0,
+                        slice_len: 0,
+                    },
+                    p,
+                    &mut buf,
+                )
+                .unwrap();
+                for d in buf.chunks(jxs_link::DATAGRAM_LEN) {
+                    tx.send_to(d, to).unwrap();
+                }
+            }
+        });
+        let f = rx
+            .poll(Duration::from_secs(5))
+            .unwrap()
+            .map(|f| f.timecode_100ns);
+        sender.join().unwrap();
+        assert_eq!(f, Some(500), "one poll, one picture: {:?}", rx.totals());
+    }
+
+    /// A dropped receiver's thread is gone with it: its socket is closed, the port free again.
+    #[test]
+    fn a_dropped_receiver_frees_its_socket() {
+        let mut rx =
+            JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let addr = rx.local_addr().unwrap();
+        let _ = rx.poll(Duration::from_millis(1));
+        drop(rx);
+        assert!(std::net::UdpSocket::bind(addr).is_ok(), "the port is free");
     }
 
     /// Dropping a receiver ends its thread at once, not after its wait.

@@ -69,3 +69,16 @@ fn an_empty_or_failed_mapping_is_an_error() {
     assert!(unsafe { Mapping::new(f.as_fd(), 1, 4096) }.is_err());
     assert!(unsafe { Mapping::new(f.as_fd(), u64::MAX, 4096) }.is_err());
 }
+
+#[test]
+fn unmapping_says_whether_it_worked() {
+    let f = memfd(4096);
+    let mut m = unsafe { Mapping::new(f.as_fd(), 0, 4096) }.unwrap();
+    let ptr = NonNull::new(m.bytes().as_mut_ptr()).unwrap();
+    // the test unmaps it itself
+    std::mem::forget(m);
+    // an address that is not page aligned: munmap refuses it
+    let off = NonNull::new(ptr.as_ptr().wrapping_add(1)).unwrap();
+    assert!(unsafe { unmap(off, 4096) }.is_err());
+    assert!(unsafe { unmap(ptr, 4096) }.is_ok());
+}

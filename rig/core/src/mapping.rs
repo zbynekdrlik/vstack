@@ -57,14 +57,22 @@ impl Mapping {
     }
 }
 
+/// Unmap `len` bytes at `ptr`.
+///
+/// # Safety
+/// Exactly a range [`Mapping::new`] mapped, never touched again.
+unsafe fn unmap(ptr: NonNull<u8>, len: usize) -> std::io::Result<()> {
+    if libc::munmap(ptr.as_ptr().cast(), len) != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: exactly the range `new` mapped, unmapped once.
-        if unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.len) } != 0 {
-            tracing::warn!(
-                "kms: unmapping a buffer: {}",
-                std::io::Error::last_os_error()
-            );
+        if let Err(e) = unsafe { unmap(self.ptr, self.len) } {
+            tracing::warn!("kms: unmapping a buffer: {e}");
         }
     }
 }
