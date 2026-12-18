@@ -107,12 +107,12 @@ fn main() {
     let mut targets = Vec::new();
     let mut pollers = Vec::new();
     let decoded: Vec<Arc<AtomicU64>> = (0..cameras).map(|_| Arc::new(AtomicU64::new(0))).collect();
-    for cam in 0..cameras {
+    for (cam, decoded) in decoded.iter().enumerate() {
         let mut cfg = ReceiverConfig::new("127.0.0.1:0".parse().unwrap());
         cfg.hold_ms = 27;
         let mut rx = JxsReceiver::bind(cfg).expect("bind");
         targets.push(rx.local_addr().unwrap());
-        let (stop, count) = (Arc::clone(&stop), Arc::clone(&decoded[cam]));
+        let (stop, count) = (Arc::clone(&stop), Arc::clone(decoded));
         pollers.push(
             std::thread::Builder::new()
                 .name(format!("poll-{cam}"))

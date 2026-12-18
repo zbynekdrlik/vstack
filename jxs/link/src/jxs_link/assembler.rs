@@ -745,7 +745,7 @@ mod tests {
             back: vec![vec![0xEE; 7], vec![0xDD; 9000]],
             done: 0,
         };
-        let mut push_all = |a: &mut FrameAssembler, sink: &mut Owning, tc: u64, sizes: &[usize]| {
+        let push_all = |a: &mut FrameAssembler, sink: &mut Owning, tc: u64, sizes: &[usize]| {
             for d in frame(tc, sizes).iter().flatten() {
                 let h = PacketHeader::decode(d).unwrap();
                 a.push(&h, &d[HEADER_LEN..], 1, sink);
