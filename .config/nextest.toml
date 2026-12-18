@@ -167,7 +167,6 @@ not test(/jxs_resend_bench::/) & not (
   | (binary_id(vcapture::genlock_n2_grid_parity_1367) & test(=c_n2_tick_and_target_match_the_rust_authority_1367))
   | (binary_id(vcapture::genlock_phase_baseline_1302) & test(=the_widget_tick_matches_the_reference_and_a_reattach_stays_locked_1302))
   | (binary_id(vcapture::genlock_shallow_depth_parity_1367) & test(=c_n1_shallow_depth_matches_the_rust_authority_1367))
-  | (binary_id(vcapture::power_button_1539) & test(=a_double_press_behind_a_queue_of_other_events_still_flips_the_preview_1539))
   | (binary_id(vcapture::power_button_1539) & test(=a_double_press_whose_presses_are_all_echoed_is_still_a_double_1539))
   | (binary_id(vcapture::power_button_1539) & test(=a_quick_double_press_flips_the_preview_1539))
   | (binary_id(vcapture::power_button_1539) & test(=a_single_press_changes_nothing_1566))

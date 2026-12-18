@@ -207,3 +207,14 @@ fn a_double_press_whose_presses_are_all_echoed_is_still_a_double_1539() {
         "one double, never two (an un-deduplicated echo pair flips it back)"
     );
 }
+
+/// The loop runs at all: the fastest proof, a double press seen within the window (the mutation
+/// gate's profile leaves out the slower tests above).
+#[test]
+fn the_loop_sees_a_double_press_1501() {
+    let rig = Rig::start(1);
+    rig.press(0);
+    std::thread::sleep(Duration::from_millis(60));
+    rig.press(0);
+    assert!(rig.wait_preview(PreviewSource::Local, Duration::from_millis(1000)));
+}
