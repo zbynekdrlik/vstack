@@ -115,3 +115,21 @@ fn failed_writes_are_counted_with_the_last_error() {
     assert_eq!(j["last_error_age_ms"], 1_000, "a past error reads as past");
     assert_eq!(j["frames_presented"], 0);
 }
+
+/// PP cam4 18.12.2026 20:50 (v1.9.12): no /dev/fb0, every HDMI connector disconnected, and
+/// video.json read `connected: true`. The display thread had not read a connector yet, so it knows
+/// no monitor; the wait for the framebuffer reads them.
+#[test]
+fn a_display_waiting_for_its_framebuffer_is_connected_only_by_what_it_read() {
+    let d = DisplayStatus::default();
+    d.note_phase(DisplayPhase::WaitingForFramebuffer);
+    let s = d.snapshot(Instant::now());
+    assert!(!s.connected(), "no connector read yet");
+    assert_eq!(s.to_json()["connected"], false);
+    d.note_connectors(Some(vec![]));
+    assert!(!d.snapshot(Instant::now()).connected(), "all disconnected");
+    d.note_connectors(Some(vec!["card0-HDMI-A-1".into()]));
+    let s = d.snapshot(Instant::now());
+    assert!(s.connected(), "a monitor plugged in before /dev/fb0 exists");
+    assert_eq!(s.to_json()["state"], "waiting_for_framebuffer");
+}
