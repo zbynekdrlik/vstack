@@ -1,5 +1,5 @@
 //! Issue 1487: the vstack source the tests read. vstack#72: this crate is a member of the vstack
-//! workspace (`cambox/`), so the vstack source is the workspace this checkout builds, one directory
+//! workspace (`vcapture/`), so the vstack source is the workspace this checkout builds, one directory
 //! up; it was cargo's git checkout of the pinned tag while the crate lived in camera-box.
 //! Use with `#[path = "support/vstack.rs"] mod vstack;`.
 
@@ -12,7 +12,7 @@ pub fn root() -> PathBuf {
     let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = crate_dir
         .parent()
-        .expect("cambox/ sits inside the vstack workspace")
+        .expect("vcapture/ sits inside the vstack workspace")
         .to_path_buf();
     assert!(
         root.join("rig/core/Cargo.toml").exists(),

@@ -9,9 +9,9 @@ exclude_globs = [
   # vstack#72, camera-box's `-e` set as it was: the probe's hardware glue (painter/reader/run/fb/
   # multi_reader drive /dev/fb0, DRM and NDI; colour_sample runs ffmpeg on a recording) and two
   # probe CLIs, verified by the on-device loopback E2E, not by unit tests.
-  "cambox/src/probe/painter.rs", "cambox/src/probe/reader.rs", "cambox/src/probe/run.rs",
-  "cambox/src/probe/fb.rs", "cambox/src/probe/multi_reader.rs", "cambox/src/probe/colour_sample.rs",
-  "cambox/src/bin/frame-probe.rs", "cambox/src/bin/jxs-recv-probe.rs",
+  "vcapture/src/probe/painter.rs", "vcapture/src/probe/reader.rs", "vcapture/src/probe/run.rs",
+  "vcapture/src/probe/fb.rs", "vcapture/src/probe/multi_reader.rs", "vcapture/src/probe/colour_sample.rs",
+  "vcapture/src/bin/frame-probe.rs", "vcapture/src/bin/jxs-recv-probe.rs",
 ]
 # cargo-mutants builds in copies of the tree with a cold target dir, so no CI cache step helps it.
 
@@ -204,6 +204,12 @@ exclude_re = [
   # wall/monotonic clock reads; the async capture loop; the DRM/KMS page-flip presenter and the
   # fbcon bind; the recording decode, partial-JSON file I/O and pixel-proof extraction; the
   # colour-gate ffmpeg pass. The pure decisions they drive are mutated and tested.
-  '^cambox/src/.*(NdiSender::send_frame_data|NdiSender::set_external_pacing|\bwall_clock_ns\b|\brun_capture_loop\b|\bclock_ns\b|KmsPresenter|fbcon::)',
-  '^cambox/src/.*(\bdecode_for\b|\bextract_partial\b|\brun_merge\b|RecordingPartial::save|RecordingPartial::load|\breport_recording_diag\b|\bbuild_node_colour_fail\b)',
+  '^vcapture/src/.*(NdiSender::send_frame_data|NdiSender::set_external_pacing|\bwall_clock_ns\b|\brun_capture_loop\b|\bclock_ns\b|KmsPresenter|fbcon::)',
+  '^vcapture/src/.*(\bdecode_for\b|\bextract_partial\b|\brun_merge\b|RecordingPartial::save|RecordingPartial::load|\breport_recording_diag\b|\bbuild_node_colour_fail\b)',
+  # vstack#72 (v1.9.7), device-bound, not equivalent: the capture binary's entry (config, the V4L2
+  # device, NDI and its threads; its pure parts, Args and resolve_display_config, are tested) and
+  # the power button's device discovery (opens /dev/input/event*, none in CI; the loop it starts,
+  # run_power_button_loop, is driven by tests/power_button_1539.rs through pipes).
+  '^vcapture/src/main\.rs:[0-9]+:[0-9]+: replace main -> .*$',
+  '^vcapture/src/power_button\.rs:[0-9]+:[0-9]+: replace run_power_button_monitor with \(\)$',
 ]

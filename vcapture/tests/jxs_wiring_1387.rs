@@ -187,12 +187,12 @@ fn in_burn_mode_the_link_moves_to_the_burn_thread_and_production_keeps_the_raw_o
 #[test]
 fn the_deployed_appliance_and_the_probe_tools_are_built_with_the_codec() {
     let ci = vstack::read(".github/workflows/ci.yml");
+    assert!(
+        ci.contains("cargo build --locked --release -p vcapture --features jxs --bin vcapture\n")
+    );
+    assert!(ci.contains("cargo build --locked --release -p vcapture --features probe,jxs \\"));
     assert!(ci.contains(
-        "cargo build --locked --release -p camera-box --features jxs --bin camera-box\n"
-    ));
-    assert!(ci.contains("cargo build --locked --release -p camera-box --features probe,jxs \\"));
-    assert!(ci.contains(
-        "cargo build --locked --release -p camera-box --features jxs --bin jxs-recv-probe\n"
+        "cargo build --locked --release -p vcapture --features jxs --bin jxs-recv-probe\n"
     ));
     assert!(ci.contains("cp target/release/jxs-recv-probe \"$RUNNER_TEMP/probe/\""));
     assert!(ci.contains("          name: cambox-linux-amd64\n"));

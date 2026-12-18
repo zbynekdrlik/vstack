@@ -1,4 +1,5 @@
-//! issue 1593: `camera-box --version` names the BUILD, not only the release number.
+//! issue 1593: `vcapture --version` (camera-box's before vstack 1.9.7) names the BUILD, not only
+//! the release number.
 //!
 //! The 12.12.2026 rig ran an unreleased dev build that read `camera-box 1.8.31`, exactly what the
 //! 1.8.31 release will read. The version now carries semver build metadata: the commit
@@ -7,11 +8,11 @@
 use std::process::Command;
 
 fn version_line() -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_camera-box"))
+    let out = Command::new(env!("CARGO_BIN_EXE_vcapture"))
         .arg("--version")
         .output()
-        .expect("run camera-box --version");
-    assert!(out.status.success(), "camera-box --version failed: {out:?}");
+        .expect("run vcapture --version");
+    assert!(out.status.success(), "vcapture --version failed: {out:?}");
     String::from_utf8(out.stdout)
         .expect("utf-8")
         .trim_end()
@@ -20,8 +21,8 @@ fn version_line() -> String {
 
 fn build_part(line: &str) -> String {
     let rest = line
-        .strip_prefix("camera-box ")
-        .unwrap_or_else(|| panic!("no `camera-box ` prefix: {line:?}"));
+        .strip_prefix("vcapture ")
+        .unwrap_or_else(|| panic!("no `vcapture ` prefix: {line:?}"));
     let (version, build) = rest
         .split_once('+')
         .unwrap_or_else(|| panic!("no `+build` metadata in {line:?}"));

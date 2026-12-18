@@ -36,9 +36,9 @@ paths:
 - Each new required CI job: ask airuleset by peer to add it to the `main requires CI` ruleset.
 - A new workspace crate gets its own `cargo nextest run --locked -p <crate>` step in the `Test`
   job (each crate is tested alone, as an app that pins it builds it). The coverage job's
-  `--workspace` run does not replace it. Exception: `cambox` (camera-box, ~2900 tests, its own
+  `--workspace` run does not replace it. Exception: `vcapture` (the capture program, ~2800 tests, its own
   inputs) runs alone in its own `Test (cambox)` job, which `mutants-shard` also needs before it
-  skips the baseline (vstack#72, `.claude/rules/cambox.md`).
+  skips the baseline (vstack#72, `.claude/rules/vcapture.md`).
 - A moved test can pass for the wrong reason. When a test asserts `None` from a function with
   several early returns, check which return fires. vstack#8 batch 3 found a band test that
   `square_span` rejected before the band check ran.
@@ -60,6 +60,6 @@ paths:
   decodes, the painter, the 8-hour benches): the rest runs in ~40 s on dev1. They still run in
   `Test (cambox)`. A mutant only such a slow test kills shows as MISSED: write a fast unit test
   for it. A new slow cambox test, or a TIMEOUT again: re-measure with `NEXTEST_PROFILE=mutants
-  cargo nextest run -p camera-box --all-features --all-targets --status-level pass` and regenerate
+  cargo nextest run -p vcapture --all-features --all-targets --status-level pass` and regenerate
   the list.
-
+- cargo-mutants also mutates the operators in module-level `const` items, with no `in <fn>` suffix on the mutant's name. An OR of flags with no bit in common (`EFD_CLOEXEC | EFD_NONBLOCK`) gives the same value with `^`. Exclude it in `.cargo/mutants.toml` with that reason, pinned by the file and the exact operator (vstack#97).

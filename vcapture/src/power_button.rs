@@ -1,8 +1,9 @@
-//! The cambox power button (split out of `intercom.rs`, issue 1539). A single press toggles the
-//! cameraman's microphone, the ONE shared `muted` flag the intercom loop gates its VBAN send on; a
-//! double press flips the cameraman preview (issue 1501). Device discovery opens every
+//! The cambox power button (issue 1501, split out of the intercom with issue 1539). A double press
+//! flips the cameraman preview. A single press does nothing here: it toggled the in-program
+//! intercom's microphone, and that intercom left this crate (camera-box issue 1566; every camera
+//! runs intercom-cambox.service since 17.12.2026). Device discovery opens every
 //! `/dev/input/eventN` that supports KEY_POWER; [`run_power_button_loop`] reads them, so a test can
-//! drive the real loop through pipe fds (`tests/intercom_power_button_1539.rs`).
+//! drive the real loop through pipe fds (`tests/power_button_1539.rs`).
 
 use evdev::{Device, Key};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,21 +43,19 @@ fn is_power_key_press(event: &[u8; 24]) -> bool {
     event_type == 1 && event_code == 116 && event_value == 1
 }
 
-/// Issue 1501: the power button. A single press toggles the microphone (after the double-press
-/// window, `crate::button_press`), a double press flips the cameraman preview between the strih NDI
-/// feed and the local camera (`crate::preview_tap::PreviewSwitch`). Spawned by main.rs for every
-/// box, intercom or not.
+/// Issue 1501: the power button. A double press flips the cameraman preview between the strih NDI
+/// feed and the local camera (`crate::preview_tap::PreviewSwitch`); a single press (told apart after
+/// the double-press window, `crate::button_press`) is only logged. Spawned by main.rs for every box.
 pub fn run_power_button_monitor(
-    muted: Arc<AtomicBool>,
     preview: Arc<crate::preview_tap::PreviewSwitch>,
     running: Arc<AtomicBool>,
 ) {
     let devices = find_power_buttons();
     if devices.is_empty() {
-        tracing::warn!("No power button found - mute toggle disabled");
+        tracing::warn!("No power button found - the preview's double press is off");
         return;
     }
-    run_power_button_loop(devices, muted, preview, running);
+    run_power_button_loop(devices, preview, running);
 }
 
 /// The power-button loop over already-open input-event fds (`(path, fd)`, the fds are owned and
@@ -64,7 +63,6 @@ pub fn run_power_button_monitor(
 /// pipe fds carrying real 24-byte `input_event` structs (issue 1539).
 pub fn run_power_button_loop(
     devices: Vec<(String, i32)>,
-    muted: Arc<AtomicBool>,
     preview: Arc<crate::preview_tap::PreviewSwitch>,
     running: Arc<AtomicBool>,
 ) {
@@ -76,7 +74,7 @@ pub fn run_power_button_loop(
     }
 
     tracing::info!(
-        "Power button mute toggle enabled ({} devices)",
+        "Power button: double press flips the preview ({} devices)",
         devices.len()
     );
     let mut event_buf = [0u8; 24];
@@ -87,11 +85,8 @@ pub fn run_power_button_loop(
     let mut last_path = String::new();
     let act = |action: crate::button_press::PressAction, path: &str| match action {
         crate::button_press::PressAction::Single => {
-            let was_muted = muted.fetch_xor(true, Ordering::Relaxed);
-            let now_muted = !was_muted;
             tracing::info!(
-                "🎤 Microphone {} (via {}, single press)",
-                if now_muted { "MUTED" } else { "UNMUTED" },
+                "power button: single press (via {}): no action here; the microphone is intercom-cambox.service's",
                 path
             );
         }
@@ -114,7 +109,8 @@ pub fn run_power_button_loop(
         if let Some(a) = classifier.tick(now_ms) {
             act(a, &last_path);
         }
-        // owner 13.11.2026: `systemctl kill -s SIGUSR1 --kill-whom=main camera-box` = one double press
+        // owner 13.11.2026: `systemctl kill -s SIGUSR1 --kill-whom=main <capture service>` = one
+        // double press
         if crate::preview_tap::take_preview_toggle_request() {
             act(crate::button_press::PressAction::Double, "SIGUSR1");
         }

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# vstack#72: the C-vs-Rust parity tests of cambox/ read the vendored libobs / DistroAV C that stays
+# vstack#72: the C-vs-Rust parity tests of vcapture/ read the vendored libobs / DistroAV C that stays
 # in camera-box (it goes to the obs project), and three of them also read the rig scripts that mirror
 # the same constants (they stay in camera-box / go to dcontroller). They read these files from
-# camera-box's freeze commit, fetched here into cambox/ (gitignored, never committed), locally and
+# camera-box's freeze commit, fetched here into vcapture/ (gitignored, never committed), locally and
 # in CI:
-#   scripts/fetch-cambox-vendor.sh   fetch them unless cambox/ already holds that commit's copy
+#   scripts/fetch-vcapture-vendor.sh   fetch them unless vcapture/ already holds that commit's copy
 # Only these paths of that one commit are fetched (a shallow, blob-filtered, sparse checkout).
 set -euo pipefail
 
@@ -21,18 +21,18 @@ paths=(
 )
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-cambox="$root/cambox"
-stamp="$cambox/vendor/.camera-box-commit"
+crate_dir="$root/vcapture"
+stamp="$crate_dir/vendor/.camera-box-commit"
 
 have=0
 if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$commit" ]; then
   have=1
   for p in "${paths[@]}"; do
-    [ -e "$cambox/$p" ] || have=0
+    [ -e "$crate_dir/$p" ] || have=0
   done
 fi
 if [ "$have" = 1 ]; then
-  echo "cambox/ holds camera-box@${commit}'s vendor/ and scripts already"
+  echo "vcapture/ holds camera-box@${commit}'s vendor/ and scripts already"
   exit 0
 fi
 
@@ -56,16 +56,16 @@ for p in "${paths[@]}"; do
   fi
 done
 
-rm -rf "$cambox/vendor"
-mv "$work/vendor" "$cambox/vendor"
+rm -rf "$crate_dir/vendor"
+mv "$work/vendor" "$crate_dir/vendor"
 for p in "${paths[@]}"; do
   case "$p" in
     vendor/) ;;
     *)
-      mkdir -p "$(dirname "$cambox/$p")"
-      cp "$work/$p" "$cambox/$p"
+      mkdir -p "$(dirname "$crate_dir/$p")"
+      cp "$work/$p" "$crate_dir/$p"
       ;;
   esac
 done
 echo "$commit" > "$stamp"
-echo "cambox/vendor and ${#paths[@]} paths <- camera-box@${commit} ($(du -sh "$cambox/vendor" | cut -f1))"
+echo "vcapture/vendor and ${#paths[@]} paths <- camera-box@${commit} ($(du -sh "$crate_dir/vendor" | cut -f1))"

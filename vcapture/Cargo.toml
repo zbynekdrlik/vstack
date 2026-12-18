@@ -1,5 +1,5 @@
 [package]
-name = "camera-box"
+name = "vcapture"
 version.workspace = true
 edition = "2021"
 authors = ["zbynekdrlik"]
@@ -12,15 +12,10 @@ name = "camera_box"
 path = "src/lib.rs"
 
 [[bin]]
-name = "camera-box"
+name = "vcapture"
 path = "src/main.rs"
 
 [dependencies]
-# Shared VBAN codec: the appliance's `src/vban.rs` re-exports this crate from the intercom project's
-# release (issue 1487). camera-box's scripts/intercom-release.pin named the same tag; the in-program
-# intercom leaves this crate with camera-box issue 1566.
-# Pure (only `anyhow`, already a root dep), cross-platform.
-intercom-vban = { git = "https://github.com/zbynekdrlik/intercom", tag = "v1.9.58" }
 
 # Issue 1487: the JPEG XS link, the rig primitives, the QPSK marker protocol and the burn geometry
 # are vstack crates; src/lib.rs re-exports them at their old paths. vstack#72: the crate is a member
@@ -77,8 +72,8 @@ image = { version = "0.25", optional = true, default-features = false, features 
 # Offline spool mode: lz4 compression for captured frame spool files (probe only).
 lz4_flex = { version = "0.11", optional = true }
 
-# Linux-ONLY dependencies (#193). The camera APPLIANCE (v4l capture, ALSA/cpal
-# intercom audio, evdev power button) and the probe HARDWARE GLUE (drm/KMS page-flip
+# Linux-ONLY dependencies (#193). The camera APPLIANCE (v4l capture, ALSA for the probe's
+# audio marker, evdev power button) and the probe HARDWARE GLUE (drm/KMS page-flip
 # presenter, /dev/fb0 ioctl via libc) only build on Linux — the cameras are x86_64
 # Ubuntu. Confining them to cfg(target_os="linux") lets the probe TOOLING
 # (recording-verdict) cross-build for Windows without pulling these in, so the #193
@@ -89,10 +84,11 @@ lz4_flex = { version = "0.11", optional = true }
 v4l = "0.14"
 # Low-level system calls (real-time scheduling, memory locking, /dev/fb0 ioctl)
 libc = "0.2"
-# Audio I/O for VBAN intercom (the alsa crate; cpal was a dependency no code used). vstack#72: alsa
+# Audio I/O for the probe's QPSK audio marker (the alsa crate; the VBAN intercom that also used it
+# left with camera-box issue 1566). vstack#72: alsa
 # 0.11, the one vdisplay's cpal 0.18 links: a workspace links one alsa-sys (`links = "alsa"`).
-alsa = "0.11"
-# Input device events (for power button mute)
+alsa = { version = "0.11", optional = true }
+# Input device events (the power button's preview double press)
 evdev = "0.12"
 # DRM/KMS page-flip presenter for the tear-free 1:1 painter (#79, Linux-only, probe).
 drm = { version = "0.15", optional = true }
@@ -120,7 +116,7 @@ criterion = { version = "0.5", features = ["html_reports"] }
 # build) `dep:drm` resolves to nothing because the dependency does not exist there,
 # so the probe feature still activates the cross-platform crates (image/rqrr/…) while
 # the KMS/fb modules that need drm are cfg(target_os="linux")-gated out.
-probe = ["dep:crc", "dep:qrcode", "dep:rqrr", "dep:image", "dep:drm", "dep:drm-ffi", "dep:lz4_flex"]
+probe = ["dep:crc", "dep:qrcode", "dep:rqrr", "dep:image", "dep:drm", "dep:drm-ffi", "dep:lz4_flex", "dep:alsa"]
 # Issue 1387: the JPEG XS link's encoder/decoder (the cambox sender + the jxs-recv-probe bin).
 # Linux-only dependency, like drm above: on another target the feature enables nothing.
 jxs = ["dep:svt-jpegxs-sys", "camera-box-jxs/jxs"]
