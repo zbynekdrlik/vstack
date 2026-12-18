@@ -30,12 +30,10 @@ pub const POOL_CAP: usize = 3;
 /// re-announce check runs while no frame comes).
 pub const IDLE_TICK: Duration = Duration::from_millis(500);
 
-/// SCHED_FIFO priority of the `ndi-send` thread: above the JPEG XS encoders, whose load would
-/// otherwise starve it, and below the capture thread, which it must never preempt.
+/// SCHED_FIFO priority of the `ndi-send` thread on the capture core: below the capture thread,
+/// which preempts it on every frame and must never wait for it.
 pub const NDI_SEND_FIFO_PRIORITY: i32 = 60;
 // `affinity` is Linux only; the probe tools also build for Windows.
-#[cfg(target_os = "linux")]
-const _: () = assert!(NDI_SEND_FIFO_PRIORITY > crate::affinity::JXS_ENCODER_FIFO_PRIORITY);
 #[cfg(target_os = "linux")]
 const _: () = assert!(NDI_SEND_FIFO_PRIORITY < crate::affinity::CAPTURE_FIFO_PRIORITY);
 
@@ -48,12 +46,23 @@ pub struct NdiSendPlacement {
 }
 
 /// The `ndi-send` thread's placement on a box with `capture_core` and the `general` cores the
-/// auxiliary threads share.
+/// auxiliary threads share (vstack#97). The NDI SDK's encode inside the send costs about half a
+/// core. On the capture core it runs where 1.9.9's capture thread ran it, below the capture. On
+/// the general cores at FIFO it preempted the JPEG XS encoders and packet thread, and the paced
+/// slices went out late (PP cam6/cam7, 1.9.12). Without a capture core it stays SCHED_OTHER on
+/// its own cores, so it never preempts JPEG XS. `general` is not used: it is in the signature so
+/// a caller passes the whole split.
 pub fn ndi_send_placement(capture_core: Option<usize>, general: &[usize]) -> NdiSendPlacement {
-    let _ = capture_core;
-    NdiSendPlacement {
-        cores: Some(general.to_vec()),
-        fifo: Some(NDI_SEND_FIFO_PRIORITY),
+    let _ = general;
+    match capture_core {
+        Some(core) => NdiSendPlacement {
+            cores: Some(vec![core]),
+            fifo: Some(NDI_SEND_FIFO_PRIORITY),
+        },
+        None => NdiSendPlacement {
+            cores: None,
+            fifo: None,
+        },
     }
 }
 
