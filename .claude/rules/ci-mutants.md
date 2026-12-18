@@ -44,7 +44,7 @@ paths:
   `square_span` rejected before the band check ran.
 
 - Device-bound code (a V4L2 stream, an ioctl wrapper) cannot be mutated usefully in CI, which has no device. First move its decisions and counters into pure, tested types (vstack#8: `CaptureTally`, `ControlReport::has_issues`). Then exclude only the plumbing that is left, by function, with a comment that says it is device-bound, not equivalent. Diff `--list` with and without `--no-config` to prove the excludes match only missed or unviable mutants.
-- A loop counter mutated `+=` to `*=` from 0 hangs the test, and the gate reports a TIMEOUT that fails the shard after 120 s. Write the loop with `step_by` so that mutant does not exist.
+- A loop counter mutated `+=` to `*=` from 0 hangs the test, and the gate reports a TIMEOUT that fails the shard after 240 s. Write the loop with `step_by` so that mutant does not exist.
 - A mutant that makes a bounded loop endless can kill a CI shard with no mutant reported: if each turn allocates (a test fake's call log, a closure's Vec), the runner VM runs out of memory and GitHub logs "The runner has received a shutdown signal" well before the 120 s per-mutant timeout. Locally it passes on a big box. Reproduce with `ulimit -v 8000000` and `--shard N/4`, then grep `mutants.out/log` for "memory allocation". Fix it in the test double: cap its calls and `std::process::abort()` past the cap (vstack#8, `MAX_FAKE_CALLS` in `av/ndi/src/ndi_gate_tests.rs`).
 - Each mutant runs under the nextest profile `mutants` (`NEXTEST_PROFILE=mutants` in both mutation workflows; set it locally too). The profile's `default-filter` keeps live, CPU-hungry benches (vstack#38's `jxs_resend_bench`, 10 s and every test thread) out of the per-mutant suite. The units such a bench drives need their own unit tests that kill the mutants.
 - **Memory: run mutants locally with `--jobs 1`** (and the `mutants` profile's 2 test threads). A live-codec test process holds 1.5-3 GB. On 30.11.2026 `--jobs 2` with a test per CPU filled dev1's 32 GB, the OOM killer hit other accounts and every session froze. This account now has a 12 GB cap, and past it its own processes are killed.
@@ -62,4 +62,10 @@ paths:
   for it. A new slow cambox test, or a TIMEOUT again: re-measure with `NEXTEST_PROFILE=mutants
   cargo nextest run -p vcapture --all-features --all-targets --status-level pass` and regenerate
   the list.
+- **The diff gate's per-mutant timeout is 240 s (vstack#97):** cargo-mutants' two build dirs each
+  start their FIRST test phase cold: nextest ran its first test 106-110 s after the phase began
+  (2-3 s on every later mutant), so at 120 s the first two mutants of a shard had ~15 s of tests
+  and a caught mutant (failed at 13.6 s) still read TIMEOUT (run 50359049580). Before raising it
+  again, read the timed-out mutant's log in the `mutants-out-N` artifact: nextest's `Summary [t]`
+  against the phase's 240 s tells the cold start from a slow or hung test.
 - cargo-mutants also mutates the operators in module-level `const` items, with no `in <fn>` suffix on the mutant's name. An OR of flags with no bit in common (`EFD_CLOEXEC | EFD_NONBLOCK`) gives the same value with `^`. Exclude it in `.cargo/mutants.toml` with that reason, pinned by the file and the exact operator (vstack#97).
