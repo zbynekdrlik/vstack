@@ -569,7 +569,9 @@ async fn run_capture_loop(
         sender.set_external_pacing(true);
     }
     tracing::info!("NDI sender ready, streaming as '{}'", ndi_name);
-    tracing::info!("ZERO-COPY mode: AVX2 SIMD + sync send for lowest latency");
+    tracing::info!(
+        "NDI send on its own thread (vstack#97): the capture thread hands each emitted frame over and never waits for a late NDI receiver"
+    );
 
     // #105 node 2 — cam1 grab recorder (TEST mode). Connect BEFORE the loop so the
     // dev1 ffmpeg listener is bound and the sidecar header is written; a connect
@@ -1003,6 +1005,54 @@ async fn run_capture_loop(
             burn_handle = Some(handle);
         }
 
+        // vstack#97 item 5 — PRODUCTION: the NDI sender lives on its own `ndi-send` thread. The
+        // capture thread copies each emitted frame into a pooled buffer and hands it over without
+        // waiting, so a late NDI receiver (PP 18.12.2026: shading's service on strih-pp) costs
+        // only NDI frames, never a captured frame or the JPEG XS program path. In burn mode the
+        // cam1-burn thread owns the sender and there is no hand-off.
+        #[cfg(feature = "probe")]
+        let production_sender = capture_sender.take();
+        #[cfg(not(feature = "probe"))]
+        let production_sender = Some(sender);
+        let mut ndi_send_handle: Option<std::thread::JoinHandle<()>> = None;
+        let ndi_handoff = match production_sender {
+            Some(production_sender) => {
+                let (handoff, rx) =
+                    camera_box::ndi_send_thread::channel::<camera_box::capture::FrameInfo>();
+                // #944 — only a CONFIRMED send proves the NDI output is live, so the `ndi-send`
+                // thread stamps the emit liveness itself; a send that errors, or one stuck behind
+                // a dead receiver, stamps nothing.
+                let liveness = Arc::clone(&emit_liveness_capture);
+                let epoch = wedge_watchdog_epoch;
+                let handle = camera_box::ndi_send_thread::spawn(
+                    rx,
+                    || camera_box::affinity::pin_off_capture_core("ndi-send"),
+                    production_sender,
+                    move |sender: &mut NdiSender, buf, info, tc| {
+                        // #286 — the CAPTURE-based genlock timecode (or a repeat's own boundary)
+                        // is stamped as handed over, never re-derived at send time.
+                        match sender.send_frame_zero_copy(buf, *info, tc) {
+                            Ok(()) => liveness.note_emit(epoch.elapsed().as_nanos() as u64),
+                            Err(e) => tracing::error!("Failed to send frame: {}", e),
+                        }
+                    },
+                    |sender: &mut NdiSender| {
+                        // #297 — re-announce the NDI sender if the host's usable network changed
+                        // (boot race / link flap), so the NDI finders rediscover this box.
+                        // Throttled inside to REANNOUNCE_POLL_INTERVAL; a stable network is a
+                        // no-op.
+                        if let Err(e) = sender.maybe_reannounce() {
+                            tracing::warn!("#297 NDI sender re-announce check failed: {}", e);
+                        }
+                    },
+                )
+                .expect("spawn ndi-send thread");
+                ndi_send_handle = Some(handle);
+                Some(handoff)
+            }
+            None => None,
+        };
+
         // Genlock decimation state: emit the first capture at/after each target
         // wall-clock boundary, skip the rest. interval_ns 0 => decimation off.
         let out_interval_ns: u64 = genlock_fps
@@ -1033,13 +1083,14 @@ async fn run_capture_loop(
             // #707 B1 — snapshot the emit counter before the frame closure so the per-second ring
             // can attribute exactly this frame's emit (0 or 1) after it returns.
             let emit_before = emit_count;
-            // #944 — did THIS iteration actually DISPATCH a good frame to NDI (a confirmed
-            // production send, or a queued burn job)? This is the emit-liveness signal, distinct
-            // from `emit_count` (which increments even on a production send Err, for rate stats):
-            // a persistently-failing send is itself a silent-frozen mode, so it must NOT advance
-            // the heartbeat. Reset per iteration; set inside the closure only on a confirmed
-            // dispatch.
+            // #944 — did THIS iteration queue a burn job (the burn thread sends it)? The burn
+            // path's emit-liveness signal, distinct from `emit_count`. The production NDI send
+            // runs on the `ndi-send` thread, which stamps the liveness on each CONFIRMED send
+            // itself (vstack#97 item 5), so outside burn mode this stays false.
+            #[cfg(feature = "probe")]
             let mut frame_dispatched = false;
+            #[cfg(not(feature = "probe"))]
+            let frame_dispatched = false;
             // #1167 — snapshot the corrupted-buffer counter before process_frame. A corrupted
             // buffer (V4L2_BUF_FLAG_ERROR / short) is DROPPED inside process_frame BEFORE the
             // callback (capture.rs), so it never reaches decimation_gate.poll below: at an over-rate
@@ -1306,6 +1357,8 @@ async fn run_capture_loop(
                 let burn_jxs_current: std::cell::Cell<
                     Option<camera_box::probe::burn_jxs::BurnJxsOffer>,
                 > = std::cell::Cell::new(None);
+                // vstack#97 item 5 — the NDI timecodes of this iteration, handed over in one job.
+                let mut ndi_timecodes: Vec<i64> = Vec::new();
                 let mut emit_one = |emit_timecode_100ns: i64| {
                     // #275b ASYNC BURN PATH (test mode: probe + CAMERA_BOX_BURN_RUN_ID).
                     #[cfg(feature = "probe")]
@@ -1376,24 +1429,11 @@ async fn run_capture_loop(
                         return; // handed to the burn thread; the sender lives there now
                     }
 
-                    // PRODUCTION / non-burn path: zero-copy direct send. Under the probe build the
-                    // sender lives in `capture_sender`; it moves to the burn thread ONLY when the burn
-                    // is active, and then the handoff above handles every frame and returns — so this
-                    // path is reached only when the burn is inactive (`capture_sender` = Some).
-                    #[cfg(feature = "probe")]
-                    let sender = capture_sender
-                        .as_mut()
-                        .expect("capture_sender is present whenever the burn is inactive");
-                    // #286 BUG SITE #2 FIX — pass the CAPTURE-based genlock timecode through so
-                    // send_frame_zero_copy stamps the real capture instant (or the repeat's own
-                    // boundary), never re-deriving an arrival-based boundary at send time.
-                    match sender.send_frame_zero_copy(data, info, emit_timecode_100ns) {
-                        // #944 — only a CONFIRMED send proves the NDI output is live; a send that errors
-                        // is itself a silent-frozen mode (nothing reaches NDI while every health signal
-                        // stays green), so it must NOT advance the emit-liveness heartbeat.
-                        Ok(()) => frame_dispatched = true,
-                        Err(e) => tracing::error!("Failed to send frame: {}", e),
-                    }
+                    // PRODUCTION / non-burn path (vstack#97 item 5): the frame's timecodes are
+                    // gathered here (the starvation repeats, then the frame's own) and the frame is
+                    // handed to the `ndi-send` thread ONCE, after the current frame's `emit_one`
+                    // below. #944 — that thread stamps the emit liveness on each confirmed send.
+                    ndi_timecodes.push(emit_timecode_100ns);
                     emit_count += 1; // reached only when the frame passed the gate
                     tee_grab(data);
                 };
@@ -1508,6 +1548,13 @@ async fn run_capture_loop(
                     }));
                 }
                 emit_one(capture_timecode_100ns);
+                // vstack#97 item 5 — one hand-off for the repeats and the current frame: a copy into
+                // a pooled buffer, then back to the dequeue; the `ndi-send` thread sends them.
+                if let Some(h) = ndi_handoff.as_ref() {
+                    if !ndi_timecodes.is_empty() {
+                        h.offer(data, info, std::mem::take(&mut ndi_timecodes));
+                    }
+                }
                 // #1242 — this emitted iteration's work (everything in the callback except the
                 // stagger sleep): the capture-loop margin the 5 s summary reports per box.
                 if !send_stagger_offset.is_zero() {
@@ -1556,13 +1603,12 @@ async fn run_capture_loop(
                     // while strih freezes, the loss is downstream (link / NDI SDK), read off the
                     // transport sampler instead.
                     let emitted_this = (emit_count - emit_before) as u32;
-                    // #944 — stamp the emit-liveness heartbeat when a good frame was actually
-                    // DISPATCHED to NDI this iteration (`frame_dispatched`: a confirmed production
-                    // send, or a queued burn job — NOT merely a gate-passed frame whose send
-                    // errored). A corrupted buffer returns Ok without dispatching, and a
-                    // persistently-failing send never dispatches either, so this never advances on
-                    // any frozen-output stream — exactly the signal #945's return-based heartbeat
-                    // cannot see. Shared #945 watchdog epoch so the poll can subtract it.
+                    // #944 — stamp the emit-liveness heartbeat when a burn job was queued this
+                    // iteration (`frame_dispatched`; the production send stamps on the `ndi-send`
+                    // thread on each confirmed send, vstack#97 item 5). A corrupted buffer returns
+                    // Ok without dispatching, and a persistently-failing send never stamps either,
+                    // so this never advances on any frozen-output stream — exactly the signal
+                    // #945's return-based heartbeat cannot see. Shared #945 watchdog epoch.
                     if frame_dispatched {
                         emit_liveness_capture
                             .note_emit(wedge_watchdog_epoch.elapsed().as_nanos() as u64);
@@ -1725,6 +1771,17 @@ async fn run_capture_loop(
                                 corrupted
                             );
                         }
+                        // vstack#97 item 5 -- the NDI frames the `ndi-send` thread could not send
+                        // in this window because the receiver was late (a waiting frame replaced by
+                        // a newer one). NDI-only: the capture and JPEG XS lost none of them.
+                        let window_ndi_dropped =
+                            ndi_handoff.as_ref().map_or(0, |h| h.take_dropped());
+                        if window_ndi_dropped > 0 {
+                            tracing::warn!(
+                                "vstack#97 NDI send: {} frame(s) not sent in the last 5 s because the NDI receiver was late (a newer frame replaced each); NDI only, the capture and JPEG XS lost none",
+                                window_ndi_dropped
+                            );
+                        }
                         // Issue 1540 -- fold this finished window into the served totals.
                         video_counters.note_capture_window(
                             &camera_box::cambox_video_stats::CaptureWindow {
@@ -1736,6 +1793,7 @@ async fn run_capture_loop(
                                 blind_shed: window_blind_shed,
                             },
                         );
+                        video_counters.note_ndi_dropped(window_ndi_dropped);
                         // Issue 1592 -- and its input: the captured rate and the newest luma sample
                         // (a black input reads `p99=0`, the 12.12 cam1 / cam3 / cam4 windows).
                         // vstack#93 -- and what tells a slow source clock apart from lost
@@ -2135,22 +2193,8 @@ async fn run_capture_loop(
                         last_report = std::time::Instant::now();
                     }
 
-                    // #297 — re-announce the NDI sender if the host's usable network changed
-                    // (boot race / link flap), so the OBS NDI finder rediscovers this box.
-                    // Throttled internally to REANNOUNCE_POLL_INTERVAL; a stable network is a
-                    // no-op (never re-creates the sender, so steady state is unaffected). The
-                    // PRODUCTION (non-burn) sender is the one being discovered; in a burn/E2E
-                    // run the sender lives on the burn thread and re-announce is not needed.
-                    #[cfg(not(feature = "probe"))]
-                    if let Err(e) = sender.maybe_reannounce() {
-                        tracing::warn!("#297 NDI sender re-announce check failed: {}", e);
-                    }
-                    #[cfg(feature = "probe")]
-                    if let Some(s) = capture_sender.as_mut() {
-                        if let Err(e) = s.maybe_reannounce() {
-                            tracing::warn!("#297 NDI sender re-announce check failed: {}", e);
-                        }
-                    }
+                    // #297 — the NDI re-announce check runs on the `ndi-send` thread, which owns
+                    // the sender (vstack#97 item 5).
 
                     // Issue 1540 -- read the JPEG XS sender's newest published window at most once
                     // a second (it publishes every 5 s and holds that mutex only for a copy), so no
@@ -2182,6 +2226,18 @@ async fn run_capture_loop(
         // burn-thread join lags — the truncated-grab half of the wedge this fix targets.
         if let Some(rec) = grab_recorder.take() {
             rec.finish();
+        }
+
+        // vstack#97 item 5 — stop the `ndi-send` thread: dropping the hand-off wakes it, and the NDI
+        // sender it owns is destroyed with it.
+        drop(ndi_handoff);
+        if let Some(h) = ndi_send_handle.take() {
+            if let Err(e) = h.join() {
+                tracing::error!(
+                    "vstack#97 ndi-send thread panicked during shutdown: {:?}",
+                    e
+                );
+            }
         }
 
         // #275b — join the burn thread so the last queued frames are rendered + sent and the NDI

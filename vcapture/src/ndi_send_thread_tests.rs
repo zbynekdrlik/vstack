@@ -19,14 +19,15 @@ fn a_stuck_send_never_holds_up_the_capture_thread() {
     let worker = spawn(
         rx,
         || {},
-        move |buf, _info, tc| {
+        (),
+        move |_, buf, _info, tc| {
             if buf[0] == 1 {
                 // the receiver is late: the first frame's send blocks until released
                 release_rx.recv().unwrap();
             }
             sent_tx.send((buf[0], tc)).unwrap();
         },
-        || {},
+        |_| {},
     )
     .unwrap();
     assert!(!tx.offer(&frame(1), 0, vec![10]));
@@ -70,11 +71,12 @@ fn every_frame_and_repeat_goes_out_when_the_send_keeps_up() {
     let worker = spawn(
         rx,
         || {},
-        move |buf, info, tc| {
+        (),
+        move |_, buf, info, tc| {
             assert!(buf.iter().all(|b| *b == buf[0]), "a frame's own bytes");
             sent_tx.send((buf[0], *info, tc)).unwrap();
         },
-        || {},
+        |_| {},
     )
     .unwrap();
     for n in 1..=20u8 {
@@ -105,8 +107,9 @@ fn the_order_and_the_bytes_survive_the_hand_off() {
     let worker = spawn(
         rx,
         || {},
-        move |buf, info, tc| sent_tx.send((buf.to_vec(), *info, tc)).unwrap(),
-        || {},
+        (),
+        move |_, buf, info, tc| sent_tx.send((buf.to_vec(), *info, tc)).unwrap(),
+        |_| {},
     )
     .unwrap();
     let mut got = Vec::new();
@@ -198,8 +201,9 @@ fn tick_runs_after_each_frame_and_the_thread_ends_with_the_handoff() {
     let worker = spawn(
         rx,
         || {},
-        move |_, _, _| sent_tx.send(()).unwrap(),
-        move || {
+        (),
+        move |_, _, _, _| sent_tx.send(()).unwrap(),
+        move |_| {
             t.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         },
     )
@@ -231,8 +235,9 @@ fn setup_runs_on_the_send_thread_first() {
                 .send(std::thread::current().name().unwrap_or("").to_string())
                 .unwrap()
         },
-        |_, _, _| {},
-        || {},
+        (),
+        |_, _, _, _| {},
+        |_| {},
     )
     .unwrap();
     assert_eq!(

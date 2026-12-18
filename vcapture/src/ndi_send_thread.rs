@@ -105,15 +105,7 @@ impl<I> NdiHandoff<I> {
             info,
             timecodes,
         };
-        let s = lock(&self.shared);
-        // the capture thread waits until the send took the previous frame (bounded)
-        let (mut s, _) = self
-            .shared
-            .1
-            .wait_timeout_while(s, Duration::from_secs(1), |s| {
-                s.waiting.is_some() && !s.stopping
-            })
-            .unwrap_or_else(|p| p.into_inner());
+        let mut s = lock(&self.shared);
         let replaced = s.waiting.replace(job);
         let was = replaced.is_some();
         if let Some(old) = replaced {
@@ -123,7 +115,7 @@ impl<I> NdiHandoff<I> {
             }
         }
         drop(s);
-        self.shared.1.notify_all();
+        self.shared.1.notify_one();
         was
     }
 
@@ -150,7 +142,6 @@ impl<I> NdiReceiver<I> {
             .wait_timeout_while(s, wait, |s| s.waiting.is_none() && !s.stopping)
             .unwrap_or_else(|p| p.into_inner());
         if let Some(job) = s.waiting.take() {
-            self.shared.1.notify_all();
             Next::Job(job)
         } else if s.stopping {
             Next::Stop
@@ -169,36 +160,42 @@ impl<I> NdiReceiver<I> {
 }
 
 /// The send loop: each handed-over frame goes out once per timecode through `send`, and `tick`
-/// runs after each frame and on every idle wait (the NDI re-announce check). It ends when the
-/// handoff is dropped; a frame still waiting then is not sent.
-pub fn run<I>(rx: NdiReceiver<I>, mut send: impl FnMut(&[u8], &I, i64), mut tick: impl FnMut()) {
+/// runs after each frame and on every idle wait (the NDI re-announce check). Both get `state`
+/// (the NDI sender). It ends when the handoff is dropped; a frame still waiting then is not sent.
+pub fn run<I, S>(
+    rx: NdiReceiver<I>,
+    mut state: S,
+    mut send: impl FnMut(&mut S, &[u8], &I, i64),
+    mut tick: impl FnMut(&mut S),
+) {
     loop {
         match rx.next(IDLE_TICK) {
             Next::Job(job) => {
                 for &tc in &job.timecodes {
-                    send(&job.buf, &job.info, tc);
+                    send(&mut state, &job.buf, &job.info, tc);
                 }
                 rx.give_back(job.buf);
-                tick();
+                tick(&mut state);
             }
-            Next::Idle => tick(),
+            Next::Idle => tick(&mut state),
             Next::Stop => return,
         }
     }
 }
 
 /// [`run`] on a new thread named `ndi-send`; `setup` runs first on that thread (pinning).
-pub fn spawn<I: Send + 'static>(
+pub fn spawn<I: Send + 'static, S: Send + 'static>(
     rx: NdiReceiver<I>,
     setup: impl FnOnce() + Send + 'static,
-    send: impl FnMut(&[u8], &I, i64) + Send + 'static,
-    tick: impl FnMut() + Send + 'static,
+    state: S,
+    send: impl FnMut(&mut S, &[u8], &I, i64) + Send + 'static,
+    tick: impl FnMut(&mut S) + Send + 'static,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("ndi-send".into())
         .spawn(move || {
             setup();
-            run(rx, send, tick);
+            run(rx, state, send, tick);
         })
 }
 

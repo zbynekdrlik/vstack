@@ -249,6 +249,7 @@ pub struct CamboxVideoCounters {
     emit_frames: AtomicU64,
     ndi_duplicated: AtomicU64,
     ndi_skipped: AtomicU64,
+    ndi_dropped_busy: AtomicU64,
     jxs_connected_at_ms: AtomicU64,
     jxs_frames: AtomicU64,
     jxs_slices: AtomicU64,
@@ -306,6 +307,7 @@ impl Default for CamboxVideoCounters {
             emit_frames: z(),
             ndi_duplicated: z(),
             ndi_skipped: z(),
+            ndi_dropped_busy: z(),
             jxs_connected_at_ms: AtomicU64::new(NONE),
             jxs_frames: z(),
             jxs_slices: z(),
@@ -521,6 +523,12 @@ impl CamboxVideoCounters {
             .store(j.counts.probes_answered, Ordering::Relaxed);
     }
 
+    /// vstack#97: NDI frames the `ndi-send` thread could not send because the receiver was late
+    /// (counted in the windows' `sent`, never on the wire; the capture and JPEG XS lost none).
+    pub fn note_ndi_dropped(&self, frames: u64) {
+        add(&self.ndi_dropped_busy, frames);
+    }
+
     /// One poll of the JPEG XS link while it is up: the link counts as connected from now, and a
     /// window not yet read (vstack `take_window`: `(sequence, window)`) is folded in.
     pub fn note_jxs_poll(&self, window: Option<(u64, crate::jxs_link::SendWindow)>) {
@@ -540,6 +548,7 @@ impl CamboxVideoCounters {
             emit_frames: get(&self.emit_frames),
             ndi_duplicated: get(&self.ndi_duplicated),
             ndi_skipped: get(&self.ndi_skipped),
+            ndi_dropped_busy: get(&self.ndi_dropped_busy),
             jxs_connected_at_ms: opt(&self.jxs_connected_at_ms),
             jxs_frames: get(&self.jxs_frames),
             jxs_slices: get(&self.jxs_slices),
@@ -592,6 +601,8 @@ pub struct CounterSnapshot {
     pub emit_frames: u64,
     pub ndi_duplicated: u64,
     pub ndi_skipped: u64,
+    /// vstack#97: NDI frames not sent because the receiver was late.
+    pub ndi_dropped_busy: u64,
     pub jxs_connected_at_ms: Option<u64>,
     pub jxs_frames: u64,
     pub jxs_slices: u64,
@@ -779,9 +790,10 @@ pub fn render_json(meta: &NodeMeta, s: &CounterSnapshot, read_at_unix_ms: u64) -
         "kind": "ndi",
         "direction": "out",
         "latency_ms": Value::Null,
-        "frames_sent": s.emit_frames,
+        "frames_sent": s.emit_frames.saturating_sub(s.ndi_dropped_busy),
         "frames_duplicated": s.ndi_duplicated,
         "frames_skipped": s.ndi_skipped,
+        "frames_dropped_busy": s.ndi_dropped_busy,
         "counters_since": run_start,
     })];
     if let Some(target) = &meta.jxs_target {
