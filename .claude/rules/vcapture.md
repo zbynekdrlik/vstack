@@ -117,3 +117,23 @@ paths:
   - To see the card's own output, stop vcapture for a few seconds and run
     `v4l2-ctl -d /dev/videoN --set-fmt-video=... --set-parm=60 --stream-mmap=4 --stream-count=6
     --verbose`. It prints each buffer's `bytesused` and flags.
+- **The production NDI send runs on its own `ndi-send` thread (vstack#97 item 5, v1.9.12):**
+  `NDIlib_send_send_video_v2` blocks behind a late receiver. On the capture thread, 37-100 ms
+  blocks emptied the 4-buffer V4L2 queue and lost captured frames (PP 18.12.2026, shading's
+  receiver on strih-pp). `ndi_send_thread`:
+  - The hand-off never waits: one job waits at most, and a newer one replaces it.
+  - The loss is NDI only: `frames_dropped_busy`, and `frames_sent` = what the thread finished.
+  - The thread runs SCHED_FIFO 60, between the JPEG XS encoders (50) and the capture (90).
+  - #944 counts a hand-off as dispatched.
+  - A send stuck 25 s exits 82.
+  - The shutdown join is bounded at 2 s.
+  - The burn (probe) thread still sends where it emits.
+- **The Windows probe build compiles the lib** (recording-verdict and the OBS gates). Linux-only
+  re-exports such as `crate::affinity` and `crate::capture` break it, even inside a `const`
+  assert: gate those items with `#[cfg(target_os = "linux")]`. Check before pushing:
+  `cargo check -p vcapture --features probe --lib --target x86_64-pc-windows-gnu`.
+- **video.json `display` (vstack#106) is the cameraman HDMI preview, for dcontroller#294:**
+  - `display_status::DisplayStatus` is written by the display thread.
+  - On and showing = `connected && drawing`. `drawing` means a framebuffer write succeeded
+    within 2 s; it cannot see a screen another DRM master took over.
+  - `connected` follows the render gate, so an unknown sysfs layout reads true.

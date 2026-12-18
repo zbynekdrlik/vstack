@@ -159,10 +159,14 @@ impl DisplayStatus {
 
 impl DisplaySnapshot {
     /// A monitor the preview renders to, by the display thread's own gate: a connected connector,
-    /// or an unknown sysfs layout (`connectors` null), where it renders rather than go dark. False
-    /// while the display thread never started.
+    /// or an unknown sysfs layout (`connectors` null) with the framebuffer open, where it renders
+    /// rather than go dark. Without a framebuffer nothing renders: no DRM driver gives an unknown
+    /// layout too, and before the first read `connectors` is null as well.
     pub fn connected(&self) -> bool {
-        self.phase.is_some() && self.connectors.as_ref().is_none_or(|c| !c.is_empty())
+        match &self.connectors {
+            Some(c) => !c.is_empty(),
+            None => self.framebuffer.is_some(),
+        }
     }
 
     /// A frame was presented within [`DRAWING_WITHIN`].

@@ -238,6 +238,9 @@ pub fn run_display_loop(
                 break;
             }
             Err(e) => {
+                // vstack#106: video.json says whether a monitor is attached while /dev/fb0 is
+                // missing (sysfs needs no framebuffer).
+                poll_connectors(&status);
                 // Log every 30 seconds (15 attempts * 2 seconds)
                 if attempt % 15 == 1 {
                     tracing::warn!(

@@ -67,7 +67,9 @@ fn an_unplugged_monitor_reads_not_connected_and_no_source() {
     assert!(!s.connected());
     assert_eq!(s.source, None, "nothing is shown without a monitor");
     assert_eq!(s.to_json()["state"], "no_monitor");
-    // an unknown sysfs layout renders (the display thread's own gate), so it reads connected
+    // an unknown sysfs layout renders (the display thread's own gate) once the framebuffer is
+    // open, so it reads connected
+    d.note_framebuffer("/dev/fb0", 1920, 1080);
     d.note_connectors(None);
     let s = d.snapshot(Instant::now());
     assert!(s.connected());
@@ -114,4 +116,38 @@ fn failed_writes_are_counted_with_the_last_error() {
     assert_eq!(j["last_error"], "ENODEV");
     assert_eq!(j["last_error_age_ms"], 1_000, "a past error reads as past");
     assert_eq!(j["frames_presented"], 0);
+}
+
+/// PP cam4 18.12.2026 20:50 (v1.9.12): no /dev/fb0, every HDMI connector disconnected, and
+/// video.json read `connected: true`. The display thread had not read a connector yet, so it knows
+/// no monitor; the wait for the framebuffer reads them.
+#[test]
+fn a_display_waiting_for_its_framebuffer_is_connected_only_by_what_it_read() {
+    let d = DisplayStatus::default();
+    d.note_phase(DisplayPhase::WaitingForFramebuffer);
+    let s = d.snapshot(Instant::now());
+    assert!(!s.connected(), "no connector read yet");
+    assert_eq!(s.to_json()["connected"], false);
+    d.note_connectors(Some(vec![]));
+    assert!(!d.snapshot(Instant::now()).connected(), "all disconnected");
+    d.note_connectors(Some(vec!["card0-HDMI-A-1".into()]));
+    let s = d.snapshot(Instant::now());
+    assert!(s.connected(), "a monitor plugged in before /dev/fb0 exists");
+    assert_eq!(s.to_json()["state"], "waiting_for_framebuffer");
+}
+
+/// Review of the fix (vstack#106): a box without a DRM driver has no /dev/fb0 and no connector
+/// status files, so the read gives an unknown layout (None). Nothing renders without a
+/// framebuffer, so that is not connected.
+#[test]
+fn an_unknown_layout_without_a_framebuffer_is_not_connected() {
+    let d = DisplayStatus::default();
+    d.note_phase(DisplayPhase::WaitingForFramebuffer);
+    d.note_connectors(None);
+    let s = d.snapshot(Instant::now());
+    assert!(!s.connected(), "no framebuffer, nothing renders");
+    assert_eq!(s.to_json()["connected"], false);
+    assert_eq!(s.to_json()["connectors"], Value::Null);
+    d.note_framebuffer("/dev/fb0", 1920, 1080);
+    assert!(d.snapshot(Instant::now()).connected());
 }
