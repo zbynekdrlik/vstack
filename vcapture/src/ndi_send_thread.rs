@@ -14,8 +14,8 @@
 //! is an NDI-only loss, counted in [`NdiHandoff::take_window`] with the frames that went out. The
 //! capture and JPEG XS lose nothing.
 //!
-//! The thread runs at [`NDI_SEND_FIFO_PRIORITY`], so the JPEG XS encoders' load cannot starve it
-//! into drops a timely receiver did not cause. A send that never returns ([`NDI_SEND_WEDGE`]) is
+//! The thread runs on the capture core ([`ndi_send_cores`]), SCHED_OTHER: the capture preempts
+//! it on every frame, and the general cores stay with JPEG XS. A send that never returns ([`NDI_SEND_WEDGE`]) is
 //! a wedged NDI SDK: vcapture exits with [`NDI_SEND_WEDGE_EXIT_CODE`] and systemd restarts it, as
 //! the #945 capture wedge (25 s, exit 79) did while the send ran on the capture thread.
 
@@ -30,14 +30,18 @@ pub const POOL_CAP: usize = 3;
 /// re-announce check runs while no frame comes).
 pub const IDLE_TICK: Duration = Duration::from_millis(500);
 
-/// SCHED_FIFO priority of the `ndi-send` thread: above the JPEG XS encoders, whose load would
-/// otherwise starve it, and below the capture thread, which it must never preempt.
-pub const NDI_SEND_FIFO_PRIORITY: i32 = 60;
-// `affinity` is Linux only; the probe tools also build for Windows.
-#[cfg(target_os = "linux")]
-const _: () = assert!(NDI_SEND_FIFO_PRIORITY > crate::affinity::JXS_ENCODER_FIFO_PRIORITY);
-#[cfg(target_os = "linux")]
-const _: () = assert!(NDI_SEND_FIFO_PRIORITY < crate::affinity::CAPTURE_FIFO_PRIORITY);
+/// The cores the `ndi-send` thread is pinned to on a box with `capture_core` (vstack#97); None
+/// leaves it where it is (a single-core box has no capture core). It stays SCHED_OTHER.
+///
+/// The NDI SDK's encode inside the send costs about half a core (cam6: 54 %). On the capture
+/// core it runs where 1.9.9's capture thread ran it, and the capture (FIFO 90) preempts it on
+/// every frame. 1.9.12 ran it on the general cores at FIFO 60, where it preempted the JPEG XS
+/// encoders and packet thread (SCHED_OTHER) and the paced slices went out late (PP cam6/cam7).
+/// FIFO on the capture core buys nothing, and on a PREEMPT_RT kernel it would hold off the
+/// capture IRQ threads there (FIFO 50).
+pub fn ndi_send_cores(capture_core: Option<usize>) -> Option<Vec<usize>> {
+    capture_core.map(|core| vec![core])
+}
 
 /// One frame's sends (with its repeats) still running after this long: the NDI SDK is wedged.
 pub const NDI_SEND_WEDGE: Duration = Duration::from_secs(25);

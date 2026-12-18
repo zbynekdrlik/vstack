@@ -1030,16 +1030,21 @@ async fn run_capture_loop(
                 let handle = camera_box::ndi_send_thread::spawn(
                     rx,
                     || {
-                        camera_box::affinity::pin_off_capture_core("ndi-send");
-                        let prio = camera_box::ndi_send_thread::NDI_SEND_FIFO_PRIORITY;
-                        if camera_box::affinity::set_current_thread_fifo_reset_on_fork(prio) {
-                            tracing::info!(
-                                "vstack#97 ndi-send thread SCHED_FIFO prio {prio} (above the JPEG XS encoders, below the capture)"
-                            );
-                        } else {
-                            tracing::warn!(
-                                "vstack#97 could not set the ndi-send thread to SCHED_FIFO prio {prio} (need CAP_SYS_NICE); it stays SCHED_OTHER"
-                            );
+                        let (general, capture, _) = camera_box::affinity::off_capture_split();
+                        // vstack#97: SCHED_OTHER on the capture core, never FIFO on the general
+                        // cores, where the JPEG XS threads run SCHED_OTHER
+                        match camera_box::ndi_send_thread::ndi_send_cores(capture) {
+                            Some(cores) if camera_box::affinity::pin_current_thread_to(&cores) => {
+                                tracing::info!(
+                                    "vstack#97 ndi-send thread pinned to the capture core {cores:?}, SCHED_OTHER (the capture preempts it; general={general:?})"
+                                )
+                            }
+                            Some(cores) => tracing::warn!(
+                                "vstack#97 could not pin the ndi-send thread to the capture core {cores:?}; it stays SCHED_OTHER on its cores"
+                            ),
+                            None => tracing::info!(
+                                "vstack#97 no capture core: the ndi-send thread stays SCHED_OTHER on its cores (general={general:?})"
+                            ),
                         }
                     },
                     production_sender,

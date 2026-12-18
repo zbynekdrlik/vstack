@@ -123,7 +123,14 @@ paths:
   receiver on strih-pp). `ndi_send_thread`:
   - The hand-off never waits: one job waits at most, and a newer one replaces it.
   - The loss is NDI only: `frames_dropped_busy`, and `frames_sent` = what the thread finished.
-  - The thread runs SCHED_FIFO 60, between the JPEG XS encoders (50) and the capture (90).
+  - The thread runs on the capture core, SCHED_OTHER, where 1.9.9's capture thread ran the same
+    NDI encode (~half a core); the capture (FIFO 90) preempts it on every frame. No FIFO there:
+    on a PREEMPT_RT kernel the capture IRQ threads (FIFO 50) share that core. Never on the
+    general cores at FIFO:
+    there the JPEG XS encoders (`jxe-*`) and the packet thread `jxs-send` run SCHED_OTHER (FIFO
+    only with `CAMERA_BOX_JXS_FIFO_PRIO`), and 1.9.12's `ndi-send` at FIFO 60 on cores 0,1
+    preempted them: cam6/cam7 lost slices at strih-pp from its restart (vstack#97 regression).
+    Before giving a new thread FIFO, read `ps -L -o tid,psr,cls,rtprio,pcpu,comm` on a camera.
   - #944 counts a hand-off as dispatched.
   - A send stuck 25 s exits 82.
   - The shutdown join is bounded at 2 s.
