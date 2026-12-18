@@ -25,12 +25,12 @@ fn video_json_serves_what_the_display_thread_noted() {
     let status = Arc::new(DisplayStatus::default());
     let counters = CamboxVideoCounters::with_display(Arc::clone(&status));
     status.note_framebuffer("/dev/fb0", 1920, 1080);
-    status.note_connectors(Some(vec!["HDMI-A-1".into()]));
-    status.note_connected("STRIH-PP (interkom)");
+    status.note_connectors(Some(vec!["card1-HDMI-A-1".into()]));
+    status.note_receiving("STRIH-PP (interkom)");
     status.note_presented(Instant::now());
     let doc = render_json(&meta(), &counters.snapshot(), 1_795_142_960_000);
     let d = &doc["display"];
-    assert_eq!(d["state"], "connected");
+    assert_eq!(d["state"], "receiving");
     assert_eq!(d["connected"], true);
     assert_eq!(d["drawing"], true);
     assert_eq!(d["source"], "STRIH-PP (interkom)");

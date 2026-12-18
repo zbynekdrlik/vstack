@@ -155,7 +155,7 @@ fn poll_connectors(status: &DisplayStatus) -> bool {
 fn note_write(status: &DisplayStatus, result: &Result<()>) {
     match result {
         Ok(()) => status.note_presented(std::time::Instant::now()),
-        Err(e) => status.note_write_error(&e.to_string()),
+        Err(e) => status.note_write_error(&e.to_string(), std::time::Instant::now()),
     }
 }
 
@@ -180,6 +180,11 @@ fn render_local_preview(
     while running.load(Ordering::Relaxed) && tap.switch().source() == PreviewSource::Local {
         if last_check.elapsed() >= std::time::Duration::from_secs(1) {
             *connector_present = poll_connectors(status);
+            status.note_phase(if *connector_present {
+                DisplayPhase::Local
+            } else {
+                DisplayPhase::NoMonitor
+            });
             log_connector_state(*connector_present, logged_connector_state);
             last_check = std::time::Instant::now();
         }
@@ -325,6 +330,9 @@ pub fn run_display_loop(
             config.find_timeout_secs,
             &search_label,
             |sources, window_elapsed| {
+                // vstack#106: video.json's connectors stay current through the find window (one
+                // finder pass a second); the render gate is checked again once connected.
+                poll_connectors(&status);
                 let resolution = resolve_followed_preview_source(sources, preferred, strih_ip);
                 let pick = pick_preview_source(&resolution, window_elapsed);
                 // Log only a FINAL decision (a pick, or the end of the find window), and only
@@ -346,7 +354,7 @@ pub fn run_display_loop(
             },
         ) {
             Ok(r) => {
-                status.note_connected(r.source_name());
+                status.note_receiving(r.source_name());
                 tracing::info!(
                     "NDI display: connected to '{}' -> framebuffer {}x{}",
                     r.source_name(),
@@ -466,6 +474,11 @@ pub fn run_display_loop(
                 Ok(None) => {
                     // No frame available
                     no_frame_count += 1;
+                    // vstack#106: keep video.json's connectors current while no frame comes
+                    // (about once a second); the render gate itself is checked per frame above.
+                    if no_frame_count.is_multiple_of(10) {
+                        connector_present = poll_connectors(&status);
+                    }
 
                     // After 10 seconds (100 * 100ms) with no frames, reconnect.
                     // #130: WARN only if frames had actually been flowing (a real
@@ -502,6 +515,8 @@ pub fn run_display_loop(
         }
 
         // Receiver will be dropped here, then we retry connection in outer loop
+        // vstack#106: nothing is received any more (stall, error, unplug or double press)
+        status.note_phase(DisplayPhase::Searching);
         if running.load(Ordering::Relaxed) {
             tracing::info!("NDI display: disconnected, will reconnect in 2s...");
             std::thread::sleep(std::time::Duration::from_secs(2));

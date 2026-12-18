@@ -476,8 +476,8 @@ pub fn any_connector_connected(drm_class_dir: &str) -> Option<bool> {
     connected_connectors(drm_class_dir).map(|c| !c.is_empty())
 }
 
-/// vstack#106: the names (`HDMI-A-1`, the `cardN-` prefix cut) of the connectors that drive the
-/// framebuffer with a real monitor, by [`connector_is_connected`]. `Some(vec![])` when connectors
+/// vstack#106: the sysfs names (`card1-HDMI-A-1`: two cards can both have an `HDMI-A-1`) of the
+/// connectors that drive the framebuffer with a real monitor, by [`connector_is_connected`]. `Some(vec![])` when connectors
 /// are readable and none is; `None` when no connector status could be read at all.
 pub fn connected_connectors(drm_class_dir: &str) -> Option<Vec<String>> {
     let entries = std::fs::read_dir(drm_class_dir).ok()?;
@@ -492,26 +492,12 @@ pub fn connected_connectors(drm_class_dir: &str) -> Option<Vec<String>> {
             let enabled = std::fs::read_to_string(path.join("enabled")).unwrap_or_default();
             let modes = std::fs::read_to_string(path.join("modes")).unwrap_or_default();
             if connector_is_connected(&status, &enabled, &modes) {
-                connected.push(connector_name(&entry.file_name().to_string_lossy()));
+                connected.push(entry.file_name().to_string_lossy().into_owned());
             }
         }
     }
     connected.sort();
     saw_any_status.then_some(connected)
-}
-
-/// `card1-HDMI-A-2` -> `HDMI-A-2`; a name without a `cardN-` prefix stays as it is.
-pub fn connector_name(dir_name: &str) -> String {
-    match dir_name.split_once('-') {
-        Some((card, rest))
-            if card.len() > 4
-                && card.starts_with("card")
-                && card[4..].bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            rest.to_string()
-        }
-        _ => dir_name.to_string(),
-    }
 }
 
 #[cfg(test)]
@@ -694,7 +680,10 @@ mod tests {
         std::fs::create_dir_all(tmp.join("renderD128")).unwrap();
         assert_eq!(
             connected_connectors(tmp.to_str().unwrap()),
-            Some(vec!["HDMI-A-2".to_string(), "HDMI-A-3".to_string()])
+            Some(vec![
+                "card1-HDMI-A-2".to_string(),
+                "card1-HDMI-A-3".to_string()
+            ])
         );
         let _ = std::fs::remove_dir_all(&tmp);
         let tmp = std::env::temp_dir().join(format!("cb-drm-names0-{}", std::process::id()));
@@ -702,16 +691,6 @@ mod tests {
         assert_eq!(connected_connectors(tmp.to_str().unwrap()), Some(vec![]));
         let _ = std::fs::remove_dir_all(&tmp);
         assert_eq!(connected_connectors("/no/such/drm/dir/xyz"), None);
-    }
-
-    #[test]
-    fn a_connector_name_drops_only_a_card_prefix() {
-        assert_eq!(connector_name("card1-HDMI-A-2"), "HDMI-A-2");
-        assert_eq!(connector_name("card12-eDP-1"), "eDP-1");
-        assert_eq!(connector_name("card-HDMI-A-1"), "card-HDMI-A-1");
-        assert_eq!(connector_name("cardx-DP-1"), "cardx-DP-1");
-        assert_eq!(connector_name("HDMI-A-1"), "HDMI-A-1");
-        assert_eq!(connector_name("renderD128"), "renderD128");
     }
 
     #[test]

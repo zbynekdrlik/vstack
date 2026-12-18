@@ -6,7 +6,8 @@
 //! the framebuffer it opened, the connected DRM connectors, the source it shows, each frame it
 //! presented and each failed write. The HTTP thread reads a [`DisplaySnapshot`]. A frame
 //! presented within [`DRAWING_WITHIN`] counts as drawing: on and showing = `connected` and
-//! `drawing`. Pure std, no I/O.
+//! `drawing`. `drawing` means the framebuffer write succeeded; it cannot see a screen another DRM
+//! master took over or a blanked console. Pure std, no I/O.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -28,7 +29,7 @@ pub enum DisplayPhase {
     /// Looking for the NDI preview source (or connecting to it).
     Searching,
     /// Receiving the NDI preview source.
-    Connected,
+    Receiving,
     /// Showing the local camera (the power button's double press, issue 1501).
     Local,
 }
@@ -39,7 +40,7 @@ impl DisplayPhase {
             DisplayPhase::WaitingForFramebuffer => "waiting_for_framebuffer",
             DisplayPhase::NoMonitor => "no_monitor",
             DisplayPhase::Searching => "searching",
-            DisplayPhase::Connected => "connected",
+            DisplayPhase::Receiving => "receiving",
             DisplayPhase::Local => "local",
         }
     }
@@ -60,7 +61,7 @@ struct Inner {
     connectors: Option<Vec<String>>,
     source: Option<String>,
     last_presented: Option<Instant>,
-    last_error: Option<String>,
+    last_error: Option<(String, Instant)>,
 }
 
 /// Written by the display thread, read by the HTTP thread.
@@ -77,7 +78,7 @@ pub struct DisplaySnapshot {
     /// None: the display thread never started.
     pub phase: Option<DisplayPhase>,
     pub framebuffer: Option<Framebuffer>,
-    /// The connected DRM connectors (`HDMI-A-1`); None: the sysfs layout is unknown.
+    /// The connected DRM connectors (`card1-HDMI-A-1`); None: the sysfs layout is unknown.
     pub connectors: Option<Vec<String>>,
     /// The NDI source shown, `local` for the local camera, None while nothing is shown.
     pub source: Option<String>,
@@ -85,6 +86,7 @@ pub struct DisplaySnapshot {
     pub frames_presented: u64,
     pub write_errors: u64,
     pub last_error: Option<String>,
+    pub last_error_age_ms: Option<u64>,
 }
 
 impl DisplayStatus {
@@ -97,16 +99,16 @@ impl DisplayStatus {
         let mut i = self.lock();
         i.phase = Some(phase);
         match phase {
-            DisplayPhase::Connected => {}
+            DisplayPhase::Receiving => {}
             DisplayPhase::Local => i.source = Some("local".into()),
             _ => i.source = None,
         }
     }
 
-    /// The NDI source the display thread connected to (phase [`DisplayPhase::Connected`]).
-    pub fn note_connected(&self, source: &str) {
+    /// The NDI source the display thread receives (phase [`DisplayPhase::Receiving`]).
+    pub fn note_receiving(&self, source: &str) {
         let mut i = self.lock();
-        i.phase = Some(DisplayPhase::Connected);
+        i.phase = Some(DisplayPhase::Receiving);
         i.source = Some(source.to_string());
     }
 
@@ -128,10 +130,10 @@ impl DisplayStatus {
         self.lock().last_presented = Some(now);
     }
 
-    /// One failed framebuffer write.
-    pub fn note_write_error(&self, error: &str) {
+    /// One failed framebuffer write at `now`.
+    pub fn note_write_error(&self, error: &str, now: Instant) {
         self.write_errors.fetch_add(1, Ordering::Relaxed);
-        self.lock().last_error = Some(error.to_string());
+        self.lock().last_error = Some((error.to_string(), now));
     }
 
     pub fn snapshot(&self, now: Instant) -> DisplaySnapshot {
@@ -146,15 +148,21 @@ impl DisplayStatus {
                 .map(|t| now.saturating_duration_since(t).as_millis() as u64),
             frames_presented: self.frames_presented.load(Ordering::Relaxed),
             write_errors: self.write_errors.load(Ordering::Relaxed),
-            last_error: i.last_error.clone(),
+            last_error: i.last_error.as_ref().map(|(e, _)| e.clone()),
+            last_error_age_ms: i
+                .last_error
+                .as_ref()
+                .map(|(_, t)| now.saturating_duration_since(*t).as_millis() as u64),
         }
     }
 }
 
 impl DisplaySnapshot {
-    /// A monitor on any connector; None when the sysfs layout is unknown.
-    pub fn connected(&self) -> Option<bool> {
-        self.connectors.as_ref().map(|c| !c.is_empty())
+    /// A monitor the preview renders to, by the display thread's own gate: a connected connector,
+    /// or an unknown sysfs layout (`connectors` null), where it renders rather than go dark. False
+    /// while the display thread never started.
+    pub fn connected(&self) -> bool {
+        self.phase.is_some() && self.connectors.as_ref().is_none_or(|c| !c.is_empty())
     }
 
     /// A frame was presented within [`DRAWING_WITHIN`].
@@ -180,6 +188,7 @@ impl DisplaySnapshot {
             "frames_presented": self.frames_presented,
             "write_errors": self.write_errors,
             "last_error": self.last_error,
+            "last_error_age_ms": self.last_error_age_ms,
         })
     }
 }
