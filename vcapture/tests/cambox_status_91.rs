@@ -430,6 +430,7 @@ fn clean() -> JxsQuality {
         auto: true,
         cap: 0,
         stepped_down: None,
+        dropped: 0,
         window_ms: 5_000,
     }
 }
@@ -515,7 +516,7 @@ fn a_cap_holding_an_automatic_link_warns_and_a_cap_above_it_does_not() {
 }
 
 #[test]
-fn reported_loss_or_a_step_down_warns_and_the_node_stays_ok() {
+fn a_reported_loss_or_a_dropped_frame_warns_and_the_node_stays_ok() {
     let s = linked_with(JxsQuality {
         lost: Some(3),
         ..clean()
@@ -528,18 +529,45 @@ fn reported_loss_or_a_step_down_warns_and_the_node_stays_ok() {
     );
     assert!(l["detail"].as_str().unwrap().ends_with("lost 3/5 s"), "{l}");
     assert_eq!(judge(&m(), &s).0, Health::Ok);
+    // a frame the sender itself dropped never reached the receiver, so no report names it
     let s = linked_with(JxsQuality {
-        bpp: 5,
-        stepped_down: Some("receiver-loss"),
+        dropped: 2,
         ..clean()
     });
     let l = link(&s);
     assert_eq!(l["health"], "warn");
     assert_eq!(
         problems(&l),
-        ["the automatic bpp stepped down to 5 (receiver-loss)"]
+        ["the sender dropped 2 frames in the last window"]
     );
     assert_eq!(judge(&m(), &s).0, Health::Ok);
+}
+
+/// vstack#112 (owner 18.12.2026, vstack#98): a step down under load is fine while nothing is
+/// lost. The detail says why the bpp is low.
+#[test]
+fn a_step_down_that_loses_nothing_is_ok_and_named_in_the_detail() {
+    let stepped = JxsQuality {
+        bpp: 4,
+        stepped_down: Some("encode-slow"),
+        ..clean()
+    };
+    let l = link(&linked_with(stepped));
+    assert_eq!(l["health"], "ok", "{l}");
+    assert!(problems(&l).is_empty(), "{l}");
+    assert_eq!(
+        l["detail"],
+        "4 bpp (auto, encode-slow) · 30.0 fps · lost 0/5 s"
+    );
+    let l = link(&linked_with(JxsQuality {
+        lost: Some(3),
+        ..stepped
+    }));
+    assert_eq!(l["health"], "warn");
+    assert_eq!(
+        problems(&l),
+        ["the receiver lost 3 slices in the last window"]
+    );
     // a step down to the receiver's cap is named once, as the cap
     let l = link(&linked_with(JxsQuality {
         bpp: 4,
@@ -548,6 +576,20 @@ fn reported_loss_or_a_step_down_warns_and_the_node_stays_ok() {
         ..clean()
     }));
     assert_eq!(problems(&l), ["the receiver caps the link at 4 bpp"]);
+    assert_eq!(l["detail"], "4 bpp (cap 4) · 30.0 fps · lost 0/5 s");
+    // the cap is gone and the bpp has not climbed yet: nothing holds the link down any more
+    let l = link(&linked_with(JxsQuality {
+        bpp: 4,
+        stepped_down: Some("receiver-cap"),
+        ..clean()
+    }));
+    assert_eq!(
+        (l["health"].as_str(), l["detail"].as_str()),
+        (
+            Some("ok"),
+            Some("4 bpp (auto, receiver-cap) · 30.0 fps · lost 0/5 s")
+        )
+    );
 }
 
 #[test]
@@ -622,6 +664,8 @@ fn a_send_window_publishes_its_quality_whole() {
         reports: 5,
         rx_slices_lost: 7,
         rx_bpp_cap: 4,
+        dropped_busy: 2,
+        encode_errors: 1,
         bpp_reason: Some(camera_box::jxs_auto_bpp::StepReason::ReceiverCap),
         ..Default::default()
     };
@@ -635,6 +679,7 @@ fn a_send_window_publishes_its_quality_whole() {
             auto: true,
             cap: 4,
             stepped_down: Some("receiver-cap"),
+            dropped: 3,
             window_ms: 5_000,
         })
     );

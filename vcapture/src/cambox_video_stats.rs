@@ -161,6 +161,8 @@ pub struct JxsQuality {
     pub cap: u32,
     /// The automatic bpp's step-down reason while it has not stepped up since.
     pub stepped_down: Option<&'static str>,
+    /// The frames the sender itself dropped: every picture was in use, or the encoder failed.
+    pub dropped: u64,
     /// The window's length in ms.
     pub window_ms: u64,
 }
@@ -201,6 +203,7 @@ impl JxsWindow {
             auto: self.auto,
             cap: if reported { self.rx_bpp_cap } else { 0 },
             stepped_down: self.stepped_down,
+            dropped: 0,
             window_ms: (self.window_s * 1000.0).round() as u64,
         }
     }
