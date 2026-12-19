@@ -133,6 +133,12 @@ paths:
     only with `CAMERA_BOX_JXS_FIFO_PRIO`), and 1.9.12's `ndi-send` at FIFO 60 on cores 0,1
     preempted them: cam6/cam7 lost slices at strih-pp from its restart (vstack#97 regression).
     Before giving a new thread FIFO, read `ps -L -o tid,psr,cls,rtprio,pcpu,comm` on a camera.
+  - Reading a live PP camera costs its JPEG XS.
+    - A `journalctl` over hours of journal runs on cores 0,1 next to the SCHED_OTHER encoders.
+    - Example: one fleet call at 02:06:47 on 19.12. read 5 h three times. That window showed
+      `encode_ms` max 171, `dropped_busy` 9 and 52 lost slices at strih-pp (vstack#97).
+    - Read `--since` a few minutes, or video.json.
+    - Give `--since` a full date: after midnight a bare `HH:MM` means today, and reads nothing.
   - #944 counts a hand-off as dispatched.
   - A send stuck 25 s exits 82.
   - The shutdown join is bounded at 2 s.
