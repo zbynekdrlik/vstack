@@ -141,6 +141,7 @@ pub struct JxsWindow {
     pub window_s: f64,
     pub auto: bool,
     pub rx_slices_lost: u64,
+    pub rx_late_frames: u64,
     pub rx_bpp_cap: u32,
     pub stepped_down: Option<&'static str>,
     /// The receiver reports read in the window: none means its loss and cap are unknown.
@@ -161,6 +162,10 @@ pub struct JxsQuality {
     pub cap: u32,
     /// The automatic bpp's step-down reason while it has not stepped up since.
     pub stepped_down: Option<&'static str>,
+    /// The frames the sender itself dropped: every picture was in use, or the encoder failed.
+    pub dropped: u64,
+    /// The frames the receiver's reports say it decoded late.
+    pub late: u64,
     /// The window's length in ms.
     pub window_ms: u64,
 }
@@ -185,6 +190,7 @@ impl JxsWindow {
             window_s: w.window_s,
             auto: w.auto,
             rx_slices_lost: w.rx_slices_lost,
+            rx_late_frames: w.rx_late_frames,
             rx_bpp_cap: w.rx_bpp_cap,
             stepped_down: w.bpp_reason.and_then(step_down_word),
             reports: w.reports,
@@ -201,6 +207,8 @@ impl JxsWindow {
             auto: self.auto,
             cap: if reported { self.rx_bpp_cap } else { 0 },
             stepped_down: self.stepped_down,
+            dropped: self.dropped_busy + self.encode_errors,
+            late: self.rx_late_frames,
             window_ms: (self.window_s * 1000.0).round() as u64,
         }
     }

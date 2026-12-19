@@ -31,6 +31,8 @@ pub(super) struct BppControl {
     /// its newest bpp cap (0 = none).
     rx_slices_lost: u64,
     rx_bpp_cap: u32,
+    /// vstack#112: the frames the reports say it decoded late, since the last status line.
+    rx_late_frames: u64,
     /// The automatic pace (issue 1387): fed the receiver's link from every report.
     pub(super) pace: PaceControl,
 }
@@ -64,6 +66,7 @@ impl BppControl {
             fec_repaired: 0,
             rx_slices_lost: 0,
             rx_bpp_cap: 0,
+            rx_late_frames: 0,
             pace: PaceControl::new(opts.pace_mbps, own_iface),
         }
     }
@@ -123,6 +126,7 @@ impl BppControl {
             self.reports += 1;
             self.fec_repaired += r.fec_repaired as u64;
             self.rx_slices_lost += r.lost_slices as u64;
+            self.rx_late_frames += r.late_frames as u64;
             self.rx_bpp_cap = r.max_bpp;
             let now_s = now.duration_since(self.origin).as_secs_f64();
             self.pace.on_report(&r, now_s);
@@ -165,6 +169,7 @@ impl BppControl {
         w.reports = std::mem::take(&mut self.reports);
         w.fec_repaired = std::mem::take(&mut self.fec_repaired);
         w.rx_slices_lost = std::mem::take(&mut self.rx_slices_lost);
+        w.rx_late_frames = std::mem::take(&mut self.rx_late_frames);
         // a window with no report knows no cap: the newest one may be long gone
         w.rx_bpp_cap = if w.reports > 0 { self.rx_bpp_cap } else { 0 };
         w.bpp = self.session_bpp;
@@ -216,5 +221,31 @@ mod tests {
         let mut w = SendWindow::default();
         c.fill(&mut w);
         assert_eq!((w.rx_slices_lost, w.rx_bpp_cap, w.reports), (0, 0, 0));
+    }
+
+    /// vstack#112: a frame the receiver decoded late was not shown in time, though no slice of it
+    /// was lost. The window counts it, and only the window it was reported in.
+    #[test]
+    fn a_window_carries_the_frames_the_receiver_reported_late() {
+        let mut c = BppControl::new(
+            SenderOptions::new(BppMode::Fixed(6), None),
+            Arc::new(AtomicU32::new(6)),
+            None,
+        );
+        let stats = Stats::default();
+        for late_frames in [2, 1] {
+            let r = jxs_link::ReceiverReport {
+                late_frames,
+                ..Default::default()
+            };
+            c.poll_report(Some(r), &stats);
+        }
+        let mut w = SendWindow::default();
+        c.fill(&mut w);
+        assert_eq!(w.rx_late_frames, 3);
+        c.poll_report(Some(report(0, 0)), &stats);
+        let mut w = SendWindow::default();
+        c.fill(&mut w);
+        assert_eq!(w.rx_late_frames, 0);
     }
 }
