@@ -3,14 +3,15 @@
 //!
 //! The library cannot change the bpp of a live session, so a bpp step is a new session that
 //! takes over at a frame boundary. Opening one creates the library's threads and maps their
-//! memory, closing it joins and unmaps them. An open takes ~1 ms on an idle N150, but mostly
-//! 50-120 ms on the loaded PP cameras (19.12.2026), and steps there cost frames. So neither runs
-//! on a thread a frame waits for: `jxs-feed` asks for a session and goes on with the running one
-//! until the answer is there, and both threads give the halves of a finished session back.
+//! memory, closing it joins and unmaps them. An open took mostly 50-120 ms on the loaded PP
+//! cameras (19.12.2026, four 8 MiB stacks in locked memory; they are 1 MiB now), and steps there
+//! cost frames. So neither runs on a thread a frame waits for: `jxs-feed` asks for a session and
+//! goes on with the running one until the answer is there, and both threads give the halves of a
+//! finished session back.
 
 use super::handoff::{pin, raise_fifo, Job};
 use super::{slice_threads_for, SenderOptions};
-use std::sync::mpsc::{Receiver, Sender, SyncSender};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError};
 use std::time::Instant;
 use svt_jpegxs_sys::{
     open_pipelined, ChromaFormat, EncoderInput, EncoderOutput, EncoderSettings, JxsError,
@@ -254,6 +255,8 @@ impl Sessions {
                     .map_err(|_| ())?;
                 self.input = Some(i);
                 self.bpp = want;
+                // the geometry is sent again: a later refusal at the old bpp is told anew
+                self.refused_geometry = None;
                 Ok(true)
             }
             Err(_) => {
@@ -284,25 +287,21 @@ impl Sessions {
             }
         }
         let running = self.input.as_ref().map(geometry_of);
-        if let Ok(o) = self.opened.try_recv() {
-            self.asked = false;
-            // a session of that bpp may run already: opened by the feeder after a codec error
-            let wanted = o.bpp == want && o.bpp != self.bpp && Some(o.geometry) == running;
-            match o.session {
-                Ok((i, out)) if wanted => self.next = Some((i, out, want)),
-                // the bpp or the geometry changed while it opened
-                Ok((i, out)) => self.discard(i, out),
-                Err(_) if wanted => {
-                    self.refused_bpp = Some(want);
-                    job_tx
-                        .send(Job::Refused {
-                            bpp: want,
-                            penalize: true,
-                        })
-                        .map_err(|_| ())?;
+        match self.opened.try_recv() {
+            Ok(o) => {
+                self.asked = false;
+                // a session of that bpp may run already: opened by the feeder after a codec error
+                let wanted = o.bpp == want && o.bpp != self.bpp && Some(o.geometry) == running;
+                match o.session {
+                    // the bpp or the geometry changed while it opened
+                    Ok((i, out)) if !wanted => self.discard(i, out),
+                    Err(_) if !wanted => {}
+                    session => self.prepared(session, want, job_tx)?,
                 }
-                Err(_) => {}
             }
+            Err(TryRecvError::Empty) => {}
+            // `jxs-open` is gone: no answer comes any more
+            Err(TryRecvError::Disconnected) => self.asked = false,
         }
         let Some(geometry) = running else {
             return Ok(());
@@ -317,6 +316,34 @@ impl Sessions {
                 bpp: want,
             })
             .is_ok();
+        if self.asked {
+            return Ok(());
+        }
+        // it panicked: a step that costs a frame beats a bpp frozen for good
+        tracing::error!("jxs send: the jxs-open thread is gone -- opening here (vstack#97)");
+        let session = open_session(geometry, want, &self.cores, &self.opts);
+        self.prepared(session, want, job_tx)
+    }
+
+    /// The session wanted at `want` is open (it takes over at the next frame) or refused.
+    fn prepared(
+        &mut self,
+        session: Result<(EncoderInput, Output), JxsError>,
+        want: u32,
+        job_tx: &SyncSender<Job>,
+    ) -> Result<(), ()> {
+        match session {
+            Ok((i, o)) => self.next = Some((i, o, want)),
+            Err(_) => {
+                self.refused_bpp = Some(want);
+                job_tx
+                    .send(Job::Refused {
+                        bpp: want,
+                        penalize: true,
+                    })
+                    .map_err(|_| ())?;
+            }
+        }
         Ok(())
     }
 }

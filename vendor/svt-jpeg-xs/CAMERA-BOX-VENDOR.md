@@ -32,6 +32,12 @@
   `#include <pthread.h>`: an earlier include hides `pthread_setname_np`, which CI's GCC 14 rejects
   (GCC 13 only warns). Check with `CFLAGS=-Werror=implicit-function-declaration cargo build -p
   svt-jpegxs-sys` after `cargo clean -p svt-jpegxs-sys`.
+- **Thread stacks** (vstack#97, 19.12.2026): `SvtThreads.c` `svt_jxs_create_named_thread` gives every
+  library thread a 1 MiB stack. Upstream only raises a smaller default to 1 MiB, so on Linux each
+  thread got 8 MiB. vcapture locks its memory (`mlockall(MCL_FUTURE)`), and the kernel then fills
+  each new stack at once: 32 MiB per encoder open, 10-14 ms on dev1 and 50-120 ms on the PP
+  cameras. The codec's largest stack frame is 4 KiB (19.12.2026, the debug library). Pinned by
+  `jxs/sys/tests/thread_stacks.rs`. Re-apply it after every update.
 - **Built by** `jxs/sys/build.rs`: static, Release, no LTO, no `-march=native`, outputs in cargo's
   `OUT_DIR` (never in this tree). Needs cmake >= 3.10, a C compiler and nasm >= 2.14 (`ASM_NASM`
   names one that is not on PATH).
