@@ -181,7 +181,8 @@ fn judge_jxs(target: &str, s: &CounterSnapshot, found: &mut Vec<(Health, String)
 /// `detail` reads `<bpp> bpp (cap <n>|auto|auto, <step-down reason>|fixed) · <fps> fps · lost
 /// <n>/<w> s` from the newest send window. Bad when it carries no picture (not up after the grace, stopped, a
 /// window of no frame): then the detail names only the last bpp and no quality is claimed. Warn
-/// while it starts, when the receiver reported loss or the sender dropped a frame in the window,
+/// while it starts, when the receiver reported loss or late frames or the sender dropped a frame
+/// in the window,
 /// or when the receiver's cap holds an automatic link at its bpp (a fixed sender ignoring a lower
 /// cap is named too). These quality warnings stay on the link: the node's own health judges only
 /// whether the link runs ([`judge`]). An automatic step down is no warning while nothing is lost
@@ -260,6 +261,12 @@ fn link_warnings(q: &JxsQuality) -> Vec<String> {
         warns.push(format!(
             "the sender dropped {} frames in the last window",
             q.dropped
+        ));
+    }
+    if q.late > 0 {
+        warns.push(format!(
+            "the receiver decoded {} frames late in the last window",
+            q.late
         ));
     }
     if let Some(cap) = capped(q) {
