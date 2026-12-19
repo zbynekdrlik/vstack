@@ -497,6 +497,21 @@ mod tests {
         assert_eq!(r.s.input().unwrap().bytes_per_frame(), bytes(4));
     }
 
+    /// The refusal of a bpp the controller left meanwhile is dropped: told as one of the new bpp
+    /// it would keep the link from ever trying that.
+    #[test]
+    fn a_refusal_of_a_bpp_nobody_wants_any_more_is_dropped() {
+        let mut r = rig();
+        assert_eq!(r.ensure(G, 4), Ok(true));
+        assert_eq!(r.session_job(), Some(4));
+        r.prepare(0);
+        let zero = r.asked();
+        r.answer(zero);
+        r.prepare(5);
+        assert!(r.jobs.try_recv().is_err(), "no refusal of 5 bpp");
+        assert_eq!(r.asked(), (G, 5));
+    }
+
     /// The picture size changed while a session for the old one opened or waited.
     #[test]
     fn a_session_of_another_geometry_never_takes_a_frame() {

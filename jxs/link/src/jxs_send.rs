@@ -1282,6 +1282,65 @@ mod tests {
         out
     }
 
+    /// The link's own threads and the encoder's (they inherit the feeder's) all stay on the cores
+    /// the link was given: beside the capture core an encoder thread would cost its pictures.
+    #[cfg(feature = "jxs")]
+    #[test]
+    fn every_sender_and_encoder_thread_runs_on_the_links_cores() {
+        const THREADS: [&str; 6] = [
+            "jxs-feed",
+            "jxs-open",
+            "jxs-send",
+            "jxe-init",
+            "jxe-pack",
+            "jxe-final",
+        ];
+        let online = crate::affinity::online_cores();
+        assert!(
+            online.len() > 2,
+            "needs a box with a core to spare: {online:?}"
+        );
+        let cores = online[..2].to_vec();
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = JxsSocket::connect(&rx.local_addr().unwrap().to_string()).unwrap();
+        let (mut h, ready_rx) = JxsHandoff::unstarted();
+        let opts = SenderOptions::new(BppMode::Fixed(DEFAULT_BPP), None);
+        assert!(h.start_threads(ready_rx, socket, 5, cores.clone(), opts));
+        let frame = vec![1u8; 256 * 64 * 2];
+        h.offer(&jf(&frame, 256, 64, tc(0), true));
+        // a thread is visible by name before its first line pins it: wait for the pin
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut off;
+        loop {
+            off = THREADS
+                .map(|name| (name, threads_named(name)))
+                .into_iter()
+                .filter(|(_, masks)| masks.is_empty() || masks.iter().any(|m| m != &cores))
+                .collect::<Vec<_>>();
+            if off.is_empty() || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(off.is_empty(), "not on {cores:?}: {off:?}");
+    }
+
+    /// A picture grows with the frame when only one side of it changed, too.
+    #[cfg(feature = "jxs")]
+    #[test]
+    fn a_frame_that_changed_one_side_gets_a_picture_of_its_own_size() {
+        let (h, ready) = JxsHandoff::unstarted();
+        let _spare = h.hold_spare(1);
+        for (k, (w, ht)) in [(64u32, 8u32), (32, 8), (32, 16)].into_iter().enumerate() {
+            let frame = vec![1u8; (w * ht * 2) as usize];
+            h.offer(&jf(&frame, w, ht, tc(2 * k as i64), true));
+            let r = ready.try_recv().expect("taken");
+            let p = r.pic.planes();
+            assert_eq!((p.width(), p.height()), (w, ht));
+            h.free_tx.try_send(r.pic).unwrap();
+        }
+    }
+
     /// Review of the reconnect fix: while the link waits for its target, the start never holds
     /// the capture loop back (`start_retrying` returns at once, `offer` skips the frame), and
     /// the `jxs-connect` thread runs OFF the capture core. camera-box.service starts the whole
