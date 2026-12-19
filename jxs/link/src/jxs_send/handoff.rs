@@ -231,7 +231,7 @@ impl JxsHandoff {
             .name("jxs-feed".into())
             .spawn(move || {
                 feed(
-                    ready_rx, job_tx, feed_free, feed_stats, feed_cores, feed_want, opts.fifo,
+                    ready_rx, job_tx, feed_free, feed_stats, feed_cores, feed_want, opts,
                 )
             });
         match feeder {
@@ -484,6 +484,7 @@ fn geometry_of(i: &EncoderInput) -> Geometry {
 /// new session opened between two frames and swapped in before the next submit: no frame waits
 /// on it and none is lost.
 struct Sessions {
+    opts: SenderOptions,
     threads: u32,
     cores: Vec<usize>,
     input: Option<EncoderInput>,
@@ -564,6 +565,7 @@ impl Sessions {
         if want == self.bpp || self.next.is_some() || self.refused_bpp == Some(want) {
             return Ok(());
         }
+        self.opts.stall_session();
         match open_session(g, self.threads, want, &self.cores) {
             Ok((i, o)) => self.next = Some((i, o, want)),
             Err(_) => {
@@ -592,13 +594,14 @@ fn feed(
     stats: Arc<Stats>,
     cores: Vec<usize>,
     want: Arc<AtomicU32>,
-    fifo: Option<i32>,
+    opts: SenderOptions,
 ) {
     pin("jxs-feed", &cores);
     // inherited by the library's worker threads (created inside the session open), the one
     // deliberate exception to the reset-on-fork rule (affinity.rs)
-    raise_fifo("jxs-feed and the encoder threads", fifo, true);
+    raise_fifo("jxs-feed and the encoder threads", opts.fifo, true);
     let mut s = Sessions {
+        opts,
         threads: slice_threads_for(&cores),
         cores,
         input: None,
@@ -792,7 +795,9 @@ fn send(
             Job::Session { output: o, bpp: b } => {
                 // every frame of the previous session came before this job: it is done, and
                 // closing it here costs ~0.1 ms (measured on the N150)
-                output = Some(o);
+                if output.replace(o).is_some() {
+                    opts.stall_session();
+                }
                 bpp.on_session(b);
                 continue;
             }
@@ -1093,6 +1098,7 @@ mod tests {
     fn a_refused_geometry_or_bpp_tells_the_packet_thread() {
         let (job_tx, job_rx) = mpsc::sync_channel::<Job>(8);
         let mut s = Sessions {
+            opts: SenderOptions::new(super::super::BppMode::Fixed(4), None),
             threads: 1,
             cores: vec![0],
             input: None,

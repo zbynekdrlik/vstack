@@ -273,6 +273,10 @@ pub struct SenderOptions {
     /// sends 8972 only while a probe of the path passes (`jxs_link::jumbo`). The receiver needs
     /// no setting.
     pub datagram: crate::jxs_link::DatagramSize,
+    /// Test only: how much longer than the library's own time opening and closing an encoder
+    /// session takes (vstack#97: ~50-90 ms on a loaded camera).
+    #[cfg(test)]
+    pub(super) session_stall: std::time::Duration,
 }
 
 impl SenderOptions {
@@ -287,7 +291,16 @@ impl SenderOptions {
             send_slice_us: 0,
             send_nice: 0,
             datagram: crate::jxs_link::DatagramSize::DEFAULT,
+            #[cfg(test)]
+            session_stall: std::time::Duration::ZERO,
         }
+    }
+
+    /// The test's stall at a session's open or close; nothing in a real build.
+    #[cfg(feature = "jxs")]
+    pub(super) fn stall_session(&self) {
+        #[cfg(test)]
+        std::thread::sleep(self.session_stall);
     }
 
     /// vstack#58: the permission to try jumbo (see the field).

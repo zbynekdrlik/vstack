@@ -154,6 +154,22 @@ fn a_receiver_report_reaches_the_sender_through_its_connected_socket() {
 #[cfg(feature = "jxs")]
 #[test]
 fn the_auto_bpp_climbs_on_clean_reports_and_falls_on_a_loss_without_losing_a_frame() {
+    climb_and_fall_without_losing_a_frame(std::time::Duration::ZERO);
+}
+
+/// vstack#97 (PP, 19.12.2026): on a loaded camera an encoder session took 50-90 ms to open and
+/// to close, on the threads that feed and send the frames, so each bpp step held the frames
+/// behind it: some were dropped busy, the next ones went out too late. A step costs no frame
+/// however long the library takes.
+#[cfg(feature = "jxs")]
+#[test]
+fn a_slow_session_open_and_close_hold_no_frame() {
+    climb_and_fall_without_losing_a_frame(std::time::Duration::from_millis(300));
+}
+
+/// The run of the two tests above; every session open and close takes `stall` longer.
+#[cfg(feature = "jxs")]
+fn climb_and_fall_without_losing_a_frame(stall: std::time::Duration) {
     use std::collections::BTreeMap;
     use std::time::{Duration, Instant};
     let mut rx = crate::jxs_recv::JxsRecvSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -168,6 +184,7 @@ fn the_auto_bpp_climbs_on_clean_reports_and_falls_on_a_loss_without_losing_a_fra
     cfg.down_fraction = 100.0;
     let opts = SenderOptions {
         auto_config: Some(cfg),
+        session_stall: stall,
         ..SenderOptions::new(BppMode::Auto { min: 4, max: 5 }, None)
     };
     assert!(h.start_threads(ready_rx, socket, 5, vec![0, 1], opts));

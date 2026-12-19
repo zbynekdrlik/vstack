@@ -540,6 +540,31 @@ mod tests {
         assert!(max_err(original.v(), out.v()) <= 8);
     }
 
+    /// vstack#97: a bpp step changes the size of every picture's bitstream. A picture that has
+    /// held the larger one takes both sizes in the same buffer: no allocation (and no
+    /// `mmap_lock`) while frames wait.
+    #[test]
+    fn a_bpp_step_keeps_the_pictures_bitstream_buffer() {
+        let mut pic = picture(1);
+        let mut buffers = Vec::new();
+        for bpp in [5, 4, 5] {
+            let mut s = settings();
+            s.bpp_numerator = bpp;
+            let (input, output) = open_pipelined(s).expect("open");
+            input.submit(pic).map_err(|(_, e)| e).expect("submit");
+            let mut bytes = 0;
+            pic = output
+                .recv_frame(|_, b, _| bytes += b.len())
+                .expect("receive")
+                .0;
+            assert_eq!(pic.bitstream.len(), input.bytes_per_frame());
+            assert_eq!(bytes, (W * H * bpp / 8) as usize, "{bpp} bpp");
+            buffers.push(pic.bitstream.as_ptr());
+        }
+        assert_eq!(buffers[0], buffers[1], "down a step");
+        assert_eq!(buffers[0], buffers[2], "and back up");
+    }
+
     #[test]
     fn the_slice_thread_count_is_explicit() {
         assert_eq!(settings().threads_num, 4, "2 slice threads + init + final");
