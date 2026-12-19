@@ -1044,7 +1044,7 @@ mod tests {
         w.note_wire(20.1);
         assert_eq!(
             w.status_line(),
-            "jxs send: fps=4.0 bpp=6 auto=on bpp_reason=clean-10s frames=2 slices=138 bytes=2000000 dropped_busy=3 in_flight=2/2 convert_ms_avg/max=0.50/0.75 handoff_age_ms_avg/min/max=25.00/21.00/29.00 capture_age_ms_avg/min/max=-/-/- first_slice_ms_avg/max=0.50/0.60 encode_ms_avg/max=15.00/16.00 send_errors=0 encode_errors=0 report_age_s=0.4 reports=5 pace_mbps=900 wire_ms_avg/max=19.80/20.10 pace_src=receiver-link rx_link_mbps=1000 tx_link_mbps=10000 path=clean cong_pct=100 queue_ms=0.5 fec_sent=300 fec_repaired=2 slot_fills=1 enc_threads=- slow_wait_ms=- slow_coded_ms=- slow_enc_cpu_ms=- slow_send_minflt/majflt/nivcsw=-/-/- slow_wholeproc_minflt/majflt/nivcsw=-/-/- probe_us_avg/max=-/- resend_requests=- resent=- resend_missed=- resend_capped=- resend_fails=- pace_credit_sends=- pace_restarts=- pace_late_us_max=- pace_train_bytes_max=- datagram=1472 jumbo=off jumbo_ups=0 jumbo_downs=0 jumbo_down=- probes=0/0 rx_slices_lost=3 rx_bpp_cap=6 rx_late_frames=2 (issue 1387)"
+            "jxs send: fps=4.0 bpp=6 auto=on bpp_reason=clean-10s frames=2 slices=138 bytes=2000000 dropped_busy=3 in_flight=2/2 convert_ms_avg/max=0.50/0.75 handoff_age_ms_avg/min/max=25.00/21.00/29.00 capture_age_ms_avg/min/max=-/-/- first_slice_ms_avg/max=0.50/0.60 encode_ms_avg/max=15.00/16.00 send_errors=0 encode_errors=0 report_age_s=0.4 reports=5 pace_mbps=900 wire_ms_avg/max=19.80/20.10 pace_src=receiver-link rx_link_mbps=1000 tx_link_mbps=10000 path=clean cong_pct=100 queue_ms=0.5 fec_sent=300 fec_repaired=2 slot_fills=1 enc_threads=- slow_wait_ms=- slow_coded_ms=- slow_enc_cpu_ms=- slow_send_minflt/majflt/nivcsw=-/-/- slow_wholeproc_minflt/majflt/nivcsw=-/-/- probe_us_avg/max=-/- resend_requests=- resent=- resend_missed=- resend_capped=- resend_fails=- pace_credit_sends=- pace_restarts=- pace_late_us_max=- pace_train_bytes_max=- datagram=1472 jumbo=off jumbo_ups=0 jumbo_downs=0 jumbo_down=- probes=0/0 rx_slices_lost=3 rx_bpp_cap=6 rx_late=2 (issue 1387)"
         );
         let empty = SendWindow::default().status_line();
         assert!(empty.contains("convert_ms_avg/max=0.00/0.00"), "{empty}");
@@ -1108,7 +1108,7 @@ mod tests {
             "probes=",
             "rx_slices_lost=",
             "rx_bpp_cap=",
-            "rx_late_frames=",
+            "rx_late=",
         ];
         assert!(
             empty.contains(
@@ -1186,7 +1186,7 @@ mod tests {
         let line = w.status_line();
         assert!(
             line.ends_with(
-                " slot_fills=0 enc_threads=7 slow_wait_ms=10.30 slow_coded_ms=102.00 slow_enc_cpu_ms=12.25 slow_send_minflt/majflt/nivcsw=1/0/2 slow_wholeproc_minflt/majflt/nivcsw=-/-/- probe_us_avg/max=4.0/5.0 resend_requests=- resent=- resend_missed=- resend_capped=- resend_fails=- pace_credit_sends=- pace_restarts=- pace_late_us_max=- pace_train_bytes_max=- datagram=1472 jumbo=off jumbo_ups=0 jumbo_downs=0 jumbo_down=- probes=0/0 rx_slices_lost=0 rx_bpp_cap=0 rx_late_frames=0 (issue 1387)"
+                " slot_fills=0 enc_threads=7 slow_wait_ms=10.30 slow_coded_ms=102.00 slow_enc_cpu_ms=12.25 slow_send_minflt/majflt/nivcsw=1/0/2 slow_wholeproc_minflt/majflt/nivcsw=-/-/- probe_us_avg/max=4.0/5.0 resend_requests=- resent=- resend_missed=- resend_capped=- resend_fails=- pace_credit_sends=- pace_restarts=- pace_late_us_max=- pace_train_bytes_max=- datagram=1472 jumbo=off jumbo_ups=0 jumbo_downs=0 jumbo_down=- probes=0/0 rx_slices_lost=0 rx_bpp_cap=0 rx_late=0 (issue 1387)"
             ),
             "the first frame at the max is kept: {line}"
         );
@@ -1206,7 +1206,7 @@ mod tests {
         });
         assert!(
             w.status_line().ends_with(
-                " resend_requests=3 resent=17 resend_missed=1 resend_capped=2 resend_fails=4 pace_credit_sends=- pace_restarts=- pace_late_us_max=- pace_train_bytes_max=- datagram=1472 jumbo=off jumbo_ups=0 jumbo_downs=0 jumbo_down=- probes=0/0 rx_slices_lost=0 rx_bpp_cap=0 rx_late_frames=0 (issue 1387)"
+                " resend_requests=3 resent=17 resend_missed=1 resend_capped=2 resend_fails=4 pace_credit_sends=- pace_restarts=- pace_late_us_max=- pace_train_bytes_max=- datagram=1472 jumbo=off jumbo_ups=0 jumbo_downs=0 jumbo_down=- probes=0/0 rx_slices_lost=0 rx_bpp_cap=0 rx_late=0 (issue 1387)"
             ),
             "{}",
             w.status_line()
