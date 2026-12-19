@@ -301,15 +301,11 @@ Handle_t svt_jxs_create_named_thread(void *(*thread_function)(void *), void *thr
         SVT_ERROR("Failed to initalize thread attributes\n");
         return NULL;
     }
-    size_t stack_size;
-    if (pthread_attr_getstacksize(&attr, &stack_size)) {
-        SVT_ERROR("Failed to get thread stack size\n");
-        pthread_attr_destroy(&attr);
-        return NULL;
-    }
-    // 1 MiB in bytes for now since we can't easily change the stack size after creation
-    const size_t min_stack_size = 1024 * 1024;
-    if (stack_size < min_stack_size && pthread_attr_setstacksize(&attr, min_stack_size)) {
+    /* camera-box local patch (vstack#97, CAMERA-BOX-VENDOR.md): upstream's 1 MiB minimum is the
+     * size, not the process default (8 MiB): a process that locks its memory (mlockall) has every
+     * stack filled at its creation, 32 MiB per encoder open. */
+    const size_t stack_size = 1024 * 1024;
+    if (pthread_attr_setstacksize(&attr, stack_size)) {
         SVT_ERROR("Failed to set thread stack size\n");
         pthread_attr_destroy(&attr);
         return NULL;

@@ -3,8 +3,8 @@
 //! The strih OBS program output (`vendor/distroav/src/jxs-output.cpp`) calls the functions
 //! declared in `include/camera_box_jxs_send.h` (written by hand; `tests/abi.rs` pins every size,
 //! offset and name against this file). Every call wraps ONE existing type,
-//! `camera_box_jxs::jxs_send::JxsHandoff`, the sender the cambox runs: the picture pool, the two
-//! sender threads (`jxs-feed` / `jxs-send`), the slice packets with UDP GSO, the receiver-report
+//! `camera_box_jxs::jxs_send::JxsHandoff`, the sender the cambox runs: the picture pool, the
+//! sender threads (`jxs-feed` / `jxs-open` / `jxs-send`), the slice packets with UDP GSO, the receiver-report
 //! listener and the automatic bpp all live there. This crate only adds the raw planar intake's C
 //! face and a log bridge. No encode or packet code here.
 //!

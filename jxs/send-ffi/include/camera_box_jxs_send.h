@@ -111,8 +111,8 @@ typedef struct cbjxs_send_config {
 	 * resend_capped and resend_fails. */
 	uint16_t resend_hold_ms;
 	uint16_t resend_cap;
-	/* ABI 5 (vstack#45): SCHED_FIFO for the sender threads (jxs-feed and the encoder's library
-	 * threads inherit it, jxs-send takes it with reset-on-fork), 0 = SCHED_OTHER, 1..89 (below
+	/* ABI 5 (vstack#45): SCHED_FIFO for the sender threads (jxs-feed, jxs-open and the encoder's
+	 * library threads inherit it, jxs-send takes it with reset-on-fork), 0 = SCHED_OTHER, 1..89 (below
 	 * the capture's 90; more fails the open). Needs CAP_SYS_NICE or an RLIMIT_RTPRIO of at least
 	 * that priority on the process (the box's unit grants it); refused = a WARN, the threads stay
 	 * SCHED_OTHER and jxs-send takes send_slice_100us as its fallback. */

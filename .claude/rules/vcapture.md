@@ -93,6 +93,24 @@ paths:
   a stall past `MAX_SEQ_ADVANCE` re-seeds and counts none; PR 94 review). `source_rate_ppm` =
   `CapturePhase::source_rate_ppm`, against the EMIT grid, null without genlock and a minute after a
   re-seed.
+- **Is a skip (`capture_gap_pictures`, `DEQUEUE STALL` ~30 ms, sequence continuous) the host's or the card's?**
+  Trace the USB: bpftrace `kprobe:uvc_video_complete` against `kprobe:usb_submit_urb` keyed by the
+  URB pointer (`arg0` in both). No completion for a frame period with no long completion-to-resubmit
+  turnaround before it = the host was ready and the card sent nothing. On PP cam7 (19.12.2026,
+  35 min, vstack#97 issuecomment-7864420728): one 16.96 ms gap = the one skip; 3035 turnarounds over
+  0.4 ms (max 2.2 ms) caused none. The card is an ezcap `CAM  LINK 4K` (32ed:3701) on all four PP
+  boxes; it skips only with a picture on HDMI. bpftrace `map++` from two CPUs loses counts, so do
+  not count URBs in flight with it. Never start bpftrace on a live PP camera: each start cost cam7
+  ~0.75 s of picture at strih-pp (+24 and +23 `underruns`); use a camera that is off the program.
+- **A card skip is no loss on JPEG XS:** 30 of the 60 pictures go, and `jxs_fill_slot` sends the next
+  captured one in a skipped slot (`slot_fills`). Only the 60 fps NDI output repeats a picture.
+- **Nice -10 does not protect the encoder from other services (vstack#97, 19.12.2026):** the cameras
+  run the cgroup `cpu` controller, so nice counts only inside `vcapture.service`; by default it has
+  `cpu.weight` 100, like each service, and `user.slice` (ssh) weighs as much as all of
+  `system.slice`. An ssh login or `cambox-mgmt-selfcheck` took one frame's encode from 24 to 72-98 ms,
+  and strih-pp concealed slices with `asked_datagrams=0` (sent late, not lost). The units are
+  camera-box's; the fix asked for is `CPUWeight`, not SCHED_FIFO (that would run ahead of the
+  uvcvideo kworkers on core 0).
 - **The test painter touches as little memory as it can (vstack#95, camera-box#1614):** it runs on
   the box whose USB capture it measures (cam2), and its card re-timed ~470 times an hour with the
   painter on, 0 in 80 s with it off. `probe::scene::Scene` keeps the dual-QR canvas and redraws only
@@ -133,6 +151,15 @@ paths:
     only with `CAMERA_BOX_JXS_FIFO_PRIO`), and 1.9.12's `ndi-send` at FIFO 60 on cores 0,1
     preempted them: cam6/cam7 lost slices at strih-pp from its restart (vstack#97 regression).
     Before giving a new thread FIFO, read `ps -L -o tid,psr,cls,rtprio,pcpu,comm` on a camera.
+  - Reading a live PP camera costs its JPEG XS.
+    - A `journalctl` over hours of journal runs on cores 0,1 next to the SCHED_OTHER encoders.
+    - Example: one fleet call at 02:06:47 on 19.12. read 5 h three times. That window showed
+      `encode_ms` max 171, `dropped_busy` 9 and 52 lost slices at strih-pp (vstack#97).
+    - Read `--since` a few minutes, or video.json.
+    - For a longer read, run `chrt -i 0 nice -n 19 ionice -c3 journalctl`: SCHED_IDLE runs only
+      when the encoders leave a core free. One run's last value: `--since <start> --until <stop> -n 300`;
+      without `--since`, `-n` can return a line of the next run.
+    - Give `--since` a full date: after midnight a bare `HH:MM` means today, and reads nothing.
   - #944 counts a hand-off as dispatched.
   - A send stuck 25 s exits 82.
   - The shutdown join is bounded at 2 s.

@@ -273,6 +273,10 @@ pub struct SenderOptions {
     /// sends 8972 only while a probe of the path passes (`jxs_link::jumbo`). The receiver needs
     /// no setting.
     pub datagram: crate::jxs_link::DatagramSize,
+    /// Test only: how much longer than the library's own time closing an encoder session takes
+    /// on any thread, and opening one for a step (vstack#97: an open took 50-120 ms on a loaded camera).
+    #[cfg(test)]
+    pub(super) session_stall: std::time::Duration,
 }
 
 impl SenderOptions {
@@ -287,6 +291,8 @@ impl SenderOptions {
             send_slice_us: 0,
             send_nice: 0,
             datagram: crate::jxs_link::DatagramSize::DEFAULT,
+            #[cfg(test)]
+            session_stall: std::time::Duration::ZERO,
         }
     }
 
