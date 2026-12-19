@@ -24,12 +24,37 @@ fn geometry_of(i: &EncoderInput) -> Geometry {
     (i.width(), i.height(), i.chroma())
 }
 
+/// The packet thread's half of a session. The library closes when it drops: the feeder's half
+/// is always given back first.
+pub(super) struct Output {
+    half: EncoderOutput,
+    /// Test only: what the close takes longer, on whichever thread it runs.
+    #[cfg(test)]
+    stall: std::time::Duration,
+}
+
+impl std::ops::Deref for Output {
+    type Target = EncoderOutput;
+
+    fn deref(&self) -> &EncoderOutput {
+        &self.half
+    }
+}
+
+#[cfg(test)]
+impl Drop for Output {
+    fn drop(&mut self) {
+        std::thread::sleep(self.stall);
+    }
+}
+
 /// Open a session for `g` at `bpp` (logged either way); the caller announces it.
 fn open_session(
     g: Geometry,
     bpp: u32,
     cores: &[usize],
-) -> Result<(EncoderInput, EncoderOutput), JxsError> {
+    _opts: &SenderOptions,
+) -> Result<(EncoderInput, Output), JxsError> {
     let (w, h, chroma) = g;
     let threads = slice_threads_for(cores);
     let mut settings = EncoderSettings::issue_1387(w, h)
@@ -45,6 +70,11 @@ fn open_session(
                 i.bytes_per_frame(),
                 started.elapsed().as_secs_f64() * 1e3
             );
+            let o = Output {
+                half: o,
+                #[cfg(test)]
+                stall: _opts.session_stall,
+            };
             Ok((i, o))
         }
         Err(e) => {
@@ -65,14 +95,14 @@ pub(super) enum Ask {
     /// the same session, so the library closes on [`Ask::CloseOutput`].
     CloseInput(EncoderInput),
     /// The packet thread's half: every frame of the session is sent.
-    CloseOutput(EncoderOutput),
+    CloseOutput(Output),
 }
 
 /// `jxs-open`'s answer to [`Ask::Open`].
 pub(super) struct Opened {
     geometry: Geometry,
     bpp: u32,
-    session: Result<(EncoderInput, EncoderOutput), JxsError>,
+    session: Result<(EncoderInput, Output), JxsError>,
 }
 
 /// `jxs-open`: the session opens and closes of one link, one after the other, until the feeder
@@ -89,8 +119,9 @@ pub(super) fn run_opener(
     for ask in asks {
         match ask {
             Ask::Open { geometry, bpp } => {
-                opts.stall_session();
-                let session = open_session(geometry, bpp, &cores);
+                #[cfg(test)]
+                std::thread::sleep(opts.session_stall);
+                let session = open_session(geometry, bpp, &cores, &opts);
                 // a feeder already gone: the session closes here
                 let _ = opened.send(Opened {
                     geometry,
@@ -101,7 +132,6 @@ pub(super) fn run_opener(
             Ask::CloseInput(input) => drop(input),
             Ask::CloseOutput(output) => {
                 let started = Instant::now();
-                opts.stall_session();
                 drop(output);
                 tracing::info!(
                     "jxs send: the previous encoder closed in {:.2} ms (vstack#97)",
@@ -123,6 +153,7 @@ pub(super) fn retire(asks: &Sender<Ask>, half: Ask) {
 /// and none is lost.
 pub(super) struct Sessions {
     cores: Vec<usize>,
+    opts: SenderOptions,
     asks: Sender<Ask>,
     opened: Receiver<Opened>,
     input: Option<EncoderInput>,
@@ -130,7 +161,7 @@ pub(super) struct Sessions {
     bpp: u32,
     /// `jxs-open` works on a session: one at a time.
     asked: bool,
-    next: Option<(EncoderInput, EncoderOutput, u32)>,
+    next: Option<(EncoderInput, Output, u32)>,
     /// A bpp whose session was refused: not retried until the wanted bpp changes.
     refused_bpp: Option<u32>,
     /// A geometry + bpp the encoder refused: never re-opened (and re-logged) per frame; another
@@ -141,16 +172,17 @@ pub(super) struct Sessions {
 impl Sessions {
     pub(super) fn new(
         cores: Vec<usize>,
+        opts: SenderOptions,
         asks: Sender<Ask>,
         opened: Receiver<Opened>,
-        bpp: u32,
     ) -> Self {
         Self {
             cores,
+            opts,
             asks,
             opened,
             input: None,
-            bpp,
+            bpp: opts.bpp.start(),
             asked: false,
             next: None,
             refused_bpp: None,
@@ -176,7 +208,7 @@ impl Sessions {
     }
 
     /// A prepared session nobody will use.
-    fn discard(&self, input: EncoderInput, output: EncoderOutput) {
+    fn discard(&self, input: EncoderInput, output: Output) {
         retire(&self.asks, Ask::CloseInput(input));
         retire(&self.asks, Ask::CloseOutput(output));
     }
@@ -212,7 +244,7 @@ impl Sessions {
         if self.refused_geometry == Some((g, want)) {
             return Ok(false);
         }
-        match open_session(g, want, &self.cores) {
+        match open_session(g, want, &self.cores, &self.opts) {
             Ok((i, o)) => {
                 job_tx
                     .send(Job::Session {
@@ -305,12 +337,16 @@ mod tests {
         jobs: Receiver<Job>,
     }
 
+    fn options() -> SenderOptions {
+        SenderOptions::new(super::super::BppMode::Fixed(4), None)
+    }
+
     fn rig() -> Rig {
         let (ask_tx, asks) = mpsc::channel();
         let (opened, opened_rx) = mpsc::channel();
         let (job_tx, jobs) = mpsc::sync_channel(8);
         Rig {
-            s: Sessions::new(vec![0], ask_tx, opened_rx, 4),
+            s: Sessions::new(vec![0], options(), ask_tx, opened_rx),
             asks,
             opened,
             job_tx,
@@ -341,7 +377,7 @@ mod tests {
         }
 
         fn answer(&self, (geometry, bpp): (Geometry, u32)) {
-            let session = open_session(geometry, bpp, &[0]);
+            let session = open_session(geometry, bpp, &[0], &options());
             let _ = self.opened.send(Opened {
                 geometry,
                 bpp,
@@ -483,15 +519,57 @@ mod tests {
         r.idle();
     }
 
-    /// With `jxs-open` gone a retired half closes where it is, nothing panics or waits.
+    /// `jxs-open` is gone (it panicked), before a step or while it worked on one: the feeder
+    /// opens and closes the sessions itself, so the bpp never freezes.
     #[test]
-    fn a_session_closes_in_place_without_the_opener() {
+    fn a_step_goes_on_without_the_opener() {
+        for asked_before in [false, true] {
+            let mut r = rig();
+            assert_eq!(r.ensure(G, 4), Ok(true));
+            assert_eq!(r.session_job(), Some(4));
+            if asked_before {
+                r.prepare(5);
+            }
+            let Rig {
+                mut s,
+                asks,
+                opened,
+                job_tx,
+                jobs,
+            } = r;
+            drop((asks, opened));
+            assert_eq!(s.prepare(5, &job_tx), Ok(()));
+            assert_eq!(s.ensure(G, 5, &job_tx), Ok(true));
+            assert!(matches!(jobs.try_recv(), Ok(Job::Session { bpp: 5, .. })));
+            assert_eq!(s.input().unwrap().bytes_per_frame(), bytes(5));
+            // a refused level is still told
+            assert_eq!(s.prepare(0, &job_tx), Ok(()));
+            assert!(matches!(
+                jobs.try_recv(),
+                Ok(Job::Refused {
+                    bpp: 0,
+                    penalize: true
+                })
+            ));
+        }
+    }
+
+    /// A geometry refused once at a bpp, then sent at another: when a controller later steps to
+    /// that bpp and the running session dies meanwhile, the refusal is told again, or the
+    /// controller waits for good while no frame is sent.
+    #[test]
+    fn a_refusal_is_told_again_after_the_geometry_was_sent_at_another_bpp() {
         let mut r = rig();
+        let refused = |r: &Rig| matches!(r.jobs.try_recv(), Ok(Job::Refused { bpp: 0, .. }));
+        assert_eq!(r.ensure(G, 0), Ok(false));
+        assert!(refused(&r));
         assert_eq!(r.ensure(G, 4), Ok(true));
-        drop(r.asks);
+        assert_eq!(r.session_job(), Some(4));
         r.s.replace_input(None);
-        assert!(r.s.input().is_none());
-        assert_eq!(r.s.prepare(5, &r.job_tx), Ok(()));
+        assert_eq!(r.ensure(G, 0), Ok(false));
+        assert!(refused(&r), "told again");
+        assert_eq!(r.ensure(G, 0), Ok(false));
+        assert!(!refused(&r), "once");
     }
 
     /// `jxs-open` opens what it is asked, closes what it gets, and ends with its askers.
@@ -499,8 +577,10 @@ mod tests {
     fn the_opener_answers_every_open_and_ends_with_its_askers() {
         let (ask_tx, asks) = mpsc::channel();
         let (opened_tx, opened) = mpsc::channel();
-        let opts = SenderOptions::new(super::super::BppMode::Fixed(4), None);
-        let t = std::thread::spawn(move || run_opener(asks, opened_tx, vec![0], opts));
+        let t = std::thread::spawn(move || {
+            run_opener(asks, opened_tx, vec![0], options());
+            crate::affinity::current_thread_cores()
+        });
         let ask = |geometry, bpp| ask_tx.send(Ask::Open { geometry, bpp }).unwrap();
         ask(G, 5);
         ask(G, 0);
@@ -514,7 +594,8 @@ mod tests {
         retire(&ask_tx, Ask::CloseInput(i));
         retire(&ask_tx, Ask::CloseOutput(out));
         drop(ask_tx);
-        t.join().expect("it ends");
+        // the library's threads inherit the opener's cores: the link's own
+        assert_eq!(t.join().expect("it ends"), Some(vec![0]));
     }
 
     /// A frame geometry the encoder refuses tells the packet thread (else a controller waiting on

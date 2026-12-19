@@ -3,7 +3,7 @@
 
 use super::control::BppControl;
 use super::probe;
-use super::sessions::{retire, run_opener, Ask, Opened, Sessions};
+use super::sessions::{retire, run_opener, Ask, Opened, Output, Sessions};
 use super::{
     encoder_wedged, jxs_link, monotonic_ms, monotonic_ns, JxsFrame, JxsSocket, Offered, PacedQueue,
     SenderOptions, SliceSent, Stats, FRAMES_IN_FLIGHT, MAX_BPP, STATUS_PERIOD, WEDGE_CHECK_PERIOD,
@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryS
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use svt_jpegxs_sys::{ChromaFormat, EncoderOutput, Picture};
+use svt_jpegxs_sys::{ChromaFormat, Picture};
 
 /// The last finished status window and its sequence number (0 = none yet), published by the
 /// packet thread every [`STATUS_PERIOD`] for a caller that has no log of its own to read (issue
@@ -33,7 +33,7 @@ pub(super) struct Ready {
 pub(super) enum Job {
     /// The frames that follow belong to this (new) session, opened at `bpp`. The previous
     /// session's frames all came before it in the queue, so it is done when this arrives.
-    Session { output: EncoderOutput, bpp: u32 },
+    Session { output: Output, bpp: u32 },
     /// A session at this bpp could not be opened: the current one stays (the auto bpp backs off).
     /// `penalize` = the level itself failed (a session at that bpp was refused); `false` = the
     /// frame geometry was refused, not the bpp's fault.
@@ -241,7 +241,7 @@ impl JxsHandoff {
                 return false;
             }
         }
-        let sessions = Sessions::new(cores.clone(), ask_tx.clone(), opened_rx, opts.bpp.start());
+        let sessions = Sessions::new(cores.clone(), opts, ask_tx.clone(), opened_rx);
         let (feed_stats, feed_free, feed_want) = (
             Arc::clone(&self.stats),
             self.free_tx.clone(),
@@ -576,7 +576,7 @@ fn send(
     let fifo = crate::affinity::thread_policy(0).is_some_and(|(p, _)| p == libc::SCHED_FIFO as u32);
     set_nice("jxs-send", opts.send_nice);
     shorten_slice("jxs-send", slice_plan(opts.send_slice_us, fifo));
-    let mut output: Option<EncoderOutput> = None;
+    let mut output: Option<Output> = None;
     let mut window = SendWindow::default();
     let mut bpp = BppControl::new(opts, want, socket.local_iface());
     let mut last_status = Instant::now();
