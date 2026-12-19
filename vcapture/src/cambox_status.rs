@@ -177,13 +177,15 @@ fn judge_jxs(target: &str, s: &CounterSnapshot, found: &mut Vec<(Health, String)
 }
 
 /// vstack#98 (contract v2 §1.6): the JPEG XS link this node sends, as one `links` entry, `None`
-/// without a link. `to` is the receiving machine's rig name (`CAMERA_BOX_JXS_TARGET_NAME`). `detail` reads `<bpp> bpp (cap <n>|auto|fixed) · <fps> fps · lost <n>/<w> s`
-/// from the newest send window. Bad when it carries no picture (not up after the grace, stopped, a
+/// without a link. `to` is the receiving machine's rig name (`CAMERA_BOX_JXS_TARGET_NAME`).
+/// `detail` reads `<bpp> bpp (cap <n>|auto|auto, <step-down reason>|fixed) · <fps> fps · lost
+/// <n>/<w> s` from the newest send window. Bad when it carries no picture (not up after the grace, stopped, a
 /// window of no frame): then the detail names only the last bpp and no quality is claimed. Warn
-/// while it starts, when the receiver reported loss in the window, when the receiver's cap holds
-/// an automatic link at its bpp (a fixed sender ignoring a lower cap is named too), or when the
-/// automatic bpp stepped down. These quality warnings stay on the link: the node's own health
-/// judges only whether the link runs ([`judge`]).
+/// while it starts, when the receiver reported loss or the sender dropped a frame in the window,
+/// or when the receiver's cap holds an automatic link at its bpp (a fixed sender ignoring a lower
+/// cap is named too). These quality warnings stay on the link: the node's own health judges only
+/// whether the link runs ([`judge`]). An automatic step down is no warning while nothing is lost
+/// (vstack#112, owner 18.12.2026): the detail names its reason.
 pub fn jxs_link(meta: &NodeMeta, s: &CounterSnapshot) -> Option<Value> {
     let target = meta.jxs_target.as_ref()?;
     // dcontroller's map matches `to` by name: the receiver's rig name, else the target's host
@@ -254,6 +256,12 @@ fn link_warnings(q: &JxsQuality) -> Vec<String> {
             "the receiver lost {lost} slices in the last window"
         ));
     }
+    if q.dropped > 0 {
+        warns.push(format!(
+            "the sender dropped {} frames in the last window",
+            q.dropped
+        ));
+    }
     if let Some(cap) = capped(q) {
         warns.push(format!("the receiver caps the link at {cap} bpp"));
     } else if !q.auto && q.cap > 0 && q.bpp > q.cap {
@@ -262,22 +270,16 @@ fn link_warnings(q: &JxsQuality) -> Vec<String> {
             q.cap, q.bpp
         ));
     }
-    // a step down to the receiver's cap is the cap, already named
-    if let Some(why) = q.stepped_down.filter(|w| *w != "receiver-cap") {
-        warns.push(format!(
-            "the automatic bpp stepped down to {} ({why})",
-            q.bpp
-        ));
-    }
     warns
 }
 
 /// A running link's one-line quality.
 fn jxs_detail(q: &JxsQuality) -> String {
-    let mode = match (capped(q), q.auto) {
-        (Some(cap), _) => format!("cap {cap}"),
-        (None, true) => "auto".to_string(),
-        (None, false) => "fixed".to_string(),
+    let mode = match (capped(q), q.auto, q.stepped_down) {
+        (Some(cap), _, _) => format!("cap {cap}"),
+        (None, true, Some(why)) => format!("auto, {why}"),
+        (None, true, None) => "auto".to_string(),
+        (None, false, _) => "fixed".to_string(),
     };
     let fps = q
         .fps_milli

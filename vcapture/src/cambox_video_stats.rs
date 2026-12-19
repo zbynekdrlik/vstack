@@ -203,7 +203,7 @@ impl JxsWindow {
             auto: self.auto,
             cap: if reported { self.rx_bpp_cap } else { 0 },
             stepped_down: self.stepped_down,
-            dropped: 0,
+            dropped: self.dropped_busy + self.encode_errors,
             window_ms: (self.window_s * 1000.0).round() as u64,
         }
     }

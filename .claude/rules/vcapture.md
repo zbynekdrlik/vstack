@@ -64,10 +64,11 @@ paths:
   (vdisplay re-exports it as `vdisplay_config::rig`). Loss rates stay in `/video.json`.
 - **The JPEG XS link in the status (vstack#98, contract v2 §1.6):** `/api/status` carries `links`,
   one `{id: "jxs", to: <target host>, kind: "jpeg-xs", direction: "up", health, problems, detail}`
-  per sender. `detail` = `<bpp> bpp (cap <n>|auto|fixed) · <fps> fps · lost <n>/5 s` from the newest
-  send window (`rx_slices_lost` / `rx_bpp_cap` come from the receiver's reports through
+  per sender. `detail` = `<bpp> bpp (cap <n>|auto|auto, <step-down reason>|fixed) · <fps> fps ·
+  lost <n>/5 s` from the newest send window (`rx_slices_lost` / `rx_bpp_cap` come from the receiver's reports through
   `jxs_send::control`). Bad = no picture on the link (`judge_jxs`'s problems); warn = starting,
-  reported loss, a receiver cap, or a step down. These warnings stay on the link, never on the
+  reported loss, a frame the sender dropped, or a receiver cap. A step down that loses nothing is
+  `ok`, its reason in the detail (vstack#112, owner 18.12.2026). These warnings stay on the link, never on the
   node's health: a camera capped at 4 bpp is still a healthy camera. The status `app` is `vcapture`.
 - **`capture_lost` is not a picture loss (vstack#93, camera-box#1387):** it is the emit grid's
   repeats (`sent - captured` per window), so a source whose clock is slower than the grid raises it
