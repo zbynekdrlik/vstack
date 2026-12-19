@@ -431,6 +431,7 @@ fn clean() -> JxsQuality {
         cap: 0,
         stepped_down: None,
         dropped: 0,
+        late: 0,
         window_ms: 5_000,
     }
 }
@@ -541,6 +542,30 @@ fn a_reported_loss_or_a_dropped_frame_warns_and_the_node_stays_ok() {
         ["the sender dropped 2 frames in the last window"]
     );
     assert_eq!(judge(&m(), &s).0, Health::Ok);
+}
+
+/// vstack#112: frames the receiver decoded late in the window warn, and only there: the step
+/// down they cause may last for hours after the last of them.
+#[test]
+fn late_frames_in_the_window_warn_and_the_step_down_after_them_does_not() {
+    let late = JxsQuality {
+        bpp: 5,
+        stepped_down: Some("receiver-late"),
+        late: 4,
+        ..clean()
+    };
+    let l = link(&linked_with(late));
+    assert_eq!(l["health"], "warn");
+    assert_eq!(
+        problems(&l),
+        ["the receiver decoded 4 frames late in the last window"]
+    );
+    let l = link(&linked_with(JxsQuality { late: 0, ..late }));
+    assert_eq!(l["health"], "ok", "{l}");
+    assert_eq!(
+        l["detail"],
+        "5 bpp (auto, receiver-late) · 30.0 fps · lost 0/5 s"
+    );
 }
 
 /// vstack#112 (owner 18.12.2026, vstack#98): a step down under load is fine while nothing is
@@ -665,6 +690,7 @@ fn a_send_window_publishes_its_quality_whole() {
         rx_slices_lost: 7,
         rx_bpp_cap: 4,
         dropped_busy: 2,
+        rx_late_frames: 9,
         encode_errors: 1,
         bpp_reason: Some(camera_box::jxs_auto_bpp::StepReason::ReceiverCap),
         ..Default::default()
@@ -680,6 +706,7 @@ fn a_send_window_publishes_its_quality_whole() {
             cap: 4,
             stepped_down: Some("receiver-cap"),
             dropped: 3,
+            late: 9,
             window_ms: 5_000,
         })
     );

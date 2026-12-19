@@ -217,4 +217,30 @@ mod tests {
         c.fill(&mut w);
         assert_eq!((w.rx_slices_lost, w.rx_bpp_cap, w.reports), (0, 0, 0));
     }
+
+    /// vstack#112: a frame the receiver decoded late was not shown in time, though no slice of it
+    /// was lost. The window counts it, and only the window it was reported in.
+    #[test]
+    fn a_window_carries_the_frames_the_receiver_reported_late() {
+        let mut c = BppControl::new(
+            SenderOptions::new(BppMode::Fixed(6), None),
+            Arc::new(AtomicU32::new(6)),
+            None,
+        );
+        let stats = Stats::default();
+        for late_frames in [2, 1] {
+            let r = jxs_link::ReceiverReport {
+                late_frames,
+                ..Default::default()
+            };
+            c.poll_report(Some(r), &stats);
+        }
+        let mut w = SendWindow::default();
+        c.fill(&mut w);
+        assert_eq!(w.rx_late_frames, 3);
+        c.poll_report(Some(report(0, 0)), &stats);
+        let mut w = SendWindow::default();
+        c.fill(&mut w);
+        assert_eq!(w.rx_late_frames, 0);
+    }
 }

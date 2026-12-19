@@ -163,6 +163,8 @@ pub struct JxsQuality {
     pub stepped_down: Option<&'static str>,
     /// The frames the sender itself dropped: every picture was in use, or the encoder failed.
     pub dropped: u64,
+    /// The frames the receiver's reports say it decoded late.
+    pub late: u64,
     /// The window's length in ms.
     pub window_ms: u64,
 }
@@ -204,6 +206,7 @@ impl JxsWindow {
             cap: if reported { self.rx_bpp_cap } else { 0 },
             stepped_down: self.stepped_down,
             dropped: self.dropped_busy + self.encode_errors,
+            late: 0,
             window_ms: (self.window_s * 1000.0).round() as u64,
         }
     }
