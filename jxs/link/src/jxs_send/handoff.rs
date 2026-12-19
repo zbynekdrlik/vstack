@@ -3,20 +3,18 @@
 
 use super::control::BppControl;
 use super::probe;
+use super::sessions::{retire, run_opener, Ask, Opened, Sessions};
 use super::{
-    encoder_wedged, jxs_link, monotonic_ms, monotonic_ns, slice_threads_for, JxsFrame, JxsSocket,
-    Offered, PacedQueue, SenderOptions, SliceSent, Stats, FRAMES_IN_FLIGHT, STATUS_PERIOD,
-    WEDGE_CHECK_PERIOD,
+    encoder_wedged, jxs_link, monotonic_ms, monotonic_ns, JxsFrame, JxsSocket, Offered, PacedQueue,
+    SenderOptions, SliceSent, Stats, FRAMES_IN_FLIGHT, MAX_BPP, STATUS_PERIOD, WEDGE_CHECK_PERIOD,
 };
 use crate::jxs_link::{PacketHeader, SendWindow, SlowFrame};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use svt_jpegxs_sys::{
-    open_pipelined, ChromaFormat, EncoderInput, EncoderOutput, EncoderSettings, Picture,
-};
+use svt_jpegxs_sys::{ChromaFormat, EncoderOutput, Picture};
 
 /// The last finished status window and its sequence number (0 = none yet), published by the
 /// packet thread every [`STATUS_PERIOD`] for a caller that has no log of its own to read (issue
@@ -32,7 +30,7 @@ pub(super) struct Ready {
 }
 
 /// What the feeder tells the packet thread, in submit order.
-enum Job {
+pub(super) enum Job {
     /// The frames that follow belong to this (new) session, opened at `bpp`. The previous
     /// session's frames all came before it in the queue, so it is done when this arrives.
     Session { output: EncoderOutput, bpp: u32 },
@@ -62,6 +60,14 @@ pub struct JxsHandoff {
     pub(super) published: Published,
     /// The sequence of the window `take_window` last handed out.
     pub(super) taken_window: std::sync::atomic::AtomicU64,
+}
+
+/// A picture for this link: its bitstream holds the most any bpp the link may step to needs, so
+/// a step never allocates while frames wait (vstack#97).
+pub(super) fn new_picture(width: u32, height: u32, chroma: ChromaFormat) -> Picture {
+    let mut pic = Picture::with_chroma(width, height, chroma);
+    pic.reserve_bitstream((width as usize * height as usize * MAX_BPP as usize).div_ceil(8));
+    pic
 }
 
 impl JxsHandoff {
@@ -114,7 +120,7 @@ impl JxsHandoff {
         };
         let started = Instant::now();
         if pic.planes().width() != width || pic.planes().height() != height {
-            pic = Picture::new(width, height);
+            pic = new_picture(width, height, ChromaFormat::Yuv422);
         }
         let ok = {
             let (y, u, v) = pic.planes_mut().planes_mut();
@@ -221,17 +227,31 @@ impl JxsHandoff {
         // the bpp the encoder should run: written by the packet thread's auto bpp, read by the
         // feeder between frames
         let want = Arc::new(AtomicU32::new(opts.bpp.start()));
-        let (feed_stats, feed_free, feed_cores, feed_want) = (
+        // vstack#97: the session opens and closes, off the two threads the frames go through
+        let (ask_tx, ask_rx) = mpsc::channel::<Ask>();
+        let (opened_tx, opened_rx) = mpsc::channel::<Opened>();
+        let open_cores = cores.clone();
+        let opener = std::thread::Builder::new()
+            .name("jxs-open".into())
+            .spawn(move || run_opener(ask_rx, opened_tx, open_cores, opts));
+        match opener {
+            Ok(h) => self.workers.push(h),
+            Err(e) => {
+                tracing::error!("jxs send: thread spawn failed: {e} (issue 1387)");
+                return false;
+            }
+        }
+        let sessions = Sessions::new(cores.clone(), ask_tx.clone(), opened_rx, opts.bpp.start());
+        let (feed_stats, feed_free, feed_want) = (
             Arc::clone(&self.stats),
             self.free_tx.clone(),
-            cores.clone(),
             Arc::clone(&want),
         );
         let feeder = std::thread::Builder::new()
             .name("jxs-feed".into())
             .spawn(move || {
                 feed(
-                    ready_rx, job_tx, feed_free, feed_stats, feed_cores, feed_want, opts,
+                    ready_rx, job_tx, feed_free, feed_stats, sessions, feed_want, opts.fifo,
                 )
             });
         match feeder {
@@ -248,6 +268,7 @@ impl JxsHandoff {
             .spawn(move || {
                 send(
                     job_rx, socket, camera_id, send_free, send_stats, cores, opts, want, published,
+                    ask_tx,
                 )
             });
         match sender {
@@ -305,7 +326,7 @@ pub(super) fn spawn(
 /// threads take it: an encoder at FIFO beside a SCHED_OTHER packet thread on the same cores would
 /// delay the slices of the frame before it. `inherited`: only the feeder, whose session open
 /// creates the library threads, passes FIFO on to its children; `jxs-send` uses reset-on-fork.
-fn raise_fifo(label: &str, fifo: Option<i32>, inherited: bool) {
+pub(super) fn raise_fifo(label: &str, fifo: Option<i32>, inherited: bool) {
     let Some(prio) = fifo else { return };
     let ok = if inherited {
         crate::affinity::set_current_thread_fifo_inherited(prio)
@@ -374,7 +395,7 @@ fn shorten_slice(label: &str, plan: SlicePlan) {
     }
 }
 
-fn pin(label: &str, cores: &[usize]) {
+pub(super) fn pin(label: &str, cores: &[usize]) {
     #[cfg(target_os = "linux")]
     if !crate::affinity::pin_current_thread_to(cores) {
         tracing::warn!("jxs send: {label} could not be pinned to {cores:?} (issue 1387)");
@@ -437,179 +458,24 @@ impl WedgeAlarm {
     }
 }
 
-/// Open a session for `w` x `h` at `bpp` (logged either way); the caller announces it.
-fn open_session(
-    g: Geometry,
-    threads: u32,
-    bpp: u32,
-    cores: &[usize],
-) -> Result<(EncoderInput, EncoderOutput), svt_jpegxs_sys::JxsError> {
-    let (w, h, chroma) = g;
-    let mut settings = EncoderSettings::issue_1387(w, h)
-        .with_slice_threads(threads)
-        .with_chroma(chroma);
-    settings.bpp_numerator = bpp;
-    let started = Instant::now();
-    match open_pipelined(settings) {
-        Ok((i, o)) => {
-            tracing::info!(
-                "jxs send: encoder open {w}x{h} {}, {bpp} bpp, {} bytes per frame, {threads} slice threads on cores {cores:?}, opened in {:.2} ms (issue 1387)",
-                chroma.label(),
-                i.bytes_per_frame(),
-                started.elapsed().as_secs_f64() * 1e3
-            );
-            Ok((i, o))
-        }
-        Err(e) => {
-            tracing::error!(
-                "jxs send: {e} -- {w}x{h} {} at {bpp} bpp is not sent (issue 1387)",
-                chroma.label()
-            );
-            Err(e)
-        }
-    }
-}
-
-/// A frame geometry: width, height, chroma sampling.
-type Geometry = (u32, u32, ChromaFormat);
-
-/// The geometry a session takes.
-fn geometry_of(i: &EncoderInput) -> Geometry {
-    (i.width(), i.height(), i.chroma())
-}
-
-/// The feeder's encoder sessions: the one frames go to, and one prepared at another bpp that
-/// takes over at the next frame boundary (issue 1387 auto bpp). The library cannot change the
-/// bpp of a live session, and a session opens in ~0.2-0.7 ms on the N150, so a bpp change is a
-/// new session opened between two frames and swapped in before the next submit: no frame waits
-/// on it and none is lost.
-struct Sessions {
-    opts: SenderOptions,
-    threads: u32,
-    cores: Vec<usize>,
-    input: Option<EncoderInput>,
-    /// The bpp `input` was opened at.
-    bpp: u32,
-    next: Option<(EncoderInput, EncoderOutput, u32)>,
-    /// A bpp whose session was refused: not retried until the wanted bpp changes.
-    refused_bpp: Option<u32>,
-    /// A geometry + bpp the encoder refused: never re-opened (and re-logged) per frame; another
-    /// bpp (an auto step) tries that geometry again.
-    refused_geometry: Option<(Geometry, u32)>,
-}
-
-impl Sessions {
-    /// Make `input` a session for `w` x `h`, announcing it to the packet thread: the prepared
-    /// one when it fits, else a new one at `want`. `Ok(false)` = refused (logged), `Err(())` =
-    /// the packet thread is gone.
-    fn ensure(&mut self, g: Geometry, want: u32, job_tx: &SyncSender<Job>) -> Result<bool, ()> {
-        if let Some((ni, no, nb)) = self.next.take() {
-            if geometry_of(&ni) == g {
-                // the frame boundary: frames from here on go to the new session
-                job_tx
-                    .send(Job::Session {
-                        output: no,
-                        bpp: nb,
-                    })
-                    .map_err(|_| ())?;
-                self.input = Some(ni);
-                self.bpp = nb;
-            }
-        }
-        if self.input.as_ref().is_some_and(|i| geometry_of(i) == g) {
-            return Ok(true);
-        }
-        self.input = None;
-        if self.refused_geometry == Some((g, want)) {
-            return Ok(false);
-        }
-        match open_session(g, self.threads, want, &self.cores) {
-            Ok((i, o)) => {
-                job_tx
-                    .send(Job::Session {
-                        output: o,
-                        bpp: want,
-                    })
-                    .map_err(|_| ())?;
-                self.input = Some(i);
-                self.bpp = want;
-                Ok(true)
-            }
-            Err(_) => {
-                self.refused_geometry = Some((g, want));
-                // a step the controller waits on is not coming (else it holds Pending for good)
-                job_tx
-                    .send(Job::Refused {
-                        bpp: want,
-                        penalize: false,
-                    })
-                    .map_err(|_| ())?;
-                Ok(false)
-            }
-        }
-    }
-
-    /// Between frames: when the wanted bpp differs from the running one, prepare a session at
-    /// it (once). `Err(())` = the packet thread is gone.
-    fn prepare(&mut self, want: u32, job_tx: &SyncSender<Job>) -> Result<(), ()> {
-        if self.refused_bpp.is_some_and(|b| b != want) {
-            self.refused_bpp = None;
-        }
-        if self.next.as_ref().is_some_and(|n| n.2 != want) {
-            // the controller changed its mind before the swap
-            self.next = None;
-        }
-        let Some(g) = self.input.as_ref().map(geometry_of) else {
-            return Ok(());
-        };
-        if want == self.bpp || self.next.is_some() || self.refused_bpp == Some(want) {
-            return Ok(());
-        }
-        self.opts.stall_session();
-        match open_session(g, self.threads, want, &self.cores) {
-            Ok((i, o)) => self.next = Some((i, o, want)),
-            Err(_) => {
-                self.refused_bpp = Some(want);
-                job_tx
-                    .send(Job::Refused {
-                        bpp: want,
-                        penalize: true,
-                    })
-                    .map_err(|_| ())?;
-            }
-        }
-        Ok(())
-    }
-}
-
-/// `jxs-feed`: opens the encoder (its threads inherit this thread's cores, and its SCHED_FIFO
-/// when `fifo` is set) and hands every converted picture to it the moment it is ready, so the
-/// next frame starts while the previous one's slices still go out. Between frames it prepares a
-/// session at the bpp the packet thread's auto bpp wants ([`Sessions`]) and watches the packet
-/// thread ([`WedgeAlarm`]).
+/// `jxs-feed`: opens the link's first encoder (its threads inherit this thread's cores, and its
+/// SCHED_FIFO when `fifo` is set) and hands every converted picture to it the moment it is
+/// ready, so the next frame starts while the previous one's slices still go out. Between frames
+/// it asks for a session at the bpp the packet thread's auto bpp wants ([`Sessions`], opened on
+/// `jxs-open`) and watches the packet thread ([`WedgeAlarm`]).
 fn feed(
     ready_rx: Receiver<Ready>,
     job_tx: SyncSender<Job>,
     free_tx: SyncSender<Picture>,
     stats: Arc<Stats>,
-    cores: Vec<usize>,
+    mut s: Sessions,
     want: Arc<AtomicU32>,
-    opts: SenderOptions,
+    fifo: Option<i32>,
 ) {
-    pin("jxs-feed", &cores);
+    pin("jxs-feed", s.cores());
     // inherited by the library's worker threads (created inside the session open), the one
     // deliberate exception to the reset-on-fork rule (affinity.rs)
-    raise_fifo("jxs-feed and the encoder threads", opts.fifo, true);
-    let mut s = Sessions {
-        opts,
-        threads: slice_threads_for(&cores),
-        cores,
-        input: None,
-        bpp: want.load(Ordering::Relaxed),
-        next: None,
-        refused_bpp: None,
-        refused_geometry: None,
-    };
+    raise_fifo("jxs-feed and the encoder threads", fifo, true);
     let mut warned_submit = false;
     let mut alarm = WedgeAlarm::default();
     loop {
@@ -640,7 +506,7 @@ fn feed(
                 }
                 Err(()) => return,
             }
-            let i = s.input.as_ref().expect("ensured above");
+            let i = s.input().expect("ensured above");
             let submitted = Instant::now();
             match i.submit(pic) {
                 Ok(()) => {
@@ -661,7 +527,7 @@ fn feed(
                     break;
                 }
                 Err((back, e)) => {
-                    s.input = None;
+                    s.replace_input(None);
                     if e.is_session_state() && attempt == 0 {
                         // closed by the packet thread: re-open, same picture
                         pic = back;
@@ -677,7 +543,8 @@ fn feed(
                 }
             }
         }
-        // between frames: a session at a newly wanted bpp is opened now, swapped in at the next
+        // between frames: a newly wanted bpp is asked of `jxs-open`, and what it opened is
+        // swapped in at the next frame
         if s.prepare(want.load(Ordering::Relaxed), &job_tx).is_err() {
             return;
         }
@@ -701,6 +568,7 @@ fn send(
     opts: SenderOptions,
     want: Arc<AtomicU32>,
     published: Published,
+    asks: Sender<Ask>,
 ) {
     pin("jxs-send", &cores);
     raise_fifo("jxs-send", opts.fifo, false);
@@ -794,9 +662,9 @@ fn send(
         let (timecode, handed_off, submitted, start) = match job {
             Job::Session { output: o, bpp: b } => {
                 // every frame of the previous session came before this job: it is done, and
-                // closing it here costs ~0.1 ms (measured on the N150)
-                if output.replace(o).is_some() {
-                    opts.stall_session();
+                // `jxs-open` closes it (that can take tens of ms, vstack#97)
+                if let Some(old) = output.replace(o) {
+                    retire(&asks, Ask::CloseOutput(old));
                 }
                 bpp.on_session(b);
                 continue;
@@ -1091,58 +959,15 @@ mod tests {
         );
     }
 
-    /// A frame geometry the encoder refuses tells the packet thread (else a controller waiting on
-    /// a step at that moment holds Pending for good), without blaming the bpp; a refused bpp
-    /// does blame it (review round 1).
+    /// vstack#97: a picture has room for every bpp the link may step to: 1080p at 12 bpp.
     #[test]
-    fn a_refused_geometry_or_bpp_tells_the_packet_thread() {
-        let (job_tx, job_rx) = mpsc::sync_channel::<Job>(8);
-        let mut s = Sessions {
-            opts: SenderOptions::new(super::super::BppMode::Fixed(4), None),
-            threads: 1,
-            cores: vec![0],
-            input: None,
-            bpp: 4,
-            next: None,
-            refused_bpp: None,
-            refused_geometry: None,
-        };
-        // an odd width: refused before the library sees it
-        let g = |w, h| (w, h, ChromaFormat::Yuv422);
-        assert_eq!(s.ensure(g(255, 64), 5, &job_tx), Ok(false));
-        assert!(matches!(
-            job_rx.try_recv(),
-            Ok(Job::Refused {
-                bpp: 5,
-                penalize: false
-            })
-        ));
-        // the same geometry again is not re-opened, not re-announced
-        assert_eq!(s.ensure(g(255, 64), 5, &job_tx), Ok(false));
-        assert!(job_rx.try_recv().is_err());
-        // a geometry refused at ONE bpp (0) opens at another (4): never blocked for good
-        assert_eq!(s.ensure(g(64, 32), 0, &job_tx), Ok(false));
-        assert!(matches!(job_rx.try_recv(), Ok(Job::Refused { bpp: 0, .. })));
-        assert_eq!(s.ensure(g(64, 32), 4, &job_tx), Ok(true));
-        assert!(matches!(job_rx.try_recv(), Ok(Job::Session { bpp: 4, .. })));
-        // the same size in another chroma sampling is another session (issue 1387 slice 3)
+    fn a_new_picture_has_room_for_the_highest_bpp() {
+        let p = new_picture(1920, 1080, ChromaFormat::Yuv420);
+        assert_eq!(p.bitstream_capacity(), 1920 * 1080 * 12 / 8);
         assert_eq!(
-            s.ensure((64, 32, ChromaFormat::Yuv420), 4, &job_tx),
-            Ok(true)
+            (p.planes().width(), p.planes().height(), p.planes().chroma()),
+            (1920, 1080, ChromaFormat::Yuv420)
         );
-        assert!(matches!(job_rx.try_recv(), Ok(Job::Session { bpp: 4, .. })));
-        // a bpp the library refuses for a good geometry (0 bpp): a refusal of that level
-        assert_eq!(s.ensure(g(64, 16), 4, &job_tx), Ok(true));
-        assert!(matches!(job_rx.try_recv(), Ok(Job::Session { bpp: 4, .. })));
-        assert_eq!(s.prepare(0, &job_tx), Ok(()));
-        assert!(matches!(
-            job_rx.try_recv(),
-            Ok(Job::Refused {
-                bpp: 0,
-                penalize: true
-            })
-        ));
-        assert!(s.next.is_none());
     }
 
     fn stats(in_flight: usize, progress_ms: u64) -> Stats {

@@ -11,7 +11,8 @@
 //! - [`EncoderOutput::recv_frame`] reads the oldest picture's packets and, after its last one,
 //!   moves the picture back OUT.
 //!
-//! The two halves may live on two threads (the camera-box sender's `jxs-feed` and `jxs-send`).
+//! The two halves may live on two threads (the camera-box sender's `jxs-feed` and `jxs-send`;
+//! its `jxs-open` drops both, vstack#97: the library closes with the last half).
 //! Only the output half calls `get_packet`, and only it may close the session early
 //! ([`EncoderOutput::abandon`], after a codec error); a closed session refuses every further
 //! submit and returns the pictures it still held.
@@ -57,6 +58,18 @@ impl Picture {
             planes: Box::new(YuvPlanes::with_chroma(width, height, chroma)),
             bitstream: Vec::new(),
         }
+    }
+
+    /// Room for a bitstream of `bytes`, so no session up to that size allocates at a submit
+    /// (vstack#97: a bpp step changes the size while frames wait).
+    pub fn reserve_bitstream(&mut self, bytes: usize) {
+        self.bitstream
+            .reserve_exact(bytes.saturating_sub(self.bitstream.len()));
+    }
+
+    /// The bitstream bytes this picture holds without another allocation.
+    pub fn bitstream_capacity(&self) -> usize {
+        self.bitstream.capacity()
     }
 
     pub fn planes(&self) -> &YuvPlanes {
@@ -268,7 +281,8 @@ impl EncoderInput {
     /// Hand a picture to the library. On success the session owns it until
     /// [`EncoderOutput::recv_frame`] returns it after its last packet. On failure (another
     /// geometry, a closed session, [`MAX_IN_FLIGHT`] reached, a library error) it comes back
-    /// untouched. Allocates only the first time a picture meets this session (its bitstream).
+    /// untouched. Allocates only when the session's bitstream is larger than any the picture has
+    /// held or reserved ([`Picture::reserve_bitstream`]).
     pub fn submit(&self, mut pic: Picture) -> Result<(), (Picture, JxsError)> {
         if !pic
             .planes
@@ -279,9 +293,7 @@ impl EncoderInput {
                 session_error("submit (the picture does not match the session's geometry)"),
             ));
         }
-        if pic.bitstream.len() != self.s.bytes_per_frame {
-            pic.bitstream = vec![0; self.s.bytes_per_frame];
-        }
+        pic.bitstream.resize(self.s.bytes_per_frame, 0);
         let mut st = self.s.lock();
         if st.raw.is_null() {
             return Err((pic, session_error("submit (the session is closed)")));
@@ -563,6 +575,28 @@ mod tests {
         }
         assert_eq!(buffers[0], buffers[1], "down a step");
         assert_eq!(buffers[0], buffers[2], "and back up");
+    }
+
+    /// vstack#97: with the room reserved, the first climb allocates nothing either, and reserving
+    /// what is already there changes nothing.
+    #[test]
+    fn a_reserved_picture_climbs_in_the_same_buffer() {
+        let mut pic = picture(1);
+        assert_eq!(pic.bitstream_capacity(), 0);
+        pic.reserve_bitstream(12_000);
+        assert_eq!(pic.bitstream_capacity(), 12_000);
+        let buffer = pic.bitstream.as_ptr();
+        for bpp in [4, 5] {
+            let mut s = settings();
+            s.bpp_numerator = bpp;
+            let (input, output) = open_pipelined(s).expect("open");
+            input.submit(pic).map_err(|(_, e)| e).expect("submit");
+            pic = output.recv_frame(|_, _, _| {}).expect("receive").0;
+            assert_eq!(pic.bitstream.len(), input.bytes_per_frame());
+            pic.reserve_bitstream(12_000);
+            assert_eq!(pic.bitstream.as_ptr(), buffer, "{bpp} bpp");
+            assert_eq!(pic.bitstream_capacity(), 12_000);
+        }
     }
 
     #[test]

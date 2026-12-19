@@ -157,9 +157,9 @@ fn the_auto_bpp_climbs_on_clean_reports_and_falls_on_a_loss_without_losing_a_fra
     climb_and_fall_without_losing_a_frame(std::time::Duration::ZERO);
 }
 
-/// vstack#97 (PP, 19.12.2026): on a loaded camera an encoder session took 50-90 ms to open and
-/// to close, on the threads that feed and send the frames, so each bpp step held the frames
-/// behind it: some were dropped busy, the next ones went out too late. A step costs no frame
+/// vstack#97 (PP, 19.12.2026): on a loaded camera an encoder session took 50-120 ms to open, and
+/// it opened and closed on the threads that feed and send the frames, so a bpp step held the
+/// frames behind it: some were dropped busy, the next ones went out too late. A step costs no frame
 /// however long the library takes.
 #[cfg(feature = "jxs")]
 #[test]

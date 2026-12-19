@@ -7,7 +7,7 @@ use super::{jxs_link, Offered, RawFrame, RawLayout};
 use crate::jxs_link::SendWindow;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
-use svt_jpegxs_sys::{ChromaFormat, Picture};
+use svt_jpegxs_sys::ChromaFormat;
 
 /// The encoder's chroma sampling for a raw layout (NV12 is 4:2:0 split on the copy).
 fn chroma_of(layout: RawLayout) -> ChromaFormat {
@@ -43,7 +43,7 @@ impl JxsHandoff {
         let chroma = chroma_of(layout);
         let p = pic.planes();
         if (p.width(), p.height(), p.chroma()) != (w, h, chroma) {
-            pic = Picture::with_chroma(w, h, chroma);
+            pic = super::handoff::new_picture(w, h, chroma);
         }
         let (cw, ch) = layout.chroma_dims(w, h);
         let (w, h, cw, ch) = (w as usize, h as usize, cw as usize, ch as usize);

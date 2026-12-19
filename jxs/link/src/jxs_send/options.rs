@@ -274,7 +274,7 @@ pub struct SenderOptions {
     /// no setting.
     pub datagram: crate::jxs_link::DatagramSize,
     /// Test only: how much longer than the library's own time opening and closing an encoder
-    /// session takes (vstack#97: ~50-90 ms on a loaded camera).
+    /// session takes (vstack#97: an open took 50-120 ms on a loaded camera).
     #[cfg(test)]
     pub(super) session_stall: std::time::Duration,
 }

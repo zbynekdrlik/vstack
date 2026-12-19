@@ -11,11 +11,13 @@
 //! queues it, never waiting. With every picture in use the frame is dropped and counted
 //! (`dropped_busy`). The timecode is the SAME value the NDI frame carries.
 //!
-//! Two threads, pinned to the encoder's explicit core set (the off-capture cores of the #1198
+//! Three threads, pinned to the encoder's explicit core set (the off-capture cores of the #1198
 //! split, or [`CORES_ENV`] inside them; the capture core and its IRQ core are never used):
 //! - `jxs-feed` opens the SVT-JPEG-XS encoder (latency profile, decomp_v 2, 4 bpp: issue comment
 //!   6489868243; one slice-pack thread per core, its threads inherit the core set) and submits
 //!   each converted picture at once, so frame N+1 is encoding while frame N's last slices go out;
+//! - `jxs-open` opens the encoder of every later bpp step and closes the one before it, so no
+//!   frame waits on either (vstack#97: an open took 50-120 ms on a loaded camera);
 //! - `jxs-send` reads each frame's packets the moment the encoder produces them and sends every
 //!   slice as one `send` with `UDP_SEGMENT` (UDP GSO; wire format: `crate::jxs_link`), then gives
 //!   the picture back. With a pace rate (`SenderOptions::pace_mbps`, [`PACE_ENV`] on a cambox,
@@ -631,6 +633,8 @@ mod handoff;
 mod probe;
 #[cfg(feature = "jxs")]
 mod resend;
+#[cfg(feature = "jxs")]
+mod sessions;
 // vstack#58: the jumbo probe, its answers and the size switches
 #[cfg(feature = "jxs")]
 mod jumbo;
