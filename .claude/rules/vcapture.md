@@ -162,6 +162,19 @@ paths:
       when the encoders leave a core free. One run's last value: `--since <start> --until <stop> -n 300`;
       without `--since`, `-n` can return a line of the next run.
     - Give `--since` a full date: after midnight a bare `HH:MM` means today, and reads nothing.
+  - **One camera encodes slower than the others: read its power limit first (vstack#97).** The N150
+    boards come with a 10 W long-term limit (PL1), the N100 boards with 15 W. The clock still reads
+    2.9 GHz on the limit, and `rig-awake check` says OK.
+    - The sign: `convert_ms` 0.6 in the first two windows after a start, then 1.9 and
+      `encode-slow` at 4-5 bpp for good; every ssh login or self-check delays a frame to 35-76 ms.
+    - The read: `constraint_0_power_limit_uw` in `/sys/class/powercap/intel-rapl:0` against
+      `energy_uj` over 5 s. Use equals limit = throttled.
+    - 15 W on PP cam6/cam7 (19.12.2026): encode 21 to 14.4 ms, back at 8 bpp, 0 of 25 jobs over
+      35 ms. The permanent setting is camera-box's (camera-box#1614).
+  - **Repeated/skipped frames in camera-box's E2E are not always the camera's.** In
+    `strih-partial-<run>.json` compare strih's own burn (run id 911002) `gen_ts_ns` from frame to
+    frame: ticks of ~35 ms before a skip, and `dropped_due` growing on every input in the same
+    5 s, mean strih's OBS render loop fell behind.
   - #944 counts a hand-off as dispatched.
   - A send stuck 25 s exits 82.
   - The shutdown join is bounded at 2 s.
