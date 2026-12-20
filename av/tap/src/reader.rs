@@ -97,11 +97,12 @@ impl TapReader {
             if let Some(info) = self.newest() {
                 break info;
             }
-            if !wait_for(&self.conn, deadline)? {
+            if wait_for(&self.conn, deadline)? {
+                // the frame it stands for may be one already seen
+                wire::take_wake(&self.conn)?;
+            } else {
                 return Ok(None);
             }
-            // the frame it stands for may be one already seen
-            wire::take_wake(&self.conn)?;
         };
         self.seen = info.frame_seq;
         Ok(Some(TapFrame { reader: self, info }))

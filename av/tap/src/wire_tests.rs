@@ -75,9 +75,16 @@ fn a_reset_connection_is_a_gone_publisher() {
 #[test]
 fn a_connection_full_of_wake_ups_never_holds_the_sender() {
     let (a, b) = pair();
-    for _ in 0..10_000 {
-        send_wake(&a);
-    }
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for _ in 0..10_000 {
+            send_wake(&a);
+        }
+        let _ = done.send(a);
+    });
+    let _a = finished
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the sender waits");
     take_wake(&b).expect("they wait for the reader");
 }
 

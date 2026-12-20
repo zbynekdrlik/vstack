@@ -152,8 +152,8 @@ fn without_a_reader_no_frame_counts() {
 #[test]
 fn the_taps_thread_leaves_the_core_it_was_started_on() {
     use camera_box::affinity::{current_thread_cores, off_capture_split, pin_current_thread_to};
-    let (general, _, _) = off_capture_split();
-    let one = *general.first().expect("a core");
+    let (general, capture, _) = off_capture_split();
+    let one = capture.expect("a capture core");
     assert!(pin_current_thread_to(&[one]), "pin to core {one}");
     let (_dir, path) = socket();
     let _feed = FrameTapFeed::start(&path, W, H, None);
