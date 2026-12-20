@@ -1,0 +1,24 @@
+[package]
+name = "frame-tap"
+version.workspace = true
+edition.workspace = true
+description = "The camera's newest frames for another process on the same box (vstack#114): luma in a sealed memfd handed out over a unix socket, the publisher (vcapture) and the reader (autofocus)"
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+# Prints what a reader gets from the tap (rate, age, copy time): the on-box check and the process
+# the tests kill and stop.
+[[bin]]
+name = "frame-tap-read"
+path = "src/bin/frame-tap-read.rs"
+
+# Linux only: memfd seals, eventfd, SCM_RIGHTS. On another system the crate is empty.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["event", "fs", "mm", "net", "time"] }
+tracing = "0.1"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1.1", features = ["event", "fs", "mm", "net", "process", "time"] }

@@ -887,6 +887,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "frame-tap"
+version = "1.9.18"
+dependencies = [
+ "rustix 1.1.6",
+ "tracing",
+]
+
+[[package]]
 name = "funty"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
