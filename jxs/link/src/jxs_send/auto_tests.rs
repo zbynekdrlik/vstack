@@ -362,6 +362,85 @@ fn the_sender_paces_to_the_link_the_receivers_report_names() {
     assert!(w.frames > 0, "{}", w.status_line());
 }
 
+/// Review of vstack#97: on a paced link the packet thread may still be sending one frame when the
+/// next ones are submitted (OBS ran late for a second and handed them over together). Their wait
+/// for it is no codec time: the encoder is idle, so the quality climbs. Three 720p frames every
+/// 180 ms take ~130 ms of wire at 100 Mb/s, and the second and third waited ~45 and ~90 ms.
+#[cfg(feature = "jxs")]
+#[test]
+fn a_frame_waiting_for_the_paced_sends_of_the_one_before_is_no_encoder_load() {
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+    const CLIMBED: usize = 500_000; // a 720p frame is 460 800 bytes at 4 bpp, 576 000 at 5
+    let mut rx = crate::jxs_recv::JxsRecvSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    rx.set_timeout(Some(Duration::from_millis(5))).unwrap();
+    let port = rx.local_addr().unwrap().port();
+    let (mut h, ready_rx) = JxsHandoff::unstarted();
+    let socket = JxsSocket::connect(&format!("127.0.0.1:{port}")).unwrap();
+    let mut cfg = crate::jxs_auto_bpp::AutoBppConfig::new(4, 5);
+    cfg.up_after_s = 1;
+    let opts = SenderOptions {
+        auto_config: Some(cfg),
+        ..SenderOptions::new(BppMode::Auto { min: 4, max: 5 }, None).with_pace(100)
+    };
+    assert!(h.start_threads(ready_rx, socket, 5, vec![0, 1], opts));
+    let (w, ht) = (1280u32, 720u32);
+    let frame: Vec<u8> = (0..w * ht * 2).map(|i| (i * 7 % 251) as u8).collect();
+    let t0 = 1_761_730_000i64 * 10_000_000;
+    let start = Instant::now();
+    let (mut next_burst, mut last_report) = (start, start);
+    let (mut k, mut seq) = (0i64, 0u32);
+    let mut sender: Option<std::net::SocketAddr> = None;
+    let mut frames: BTreeMap<u64, usize> = BTreeMap::new();
+    let climbed = |f: &BTreeMap<u64, usize>| f.values().any(|b| *b > CLIMBED);
+    while start.elapsed() < Duration::from_secs(8) && !climbed(&frames) {
+        if Instant::now() >= next_burst {
+            for _ in 0..3 {
+                h.offer(&JxsFrame {
+                    data: &frame,
+                    width: w,
+                    height: ht,
+                    stride: w * 2,
+                    yuyv: true,
+                    timecode_100ns: t0 + k * 10_000_000 / 30,
+                    capture_realtime_100ns: 0,
+                    emit_fps: 30,
+                });
+                k += 1;
+            }
+            next_burst += Duration::from_millis(180);
+        }
+        rx.recv_batch_from(|d, _, from| {
+            sender = from;
+            if d[0] != jxs_link::fec::FEC_MAGIC {
+                let hd = jxs_link::PacketHeader::decode(d).unwrap();
+                *frames.entry(hd.timecode_100ns).or_insert(0) += d.len() - jxs_link::HEADER_LEN;
+            }
+        })
+        .unwrap();
+        if last_report.elapsed() >= Duration::from_millis(200) {
+            if let Some(to) = sender {
+                let r = jxs_link::ReceiverReport {
+                    camera_id: 5,
+                    seq,
+                    frames: 3,
+                    last_timecode_100ns: frames.keys().next_back().copied().unwrap_or(0),
+                    ..Default::default()
+                };
+                rx.send_report(to, &r).unwrap();
+                seq += 1;
+            }
+            last_report = Instant::now();
+        }
+    }
+    assert!(
+        climbed(&frames),
+        "an idle encoder never climbed from 4 bpp: {} frames, {} dropped busy",
+        frames.len(),
+        h.dropped_busy()
+    );
+}
+
 /// Real frames through a real receiver (a smoke test of the report path the vstack #21 rules sit
 /// in; `reports_late` / `report_decode_us` are tested on their own): the report counts every
 /// decoded frame, none late (timecodes on the wall clock), with a decode time in microseconds.

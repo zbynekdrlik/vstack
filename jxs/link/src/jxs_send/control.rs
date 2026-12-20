@@ -356,4 +356,21 @@ mod tests {
         let (mut c, stats) = auto();
         assert_eq!(seconds(&mut c, &stats, 0, &[15.5; 60], 2), 5);
     }
+
+    /// Review of vstack#97: the frames of the level just left say nothing about the new one. A
+    /// second that began with them must not cost a second step.
+    #[test]
+    fn the_frames_before_a_step_do_not_count_after_it() {
+        let (mut c, stats) = auto();
+        second(&mut c, &stats, 0, &[15.5; 30]);
+        assert_eq!(second(&mut c, &stats, 1, &[15.5; 30]), 6);
+        assert_eq!(second(&mut c, &stats, 2, &[40.0; 24]), 5, "96 % busy");
+        // twenty frames of the old session were still on their way when it was swapped
+        for _ in 0..20 {
+            c.on_frame_sent(40.0);
+        }
+        c.on_session(5);
+        c.on_frame(TC0 + 50_000_000);
+        assert!(second(&mut c, &stats, 4, &[15.5; 10]) >= 5);
+    }
 }
