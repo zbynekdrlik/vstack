@@ -610,6 +610,9 @@ fn send(
     let job_wait = Duration::from_millis(if resender.is_some() { 1 } else { 100 });
     // vstack#37: what the pace did this window, across pace changes (`None` = never paced)
     let mut pace_stats: Option<jxs_link::pace::PaceStats> = None;
+    // when this thread was last done with a frame (vstack#97: a frame submitted before that
+    // waited for this thread, or behind the frame before it, not for its own encode)
+    let mut free_since = Instant::now();
     loop {
         if last_status.elapsed() >= STATUS_PERIOD {
             stats.drain_into(&mut window);
@@ -710,14 +713,15 @@ fn send(
             }
         }
         let count = jxs_link::packets_per_frame(out.height());
+        // the packets that fit the wire format and went out
         let mut slices = 0u64;
         let mut bytes = 0u64;
-        let mut packet_errors = 0u64;
         // the frame's sends, summed (vstack#27: in the callback and after it)
         let mut frame = SliceSent::default();
         let mut last_sent: Option<Instant> = None;
         let mut codec = jxs_link::pace::CodecClock::default();
-        let since_submit = |t: Instant| t.saturating_duration_since(submitted).as_nanos() as u64;
+        let codec_from = submitted.max(free_since);
+        let codec_ns = |t: Instant| t.saturating_duration_since(codec_from).as_nanos() as u64;
         queue.clear();
         // paced: the encoder is polled, never waited on, and the sends due go out between its
         // packets, so the schedule holds while it codes; the picture is freed when the frame is
@@ -728,7 +732,7 @@ fn send(
             let Some((index, packet, _last)) = p else {
                 // no packet out yet: the encoder's time ends here at the latest, the sends and the
                 // sleep after this look are this thread's own
-                codec.empty_poll(since_submit(Instant::now()));
+                codec.empty_poll(codec_ns(Instant::now()));
                 if let Some(r) = resender.as_mut() {
                     // a resend is no send of this frame: its first send and wire time stay the
                     // frame's own (the delay signal reads them)
@@ -740,23 +744,22 @@ fn send(
                 super::sleep_until_monotonic_ns(queue.next_look_ns(pace.as_ref(), monotonic_ns()));
                 return;
             };
-            codec.enter(since_submit(Instant::now()));
+            codec.enter(codec_ns(Instant::now()));
             stats.progress_ms.store(monotonic_ms(), Ordering::Relaxed);
             if let Some(r) = resender.as_mut() {
                 // a resend is no send of this frame: its first send and wire time stay the
                 // frame's own (the delay signal reads them)
                 r.service(&socket, camera_id, pace.as_mut(), false);
             }
-            if index >= count || count > 255 {
-                packet_errors += 1;
-                codec.exit(since_submit(Instant::now()));
+            let Some((slice_index, slice_count)) = jxs_link::wire_place(index, count) else {
+                codec.exit(codec_ns(Instant::now()));
                 return;
-            }
+            };
             let base = PacketHeader {
                 camera_id,
                 timecode_100ns: timecode.max(0) as u64,
-                slice_index: index as u8,
-                slice_count: count as u8,
+                slice_index,
+                slice_count,
                 offset: 0,
                 slice_len: 0,
             };
@@ -778,9 +781,10 @@ fn send(
                     slices += 1;
                     bytes += packet.len() as u64;
                 }
-                Err(_) => packet_errors += 1,
+                // not in `slices`: the frame is not whole, which is counted and logged below
+                Err(e) => tracing::debug!("jxs send: packet {index} is not sendable: {e:?}"),
             }
-            codec.exit(since_submit(Instant::now()));
+            codec.exit(codec_ns(Instant::now()));
         };
         let result = if paced {
             out.recv_frame_polled(&mut on_event)
@@ -817,7 +821,7 @@ fn send(
                 // first send may come only in the queued rest (review)
                 let first_wall =
                     first_sent.map(|t| first_send_wall(wall_steps.steps_100ns(), t.elapsed()));
-                if n == count && packet_errors == 0 {
+                if (n, slices) == (count, u64::from(count)) {
                     let first = first_sent
                         .map(|t| t.duration_since(handed_off).as_secs_f64() * 1000.0)
                         .unwrap_or(0.0);
@@ -894,6 +898,7 @@ fn send(
                 }
             }
         }
+        free_since = Instant::now();
         let errors = frame.errors;
         window.send_errors += errors + socket.take_read_errors();
     }

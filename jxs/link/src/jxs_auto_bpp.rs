@@ -12,12 +12,15 @@
 //! - **Step DOWN at once** on the congestion controller's request (`Second::congested`,
 //!   `crate::jxs_congestion`: the receiver's queuing delay grew BEFORE any loss).
 //! - **Step DOWN at once** (one step, never below `min`) on a dropped frame (`dropped_busy`), an
-//!   encode p99 over `down_fraction` of the frame budget, or a receiver report of lost slices or
-//!   late frames about a frame encoded at the CURRENT bpp (a report about older frames describes a
-//!   bpp already left and is ignored). A receiver cap below the current bpp steps straight to it.
-//! - **Step UP one step** only after `up_after_s` CLEAN seconds in a row: frames encoded, encode
-//!   p99 under `up_headroom` of the budget, no drop, no encode error, and a fresh receiver report
-//!   about the current bpp with nothing lost or late. Never above `max` or the receiver's cap.
+//!   encoder busy for more than `down_fraction` of the second, or a receiver report of lost slices
+//!   or late frames about a frame encoded at the CURRENT bpp (a report about older frames describes
+//!   a bpp already left and is ignored). A few slow frames alone step nothing (vstack#97): nothing
+//!   was lost, and an encoder with room to spare catches them up. A receiver cap below the current
+//!   bpp steps straight to it.
+//! - **Step UP one step** only after `up_after_s` CLEAN seconds in a row: frames encoded, the
+//!   encoder busy for less than `up_headroom` of the second, no drop, no encode error, and a fresh
+//!   receiver report about the current bpp with nothing lost or late. Never above `max` or the
+//!   receiver's cap.
 //! - **No report for `silent_after_s`: hold** (never climb blind).
 //! - **A step that failed backs off:** each step down from level L doubles the clean run needed
 //!   to climb back to L (capped at `max_backoff_s`); `decay_after_s` clean seconds below it halve
@@ -29,11 +32,9 @@
 pub struct AutoBppConfig {
     pub min: u32,
     pub max: u32,
-    /// One frame's budget at the JPEG XS rate (33.3 ms at 30 fps).
-    pub budget_ms: f64,
-    /// A clean second needs encode p99 under this fraction of the budget.
+    /// A clean second needs an encode load ([`Second::encode_load`]) under this.
     pub up_headroom: f64,
-    /// Encode p99 over this fraction of the budget steps down.
+    /// An encode load over this steps down.
     pub down_fraction: f64,
     /// Clean seconds in a row before a step up.
     pub up_after_s: u32,
@@ -46,15 +47,17 @@ pub struct AutoBppConfig {
 }
 
 impl AutoBppConfig {
-    /// The sender's setting: 33.3 ms budget, climb at p99 < 60 % of it after 10 clean s, fall at
-    /// > 90 %, hold after 3 s without a report, back off up to 5 min, forgive after 30 min.
+    /// The sender's setting: climb after 10 clean s with the encoder under 60 % busy, fall when it
+    /// is over 75 % busy, hold after 3 s without a report, back off up to 5 min, forgive after
+    /// 30 min. The load leaves out the sends between two packets, during which the encoder goes on
+    /// (about 3 ms a frame on a PP camera), so 75 % is nearer 85 % of its real time: the rest is
+    /// what it has to catch a delayed frame up.
     pub fn new(min: u32, max: u32) -> Self {
         Self {
             min,
             max: max.max(min),
-            budget_ms: 1000.0 / crate::jxs_link::JXS_FPS as f64,
             up_headroom: 0.6,
-            down_fraction: 0.9,
+            down_fraction: 0.75,
             up_after_s: 10,
             silent_after_s: 3.0,
             max_backoff_s: 300,
@@ -68,8 +71,12 @@ impl AutoBppConfig {
 pub struct Second {
     /// Frames sent whole in the second.
     pub frames: u32,
-    /// The p99 of their submit -> last packet sent time, ms.
-    pub encode_p99_ms: f64,
+    /// The share of the second the encoder worked: the codec time of all its frames over the
+    /// second's length. An encoder that never gets to rest reads 0.85-0.95 (see
+    /// [`AutoBppConfig::new`]), and from there its queue grows until a frame is dropped. One slow
+    /// frame hardly moves it, and the next frames catch it up (vstack#97; before, the slowest of
+    /// 30 frames decided alone).
+    pub encode_load: f64,
     pub dropped_busy: u64,
     pub encode_errors: u64,
     /// The congestion controller asks for one step down (issue 1387 item 2). Such a second is
@@ -121,7 +128,7 @@ pub enum Hold {
     ReportNotYetCurrent,
     /// Nothing was sent this second.
     NoFrames,
-    /// Encode p99 between the up and down fractions, or an encode error.
+    /// The encoder's load between the up and down fractions, or an encode error.
     NoHeadroom,
     /// Clean, counting (`streak` of `needed`).
     Counting { streak: u32, needed: u32 },
@@ -295,10 +302,7 @@ impl AutoBpp {
         if self.current > floor && s.dropped_busy > 0 {
             return self.step(down, StepReason::DroppedFrame);
         }
-        if self.current > floor
-            && s.frames > 0
-            && s.encode_p99_ms > self.cfg.down_fraction * self.cfg.budget_ms
-        {
+        if self.current > floor && s.encode_load > self.cfg.down_fraction {
             return self.step(down, StepReason::EncodeSlow);
         }
         // the path's queue grew before any loss: one step, the controller rate-limits its asks
@@ -344,7 +348,7 @@ impl AutoBpp {
         if s.dropped_busy > 0
             || s.encode_errors > 0
             || s.congested
-            || s.encode_p99_ms >= self.cfg.up_headroom * self.cfg.budget_ms
+            || s.encode_load >= self.cfg.up_headroom
         {
             self.streak = 0;
             return Decision::Hold(Hold::NoHeadroom);
@@ -415,7 +419,7 @@ mod tests {
     fn good() -> Second {
         Second {
             frames: 30,
-            encode_p99_ms: 10.0,
+            encode_load: 0.3,
             dropped_busy: 0,
             encode_errors: 0,
             congested: false,
@@ -485,7 +489,7 @@ mod tests {
         clean_run(&mut c, 0, 9, TC0);
         c.note_report(rep(9, TC0 + 50), 9.0);
         let slowish = Second {
-            encode_p99_ms: 25.0, // over 60 % of 33.3, under 90 %
+            encode_load: 0.7, // too busy to climb, not too busy to stay
             ..good()
         };
         assert_eq!(c.tick(&slowish, 9.0), Decision::Hold(Hold::NoHeadroom));
@@ -520,7 +524,7 @@ mod tests {
         c.current = 7;
         let d = c.tick(
             &Second {
-                encode_p99_ms: 31.0,
+                encode_load: 0.93,
                 ..good()
             },
             0.0,
@@ -569,6 +573,51 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// vstack#97: at the lowest level there is nothing left to take off.
+    #[test]
+    fn a_busy_encoder_at_the_lowest_level_holds() {
+        let mut c = ctl(4, 8);
+        c.note_report(rep(1, TC0 + 5), 0.0);
+        let busy = Second {
+            encode_load: 0.93,
+            ..good()
+        };
+        assert_eq!(c.tick(&busy, 0.0), Decision::Hold(Hold::NoHeadroom));
+        assert_eq!(c.current, 4);
+    }
+
+    /// vstack#97: the two limits of the encoder's load.
+    #[test]
+    fn the_encoder_may_work_three_quarters_of_the_second_and_climbs_under_sixty_percent() {
+        let at = |load: f64| {
+            let mut c = ctl(4, 8);
+            c.current = 6;
+            c.note_report(rep(1, TC0 + 5), 0.0);
+            let second = Second {
+                encode_load: load,
+                ..good()
+            };
+            c.tick(&second, 0.0)
+        };
+        assert!(matches!(
+            at(0.76),
+            Decision::Step {
+                to: 5,
+                reason: StepReason::EncodeSlow,
+                ..
+            }
+        ));
+        assert_eq!(at(0.75), Decision::Hold(Hold::NoHeadroom));
+        assert_eq!(at(0.61), Decision::Hold(Hold::NoHeadroom));
+        assert_eq!(
+            at(0.59),
+            Decision::Hold(Hold::Counting {
+                streak: 1,
+                needed: 10
+            })
+        );
     }
 
     #[test]
