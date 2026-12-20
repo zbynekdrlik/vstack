@@ -12,13 +12,17 @@ use camera_box::frame_tap_feed::{group_id, takes, window_line, Content, FrameTap
 use camera_box::jxs_link::on_jxs_grid;
 use frame_tap::{TapError, TapReader};
 use serde_json::Value;
+use tempfile::TempDir;
 use v4l::FourCC;
 
 const W: u32 = 64;
 const H: u32 = 36;
 
-fn socket(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("vcapture-tap-{}-{name}", std::process::id()))
+/// A directory of its own per test and the socket in it.
+fn socket() -> (TempDir, PathBuf) {
+    let dir = tempfile::tempdir().expect("test directory");
+    let path = dir.path().join("frames.sock");
+    (dir, path)
 }
 
 fn info(fourcc: &[u8; 4], width: u32) -> FrameInfo {
@@ -39,8 +43,8 @@ fn slot(n: i64) -> i64 {
 }
 
 /// A feed with an attached reader.
-fn attached(name: &str) -> (FrameTapFeed, TapReader) {
-    let path = socket(name);
+fn attached() -> (TempDir, FrameTapFeed, TapReader) {
+    let (dir, path) = socket();
     let mut feed = FrameTapFeed::start(&path, W, H, None);
     let reader = TapReader::connect(&path).expect("connect");
     let end = Instant::now() + Duration::from_secs(5);
@@ -48,7 +52,7 @@ fn attached(name: &str) -> (FrameTapFeed, TapReader) {
         assert!(Instant::now() < end, "never attached");
         std::thread::sleep(Duration::from_millis(1));
     }
-    (feed, reader)
+    (dir, feed, reader)
 }
 
 #[test]
@@ -82,7 +86,7 @@ fn the_group_is_found_by_its_whole_name() {
 
 #[test]
 fn an_emitted_frame_reaches_the_reader_with_what_the_capture_knows() {
-    let (mut feed, mut reader) = attached("frame");
+    let (_dir, mut feed, mut reader) = attached();
     let picture: Vec<u8> = (0..W * H).flat_map(|i| [i as u8, 0x80]).collect();
     let content = Content {
         hash: 0xABCD_EF01_2345_6789,
@@ -108,7 +112,7 @@ fn an_emitted_frame_reaches_the_reader_with_what_the_capture_knows() {
 
 #[test]
 fn a_window_counts_the_copies_and_the_refused_frames_once() {
-    let (mut feed, _reader) = attached("window");
+    let (_dir, mut feed, _reader) = attached();
     let picture = vec![0; (W * 2 * H) as usize];
     let c = Content::default();
     for n in 0..6 {
@@ -129,7 +133,7 @@ fn a_window_counts_the_copies_and_the_refused_frames_once() {
 
 #[test]
 fn without_a_reader_no_frame_counts() {
-    let path = socket("nobody");
+    let (_dir, path) = socket();
     let mut feed = FrameTapFeed::start(&path, W, H, None);
     let picture = vec![0; (W * 2 * H) as usize];
     feed.offer(&picture, &info(b"YUYV", W), slot(1), 60, Content::default());
@@ -146,14 +150,13 @@ fn without_a_reader_no_frame_counts() {
 /// The tap is an extra: a socket it cannot make must not stop the capture.
 #[test]
 fn a_tap_that_cannot_be_made_is_off_and_the_capture_goes_on() {
-    let path = socket("taken");
+    let (_dir, path) = socket();
     std::fs::write(&path, b"not a socket").expect("a file in its place");
     let mut feed = FrameTapFeed::start(&path, W, H, None);
     let picture = vec![0; (W * 2 * H) as usize];
     feed.offer(&picture, &info(b"YUYV", W), slot(1), 60, Content::default());
     assert_eq!(feed.take_window(), FrameTapWindow::default());
     assert!(matches!(TapReader::connect(&path), Err(TapError::Io(_))));
-    std::fs::remove_file(&path).expect("remove the file");
 }
 
 #[test]

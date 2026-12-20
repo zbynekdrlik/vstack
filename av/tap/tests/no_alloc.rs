@@ -34,7 +34,8 @@ fn allocations() -> u64 {
 
 #[test]
 fn an_offer_allocates_nothing() {
-    let socket = std::env::temp_dir().join(format!("frame-tap-alloc-{}", std::process::id()));
+    let dir = tempfile::tempdir().expect("test directory");
+    let socket = dir.path().join("frames.sock");
     let mut p = Publisher::bind(&socket, 64, 36, None).expect("bind");
     let yuyv = vec![0; 64 * 2 * 36];
     let frame = SourceFrame {

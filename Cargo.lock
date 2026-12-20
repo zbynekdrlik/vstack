@@ -891,6 +891,7 @@ name = "frame-tap"
 version = "1.9.18"
 dependencies = [
  "rustix 1.1.6",
+ "tempfile",
  "tracing",
 ]
 

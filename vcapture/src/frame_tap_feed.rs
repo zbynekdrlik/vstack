@@ -10,11 +10,13 @@
 //! warning: the capture goes on without it.
 
 use std::path::Path;
+use std::time::Instant;
 
 use av_capture::capture::FrameInfo;
-use frame_tap::Publisher;
+use frame_tap::{Offer, Publisher, SourceFrame};
 
 use crate::cambox_video_stats::FrameTapWindow;
+use crate::jxs_link::{on_jxs_grid, JXS_FPS};
 
 /// The group that may open `/dev/video*` may read the frames too.
 pub const READER_GROUP: &str = "video";
@@ -30,14 +32,19 @@ pub struct Content {
 
 /// Whether the tap takes the emitted frame stamped `timecode_100ns`.
 pub fn takes(timecode_100ns: i64, emit_fps: u32) -> bool {
-    let _ = (timecode_100ns, emit_fps);
-    todo!()
+    // at 30 fps or less JPEG XS takes every frame: there is no other half
+    let shared = emit_fps != 0 && u64::from(emit_fps) <= JXS_FPS;
+    shared || !on_jxs_grid(timecode_100ns, emit_fps)
 }
 
 /// The id of group `name` in the text of `/etc/group`.
 pub fn group_id(etc_group: &str, name: &str) -> Option<u32> {
-    let _ = (etc_group, name);
-    todo!()
+    // name:password:gid:members
+    etc_group
+        .lines()
+        .map(|l| l.split(':').collect::<Vec<_>>())
+        .find(|f| f.first() == Some(&name))
+        .and_then(|f| f.get(2)?.parse().ok())
 }
 
 /// The tap as the capture loop holds it.
@@ -52,8 +59,28 @@ impl FrameTapFeed {
     /// Open the tap for `width x height` at `socket`. Never fails: a capture without a tap is
     /// still a capture.
     pub fn start(socket: impl AsRef<Path>, width: u32, height: u32, gid: Option<u32>) -> Self {
-        let _ = (socket, width, height, gid);
-        todo!()
+        let socket = socket.as_ref();
+        let publisher = match Publisher::bind(socket, width, height, gid) {
+            Ok(p) => {
+                tracing::info!(
+                    "frame tap: {width}x{height} luma on {} for group {gid:?}",
+                    socket.display()
+                );
+                Some(p)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "frame tap: {} not made, no local reader can attach: {e}",
+                    socket.display()
+                );
+                None
+            }
+        };
+        Self {
+            publisher,
+            window: FrameTapWindow::default(),
+            copy_us_sum: 0,
+        }
     }
 
     /// Capture thread: offer one emitted frame. Never waits.
@@ -65,18 +92,62 @@ impl FrameTapFeed {
         emit_fps: u32,
         content: Content,
     ) {
-        let _ = (data, info, timecode_100ns, emit_fps, content);
-        todo!()
+        let Some(tap) = self.publisher.as_mut().filter(|t| t.attached()) else {
+            return;
+        };
+        if !takes(timecode_100ns, emit_fps) {
+            return;
+        }
+        // the tap knows its size by the bytes alone: a wider frame of another shape would fit
+        let (width, height) = tap.size();
+        if &info.fourcc.repr != b"YUYV" || (info.width, info.height) != (width, height) {
+            self.window.refused += 1;
+            return;
+        }
+        let from = Instant::now();
+        let offer = tap.offer(&SourceFrame {
+            yuyv: data,
+            stride: info.stride as usize,
+            v4l2_sequence: info.sequence,
+            capture_mono_ns: (info.capture_monotonic_100ns.max(0) as u64) * 100,
+            repeat: content.repeat,
+            content_hash: content.hash,
+        });
+        match offer {
+            Offer::Published(_) => {
+                let us = from.elapsed().as_micros() as u64;
+                self.window.frames += 1;
+                self.window.copy_us_max = self.window.copy_us_max.max(us);
+                self.copy_us_sum += us;
+            }
+            Offer::Malformed => self.window.refused += 1,
+            Offer::NoReader => {} // it left between the check above and here
+        }
     }
 
     /// The window since the last call, for video.json and the 5-s line.
     pub fn take_window(&mut self) -> FrameTapWindow {
-        todo!()
+        let w = std::mem::take(&mut self.window);
+        let sum = std::mem::take(&mut self.copy_us_sum);
+        FrameTapWindow {
+            listening: self.publisher.is_some(),
+            attached: self.publisher.as_ref().is_some_and(Publisher::attached),
+            copy_us_avg: sum.checked_div(w.frames).unwrap_or(0),
+            ..w
+        }
     }
 }
 
 /// The journal's 5-s line; `None` while nobody is attached and nothing was copied.
 pub fn window_line(w: &FrameTapWindow) -> Option<String> {
-    let _ = w;
-    todo!()
+    (w.attached || w.frames > 0 || w.refused > 0).then(|| {
+        format!(
+            "frame tap: frames={} refused={} copy_us_avg/max={}/{} attached={}",
+            w.frames,
+            w.refused,
+            w.copy_us_avg,
+            w.copy_us_max,
+            u8::from(w.attached)
+        )
+    })
 }

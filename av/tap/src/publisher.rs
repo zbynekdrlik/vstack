@@ -96,6 +96,11 @@ impl Publisher {
         })
     }
 
+    /// The width and height the tap was made for.
+    pub fn size(&self) -> (u32, u32) {
+        (self.geometry.width as u32, self.geometry.height as u32)
+    }
+
     /// Whether a reader is attached.
     pub fn attached(&self) -> bool {
         self.attached.load(Ordering::Acquire)

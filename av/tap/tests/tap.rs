@@ -14,23 +14,15 @@ const H: u32 = 36;
 const SOON: Duration = Duration::from_secs(5);
 
 /// A directory of its own per test, removed at the end.
-struct Dir(PathBuf);
+struct Dir(tempfile::TempDir);
 
 impl Dir {
-    fn new(name: &str) -> Self {
-        let d = std::env::temp_dir().join(format!("frame-tap-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&d).expect("test directory");
-        Self(d)
+    fn new() -> Self {
+        Self(tempfile::tempdir().expect("test directory"))
     }
 
     fn socket(&self) -> PathBuf {
-        self.0.join("frames.sock")
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        self.0.path().join("frames.sock")
     }
 }
 
@@ -95,9 +87,10 @@ fn signal(c: &Child, s: rustix::process::Signal) {
 
 #[test]
 fn a_frame_arrives_as_pure_luma_with_its_metadata() {
-    let dir = Dir::new("roundtrip");
+    let dir = Dir::new();
     let (mut p, mut r) = attached(&dir);
     assert_eq!((r.width(), r.height()), (64, 36));
+    assert_eq!(p.size(), (64, 36));
     let luma = |x: usize, y: usize| (x * 3 + y * 7) as u8;
     let (d, stride) = yuyv(W, H, 10, luma);
     let before = monotonic_ns();
@@ -127,7 +120,7 @@ fn a_frame_arrives_as_pure_luma_with_its_metadata() {
 
 #[test]
 fn a_rectangle_comes_from_its_place() {
-    let dir = Dir::new("rect");
+    let dir = Dir::new();
     let (mut p, mut r) = attached(&dir);
     let (d, stride) = yuyv(W, H, 0, |x, y| (y * 64 + x) as u8);
     p.offer(&source(&d, stride));
@@ -169,7 +162,7 @@ fn a_rectangle_comes_from_its_place() {
 
 #[test]
 fn without_a_reader_nothing_is_copied() {
-    let dir = Dir::new("nobody");
+    let dir = Dir::new();
     let mut p = Publisher::bind(dir.socket(), W, H, None).expect("bind");
     let (d, stride) = yuyv(W, H, 0, |_, _| 1);
     assert!(!p.attached());
@@ -187,7 +180,7 @@ fn without_a_reader_nothing_is_copied() {
 
 #[test]
 fn a_picture_of_another_size_is_refused() {
-    let dir = Dir::new("malformed");
+    let dir = Dir::new();
     let (mut p, mut r) = attached(&dir);
     let (d, stride) = yuyv(W, H, 8, |_, _| 1);
     // the last row needs no padding
@@ -205,7 +198,7 @@ fn a_picture_of_another_size_is_refused() {
 
 #[test]
 fn a_reader_gets_the_newest_frame_once_and_sees_what_it_missed() {
-    let dir = Dir::new("newest");
+    let dir = Dir::new();
     let (mut p, mut r) = attached(&dir);
     let (d, stride) = yuyv(W, H, 0, |_, _| 1);
     for _ in 0..7 {
@@ -224,7 +217,7 @@ fn a_reader_gets_the_newest_frame_once_and_sees_what_it_missed() {
 
 #[test]
 fn no_frame_ends_the_wait_at_its_time() {
-    let dir = Dir::new("timeout");
+    let dir = Dir::new();
     let (_p, mut r) = attached(&dir);
     let from = Instant::now();
     assert!(r.next(Duration::from_millis(60)).expect("read").is_none());
@@ -235,7 +228,7 @@ fn no_frame_ends_the_wait_at_its_time() {
 
 #[test]
 fn a_waiting_reader_is_woken_by_the_frame() {
-    let dir = Dir::new("wake");
+    let dir = Dir::new();
     let (mut p, mut r) = attached(&dir);
     let t = std::thread::spawn(move || {
         let f = r.next(Duration::from_secs(60)).expect("read");
@@ -256,7 +249,7 @@ fn a_waiting_reader_is_woken_by_the_frame() {
 /// The generation is the only guard: the fourth frame after this one takes its slot.
 #[test]
 fn a_frame_stands_until_its_slot_is_written_again() {
-    let dir = Dir::new("overwritten");
+    let dir = Dir::new();
     let (mut p, mut r) = attached(&dir);
     let (first, stride) = yuyv(W, H, 0, |_, _| 11);
     let (other, _) = yuyv(W, H, 0, |_, _| 99);
@@ -281,7 +274,7 @@ fn a_frame_stands_until_its_slot_is_written_again() {
 fn an_accepted_copy_is_never_torn() {
     const W: u32 = 640;
     const H: u32 = 360;
-    let dir = Dir::new("torn");
+    let dir = Dir::new();
     let mut p = Publisher::bind(dir.socket(), W, H, None).expect("bind");
     let mut r = TapReader::connect(dir.socket()).expect("connect");
     wait_until("attached", || p.attached());
@@ -315,7 +308,7 @@ fn an_accepted_copy_is_never_torn() {
 
 #[test]
 fn a_new_reader_never_gets_the_frames_before_it() {
-    let dir = Dir::new("stale");
+    let dir = Dir::new();
     let (mut p, r) = attached(&dir);
     let (d, stride) = yuyv(W, H, 0, |_, _| 1);
     p.offer(&source(&d, stride));
@@ -335,7 +328,7 @@ fn a_new_reader_never_gets_the_frames_before_it() {
 
 #[test]
 fn a_second_reader_is_told_the_tap_is_busy() {
-    let dir = Dir::new("busy");
+    let dir = Dir::new();
     let (mut p, mut r) = attached(&dir);
     assert!(matches!(
         TapReader::connect(dir.socket()),
@@ -351,7 +344,7 @@ fn a_second_reader_is_told_the_tap_is_busy() {
 
 #[test]
 fn a_killed_reader_frees_the_tap() {
-    let dir = Dir::new("killed");
+    let dir = Dir::new();
     let mut p = Publisher::bind(dir.socket(), W, H, None).expect("bind");
     let (d, stride) = yuyv(W, H, 0, |_, _| 1);
     for n in 1..=3 {
@@ -369,7 +362,7 @@ fn a_killed_reader_frees_the_tap() {
 /// 20 minutes of 30 fps offered to a reader that is stopped: the publisher never waits for it.
 #[test]
 fn a_stopped_reader_never_holds_the_publisher() {
-    let dir = Dir::new("stopped");
+    let dir = Dir::new();
     let mut p = Publisher::bind(dir.socket(), W, H, None).expect("bind");
     let (d, stride) = yuyv(W, H, 0, |_, _| 1);
     let mut c = reader_process(&dir.socket());
@@ -389,7 +382,7 @@ fn a_stopped_reader_never_holds_the_publisher() {
 
 #[test]
 fn a_reader_sees_the_publisher_go_and_can_connect_to_the_next_one() {
-    let dir = Dir::new("restart");
+    let dir = Dir::new();
     let (p, mut r) = attached(&dir);
     drop(p);
     assert!(matches!(r.next(SOON), Err(TapError::Closed)));
@@ -409,7 +402,7 @@ fn a_reader_sees_the_publisher_go_and_can_connect_to_the_next_one() {
 /// vcapture leaves by `process::exit` in its watchdogs: no Drop removes the socket then.
 #[test]
 fn a_socket_a_dead_publisher_left_is_replaced_and_nothing_else_is() {
-    let dir = Dir::new("leftover");
+    let dir = Dir::new();
     drop(std::os::unix::net::UnixListener::bind(dir.socket()).expect("a left socket"));
     assert!(dir.socket().exists());
     let p = Publisher::bind(dir.socket(), W, H, None).expect("bind over it");
@@ -427,9 +420,9 @@ fn a_socket_a_dead_publisher_left_is_replaced_and_nothing_else_is() {
 
 #[test]
 fn the_socket_is_for_the_owner_and_its_group_only() {
-    let dir = Dir::new("mode");
-    let mine = std::fs::metadata(&dir.0).expect("stat").gid();
-    let path = dir.0.join("run").join("frames.sock");
+    let dir = Dir::new();
+    let mine = std::fs::metadata(dir.0.path()).expect("stat").gid();
+    let path = dir.0.path().join("run").join("frames.sock");
     let p = Publisher::bind(&path, W, H, Some(mine)).expect("bind makes the directory");
     let m = std::fs::metadata(&path).expect("stat");
     assert!(m.file_type().is_socket());
@@ -448,7 +441,7 @@ fn the_socket_is_for_the_owner_and_its_group_only() {
 
 #[test]
 fn an_empty_frame_size_is_refused() {
-    let dir = Dir::new("empty");
+    let dir = Dir::new();
     for (w, h) in [(0, 36), (64, 0), (100_000, 36)] {
         assert!(
             Publisher::bind(dir.socket(), w, h, None).is_err(),
@@ -465,7 +458,7 @@ fn a_reader_can_neither_write_nor_resize_the_frames() {
     use rustix::mm::{mmap, mprotect, munmap, MapFlags, MprotectFlags, ProtFlags};
     use std::os::fd::AsFd;
 
-    let dir = Dir::new("sealed");
+    let dir = Dir::new();
     let mut p = Publisher::bind(dir.socket(), W, H, None).expect("bind");
     let (_conn, frames) = raw_connect(&dir.socket());
     wait_until("attached", || p.attached());
@@ -514,7 +507,7 @@ fn a_reader_can_neither_write_nor_resize_the_frames() {
 /// Anything a reader sends is not part of the protocol: it is detached, the tap goes on.
 #[test]
 fn a_reader_that_talks_is_detached() {
-    let dir = Dir::new("talks");
+    let dir = Dir::new();
     let p = Publisher::bind(dir.socket(), W, H, None).expect("bind");
     let (conn, _frames) = raw_connect(&dir.socket());
     wait_until("attached", || p.attached());

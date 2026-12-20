@@ -270,8 +270,15 @@ pub struct FrameTapWindow {
 }
 
 impl FrameTapWindow {
-    fn to_json(self) -> serde_json::Value {
-        todo!()
+    fn to_json(self) -> Value {
+        json!({
+            "listening": self.listening,
+            "attached": self.attached,
+            "frames": self.frames,
+            "refused": self.refused,
+            "copy_us_avg": self.copy_us_avg,
+            "copy_us_max": self.copy_us_max,
+        })
     }
 }
 
@@ -516,10 +523,16 @@ impl CamboxVideoCounters {
         self.source_rate_ppm_milli.store(milli, Ordering::Relaxed);
     }
 
-    /// vstack#114: fold one finished window of the frame tap in.
+    /// vstack#114: fold one finished window of the frame tap in: its counts add up, its state
+    /// and copy time are the newest window's.
     pub fn note_frame_tap(&self, w: &FrameTapWindow) {
-        let _ = w;
-        todo!()
+        let mut held = self.frame_tap.lock().unwrap_or_else(|e| e.into_inner());
+        let before = held.unwrap_or_default();
+        *held = Some(FrameTapWindow {
+            frames: before.frames.saturating_add(w.frames),
+            refused: before.refused.saturating_add(w.refused),
+            ..*w
+        });
     }
 
     /// ms on the counters' monotonic clock (0 = when they were made).

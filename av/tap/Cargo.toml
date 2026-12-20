@@ -22,3 +22,4 @@ tracing = "0.1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { version = "1.1", features = ["event", "fs", "mm", "net", "process", "time"] }
+tempfile = "3.9"
