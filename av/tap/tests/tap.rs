@@ -631,6 +631,7 @@ fn raw_connect_all(path: &Path) -> (std::os::fd::OwnedFd, Vec<std::os::fd::Owned
     )
     .expect("socket");
     connect(&conn, &SocketAddrUnix::new(path).expect("address")).expect("connect");
+    sockopt::set_socket_timeout(&conn, sockopt::Timeout::Recv, Some(SOON)).expect("a limit");
     let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(8))];
     let mut anc = RecvAncillaryBuffer::new(&mut space);
     let mut b = [0; 64];

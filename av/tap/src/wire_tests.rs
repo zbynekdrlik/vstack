@@ -1,14 +1,18 @@
 use super::*;
 use rustix::net::{socketpair, AddressFamily, SocketFlags, SocketType};
 
+/// The publisher's end, which would wait if a send forgot to say otherwise, and the reader's, which
+/// never waits for a message that was not sent.
 fn pair() -> (OwnedFd, OwnedFd) {
-    socketpair(
+    let (a, b) = socketpair(
         AddressFamily::UNIX,
         SocketType::SEQPACKET,
         SocketFlags::CLOEXEC,
         None,
     )
-    .expect("socketpair")
+    .expect("socketpair");
+    rustix::fs::fcntl_setfl(&b, rustix::fs::OFlags::NONBLOCK).expect("non-blocking");
+    (a, b)
 }
 
 fn eventfd(n: u32) -> OwnedFd {
