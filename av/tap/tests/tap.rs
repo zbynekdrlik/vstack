@@ -547,8 +547,45 @@ fn a_reader_that_talks_is_detached() {
     TapReader::connect(dir.socket()).expect("the place is free");
 }
 
+/// A descriptor passed over a socket shares its status flags with the sender: whoever holds it can
+/// clear O_NONBLOCK for both. So nothing a reader is handed may be written or read by the
+/// publisher's threads afterwards.
+#[test]
+fn a_reader_cannot_make_an_offer_wait() {
+    let dir = Dir::new();
+    let mut p = Publisher::bind(dir.socket(), W, H, None).expect("bind");
+    let (conn, handed) = raw_connect_all(&dir.socket());
+    wait_until("attached", || p.attached());
+    for fd in [&conn].into_iter().chain(&handed) {
+        let _ = rustix::fs::fcntl_setfl(fd, rustix::fs::OFlags::empty());
+    }
+    for fd in &handed {
+        // the fullest an eventfd counter gets: the next write to it waits for a reader
+        let _ = rustix::io::write(fd, &(u64::MAX - 1).to_ne_bytes());
+    }
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (d, stride) = yuyv(W, H, 0, |_, _| 1);
+        for _ in 0..1000 {
+            p.offer(&source(&d, stride));
+        }
+        drop(p); // joins the socket's thread: it must not wait either
+        let _ = done.send(());
+    });
+    assert!(
+        finished.recv_timeout(SOON).is_ok(),
+        "the publisher waits for its reader"
+    );
+}
+
 /// Connect without [`TapReader`]: the connection and the memfd.
 fn raw_connect(path: &Path) -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
+    let (conn, handed) = raw_connect_all(path);
+    (conn, handed.into_iter().next().expect("the memfd"))
+}
+
+/// The connection and every descriptor the publisher hands out on it.
+fn raw_connect_all(path: &Path) -> (std::os::fd::OwnedFd, Vec<std::os::fd::OwnedFd>) {
     use rustix::net::*;
     let conn = socket_with(
         AddressFamily::UNIX,
@@ -558,7 +595,7 @@ fn raw_connect(path: &Path) -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
     )
     .expect("socket");
     connect(&conn, &SocketAddrUnix::new(path).expect("address")).expect("connect");
-    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(8))];
     let mut anc = RecvAncillaryBuffer::new(&mut space);
     let mut b = [0; 64];
     recvmsg(
@@ -568,12 +605,13 @@ fn raw_connect(path: &Path) -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
         RecvFlags::CMSG_CLOEXEC,
     )
     .expect("recvmsg");
-    let frames = anc
+    let handed = anc
         .drain()
-        .find_map(|m| match m {
-            RecvAncillaryMessage::ScmRights(mut fds) => fds.next(),
+        .filter_map(|m| match m {
+            RecvAncillaryMessage::ScmRights(fds) => Some(fds.collect::<Vec<_>>()),
             _ => None,
         })
-        .expect("the memfd");
-    (conn, frames)
+        .flatten()
+        .collect();
+    (conn, handed)
 }

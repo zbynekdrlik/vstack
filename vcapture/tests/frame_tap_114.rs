@@ -147,6 +147,50 @@ fn without_a_reader_no_frame_counts() {
     );
 }
 
+/// The tap's own thread wakes the reader. Started by a thread on the capture core it must not stay
+/// there: behind the capture and the NDI send (both FIFO) it would run late.
+#[test]
+fn the_taps_thread_leaves_the_core_it_was_started_on() {
+    use camera_box::affinity::{current_thread_cores, off_capture_split, pin_current_thread_to};
+    let (general, _, _) = off_capture_split();
+    let one = *general.first().expect("a core");
+    assert!(pin_current_thread_to(&[one]), "pin to core {one}");
+    let (_dir, path) = socket();
+    let _feed = FrameTapFeed::start(&path, W, H, None);
+    assert_eq!(
+        current_thread_cores(),
+        Some(vec![one]),
+        "the caller stays where it was"
+    );
+    let end = Instant::now() + Duration::from_secs(5);
+    while cores_of_thread("frame-tap") != Some(general.clone()) {
+        assert!(
+            Instant::now() < end,
+            "{:?}, want {general:?}",
+            cores_of_thread("frame-tap")
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// The cores this process's thread `name` may run on.
+fn cores_of_thread(name: &str) -> Option<Vec<usize>> {
+    let tasks = std::fs::read_dir("/proc/self/task").expect("the threads");
+    let dir = tasks
+        .filter_map(|t| Some(t.ok()?.path()))
+        .find(|t| std::fs::read_to_string(t.join("comm")).is_ok_and(|c| c.trim() == name))?;
+    let status = std::fs::read_to_string(dir.join("status")).ok()?;
+    let list = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))?;
+    let mut cores = Vec::new();
+    for range in list.trim().split(',') {
+        let (from, to) = range.split_once('-').unwrap_or((range, range));
+        cores.extend(from.parse::<usize>().ok()?..=to.parse().ok()?);
+    }
+    Some(cores)
+}
+
 /// The tap is an extra: a socket it cannot make must not stop the capture.
 #[test]
 fn a_tap_that_cannot_be_made_is_off_and_the_capture_goes_on() {
