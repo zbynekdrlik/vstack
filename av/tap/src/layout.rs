@@ -64,31 +64,32 @@ pub(crate) struct Geometry {
 impl Geometry {
     /// `None` for an empty or absurd size.
     pub fn new(width: u32, height: u32) -> Option<Self> {
-        let _ = (width, height);
-        todo!()
+        let side = |n: u32| (1..=MAX_SIDE).contains(&n).then_some(n as usize);
+        Some(Self {
+            width: side(width)?,
+            height: side(height)?,
+        })
     }
 
     /// The luma of one frame, in bytes.
     pub fn frame_len(&self) -> usize {
-        todo!()
+        self.width * self.height
     }
 
     /// Where slot `i`'s pixels start in the file.
     pub fn pixels_at(&self, slot: usize) -> usize {
-        let _ = slot;
-        todo!()
+        PAGE + slot * self.frame_len().next_multiple_of(PAGE)
     }
 
     /// The whole file.
     pub fn file_len(&self) -> usize {
-        todo!()
+        self.pixels_at(SLOTS)
     }
 }
 
 /// The slot frame `seq` lives in (`seq` counts from 1).
 pub(crate) fn slot_of(seq: u64) -> usize {
-    let _ = seq;
-    todo!()
+    ((seq - 1) % SLOTS as u64) as usize
 }
 
 #[cfg(test)]
