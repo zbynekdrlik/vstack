@@ -6,6 +6,7 @@ test_tool = "nextest"
 # receiver, run by its own test and the example), not product code.
 exclude_globs = [
   "jxs/sys/csrc/**", "jxs/link/src/jxs_resend_bench.rs", "jxs/link/examples/**", "display/vdisplay/examples/**",
+  "av/tap/examples/**",
   # vstack#72, camera-box's `-e` set as it was: the probe's hardware glue (painter/reader/run/fb/
   # multi_reader drive /dev/fb0, DRM and NDI; colour_sample runs ffmpeg on a recording) and two
   # probe CLIs, verified by the on-device loopback E2E, not by unit tests.

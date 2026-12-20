@@ -87,6 +87,8 @@ jobs:
         run: cargo nextest run --locked -p av-capture
       - name: Run tests (av-ndi)
         run: cargo nextest run --locked -p av-ndi
+      - name: Run tests (frame-tap)
+        run: cargo nextest run --locked -p frame-tap
       - name: Run tests (vdisplay)
         run: cargo nextest run --locked -p vdisplay
       - name: Run tests (vdisplay-config)
@@ -423,6 +425,9 @@ jobs:
           gates="frozen-camera-gate render-budget-gate obs-watchdog-gate av-restart-sync-gate zero-loss-restart-gate phase-sync-gate mv-fps-gate ndi-recv-probe genlock-jitter-report phase-sync-active-floor-gate"
           cargo build --locked --release -p vcapture $(printf -- '--bin %s ' $gates)
           for b in $gates; do cp "target/release/$b" "$RUNNER_TEMP/probe/"; done
+          # vstack#114: reads the frame tap on a box (rate, age, copy time)
+          cargo build --locked --release -p frame-tap --bin frame-tap-read
+          cp target/release/frame-tap-read "$RUNNER_TEMP/probe/"
           ls -l "$RUNNER_TEMP/probe"
       - name: The binary names this release and this commit
         run: |

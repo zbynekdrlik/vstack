@@ -136,7 +136,9 @@ impl Publisher {
             .zip(frame.yuyv.chunks(frame.stride))
         {
             for (y, yuyv) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
-                *y = yuyv[0];
+                // as a 16-bit word: in this shape the compiler packs 16 pixels at a time
+                // (packuswb); `yuyv[0]` was copied byte by byte, 3-4 times slower
+                *y = u16::from_le_bytes(*yuyv) as u8;
             }
         }
         let relaxed = Ordering::Relaxed;

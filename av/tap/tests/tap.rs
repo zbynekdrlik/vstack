@@ -359,6 +359,37 @@ fn a_killed_reader_frees_the_tap() {
     let _r = TapReader::connect(dir.socket()).expect("the place is free");
 }
 
+/// The on-box check: it ends by itself and says what arrived.
+#[test]
+fn the_reading_tool_reports_the_frames_of_each_second() {
+    let dir = Dir::new();
+    let mut p = Publisher::bind(dir.socket(), W, H, None).expect("bind");
+    let c = Command::new(env!("CARGO_BIN_EXE_frame-tap-read"))
+        .arg("--socket")
+        .arg(dir.socket())
+        .args(["--seconds", "1"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start frame-tap-read");
+    wait_until("attached", || p.attached());
+    let (d, stride) = yuyv(W, H, 0, |_, _| 1);
+    while p.attached() {
+        p.offer(&source(&d, stride));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let out = c.wait_with_output().expect("its output");
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).expect("text");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert_eq!(lines[0], "attached 64x36");
+    let frames: u32 = lines[1]
+        .strip_prefix("frames=")
+        .and_then(|l| l.split(' ').next()?.parse().ok())
+        .expect("a count");
+    assert!(frames > 0, "{text}");
+}
+
 /// 20 minutes of 30 fps offered to a reader that is stopped: the publisher never waits for it.
 #[test]
 fn a_stopped_reader_never_holds_the_publisher() {
