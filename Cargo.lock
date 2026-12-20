@@ -2690,6 +2690,7 @@ dependencies = [
  "drm",
  "drm-ffi",
  "evdev",
+ "frame-tap",
  "image",
  "libc",
  "libloading",

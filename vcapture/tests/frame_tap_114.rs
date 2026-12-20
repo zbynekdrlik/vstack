@@ -1,0 +1,212 @@
+//! vstack#114: what the capture loop puts into the frame tap, and what it reports about it.
+#![cfg(target_os = "linux")]
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use camera_box::cambox_video_stats::{
+    now_unix_ms, render_json, CamboxVideoCounters, FrameTapWindow, NodeMeta,
+};
+use camera_box::capture::FrameInfo;
+use camera_box::frame_tap_feed::{group_id, takes, window_line, Content, FrameTapFeed};
+use camera_box::jxs_link::on_jxs_grid;
+use frame_tap::{TapError, TapReader};
+use serde_json::Value;
+use v4l::FourCC;
+
+const W: u32 = 64;
+const H: u32 = 36;
+
+fn socket(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("vcapture-tap-{}-{name}", std::process::id()))
+}
+
+fn info(fourcc: &[u8; 4], width: u32) -> FrameInfo {
+    FrameInfo {
+        width,
+        height: H,
+        fourcc: FourCC::new(fourcc),
+        stride: width * 2,
+        capture_monotonic_100ns: 987_654_321,
+        dequeue_duration_ms: 0.0,
+        sequence: 4242,
+    }
+}
+
+/// The stamp of 60 fps slot `n` in some second.
+fn slot(n: i64) -> i64 {
+    17_000_000_000_000_000 + n * 10_000_000 / 60
+}
+
+/// A feed with an attached reader.
+fn attached(name: &str) -> (FrameTapFeed, TapReader) {
+    let path = socket(name);
+    let mut feed = FrameTapFeed::start(&path, W, H, None);
+    let reader = TapReader::connect(&path).expect("connect");
+    let end = Instant::now() + Duration::from_secs(5);
+    while !feed.take_window().attached {
+        assert!(Instant::now() < end, "never attached");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    (feed, reader)
+}
+
+#[test]
+fn the_tap_takes_exactly_the_frames_jpeg_xs_does_not() {
+    let taken: Vec<i64> = (0..60).filter(|&n| takes(slot(n), 60)).collect();
+    assert_eq!(
+        taken,
+        (1..60).step_by(2).collect::<Vec<_>>(),
+        "the odd slots"
+    );
+    for n in 0..60 {
+        assert_ne!(takes(slot(n), 60), on_jxs_grid(slot(n), 60), "slot {n}");
+    }
+    // genlock off: the emit rate is assumed to be 60
+    assert_eq!(takes(slot(1), 0), takes(slot(1), 60));
+    // an emit at 30 or less has no other half: both get every frame
+    assert!((0..60).step_by(2).all(|n| takes(slot(n), 30)));
+    assert!(takes(slot(0), 25));
+    assert!(!takes(slot(0), 31));
+}
+
+#[test]
+fn the_group_is_found_by_its_whole_name() {
+    let etc = "root:x:0:\nvideodrome:x:43:\nvideo:x:44:gdm,op\nrender:x:993:\nbad:x:many:\n";
+    assert_eq!(group_id(etc, "video"), Some(44));
+    assert_eq!(group_id(etc, "root"), Some(0));
+    assert_eq!(group_id(etc, "audio"), None);
+    assert_eq!(group_id(etc, "bad"), None);
+    assert_eq!(group_id("", "video"), None);
+}
+
+#[test]
+fn an_emitted_frame_reaches_the_reader_with_what_the_capture_knows() {
+    let (mut feed, mut reader) = attached("frame");
+    let picture: Vec<u8> = (0..W * H).flat_map(|i| [i as u8, 0x80]).collect();
+    let content = Content {
+        hash: 0xABCD_EF01_2345_6789,
+        repeat: true,
+    };
+    // slot 2 is JPEG XS'
+    feed.offer(&picture, &info(b"YUYV", W), slot(2), 60, content);
+    assert!(reader.next(Duration::ZERO).expect("read").is_none());
+    feed.offer(&picture, &info(b"YUYV", W), slot(3), 60, content);
+    let f = reader
+        .next(Duration::from_secs(5))
+        .expect("read")
+        .expect("a frame");
+    assert_eq!(f.info().v4l2_sequence, 4242);
+    assert_eq!(f.info().capture_mono_ns, 98_765_432_100, "100 ns to ns");
+    assert_eq!(f.info().content_hash, 0xABCD_EF01_2345_6789);
+    assert!(f.info().repeat);
+    let mut luma = vec![0; (W * H) as usize];
+    f.copy_rect(0, 0, W as usize, H as usize, &mut luma)
+        .expect("copy");
+    assert!(luma.iter().enumerate().all(|(i, &y)| y == i as u8));
+}
+
+#[test]
+fn a_window_counts_the_copies_and_the_refused_frames_once() {
+    let (mut feed, _reader) = attached("window");
+    let picture = vec![0; (W * 2 * H) as usize];
+    let c = Content::default();
+    for n in 0..6 {
+        feed.offer(&picture, &info(b"YUYV", W), slot(n), 60, c);
+    }
+    feed.offer(&picture, &info(b"UYVY", W), slot(7), 60, c);
+    feed.offer(&picture, &info(b"YUYV", 128), slot(9), 60, c);
+    let w = feed.take_window();
+    assert!(w.listening && w.attached);
+    assert_eq!((w.frames, w.refused), (3, 2));
+    assert!(w.copy_us_avg <= w.copy_us_max);
+    assert!(w.copy_us_max < 1_000_000, "{w:?}");
+    let w = feed.take_window();
+    assert_eq!((w.frames, w.refused), (0, 0), "a new window");
+    assert_eq!((w.copy_us_avg, w.copy_us_max), (0, 0));
+    assert!(w.attached);
+}
+
+#[test]
+fn without_a_reader_no_frame_counts() {
+    let path = socket("nobody");
+    let mut feed = FrameTapFeed::start(&path, W, H, None);
+    let picture = vec![0; (W * 2 * H) as usize];
+    feed.offer(&picture, &info(b"YUYV", W), slot(1), 60, Content::default());
+    feed.offer(&picture, &info(b"UYVY", W), slot(1), 60, Content::default());
+    assert_eq!(
+        feed.take_window(),
+        FrameTapWindow {
+            listening: true,
+            ..Default::default()
+        }
+    );
+}
+
+/// The tap is an extra: a socket it cannot make must not stop the capture.
+#[test]
+fn a_tap_that_cannot_be_made_is_off_and_the_capture_goes_on() {
+    let path = socket("taken");
+    std::fs::write(&path, b"not a socket").expect("a file in its place");
+    let mut feed = FrameTapFeed::start(&path, W, H, None);
+    let picture = vec![0; (W * 2 * H) as usize];
+    feed.offer(&picture, &info(b"YUYV", W), slot(1), 60, Content::default());
+    assert_eq!(feed.take_window(), FrameTapWindow::default());
+    assert!(matches!(TapReader::connect(&path), Err(TapError::Io(_))));
+    std::fs::remove_file(&path).expect("remove the file");
+}
+
+#[test]
+fn the_journal_line_is_there_only_for_a_reader() {
+    let mut w = FrameTapWindow {
+        listening: true,
+        ..Default::default()
+    };
+    assert_eq!(window_line(&w), None);
+    w.attached = true;
+    w.frames = 150;
+    w.copy_us_avg = 410;
+    w.copy_us_max = 655;
+    assert_eq!(
+        window_line(&w).as_deref(),
+        Some("frame tap: frames=150 refused=0 copy_us_avg/max=410/655 attached=1")
+    );
+    // the window in which the reader left
+    w.attached = false;
+    assert!(window_line(&w).is_some_and(|l| l.ends_with("attached=0")));
+    w.frames = 0;
+    w.refused = 1;
+    assert!(window_line(&w).is_some_and(|l| l.contains("refused=1")));
+}
+
+fn served(c: &CamboxVideoCounters) -> Value {
+    let meta = NodeMeta::from_env("cam5", "usb", false);
+    render_json(&meta, &c.snapshot(), now_unix_ms())["frame_tap"].clone()
+}
+
+#[test]
+fn video_json_serves_the_run_totals_and_the_newest_window() {
+    let c = CamboxVideoCounters::default();
+    assert_eq!(served(&c), Value::Null, "before the first window");
+    let window = |frames, attached| FrameTapWindow {
+        listening: true,
+        attached,
+        frames,
+        refused: 2,
+        copy_us_avg: 400 + frames,
+        copy_us_max: 900 - frames,
+    };
+    c.note_frame_tap(&window(150, true));
+    c.note_frame_tap(&window(149, false));
+    assert_eq!(
+        served(&c),
+        serde_json::json!({
+            "listening": true,
+            "attached": false,
+            "frames": 299,
+            "refused": 4,
+            "copy_us_avg": 549,
+            "copy_us_max": 751,
+        })
+    );
+}

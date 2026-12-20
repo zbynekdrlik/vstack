@@ -253,11 +253,35 @@ fn step_down_word(r: crate::jxs_auto_bpp::StepReason) -> Option<&'static str> {
 /// "No value" in the atomics that hold an optional number.
 const NONE: u64 = u64::MAX;
 
+/// vstack#114: one 5-s window of the frame tap (`crate::frame_tap_feed`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameTapWindow {
+    /// The socket is open (false: it could not be made, the journal says why).
+    pub listening: bool,
+    /// A reader is attached at the window's end.
+    pub attached: bool,
+    /// Frames put into the tap.
+    pub frames: u64,
+    /// Frames an attached reader did not get: not YUYV, or not the size the tap was made for.
+    pub refused: u64,
+    /// The time one copy took on the capture thread, over the window's frames.
+    pub copy_us_avg: u64,
+    pub copy_us_max: u64,
+}
+
+impl FrameTapWindow {
+    fn to_json(self) -> serde_json::Value {
+        todo!()
+    }
+}
+
 /// The running totals, shared between the capture thread (writer) and the HTTP thread (reader).
 #[derive(Debug)]
 pub struct CamboxVideoCounters {
     /// vstack#106: the cameraman HDMI preview, written by the display thread.
     display: std::sync::Arc<crate::display_status::DisplayStatus>,
+    /// vstack#114: the frame tap, `None` until its first window.
+    frame_tap: Mutex<Option<FrameTapWindow>>,
     capture_frames: AtomicU64,
     capture_lost: AtomicU64,
     capture_dropped: AtomicU64,
@@ -318,6 +342,7 @@ impl Default for CamboxVideoCounters {
         let z = || AtomicU64::new(0);
         Self {
             display: std::sync::Arc::default(),
+            frame_tap: Mutex::new(None),
             capture_frames: z(),
             capture_lost: z(),
             capture_dropped: z(),
@@ -491,6 +516,12 @@ impl CamboxVideoCounters {
         self.source_rate_ppm_milli.store(milli, Ordering::Relaxed);
     }
 
+    /// vstack#114: fold one finished window of the frame tap in.
+    pub fn note_frame_tap(&self, w: &FrameTapWindow) {
+        let _ = w;
+        todo!()
+    }
+
     /// ms on the counters' monotonic clock (0 = when they were made).
     fn mono_ms(&self) -> u64 {
         // ms since this process made its counters: far below the NONE sentinel
@@ -568,6 +599,7 @@ impl CamboxVideoCounters {
     pub fn snapshot(&self) -> CounterSnapshot {
         CounterSnapshot {
             display: self.display.snapshot(std::time::Instant::now()),
+            frame_tap: *self.frame_tap.lock().unwrap_or_else(|e| e.into_inner()),
             capture_frames: get(&self.capture_frames),
             capture_lost: get(&self.capture_lost),
             capture_dropped: get(&self.capture_dropped),
@@ -624,6 +656,8 @@ impl CamboxVideoCounters {
 pub struct CounterSnapshot {
     /// vstack#106: the cameraman HDMI preview at this read.
     pub display: crate::display_status::DisplaySnapshot,
+    /// vstack#114: the frame tap: its run totals, and the state and copy time of the newest window.
+    pub frame_tap: Option<FrameTapWindow>,
     pub capture_frames: u64,
     pub capture_lost: u64,
     pub capture_dropped: u64,
@@ -902,6 +936,8 @@ pub fn render_json(meta: &NodeMeta, s: &CounterSnapshot, read_at_unix_ms: u64) -
         "capture_window_at": s.window_at_ms.map(ts),
         // vstack#106: the cameraman screen, for dcontroller's rig readiness (dcontroller#294)
         "display": s.display.to_json(),
+        // vstack#114: the local reader's frames, null before the first window
+        "frame_tap": s.frame_tap.map(FrameTapWindow::to_json),
         "connections": connections,
     })
 }
