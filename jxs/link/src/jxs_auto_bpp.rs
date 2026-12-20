@@ -575,6 +575,19 @@ mod tests {
         ));
     }
 
+    /// vstack#97: at the lowest level there is nothing left to take off.
+    #[test]
+    fn a_busy_encoder_at_the_lowest_level_holds() {
+        let mut c = ctl(4, 8);
+        c.note_report(rep(1, TC0 + 5), 0.0);
+        let busy = Second {
+            encode_load: 0.93,
+            ..good()
+        };
+        assert_eq!(c.tick(&busy, 0.0), Decision::Hold(Hold::NoHeadroom));
+        assert_eq!(c.current, 4);
+    }
+
     /// vstack#97: the two limits of the encoder's load.
     #[test]
     fn the_encoder_may_work_three_quarters_of_the_second_and_climbs_under_sixty_percent() {
