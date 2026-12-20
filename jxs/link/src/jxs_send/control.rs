@@ -143,7 +143,7 @@ impl BppControl {
         let (_, p99, _) = crate::jxs_bench::p50_p99_max(&mut self.sec_encode_ms);
         let second = Second {
             frames: self.sec_encode_ms.len() as u32,
-            encode_p99_ms: p99,
+            encode_load: p99 * jxs_link::JXS_FPS as f64 / 1000.0,
             dropped_busy: dropped,
             encode_errors: std::mem::take(&mut self.sec_errors),
             congested: self.pace.take_bpp_down(),
@@ -156,7 +156,7 @@ impl BppControl {
             tracing::info!(
                 "jxs send: bpp {from} -> {to} ({reason}; second: frames={} encode_p99_ms={:.2} dropped_busy={} encode_errors={} congested={}) (issue 1387)",
                 second.frames,
-                second.encode_p99_ms,
+                p99,
                 second.dropped_busy,
                 second.encode_errors,
                 second.congested

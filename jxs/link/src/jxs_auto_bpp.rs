@@ -29,11 +29,9 @@
 pub struct AutoBppConfig {
     pub min: u32,
     pub max: u32,
-    /// One frame's budget at the JPEG XS rate (33.3 ms at 30 fps).
-    pub budget_ms: f64,
-    /// A clean second needs encode p99 under this fraction of the budget.
+    /// A clean second needs an encode load ([`Second::encode_load`]) under this.
     pub up_headroom: f64,
-    /// Encode p99 over this fraction of the budget steps down.
+    /// An encode load over this steps down.
     pub down_fraction: f64,
     /// Clean seconds in a row before a step up.
     pub up_after_s: u32,
@@ -52,7 +50,6 @@ impl AutoBppConfig {
         Self {
             min,
             max: max.max(min),
-            budget_ms: 1000.0 / crate::jxs_link::JXS_FPS as f64,
             up_headroom: 0.6,
             down_fraction: 0.9,
             up_after_s: 10,
@@ -68,8 +65,8 @@ impl AutoBppConfig {
 pub struct Second {
     /// Frames sent whole in the second.
     pub frames: u32,
-    /// The p99 of their submit -> last packet sent time, ms.
-    pub encode_p99_ms: f64,
+    /// The p99 of their codec time as a share of one frame's budget (33.3 ms at 30 fps).
+    pub encode_load: f64,
     pub dropped_busy: u64,
     pub encode_errors: u64,
     /// The congestion controller asks for one step down (issue 1387 item 2). Such a second is
@@ -295,10 +292,7 @@ impl AutoBpp {
         if self.current > floor && s.dropped_busy > 0 {
             return self.step(down, StepReason::DroppedFrame);
         }
-        if self.current > floor
-            && s.frames > 0
-            && s.encode_p99_ms > self.cfg.down_fraction * self.cfg.budget_ms
-        {
+        if self.current > floor && s.frames > 0 && s.encode_load > self.cfg.down_fraction {
             return self.step(down, StepReason::EncodeSlow);
         }
         // the path's queue grew before any loss: one step, the controller rate-limits its asks
@@ -344,7 +338,7 @@ impl AutoBpp {
         if s.dropped_busy > 0
             || s.encode_errors > 0
             || s.congested
-            || s.encode_p99_ms >= self.cfg.up_headroom * self.cfg.budget_ms
+            || s.encode_load >= self.cfg.up_headroom
         {
             self.streak = 0;
             return Decision::Hold(Hold::NoHeadroom);
@@ -415,7 +409,7 @@ mod tests {
     fn good() -> Second {
         Second {
             frames: 30,
-            encode_p99_ms: 10.0,
+            encode_load: 0.3,
             dropped_busy: 0,
             encode_errors: 0,
             congested: false,
@@ -485,7 +479,7 @@ mod tests {
         clean_run(&mut c, 0, 9, TC0);
         c.note_report(rep(9, TC0 + 50), 9.0);
         let slowish = Second {
-            encode_p99_ms: 25.0, // over 60 % of 33.3, under 90 %
+            encode_load: 0.7, // too busy to climb, not too busy to stay
             ..good()
         };
         assert_eq!(c.tick(&slowish, 9.0), Decision::Hold(Hold::NoHeadroom));
@@ -520,7 +514,7 @@ mod tests {
         c.current = 7;
         let d = c.tick(
             &Second {
-                encode_p99_ms: 31.0,
+                encode_load: 0.93,
                 ..good()
             },
             0.0,

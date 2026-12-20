@@ -342,7 +342,7 @@ fn run(sc: Scenario) -> Outcome {
             auto.note_report(r, now_s);
             let second = Second {
                 frames: 30,
-                encode_p99_ms: 10.0,
+                encode_load: 0.3,
                 dropped_busy: 0,
                 encode_errors: 0,
                 congested: pace.take_bpp_down(),
