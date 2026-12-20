@@ -4,7 +4,7 @@
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use frame_tap::{monotonic_ns, Offer, Publisher, SourceFrame, TapError, TapReader};
@@ -65,19 +65,19 @@ fn attached(dir: &Dir) -> (Publisher, TapReader) {
     (p, r)
 }
 
-/// `frame-tap-read` on `socket`, once it has printed that it is attached.
-fn reader_process(socket: &Path) -> Child {
+/// `frame-tap-read` on `socket`, once it has printed that it is attached. Keep its output: a
+/// reader that cannot print ends.
+fn reader_process(socket: &Path) -> (Child, BufReader<ChildStdout>) {
     let mut c = Command::new(env!("CARGO_BIN_EXE_frame-tap-read"))
         .args(["--socket".as_ref(), socket.as_os_str()])
         .stdout(Stdio::piped())
         .spawn()
         .expect("start frame-tap-read");
     let mut line = String::new();
-    BufReader::new(c.stdout.take().expect("its output"))
-        .read_line(&mut line)
-        .expect("read its output");
+    let mut out = BufReader::new(c.stdout.take().expect("its output"));
+    out.read_line(&mut line).expect("read its output");
     assert!(line.starts_with("attached 64x36"), "{line:?}");
-    c
+    (c, out)
 }
 
 fn signal(c: &Child, s: rustix::process::Signal) {
@@ -213,6 +213,7 @@ fn a_reader_gets_the_newest_frame_once_and_sees_what_it_missed() {
     p.offer(&source(&d, stride));
     let f = r.next(SOON).expect("read").expect("the next one");
     assert_eq!(f.info().frame_seq, 8);
+    assert!(!f.info().repeat);
 }
 
 #[test]
@@ -246,7 +247,7 @@ fn a_waiting_reader_is_woken_by_the_frame() {
     );
 }
 
-/// The generation is the only guard: the fourth frame after this one takes its slot.
+/// The generation is the only guard: the third frame after this one takes its slot.
 #[test]
 fn a_frame_stands_until_its_slot_is_written_again() {
     let dir = Dir::new();
@@ -281,6 +282,8 @@ fn an_accepted_copy_is_never_torn() {
     let pictures: Vec<Vec<u8>> = (0..7).map(|v| yuyv(W, H, 0, |_, _| v).0).collect();
     let stop = std::sync::atomic::AtomicBool::new(false);
     let accepted = std::thread::scope(|s| {
+        // also when an assertion fails: the scope waits for the writer
+        let _stop_at_the_end = SetOnDrop(&stop);
         s.spawn(|| {
             let mut n = 0;
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -300,10 +303,35 @@ fn an_accepted_copy_is_never_torn() {
                 assert!(all.iter().all(|&b| b == want), "a torn frame was accepted");
             }
         }
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
         accepted
     });
     assert!(accepted > 0, "the test read nothing");
+}
+
+struct SetOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// autofocus connects again after each restart of vcapture; each mapping is 6 MB.
+#[test]
+fn a_dropped_reader_leaves_no_mapping() {
+    let mapped = || {
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("maps");
+        maps.lines()
+            .filter(|l| l.contains("vcapture-frames"))
+            .count()
+    };
+    let dir = Dir::new();
+    let (p, r) = attached(&dir);
+    assert_eq!(mapped(), 2, "the publisher's and the reader's");
+    drop(r);
+    assert_eq!(mapped(), 1);
+    drop(p);
+    assert_eq!(mapped(), 0);
 }
 
 #[test]
@@ -348,7 +376,7 @@ fn a_killed_reader_frees_the_tap() {
     let mut p = Publisher::bind(dir.socket(), W, H, None).expect("bind");
     let (d, stride) = yuyv(W, H, 0, |_, _| 1);
     for n in 1..=3 {
-        let mut c = reader_process(&dir.socket());
+        let (mut c, _out) = reader_process(&dir.socket());
         wait_until("attached", || p.attached());
         assert_eq!(p.offer(&source(&d, stride)), Offer::Published(n));
         signal(&c, rustix::process::Signal::KILL);
@@ -390,13 +418,14 @@ fn the_reading_tool_reports_the_frames_of_each_second() {
     assert!(frames > 0, "{text}");
 }
 
-/// 20 minutes of 30 fps offered to a reader that is stopped: the publisher never waits for it.
+/// 20 minutes of 30 fps offered to a reader that is stopped. Its connection fills with wake-ups it
+/// does not take: neither the publisher nor the socket's thread waits for it.
 #[test]
 fn a_stopped_reader_never_holds_the_publisher() {
     let dir = Dir::new();
     let mut p = Publisher::bind(dir.socket(), W, H, None).expect("bind");
     let (d, stride) = yuyv(W, H, 0, |_, _| 1);
-    let mut c = reader_process(&dir.socket());
+    let (mut c, _out) = reader_process(&dir.socket());
     wait_until("attached", || p.attached());
     signal(&c, rustix::process::Signal::STOP);
     let from = Instant::now();
@@ -406,6 +435,10 @@ fn a_stopped_reader_never_holds_the_publisher() {
     let took = from.elapsed();
     assert!(took < Duration::from_secs(20), "{took:?}");
     assert!(p.attached(), "stopped is not dead");
+    assert!(
+        matches!(TapReader::connect(dir.socket()), Err(TapError::Busy)),
+        "the socket's thread still answers"
+    );
     signal(&c, rustix::process::Signal::KILL);
     c.wait().expect("reap the reader");
     wait_until("detached", || !p.attached());
@@ -484,7 +517,7 @@ fn an_empty_frame_size_is_refused() {
 /// A reader that goes around [`TapReader`]: the seals, not good manners, protect the publisher.
 #[test]
 fn a_reader_can_neither_write_nor_resize_the_frames() {
-    use rustix::fs::{ftruncate, SealFlags};
+    use rustix::fs::{fallocate, ftruncate, FallocateFlags, SealFlags};
     use rustix::io::Errno;
     use rustix::mm::{mmap, mprotect, munmap, MapFlags, MprotectFlags, ProtFlags};
     use std::os::fd::AsFd;
@@ -497,6 +530,8 @@ fn a_reader_can_neither_write_nor_resize_the_frames() {
     assert_eq!(ftruncate(&frames, 0), Err(Errno::PERM), "shrink");
     assert_eq!(ftruncate(&frames, len + 4096), Err(Errno::PERM), "grow");
     assert_eq!(rustix::io::pwrite(&frames, b"x", 0), Err(Errno::PERM));
+    let punch = FallocateFlags::PUNCH_HOLE.union(FallocateFlags::KEEP_SIZE);
+    assert_eq!(fallocate(&frames, punch, 0, len), Err(Errno::PERM), "empty");
     assert_eq!(
         rustix::fs::fcntl_add_seals(&frames, SealFlags::WRITE),
         Err(Errno::PERM),
@@ -556,6 +591,7 @@ fn a_reader_cannot_make_an_offer_wait() {
     let mut p = Publisher::bind(dir.socket(), W, H, None).expect("bind");
     let (conn, handed) = raw_connect_all(&dir.socket());
     wait_until("attached", || p.attached());
+    assert_eq!(handed.len(), 1, "the memfd alone");
     for fd in [&conn].into_iter().chain(&handed) {
         let _ = rustix::fs::fcntl_setfl(fd, rustix::fs::OFlags::empty());
     }

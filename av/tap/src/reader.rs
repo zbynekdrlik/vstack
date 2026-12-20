@@ -22,7 +22,8 @@ pub struct FrameInfo {
     /// +1 for each frame put into the tap: a step of more than one = this reader missed frames.
     pub frame_seq: u64,
     /// The driver's number of the buffer. The tap takes every second frame, so 2 is the usual
-    /// step; a larger one = the host lost a frame.
+    /// step. Another step alone is no loss: the capture program leaves captured frames out on
+    /// purpose to hold its output rate. What was lost is in `capture_lost_pictures` of its video.json.
     pub v4l2_sequence: u32,
     /// The V4L2 timestamp, CLOCK_MONOTONIC: when the frame's first USB packet arrived, about
     /// 16 ms before the whole frame was there.
@@ -40,9 +41,8 @@ pub struct FrameInfo {
 /// The reading end: one connection to the publisher.
 #[derive(Debug)]
 pub struct TapReader {
-    /// Open = attached. The publisher never sends on it again: any event is its end.
+    /// Open = attached. A message on it = a new frame.
     conn: OwnedFd,
-    event: OwnedFd,
     map: Map,
     geometry: Geometry,
     /// The last frame returned, at first the last one published before the connection.
@@ -62,22 +62,18 @@ impl TapReader {
         let conn = socket_with(
             AddressFamily::UNIX,
             SocketType::SEQPACKET,
-            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            SocketFlags::CLOEXEC.union(SocketFlags::NONBLOCK),
             None,
         )?;
         connect(&conn, &SocketAddrUnix::new(path.as_ref())?)?;
-        if !wait_for(
-            &mut [PollFd::new(&conn, PollFlags::IN)],
-            Some(Instant::now() + ANSWER_WITHIN),
-        )? {
+        if !wait_for(&conn, Some(Instant::now() + ANSWER_WITHIN))? {
             return Err(TapError::NoAnswer);
         }
-        let wire::Handles { frames, event } = wire::receive(&conn)?;
+        let frames = wire::receive(&conn)?;
         let (map, geometry) = map_frames(&frames)?;
         let seen = map.header().published.0.load(Ordering::Acquire);
         Ok(Self {
             conn,
-            event,
             map,
             geometry,
             seen,
@@ -101,67 +97,57 @@ impl TapReader {
             if let Some(info) = self.newest() {
                 break info;
             }
-            let mut fds = [
-                PollFd::new(&self.conn, PollFlags::IN),
-                PollFd::new(&self.event, PollFlags::IN),
-            ];
-            if !wait_for(&mut fds, deadline)? {
+            if !wait_for(&self.conn, deadline)? {
                 return Ok(None);
             }
-            if !fds[0].revents().is_empty() {
-                return Err(TapError::Closed);
-            }
-            // empties the counter; the frame it stands for may be one already seen
-            let _ = rustix::io::read(&self.event, &mut [0; 8]);
+            // the frame it stands for may be one already seen
+            wire::take_wake(&self.conn)?;
         };
         self.seen = info.frame_seq;
         Ok(Some(TapFrame { reader: self, info }))
     }
 
-    /// The newest complete frame after the last one seen.
+    /// The newest complete frame after the last one seen. `None` also when its slot is already
+    /// written again: newer frames came meanwhile, and the wake-up of the next one is on its way.
     fn newest(&self) -> Option<FrameInfo> {
         let header = self.map.header();
-        loop {
-            let seq = header.published.0.load(Ordering::Acquire);
-            if seq <= self.seen {
-                return None;
-            }
-            let slot = &header.slots[slot_of(seq)];
-            if slot.generation.load(Ordering::Acquire) == 2 * seq {
-                let relaxed = Ordering::Relaxed;
-                let info = FrameInfo {
-                    frame_seq: seq,
-                    v4l2_sequence: slot.v4l2_sequence.load(relaxed) as u32,
-                    capture_mono_ns: slot.capture_mono_ns.load(relaxed),
-                    publish_mono_ns: slot.publish_mono_ns.load(relaxed),
-                    repeat: slot.flags.load(relaxed) & FLAG_REPEAT != 0,
-                    content_hash: slot.content_hash.load(relaxed),
-                };
-                if self.stands(seq) {
-                    return Some(info);
-                }
-            }
-            // Three newer frames came since `published` was read: read it again.
+        let seq = header.published.0.load(Ordering::Acquire);
+        if seq <= self.seen {
+            return None;
         }
+        let slot = &header.slots[slot_of(seq)];
+        if slot.generation.load(Ordering::Acquire) != seq {
+            return None;
+        }
+        let relaxed = Ordering::Relaxed;
+        let info = FrameInfo {
+            frame_seq: seq,
+            v4l2_sequence: slot.v4l2_sequence.load(relaxed) as u32,
+            capture_mono_ns: slot.capture_mono_ns.load(relaxed),
+            publish_mono_ns: slot.publish_mono_ns.load(relaxed),
+            repeat: slot.flags.load(relaxed) & FLAG_REPEAT != 0,
+            content_hash: slot.content_hash.load(relaxed),
+        };
+        self.stands(seq).then_some(info)
     }
 
     /// Whether everything read from frame `seq`'s slot until now was that frame's.
     fn stands(&self, seq: u64) -> bool {
         fence(Ordering::Acquire);
         let slot = &self.map.header().slots[slot_of(seq)];
-        slot.generation.load(Ordering::Relaxed) == 2 * seq
+        slot.generation.load(Ordering::Relaxed) == seq
     }
 }
 
-/// Wait until one of `fds` has an event; `false` = the deadline passed (`None` = no limit).
-fn wait_for(fds: &mut [PollFd<'_>], deadline: Option<Instant>) -> Result<bool, TapError> {
+/// Wait until something comes over `conn`; `false` = the deadline passed (`None` = no limit).
+fn wait_for(conn: &OwnedFd, deadline: Option<Instant>) -> Result<bool, TapError> {
     loop {
         // a time past the clock's range is no limit either
         let left = deadline
             .map(|d| d.saturating_duration_since(Instant::now()))
             .and_then(|d| Timespec::try_from(d).ok());
-        match poll(fds, left.as_ref()) {
-            Ok(n) => return Ok(n > 0),
+        match poll(&mut [PollFd::new(conn, PollFlags::IN)], left.as_ref()) {
+            Ok(n) => return Ok(n != 0),
             Err(rustix::io::Errno::INTR) => {} // a signal: wait for what is left
             Err(e) => return Err(e.into()),
         }
@@ -239,3 +225,7 @@ impl TapFrame<'_> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "reader_tests.rs"]
+mod tests;

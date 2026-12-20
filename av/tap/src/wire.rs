@@ -1,12 +1,16 @@
-//! The one message a reader gets when it connects: a status, and with "ok" the two descriptors.
+//! What goes over the connection, all of it from the publisher: first one answer (a status, and
+//! with "ok" the memfd), then a wake-up for each new frame. A reader sends nothing.
+//!
+//! The wake-up is a message and not an eventfd: each end of a connection has its own status flags,
+//! and `MSG_DONTWAIT` is said with each send, so nothing a reader does makes the publisher wait.
 
 use std::io::{IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use rustix::net::{
-    recvmsg, sendmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
-    SendAncillaryMessage, SendFlags,
+    recv, recvmsg, send, sendmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags,
+    SendAncillaryBuffer, SendAncillaryMessage, SendFlags,
 };
 
 use crate::layout::{MAGIC, VERSION};
@@ -15,13 +19,6 @@ use crate::TapError;
 const LEN: usize = 16;
 const OK: u32 = 0;
 const BUSY: u32 = 1;
-
-/// The memfd and the eventfd.
-#[derive(Debug)]
-pub(crate) struct Handles {
-    pub frames: OwnedFd,
-    pub event: OwnedFd,
-}
 
 fn encode(status: u32) -> [u8; LEN] {
     let mut m = [0; LEN];
@@ -49,34 +46,45 @@ fn decode(m: &[u8]) -> Result<(), TapError> {
     }
 }
 
-/// Never waits: the socket is fresh, its buffer empty.
+/// Never waits, and a closed connection is an error, not a SIGPIPE.
 const SEND: SendFlags = SendFlags::DONTWAIT.union(SendFlags::NOSIGNAL);
 
-pub(crate) fn send_ok(
-    conn: impl AsFd,
-    frames: BorrowedFd<'_>,
-    event: BorrowedFd<'_>,
-) -> std::io::Result<()> {
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+pub(crate) fn send_ok(conn: impl AsFd, frames: BorrowedFd<'_>) -> std::io::Result<()> {
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut fds = SendAncillaryBuffer::new(&mut space);
-    let both = [frames, event];
-    if !fds.push(SendAncillaryMessage::ScmRights(&both)) {
-        return Err(std::io::Error::other("no room for two descriptors"));
+    let frames = [frames];
+    if !fds.push(SendAncillaryMessage::ScmRights(&frames)) {
+        return Err(std::io::Error::other("no room for the descriptor"));
     }
     sendmsg(conn, &[IoSlice::new(&encode(OK))], &mut fds, SEND)?;
     Ok(())
 }
 
 pub(crate) fn send_busy(conn: impl AsFd) -> std::io::Result<()> {
-    rustix::net::send(conn, &encode(BUSY), SEND)?;
+    send(conn, &encode(BUSY), SEND)?;
     Ok(())
 }
 
-/// Read the message that waits on `conn`.
-pub(crate) fn receive(conn: impl AsFd) -> Result<Handles, TapError> {
+/// A new frame is there. No error counts: a full connection holds wake-ups enough, and a closed
+/// one shows in the next poll.
+pub(crate) fn send_wake(conn: impl AsFd) {
+    let _ = send(conn, &[1], SEND);
+}
+
+/// Take one waiting wake-up; [`TapError::Closed`] = there is none and none will come.
+pub(crate) fn take_wake(conn: impl AsFd) -> Result<(), TapError> {
+    match recv(conn, &mut [0u8; 1], RecvFlags::DONTWAIT) {
+        Ok((_, 0)) | Err(rustix::io::Errno::CONNRESET) => Err(TapError::Closed),
+        Ok(_) | Err(rustix::io::Errno::AGAIN) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Read the answer that waits on `conn`: the memfd.
+pub(crate) fn receive(conn: impl AsFd) -> Result<OwnedFd, TapError> {
     // one byte more than the message, so a longer one shows
     let mut bytes = [0; LEN + 1];
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut ancillary = RecvAncillaryBuffer::new(&mut space);
     let got = recvmsg(
         conn,
@@ -88,14 +96,13 @@ pub(crate) fn receive(conn: impl AsFd) -> Result<Handles, TapError> {
         return Err(TapError::Closed);
     }
     decode(&bytes[..got.bytes])?;
-    let mut fds = ancillary.drain().flat_map(|m| match m {
-        RecvAncillaryMessage::ScmRights(fds) => fds.collect::<Vec<_>>(),
-        _ => Vec::new(),
-    });
-    match (fds.next(), fds.next()) {
-        (Some(frames), Some(event)) => Ok(Handles { frames, event }),
-        _ => Err(TapError::NotATap("the descriptors are missing")),
-    }
+    ancillary
+        .drain()
+        .find_map(|m| match m {
+            RecvAncillaryMessage::ScmRights(mut fds) => fds.next(),
+            _ => None,
+        })
+        .ok_or(TapError::NotATap("the descriptor is missing"))
 }
 
 #[cfg(test)]

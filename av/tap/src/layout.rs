@@ -21,9 +21,9 @@ pub(crate) const FLAG_REPEAT: u64 = 1;
 
 /// One frame's generation and metadata.
 ///
-/// Frame `seq` (1, 2, 3, ...) goes to slot `(seq - 1) % SLOTS`. Its generation is `2 * seq - 1`
-/// while it is written and `2 * seq` once it is complete, so the generation also says which frame
-/// the slot holds.
+/// Frame `seq` (1, 2, 3, ...) goes to slot `(seq - 1) % SLOTS`. Its generation is 0 while it is
+/// written and `seq` once it is complete. Numbers never come back, so a reader that finds the same
+/// number before and after its copy has that frame.
 #[repr(C, align(64))]
 #[derive(Debug)]
 pub(crate) struct SlotHeader {

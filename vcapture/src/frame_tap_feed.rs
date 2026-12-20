@@ -1,9 +1,10 @@
 //! vstack#114: the capture thread's side of the frame tap (`frame_tap`), through which another
 //! process on the box (autofocus) gets the grabber's newest frames.
 //!
-//! **Which frames.** The half of the emitted frames JPEG XS does not take: the encoder is then
+//! **Which frames.** The emitted frames in the slots JPEG XS does not take: the encoder is then
 //! (nearly) done with its frame when the reader starts on this one, and the capture thread does
-//! not convert for the encoder and copy for the tap on the same frame.
+//! not convert for the encoder and copy for the tap on the same frame. The one exception is a
+//! frame JPEG XS takes to fill the slot of a captured picture that never came.
 //!
 //! **What it may cost.** Nothing without a reader but one atomic load. With one, a copy of the
 //! luma (2 MB, its time is in the 5-s line and on video.json). A tap that cannot be made is a
@@ -60,7 +61,10 @@ impl FrameTapFeed {
     /// still a capture.
     pub fn start(socket: impl AsRef<Path>, width: u32, height: u32, gid: Option<u32>) -> Self {
         let socket = socket.as_ref();
-        let publisher = match Publisher::bind(socket, width, height, gid) {
+        // Off the capture core: there the thread that wakes the reader would run only when the
+        // capture and the NDI send (both FIFO) leave it.
+        let first = || crate::affinity::pin_off_capture_core("frame-tap");
+        let publisher = match Publisher::bind_with(socket, width, height, gid, first) {
             Ok(p) => {
                 tracing::info!(
                     "frame tap: {width}x{height} luma on {} for group {gid:?}",

@@ -22,13 +22,63 @@ fn count(fd: &OwnedFd) -> u64 {
 }
 
 #[test]
-fn the_two_descriptors_arrive_in_their_order() {
+fn the_descriptor_arrives() {
     let (a, b) = pair();
-    let (frames, event) = (eventfd(7), eventfd(9));
-    send_ok(&a, frames.as_fd(), event.as_fd()).expect("send");
-    let got = receive(&b).expect("receive");
-    assert_eq!(count(&got.frames), 7);
-    assert_eq!(count(&got.event), 9);
+    send_ok(&a, eventfd(7).as_fd()).expect("send");
+    assert_eq!(count(&receive(&b).expect("receive")), 7);
+}
+
+#[test]
+fn a_longer_answer_is_not_read_as_ours() {
+    let (a, b) = pair();
+    let fd = eventfd(7);
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut fds = SendAncillaryBuffer::new(&mut space);
+    let handed = [fd.as_fd()];
+    assert!(fds.push(SendAncillaryMessage::ScmRights(&handed)));
+    let mut long = encode(OK).to_vec();
+    long.push(0);
+    sendmsg(&a, &[IoSlice::new(&long)], &mut fds, SEND).expect("send");
+    assert!(matches!(
+        receive(&b),
+        Err(TapError::NotATap("a foreign message"))
+    ));
+}
+
+#[test]
+fn each_wake_up_is_taken_once_and_the_end_comes_after_them() {
+    let (a, b) = pair();
+    send_wake(&a);
+    send_wake(&a);
+    drop(a);
+    take_wake(&b).expect("the first");
+    take_wake(&b).expect("the second");
+    assert!(matches!(take_wake(&b), Err(TapError::Closed)));
+}
+
+/// A wake-up another call took is no end.
+#[test]
+fn no_waiting_wake_up_is_no_error() {
+    let (_a, b) = pair();
+    take_wake(&b).expect("nothing to take");
+}
+
+/// A publisher that closes with a reader's words unread resets the connection.
+#[test]
+fn a_reset_connection_is_a_gone_publisher() {
+    let (a, b) = pair();
+    send(&b, b"hello", SEND).expect("send");
+    drop(a);
+    assert!(matches!(take_wake(&b), Err(TapError::Closed)));
+}
+
+#[test]
+fn a_connection_full_of_wake_ups_never_holds_the_sender() {
+    let (a, b) = pair();
+    for _ in 0..10_000 {
+        send_wake(&a);
+    }
+    take_wake(&b).expect("they wait for the reader");
 }
 
 #[test]
@@ -46,9 +96,9 @@ fn a_closed_socket_is_a_gone_publisher() {
 }
 
 #[test]
-fn an_ok_without_both_descriptors_is_no_tap() {
+fn an_ok_without_the_descriptor_is_no_tap() {
     let (a, b) = pair();
-    rustix::net::send(&a, &encode(OK), SEND).expect("send");
+    send(&a, &encode(OK), SEND).expect("send");
     assert!(matches!(receive(&b), Err(TapError::NotATap(_))));
 }
 

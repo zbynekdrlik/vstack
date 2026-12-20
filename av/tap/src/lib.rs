@@ -2,10 +2,11 @@
 //! vcapture holds the grabber and publishes; autofocus reads. Neither a dead, a stopped nor a
 //! misbehaving reader can hold the capture thread.
 //!
-//! **Transport.** The [`Publisher`] listens on a unix socket. A reader that connects gets two file
-//! descriptors: a memfd with three frame slots and an eventfd that fires for each new frame. The
-//! open connection is the attachment: without one, [`Publisher::offer`] is a single atomic load.
-//! When the reader dies, the kernel closes its socket and the copying stops. One reader at a time.
+//! **Transport.** The [`Publisher`] listens on a unix socket. A reader that connects gets a memfd
+//! with three frame slots, and then a one-byte message for each new frame. The open connection is
+//! the attachment: without one, [`Publisher::offer`] is a single atomic load. When the reader dies,
+//! the kernel closes its socket and the copying stops. One reader at a time. A thread of the
+//! publisher's own does all of this: the capture thread shares no descriptor with a reader.
 //!
 //! **No lock.** Each slot carries a generation counter (a seqlock). The publisher writes the next
 //! slot and never looks at the reader. The reader copies what it needs out of the newest slot and
@@ -44,6 +45,7 @@
 
 mod error;
 mod layout;
+mod log_budget;
 mod map;
 mod publisher;
 mod reader;
@@ -62,3 +64,7 @@ pub fn monotonic_ns() -> u64 {
     let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
     t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
 }
+
+#[cfg(test)]
+#[path = "lib_tests.rs"]
+mod tests;

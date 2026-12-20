@@ -610,9 +610,12 @@ impl CamboxVideoCounters {
 
     /// The current totals.
     pub fn snapshot(&self) -> CounterSnapshot {
+        // in a `let`: as part of the literal below the lock would be held until its end, and the
+        // capture thread takes it at each window
+        let frame_tap = *self.frame_tap.lock().unwrap_or_else(|e| e.into_inner());
         CounterSnapshot {
             display: self.display.snapshot(std::time::Instant::now()),
-            frame_tap: *self.frame_tap.lock().unwrap_or_else(|e| e.into_inner()),
+            frame_tap,
             capture_frames: get(&self.capture_frames),
             capture_lost: get(&self.capture_lost),
             capture_dropped: get(&self.capture_dropped),

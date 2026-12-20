@@ -11,13 +11,20 @@ paths:
   (zbynekdrlik/autofocus), which pins a vstack tag; the box's vcapture must speak the same
   `layout::VERSION`. Bump it when a field moves or changes its meaning; `the_layout_of_version_1` pins it.
 - **Nothing a reader does may reach the capture thread.** `Publisher::offer` takes no lock, allocates
-  nothing (`tests/no_alloc.rs`) and makes one system call, a non-blocking eventfd write. Accepting,
-  refusing and noticing a dead reader is the `frame-tap` thread's work. Keep new features on that thread.
+  nothing (`tests/no_alloc.rs`) and makes one system call, a write to an eventfd only vcapture holds.
+  Accepting, refusing, waking a reader and noticing a dead one is the `frame-tap` thread's work (off the
+  capture core, `bind_with`). Keep new features on that thread.
+- **Never hand a reader a descriptor the publisher reads or writes.** O_NONBLOCK belongs to the open file
+  description, which `SCM_RIGHTS` shares: a reader that cleared it on a shared eventfd and filled the
+  counter held the capture thread for good (review of vstack#114, `a_reader_cannot_make_an_offer_wait`).
+  So the wake-up is a one-byte message with `MSG_DONTWAIT`, and the memfd is all a reader gets.
+- **The journal has a budget** (`log_budget.rs`): a reader that reconnects in a loop would else write a line
+  each time, and the capture thread logs through the same stdout lock.
 - **The seals are the safety, not the reader crate:** without `F_SEAL_SHRINK` a reader's `ftruncate`
   kills vcapture with SIGBUS. `F_SEAL_FUTURE_WRITE` goes on after the publisher mapped the file.
-- **Generations:** frame `seq` is in slot `(seq - 1) % 3`; generation `2 seq - 1` = being written, `2 seq` =
-  complete. Odd store, release fence, data, release store; the reader checks after its copy behind an
-  acquire fence. The reader gets copies only (`copy_rect`), never a slice into memory that changes.
+- **Generations:** frame `seq` is in slot `(seq - 1) % 3`; its generation is 0 while it is written, then `seq`.
+  Store 0, release fence, data, release store; the reader checks after its copy behind an acquire
+  fence. The reader gets copies only (`copy_rect`), never a slice into memory that changes.
 - **Which frames:** the emitted ones JPEG XS does not take (`frame_tap_feed::takes`, the odd 60 fps slots).
   With a 25/30 fps camera each tap frame can be the second copy of its picture, so `repeat` is always
   true: a reader compares `content_hash` with the last frame it used.

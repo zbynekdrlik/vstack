@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{fence, AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use rustix::event::{eventfd, poll, EventfdFlags, PollFd, PollFlags};
 use rustix::fs::{fcntl_add_seals, ftruncate, memfd_create, MemfdFlags, SealFlags};
@@ -14,6 +15,7 @@ use rustix::net::{
 };
 
 use crate::layout::{slot_of, Geometry, FLAG_REPEAT, MAGIC, VERSION};
+use crate::log_budget::LogBudget;
 use crate::map::Map;
 use crate::{monotonic_ns, wire};
 
@@ -47,7 +49,10 @@ pub struct Publisher {
     geometry: Geometry,
     /// The number of the last frame published.
     seq: u64,
-    event: Arc<OwnedFd>,
+    /// Tells the socket's thread of a new frame. Never handed to a reader: the status flags of a
+    /// descriptor passed over a socket are shared, so a reader that cleared O_NONBLOCK and filled
+    /// the counter would hold the capture thread here for good.
+    fresh: Arc<OwnedFd>,
     attached: Arc<AtomicBool>,
     stop: Arc<OwnedFd>,
     server: Option<JoinHandle<()>>,
@@ -64,31 +69,47 @@ impl Publisher {
         height: u32,
         gid: Option<u32>,
     ) -> std::io::Result<Self> {
+        Self::bind_with(path, width, height, gid, || {})
+    }
+
+    /// [`Publisher::bind`], with `first` run at the start of the thread that serves the socket and
+    /// wakes the reader: its place to choose its cores.
+    pub fn bind_with(
+        path: impl AsRef<Path>,
+        width: u32,
+        height: u32,
+        gid: Option<u32>,
+        first: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let geometry = Geometry::new(width, height).ok_or_else(|| {
             let why = format!("no frame size: {width}x{height}");
             std::io::Error::new(std::io::ErrorKind::InvalidInput, why)
         })?;
         let (frames, map) = sealed_frames(geometry)?;
-        let flags = EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK;
-        let event = Arc::new(eventfd(0, flags)?);
+        let flags = EventfdFlags::CLOEXEC.union(EventfdFlags::NONBLOCK);
+        let fresh = Arc::new(eventfd(0, flags)?);
         let stop = Arc::new(eventfd(0, flags)?);
         let attached = Arc::new(AtomicBool::new(false));
         let server = Server {
             listener: listen_on(&path, gid)?,
             stop: Arc::clone(&stop),
             frames,
-            event: Arc::clone(&event),
+            fresh: Arc::clone(&fresh),
             attached: Arc::clone(&attached),
+            log: LogBudget::new(Instant::now()),
         };
         let server = std::thread::Builder::new()
             .name("frame-tap".into())
-            .spawn(move || server.run())?;
+            .spawn(move || {
+                first();
+                server.run();
+            })?;
         Ok(Self {
             map,
             geometry,
             seq: 0,
-            event,
+            fresh,
             attached,
             stop,
             server: Some(server),
@@ -121,9 +142,9 @@ impl Publisher {
         let index = slot_of(seq);
         let header = self.map.header();
         let slot = &header.slots[index];
-        // a reader that still copies this slot's last frame must see the odd generation before
-        // any of the new bytes
-        slot.generation.store(2 * seq - 1, Ordering::Relaxed);
+        // a reader that still copies this slot's last frame must see the 0 before any of the new
+        // bytes
+        slot.generation.store(0, Ordering::Relaxed);
         fence(Ordering::Release);
         let len = self.geometry.frame_len();
         let pixels = self.map.at(self.geometry.pixels_at(index), len);
@@ -149,11 +170,11 @@ impl Publisher {
         slot.flags
             .store(if frame.repeat { FLAG_REPEAT } else { 0 }, relaxed);
         slot.publish_mono_ns.store(monotonic_ns(), relaxed);
-        slot.generation.store(2 * seq, Ordering::Release);
+        slot.generation.store(seq, Ordering::Release);
         header.published.0.store(seq, Ordering::Release);
         self.seq = seq;
-        // A full counter (a reader stopped for billions of years) is no error: it is readable.
-        let _ = rustix::io::write(&*self.event, &1u64.to_ne_bytes());
+        // a full counter is no error: the thread has not read it yet
+        let _ = rustix::io::write(&*self.fresh, &1u64.to_ne_bytes());
         Offer::Published(seq)
     }
 }
@@ -174,7 +195,9 @@ impl Drop for Publisher {
 fn sealed_frames(geometry: Geometry) -> std::io::Result<(OwnedFd, Map)> {
     let frames = memfd_create(
         "vcapture-frames",
-        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING | MemfdFlags::NOEXEC_SEAL,
+        MemfdFlags::CLOEXEC
+            .union(MemfdFlags::ALLOW_SEALING)
+            .union(MemfdFlags::NOEXEC_SEAL),
     )?;
     ftruncate(&frames, geometry.file_len() as u64)?;
     // SAFETY: the file has this length, and the seal below keeps it.
@@ -188,7 +211,10 @@ fn sealed_frames(geometry: Geometry) -> std::io::Result<(OwnedFd, Map)> {
         .store(geometry.height as u32, Ordering::Relaxed);
     fcntl_add_seals(
         &frames,
-        SealFlags::SHRINK | SealFlags::GROW | SealFlags::FUTURE_WRITE | SealFlags::SEAL,
+        SealFlags::SHRINK
+            .union(SealFlags::GROW)
+            .union(SealFlags::FUTURE_WRITE)
+            .union(SealFlags::SEAL),
     )?;
     Ok((frames, map))
 }
@@ -205,7 +231,7 @@ fn listen_on(path: &Path, gid: Option<u32>) -> std::io::Result<OwnedFd> {
     let listener = socket_with(
         AddressFamily::UNIX,
         SocketType::SEQPACKET,
-        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        SocketFlags::CLOEXEC.union(SocketFlags::NONBLOCK),
         None,
     )?;
     bind(&listener, &SocketAddrUnix::new(path)?)?;
@@ -217,25 +243,28 @@ fn listen_on(path: &Path, gid: Option<u32>) -> std::io::Result<OwnedFd> {
     Ok(listener)
 }
 
-/// The thread behind the socket: it hands the descriptors out and sees the reader go.
+/// The thread behind the socket: it hands the frames out, wakes the reader for each new one and
+/// sees it go. The capture thread touches nothing a reader holds.
 struct Server {
     listener: OwnedFd,
     stop: Arc<OwnedFd>,
     frames: OwnedFd,
-    event: Arc<OwnedFd>,
+    fresh: Arc<OwnedFd>,
     attached: Arc<AtomicBool>,
+    log: LogBudget,
 }
 
 /// What woke the server.
 #[derive(Debug, Clone, Copy)]
 struct Woken {
     stop: bool,
-    reader: bool,
     knock: bool,
+    fresh: bool,
+    reader: bool,
 }
 
 impl Server {
-    fn run(self) {
+    fn run(mut self) {
         let mut reader: Option<OwnedFd> = None;
         loop {
             let woken = match self.wait(reader.as_ref()) {
@@ -252,7 +281,13 @@ impl Server {
             if woken.reader {
                 reader = None;
                 self.attached.store(false, Ordering::Release);
-                tracing::info!("frame tap: the reader is gone");
+                self.note("the reader is gone");
+            }
+            if woken.fresh {
+                let _ = rustix::io::read(&*self.fresh, &mut [0; 8]);
+                if let Some(conn) = &reader {
+                    wire::send_wake(conn);
+                }
             }
             if woken.knock {
                 self.answer(&mut reader);
@@ -262,30 +297,36 @@ impl Server {
     }
 
     fn wait(&self, reader: Option<&OwnedFd>) -> std::io::Result<Woken> {
-        let mut fds = vec![
+        let mut fds = [
             PollFd::new(&*self.stop, PollFlags::IN),
             PollFd::new(&self.listener, PollFlags::IN),
+            PollFd::new(&*self.fresh, PollFlags::IN),
+            // without a reader its place asks for nothing
+            match reader {
+                Some(r) => PollFd::new(r, PollFlags::IN),
+                None => PollFd::new(&*self.stop, PollFlags::empty()),
+            },
         ];
-        fds.extend(reader.map(|r| PollFd::new(r, PollFlags::IN)));
         rustix::io::retry_on_intr(|| poll(&mut fds, None))?;
-        let woken = |i: usize| fds.get(i).is_some_and(|f| !f.revents().is_empty());
+        let [stop, knock, fresh, reader] = fds.map(|f| !f.revents().is_empty());
         Ok(Woken {
-            stop: woken(0),
-            knock: woken(1),
-            reader: woken(2),
+            stop,
+            knock,
+            fresh,
+            reader,
         })
     }
 
     /// Take the connection that waits: the first one gets the frames, any other one is told the
     /// tap is busy.
-    fn answer(&self, reader: &mut Option<OwnedFd>) {
+    fn answer(&mut self, reader: &mut Option<OwnedFd>) {
         let conn = match accept_with(&self.listener, SocketFlags::CLOEXEC) {
             Ok(c) => c,
             Err(rustix::io::Errno::AGAIN) => return, // it left before we came
             Err(e) => {
-                tracing::warn!("frame tap: accept: {e}");
+                self.note(format_args!("accept: {e}"));
                 // the connection still waits, so poll returns at once: do not spin on it
-                std::thread::sleep(std::time::Duration::from_secs(1));
+                std::thread::sleep(Duration::from_millis(100));
                 return;
             }
         };
@@ -293,19 +334,28 @@ impl Server {
             .map(|c| format!("pid {} uid {}", c.pid.as_raw_nonzero(), c.uid.as_raw()))
             .unwrap_or_else(|e| format!("unknown ({e})"));
         if reader.is_some() {
-            tracing::warn!("frame tap: a second reader ({who}) refused, the tap serves one");
+            self.note(format_args!(
+                "a second reader ({who}) refused, the tap serves one"
+            ));
             let _ = wire::send_busy(&conn);
             return;
         }
-        // the wake-ups of the reader before
-        let _ = rustix::io::read(&*self.event, &mut [0; 8]);
-        match wire::send_ok(&conn, self.frames.as_fd(), self.event.as_fd()) {
+        match wire::send_ok(&conn, self.frames.as_fd()) {
             Ok(()) => {
-                tracing::info!("frame tap: reader attached ({who})");
+                self.note(format_args!("reader attached ({who})"));
                 *reader = Some(conn);
                 self.attached.store(true, Ordering::Release);
             }
-            Err(e) => tracing::warn!("frame tap: handing the frames to {who}: {e}"),
+            Err(e) => self.note(format_args!("handing the frames to {who}: {e}")),
+        }
+    }
+
+    /// A line for the journal, within the budget: what a reader does sets the rate of these.
+    fn note(&mut self, what: impl std::fmt::Display) {
+        match self.log.take(Instant::now()) {
+            Some(0) => tracing::info!("frame tap: {what}"),
+            Some(n) => tracing::info!("frame tap: {what} ({n} lines left out before this one)"),
+            None => {}
         }
     }
 }

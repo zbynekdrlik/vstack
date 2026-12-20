@@ -171,6 +171,11 @@ paths:
       `energy_uj` over 5 s. Use equals limit = throttled.
     - 15 W on PP cam6/cam7 (19.12.2026): encode 21 to 14.4 ms, back at 8 bpp, 0 of 25 jobs over
       35 ms. The permanent setting is camera-box's (camera-box#1614).
+    - At 15 W the next limit is heat: these boards slow down at 85 °C, 20 °C below the chip's own
+      105 °C. The firmware sets and locks that point (`intel_tcc_cooling: TCC Offset locked`), so only
+      better cooling on site helps. The sign: `package_throttle_count` in
+      `/sys/devices/system/cpu/cpu0/thermal_throttle/` rises every second (cam7 20.12.2026: 82-87 °C,
+      +265 in 5 s, 39 % of the time at 8 bpp; cam5 and cam6 +0).
   - **Repeated/skipped frames in camera-box's E2E are not always the camera's.** In
     `strih-partial-<run>.json` compare strih's own burn (run id 911002) `gen_ts_ns` from frame to
     frame: ticks of ~35 ms before a skip, and `dropped_due` growing on every input in the same
