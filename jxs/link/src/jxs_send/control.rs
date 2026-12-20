@@ -272,10 +272,15 @@ mod tests {
     /// nothing lost or late (report `seq`). Returns the bpp the controller wants after it; a step
     /// is applied, as the feeder does.
     fn second(c: &mut BppControl, stats: &Stats, seq: u32, encode_ms: &[f64]) -> u32 {
+        seconds(c, stats, seq, encode_ms, 1)
+    }
+
+    /// The same with the tick `late`: that many seconds after the last one.
+    fn seconds(c: &mut BppControl, stats: &Stats, seq: u32, encode_ms: &[f64], late: u64) -> u32 {
         for ms in encode_ms {
             c.on_frame_sent(*ms);
         }
-        c.last_tick = Instant::now() - Duration::from_secs(1);
+        c.last_tick = Instant::now() - Duration::from_secs(late);
         let tc = TC0 + (seq as i64 + 1) * 10_000_000;
         let r = jxs_link::ReceiverReport {
             seq,
@@ -332,7 +337,8 @@ mod tests {
         let (mut c, stats) = auto();
         assert_eq!(second(&mut c, &stats, 0, &[15.5; 30]), 5);
         assert_eq!(second(&mut c, &stats, 1, &[24.0; 30]), 5, "72 % busy: stay");
-        assert_eq!(second(&mut c, &stats, 2, &[26.0; 30]), 4, "78 % busy");
+        // 90 %, not just over the limit: a test thread held back for 40 ms makes the second longer
+        assert_eq!(second(&mut c, &stats, 2, &[30.0; 30]), 4, "90 % busy");
     }
 
     /// vstack#97: the load is the share of the second the encoder worked, so a second with few
@@ -342,5 +348,12 @@ mod tests {
         let (mut c, stats) = auto();
         assert_eq!(second(&mut c, &stats, 0, &[15.5; 30]), 5);
         assert!(second(&mut c, &stats, 1, &[60.0]) >= 5);
+    }
+
+    /// A tick that comes late covers more frames and more time: the load is the same.
+    #[test]
+    fn a_late_tick_reads_the_load_over_its_own_time() {
+        let (mut c, stats) = auto();
+        assert_eq!(seconds(&mut c, &stats, 0, &[15.5; 60], 2), 5);
     }
 }

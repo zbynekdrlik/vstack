@@ -572,6 +572,38 @@ mod tests {
         ));
     }
 
+    /// vstack#97: the two limits of the encoder's load.
+    #[test]
+    fn the_encoder_may_work_three_quarters_of_the_second_and_climbs_under_sixty_percent() {
+        let at = |load: f64| {
+            let mut c = ctl(4, 8);
+            c.current = 6;
+            c.note_report(rep(1, TC0 + 5), 0.0);
+            let second = Second {
+                encode_load: load,
+                ..good()
+            };
+            c.tick(&second, 0.0)
+        };
+        assert!(matches!(
+            at(0.76),
+            Decision::Step {
+                to: 5,
+                reason: StepReason::EncodeSlow,
+                ..
+            }
+        ));
+        assert_eq!(at(0.74), Decision::Hold(Hold::NoHeadroom));
+        assert_eq!(at(0.61), Decision::Hold(Hold::NoHeadroom));
+        assert_eq!(
+            at(0.59),
+            Decision::Hold(Hold::Counting {
+                streak: 1,
+                needed: 10
+            })
+        );
+    }
+
     #[test]
     fn a_loss_report_about_frames_of_a_bpp_already_left_steps_nothing() {
         let mut c = ctl(4, 8);
