@@ -12,12 +12,15 @@
 //! - **Step DOWN at once** on the congestion controller's request (`Second::congested`,
 //!   `crate::jxs_congestion`: the receiver's queuing delay grew BEFORE any loss).
 //! - **Step DOWN at once** (one step, never below `min`) on a dropped frame (`dropped_busy`), an
-//!   encode p99 over `down_fraction` of the frame budget, or a receiver report of lost slices or
-//!   late frames about a frame encoded at the CURRENT bpp (a report about older frames describes a
-//!   bpp already left and is ignored). A receiver cap below the current bpp steps straight to it.
-//! - **Step UP one step** only after `up_after_s` CLEAN seconds in a row: frames encoded, encode
-//!   p99 under `up_headroom` of the budget, no drop, no encode error, and a fresh receiver report
-//!   about the current bpp with nothing lost or late. Never above `max` or the receiver's cap.
+//!   encoder busy for more than `down_fraction` of the second, or a receiver report of lost slices
+//!   or late frames about a frame encoded at the CURRENT bpp (a report about older frames describes
+//!   a bpp already left and is ignored). A few slow frames alone step nothing (vstack#97): nothing
+//!   was lost, and an encoder with room to spare catches them up. A receiver cap below the current
+//!   bpp steps straight to it.
+//! - **Step UP one step** only after `up_after_s` CLEAN seconds in a row: frames encoded, the
+//!   encoder busy for less than `up_headroom` of the second, no drop, no encode error, and a fresh
+//!   receiver report about the current bpp with nothing lost or late. Never above `max` or the
+//!   receiver's cap.
 //! - **No report for `silent_after_s`: hold** (never climb blind).
 //! - **A step that failed backs off:** each step down from level L doubles the clean run needed
 //!   to climb back to L (capped at `max_backoff_s`); `decay_after_s` clean seconds below it halve
@@ -44,14 +47,15 @@ pub struct AutoBppConfig {
 }
 
 impl AutoBppConfig {
-    /// The sender's setting: 33.3 ms budget, climb at p99 < 60 % of it after 10 clean s, fall at
-    /// > 90 %, hold after 3 s without a report, back off up to 5 min, forgive after 30 min.
+    /// The sender's setting: climb after 10 clean s with the encoder under 60 % busy, fall when it
+    /// is over 75 % busy (the rest lets it catch a 40 ms hiccup up within about 5 frames), hold
+    /// after 3 s without a report, back off up to 5 min, forgive after 30 min.
     pub fn new(min: u32, max: u32) -> Self {
         Self {
             min,
             max: max.max(min),
             up_headroom: 0.6,
-            down_fraction: 0.9,
+            down_fraction: 0.75,
             up_after_s: 10,
             silent_after_s: 3.0,
             max_backoff_s: 300,
@@ -65,7 +69,10 @@ impl AutoBppConfig {
 pub struct Second {
     /// Frames sent whole in the second.
     pub frames: u32,
-    /// The p99 of their codec time as a share of one frame's budget (33.3 ms at 30 fps).
+    /// The share of the second the encoder worked: the codec time of all its frames over the
+    /// second's length. Over 1.0 the queue grows until a frame is dropped. One slow frame hardly
+    /// moves it, and the next frames catch it up (vstack#97; before, the slowest of 30 frames
+    /// decided alone).
     pub encode_load: f64,
     pub dropped_busy: u64,
     pub encode_errors: u64,
@@ -118,7 +125,7 @@ pub enum Hold {
     ReportNotYetCurrent,
     /// Nothing was sent this second.
     NoFrames,
-    /// Encode p99 between the up and down fractions, or an encode error.
+    /// The encoder's load between the up and down fractions, or an encode error.
     NoHeadroom,
     /// Clean, counting (`streak` of `needed`).
     Counting { streak: u32, needed: u32 },

@@ -137,13 +137,15 @@ impl BppControl {
         if self.last_tick.elapsed() < Duration::from_millis(jxs_link::REPORT_PERIOD_MS) {
             return;
         }
-        self.last_tick = Instant::now();
+        let now = Instant::now();
+        let second_ms = now.duration_since(self.last_tick).as_secs_f64() * 1000.0;
+        self.last_tick = now;
         self.pace.refresh_own_link();
         let dropped = stats.dropped_tick.swap(0, Ordering::Relaxed);
         let (_, p99, _) = crate::jxs_bench::p50_p99_max(&mut self.sec_encode_ms);
         let second = Second {
             frames: self.sec_encode_ms.len() as u32,
-            encode_load: p99 * jxs_link::JXS_FPS as f64 / 1000.0,
+            encode_load: self.sec_encode_ms.iter().sum::<f64>() / second_ms,
             dropped_busy: dropped,
             encode_errors: std::mem::take(&mut self.sec_errors),
             congested: self.pace.take_bpp_down(),
@@ -154,8 +156,9 @@ impl BppControl {
         if let Decision::Step { from, to, reason } = c.tick(&second, now_s) {
             self.want.store(to, Ordering::Relaxed);
             tracing::info!(
-                "jxs send: bpp {from} -> {to} ({reason}; second: frames={} encode_p99_ms={:.2} dropped_busy={} encode_errors={} congested={}) (issue 1387)",
+                "jxs send: bpp {from} -> {to} ({reason}; second: frames={} encode_load={:.2} encode_p99_ms={:.2} dropped_busy={} encode_errors={} congested={}) (issue 1387)",
                 second.frames,
+                second.encode_load,
                 p99,
                 second.dropped_busy,
                 second.encode_errors,
