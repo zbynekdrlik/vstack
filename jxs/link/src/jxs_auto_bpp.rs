@@ -72,9 +72,10 @@ pub struct Second {
     /// Frames sent whole in the second.
     pub frames: u32,
     /// The share of the second the encoder worked: the codec time of all its frames over the
-    /// second's length. Over 1.0 the queue grows until a frame is dropped. One slow frame hardly
-    /// moves it, and the next frames catch it up (vstack#97; before, the slowest of 30 frames
-    /// decided alone).
+    /// second's length. An encoder that never gets to rest reads 0.85-0.95 (see
+    /// [`AutoBppConfig::new`]), and from there its queue grows until a frame is dropped. One slow
+    /// frame hardly moves it, and the next frames catch it up (vstack#97; before, the slowest of
+    /// 30 frames decided alone).
     pub encode_load: f64,
     pub dropped_busy: u64,
     pub encode_errors: u64,

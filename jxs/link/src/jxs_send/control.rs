@@ -21,6 +21,8 @@ pub(super) struct BppControl {
     origin: Instant,
     last_tick: Instant,
     sec_encode_ms: Vec<f64>,
+    /// vstack#97: the codec time of every frame since the last status line.
+    window_codec_ms: f64,
     sec_errors: u64,
     last_report_at: Option<Instant>,
     /// Receiver reports read since the last status line.
@@ -67,6 +69,7 @@ impl BppControl {
             rx_slices_lost: 0,
             rx_bpp_cap: 0,
             rx_late_frames: 0,
+            window_codec_ms: 0.0,
             pace: PaceControl::new(opts.pace_mbps, own_iface),
         }
     }
@@ -94,6 +97,7 @@ impl BppControl {
 
     pub(super) fn on_frame_sent(&mut self, encode_ms: f64) {
         self.sec_encode_ms.push(encode_ms);
+        self.window_codec_ms += encode_ms;
     }
 
     pub(super) fn on_frame_error(&mut self) {
@@ -175,6 +179,7 @@ impl BppControl {
         w.fec_repaired = std::mem::take(&mut self.fec_repaired);
         w.rx_slices_lost = std::mem::take(&mut self.rx_slices_lost);
         w.rx_late_frames = std::mem::take(&mut self.rx_late_frames);
+        w.codec_ms_sum = std::mem::take(&mut self.window_codec_ms);
         // a window with no report knows no cap: the newest one may be long gone
         w.rx_bpp_cap = if w.reports > 0 { self.rx_bpp_cap } else { 0 };
         w.bpp = self.session_bpp;
@@ -350,6 +355,20 @@ mod tests {
         let (mut c, stats) = auto();
         assert_eq!(second(&mut c, &stats, 0, &[15.5; 30]), 5);
         assert!(second(&mut c, &stats, 1, &[60.0]) >= 5);
+    }
+
+    /// vstack#97: the status line shows the load in every window, not only at a step: the codec
+    /// time of all its frames, each window its own.
+    #[test]
+    fn a_window_carries_the_codec_time_of_its_frames() {
+        let (mut c, stats) = auto();
+        second(&mut c, &stats, 0, &[15.5; 30]);
+        second(&mut c, &stats, 1, &[20.0; 30]);
+        let mut w = SendWindow::default();
+        c.fill(&mut w);
+        assert!((w.codec_ms_sum - 1065.0).abs() < 1e-6, "{}", w.codec_ms_sum);
+        c.fill(&mut w);
+        assert_eq!(w.codec_ms_sum, 0.0);
     }
 
     /// A tick that comes late covers more frames and more time: the load is the same.
