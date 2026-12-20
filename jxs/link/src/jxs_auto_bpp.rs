@@ -609,7 +609,7 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(at(0.74), Decision::Hold(Hold::NoHeadroom));
+        assert_eq!(at(0.75), Decision::Hold(Hold::NoHeadroom));
         assert_eq!(at(0.61), Decision::Hold(Hold::NoHeadroom));
         assert_eq!(
             at(0.59),

@@ -264,6 +264,13 @@ pub fn packets_per_frame(height: u32) -> u32 {
     1 + height.div_ceil(SLICE_HEIGHT_LINES)
 }
 
+/// Packet `index` of `count` as the header's two bytes carry it. `None` = no such packet in the
+/// frame, or a frame of more packets than a byte counts.
+pub fn wire_place(index: u32, count: u32) -> Option<(u8, u8)> {
+    let (i, n) = (u8::try_from(index).ok()?, u8::try_from(count).ok()?);
+    (i < n).then_some((i, n))
+}
+
 /// Why a slice cannot go on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SliceError {
@@ -817,6 +824,12 @@ mod tests {
         assert_eq!(packets_per_frame(1080), 69);
         assert_eq!(packets_per_frame(64), 5);
         assert_eq!(packets_per_frame(1), 2);
+        assert_eq!(wire_place(0, 69), Some((0, 69)));
+        assert_eq!(wire_place(68, 69), Some((68, 69)));
+        assert_eq!(wire_place(69, 69), None, "past the frame's end");
+        assert_eq!(wire_place(254, 255), Some((254, 255)));
+        assert_eq!(wire_place(0, 256), None, "more packets than a byte counts");
+        assert_eq!(wire_place(256, 69), None);
     }
 
     #[test]

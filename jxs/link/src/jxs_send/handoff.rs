@@ -751,15 +751,15 @@ fn send(
                 // frame's own (the delay signal reads them)
                 r.service(&socket, camera_id, pace.as_mut(), false);
             }
-            if index >= count || count > 255 {
+            let Some((slice_index, slice_count)) = jxs_link::wire_place(index, count) else {
                 codec.exit(codec_ns(Instant::now()));
                 return;
-            }
+            };
             let base = PacketHeader {
                 camera_id,
                 timecode_100ns: timecode.max(0) as u64,
-                slice_index: index as u8,
-                slice_count: count as u8,
+                slice_index,
+                slice_count,
                 offset: 0,
                 slice_len: 0,
             };
