@@ -248,4 +248,96 @@ mod tests {
         c.fill(&mut w);
         assert_eq!(w.rx_late_frames, 0);
     }
+
+    const TC0: i64 = 17_977_646_000_000_000;
+
+    /// The automatic bpp, climbing after one clean second, with its first frame sent at 4 bpp.
+    fn auto() -> (BppControl, Stats) {
+        let mut cfg = AutoBppConfig::new(4, 8);
+        cfg.up_after_s = 1;
+        let mode = BppMode::Auto { min: 4, max: 8 };
+        let opts = SenderOptions {
+            auto_config: Some(cfg),
+            ..SenderOptions::new(mode, None)
+        };
+        let mut c = BppControl::new(opts, Arc::new(AtomicU32::new(4)), None);
+        c.on_frame(TC0);
+        (c, Stats::default())
+    }
+
+    /// One second in which the encoder took `encode_ms` for its frames and the receiver reported
+    /// nothing lost or late (report `seq`). Returns the bpp the controller wants after it; a step
+    /// is applied, as the feeder does.
+    fn second(c: &mut BppControl, stats: &Stats, seq: u32, encode_ms: &[f64]) -> u32 {
+        for ms in encode_ms {
+            c.on_frame_sent(*ms);
+        }
+        c.last_tick = Instant::now() - Duration::from_secs(1);
+        let tc = TC0 + (seq as i64 + 1) * 10_000_000;
+        let r = jxs_link::ReceiverReport {
+            seq,
+            frames: 30,
+            last_timecode_100ns: tc as u64,
+            ..Default::default()
+        };
+        c.poll_report(Some(r), stats);
+        let want = c.want.load(Ordering::Relaxed);
+        if want != c.session_bpp() {
+            c.on_session(want);
+            c.on_frame(tc + 1);
+        }
+        want
+    }
+
+    /// `slow` frames of `slow_ms` in a second of 30, the others at the 15.5 ms a hot camera
+    /// takes at 8 bpp.
+    fn with_slow(slow: usize, slow_ms: f64) -> Vec<f64> {
+        let mut v = vec![15.5; 30 - slow];
+        v.extend(vec![slow_ms; slow]);
+        v
+    }
+
+    /// vstack#97: PP cam7 on 20.12.2026 went from 8 to 4 bpp on air, each step from one to four
+    /// frames of 30-38 ms in a second whose other frames took 15 ms. Nothing was dropped, lost or
+    /// late: an encoder at half load catches such a frame up at once.
+    #[test]
+    fn a_few_slow_frames_in_a_second_keep_the_quality() {
+        for slow in 1..=4 {
+            let (mut c, stats) = auto();
+            assert_eq!(second(&mut c, &stats, 0, &[15.5; 30]), 5);
+            assert!(
+                second(&mut c, &stats, 1, &with_slow(slow, 38.2)) >= 5,
+                "{slow} slow frames lowered the quality"
+            );
+        }
+    }
+
+    /// vstack#97: and they do not stop the climb back either.
+    #[test]
+    fn a_slow_frame_in_every_second_does_not_stop_the_climb() {
+        let (mut c, stats) = auto();
+        let got: Vec<u32> = (0..5)
+            .map(|seq| second(&mut c, &stats, seq, &with_slow(1, 38.2)))
+            .collect();
+        assert_eq!(got, [5, 6, 7, 8, 8]);
+    }
+
+    /// vstack#97: an encoder busy for more than three quarters of the second has no room left to
+    /// catch a delay up. It steps down before the first dropped frame.
+    #[test]
+    fn an_encoder_near_its_limit_steps_down() {
+        let (mut c, stats) = auto();
+        assert_eq!(second(&mut c, &stats, 0, &[15.5; 30]), 5);
+        assert_eq!(second(&mut c, &stats, 1, &[24.0; 30]), 5, "72 % busy: stay");
+        assert_eq!(second(&mut c, &stats, 2, &[26.0; 30]), 4, "78 % busy");
+    }
+
+    /// vstack#97: the load is the share of the second the encoder worked, so a second with few
+    /// frames is not a busy one, however long one of them took.
+    #[test]
+    fn a_slow_frame_in_a_nearly_empty_second_is_no_load() {
+        let (mut c, stats) = auto();
+        assert_eq!(second(&mut c, &stats, 0, &[15.5; 30]), 5);
+        assert!(second(&mut c, &stats, 1, &[60.0]) >= 5);
+    }
 }
