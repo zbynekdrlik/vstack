@@ -131,6 +131,40 @@ fn a_window_counts_the_copies_and_the_refused_frames_once() {
     assert!(w.attached);
 }
 
+/// The grabber's real size: a copy of 2 MB takes long enough to be seen in microseconds.
+#[test]
+fn a_window_measures_its_copies_and_counts_a_short_buffer_as_refused() {
+    const W: u32 = 1920;
+    const H: u32 = 1080;
+    let (_dir, path) = socket();
+    let mut feed = FrameTapFeed::start(&path, W, H, None);
+    let _reader = TapReader::connect(&path).expect("connect");
+    let end = Instant::now() + Duration::from_secs(5);
+    while !feed.take_window().attached {
+        assert!(Instant::now() < end, "never attached");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let picture = vec![0; (W * 2 * H) as usize];
+    let frame = FrameInfo {
+        height: H,
+        ..info(b"YUYV", W)
+    };
+    let c = Content::default();
+    let from = Instant::now();
+    for n in [1, 3, 5] {
+        feed.offer(&picture, &frame, slot(n), 60, c);
+    }
+    let all = from.elapsed().as_micros() as u64;
+    // what the driver hands out when the transfer broke off
+    feed.offer(&picture[..picture.len() - 1], &frame, slot(7), 60, c);
+    feed.offer(&[], &frame, slot(9), 60, c);
+    let w = feed.take_window();
+    assert_eq!((w.frames, w.refused), (3, 2));
+    assert!(w.copy_us_avg > 0, "{w:?}");
+    assert!(w.copy_us_avg <= w.copy_us_max, "{w:?}");
+    assert!(w.copy_us_avg * 3 <= all, "{w:?}, all three took {all} us");
+}
+
 #[test]
 fn without_a_reader_no_frame_counts() {
     let (_dir, path) = socket();
