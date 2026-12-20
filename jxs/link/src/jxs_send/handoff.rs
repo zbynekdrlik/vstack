@@ -713,9 +713,9 @@ fn send(
             }
         }
         let count = jxs_link::packets_per_frame(out.height());
+        // the packets that fit the wire format and went out
         let mut slices = 0u64;
         let mut bytes = 0u64;
-        let mut packet_errors = 0u64;
         // the frame's sends, summed (vstack#27: in the callback and after it)
         let mut frame = SliceSent::default();
         let mut last_sent: Option<Instant> = None;
@@ -752,7 +752,6 @@ fn send(
                 r.service(&socket, camera_id, pace.as_mut(), false);
             }
             if index >= count || count > 255 {
-                packet_errors += 1;
                 codec.exit(codec_ns(Instant::now()));
                 return;
             }
@@ -782,7 +781,8 @@ fn send(
                     slices += 1;
                     bytes += packet.len() as u64;
                 }
-                Err(_) => packet_errors += 1,
+                // not in `slices`: the frame is not whole, which is counted and logged below
+                Err(e) => tracing::debug!("jxs send: packet {index} is not sendable: {e:?}"),
             }
             codec.exit(codec_ns(Instant::now()));
         };
@@ -821,7 +821,7 @@ fn send(
                 // first send may come only in the queued rest (review)
                 let first_wall =
                     first_sent.map(|t| first_send_wall(wall_steps.steps_100ns(), t.elapsed()));
-                if n == count && packet_errors == 0 {
+                if (n, slices) == (count, u64::from(count)) {
                     let first = first_sent
                         .map(|t| t.duration_since(handed_off).as_secs_f64() * 1000.0)
                         .unwrap_or(0.0);

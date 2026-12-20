@@ -302,7 +302,7 @@ impl AutoBpp {
         if self.current > floor && s.dropped_busy > 0 {
             return self.step(down, StepReason::DroppedFrame);
         }
-        if self.current > floor && s.frames > 0 && s.encode_load > self.cfg.down_fraction {
+        if self.current > floor && s.encode_load > self.cfg.down_fraction {
             return self.step(down, StepReason::EncodeSlow);
         }
         // the path's queue grew before any loss: one step, the controller rate-limits its asks
