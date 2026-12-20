@@ -48,8 +48,10 @@ pub struct AutoBppConfig {
 
 impl AutoBppConfig {
     /// The sender's setting: climb after 10 clean s with the encoder under 60 % busy, fall when it
-    /// is over 75 % busy (the rest lets it catch a 40 ms hiccup up within about 5 frames), hold
-    /// after 3 s without a report, back off up to 5 min, forgive after 30 min.
+    /// is over 75 % busy, hold after 3 s without a report, back off up to 5 min, forgive after
+    /// 30 min. The load leaves out the sends between two packets, during which the encoder goes on
+    /// (about 3 ms a frame on a PP camera), so 75 % is nearer 85 % of its real time: the rest is
+    /// what it has to catch a delayed frame up.
     pub fn new(min: u32, max: u32) -> Self {
         Self {
             min,

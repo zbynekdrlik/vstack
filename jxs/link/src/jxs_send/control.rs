@@ -79,6 +79,8 @@ impl BppControl {
     pub(super) fn on_session(&mut self, bpp: u32) {
         self.session_bpp = bpp;
         self.apply_pending = true;
+        // the old session's frames say nothing about this level (vstack#97)
+        self.sec_encode_ms.clear();
     }
 
     /// The first frame of a session is about to be sent.

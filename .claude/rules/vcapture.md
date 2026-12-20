@@ -166,7 +166,7 @@ paths:
     boards come with a 10 W long-term limit (PL1), the N100 boards with 15 W. The clock still reads
     2.9 GHz on the limit, and `rig-awake check` says OK.
     - The sign: `convert_ms` 0.6 in the first two windows after a start, then 1.9 and
-      `encode-slow` at 4-5 bpp for good; every ssh login or self-check delays a frame to 35-76 ms.
+      `encode-slow` at 4-5 bpp for good (since 1.9.19 it may just hold its level: read `encode_ms`); every ssh login or self-check delays a frame to 35-76 ms.
     - The read: `constraint_0_power_limit_uw` in `/sys/class/powercap/intel-rapl:0` against
       `energy_uj` over 5 s. Use equals limit = throttled.
     - 15 W on PP cam6/cam7 (19.12.2026): encode 21 to 14.4 ms, back at 8 bpp, 0 of 25 jobs over

@@ -87,8 +87,8 @@ pub fn segments_per_send(pacing: bool) -> usize {
 
 /// The auto bpp's encode time of a frame: submit -> last packet sent (`encode_ms`) minus what the
 /// pace held its sends back (`paced_ns`). The pace is a wire limit, not a codec cost; without this
-/// a lower pace would quietly cap the climb (the climb needs encode p99 < 60 % of 33.3 ms, and at
-/// 800 Mb/s 7 bpp alone is ~19 ms of wire). A pace too slow for the frame rate shows as
+/// a lower pace would quietly cap the climb (the climb needs the encoder busy for less than 60 % of
+/// the time, and at 800 Mb/s 7 bpp alone is ~19 ms of wire per 33.3 ms frame). A pace too slow for the frame rate shows as
 /// `dropped_busy`, which steps the bpp down by itself; the frame spread of a slower receiver's link
 /// (vstack #23) follows the bpp and keeps 20 % of the interval as the sender's slack, so it is never
 /// too slow by itself, except while the congestion factor holds it at the frame's need (~91 % of
@@ -98,14 +98,17 @@ pub fn codec_ms(encode_ms: f64, paced_ns: u64) -> f64 {
 }
 
 /// The codec time of one frame, measured on the sender's packet loop (live 31.10.2026): the time
-/// from the submit to the first packet plus every wait for the encoder's NEXT packet. The sender's
-/// own work on a packet (its send calls, its pace sleeps) is never counted, so a link slower than
-/// the codec no longer reads as a slow codec; an encoder slower than the link still does, through
-/// the waits. Times are nanoseconds since the frame's submit. A sender that POLLS the encoder
-/// (vstack#27: the paced path sends and sleeps between its looks) marks each look that found no
-/// packet ([`Self::empty_poll`]); the packet came out between that look and the read, so it is
-/// counted as out halfway between them: neither the sends and sleeps after the look nor a look
-/// gap's worth of encoder time bias the codec time (the auto bpp's climb reads it).
+/// from the frame's start to the first packet plus every wait for the encoder's NEXT packet. The
+/// sender's own work on a packet (its send calls, its pace sleeps) is never counted, so a link
+/// slower than the codec no longer reads as a slow codec; an encoder slower than the link still
+/// does, through the waits. Times are nanoseconds since the frame's start: its submit, or the end of the sender's
+/// work on the frame before it when that came later (vstack#97: neither the wait for that frame's
+/// paced sends nor its own encode belongs to this one, so overlapping frames are never counted
+/// twice). A sender that POLLS the encoder (vstack#27: the paced path sends and sleeps between its
+/// looks) marks each look that found no packet ([`Self::empty_poll`]); the packet came out between
+/// that look and the read, so it is counted as out halfway between them: neither the sends and
+/// sleeps after the look nor a look gap's worth of encoder time bias the codec time (the auto
+/// bpp's climb reads it).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CodecClock {
     first_ns: Option<u64>,
