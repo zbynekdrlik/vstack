@@ -5,13 +5,13 @@
 # vstack#72 (owner 14.12.2026): `vcapture` (owner 18.12.2026: named vcapture, was camera-box's
 # `cambox`) is the camera capture program and its measuring tools, imported with camera-box's
 # history; a release ships its binaries.
-members = ["av/burn", "av/capture", "av/marker", "av/ndi", "jxs/sys", "jxs/link", "jxs/recv-ffi", "jxs/send-ffi", "rig/core", "rig/service", "display/vdisplay", "display/vdisplay-config", "vcapture"]
+members = ["av/burn", "av/capture", "av/marker", "av/ndi", "av/tap", "jxs/sys", "jxs/link", "jxs/recv-ffi", "jxs/send-ffi", "rig/core", "rig/service", "display/vdisplay", "display/vdisplay-config", "vcapture"]
 resolver = "2"
 # The vdisplay page: a WASM build of its own (Trunk), embedded in vdisplay's release binary.
 exclude = ["display/vdisplay-ui"]
 
 [workspace.package]
-version = "1.9.17"
+version = "1.9.18"
 edition = "2021"
 license = "MIT"
 

@@ -864,6 +864,9 @@ pub use av_capture::capture_wedge;
 /// vstack#106: the cameraman HDMI preview's state on video.json.
 pub mod display_status;
 pub mod emit_freeze;
+/// vstack#114: the newest frames for another process on the box (autofocus).
+#[cfg(target_os = "linux")]
+pub mod frame_tap_feed;
 /// vstack#97 item 5: the production NDI send on its own thread.
 pub mod ndi_send_thread;
 

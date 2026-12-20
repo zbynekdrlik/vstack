@@ -57,6 +57,13 @@ fn the_jpeg_xs_crate_is_named_at_both_levels() {
     assert!(camera_box::log_filter::directives(true).contains("camera_box_jxs=debug"));
 }
 
+/// vstack#114: who attached to the frame tap and that it left, logged by the tap's own crate.
+#[test]
+fn the_frame_taps_crate_is_named_at_both_levels() {
+    assert!(camera_box::log_filter::directives(false).contains("frame_tap=info"));
+    assert!(camera_box::log_filter::directives(true).contains("frame_tap=debug"));
+}
+
 #[test]
 fn the_binary_uses_these_directives() {
     let main =

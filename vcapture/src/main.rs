@@ -514,6 +514,18 @@ async fn run_capture_loop(
     }
     let send_stagger_offset = send_stagger.offset;
 
+    // vstack#114 -- the newest frames for another process on this box (autofocus): the luma in
+    // shared memory behind a unix socket. No reader = one atomic load per emitted frame.
+    let mut frame_tap = camera_box::frame_tap_feed::FrameTapFeed::start(
+        frame_tap::DEFAULT_SOCKET,
+        width,
+        height,
+        camera_box::frame_tap_feed::group_id(
+            &std::fs::read_to_string("/etc/group").unwrap_or_default(),
+            camera_box::frame_tap_feed::READER_GROUP,
+        ),
+    );
+
     // Issue 1387 -- the JPEG XS link beside NDI. OFF unless CAMERA_BOX_JXS_TARGET=host:port is
     // set: then the `jxs-feed` + `jxs-send` threads on the off-capture cores encode the SAME
     // emitted frame + genlock timecode (two frames in flight) and send it slice by slice to that
@@ -1237,6 +1249,8 @@ async fn run_capture_loop(
                     }
                 }
 
+                // vstack#114 -- what the gate below finds out about the picture, for the frame tap.
+                let mut content = camera_box::frame_tap_feed::Content::default();
                 if out_interval_ns > 0 {
                     // (#889) dupe-preferring decimation: pacing still decides WHEN a captured
                     // frame must be shed (`genlock_pacing::genlock_emit_gate`, unchanged); the content hash
@@ -1262,7 +1276,9 @@ async fn run_capture_loop(
                     // fraction = each unique frame captured ~4x (15 unique/s in a 60fps stream);
                     // healthy 30fps-into-60fps is ~0.5. Accumulated per 5s report window, drained +
                     // reset there. prev_capture_hash persists across windows on purpose.
-                    if prev_capture_hash == Some(content_hash) {
+                    content.hash = content_hash;
+                    content.repeat = prev_capture_hash == Some(content_hash);
+                    if content.repeat {
                         window_dupe_captures = window_dupe_captures.saturating_add(1);
                     }
                     prev_capture_hash = Some(content_hash);
@@ -1528,6 +1544,10 @@ async fn run_capture_loop(
                     info.stride,
                     u32::from_le_bytes(info.fourcc.repr),
                 );
+                // vstack#114 -- and the frame tap for another process: the emitted frames JPEG XS
+                // does not take, a copy of the luma with a reader attached, else one atomic load.
+                // Its cost lands inside the stagger offset below too.
+                frame_tap.offer(data, &info, capture_timecode_100ns, send_fps, content);
                 // #1242 — the per-camera NDI send stagger, ONCE per emitted iteration: after the
                 // genlock timecode above is fixed (it never moves) and before the first send (the
                 // starvation repeats and the current frame leave back-to-back behind one delay).
@@ -1867,6 +1887,12 @@ async fn run_capture_loop(
                                 at_unix_ms: camera_box::cambox_video_stats::now_unix_ms(),
                             },
                         );
+                        // vstack#114 -- the frame tap's window: its copies and their time.
+                        let tap_window = frame_tap.take_window();
+                        video_counters.note_frame_tap(&tap_window);
+                        if let Some(line) = camera_box::frame_tap_feed::window_line(&tap_window) {
+                            tracing::info!("{line}");
+                        }
                         // #707 B1 — print the per-second emit/capture ring alongside the 5s
                         // average so a sub-5s emit pause (the #707 freeze) is visible in the log
                         // even when it averaged out of the fps line above. Buckets are oldest-first,
