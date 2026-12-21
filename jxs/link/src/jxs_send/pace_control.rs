@@ -938,6 +938,12 @@ mod tests {
             last_timecode_100ns: TC + 666_666,
             ..report(1000)
         });
+        // a later report of the same window, 2 s on, holds none of these waits: the window keeps
+        // the longest over its reports
+        p.on_report_t(&ReceiverReport {
+            last_timecode_100ns: TC + 666_666 + 20_000_001,
+            ..report(1000)
+        });
         p.set_congestion_pct(50);
         p.fill(&mut w);
         assert_eq!((w.own_backlog_ms_max, w.own_backlogged), (Some(33.3334), 0));
