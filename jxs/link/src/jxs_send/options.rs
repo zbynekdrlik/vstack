@@ -275,7 +275,7 @@ pub struct SenderOptions {
     pub datagram: crate::jxs_link::DatagramSize,
     /// vstack#117: the pictures the link holds (`FRAMES_IN_FLIGHT` unless a receiver's reserve
     /// allows more, [`Self::with_resend`]).
-    pub frames_in_flight: usize,
+    pub(crate) frames_in_flight: usize,
     /// Test only: how much longer than the library's own time closing an encoder session takes
     /// on any thread, and opening one for a step (vstack#97: an open took 50-120 ms on a loaded camera).
     #[cfg(test)]
@@ -298,6 +298,11 @@ impl SenderOptions {
             #[cfg(test)]
             session_stall: std::time::Duration::ZERO,
         }
+    }
+
+    /// vstack#117: the pictures the link holds (set only through [`Self::with_resend`]).
+    pub fn frames_in_flight(&self) -> usize {
+        self.frames_in_flight
     }
 
     /// vstack#58: the permission to try jumbo (see the field).
@@ -391,8 +396,8 @@ mod tests {
     fn the_pool_is_as_deep_as_the_receivers_reserve_allows() {
         use super::super::{FRAMES_IN_FLIGHT, MAX_FRAMES_IN_FLIGHT};
         let o = SenderOptions::new(BppMode::Fixed(8), None);
-        assert_eq!(o.frames_in_flight, FRAMES_IN_FLIGHT, "no reserve");
-        let pool = |hold_ms| o.with_resend(hold_ms, 0).frames_in_flight;
+        assert_eq!(o.frames_in_flight(), FRAMES_IN_FLIGHT, "no reserve");
+        let pool = |hold_ms| o.with_resend(hold_ms, 0).frames_in_flight();
         assert_eq!(pool(0), FRAMES_IN_FLIGHT, "resends off");
         assert_eq!(
             pool(27),

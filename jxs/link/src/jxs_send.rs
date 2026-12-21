@@ -7,7 +7,8 @@
 //!
 //! When set, the capture thread hands each emitted frame over through [`JxsHandoff::offer`] right
 //! after its genlock timecode is fixed and BEFORE the NDI send: it converts the YUYV frame
-//! straight into one of [`FRAMES_IN_FLIGHT`] reusable planar pictures (AVX2, no separate copy) and
+//! straight into one of the link's reusable planar pictures ([`FRAMES_IN_FLIGHT`], more on a link
+//! whose receiver holds a reserve, vstack#117; AVX2, no separate copy) and
 //! queues it, never waiting. With every picture in use the frame is dropped and counted
 //! (`dropped_busy`). The timecode is the SAME value the NDI frame carries.
 //!

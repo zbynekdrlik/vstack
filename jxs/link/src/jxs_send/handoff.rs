@@ -62,6 +62,11 @@ pub struct JxsHandoff {
     pub(super) taken_window: std::sync::atomic::AtomicU64,
 }
 
+// vstack#117: a session takes at most `MAX_IN_FLIGHT` pictures; a deeper pool would hit its
+// "too many pictures in flight", which the feeder reads as a closed session and reopens on
+// `jxs-feed` (the 50-120 ms open vstack#97 moved off it)
+const _: () = assert!(super::MAX_FRAMES_IN_FLIGHT <= svt_jpegxs_sys::MAX_IN_FLIGHT);
+
 /// A picture for this link: its bitstream holds the most any bpp the link may step to needs, so
 /// a step never allocates while frames wait (vstack#97).
 pub(super) fn new_picture(width: u32, height: u32, chroma: ChromaFormat) -> Picture {

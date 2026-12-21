@@ -822,6 +822,14 @@ mod tests {
         c.resend_cap = 200;
         let l = unsafe { link_config(&c) }.unwrap();
         assert_eq!((l.opts.resend_frames, l.opts.resend_cap), (5, 200));
+        assert_eq!(l.opts.frames_in_flight(), 3, "a hold under one frame");
+        c.resend_hold_ms = 800;
+        let l = unsafe { link_config(&c) }.unwrap();
+        assert_eq!(
+            l.opts.frames_in_flight(),
+            8,
+            "vstack#117: the program link's reserve"
+        );
         c.resend_hold_ms = 1000;
         assert!(unsafe { link_config(&c) }.is_ok());
         c.resend_hold_ms = 1001;
