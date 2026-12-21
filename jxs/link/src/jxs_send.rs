@@ -74,12 +74,16 @@ pub const UDP_GRO: libc::c_int = 104;
 /// (vstack#27). The spare absorbs one encode of up to three frame intervals (100 ms at 30 fps):
 /// with two, an 84 ms encode while OBS started dropped frames on strih-snv (vstack#30). In the
 /// steady state an encode (~28 ms) is shorter than a frame interval, so the spare stays unused.
+/// A link whose receiver holds a resend reserve holds more ([`MAX_FRAMES_IN_FLIGHT`], vstack#117).
 pub const FRAMES_IN_FLIGHT: usize = 3;
 /// vstack#117: the most pictures a link holds. A link whose receiver holds a resend reserve gets as
 /// many pictures as whole frame intervals fit in that reserve, at least [`FRAMES_IN_FLIGHT`] and at
 /// most this: 8 absorb a host stall of ~266 ms at 30 fps, twice the ~100-140 ms OBS stalls on
 /// strih-snv (21.12.2026).
 pub const MAX_FRAMES_IN_FLIGHT: usize = 8;
+// the feeder's job queue (`FRAMES_IN_FLIGHT * 4`) takes the deepest pool's frames and a session
+// change: a full queue only makes the feeder wait, but it must never wait in the steady state
+const _: () = assert!(FRAMES_IN_FLIGHT * 4 >= MAX_FRAMES_IN_FLIGHT + 2);
 /// The environment variable that names the encoder's cores explicitly (a cpulist, `0-1`); it must
 /// lie inside the off-capture cores (issue 1198 split), else it is ignored with a WARN.
 pub const CORES_ENV: &str = "CAMERA_BOX_JXS_CORES";
@@ -137,11 +141,25 @@ fn monotonic_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// The pictures a link holds (vstack#117): [`FRAMES_IN_FLIGHT`] unless the link was made with
+/// more.
+#[derive(Debug)]
+#[cfg_attr(not(feature = "jxs"), allow(dead_code))]
+struct Pool(usize);
+
+impl Default for Pool {
+    fn default() -> Self {
+        Self(FRAMES_IN_FLIGHT)
+    }
+}
+
 /// Counters the capture thread and the two sender threads share (read and reset by the status
 /// line).
 #[derive(Debug, Default)]
 #[cfg_attr(not(feature = "jxs"), allow(dead_code))]
 struct Stats {
+    /// The link's pictures (the status window's `in_flight` cap).
+    pool: Pool,
     dropped_busy: AtomicU64,
     not_yuyv: AtomicBool,
     convert_errors: AtomicU64,
@@ -201,7 +219,7 @@ impl Stats {
         w.convert_ms_max = self.convert_ns_max.swap(0, Ordering::Relaxed) as f64 / 1e6;
         let now = self.in_flight.load(Ordering::Relaxed);
         w.in_flight_max = self.in_flight_max.swap(now, Ordering::Relaxed) as u64;
-        w.in_flight_cap = FRAMES_IN_FLIGHT as u64;
+        w.in_flight_cap = self.pool.0 as u64;
         if let Ok(mut a) = self.handoff_age.lock() {
             let [stamp, capture] = std::mem::take(&mut *a);
             w.handoff_age = stamp;
@@ -617,7 +635,7 @@ fn start_with_socket(
         socket.send_buffer(),
         bpp_mode_text(opts.bpp),
         jxs_link::JXS_FPS,
-        FRAMES_IN_FLIGHT,
+        opts.frames_in_flight,
         slice_threads_for(&cores),
         opts.fifo
             .map(|p| format!(

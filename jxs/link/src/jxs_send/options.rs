@@ -321,6 +321,13 @@ impl SenderOptions {
     /// vstack#38: resends for a receiver that holds `hold_ms` (0 = off), at most `cap` datagrams
     /// per frame (0 = 64). The sender keeps the frames that reserve needs: the receiver's held
     /// frames plus one.
+    ///
+    /// vstack#117: that receiver pins its pictures `hold_ms` later, so a frame that leaves up to
+    /// the reserve late still makes its pin. The link then holds as many pictures as whole frame
+    /// intervals fit in the reserve (at least `FRAMES_IN_FLIGHT`, at most
+    /// `MAX_FRAMES_IN_FLIGHT`), and a host stall costs latency instead of a frame. A camera's
+    /// 27 ms hold is under one interval: it keeps 3, because there a frame held back misses the
+    /// pin anyway.
     pub fn with_resend(self, hold_ms: u32, cap: u32) -> Self {
         let resend_frames = if hold_ms == 0 {
             0
@@ -328,9 +335,12 @@ impl SenderOptions {
             crate::jxs_link::HoldConfig::new(hold_ms, crate::jxs_link::JXS_FPS as u32).slots as u32
                 + 1
         };
+        let reserve_frames = (hold_ms as u64 * crate::jxs_link::JXS_FPS / 1000) as usize;
         Self {
             resend_frames,
             resend_cap: cap,
+            frames_in_flight: reserve_frames
+                .clamp(super::FRAMES_IN_FLIGHT, super::MAX_FRAMES_IN_FLIGHT),
             ..self
         }
     }

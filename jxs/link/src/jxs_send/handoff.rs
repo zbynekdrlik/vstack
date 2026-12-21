@@ -182,34 +182,38 @@ impl JxsHandoff {
 
     /// Test only: take pictures out of the pool until `free` remain, and hand them to the caller
     /// to keep alive. The tests of what happens when every picture is busy run on a pool of two,
-    /// whatever [`FRAMES_IN_FLIGHT`] is.
+    /// whatever the link's pool is.
     #[cfg(test)]
     pub(super) fn hold_spare(&self, free: usize) -> Vec<Picture> {
-        (free..FRAMES_IN_FLIGHT)
+        (free..self.stats.pool.0)
             .map(|_| self.free_rx.try_recv().expect("a free picture"))
             .collect()
     }
 
-    /// vstack#117: a hand-off with a pool of `frames` pictures (stub: the default pool).
+    /// A hand-off with the default pool of [`FRAMES_IN_FLIGHT`] pictures and no threads yet.
     #[cfg(test)]
-    pub(super) fn unstarted_with(_frames: usize) -> (Self, Receiver<Ready>) {
-        Self::unstarted()
+    pub(super) fn unstarted() -> (Self, Receiver<Ready>) {
+        Self::unstarted_with(FRAMES_IN_FLIGHT)
     }
 
-    /// A hand-off with its pool of pictures and no threads yet: offers fill the pictures
-    /// into the returned ready queue, nobody drains it until [`Self::start_threads`].
-    pub(super) fn unstarted() -> (Self, Receiver<Ready>) {
-        let (free_tx, free_rx) = mpsc::sync_channel(FRAMES_IN_FLIGHT);
-        for _ in 0..FRAMES_IN_FLIGHT {
+    /// A hand-off with its pool of `frames` pictures and no threads yet: offers fill the
+    /// pictures into the returned ready queue, nobody drains it until [`Self::start_threads`].
+    /// The ready queue holds the whole pool, so a taken picture always finds room there.
+    pub(super) fn unstarted_with(frames: usize) -> (Self, Receiver<Ready>) {
+        let (free_tx, free_rx) = mpsc::sync_channel(frames);
+        for _ in 0..frames {
             free_tx.try_send(Picture::new(0, 0)).expect("room");
         }
-        let (ready_tx, ready_rx) = mpsc::sync_channel(FRAMES_IN_FLIGHT);
+        let (ready_tx, ready_rx) = mpsc::sync_channel(frames);
         (
             Self {
                 free_rx,
                 free_tx,
                 ready_tx: Some(ready_tx),
-                stats: Arc::new(Stats::default()),
+                stats: Arc::new(Stats {
+                    pool: super::Pool(frames),
+                    ..Stats::default()
+                }),
                 workers: Vec::new(),
                 published: Arc::new(Mutex::new((0, SendWindow::default()))),
                 taken_window: std::sync::atomic::AtomicU64::new(0),
@@ -322,7 +326,7 @@ pub(super) fn spawn(
     cores: Vec<usize>,
     opts: SenderOptions,
 ) -> Option<JxsHandoff> {
-    let (mut h, ready_rx) = JxsHandoff::unstarted();
+    let (mut h, ready_rx) = JxsHandoff::unstarted_with(opts.frames_in_flight);
     // a failed start drops `h`: the closed ready queue ends a feeder already started
     h.start_threads(ready_rx, socket, camera_id, cores, opts)
         .then_some(h)

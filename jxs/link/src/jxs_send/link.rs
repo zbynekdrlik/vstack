@@ -3,7 +3,7 @@
 //! are given, the same sender threads run.
 
 #[cfg(feature = "jxs")]
-use super::{bpp_mode_text, handoff, slice_threads_for, JxsSocket, FRAMES_IN_FLIGHT};
+use super::{bpp_mode_text, handoff, slice_threads_for, JxsSocket};
 use super::{jxs_link, JxsHandoff, JxsSender, SenderOptions};
 
 /// A link started by a caller that is not the cambox capture loop (issue 1387 slice 3: the strih
@@ -67,7 +67,7 @@ fn start_link_worker(target: String, cfg: LinkConfig) -> Result<JxsHandoff, Stri
         socket.send_buffer(),
         bpp_mode_text(cfg.opts.bpp),
         jxs_link::JXS_FPS,
-        FRAMES_IN_FLIGHT,
+        cfg.opts.frames_in_flight,
         slice_threads_for(&cores),
         super::pace_text(cfg.opts.pace_mbps),
         super::resend_text(&cfg.opts),
