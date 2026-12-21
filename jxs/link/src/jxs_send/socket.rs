@@ -349,6 +349,7 @@ impl JxsSocket {
         for r in self.size.send_ranges(datagrams.len(), segments) {
             if let Some(p) = pace.as_deref_mut() {
                 let now = monotonic_ns();
+                out.note_departed(p.departed_bytes());
                 let at = p.depart(now, self.size.wire_bytes(r.len()));
                 out.paced_ns += at.saturating_sub(now);
                 sleep_until_monotonic_ns(at);
@@ -414,6 +415,7 @@ impl JxsSocket {
             if pace.due_ns().is_some_and(|due| due > now_ns) {
                 break;
             }
+            out.note_departed(pace.departed_bytes());
             pace.depart(now_ns, self.size.wire_bytes(r.len()));
             out.add(self.send_slice_paced(&queue.bytes[r], None));
             queue.sends.pop_front();
@@ -446,6 +448,7 @@ impl JxsSocket {
                 break;
             };
             let now = monotonic_ns();
+            out.note_departed(pace.departed_bytes());
             let at = pace.depart(now, self.size.wire_bytes(r.len()));
             out.paced_ns += at.saturating_sub(now);
             sleep_until_monotonic_ns(at);
@@ -536,6 +539,10 @@ pub struct SliceSent {
     /// Nanoseconds the schedule held the sends back (0 at line rate): the auto bpp leaves this
     /// out of its encode time, the wire time is not a cost of the codec.
     pub paced_ns: u64,
+    /// The pace's departed wire bytes (`PaceSchedule::departed_bytes`) before the first and the
+    /// last paced send (vstack#121; `None` = none paced).
+    pub first_departed: Option<u64>,
+    pub last_departed: Option<u64>,
 }
 
 impl SliceSent {
@@ -544,6 +551,23 @@ impl SliceSent {
         self.errors += later.errors;
         self.paced_ns += later.paced_ns;
         self.first = self.first.or(later.first);
+        self.first_departed = self.first_departed.or(later.first_departed);
+        self.last_departed = later.last_departed.or(self.last_departed);
+    }
+
+    /// The wire bytes that left on the pace from the first paced send up to the last one (vstack
+    /// #121): the bytes the span between them carries, resends on the same pace included.
+    pub fn paced_span_bytes(&self) -> u64 {
+        match (self.first_departed, self.last_departed) {
+            (Some(first), Some(last)) => last.saturating_sub(first),
+            _ => 0,
+        }
+    }
+
+    /// A paced send leaves now, after `departed` bytes on its pace.
+    fn note_departed(&mut self, departed: u64) {
+        self.first_departed.get_or_insert(departed);
+        self.last_departed = Some(departed);
     }
 }
 

@@ -18,16 +18,17 @@
 //! module doc). Only the wait the pace can drain counts: a delay before the sender (OBS's render,
 //! the hand-off, the encode) moves no queue here.
 //!
-//! **The cut never goes below what this sender sustains** (vstack#121): each frame's send span
-//! minus its bytes' time at the pace in force is the packet thread's own lateness (~3 ms on
-//! strih-snv), and the floor of a cut ([`pace_auto::sender_need_mbps`]) counts its MEAN over the
-//! last second: keeping up depends on the mean time a frame takes, and a p50 hid a right-skewed
-//! lateness (review round 3: 1.5 ms on four frames and 17 ms on the fifth read 1.5 ms, and the
-//! sawtooth came back). At the plain frame's need (1.1x) such a sender filled its whole interval: a
-//! backlog never drained, and on a download the backlog lifted the cut, drained, and the cut came
-//! back, a sawtooth. The floor takes the mean at a report and only once it moved more than
-//! [`LATENESS_STEP_US`]: a cut held at its floor keeps its pace through the packet thread's jitter
-//! (~26 Mb/s a ms at 8 bpp).
+//! **The cut never goes below what this sender sustains** (vstack#121): each paced frame's send
+//! span minus the time of the bytes that left on the pace within it (its own and any resend's,
+//! counted by the schedule, so neither the frame's real size nor a resend skews it) is the packet
+//! thread's own lateness (~3 ms on strih-snv). The floor of a cut
+//! ([`pace_auto::sender_need_mbps`]) counts its MEAN over the last second: keeping up depends on
+//! the mean time a frame takes, and a p50 hid a right-skewed lateness (review round 3: 1.5 ms on
+//! four frames and 17 ms on the fifth read 1.5 ms, and the sawtooth came back). At the plain
+//! frame's need (1.1x) such a sender filled its whole interval: a backlog never drained, and on a
+//! download the backlog lifted the cut, drained, and the cut came back, a sawtooth. The floor takes
+//! the mean at a report and only once it moved more than [`LATENESS_STEP_US`]: a cut held at its
+//! floor keeps its pace through the packet thread's jitter (~26 Mb/s a ms at 8 bpp).
 
 use crate::jxs_congestion::{
     Congestion, CongestionStep, PathDelay, PathReport, PathState, StretchMode,
@@ -85,7 +86,8 @@ pub struct PaceControl {
     /// The delay-based congestion control and what it is fed.
     congestion: Congestion,
     send_spans_us: std::collections::VecDeque<u32>,
-    /// Per frame sent at a pace: its send span minus its bytes' time at that pace (us, vstack#121).
+    /// Per frame sent at a pace: its send span minus the time of the bytes that left on the pace
+    /// within it (us, vstack#121).
     lateness_us: std::collections::VecDeque<i64>,
     /// Per frame: its timecode and its wait in the sender's own queue (100 ns, vstack#121).
     queue_waits: std::collections::VecDeque<(u64, i64)>,
@@ -290,7 +292,7 @@ impl PaceControl {
     }
 
     /// The packet thread's own lateness (us): the MEAN over the recent paced frames of their send
-    /// span beyond their bytes' time at the pace, never below 0 (none known = 0).
+    /// span beyond the paced bytes' time, never below 0 (none known = 0).
     fn lateness_mean_us(&self) -> u32 {
         let n = self.lateness_us.len() as i64;
         if n == 0 {
@@ -348,9 +350,11 @@ impl PaceControl {
             .push_back((timecode_100ns, delay, self.epoch));
     }
 
-    /// One whole frame's send span (first send -> last send, ms), sent at the decision in force:
-    /// at a pace, its span beyond the bytes' time is the packet thread's lateness (vstack#121).
-    pub fn on_wire(&mut self, wire_ms: f64) {
+    /// One whole frame's send span (first send -> last send, ms), sent at the decision in force,
+    /// and the wire bytes that left on its pace within that span (`SliceSent::paced_span_bytes`):
+    /// at a pace, the span beyond their time is the packet thread's lateness (vstack#121). A frame
+    /// smaller than [`Self::frame_wire_bytes`] or a resend between its sends counts as what left.
+    pub fn on_wire(&mut self, wire_ms: f64, paced_wire_bytes: u64) {
         if self.send_spans_us.len() == SEND_SPANS {
             self.send_spans_us.pop_front();
         }
@@ -359,7 +363,8 @@ impl PaceControl {
         let Some(mbps) = self.current.map(|d| d.mbps).filter(|m| *m > 0) else {
             return;
         };
-        let bytes_us = (self.frame_wire_bytes() * 8 / mbps as u64).min(i64::MAX as u64) as i64;
+        let bytes_us =
+            (paced_wire_bytes.saturating_mul(8) / mbps as u64).min(i64::MAX as u64) as i64;
         if self.lateness_us.len() == SEND_SPANS {
             self.lateness_us.pop_front();
         }
@@ -588,7 +593,7 @@ mod tests {
         p.set_own_link(Some(10_000));
         p.on_frames(1920, 1080, 8);
         for _ in 0..30 {
-            p.on_wire(19.7);
+            p.on_wire(19.7, pace_auto::frame_wire_bytes(1920, 1080, 8));
         }
         const TC: u64 = 17_617_300_000_000_000;
         // this sender's own delay: 2 ms after each timecode; the receiver's clock 1 s ahead
@@ -684,7 +689,7 @@ mod tests {
             let last = (seq as i64) * 30 + 29;
             while j <= last {
                 p.on_first_send(tc(j), tc(j) as i64 + phase(j), 0);
-                p.on_wire(13.8);
+                p.on_wire(13.8, pace_auto::frame_wire_bytes(1920, 1080, 8));
                 j += 1;
             }
             // the receiver's set: frames last-30 ..= last-1 (it heard `last` but finalizes it next
@@ -732,7 +737,7 @@ mod tests {
         p.set_own_link(Some(10_000));
         p.on_frames(1920, 1080, 8);
         for _ in 0..30 {
-            p.on_wire(19.7);
+            p.on_wire(19.7, pace_auto::frame_wire_bytes(1920, 1080, 8));
         }
         const TC: u64 = 17_617_300_000_000_000;
         const FRAME: i64 = 333_333;
@@ -794,7 +799,7 @@ mod tests {
         p.set_own_link(Some(10_000));
         p.on_frames(1920, 1080, 8);
         for _ in 0..30 {
-            p.on_wire(26.7);
+            p.on_wire(26.7, pace_auto::frame_wire_bytes(1920, 1080, 8));
         }
         let mut k = 0u64;
         // a frame taken after waiting `wait` (100 ns) in the sender's queue, sent 4 ms after its
@@ -926,14 +931,14 @@ mod tests {
         let mut p = PaceControl::new(0, None);
         p.set_own_link(Some(10_000));
         p.on_frames(1920, 1080, 8);
-        p.on_wire(40.0);
+        p.on_wire(40.0, pace_auto::frame_wire_bytes(1920, 1080, 8));
         assert!(p.lateness_us.is_empty(), "no decision in force yet");
         p.on_report_t(&report(1000));
         assert_eq!(p.changed().map(|d| d.mbps), Some(721));
         let bytes = pace_auto::frame_wire_bytes(1920, 1080, 8);
         let bytes_us = (bytes * 8 / 721) as f64;
         for extra_us in [1_000.0, 7_000.0, 1_000.0] {
-            p.on_wire((bytes_us + extra_us) / 1000.0);
+            p.on_wire((bytes_us + extra_us) / 1000.0, bytes);
         }
         // the floor of a cut takes it at the next report: 704 Mb/s at 3 ms (`sender_need_mbps`)
         p.set_congestion_pct(50);
@@ -956,7 +961,7 @@ mod tests {
             c.on_report_t(&report(1000));
             c.changed();
             for e in extra_us {
-                c.on_wire((bytes_us + e) / 1000.0);
+                c.on_wire((bytes_us + e) / 1000.0, bytes);
             }
             c.on_report_t(&report(1000));
             c.set_congestion_pct(50);
@@ -973,10 +978,47 @@ mod tests {
         line.on_frames(1920, 1080, 8);
         line.on_report_t(&report(10_000));
         assert_eq!(line.changed().map(|d| d.mbps), Some(0));
-        line.on_wire(40.0);
+        line.on_wire(40.0, pace_auto::frame_wire_bytes(1920, 1080, 8));
         assert!(
             line.lateness_us.is_empty(),
             "line rate has no pace to be late on"
+        );
+    }
+
+    /// vstack#121 review round 3: the lateness reads against the wire bytes that left on the pace
+    /// within the frame's span: a frame smaller than the pace's estimate is no less late, and a
+    /// resend that left between its sends is no lateness.
+    #[test]
+    fn the_lateness_counts_the_bytes_that_left_on_the_pace() {
+        let estimate = pace_auto::frame_wire_bytes(1920, 1080, 8);
+        let cut_after = |bytes: u64, extra_us: f64| {
+            let mut c = PaceControl::new(0, None);
+            c.set_own_link(Some(10_000));
+            c.on_frames(1920, 1080, 8);
+            c.on_report_t(&report(1000));
+            c.changed();
+            let span_us = (bytes * 8 / 721) as f64 + extra_us;
+            for _ in 0..SEND_SPANS {
+                c.on_wire(span_us / 1000.0, bytes);
+            }
+            c.on_report_t(&report(1000));
+            c.set_congestion_pct(50);
+            c.decision().mbps
+        };
+        assert_eq!(
+            cut_after(estimate * 95 / 100, 4_500.0),
+            721,
+            "a frame 5 % small, 4.5 ms late: no cut"
+        );
+        assert_eq!(
+            cut_after(estimate + estimate / 20, 3_000.0),
+            704,
+            "a resend of 5 % between its sends: 3 ms late, not 4.3"
+        );
+        assert_eq!(
+            cut_after(0, 40_000.0),
+            721,
+            "nothing paced in a 40 ms span: the floor is over the frame spread"
         );
     }
 
@@ -994,7 +1036,10 @@ mod tests {
             let mbps = p.current.map_or(0, |d| d.mbps) as u64;
             let bytes_us = (pace_auto::frame_wire_bytes(1920, 1080, 8) * 8 / mbps) as f64;
             for _ in 0..SEND_SPANS {
-                p.on_wire((bytes_us + us) / 1000.0);
+                p.on_wire(
+                    (bytes_us + us) / 1000.0,
+                    pace_auto::frame_wire_bytes(1920, 1080, 8),
+                );
             }
             p.on_report_t(&report(1000));
             p.set_congestion_pct(50);
@@ -1132,7 +1177,7 @@ mod tests {
                 pace = d;
             }
             let wire = bytes * 8.0 / pace.mbps as f64 + SIM_LATENESS_US;
-            p.on_wire(wire / 1000.0);
+            p.on_wire(wire / 1000.0, bytes as u64);
             p.on_first_send(tc, TC as i64 + (start * 10.0) as i64, 0);
             frames.push(SimFrame {
                 tc,

@@ -881,7 +881,7 @@ fn send(
                     if let (Some(a), Some(b)) = (first_sent, last_sent) {
                         let wire_ms = b.saturating_duration_since(a).as_secs_f64() * 1000.0;
                         window.note_wire(wire_ms);
-                        bpp.pace.on_wire(wire_ms);
+                        bpp.pace.on_wire(wire_ms, frame.paced_span_bytes());
                     }
                     if let Some((w, steps)) = first_wall {
                         bpp.pace.on_first_send(timecode.max(0) as u64, w, steps);

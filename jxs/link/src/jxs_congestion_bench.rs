@@ -328,7 +328,11 @@ fn run(sc: Scenario) -> Outcome {
             }
         }
         let first_send = first_send.unwrap_or(last_send);
-        pace.on_wire((last_send - first_send) / 1000.0);
+        // the bytes that left on the pace up to the last send (the span carries them)
+        pace.on_wire(
+            (last_send - first_send) / 1000.0,
+            (groups.saturating_sub(1) * GROUP) as u64 * DGRAM_WIRE as u64,
+        );
         // the sender's wall minus its own steps: the step is in the timecode only, and the
         // sender's `WallSteps` reads it
         pace.on_first_send(
