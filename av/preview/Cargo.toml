@@ -1,0 +1,14 @@
+[package]
+name = "preview-layout"
+version.workspace = true
+edition.workspace = true
+description = "Layout 3 of vcapture's cameraman preview (vstack#119): the camera with autofocus's faces over four strih tiles. Geometry, drawing, the framebuffer rectangle write and the faces' HTTP read, tested without a device"
+license.workspace = true
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3.9"

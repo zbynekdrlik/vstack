@@ -1590,6 +1590,25 @@ impl NdiReceiver {
         })
     }
 
+    /// [`Self::capture_held`] for video only (vstack#119): no audio pointer, so the SDK drops the
+    /// source's audio instead of handing it over. For a consumer that only draws pictures.
+    pub fn capture_held_video(&mut self, timeout_ms: u32) -> Result<Option<HeldVideo>> {
+        let mut video_frame: NDIlib_video_frame_v2_recv_t = unsafe { std::mem::zeroed() };
+        let frame_type = unsafe {
+            (self.recv.lib.recv_capture_v3)(
+                self.recv.ptr,
+                &mut video_frame,
+                ptr::null_mut(), // no audio
+                ptr::null_mut(), // no metadata
+                timeout_ms,
+            )
+        };
+        Ok(match frame_type {
+            NDILIB_FRAME_TYPE_VIDEO => HeldVideo::hold(&self.recv, video_frame),
+            _ => None,
+        })
+    }
+
     /// Count an unreadable audio frame and WARN for the first five, then every hundredth: a source
     /// that keeps sending them would otherwise log ~47 lines a second.
     fn note_audio_dropped(&mut self, frame: &NDIlib_audio_frame_v3_t) {

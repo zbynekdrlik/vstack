@@ -32,6 +32,8 @@ pub enum DisplayPhase {
     Receiving,
     /// Showing the local camera (the power button's double press, issue 1501).
     Local,
+    /// Showing layout 3: the local camera over four strih tiles (vstack#119).
+    CameraInfo,
 }
 
 impl DisplayPhase {
@@ -42,6 +44,7 @@ impl DisplayPhase {
             DisplayPhase::Searching => "searching",
             DisplayPhase::Receiving => "receiving",
             DisplayPhase::Local => "local",
+            DisplayPhase::CameraInfo => "camera_info",
         }
     }
 }
@@ -68,6 +71,8 @@ struct Inner {
 #[derive(Debug, Default)]
 pub struct DisplayStatus {
     inner: Mutex<Inner>,
+    /// vstack#119: the double press's switch, read for `mode` (None: no switch, no mode).
+    switch: Option<std::sync::Arc<crate::preview_tap::PreviewSwitch>>,
     frames_presented: AtomicU64,
     write_errors: AtomicU64,
 }
@@ -77,6 +82,9 @@ pub struct DisplayStatus {
 pub struct DisplaySnapshot {
     /// None: the display thread never started.
     pub phase: Option<DisplayPhase>,
+    /// vstack#119: the picture the double press chose (`interkom`, `camera`, `camera_info`), read
+    /// from the switch itself, so a press shows at once; shown or not, as `phase` tells.
+    pub mode: Option<&'static str>,
     pub framebuffer: Option<Framebuffer>,
     /// The connected DRM connectors (`card1-HDMI-A-1`); None: the sysfs layout is unknown.
     pub connectors: Option<Vec<String>>,
@@ -90,6 +98,14 @@ pub struct DisplaySnapshot {
 }
 
 impl DisplayStatus {
+    /// A status whose `mode` follows the double press's `switch` (vstack#119).
+    pub fn following(switch: std::sync::Arc<crate::preview_tap::PreviewSwitch>) -> Self {
+        Self {
+            switch: Some(switch),
+            ..Self::default()
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         // a poisoned lock still holds a valid state: the panic was elsewhere
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
@@ -100,7 +116,7 @@ impl DisplayStatus {
         i.phase = Some(phase);
         match phase {
             DisplayPhase::Receiving => {}
-            DisplayPhase::Local => i.source = Some("local".into()),
+            DisplayPhase::Local | DisplayPhase::CameraInfo => i.source = Some("local".into()),
             _ => i.source = None,
         }
     }
@@ -140,6 +156,7 @@ impl DisplayStatus {
         let i = self.lock();
         DisplaySnapshot {
             phase: i.phase,
+            mode: self.switch.as_ref().map(|s| s.source().mode()),
             framebuffer: i.framebuffer.clone(),
             connectors: i.connectors.clone(),
             source: i.source.clone(),
@@ -179,6 +196,7 @@ impl DisplaySnapshot {
     pub fn to_json(&self) -> Value {
         json!({
             "state": self.phase.map_or("off", DisplayPhase::as_str),
+            "mode": self.mode,
             "connected": self.connected(),
             "connectors": self.connectors,
             "framebuffer": self.framebuffer.as_ref().map(|f| json!({

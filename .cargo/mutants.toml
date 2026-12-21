@@ -31,6 +31,23 @@ exclude_re = [
   # vstack#101, equivalent the same way: SA_SIGINFO | SA_RESETHAND share no bit; the fork tests
   # pin both (the handler runs, and the signal still kills).
   '^vcapture/src/abort_trace\.rs:[0-9]+:[0-9]+: replace \| with \^ in install$',
+  # vstack#119, device-bound plumbing (not equivalent: CI has no framebuffer, monitor, NDI
+  # source or autofocus). These loops open receivers, start threads, sleep and write the device.
+  # The decisions they take are pure and tested where they live:
+  # - preview-layout (pixel by pixel): layout, draw_scaled, draw_tiles, draw_faces, draw_panels,
+  #   Mailbox, write_block_at, write_rect_at, fetch_faces, fetch_panels, PanelPoll, feed_change,
+  #   tile_due, screen_write, write_error_due, and Screen: what each turn of layout 3 writes, the
+  #   tile row's check and a new showing's reset;
+  # - preview_tap: PreviewSource::next / mode / shows_camera;
+  # - here: tile_feed_config and note_layout_turn (not excluded): one count per turn.
+  # Still untested in render_camera_info: the order of the feed start against the stale tile
+  # row's drop, and that every planned write is made. render_local_preview (issue 1501, the
+  # local camera picture) is in this set since vstack#119 changed its log line; it reads the tap
+  # and writes fb0 whole, as before. run_display_loop is in this set since
+  # vstack#119 touched it; its own branches (the source routing, the 2 s reconnect wait) are
+  # tested nowhere and were not before.
+  '^vcapture/src/ndi_display\.rs:[0-9]+:[0-9]+: (.* in |replace )(render_camera_info|render_local_preview|run_tile_feed|run_autofocus_poll|connect_preview_receiver|run_display_loop|TileFeed::start|AutofocusFeed::start|<impl Drop for AutofocusFeed>::drop)( |$)',
+  '^vcapture/src/display\.rs:[0-9]+:[0-9]+: replace FramebufferDisplay::(line_length|write_rect|write_block) ',
   # vstack#51 vdisplay, device-bound plumbing (not equivalent: CI has no DRM card, ALSA device or
   # NDI source). Each function's decisions live in pure, tested code (pick_connector, pick_mode,
   # draw, draw_frame, draw_frame_rows, present::Drawer, choose_format, format_attempts, cea_timing, Mapping, Queue, buffer_frames, AudioPath, plan, silent, Shared, config::load, sources_from, card_nodes); what is left

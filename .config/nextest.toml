@@ -26,9 +26,13 @@ test-threads = 2
 # `Test (cambox)` (the default profile); both mutation workflows use this one. Measured with
 # `NEXTEST_PROFILE=mutants cargo nextest run -p vcapture --all-features --all-targets
 # --status-level pass` (17.12.2026); re-measure when a cambox mutant times out again.
+# vstack#119: build_id_1593's git test needs a git checkout, and cargo-mutants builds each mutant
+# in a copy without .git, where it always fails. A mutant no real test catches then counted as
+# caught (seen 21.12.2026: `replace run_power_button_loop with ()`). It still runs in `Test (cambox)`.
 default-filter = '''
 not test(/jxs_resend_bench::/) & not (
-    (binary_id(vcapture) & test(=asrc_bench::tests::per_window_level_mean_kills_tick_sawtooth_rate_chatter_1367))
+    (binary_id(vcapture::build_id_1593) & test(=a_git_checkout_build_names_its_own_commit_1593))
+  | (binary_id(vcapture) & test(=asrc_bench::tests::per_window_level_mean_kills_tick_sawtooth_rate_chatter_1367))
   | (binary_id(vcapture) & test(=asrc_bench::tests::realtime_compensator_holds_buffer_level_with_integral_1335))
   | (binary_id(vcapture) & test(=asrc_stamp_bench::a_stamped_source_does_not_drift_over_eight_hours_1425))
   | (binary_id(vcapture) & test(=asrc_stamp_bench::a_stamped_source_holds_av_at_every_buffering_and_launch_phase_1425))

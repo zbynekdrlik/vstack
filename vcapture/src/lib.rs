@@ -21,7 +21,7 @@ pub mod config;
 pub mod display;
 #[cfg(target_os = "linux")]
 pub mod grab_record;
-// Issue 1501: the power button (its double press flips the cameraman preview). The microphone
+// Issue 1501: the power button (its double press cycles the cameraman preview, vstack#119). The microphone
 // and the VBAN intercom left this crate with camera-box issue 1566 (intercom-cambox.service).
 #[cfg(target_os = "linux")]
 pub mod power_button;
@@ -77,6 +77,10 @@ pub use av_ndi::preview_source;
 // Issue 1501: the power button single/double press classifier and the cameraman preview's
 // source switch + local-camera frame tap. Pure std, Tier-0.
 pub mod button_press;
+/// vstack#119: layout 3 of the cameraman preview (geometry, drawing, autofocus's faces), a crate
+/// of its own so its mutants test in seconds. Only the Linux display uses it.
+#[cfg(target_os = "linux")]
+pub use preview_layout;
 pub mod preview_tap;
 
 // #367 — colour-scale reference layout (pure geometry + colour table). Cross-platform, no

@@ -5,6 +5,7 @@ fn a_display_that_never_started_reads_off() {
     let s = DisplayStatus::default().snapshot(Instant::now());
     let j = s.to_json();
     assert_eq!(j["state"], "off");
+    assert_eq!(j["mode"], Value::Null);
     assert_eq!(j["connected"], false);
     assert_eq!(j["drawing"], false);
     assert_eq!(j["frames_presented"], 0);
@@ -74,6 +75,33 @@ fn an_unplugged_monitor_reads_not_connected_and_no_source() {
     let s = d.snapshot(Instant::now());
     assert!(s.connected());
     assert_eq!(s.to_json()["connectors"], Value::Null);
+}
+
+/// vstack#119: layout 3 shows the local camera too, and video.json names the double press's choice.
+#[test]
+fn layout_3_reads_as_camera_info_with_the_local_source_and_its_mode() {
+    let switch = crate::preview_tap::PreviewSwitch::new();
+    let d = DisplayStatus::following(std::sync::Arc::clone(&switch));
+    // the mode follows the switch at once, before the display thread notes anything
+    assert_eq!(d.snapshot(Instant::now()).mode, Some("interkom"));
+    switch.toggle();
+    assert_eq!(d.snapshot(Instant::now()).mode, Some("camera"));
+    switch.toggle();
+    d.note_phase(DisplayPhase::CameraInfo);
+    let s = d.snapshot(Instant::now());
+    assert_eq!(s.source.as_deref(), Some("local"));
+    assert_eq!(s.mode, Some("camera_info"));
+    let j = s.to_json();
+    assert_eq!(j["state"], "camera_info");
+    assert_eq!(j["mode"], "camera_info");
+    switch.toggle();
+    d.note_phase(DisplayPhase::NoMonitor);
+    let j = d.snapshot(Instant::now()).to_json();
+    assert_eq!(
+        (j["state"].as_str(), j["mode"].as_str()),
+        (Some("no_monitor"), Some("interkom"))
+    );
+    assert_eq!(j["source"], Value::Null);
 }
 
 #[test]

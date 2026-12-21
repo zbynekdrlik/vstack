@@ -84,6 +84,7 @@ lz4_flex = { version = "0.11", optional = true }
 v4l = "0.14"
 # vstack#114: the newest frames for another process on the box (autofocus).
 frame-tap = { path = "../av/tap" }
+preview-layout = { path = "../av/preview" }
 # Low-level system calls (real-time scheduling, memory locking, /dev/fb0 ioctl)
 libc = "0.2"
 # Audio I/O for the probe's QPSK audio marker (the alsa crate; the VBAN intercom that also used it
