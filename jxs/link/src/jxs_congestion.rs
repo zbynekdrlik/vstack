@@ -52,16 +52,6 @@
 //! the same download costs ~66 lossy frames before it adapts (~25 s, clean after). Accepted under
 //! the owner's 19.11.2026 ruling, because the production boxes carry no other traffic.
 //!
-//! - **The sender's own backlog** (vstack#121, strih-snv 21.12.2026): a report whose window holds
-//!   frames the sender sent a frame interval or more behind itself (`PathReport::own_backlog`, its
-//!   host stalled) still reads a DELAY overuse and still asks the auto bpp (owner 21.12.2026,
-//!   camera-box#1637: the lower quality is wanted), but the factor is HELD, not cut. The receiver
-//!   reports over the frames finished in its second, the sender over its newest second by
-//!   timecode; after a stall those sets differ by a frame or two, each carrying up to the stall's
-//!   worth of the sender's own delay, and their means can differ by more than the queue bound on
-//!   a clean path. Cut, the pace fell to the frame's need, where the packet thread's own lateness
-//!   left no slack and the backlog never drained. A lost slice still cuts: a loss is counted, not
-//!   derived from the two means.
 //! - **Clean** = queuing delay under `queue_clear_us`, no stretch, no loss. After
 //!   `clean_before_increase` clean reports in a row the factor climbs back `increase_step` per
 //!   clean report, up to 1. The bpp climbs back through the auto bpp's own clean-seconds rule.
@@ -179,41 +169,6 @@ pub struct PathReport {
     pub stretch_regime: Option<u32>,
     /// How this report's stretch is used ([`StretchMode`]).
     pub stretch_mode: StretchMode,
-    /// vstack#121: the sender fell a frame interval or more behind its own frames within this
-    /// report's window (module doc): a delay overuse holds the factor.
-    pub own_backlog: bool,
-}
-
-/// What one judged report crossed, with its values (the step's log line, vstack#121).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Fired {
-    /// The queuing delay and its bound (us), when over it.
-    pub queue_us: Option<(u32, u32)>,
-    /// The stretch's growth over its quiet base and the bound (us), when over it.
-    pub stretch_us: Option<(i64, i64)>,
-    /// The report's lost slices.
-    pub lost_slices: u32,
-}
-
-impl std::fmt::Display for Fired {
-    /// `queue:4.7>4.0`, `stretch:3.5>3.0` (ms), `loss:3`, comma-separated; `-` = none.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let ms = |us: i64| us as f64 / 1000.0;
-        let mut parts = Vec::new();
-        if let Some((q, b)) = self.queue_us {
-            parts.push(format!("queue:{:.1}>{:.1}", ms(q as i64), ms(b as i64)));
-        }
-        if let Some((g, b)) = self.stretch_us {
-            parts.push(format!("stretch:{:.1}>{:.1}", ms(g), ms(b)));
-        }
-        if self.lost_slices > 0 {
-            parts.push(format!("loss:{}", self.lost_slices));
-        }
-        if parts.is_empty() {
-            return f.write_str("-");
-        }
-        f.write_str(&parts.join(","))
-    }
 }
 
 /// How a report's stretch (arrival span - send span) is used.
@@ -257,10 +212,6 @@ pub struct CongestionStep {
     pub state: PathState,
     /// The judged report changed the factor.
     pub changed: bool,
-    /// Which bounds the report crossed.
-    pub fired: Fired,
-    /// A delay overuse held the factor: the sender's own backlog (vstack#121).
-    pub held: bool,
 }
 
 /// The controller (module doc).
@@ -336,19 +287,17 @@ impl Congestion {
             bpp_down: false,
             state: self.state,
             changed: false,
-            ..CongestionStep::default()
         }
     }
 
     /// Whether `r`'s span stretch grew over its regime's quiet base by more than the bound (module
-    /// doc): its growth and the bound (us) when it did. Records it into the base. No base yet (a
-    /// new or re-learnt level): recorded, not judged.
-    fn judge_stretch(&mut self, r: &PathReport, now_s: f64) -> Option<(i64, i64)> {
+    /// doc); records it into the base. No base yet (a new or re-learnt level): recorded, not judged.
+    fn judge_stretch(&mut self, r: &PathReport, now_s: f64) -> bool {
         let (Some(rx), Some(tx)) = (r.recv_span_us, r.send_span_us) else {
-            return None;
+            return false;
         };
         if r.stretch_mode == StretchMode::Skip {
-            return None;
+            return false;
         }
         let stretch = rx as i64 - tx as i64;
         let steady_now = now_s - self.congested_s;
@@ -368,7 +317,9 @@ impl Congestion {
         }
         let c = self.cfg;
         let bound = (c.stretch_overuse_us as f64).max(c.stretch_overuse_frac * tx as f64);
-        let b = base?;
+        let Some(b) = base else {
+            return false;
+        };
         // the level's quiet envelope: the largest stretch of its last full-pace reports (kept by
         // count, never aged: a congested time never feeds it and a level left during a download
         // still has it afterwards)
@@ -382,7 +333,7 @@ impl Congestion {
                 quiet.pop_front();
             }
         }
-        over.then_some((stretch - b, bound.round() as i64))
+        over
     }
 
     /// Judge `r` at `now_s` (the caller's seconds). A report already judged (the same seq) holds.
@@ -399,26 +350,14 @@ impl Congestion {
             }
         }
         self.last_report_s = Some(now_s);
-        let stretch = self.judge_stretch(r, now_s);
-        let queue = r
-            .queue_delay_us
-            .filter(|q| *q > c.queue_overuse_us)
-            .map(|q| (q, c.queue_overuse_us));
-        let fired = Fired {
-            queue_us: queue,
-            stretch_us: stretch,
-            lost_slices: r.lost_slices,
-        };
-        let delay_over = queue.is_some() || stretch.is_some();
+        let stretch_over = self.judge_stretch(r, now_s);
+        let queue_over = r.queue_delay_us.is_some_and(|q| q > c.queue_overuse_us);
+        let delay_over = queue_over || stretch_over;
         let before = self.factor;
         if delay_over || r.lost_slices > 0 {
             self.state = PathState::Overuse;
             self.clean_streak = 0;
-            // vstack#121: a delay read over the sender's own backlog holds the factor (module doc)
-            let held = r.own_backlog && r.lost_slices == 0;
-            if !held {
-                self.factor = (self.factor * c.decrease).max(c.min_factor);
-            }
+            self.factor = (self.factor * c.decrease).max(c.min_factor);
             let mut bpp_down = false;
             if delay_over {
                 self.over_streak += 1;
@@ -437,8 +376,6 @@ impl Congestion {
                 bpp_down,
                 state: self.state,
                 changed: self.factor != before,
-                fired,
-                held,
             };
         }
         if r.delay_unjudged {
@@ -469,8 +406,6 @@ impl Congestion {
             bpp_down: false,
             state: self.state,
             changed: self.factor != before,
-            fired,
-            held: false,
         }
     }
 }
@@ -886,58 +821,5 @@ mod tests {
         };
         assert_ne!(judge(500), PathState::Overuse, "exactly the margin");
         assert_eq!(judge(501), PathState::Overuse);
-    }
-
-    /// vstack#121: a delay overuse read over the sender's own backlog still reads overuse and still
-    /// asks the auto bpp (owner 21.12.2026, camera-box#1637), but holds the pace factor; a lost
-    /// slice on such a report still cuts it, and without the backlog the same delay cuts as before.
-    #[test]
-    fn a_delay_overuse_over_the_senders_own_backlog_holds_the_factor_but_asks_the_bpp() {
-        let backlog = |seq, queue, lost| PathReport {
-            own_backlog: true,
-            lost_slices: lost,
-            ..rep(seq, queue, 20_000, 20_000)
-        };
-        let mut c = Congestion::default();
-        let s = c.on_report(&backlog(1, 4_700, 0), 1.0);
-        assert_eq!(
-            (s.state, s.bpp_down, s.changed, s.held),
-            (PathState::Overuse, true, false, true)
-        );
-        assert_eq!(c.factor(), 1.0, "held");
-        assert!(
-            c.on_report(&backlog(2, 6_000, 0), 2.0).bpp_down,
-            "asks again"
-        );
-        assert_eq!(c.factor(), 1.0);
-        let s = c.on_report(&backlog(3, 0, 2), 3.0);
-        assert!(!s.held && s.changed, "a loss cuts, backlog or not");
-        assert!((c.factor() - 0.85).abs() < 1e-9);
-        let s = c.on_report(&rep(4, 4_700, 20_000, 20_000), 4.0);
-        assert!(!s.held && s.changed, "no backlog: the delay cuts");
-        assert!((c.factor() - 0.85 * 0.85).abs() < 1e-9);
-    }
-
-    /// vstack#121: each judged report names the bounds it crossed, with their values, for the
-    /// step's log line.
-    #[test]
-    fn a_step_names_the_bounds_it_crossed() {
-        let mut c = Congestion::default();
-        let s = c.on_report(&rep(1, 4_700, 20_000, 20_000), 1.0);
-        assert_eq!(s.fired.queue_us, Some((4_700, 4_000)));
-        assert_eq!(s.fired.to_string(), "queue:4.7>4.0");
-        let s = c.on_report(&rep(2, 100, 20_000, 20_000), 2.0);
-        assert_eq!(s.fired, Fired::default());
-        assert_eq!(s.fired.to_string(), "-");
-        // a stretch 3.5 ms over its base (bound 15 % of 20 ms = 3 ms), and a loss with it
-        let s = c.on_report(
-            &PathReport {
-                lost_slices: 3,
-                ..rep(3, 5_000, 23_500, 20_000)
-            },
-            3.0,
-        );
-        assert_eq!(s.fired.stretch_us, Some((3_500, 3_000)));
-        assert_eq!(s.fired.to_string(), "queue:5.0>4.0,stretch:3.5>3.0,loss:3");
     }
 }
