@@ -923,11 +923,10 @@ mod tests {
         // the window's longest wait is the one a report's window held, by the frames' timecodes
         let mut w = crate::jxs_link::SendWindow::default();
         p.fill(&mut w);
-        assert!(
-            w.status_line()
-                .contains(" own_backlog_ms_max=- own_backlogged=2 "),
-            "no report yet: {}",
-            w.status_line()
+        assert_eq!(
+            (w.own_backlog_ms_max, w.own_backlogged),
+            (0.0, 2),
+            "the window's one report (before these frames) held none of their waits"
         );
         p.on_report_t(&ReceiverReport {
             last_timecode_100ns: TC + 666_666,
