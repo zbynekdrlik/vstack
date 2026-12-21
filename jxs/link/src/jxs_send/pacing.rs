@@ -306,7 +306,45 @@ mod tests {
         );
     }
 
-    /// A frame's sends fold up: errors and waits add, the first send stays the first.
+    /// vstack#121 review round 4: a resend that leaves on the pace between a frame's queued sends
+    /// (`send_queued_paced_with`'s `between`, as the packet thread serves its resender) is part
+    /// of the bytes the frame's span carries: the departed bytes are noted after `between`, so
+    /// the resend's wire time is never read as the packet thread's lateness.
+    #[test]
+    fn a_resend_between_queued_sends_is_in_the_frames_paced_span() {
+        use jxs_link::pace::PaceSchedule;
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        set_int_opt(rx.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, 4 << 20);
+        let port = rx.local_addr().unwrap().port();
+        let tx = JxsSocket::connect_with(&format!("127.0.0.1:{port}"), false).unwrap();
+        let mut queue = PacedQueue::default();
+        queue.push(&vec![0u8; DATAGRAM_LEN * 40]);
+        assert_eq!(queue.pending(), 3, "bursts of 16, 16 and 8");
+        let resend = vec![1u8; DATAGRAM_LEN * 2];
+        let mut pace = PaceSchedule::new(1000).unwrap();
+        let (mut calls, mut around_resend) = (0, (0, 0));
+        let rest = tx.send_queued_paced_with(&mut queue, &mut pace, |p| {
+            calls += 1;
+            if calls == 3 {
+                // before the last queued send; what it sent stays out of the result, as in the
+                // packet thread
+                let before = p.departed_bytes();
+                assert_eq!(tx.send_resend(&resend, Some(p)).errors, 0);
+                around_resend = (before, p.departed_bytes());
+            }
+            SliceSent::default()
+        });
+        assert_eq!((rest.errors, calls), (0, 3));
+        let (before, after) = around_resend;
+        assert!(after > before, "the resend left on the pace");
+        assert_eq!(
+            (rest.first_departed, rest.last_departed),
+            (Some(0), Some(after)),
+            "the last queued send departed after the resend"
+        );
+        assert_eq!(rest.paced_span_bytes(), after);
+    }
+
     /// vstack#121: a frame's paced span runs from its first paced send's departed bytes to its
     /// last one's; a send with none paced keeps both.
     #[test]
@@ -337,6 +375,7 @@ mod tests {
         assert_eq!(first_only.paced_span_bytes(), 0);
     }
 
+    /// A frame's sends fold up: errors and waits add, the first send stays the first.
     #[test]
     fn slice_sends_fold_into_the_frames_sum() {
         let t0 = std::time::Instant::now();

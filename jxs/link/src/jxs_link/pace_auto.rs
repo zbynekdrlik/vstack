@@ -507,7 +507,20 @@ mod tests {
         assert_eq!(late(3_000, 50), paced(704, PaceSource::Congestion));
         // 721 x 99 % = 713.8, truncated like every factor
         assert_eq!(late(3_000, 99), paced(713, PaceSource::Congestion));
-        // 4.5 ms: the need (744) is over the frame spread (721): no cut at all
+        // 6 339 917 760 bits x fps / (1e7 - 330 x 4500) = 744.55: 745 Mb/s
+        assert_eq!(sender_need_mbps(eight, 30, 4_500), 745);
+        // 4.5 ms: the need (745) is over the frame spread (721): no cut at all
         assert_eq!(late(4_500, 50), paced(721, PaceSource::FrameSpread));
+        // at 8 bpp the need reaches the spread (rounded up from 720.4) at 3620 us, 721 a cut
+        // keeps no more: no cut from there; 3657 us is the first over it (722)
+        assert_eq!(late(3_619, 50), paced(720, PaceSource::Congestion));
+        assert_eq!(late(3_620, 50), paced(721, PaceSource::FrameSpread));
+        assert_eq!(
+            (
+                sender_need_mbps(eight, 30, 3_656),
+                sender_need_mbps(eight, 30, 3_657)
+            ),
+            (721, 722)
+        );
     }
 }
