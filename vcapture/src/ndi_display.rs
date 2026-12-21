@@ -444,7 +444,7 @@ fn note_layout_turn(
         *failed_turns += 1;
         if write_error_due(*failed_turns) {
             tracing::warn!(
-                "preview: layout 3 cannot write the framebuffer ({} failed turns): {}",
+                "preview: layout 3 cannot write the framebuffer (failed turns: {}): {}",
                 failed_turns,
                 e
             );

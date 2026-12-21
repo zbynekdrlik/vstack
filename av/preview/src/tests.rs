@@ -495,6 +495,8 @@ fn a_turn_writes_what_changed_and_the_tile_row_at_most_once() {
         sc.turn(t0 + ms(2020), false, false, false),
         [Canvas(band), Canvas(row)]
     );
+    // that whole-screen turn took the panels left pending at 2010: nothing waits after it
+    assert_eq!(sc.turn(t0 + ms(2130), false, false, false), []);
 }
 
 #[test]
