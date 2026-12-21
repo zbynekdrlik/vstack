@@ -826,10 +826,12 @@ fn a_late_sender_on_a_download_keeps_its_queue_and_steadies_its_pace() {
             (lateness_us * (n - 1) as f64 + l) / n as f64
         });
         assert_eq!(o.frames_past_the_pool, 0, "{at}: frames dropped busy");
-        // no backlog: a frame waits at most one interval, or one spike longer than that
-        let spike_us = spike.map_or(0.0, |(_, l): (u64, f64)| l);
+        // no backlog: a frame waits at most one interval; behind a spike, at most that spike's own
+        // overrun (the spike + the 2 ms produce offset + ~26.7 ms of wire at 8 bpp - one
+        // interval = the spike - 4.67 ms), so a floor that cuts under the sender shows here too
+        let wait_bound_us = spike.map_or(FRAME_US, |(_, l): (u64, f64)| l - 4_000.0);
         assert!(
-            o.max_queue_wait_us < FRAME_US.max(spike_us),
+            o.max_queue_wait_us < wait_bound_us,
             "{at}: a frame waited {:.1} ms behind its own sender",
             o.max_queue_wait_us / 1000.0
         );

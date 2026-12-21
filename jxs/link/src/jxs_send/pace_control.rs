@@ -1125,9 +1125,9 @@ mod tests {
             "a resend of 5 % between its sends: 3 ms late, not 4.3"
         );
         assert_eq!(
-            cut_after(0, 30_000.0),
+            cut_after(0, 40_000.0),
             721,
-            "nothing paced in a 30 ms span: the floor is over the frame spread"
+            "nothing paced in a 40 ms span: the floor is over the frame spread"
         );
     }
 
@@ -1194,6 +1194,21 @@ mod tests {
         assert!(
             line.contains(" own_backlog_ms_max=- own_backlogged=0 "),
             "the next window has no report again: {line}"
+        );
+        // a duplicated datagram is counted in `reports=` but the pace never judges it: still `-`
+        let r = ReceiverReport {
+            seq: 77,
+            last_timecode_100ns: TC - 1,
+            ..report(1000)
+        };
+        p.on_report(&r, 0.0);
+        p.fill(&mut w);
+        p.on_report(&r, 0.0);
+        p.fill(&mut w);
+        let line = w.status_line();
+        assert!(
+            line.contains(" own_backlog_ms_max=- own_backlogged=0 "),
+            "a window with only a duplicate report: {line}"
         );
     }
 
