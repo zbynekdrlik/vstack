@@ -427,13 +427,15 @@ pub struct SendWindow {
     /// thread taking it) that a report of the window held, ms: each report's newest 2 s by
     /// timecode, what decides a held queue-only overuse (0.0 = no wait in their windows; `None`
     /// = the pace judged no report in the window, `-` on the line). And the frames taken while the
-    /// sender was behind its own frames (sent with no congestion factor,
+    /// sender was behind its own frames: a wait over one 30 fps interval (`JXS_FPS`, 33.3 ms on
+    /// every link) until one under a quarter (sent with no congestion factor,
     /// `PaceControl::on_frame_taken`).
     pub own_backlog_ms_max: Option<f64>,
     pub own_backlogged: u64,
     /// vstack#121: the mean lateness of the window's paced frames, ms: each one's send span beyond
-    /// the time of the bytes that left on its pace, unclamped, a stall over one interval left out
-    /// (the samples the floor of a cut counts; `None` = no paced frame).
+    /// the time of the bytes that left on its pace, unclamped, a frame later than one interval
+    /// too (the samples the floor of a cut counts; `None` = no paced frame in the window, e.g. at
+    /// line rate).
     pub lateness_ms_avg: Option<f64>,
     /// The frame's genlock timecode -> the wall clock when the capture thread hands it to the
     /// JPEG XS thread ([`HandoffAge`]).

@@ -11,8 +11,11 @@
 //!
 //! **The sender's own backlog is drained at the frame spread** (vstack#121, strih-snv 21.12.2026):
 //! a frame that waited in the sender's own queue more than one frame interval (from its submit to
-//! the packet thread taking it, [`PaceControl::on_queue_wait`]: its host stalled, the frames behind
-//! it queued) puts the sender in backlog until a frame waits under a quarter interval. Meanwhile
+//! the packet thread taking it, [`PaceControl::on_frame_taken`]: its host stalled, the frames
+//! behind it queued) puts the sender in backlog until a frame waits under a quarter interval. The
+//! interval is the 30 fps one (`JXS_FPS`, 33.3 ms) on every link, like the rest of the pace: a link
+//! emitting at 25 fps (every frame sent, 40 ms apart) enters the backlog a little early, which only
+//! lifts a cut sooner (review round 5). Meanwhile
 //! the pace applies no congestion factor: the frame spread's 20 % slack is what drains the backlog.
 //! A report whose window holds such a wait holds a queue-only overuse (`crate::jxs_congestion`
 //! module doc). Only the wait the pace can drain counts: a delay before the sender (OBS's render,
@@ -79,6 +82,7 @@ pub struct PaceControl {
     width: u32,
     height: u32,
     bpp: u32,
+    /// `JXS_FPS` on every link: the spread, the need and the own backlog's interval assume it.
     fps: u32,
     /// The congestion controller's factor in percent (100 = none).
     congestion_pct: u32,
@@ -268,7 +272,7 @@ impl PaceControl {
         }
     }
 
-    /// One frame interval (100 ns).
+    /// One 30 fps frame interval (`JXS_FPS`, 100 ns), whatever the link's emit rate (module doc).
     fn frame_interval_100ns(&self) -> i64 {
         10_000_000 / self.fps.max(1) as i64
     }
@@ -378,7 +382,7 @@ impl PaceControl {
     /// One whole frame's send span (first send -> last send, ms), sent at the decision in force,
     /// and the wire bytes that left on its pace within that span (`SliceSent::paced_span_bytes`):
     /// at a pace, the span beyond their time is the packet thread's lateness (vstack#121). A frame
-    /// smaller than [`Self::frame_wire_bytes`] or a resend between its sends counts as what left.
+    /// smaller than `Self::frame_wire_bytes` or a resend between its sends counts as what left.
     /// A frame later than one interval counts too: it cost the packet thread that time (review
     /// round 5: left out, a recurring 36-40 ms spike sawed the pace).
     pub fn on_wire(&mut self, wire_ms: f64, paced_wire_bytes: u64) {
