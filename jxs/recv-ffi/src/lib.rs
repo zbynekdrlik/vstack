@@ -625,12 +625,14 @@ mod tests {
 
     /// vstack#124: the receiver's window line (stamp to first datagram, spread, stamp to decoded)
     /// comes out through the C ABI, each window once. NULL, an empty buffer and a poisoned
-    /// receiver give 0, and a NULL or empty buffer leaves the line for the next call, as
-    /// `cbjxs_take_error` does.
+    /// receiver give 0 and leave the line for the next call, as `cbjxs_take_error` does.
     #[test]
     fn take_window_line_hands_each_window_line_out_once() {
+        // 300 ms windows, the first from the bind: the receiver thread rolls one at ~300-350 ms
+        // and the next ~300 ms after it
+        let t0 = std::time::Instant::now();
         let mut cfg = ReceiverConfig::new(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
-        cfg.window = Duration::from_millis(200);
+        cfg.window = Duration::from_millis(300);
         let rx = Box::into_raw(Box::new(CbjxsReceiver {
             rx: JxsReceiver::bind(cfg).unwrap(),
             port: 0,
@@ -644,10 +646,9 @@ mod tests {
         // the first poll starts the receiver's thread, which rolls the windows
         let mut f = CbjxsFrame::default();
         assert_eq!(unsafe { cbjxs_next_frame(rx, 0, &mut f) }, 0);
-        // five windows roll while only NULL and empty buffers ask: they take nothing
+        // the first window rolls while only NULL and empty buffers ask: they take nothing
         let mut tiny = [7 as c_char; 10];
-        let t0 = std::time::Instant::now();
-        while t0.elapsed() < Duration::from_millis(1000) {
+        while t0.elapsed() < Duration::from_millis(500) {
             assert_eq!(take(std::ptr::null_mut(), 10), 0);
             assert_eq!(take(tiny.as_mut_ptr(), 0), 0);
             assert_eq!(
@@ -661,7 +662,7 @@ mod tests {
         let line = unsafe { std::ffi::CStr::from_ptr(b.as_ptr()) }
             .to_string_lossy()
             .into_owned();
-        assert!(n > 0, "the newest window's line is still there");
+        assert!(n > 0, "the first window's line is still there");
         assert_eq!(n, line.len(), "{line}");
         assert!(line.starts_with("jxs recv: fps="), "{line}");
         for key in [
@@ -674,14 +675,19 @@ mod tests {
         assert_eq!(
             take(b.as_mut_ptr(), b.len()),
             0,
-            "once: the next window is 200 ms away"
+            "once: the next window is ~300 ms away"
         );
+        // the second window rolls (~600-700 ms, the third not before ~900) while the receiver is
+        // poisoned: it refuses and takes nothing, so once it is usable again the line is there
         unsafe { (*rx).poisoned = true };
-        std::thread::sleep(Duration::from_millis(250));
-        assert_eq!(
-            take(b.as_mut_ptr(), b.len()),
-            0,
-            "a poisoned receiver hands out nothing"
+        while t0.elapsed() < Duration::from_millis(850) {
+            assert_eq!(take(b.as_mut_ptr(), b.len()), 0, "poisoned: nothing");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        unsafe { (*rx).poisoned = false };
+        assert!(
+            take(b.as_mut_ptr(), b.len()) > 0,
+            "the refusal left the line"
         );
         unsafe { cbjxs_close(rx) };
     }

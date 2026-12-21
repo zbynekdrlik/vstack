@@ -201,13 +201,19 @@ size_t cbjxs_take_error(cbjxs_receiver *rx, char *buf, size_t len);
 /* ABI 10 (vstack#124): the receiver's status line of its last finished 5 s window, once, the
  * same "jxs recv: ..." line jxs-recv-probe prints: per window the frames' stamp to decoded
  * (latency_ms_p50/p99/max), stamp to first datagram (first_arrival_ms_p50/max) and first to last
- * datagram (spread_ms_p50/max), with the window's counters. Stamp to first datagram is the
- * camera's send plus the network; decoded is taken on the thread that calls cbjxs_next_frame, so
- * stamp to decoded adds this host's receive and decode. NUL-terminated into buf, cut at a
- * character boundary when it does not fit (2048 bytes hold the whole line). Returns the bytes
- * written without the NUL, 0 = no new window, a NULL argument, len 0 or a receiver a panic made
- * unusable. The window rolls on the receiver's own thread, which the first cbjxs_next_frame
- * starts; call it after each cbjxs_next_frame or on a timer, and log what it returns. */
+ * datagram (spread_ms_p50/max), with the window's counters.
+ * - Stamp to first datagram: the sender's capture to its send (encode, pacing), the network, and
+ *   the offset between the two hosts' clocks.
+ * - Stamp to decoded: all of that, the frame's spread, a held frame's resend wait, the time its
+ *   packets waited until this receiver's caller came back into cbjxs_next_frame (decoding runs
+ *   inside that call, on the caller's thread), and the decode.
+ * NUL-terminated into buf, cut at a character boundary when it does not fit (2048 bytes hold the
+ * whole line; a shorter buffer still takes the line, and len 1 writes only the NUL and returns 0).
+ * Returns the bytes written without the NUL, 0 = no new window, a NULL rx or buf, len 0 or a
+ * receiver a panic made unusable (none of these take the line). The window rolls on the
+ * receiver's own thread, which the first cbjxs_next_frame starts. One line is kept: a window not
+ * taken before the next one ends is lost, so call it after each cbjxs_next_frame on the polling
+ * thread (a timer must run well under 5 s), and log what it returns. */
 size_t cbjxs_take_window_line(cbjxs_receiver *rx, char *buf, size_t len);
 
 /* Close the socket and free everything (NULL is a no-op). */
