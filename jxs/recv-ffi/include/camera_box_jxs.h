@@ -204,9 +204,10 @@ size_t cbjxs_take_error(cbjxs_receiver *rx, char *buf, size_t len);
  * datagram (spread_ms_p50/max), with the window's counters.
  * - Stamp to first datagram: the sender's capture to its send (encode, pacing), the network, and
  *   the offset between the two hosts' clocks.
- * - Stamp to decoded: all of that, the frame's spread, a held frame's resend wait, the time its
- *   packets waited until this receiver's caller came back into cbjxs_next_frame (decoding runs
- *   inside that call, on the caller's thread), and the decode.
+ * - Stamp to decoded: all of that, the frame's spread, a held frame's resend wait, this
+ *   receiver's own thread picking the packets up, the time they waited until this receiver's
+ *   caller came back into cbjxs_next_frame (decoding runs inside that call, on the caller's
+ *   thread), and the decode.
  * NUL-terminated into buf, cut at a character boundary when it does not fit (2048 bytes hold the
  * whole line; a shorter buffer still takes the line, and len 1 writes only the NUL and returns 0).
  * Returns the bytes written without the NUL, 0 = no new window, a NULL rx or buf, len 0 or a
