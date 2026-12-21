@@ -720,11 +720,10 @@ fn send(
         }
         bpp.pace
             .on_frames(out.width(), out.height(), bpp.session_bpp());
-        bpp.pace.on_queue_wait(
+        if let Some(d) = bpp.pace.on_frame_taken(
             timecode.max(0) as u64,
             (queued.as_nanos() / 100).min(i64::MAX as u128) as i64,
-        );
-        if let Some(d) = bpp.pace.changed() {
+        ) {
             if let Some(p) = pace.as_mut() {
                 pace_stats.get_or_insert_default().merge(p.take_stats());
             }

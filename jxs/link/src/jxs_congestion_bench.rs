@@ -16,7 +16,7 @@
 //!   encoder over the encode span (FEC parity included), `send()` returns at once at line rate or
 //!   at the pace, and its own NIC serializes them at its link speed. A paced frame's sends can run
 //!   late by the packet thread's own lateness (vstack#121), and a frame waits for the one before
-//!   it: that wait is the sender's own queue (`PaceControl::on_queue_wait`).
+//!   it: that wait is the sender's own queue (`PaceControl::on_frame_taken`).
 //! - **The path** ends in the receiver's switch port: a drop-tail FIFO served at the port rate,
 //!   shared with CROSS traffic. Packets are modelled in groups of 8 datagrams.
 //!
@@ -251,8 +251,7 @@ fn run(sc: Scenario) -> Outcome {
             out.frames_past_the_pool += 1;
         }
         pace.on_frames(1920, 1080, bpp);
-        pace.on_queue_wait(tc, (wait * 10.0) as i64);
-        if let Some(d) = pace.changed() {
+        if let Some(d) = pace.on_frame_taken(tc, (wait * 10.0) as i64) {
             pace_mbps = d.mbps;
             if (55.0..130.0).contains(&t_s) {
                 out.pace_changes_55_130s += 1;

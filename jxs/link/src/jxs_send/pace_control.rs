@@ -93,6 +93,9 @@ pub struct PaceControl {
     queue_waits: std::collections::VecDeque<(u64, i64)>,
     /// The sender is behind its own frames (module doc, vstack#121): no congestion factor.
     own_backlog: bool,
+    /// The status window's longest queue wait (100 ns) and its frames taken in the own backlog.
+    window_wait_max_100ns: i64,
+    window_backlogged: u64,
     /// The lateness the floor of a cut counts (us, module doc, vstack#121).
     cut_lateness_us: u32,
     /// The newest queuing delay (us): the receiver's delay minus this sender's own ([`PathDelay`]).
@@ -152,6 +155,8 @@ impl PaceControl {
             lateness_us: std::collections::VecDeque::with_capacity(SEND_SPANS),
             queue_waits: std::collections::VecDeque::with_capacity(QUEUE_WAITS),
             own_backlog: false,
+            window_wait_max_100ns: 0,
+            window_backlogged: 0,
             cut_lateness_us: 0,
             queue_delay_us: None,
             path_delay: PathDelay::default(),
@@ -270,6 +275,14 @@ impl PaceControl {
             .unwrap_or(0)
     }
 
+    /// The packet thread takes a frame that waited `wait_100ns` in the sender's own queue since its
+    /// submit (vstack#121): the wait first, then the pace decision for that frame, which the wait
+    /// can move ([`Self::changed`]). The packet thread's only way in, so the order is fixed.
+    pub fn on_frame_taken(&mut self, timecode_100ns: u64, wait_100ns: i64) -> Option<PaceDecision> {
+        self.on_queue_wait(timecode_100ns, wait_100ns);
+        self.changed()
+    }
+
     /// A frame the packet thread takes now: its timecode and how long it waited in the sender's own
     /// queue since its submit (100 ns, vstack#121). Before the pace decision of that frame.
     pub fn on_queue_wait(&mut self, timecode_100ns: u64, wait_100ns: i64) {
@@ -279,6 +292,8 @@ impl PaceControl {
         } else if wait_100ns < interval / 4 {
             self.own_backlog = false;
         }
+        self.window_wait_max_100ns = self.window_wait_max_100ns.max(wait_100ns);
+        self.window_backlogged += self.own_backlog as u64;
         if self.queue_waits.len() == QUEUE_WAITS {
             self.queue_waits.pop_front();
         }
@@ -428,8 +443,10 @@ impl PaceControl {
         Some(d)
     }
 
-    /// The status line's pace fields.
-    pub fn fill(&self, w: &mut crate::jxs_link::SendWindow) {
+    /// The status line's pace fields; the window's own-backlog fields start over.
+    pub fn fill(&mut self, w: &mut crate::jxs_link::SendWindow) {
+        w.own_backlog_ms_max = std::mem::take(&mut self.window_wait_max_100ns) as f64 / 10_000.0;
+        w.own_backlogged = std::mem::take(&mut self.window_backlogged);
         let d = self.current.unwrap_or_default();
         w.pace_mbps = d.mbps;
         w.pace_source = d.source;
@@ -854,6 +871,50 @@ mod tests {
             p.changed().map(|d| (d.mbps, d.source)),
             Some((634, PaceSource::Congestion)),
             "drained under a quarter interval: the cut is back"
+        );
+    }
+
+    /// vstack#121 review round 3: the packet thread's one call takes a frame's queue wait BEFORE
+    /// that frame's pace decision, so a frame behind its own sender already leaves at the frame
+    /// spread; the status window reads the longest wait and the frames taken in the backlog, and
+    /// starts over after each window.
+    #[test]
+    fn a_taken_frames_wait_moves_its_own_pace_decision_and_the_window_reads_it() {
+        const TC: u64 = 17_617_300_000_000_000;
+        let mut p = PaceControl::new(0, None);
+        p.set_own_link(Some(10_000));
+        p.on_frames(1920, 1080, 8);
+        p.on_report_t(&report(1000));
+        p.set_congestion_pct(50);
+        assert_eq!(
+            p.on_frame_taken(TC, 0).map(|d| (d.mbps, d.source)),
+            Some((634, PaceSource::Congestion))
+        );
+        assert_eq!(
+            p.on_frame_taken(TC + 333_333, 333_334)
+                .map(|d| (d.mbps, d.source)),
+            Some((721, PaceSource::FrameSpread)),
+            "behind itself: this very frame leaves at the frame spread"
+        );
+        assert_eq!(
+            p.on_frame_taken(TC + 666_666, 200_000),
+            None,
+            "still draining"
+        );
+        let mut w = crate::jxs_link::SendWindow::default();
+        p.fill(&mut w);
+        assert_eq!((w.own_backlog_ms_max, w.own_backlogged), (33.3334, 2));
+        assert_eq!(
+            p.on_frame_taken(TC + 999_999, 83_332).map(|d| d.source),
+            Some(PaceSource::Congestion),
+            "drained: the cut is back"
+        );
+        let mut again = crate::jxs_link::SendWindow::default();
+        p.fill(&mut again);
+        assert_eq!(
+            (again.own_backlog_ms_max, again.own_backlogged),
+            (8.3332, 0),
+            "a fresh window"
         );
     }
 
