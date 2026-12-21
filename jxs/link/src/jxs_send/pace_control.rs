@@ -376,8 +376,9 @@ impl PaceControl {
     /// One whole frame's send span (first send -> last send, ms), sent at the decision in force,
     /// and the wire bytes that left on its pace within that span (`SliceSent::paced_span_bytes`):
     /// at a pace, the span beyond their time is the packet thread's lateness (vstack#121). A frame
-    /// smaller than [`Self::frame_wire_bytes`] or a resend between its sends counts as what left;
-    /// a frame later than one interval is a stall and no lateness.
+    /// smaller than [`Self::frame_wire_bytes`] or a resend between its sends counts as what left.
+    /// A frame later than one interval counts too: it cost the packet thread that time (review
+    /// round 5: left out, a recurring 36-40 ms spike sawed the pace).
     pub fn on_wire(&mut self, wire_ms: f64, paced_wire_bytes: u64) {
         if self.send_spans_us.len() == SEND_SPANS {
             self.send_spans_us.pop_front();
@@ -390,12 +391,6 @@ impl PaceControl {
         let bytes_us =
             (paced_wire_bytes.saturating_mul(8) / mbps as u64).min(i64::MAX as u64) as i64;
         let late_us = span_us as i64 - bytes_us;
-        // held longer than one interval inside its own sends: a host stall, the own backlog's
-        // case (the frames behind it wait in the queue), not the packet thread's lateness
-        // (review round 4: one 100 ms stall lifted a cut for a second)
-        if late_us > self.frame_interval_100ns() / 10 {
-            return;
-        }
         if self.lateness_us.len() == SEND_SPANS {
             self.lateness_us.pop_front();
         }
