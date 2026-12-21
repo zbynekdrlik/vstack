@@ -14,7 +14,9 @@
 //!   frame of residue, never a moved base.
 //! - **The sender** encodes a 1080p frame every 1/30 s at the auto bpp; its packets come out of the
 //!   encoder over the encode span (FEC parity included), `send()` returns at once at line rate or
-//!   at the pace, and its own NIC serializes them at its link speed.
+//!   at the pace, and its own NIC serializes them at its link speed. A paced frame's sends can run
+//!   late by the packet thread's own lateness (vstack#121), and a frame waits for the one before
+//!   it: that wait is the sender's own queue (`PaceControl::on_queue_wait`).
 //! - **The path** ends in the receiver's switch port: a drop-tail FIFO served at the port rate,
 //!   shared with CROSS traffic. Packets are modelled in groups of 8 datagrams.
 //!
@@ -73,6 +75,9 @@ struct Scenario {
     end_s: f64,
     /// An explicit pace setting (0 = automatic): replays a pace the automatic one no longer picks.
     pace_setting_mbps: u32,
+    /// How much longer a paced frame's sends take than its bytes at the pace (us): the packet
+    /// thread's own lateness, spread over its sends (vstack#121: ~3 ms on strih-snv).
+    send_lateness_us: f64,
 }
 
 fn download(t_s: f64) -> f64 {
@@ -139,6 +144,13 @@ struct Outcome {
     bpp_at_end: u32,
     pace_at_end: (u32, Option<PaceSource>),
     cross_dropped_bytes: f64,
+    /// Pace changes of any source between 55 and 130 s (around the download).
+    pace_changes_55_130s: u32,
+    /// The longest a frame waited in the sender's own queue (us).
+    max_queue_wait_us: f64,
+    /// Frames that waited so long that every picture of the program link's pool was taken behind
+    /// them (`MAX_FRAMES_IN_FLIGHT` - 1 intervals): live, the next one would drop busy.
+    frames_past_the_pool: u32,
 }
 
 /// The other traffic at the receiver's port during the frame starting at `t0` (us): the
@@ -218,9 +230,29 @@ fn run(sc: Scenario) -> Outcome {
             bpp = auto.target();
             auto.applied(bpp, tc);
         }
+        // the frame is submitted at its slot; the packet thread takes it once the previous frame's
+        // paced sends are done
+        let submitted = t0
+            + if sc.phase_sawtooth {
+                (t_s * 1_200.0) % 16_667.0
+            } else {
+                0.0
+            };
+        let wait = if pace_mbps > 0 {
+            (pace_free_us - submitted).max(0.0)
+        } else {
+            0.0
+        };
+        out.max_queue_wait_us = out.max_queue_wait_us.max(wait);
+        if wait >= (crate::jxs_send::MAX_FRAMES_IN_FLIGHT - 1) as f64 * FRAME_US {
+            out.frames_past_the_pool += 1;
+        }
         pace.on_frames(1920, 1080, bpp);
         if let Some(d) = pace.changed() {
             pace_mbps = d.mbps;
+            if (55.0..130.0).contains(&t_s) {
+                out.pace_changes_55_130s += 1;
+            }
             if t_s >= 30.0 && d.source == PaceSource::Congestion {
                 out.congestion_pace_changes_after_30s += 1;
             }
@@ -248,7 +280,9 @@ fn run(sc: Scenario) -> Outcome {
             let produced = t0 + phase + 2_000.0 + g as f64 * sc.encode_us / groups as f64;
             let sent_at = if pace_mbps > 0 {
                 let at = produced.max(pace_free_us);
-                pace_free_us = at + (GROUP as f64 * DGRAM_WIRE * 8.0) / pace_mbps as f64;
+                pace_free_us = at
+                    + (GROUP as f64 * DGRAM_WIRE * 8.0) / pace_mbps as f64
+                    + sc.send_lateness_us / groups as f64;
                 at
             } else {
                 produced
@@ -377,6 +411,7 @@ const STRIH_TO_STREAM: Scenario = Scenario {
     delay_signal: true,
     end_s: 420.0,
     pace_setting_mbps: 0,
+    send_lateness_us: 0.0,
 };
 
 #[test]
@@ -461,6 +496,7 @@ fn a_line_rate_cambox_with_a_phase_sawtooth_and_clock_steps_never_reads_congesti
         delay_signal: true,
         end_s: 120.0,
         pace_setting_mbps: 0,
+        send_lateness_us: 0.0,
     });
     eprintln!("{o:?}");
     assert_eq!(o.congestion_steps, 0, "never a congestion step");
@@ -727,4 +763,51 @@ fn the_frame_spread_program_output_never_overflows_a_usb_receiver_nic() {
     assert_eq!(o.bpp_at_end, 8);
     assert_eq!(o.pace_at_end, (721, Some(PaceSource::FrameSpread)));
     assert_eq!(o.congestion_pace_changes_after_30s, 0, "no pace sawtooth");
+}
+
+/// vstack#121 review round 2: the strih sender's packet thread runs late (strih-snv: ~3 ms a
+/// frame, the live case; 4.5 ms, the review's) on the saturating download. A cut to the plain
+/// frame's need (1.1x) left such a sender no slack: base fell 1.8 s behind its own frames (1610
+/// past the pool: dropped busy live), and lifting the cut over the backlog sawed the pace 79 times
+/// between 55 and 130 s. The cut's floor counts the sender's lateness, so its queue stays empty, the
+/// pace changes no more than on a sender with no lateness, and the download is adapted to as
+/// before (the bpp steps; `the_link_survives_a_saturating_download_and_climbs_back`).
+#[test]
+fn a_late_sender_on_a_download_keeps_its_queue_and_steadies_its_pace() {
+    for lateness_us in [3_000.0, 4_500.0] {
+        let o = run(Scenario {
+            send_lateness_us: lateness_us,
+            ..STRIH_TO_STREAM
+        });
+        eprintln!("lateness {lateness_us} us: {o:?}");
+        assert_eq!(
+            o.frames_past_the_pool, 0,
+            "{lateness_us}: frames dropped busy"
+        );
+        assert!(
+            o.max_queue_wait_us < FRAME_US,
+            "{lateness_us}: a frame waited {:.1} ms behind its own sender",
+            o.max_queue_wait_us / 1000.0
+        );
+        assert!(
+            o.congestion_pace_changes_after_30s <= 8,
+            "{lateness_us}: a sawtooth: {} congestion pace changes",
+            o.congestion_pace_changes_after_30s
+        );
+        assert!(
+            o.pace_changes_55_130s <= 12,
+            "{lateness_us}: {} pace changes over the download",
+            o.pace_changes_55_130s
+        );
+        assert!(o.first_congestion_step_s.is_some_and(|t| t < 66.0));
+        assert!(o.worst_frame_loss < 0.25, "{}", o.worst_frame_loss);
+        assert!(
+            o.last_lossy_s.is_none_or(|t| t < 95.0),
+            "{:?}",
+            o.last_lossy_s
+        );
+        assert!(o.lossy_frames_download <= 90, "{}", o.lossy_frames_download);
+        assert_eq!(o.bpp_at_end, 8);
+        assert_eq!(o.pace_at_end, (721, Some(PaceSource::FrameSpread)));
+    }
 }
