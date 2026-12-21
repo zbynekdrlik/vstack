@@ -296,8 +296,8 @@ fn draw_by_sample(src: &Picture, from: Rect, dst: &mut [u8], dst_stride: usize, 
 
 #[test]
 fn a_scaled_draw_gives_the_pixels_of_one_by_one_sampling() {
-    // 37x23 with 12 padding bytes a row and 40 bytes past the last row: a column or row read
-    // past the picture would pick those up instead of black
+    // 37x23 with 12 padding bytes a row and three rows' bytes past the last row: a column or row
+    // read past the picture would pick those up instead of black
     let (w, h) = (37u32, 23u32);
     let cases = [
         (rect(0, 0, 37, 23), rect(2, 1, 27, 17)), // 3/4, like the camera
@@ -314,7 +314,7 @@ fn a_scaled_draw_gives_the_pixels_of_one_by_one_sampling() {
             2
         };
         let stride = w * bpp + 12;
-        let data = noise((stride * h + 40) as usize, fourcc);
+        let data = noise((stride * (h + 3)) as usize, fourcc);
         let p = Picture {
             data: &data,
             width: w,
@@ -347,10 +347,11 @@ fn a_scaled_draw_gives_the_pixels_of_one_by_one_sampling() {
 #[test]
 fn a_row_is_converted_whole_when_its_bytes_reach_the_last_column() {
     // UYVY 6 wide: columns 0, 3, 5 read the pairs at bytes 0, 4, 8, so a row needs 12 bytes
-    let c = Columns::new(Format::Uyvy, 6, &[0, 3, 5]);
-    assert_eq!(c.groups, Some(vec![(0, 1), (4, 7), (8, 11)]));
+    let c = Columns::new(Format::Uyvy, 6, &[0, 3, 5]).unwrap();
+    assert_eq!(c.groups, [(0, 1), (4, 7), (8, 11)]);
     assert_eq!(c.need, 12);
-    let data = [0u8; 16 + 12];
+    // two rows of 16 bytes and row 2's 12 bytes, which lie past the picture
+    let data = [0u8; 16 * 2 + 12];
     let p = Picture {
         data: &data,
         width: 6,
@@ -365,15 +366,16 @@ fn a_row_is_converted_whole_when_its_bytes_reach_the_last_column() {
     };
     assert_eq!(c.source_row(&short, 1), None);
     assert_eq!(c.source_row(&p, 2), None);
+    // YUYV: the lumas are bytes 0 and 2 of the pair
+    let c = Columns::new(Format::Yuyv, 6, &[1, 4]).unwrap();
+    assert_eq!(c.groups, [(0, 2), (8, 8)]);
     // BGRA: column 2 is bytes 8..12
-    let c = Columns::new(Format::Bgra, 3, &[2, 0]);
-    assert_eq!(c.groups, Some(vec![(8, 8), (0, 0)]));
+    let c = Columns::new(Format::Bgra, 3, &[2, 0]).unwrap();
+    assert_eq!(c.groups, [(8, 8), (0, 0)]);
     assert_eq!(c.need, 12);
     // a column outside the picture: every row goes pixel by pixel
-    let c = Columns::new(Format::Bgra, 3, &[0, 3]);
-    assert_eq!(c.groups, None);
-    assert_eq!(c.source_row(&p, 0), None);
-    assert_eq!(Columns::new(Format::Yuyv, 3, &[]).need, 0);
+    assert!(Columns::new(Format::Bgra, 3, &[0, 3]).is_none());
+    assert_eq!(Columns::new(Format::Yuyv, 3, &[]).unwrap().need, 0);
 }
 
 #[test]

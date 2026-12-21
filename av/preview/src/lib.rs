@@ -187,8 +187,8 @@ const fn chroma_table(k: i32) -> [i32; 256] {
     t
 }
 
-/// BT.601's chroma terms by table, so a pixel costs adds and clamps (vstack#119: per-pixel
-/// arithmetic made layout 3 cost cam5 36 % of a core).
+/// BT.601's chroma terms by table, so a pixel costs adds and clamps (vstack#119: converting pixel
+/// by pixel through [`sample`] was most of layout 3's 36 % of a core on cam5).
 static RV: [i32; 256] = chroma_table(359);
 static GU: [i32; 256] = chroma_table(88);
 static GV: [i32; 256] = chroma_table(183);
@@ -263,8 +263,11 @@ pub fn draw_scaled(src: &Picture, from: Rect, dst: &mut [u8], dst_stride: usize,
             return;
         };
         let out = row.as_chunks_mut::<4>().0;
-        match cols.source_row(src, sy) {
-            Some(line) => cols.convert(format, line, out),
+        match cols
+            .as_ref()
+            .and_then(|c| Some((c, c.source_row(src, sy)?)))
+        {
+            Some((c, line)) => c.convert(format, line, out),
             None => {
                 for (px, &sx) in out.iter_mut().zip(&xs) {
                     *px = sample(src, format, sx, sy);
@@ -274,45 +277,44 @@ pub fn draw_scaled(src: &Picture, from: Rect, dst: &mut [u8], dst_stride: usize,
     }
 }
 
-/// Where each output column reads in a source row: the first byte of its 4-byte group (a YUV
-/// pair or one RGB pixel) and, for YUV, the byte of its own luma. `None` when a column lies outside
-/// the picture, so every row takes the pixel-by-pixel path.
+/// Where column `x` reads in a source row: the first byte of its 4-byte group (a YUV pair or one
+/// RGB pixel) and the byte of its own luma (for RGB, the group again).
+fn column_bytes(format: Format, x: usize) -> (usize, usize) {
+    let pair = (x & !1) * 2;
+    match format {
+        // the pair's lumas are bytes 1 and 3 (UYVY) or 0 and 2 (YUYV)
+        Format::Uyvy => (pair, pair + 1 + (x & 1) * 2),
+        Format::Yuyv => (pair, pair + (x & 1) * 2),
+        Format::Bgra | Format::Rgba => (x * 4, x * 4),
+    }
+}
+
+/// Where each output column reads in a source row ([`column_bytes`]), for columns that all lie in
+/// the picture.
 struct Columns {
-    groups: Option<Vec<(usize, usize)>>,
-    /// Bytes a source row must hold for every column: one past the last group's end.
+    groups: Vec<(usize, usize)>,
+    /// Bytes a source row must hold for every column: the end of the furthest group (the largest
+    /// group start + 4).
     need: usize,
 }
 
 impl Columns {
-    fn new(format: Format, width: u32, xs: &[u32]) -> Self {
+    /// `None` when a column lies outside the picture: then every row goes pixel by pixel.
+    fn new(format: Format, width: u32, xs: &[u32]) -> Option<Self> {
         if xs.iter().any(|&x| x >= width) {
-            return Columns {
-                groups: None,
-                need: 0,
-            };
+            return None;
         }
         let groups: Vec<(usize, usize)> = xs
             .iter()
-            .map(|&x| {
-                let x = x as usize;
-                match format {
-                    // the pair's lumas are bytes 1 and 3 (UYVY) or 0 and 2 (YUYV)
-                    Format::Uyvy => ((x & !1) * 2, (x & !1) * 2 + 1 + (x & 1) * 2),
-                    Format::Yuyv => ((x & !1) * 2, (x & !1) * 2 + (x & 1) * 2),
-                    Format::Bgra | Format::Rgba => (x * 4, x * 4),
-                }
-            })
+            .map(|&x| column_bytes(format, x as usize))
             .collect();
         let need = groups.iter().map(|&(g, _)| g + 4).max().unwrap_or(0);
-        Columns {
-            groups: Some(groups),
-            need,
-        }
+        Some(Columns { groups, need })
     }
 
-    /// Source row `sy`'s bytes, at least [`Columns::need`] of them, if the row has them all.
+    /// The first [`Columns::need`] bytes of source row `sy`; `None` when `sy` lies outside the
+    /// picture or the data ends sooner.
     fn source_row<'a>(&self, src: &Picture<'a>, sy: u32) -> Option<&'a [u8]> {
-        self.groups.as_ref()?;
         if sy >= src.height {
             return None;
         }
@@ -322,10 +324,7 @@ impl Columns {
 
     /// One output row from `line`, which holds every column's group ([`Columns::source_row`]).
     fn convert(&self, format: Format, line: &[u8], out: &mut [[u8; 4]]) {
-        let Some(groups) = self.groups.as_deref() else {
-            return;
-        };
-        let pairs = out.iter_mut().zip(groups);
+        let pairs = out.iter_mut().zip(&self.groups);
         match format {
             Format::Uyvy => {
                 for (px, &(g, l)) in pairs {
