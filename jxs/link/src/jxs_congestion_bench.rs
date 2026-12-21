@@ -788,7 +788,10 @@ fn the_frame_spread_program_output_never_overflows_a_usb_receiver_nic() {
 /// one climb back to 5 bpp at 111 s loses for a second (the port at ~96 %, and a spike's ~15 ms
 /// wait leaves the next frames no gap): that case keeps its queue and its pace, not the plain
 /// download's loss bound. The p50 floor lost to 113.9 s there too; base lost less, but ran 2.7 s
-/// behind its own frames (2154 past the pool).
+/// behind its own frames (2154 past the pool). A sender whose mean lateness puts the floor over
+/// the frame spread (over ~3.64 ms: the frame at 1/1.1 of the interval with it takes more than 80
+/// %) gets no pace cut at all, whatever its frame's size: the bench's frame is 3-5 % under the
+/// pace's estimate at 5-6 bpp, so against the estimate its 4.5 ms read as ~2.9 ms and still cut.
 #[test]
 fn a_late_sender_on_a_download_keeps_its_queue_and_steadies_its_pace() {
     for (lateness_us, spike, loss_bound) in [
@@ -804,6 +807,9 @@ fn a_late_sender_on_a_download_keeps_its_queue_and_steadies_its_pace() {
         });
         let at = format!("{lateness_us} us, spike {spike:?}");
         eprintln!("{at}: {o:?}");
+        let mean_us = spike.map_or(lateness_us, |(n, l): (u64, f64)| {
+            (lateness_us * (n - 1) as f64 + l) / n as f64
+        });
         assert_eq!(o.frames_past_the_pool, 0, "{at}: frames dropped busy");
         assert!(
             o.max_queue_wait_us < FRAME_US,
@@ -815,6 +821,12 @@ fn a_late_sender_on_a_download_keeps_its_queue_and_steadies_its_pace() {
             "{at}: a sawtooth: {} congestion pace changes",
             o.congestion_pace_changes_after_30s
         );
+        if mean_us > 3_700.0 {
+            assert_eq!(
+                o.congestion_pace_changes_after_30s, 0,
+                "{at}: the floor is over the frame spread: no pace cut at all"
+            );
+        }
         assert!(
             o.pace_changes_55_130s <= 12,
             "{at}: {} pace changes over the download",
