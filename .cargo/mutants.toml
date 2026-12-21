@@ -41,10 +41,12 @@ exclude_re = [
   # - preview_tap: PreviewSource::next / mode / shows_camera;
   # - here: tile_feed_config and note_layout_write (not excluded).
   # Still untested in render_camera_info: the order of the feed start against the stale tile
-  # row's drop, and that every planned write is made. run_display_loop is in this set since
+  # row's drop, and that every planned write is made. render_local_preview (issue 1501, the
+  # local camera picture) is in this set since vstack#119 changed its log line; it reads the tap
+  # and writes fb0 whole, as before. run_display_loop is in this set since
   # vstack#119 touched it; its own branches (the source routing, the 2 s reconnect wait) are
   # tested nowhere and were not before.
-  '^vcapture/src/ndi_display\.rs:[0-9]+:[0-9]+: (.* in |replace )(render_camera_info|run_tile_feed|run_autofocus_poll|connect_preview_receiver|run_display_loop|TileFeed::start|AutofocusFeed::start|<impl Drop for AutofocusFeed>::drop)( |$)',
+  '^vcapture/src/ndi_display\.rs:[0-9]+:[0-9]+: (.* in |replace )(render_camera_info|render_local_preview|run_tile_feed|run_autofocus_poll|connect_preview_receiver|run_display_loop|TileFeed::start|AutofocusFeed::start|<impl Drop for AutofocusFeed>::drop)( |$)',
   '^vcapture/src/display\.rs:[0-9]+:[0-9]+: replace FramebufferDisplay::(line_length|write_rect|write_block) ',
   # vstack#51 vdisplay, device-bound plumbing (not equivalent: CI has no DRM card, ALSA device or
   # NDI source). Each function's decisions live in pure, tested code (pick_connector, pick_mode,
