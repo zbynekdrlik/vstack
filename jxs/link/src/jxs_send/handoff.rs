@@ -698,6 +698,8 @@ fn send(
                 start,
             } => (timecode_100ns, handed_off, submitted, start),
         };
+        // vstack#121: how long the frame waited in this sender's own queue (its submit to now)
+        let queued = Instant::now().saturating_duration_since(submitted);
         // this thread's own counters from taking the frame (vstack#35)
         let (send_start, send_start_ns) = probe::thread_mark();
         let Some(out) = output.as_ref() else {
@@ -718,7 +720,10 @@ fn send(
         }
         bpp.pace
             .on_frames(out.width(), out.height(), bpp.session_bpp());
-        if let Some(d) = bpp.pace.changed() {
+        if let Some(d) = bpp.pace.on_frame_taken(
+            timecode.max(0) as u64,
+            (queued.as_nanos() / 100).min(i64::MAX as u128) as i64,
+        ) {
             if let Some(p) = pace.as_mut() {
                 pace_stats.get_or_insert_default().merge(p.take_stats());
             }
@@ -875,7 +880,7 @@ fn send(
                     if let (Some(a), Some(b)) = (first_sent, last_sent) {
                         let wire_ms = b.saturating_duration_since(a).as_secs_f64() * 1000.0;
                         window.note_wire(wire_ms);
-                        bpp.pace.on_wire(wire_ms);
+                        bpp.pace.on_wire(wire_ms, frame.paced_span_bytes());
                     }
                     if let Some((w, steps)) = first_wall {
                         bpp.pace.on_first_send(timecode.max(0) as u64, w, steps);

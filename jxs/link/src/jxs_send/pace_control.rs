@@ -8,8 +8,34 @@
 //! The receiver's link comes from its report (version 2, `link_mbps`); the sender's own link is
 //! re-read from sysfs once a second ([`PaceControl::refresh_own_link`]), so a port renegotiated to
 //! another speed, or a cable moved to another NIC, takes effect within a second with no setting.
+//!
+//! **The sender's own backlog is drained at the frame spread** (vstack#121, strih-snv 21.12.2026):
+//! a frame that waited in the sender's own queue more than one frame interval (from its submit to
+//! the packet thread taking it, [`PaceControl::on_frame_taken`]: its host stalled, the frames
+//! behind it queued) puts the sender in backlog until a frame waits under a quarter interval. The
+//! interval is the 30 fps one (`JXS_FPS`, 33.3 ms) on every link, like the rest of the pace: a link
+//! emitting at 25 fps (every frame sent, 40 ms apart) enters the backlog a little early, which only
+//! lifts a cut sooner (review round 5). Meanwhile
+//! the pace applies no congestion factor: the frame spread's 20 % slack is what drains the backlog.
+//! A report whose window holds such a wait holds a queue-only overuse (`crate::jxs_congestion`
+//! module doc). Only the wait the pace can drain counts: a delay before the sender (OBS's render,
+//! the hand-off, the encode) moves no queue here.
+//!
+//! **The cut never goes below what this sender sustains** (vstack#121): each paced frame's send
+//! span minus the time of the bytes that left on the pace within it (its own and any resend's,
+//! counted by the schedule, so neither the frame's real size nor a resend skews it) is the packet
+//! thread's own lateness (~3 ms on strih-snv). The floor of a cut
+//! ([`pace_auto::sender_need_mbps`]) counts its MEAN over the last second: keeping up depends on
+//! the mean time a frame takes, and a p50 hid a right-skewed lateness (review round 3: 1.5 ms on
+//! four frames and 17 ms on the fifth read 1.5 ms, and the sawtooth came back). At the plain
+//! frame's need (1.1x) such a sender filled its whole interval: a backlog never drained, and on a
+//! download the backlog lifted the cut, drained, and the cut came back, a sawtooth. The floor takes
+//! the mean at a report and only once it moved more than [`LATENESS_STEP_US`]: a cut held at its
+//! floor keeps its pace through the packet thread's jitter (~26 Mb/s a ms at 8 bpp).
 
-use crate::jxs_congestion::{Congestion, PathDelay, PathReport, PathState, StretchMode};
+use crate::jxs_congestion::{
+    Congestion, CongestionStep, PathDelay, PathReport, PathState, StretchMode,
+};
 use crate::jxs_link::pace_auto::{self, PaceDecision, PaceInputs};
 use crate::jxs_link::ReceiverReport;
 
@@ -17,6 +43,15 @@ use crate::jxs_link::ReceiverReport;
 const SEND_SPANS: usize = 30;
 /// Own first-send delays kept (three seconds of frames): a report covers the second before it.
 const OWN_DELAYS: usize = 90;
+/// Queue waits kept (three seconds of frames): a report's window is its newest two.
+const QUEUE_WAITS: usize = 90;
+/// A report's own-backlog window: its newest two seconds by timecode (vstack#121). The receiver's
+/// second holds the frames FINISHED in it, so its timecodes reach back one second plus the backlog
+/// they carried, up to the program link's pool (8 intervals, 267 ms); the rest is margin for a late
+/// report. The modelled stalls need 0.3 s (`run_host_stall`, a cut at 0.2 s).
+const OWN_BACKLOG_WINDOW_100NS: u64 = 20_000_000;
+/// The floor of a cut takes a new lateness only this far from the one in force (us, vstack#121).
+const LATENESS_STEP_US: u32 = 500;
 /// The sender's own wall steps (`WallSteps::steps_100ns`, read with each first send) moving by
 /// more than this between two frames = its wall stepped under its timecode (the nightly fleet date
 /// step, or a smaller dantesync step): a new step epoch. `CLOCK_REALTIME - CLOCK_MONOTONIC` also
@@ -47,6 +82,7 @@ pub struct PaceControl {
     width: u32,
     height: u32,
     bpp: u32,
+    /// `JXS_FPS` on every link: the spread, the need and the own backlog's interval assume it.
     fps: u32,
     /// The congestion controller's factor in percent (100 = none).
     congestion_pct: u32,
@@ -54,6 +90,23 @@ pub struct PaceControl {
     /// The delay-based congestion control and what it is fed.
     congestion: Congestion,
     send_spans_us: std::collections::VecDeque<u32>,
+    /// Per frame sent at a pace: its send span minus the time of the bytes that left on the pace
+    /// within it (us, vstack#121).
+    lateness_us: std::collections::VecDeque<i64>,
+    /// Per frame: its timecode and its wait in the sender's own queue (100 ns, vstack#121).
+    queue_waits: std::collections::VecDeque<(u64, i64)>,
+    /// The sender is behind its own frames (module doc, vstack#121): no congestion factor.
+    own_backlog: bool,
+    /// The status window's longest queue wait a report held (100 ns, each report's window, what
+    /// decides a held overuse; `None` = no report judged in the window) and its frames taken in
+    /// the own backlog.
+    window_report_backlog_100ns: Option<i64>,
+    window_backlogged: u64,
+    /// The status window's paced frames' lateness (us, the ones the floor counts): sum and count.
+    window_lateness_sum_us: i64,
+    window_lateness_frames: u64,
+    /// The lateness the floor of a cut counts (us, module doc, vstack#121).
+    cut_lateness_us: u32,
     /// The newest queuing delay (us): the receiver's delay minus this sender's own ([`PathDelay`]).
     queue_delay_us: Option<u32>,
     path_delay: PathDelay,
@@ -108,6 +161,14 @@ impl PaceControl {
             current: None,
             congestion: Congestion::default(),
             send_spans_us: std::collections::VecDeque::with_capacity(SEND_SPANS),
+            lateness_us: std::collections::VecDeque::with_capacity(SEND_SPANS),
+            queue_waits: std::collections::VecDeque::with_capacity(QUEUE_WAITS),
+            own_backlog: false,
+            window_report_backlog_100ns: None,
+            window_backlogged: 0,
+            window_lateness_sum_us: 0,
+            window_lateness_frames: 0,
+            cut_lateness_us: 0,
             queue_delay_us: None,
             path_delay: PathDelay::default(),
             own_delays: std::collections::VecDeque::with_capacity(OWN_DELAYS),
@@ -145,6 +206,10 @@ impl PaceControl {
         }
         self.last_report_seq = Some(r.seq);
         self.receiver_link_mbps = (r.link_mbps > 0).then_some(r.link_mbps);
+        let lateness = self.lateness_mean_us();
+        if lateness.abs_diff(self.cut_lateness_us) > LATENESS_STEP_US {
+            self.cut_lateness_us = lateness;
+        }
         let own = self.own_delay_mean_us(r);
         let delay_unjudged = r.delay_mean_us.is_some() && own == OwnMean::Unjudged;
         self.queue_delay_us = match (r.delay_mean_us, own) {
@@ -161,6 +226,9 @@ impl PaceControl {
         // NDI goes out ahead of JPEG XS in the egress tree's priority band): no stretch is judged
         // there, the queuing delay still covers the path (review round 2)
         let line_rate = self.current.is_some_and(|d| d.mbps == 0);
+        let backlog_max_100ns = self.queue_wait_in_window_100ns(r.last_timecode_100ns);
+        self.window_report_backlog_100ns =
+            Some((self.window_report_backlog_100ns.unwrap_or(0)).max(backlog_max_100ns));
         let send_span_us = (!spans.is_empty() && !line_rate)
             .then(|| spans[(spans.len() - 1) / 2].max(wire_floor_us.unwrap_or(0)));
         let before = self.congestion.state();
@@ -181,14 +249,15 @@ impl PaceControl {
                     None | Some(pace_auto::PaceSource::StartSpread) => StretchMode::Skip,
                     Some(_) => StretchMode::Base,
                 },
+                own_backlog: backlog_max_100ns > self.frame_interval_100ns(),
             },
             now_s,
         );
         self.bpp_down |= step.bpp_down;
         self.congestion_pct = self.congestion.factor_pct();
-        if step.changed || (step.state != before && step.state == PathState::Overuse) {
+        if logs_step(&step, before) {
             tracing::info!(
-                "jxs send: path {} (queue_ms={} span_rx/tx_ms={}/{} lost_slices={}) -- pace factor {} %{} (issue 1387)",
+                "jxs send: path {} (queue_ms={} span_rx/tx_ms={}/{} lost_slices={}) -- pace factor {} %{} fired={} own_backlog_ms_max={:.1} held={} (issue 1387)",
                 step.state,
                 self.queue_delay_us.map_or("-".to_string(), |q| format!("{:.1}", q as f64 / 1000.0)),
                 r.span_p50_us.map_or("-".to_string(), |q| format!("{:.1}", q as f64 / 1000.0)),
@@ -196,8 +265,69 @@ impl PaceControl {
                 r.lost_slices,
                 self.congestion_pct,
                 if step.bpp_down { ", asks the auto bpp for a step down" } else { "" },
+                step.fired,
+                backlog_max_100ns as f64 / 10_000.0,
+                if step.held { "own-backlog" } else { "-" },
             );
         }
+    }
+
+    /// One 30 fps frame interval (`JXS_FPS`, 100 ns), whatever the link's emit rate (module doc).
+    fn frame_interval_100ns(&self) -> i64 {
+        10_000_000 / self.fps.max(1) as i64
+    }
+
+    /// The longest queue wait of the frames in the report's window ([`OWN_BACKLOG_WINDOW_100NS`]
+    /// up to `newest`), 100 ns (0 = none).
+    fn queue_wait_in_window_100ns(&self, newest: u64) -> i64 {
+        self.queue_waits
+            .iter()
+            .filter(|(tc, _)| *tc <= newest && *tc + OWN_BACKLOG_WINDOW_100NS > newest)
+            .map(|(_, w)| *w)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The packet thread takes a frame that waited `wait_100ns` in the sender's own queue since its
+    /// submit (vstack#121): the wait first, then the pace decision for that frame, which the wait
+    /// can move. The only public way in (`on_queue_wait` and `changed` are private), so the
+    /// order is fixed.
+    pub fn on_frame_taken(&mut self, timecode_100ns: u64, wait_100ns: i64) -> Option<PaceDecision> {
+        self.on_queue_wait(timecode_100ns, wait_100ns);
+        self.changed()
+    }
+
+    /// A frame the packet thread takes now: its timecode and how long it waited in the sender's own
+    /// queue since its submit (100 ns, vstack#121). Before the pace decision of that frame.
+    fn on_queue_wait(&mut self, timecode_100ns: u64, wait_100ns: i64) {
+        let interval = self.frame_interval_100ns();
+        if wait_100ns > interval {
+            self.own_backlog = true;
+        } else if wait_100ns < interval / 4 {
+            self.own_backlog = false;
+        }
+        self.window_backlogged += self.own_backlog as u64;
+        if self.queue_waits.len() == QUEUE_WAITS {
+            self.queue_waits.pop_front();
+        }
+        self.queue_waits
+            .push_back((timecode_100ns, wait_100ns.max(0)));
+    }
+
+    /// The newest frame's queue wait (100 ns, 0 = none).
+    fn newest_queue_wait_100ns(&self) -> i64 {
+        self.queue_waits.back().map_or(0, |(_, w)| *w)
+    }
+
+    /// The packet thread's own lateness (us): the MEAN over the recent paced frames of their send
+    /// span beyond the paced bytes' time, never below 0 (none known = 0).
+    fn lateness_mean_us(&self) -> u32 {
+        let n = self.lateness_us.len() as i64;
+        if n == 0 {
+            return 0;
+        }
+        let sum = (self.lateness_us.iter()).fold(0i64, |a, l| a.saturating_add(*l));
+        (sum / n).clamp(0, u32::MAX as i64) as u32
     }
 
     /// This sender's own MEAN delay (us) over the frames the report's second covers: timecodes in
@@ -249,13 +379,30 @@ impl PaceControl {
             .push_back((timecode_100ns, delay, self.epoch));
     }
 
-    /// One whole frame's send span (first send -> last send, ms).
-    pub fn on_wire(&mut self, wire_ms: f64) {
+    /// One whole frame's send span (first send -> last send, ms), sent at the decision in force,
+    /// and the wire bytes that left on its pace within that span (`SliceSent::paced_span_bytes`):
+    /// at a pace, the span beyond their time is the packet thread's lateness (vstack#121). A frame
+    /// smaller than `Self::frame_wire_bytes` or a resend between its sends counts as what left.
+    /// A frame later than one interval counts too: it cost the packet thread that time (review
+    /// round 5: left out, a recurring 36-40 ms spike sawed the pace).
+    pub fn on_wire(&mut self, wire_ms: f64, paced_wire_bytes: u64) {
         if self.send_spans_us.len() == SEND_SPANS {
             self.send_spans_us.pop_front();
         }
-        self.send_spans_us
-            .push_back((wire_ms * 1000.0).clamp(0.0, u32::MAX as f64) as u32);
+        let span_us = (wire_ms * 1000.0).clamp(0.0, u32::MAX as f64) as u32;
+        self.send_spans_us.push_back(span_us);
+        let Some(mbps) = self.current.map(|d| d.mbps).filter(|m| *m > 0) else {
+            return;
+        };
+        let bytes_us =
+            (paced_wire_bytes.saturating_mul(8) / mbps as u64).min(i64::MAX as u64) as i64;
+        let late_us = span_us as i64 - bytes_us;
+        if self.lateness_us.len() == SEND_SPANS {
+            self.lateness_us.pop_front();
+        }
+        self.lateness_us.push_back(late_us);
+        self.window_lateness_sum_us = self.window_lateness_sum_us.saturating_add(late_us);
+        self.window_lateness_frames += 1;
     }
 
     /// Whether the congestion control asked for a bpp step down since the last call (once).
@@ -275,7 +422,8 @@ impl PaceControl {
         self.bpp = bpp;
     }
 
-    /// The decision for what is known now.
+    /// The decision for what is known now: no congestion factor while the sender drains its own
+    /// backlog, and a cut never below what this sender sustains (module doc, vstack#121).
     pub fn decision(&self) -> PaceDecision {
         pace_auto::decide(&PaceInputs {
             setting_mbps: self.setting_mbps,
@@ -283,13 +431,18 @@ impl PaceControl {
             receiver_link_mbps: self.receiver_link_mbps,
             frame_wire_bytes: self.frame_wire_bytes(),
             fps: self.fps,
-            congestion_pct: self.congestion_pct,
+            congestion_pct: if self.own_backlog {
+                100
+            } else {
+                self.congestion_pct
+            },
+            lateness_us: self.cut_lateness_us,
         })
     }
 
     /// The decision when it differs from the one in force (the first call always answers),
     /// logged once; `None` = keep the running schedule.
-    pub fn changed(&mut self) -> Option<PaceDecision> {
+    fn changed(&mut self) -> Option<PaceDecision> {
         let d = self.decision();
         if self.current == Some(d) {
             return None;
@@ -297,18 +450,28 @@ impl PaceControl {
         let from = self.current.map_or(0, |c| c.mbps);
         self.current = Some(d);
         tracing::info!(
-            "jxs send: pace {from} -> {} Mb/s of wire ({}; receiver link {} Mb/s, own link {} Mb/s on {}; 0 = line rate / unknown) (issue 1387)",
+            "jxs send: pace {from} -> {} Mb/s of wire ({}; receiver link {} Mb/s, own link {} Mb/s on {}; 0 = line rate / unknown) own_backlog_ms={:.1} lateness_ms={:.1} (issue 1387)",
             d.mbps,
             d.source,
             self.receiver_link_mbps.unwrap_or(0),
             self.own_link_mbps.unwrap_or(0),
             self.own_iface.as_deref().unwrap_or("-"),
+            self.newest_queue_wait_100ns() as f64 / 10_000.0,
+            self.cut_lateness_us as f64 / 1000.0,
         );
         Some(d)
     }
 
-    /// The status line's pace fields.
-    pub fn fill(&self, w: &mut crate::jxs_link::SendWindow) {
+    /// The status line's pace fields; the window's own-backlog fields start over.
+    pub fn fill(&mut self, w: &mut crate::jxs_link::SendWindow) {
+        w.own_backlog_ms_max =
+            (self.window_report_backlog_100ns.take()).map(|b| b as f64 / 10_000.0);
+        w.own_backlogged = std::mem::take(&mut self.window_backlogged);
+        let (sum_us, frames) = (
+            std::mem::take(&mut self.window_lateness_sum_us),
+            std::mem::take(&mut self.window_lateness_frames),
+        );
+        w.lateness_ms_avg = (frames > 0).then(|| sum_us as f64 / frames as f64 / 1000.0);
         let d = self.current.unwrap_or_default();
         w.pace_mbps = d.mbps;
         w.pace_source = d.source;
@@ -318,6 +481,15 @@ impl PaceControl {
         w.congestion_pct = self.congestion_pct;
         w.queue_delay_us = self.queue_delay_us;
     }
+}
+
+/// Whether a judged report gets its log line (vstack#121): a factor change, a bpp ask, a held
+/// overuse or the entry into overuse.
+fn logs_step(step: &CongestionStep, before: PathState) -> bool {
+    step.changed
+        || step.bpp_down
+        || step.held
+        || (step.state != before && step.state == PathState::Overuse)
 }
 
 #[cfg(test)]
@@ -463,7 +635,7 @@ mod tests {
         p.set_own_link(Some(10_000));
         p.on_frames(1920, 1080, 8);
         for _ in 0..30 {
-            p.on_wire(19.7);
+            p.on_wire(19.7, pace_auto::frame_wire_bytes(1920, 1080, 8));
         }
         const TC: u64 = 17_617_300_000_000_000;
         // this sender's own delay: 2 ms after each timecode; the receiver's clock 1 s ahead
@@ -559,7 +731,7 @@ mod tests {
             let last = (seq as i64) * 30 + 29;
             while j <= last {
                 p.on_first_send(tc(j), tc(j) as i64 + phase(j), 0);
-                p.on_wire(13.8);
+                p.on_wire(13.8, pace_auto::frame_wire_bytes(1920, 1080, 8));
                 j += 1;
             }
             // the receiver's set: frames last-30 ..= last-1 (it heard `last` but finalizes it next
@@ -607,7 +779,7 @@ mod tests {
         p.set_own_link(Some(10_000));
         p.on_frames(1920, 1080, 8);
         for _ in 0..30 {
-            p.on_wire(19.7);
+            p.on_wire(19.7, pace_auto::frame_wire_bytes(1920, 1080, 8));
         }
         const TC: u64 = 17_617_300_000_000_000;
         const FRAME: i64 = 333_333;
@@ -655,5 +827,670 @@ mod tests {
         assert_eq!(queued[3], None);
         assert_eq!(queued[4], None);
         assert!(queued[6].is_some());
+    }
+
+    /// vstack#121: a cut the congestion control holds for a REAL queue stays in force, but while a
+    /// frame waits in the sender's own queue more than a frame interval the pace applies no factor
+    /// and the frame spread drains the backlog; under a quarter interval the cut is back. Both
+    /// bounds are strict.
+    #[test]
+    fn a_real_cut_is_lifted_only_while_the_sender_drains_its_own_backlog() {
+        const TC: u64 = 17_617_300_000_000_000;
+        const FRAME: u64 = 333_333;
+        let mut p = PaceControl::new(0, None);
+        p.set_own_link(Some(10_000));
+        p.on_frames(1920, 1080, 8);
+        for _ in 0..30 {
+            p.on_wire(26.7, pace_auto::frame_wire_bytes(1920, 1080, 8));
+        }
+        let mut k = 0u64;
+        // a frame taken after waiting `wait` (100 ns) in the sender's queue, sent 4 ms after its
+        // timecode (the own delay the reports are judged against)
+        let mut send = |p: &mut PaceControl, wait: i64| {
+            let tc = TC + k * FRAME;
+            k += 1;
+            p.on_queue_wait(tc, wait);
+            p.on_first_send(tc, tc as i64 + 40_000, 0);
+            tc
+        };
+        let mut newest = 0;
+        for _ in 0..60 {
+            newest = send(&mut p, 0);
+        }
+        let report = |seq, newest, queue_us: i32| ReceiverReport {
+            seq,
+            camera_id: 100,
+            frames: 30,
+            link_mbps: 1000,
+            last_timecode_100ns: newest,
+            delay_mean_us: Some(1_000_000 + 4_000 + 400 + queue_us),
+            delay_spread_us: Some(500),
+            span_p50_us: Some(26_700),
+            ..ReceiverReport::default()
+        };
+        p.on_report(&report(0, newest, 0), 1.0);
+        p.on_report(&report(1, newest, 0), 2.0);
+        assert_eq!(p.changed().map(|d| d.mbps), Some(721));
+        // a real queue (both ends' frames alike): cut to the frame's need
+        p.on_report(&report(2, newest, 6_000), 3.0);
+        assert_eq!(
+            p.changed().map(|d| (d.mbps, d.source)),
+            Some((634, PaceSource::Congestion))
+        );
+        // a wait of exactly one interval is no backlog yet
+        send(&mut p, 333_333);
+        assert_eq!(p.changed(), None, "one interval: still the cut");
+        send(&mut p, 333_334);
+        assert_eq!(
+            p.changed().map(|d| (d.mbps, d.source)),
+            Some((721, PaceSource::FrameSpread)),
+            "behind itself: the frame spread drains it"
+        );
+        assert_eq!(p.congestion.factor_pct(), 85, "the cut itself is kept");
+        for wait in [1_300_000, 600_000, 90_000, 83_333] {
+            send(&mut p, wait);
+            assert_eq!(p.changed(), None, "{wait} behind: still draining");
+        }
+        send(&mut p, 83_332);
+        assert_eq!(
+            p.changed().map(|d| (d.mbps, d.source)),
+            Some((634, PaceSource::Congestion)),
+            "drained under a quarter interval: the cut is back"
+        );
+    }
+
+    /// vstack#121 review round 3: the packet thread's one call takes a frame's queue wait BEFORE
+    /// that frame's pace decision, so a frame behind its own sender already leaves at the frame
+    /// spread; the status window reads the longest wait and the frames taken in the backlog, and
+    /// starts over after each window.
+    #[test]
+    fn a_taken_frames_wait_moves_its_own_pace_decision_and_the_window_reads_it() {
+        const TC: u64 = 17_617_300_000_000_000;
+        let mut p = PaceControl::new(0, None);
+        p.set_own_link(Some(10_000));
+        p.on_frames(1920, 1080, 8);
+        p.on_report_t(&report(1000));
+        p.set_congestion_pct(50);
+        assert_eq!(
+            p.on_frame_taken(TC, 0).map(|d| (d.mbps, d.source)),
+            Some((634, PaceSource::Congestion))
+        );
+        assert_eq!(
+            p.on_frame_taken(TC + 333_333, 333_334)
+                .map(|d| (d.mbps, d.source)),
+            Some((721, PaceSource::FrameSpread)),
+            "behind itself: this very frame leaves at the frame spread"
+        );
+        assert_eq!(
+            p.on_frame_taken(TC + 666_666, 200_000),
+            None,
+            "still draining"
+        );
+        // the window's longest wait is the one a report's window held, by the frames' timecodes
+        let mut w = crate::jxs_link::SendWindow::default();
+        p.fill(&mut w);
+        assert_eq!(
+            (w.own_backlog_ms_max, w.own_backlogged),
+            (Some(0.0), 2),
+            "the window's one report (before these frames) held none of their waits"
+        );
+        p.on_report_t(&ReceiverReport {
+            last_timecode_100ns: TC + 666_666,
+            ..report(1000)
+        });
+        // a later report of the same window, 2 s on, holds none of these waits: the window keeps
+        // the longest over its reports
+        p.on_report_t(&ReceiverReport {
+            last_timecode_100ns: TC + 666_666 + 20_000_001,
+            ..report(1000)
+        });
+        p.set_congestion_pct(50);
+        p.fill(&mut w);
+        assert_eq!((w.own_backlog_ms_max, w.own_backlogged), (Some(33.3334), 0));
+        assert_eq!(
+            p.on_frame_taken(TC + 999_999, 83_332).map(|d| d.source),
+            Some(PaceSource::Congestion),
+            "drained: the cut is back"
+        );
+        // a report whose window ends before these frames holds none of their waits
+        p.on_report_t(&ReceiverReport {
+            last_timecode_100ns: TC - 1,
+            ..report(1000)
+        });
+        let mut again = crate::jxs_link::SendWindow::default();
+        p.fill(&mut again);
+        assert_eq!(
+            (again.own_backlog_ms_max, again.own_backlogged),
+            (Some(0.0), 0),
+            "a fresh window"
+        );
+    }
+
+    /// vstack#121: the report's own-backlog window is its newest two seconds by timecode, the
+    /// newest included and nothing newer; a wait of exactly one interval is no backlog, and the
+    /// pace line's figure is the newest frame's wait (none = 0, never negative).
+    #[test]
+    fn the_own_backlog_window_and_the_newest_wait() {
+        const TC: u64 = 17_617_300_000_000_000;
+        let mut p = PaceControl::new(0, None);
+        assert_eq!(p.newest_queue_wait_100ns(), 0, "no frame yet");
+        let newest = TC + 100_000_000;
+        p.on_queue_wait(newest - OWN_BACKLOG_WINDOW_100NS, 5_000_000);
+        p.on_queue_wait(newest - OWN_BACKLOG_WINDOW_100NS + 1, 70);
+        p.on_queue_wait(newest, 60);
+        p.on_queue_wait(newest + 1, 4_000_000);
+        assert_eq!(p.queue_wait_in_window_100ns(newest), 70);
+        assert_eq!(p.queue_wait_in_window_100ns(newest + 1), 4_000_000);
+        assert_eq!(p.queue_wait_in_window_100ns(TC), 0, "no frame in it");
+        assert_eq!(p.newest_queue_wait_100ns(), 4_000_000);
+        p.on_queue_wait(newest + 2, -5);
+        assert_eq!(
+            p.newest_queue_wait_100ns(),
+            0,
+            "a clock read back is no wait"
+        );
+        assert!(!p.own_backlog, "a negative wait leaves no backlog");
+        // a whole window of frames is kept: the oldest of 60 still counts
+        let mut p = PaceControl::new(0, None);
+        for k in 0..60u64 {
+            p.on_queue_wait(TC + k * 333_333, if k == 0 { 5_000_000 } else { 0 });
+        }
+        assert_eq!(p.queue_wait_in_window_100ns(TC + 59 * 333_333), 5_000_000);
+    }
+
+    /// vstack#121: a report holds a queue-only overuse only when a frame of its window waited MORE
+    /// than one frame interval; at exactly one it cuts as before.
+    #[test]
+    fn a_report_holds_only_over_a_wait_of_more_than_one_interval() {
+        const TC: u64 = 17_617_300_000_000_000;
+        let run = |longest_wait: i64| {
+            let mut p = PaceControl::new(0, None);
+            p.set_own_link(Some(10_000));
+            p.on_frames(1920, 1080, 8);
+            let mut newest = 0;
+            for k in 0..60u64 {
+                newest = TC + k * 333_333;
+                p.on_queue_wait(newest, if k == 50 { longest_wait } else { 0 });
+                p.on_first_send(newest, newest as i64 + 40_000, 0);
+            }
+            let report = |seq, queue_us: i32| ReceiverReport {
+                seq,
+                camera_id: 100,
+                frames: 30,
+                link_mbps: 1000,
+                last_timecode_100ns: newest,
+                delay_mean_us: Some(1_000_000 + 4_400 + queue_us),
+                ..ReceiverReport::default()
+            };
+            p.on_report(&report(0, 0), 1.0);
+            p.on_report(&report(1, 0), 2.0);
+            p.on_report(&report(2, 5_000), 3.0);
+            (p.congestion.factor_pct(), p.take_bpp_down())
+        };
+        assert_eq!(run(333_333), (85, true), "one interval: cut");
+        assert_eq!(run(333_334), (100, true), "more: held, the bpp still asked");
+    }
+
+    /// vstack#121: the packet thread's lateness is a paced frame's send span beyond its bytes' time
+    /// at the pace in force, and the floor of a cut counts its MEAN over the last second, never
+    /// below 0 as a whole (review round 3: keeping up depends on the mean time a frame takes, and a
+    /// p50 hid a right-skewed lateness); a line-rate frame or one sent before any decision has none.
+    #[test]
+    fn the_lateness_is_the_send_span_beyond_the_bytes_at_the_pace() {
+        let mut p = PaceControl::new(0, None);
+        p.set_own_link(Some(10_000));
+        p.on_frames(1920, 1080, 8);
+        p.on_wire(40.0, pace_auto::frame_wire_bytes(1920, 1080, 8));
+        assert!(p.lateness_us.is_empty(), "no decision in force yet");
+        p.on_report_t(&report(1000));
+        assert_eq!(p.changed().map(|d| d.mbps), Some(721));
+        let bytes = pace_auto::frame_wire_bytes(1920, 1080, 8);
+        let bytes_us = (bytes * 8 / 721) as f64;
+        for extra_us in [1_000.0, 7_000.0, 1_000.0] {
+            p.on_wire((bytes_us + extra_us) / 1000.0, bytes);
+        }
+        // the floor of a cut takes it at the next report: 704 Mb/s at 3 ms (`sender_need_mbps`)
+        p.set_congestion_pct(50);
+        assert_eq!(
+            p.decision().mbps,
+            634,
+            "no report since: the plain frame's need"
+        );
+        p.on_report_t(&report(1000));
+        p.set_congestion_pct(50);
+        assert_eq!(
+            p.decision().mbps,
+            704,
+            "the mean of 1, 7 and 1 ms is 3 ms (their p50 is 1 ms)"
+        );
+        let floor_of = |extra_us: &[f64]| {
+            let mut c = PaceControl::new(0, None);
+            c.set_own_link(Some(10_000));
+            c.on_frames(1920, 1080, 8);
+            c.on_report_t(&report(1000));
+            c.changed();
+            for e in extra_us {
+                c.on_wire((bytes_us + e) / 1000.0, bytes);
+            }
+            c.on_report_t(&report(1000));
+            c.set_congestion_pct(50);
+            c.decision().mbps
+        };
+        assert_eq!(floor_of(&[-2_000.0]), 634, "early is no lateness");
+        assert_eq!(
+            floor_of(&[-1_000.0, 4_000.0]),
+            pace_auto::sender_need_mbps(bytes, 30, 1_500) as u32,
+            "an early frame counts in the mean: (4 - 1) / 2 ms"
+        );
+        let mut line = PaceControl::new(0, None);
+        line.set_own_link(Some(1000));
+        line.on_frames(1920, 1080, 8);
+        line.on_report_t(&report(10_000));
+        assert_eq!(line.changed().map(|d| d.mbps), Some(0));
+        line.on_wire(40.0, pace_auto::frame_wire_bytes(1920, 1080, 8));
+        assert!(
+            line.lateness_us.is_empty(),
+            "line rate has no pace to be late on"
+        );
+    }
+
+    /// vstack#121 review round 3: the lateness reads against the wire bytes that left on the pace
+    /// within the frame's span: a frame smaller than the pace's estimate is no less late, and a
+    /// resend that left between its sends is no lateness.
+    #[test]
+    fn the_lateness_counts_the_bytes_that_left_on_the_pace() {
+        let estimate = pace_auto::frame_wire_bytes(1920, 1080, 8);
+        let cut_after = |bytes: u64, extra_us: f64| {
+            let mut c = PaceControl::new(0, None);
+            c.set_own_link(Some(10_000));
+            c.on_frames(1920, 1080, 8);
+            c.on_report_t(&report(1000));
+            c.changed();
+            let span_us = (bytes * 8 / 721) as f64 + extra_us;
+            for _ in 0..SEND_SPANS {
+                c.on_wire(span_us / 1000.0, bytes);
+            }
+            c.on_report_t(&report(1000));
+            c.set_congestion_pct(50);
+            c.decision().mbps
+        };
+        assert_eq!(
+            cut_after(estimate * 95 / 100, 4_500.0),
+            721,
+            "a frame 5 % small, 4.5 ms late: no cut"
+        );
+        assert_eq!(
+            cut_after(estimate + estimate / 20, 3_000.0),
+            704,
+            "a resend of 5 % between its sends: 3 ms late, not 4.3"
+        );
+        assert_eq!(
+            cut_after(0, 40_000.0),
+            721,
+            "nothing paced in a 40 ms span: the floor is over the frame spread"
+        );
+    }
+
+    /// vstack#121 review round 5: a frame later than one interval still cost the packet thread
+    /// its time, so the floor counts it like any other. Left out as a stall (round 4), a spike
+    /// just over one interval that recurs (36 ms on every 8th frame, 40 ms on every 10th) put the
+    /// cut where the sender could not keep up, and its own backlog lifted the cut again: 184 and
+    /// 150 congestion pace changes after 30 s in the bench, against 0. An occasional 100-130 ms
+    /// stall gained nothing from leaving it out.
+    #[test]
+    fn a_frame_later_than_one_interval_still_costs_the_floor_its_time() {
+        // 29 frames 3 ms late and a last one `last_us` late (exact: a 200 ms span and the bytes
+        // that leave the rest of it at 721 Mb/s), then a report at a 50 % factor
+        let with = |last_us: u64| {
+            let mut c = PaceControl::new(0, None);
+            c.set_own_link(Some(10_000));
+            c.on_frames(1920, 1080, 8);
+            c.on_report_t(&report(1000));
+            assert_eq!(c.changed().map(|d| d.mbps), Some(721));
+            for l in std::iter::repeat_n(3_000, 29).chain([last_us]) {
+                c.on_wire(200.0, ((200_000 - l) * 721).div_ceil(8));
+            }
+            c.on_report_t(&report(1000));
+            c.set_congestion_pct(50);
+            (c.cut_lateness_us, c.decision().mbps)
+        };
+        assert_eq!(with(3_000), (3_000, 704));
+        assert_eq!(with(17_000), (3_466, 716), "a skewed frame counts");
+        assert_eq!(with(33_333), (4_011, 721), "one interval late counts");
+        assert_eq!(with(33_334), (4_011, 721), "longer than one interval too");
+        assert_eq!(with(40_000), (4_233, 721), "a 40 ms spike costs its time");
+        assert_eq!(with(100_000), (6_233, 721), "a 100 ms stall too");
+    }
+
+    /// vstack#121 review round 5: a window in which the pace judged no report (the receiver gone,
+    /// its reports off) knows no wait a report held, so the line reads `-` there, not 0.0, even
+    /// with frames taken in the own backlog; a report whose window holds no wait reads 0.0.
+    #[test]
+    fn a_window_with_no_report_reads_no_backlog_figure() {
+        const TC: u64 = 17_617_300_000_000_000;
+        let mut p = PaceControl::new(0, None);
+        p.set_own_link(Some(10_000));
+        p.on_frames(1920, 1080, 8);
+        p.on_frame_taken(TC, 400_000);
+        let mut w = crate::jxs_link::SendWindow::default();
+        p.fill(&mut w);
+        let line = w.status_line();
+        assert!(
+            line.contains(" own_backlog_ms_max=- own_backlogged=1 "),
+            "no report: {line}"
+        );
+        p.on_report_t(&ReceiverReport {
+            last_timecode_100ns: TC - 1,
+            ..report(1000)
+        });
+        p.fill(&mut w);
+        let line = w.status_line();
+        assert!(
+            line.contains(" own_backlog_ms_max=0.0 own_backlogged=0 "),
+            "a report, no wait in its window: {line}"
+        );
+        p.fill(&mut w);
+        let line = w.status_line();
+        assert!(
+            line.contains(" own_backlog_ms_max=- own_backlogged=0 "),
+            "the next window has no report again: {line}"
+        );
+        // a duplicated datagram is counted in `reports=` but the pace never judges it: still `-`
+        let r = ReceiverReport {
+            seq: 77,
+            last_timecode_100ns: TC - 1,
+            ..report(1000)
+        };
+        p.on_report(&r, 0.0);
+        p.fill(&mut w);
+        p.on_report(&r, 0.0);
+        p.fill(&mut w);
+        let line = w.status_line();
+        assert!(
+            line.contains(" own_backlog_ms_max=- own_backlogged=0 "),
+            "a window with only a duplicate report: {line}"
+        );
+    }
+
+    /// vstack#121 review round 4: the status window reads the mean lateness of its paced frames,
+    /// unclamped (an early frame reads below 0), a frame over one interval too: what the
+    /// floor counts. It starts over with each window; a line-rate window has none.
+    #[test]
+    fn the_window_reads_the_mean_lateness_of_its_paced_frames() {
+        let mut p = PaceControl::new(0, None);
+        p.set_own_link(Some(10_000));
+        p.on_frames(1920, 1080, 8);
+        p.on_report_t(&report(1000));
+        assert_eq!(p.changed().map(|d| d.mbps), Some(721));
+        // exact: a 200 ms span and the bytes that leave the rest of it at 721 Mb/s
+        for l in [1_000i64, -2_000, 7_000, 50_000] {
+            p.on_wire(200.0, ((200_000 - l) as u64 * 721).div_ceil(8));
+        }
+        let mut w = crate::jxs_link::SendWindow::default();
+        p.fill(&mut w);
+        assert_eq!(
+            w.lateness_ms_avg,
+            Some(14.0),
+            "(1 - 2 + 7 + 50) / 4 ms, the frame over one interval in it"
+        );
+        p.on_wire(200.0, ((200_000 - 3_000) * 721u64).div_ceil(8));
+        p.fill(&mut w);
+        assert_eq!(w.lateness_ms_avg, Some(3.0), "a fresh window");
+        p.fill(&mut w);
+        assert_eq!(w.lateness_ms_avg, None, "no paced frame");
+        let mut line = PaceControl::new(0, None);
+        line.set_own_link(Some(1000));
+        line.on_frames(1920, 1080, 8);
+        line.on_report_t(&report(10_000));
+        assert_eq!(line.changed().map(|d| d.mbps), Some(0));
+        line.on_wire(20.0, 1);
+        line.fill(&mut w);
+        assert_eq!(w.lateness_ms_avg, None, "line rate");
+    }
+
+    /// vstack#121: a cut held at its floor keeps its pace through the packet thread's jitter: the
+    /// floor takes a new lateness at a report, and only once it moved MORE than 0.5 ms.
+    #[test]
+    fn the_floor_of_a_cut_moves_only_on_a_lateness_step() {
+        let mut p = PaceControl::new(0, None);
+        p.set_own_link(Some(10_000));
+        p.on_frames(1920, 1080, 8);
+        p.on_report_t(&report(1000));
+        assert_eq!(p.changed().map(|d| d.mbps), Some(721));
+        // a second of frames `us` late at the pace in force, then a report (the factor at 50 %)
+        let late = |p: &mut PaceControl, us: f64| {
+            let mbps = p.current.map_or(0, |d| d.mbps) as u64;
+            let bytes_us = (pace_auto::frame_wire_bytes(1920, 1080, 8) * 8 / mbps) as f64;
+            for _ in 0..SEND_SPANS {
+                p.on_wire(
+                    (bytes_us + us) / 1000.0,
+                    pace_auto::frame_wire_bytes(1920, 1080, 8),
+                );
+            }
+            p.on_report_t(&report(1000));
+            p.set_congestion_pct(50);
+            p.cut_lateness_us
+        };
+        assert_eq!(late(&mut p, 3_000.0), 3_000);
+        assert_eq!(p.changed().map(|d| d.mbps), Some(704));
+        for us in [3_200.0, 2_800.0, 3_500.0, 2_500.0] {
+            assert_eq!(late(&mut p, us), 3_000, "{us} us: jitter");
+            assert_eq!(p.changed(), None, "{us} us: the cut keeps its pace");
+        }
+        assert_eq!(late(&mut p, 3_501.0), 3_501, "a step");
+        assert_eq!(p.changed().map(|d| d.mbps), Some(717));
+        assert_eq!(late(&mut p, 3_001.0), 3_501, "exactly the step back: held");
+        assert_eq!(late(&mut p, 3_000.0), 3_000, "past it: taken");
+        assert_eq!(p.changed().map(|d| d.mbps), Some(704));
+    }
+
+    /// vstack#121: a judged report gets its log line on a factor change, a bpp ask, a held
+    /// overuse, or the entry into overuse; a report that stays where it was does not.
+    #[test]
+    fn a_step_is_logged_when_it_changes_asks_holds_or_enters_overuse() {
+        use crate::jxs_congestion::CongestionStep;
+        let quiet = CongestionStep {
+            state: PathState::Clean,
+            ..CongestionStep::default()
+        };
+        assert!(!logs_step(&quiet, PathState::Clean));
+        assert!(
+            !logs_step(&quiet, PathState::Hold),
+            "back to clean, no change"
+        );
+        for s in [
+            CongestionStep {
+                changed: true,
+                ..quiet
+            },
+            CongestionStep {
+                bpp_down: true,
+                ..quiet
+            },
+            CongestionStep {
+                held: true,
+                ..quiet
+            },
+        ] {
+            assert!(logs_step(&s, PathState::Clean), "{s:?}");
+        }
+        let over = CongestionStep {
+            state: PathState::Overuse,
+            ..CongestionStep::default()
+        };
+        assert!(logs_step(&over, PathState::Clean), "enters overuse");
+        assert!(!logs_step(&over, PathState::Overuse), "stays in overuse");
+    }
+
+    /// What one frame did in [`run_host_stall`]: when it was ready, when its first send left, its
+    /// send span and the pace it ran at (us, Mb/s).
+    #[derive(Debug, Clone, Copy)]
+    struct SimFrame {
+        tc: u64,
+        ready_us: f64,
+        start_us: f64,
+        wire_us: f64,
+        pace_mbps: u32,
+        source: PaceSource,
+    }
+
+    /// The model's packet-thread lateness per frame (strih-snv: `wire_ms_avg` 29-30 at 721 Mb/s,
+    /// where the bytes alone take 26.7 ms).
+    const SIM_LATENESS_US: f64 = 3_000.0;
+
+    /// vstack#121: the strih program sender (8 bpp, 10 GbE into stream's 1 GbE) on a CLEAN path,
+    /// its host stalled once for `stall_us` at `stall_at_us`. Modelled as measured on strih-snv
+    /// (21.12.2026): a frame's first slice is ready 4 ms after its timecode, its sends take its
+    /// bytes at the pace plus [`SIM_LATENESS_US`], and a frame waits for the one before it (the
+    /// wait the packet thread reports, `on_queue_wait`). The receiver reports once a second over
+    /// the frames FINISHED in its second, by arrival, so a period holds fewer frames during a stall
+    /// and more while the sender catches up; the sender judges each report with its own frames of
+    /// the newest second by timecode. Reports reach the sender 1 ms after they are sent,
+    /// `phase_us` into each second. Returns the frames and the bpp steps asked.
+    fn run_host_stall(stall_at_us: f64, stall_us: f64, phase_us: f64) -> (Vec<SimFrame>, u32) {
+        const TC: u64 = 17_617_300_000_000_000;
+        const FRAME_US: f64 = 1_000_000.0 / 30.0;
+        const READY_US: f64 = 4_000.0;
+        const PATH_US: f64 = 400.0;
+        const RX_AHEAD_US: f64 = 1_000_000.0;
+        let mut p = PaceControl::new(0, None);
+        p.set_own_link(Some(10_000));
+        let bytes = pace_auto::frame_wire_bytes(1920, 1080, 8) as f64;
+        let mut frames: Vec<SimFrame> = Vec::new();
+        let mut asks = 0u32;
+        let mut pace = PaceDecision::default();
+        let mut end_prev = 0.0f64;
+        let mut next_report = 1u32;
+        let report_at = |j: u32| j as f64 * 1_000_000.0 + phase_us;
+        for k in 0..(20 * 30) {
+            let ready = k as f64 * FRAME_US + READY_US;
+            let mut start = ready.max(end_prev);
+            if (stall_at_us..stall_at_us + stall_us).contains(&start) {
+                start = stall_at_us + stall_us;
+            }
+            // the reports the sender has read by this frame's start
+            while report_at(next_report) + 1_000.0 <= start {
+                let (from, to) = (report_at(next_report - 1), report_at(next_report));
+                let period: Vec<&SimFrame> = frames
+                    .iter()
+                    .filter(|f| (from..to).contains(&(f.start_us + f.wire_us + PATH_US)))
+                    .collect();
+                let n = period.len() as f64;
+                let mut spans: Vec<u32> = period.iter().map(|f| f.wire_us as u32).collect();
+                spans.sort_unstable();
+                let delay =
+                    |f: &&SimFrame| RX_AHEAD_US + f.start_us + PATH_US - (f.tc - TC) as f64 / 10.0;
+                let r = ReceiverReport {
+                    seq: next_report,
+                    camera_id: 100,
+                    frames: period.len() as u32,
+                    link_mbps: 1000,
+                    last_timecode_100ns: period.iter().map(|f| f.tc).max().unwrap_or(0),
+                    delay_mean_us: (n > 0.0)
+                        .then(|| (period.iter().map(delay).sum::<f64>() / n) as i32),
+                    delay_spread_us: (n > 0.0).then_some(500),
+                    span_p50_us: spans.get(spans.len().saturating_sub(1) / 2).copied(),
+                    ..ReceiverReport::default()
+                };
+                p.on_report(&r, to / 1e6);
+                asks += p.take_bpp_down() as u32;
+                next_report += 1;
+            }
+            let tc = TC + k * 333_333;
+            p.on_frames(1920, 1080, 8);
+            p.on_queue_wait(tc, ((start - ready) * 10.0) as i64);
+            if let Some(d) = p.changed() {
+                pace = d;
+            }
+            let wire = bytes * 8.0 / pace.mbps as f64 + SIM_LATENESS_US;
+            p.on_wire(wire / 1000.0, bytes as u64);
+            p.on_first_send(tc, TC as i64 + (start * 10.0) as i64, 0);
+            frames.push(SimFrame {
+                tc,
+                ready_us: ready,
+                start_us: start,
+                wire_us: wire,
+                pace_mbps: pace.mbps,
+                source: pace.source,
+            });
+            end_prev = start + wire;
+        }
+        (frames, asks)
+    }
+
+    /// vstack#121 (strih-snv 21.12.2026, v1.9.20): one ~130 ms stall of the sender's own host on a
+    /// clean path. The frames it held back leave back to back, so the receiver's second holds
+    /// other frames than the sender's own second: their means differ by a share of the backlog,
+    /// over the 4 ms queue bound, and the congestion control read "overuse". It cut the pace to
+    /// the frame's need (634 Mb/s at 8 bpp), where the packet thread's own lateness leaves no
+    /// slack, so the backlog the stall left never drained (15-30 s of a full queue live, 2 frames
+    /// dropped behind the pool). The owner (camera-box#1637, 21.12.2026) keeps the bpp steps: a
+    /// step may come, but the pace must keep the frame spread while the sender drains its own
+    /// backlog, the phantom never cuts the factor, and the queue is gone as fast as the frame
+    /// spread's slack allows: within ~2 s of a 130 ms stall. Review round 2: stalls up to the
+    /// program link's pool (8 frames, 267 ms), at several points of the report second.
+    #[test]
+    fn a_host_stall_on_a_clean_path_drains_its_backlog_at_the_frame_spread() {
+        const FRAME_US: f64 = 1_000_000.0 / 30.0;
+        let spread_wire =
+            pace_auto::frame_wire_bytes(1920, 1080, 8) as f64 * 8.0 / 721.0 + SIM_LATENESS_US;
+        let slack = FRAME_US - spread_wire;
+        let mut asks = 0;
+        for stall in [130_000.0, 200_000.0, 250_000.0] {
+            // 173.7 ms: a 200 ms stall 473.7 ms into a report's second reads its phantom with no
+            // wait over an interval in the newest 0.2 s (`OWN_BACKLOG_WINDOW_100NS`)
+            for offset in [0.0, 110_000.0, 173_662.0, 370_000.0, 610_000.0] {
+                let stall_at = 10_300_000.0 + offset;
+                for phase in [0.0, 250_000.0, 500_000.0, 750_000.0] {
+                    let at = format!("stall {stall} at {stall_at}, reports at {phase}");
+                    let (frames, a) = run_host_stall(stall_at, stall, phase);
+                    asks += a;
+                    let wait = |f: &SimFrame| f.start_us - f.ready_us;
+                    assert!(
+                        frames
+                            .iter()
+                            .filter(|f| (5_000_000.0..stall_at).contains(&f.start_us))
+                            .all(|f| wait(f) < 1.0 && f.pace_mbps == 721),
+                        "{at}: the quiet sender keeps up at the frame spread"
+                    );
+                    let worst = frames.iter().map(wait).fold(0.0, f64::max);
+                    assert!(worst >= stall - FRAME_US, "{at}: the stall queues frames");
+                    for f in frames.iter().filter(|f| f.start_us >= stall_at) {
+                        assert_ne!(
+                            f.source,
+                            PaceSource::Congestion,
+                            "{at}: the stall's phantom queue cut the pace factor"
+                        );
+                        assert!(
+                            wait(f) < 1.0 || f.pace_mbps >= 721,
+                            "{at}: a frame {:.1} ms behind ran at {} Mb/s, under the frame \
+                             spread",
+                            wait(f) / 1000.0,
+                            f.pace_mbps
+                        );
+                    }
+                    // the frame spread's slack drains it, a frame's worth of margin
+                    let drained = stall_at + stall + (worst / slack + 1.0) * FRAME_US;
+                    let late = frames
+                        .iter()
+                        .filter(|f| f.start_us >= drained)
+                        .map(wait)
+                        .fold(0.0, f64::max);
+                    assert!(
+                        late < 1.0,
+                        "{at}: the queue is gone {:.2} s after the stall, still {:.1} ms behind",
+                        (drained - stall_at - stall) / 1e6,
+                        late / 1000.0
+                    );
+                    if stall <= 130_000.0 {
+                        assert!(drained - stall_at - stall < 2_000_000.0, "{at}");
+                    }
+                }
+            }
+        }
+        assert!(
+            asks > 0,
+            "the phantom still asks the auto bpp (owner 21.12.2026)"
+        );
     }
 }
