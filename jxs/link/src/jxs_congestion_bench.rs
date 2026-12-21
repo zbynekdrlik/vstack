@@ -248,6 +248,7 @@ fn run(sc: Scenario) -> Outcome {
             out.frames_past_the_pool += 1;
         }
         pace.on_frames(1920, 1080, bpp);
+        pace.on_queue_wait(tc, (wait * 10.0) as i64);
         if let Some(d) = pace.changed() {
             pace_mbps = d.mbps;
             if (55.0..130.0).contains(&t_s) {

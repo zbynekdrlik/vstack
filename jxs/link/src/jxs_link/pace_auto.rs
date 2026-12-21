@@ -28,7 +28,12 @@
 //! 4. **Congestion** (`crate::jxs_congestion`, the receiver's delay signal): a factor under 100 %
 //!    lowers a PACED automatic pace to that share of it, but never below what one frame needs in
 //!    its interval plus a tenth ([`frame_need_mbps`]): slower than that, frames back up and drop at
-//!    the sender (the frame spread of rule 2 keeps ~14 % above it, vstack #23). A line-rate sender
+//!    the sender (the frame spread of rule 2 keeps ~14 % above it, vstack #23). That need counts
+//!    the sender's own measured lateness too ([`sender_need_mbps`], vstack#121): on strih-snv a
+//!    frame's sends took ~3 ms more than its bytes at the pace, so at 1.1x a frame filled its whole
+//!    interval, a host stall's backlog never drained, and with 4.5 ms the bench's download sawed
+//!    the pace between the cut and the frame spread. A late sender's congestion acts through the
+//!    bpp. A line-rate sender
 //!    (a cambox into the faster strih: the owner's "never pace a cambox") and an explicit setting
 //!    are never paced by it; there the congestion control acts through the bpp alone (review
 //!    round 1).
@@ -91,6 +96,9 @@ pub struct PaceInputs {
     pub fps: u32,
     /// The congestion controller's pace factor in percent; 0 or 100 and above = none.
     pub congestion_pct: u32,
+    /// How much longer a frame's sends take than its bytes at the pace (us): the sender's own
+    /// lateness, measured ([`sender_need_mbps`]).
+    pub lateness_us: u32,
 }
 
 /// The pace to run: `mbps` 0 = line rate.
@@ -159,6 +167,25 @@ pub fn frame_need_mbps(frame_wire_bytes: u64, fps: u32) -> u64 {
     (frame_wire_bytes * 8 * fps as u64 * 11).div_ceil(10_000_000)
 }
 
+/// [`frame_need_mbps`] for a sender whose frame's sends take `lateness_us` longer than its bytes
+/// at the pace (vstack#121): the frame's bytes plus that lateness within 1 / 1.1 of the interval, so
+/// the same tenth of slack is left (Mb/s, rounded up; 0 for an empty frame or no rate). A lateness
+/// that fills that share alone: `u64::MAX`, no pace is enough.
+pub fn sender_need_mbps(frame_wire_bytes: u64, fps: u32, lateness_us: u32) -> u64 {
+    if frame_wire_bytes == 0 || fps == 0 {
+        return 0;
+    }
+    // bits / (1e6 / (1.1 fps) - lateness) = bits x 11 fps / (1e7 - 11 fps lateness)
+    let rate = 11 * fps as u64;
+    let Some(denom) = 10_000_000u64.checked_sub(rate * lateness_us as u64) else {
+        return u64::MAX;
+    };
+    if denom == 0 {
+        return u64::MAX;
+    }
+    (frame_wire_bytes * 8 * rate).div_ceil(denom)
+}
+
 /// The decision (module doc).
 pub fn decide(i: &PaceInputs) -> PaceDecision {
     let d = decide_links(i);
@@ -167,7 +194,8 @@ pub fn decide(i: &PaceInputs) -> PaceDecision {
         return d;
     }
     let base = d.mbps as u64;
-    let lowered = clamp((base * pct / 100).max(frame_need_mbps(i.frame_wire_bytes, i.fps)));
+    let need = sender_need_mbps(i.frame_wire_bytes, i.fps, i.lateness_us);
+    let lowered = clamp((base * pct / 100).max(need));
     if (lowered as u64) < base {
         PaceDecision {
             mbps: lowered,
@@ -230,6 +258,7 @@ mod tests {
             frame_wire_bytes: frame_wire_bytes(1920, 1080, 4),
             fps: 30,
             congestion_pct: 100,
+            lateness_us: 0,
         })
     }
 
@@ -354,6 +383,7 @@ mod tests {
                 frame_wire_bytes: frame_wire_bytes(1920, 1080, 8),
                 fps: 30,
                 congestion_pct: 60,
+                lateness_us: 3_000,
             });
             assert_eq!(
                 d,
@@ -435,5 +465,44 @@ mod tests {
             }),
             paced(0, PaceSource::LineRate)
         );
+    }
+
+    /// vstack#121: the frame's need counts the sender's own lateness. With none it is the plain
+    /// need; with strih-snv's ~3 ms the cut stops near the frame spread; a lateness that alone
+    /// fills the interval's share leaves no pace enough.
+    #[test]
+    fn the_senders_own_lateness_raises_the_frames_need() {
+        let eight = frame_wire_bytes(1920, 1080, 8);
+        for bpp in [2, 4, 8, 12] {
+            let w = frame_wire_bytes(1920, 1080, bpp);
+            assert_eq!(sender_need_mbps(w, 30, 0), frame_need_mbps(w, 30), "{bpp}");
+        }
+        // 2401484 x 8 bits in 1e6 / 33 - 3000 = 27303 us: 703.6 -> 704 Mb/s
+        assert_eq!(sender_need_mbps(eight, 30, 3_000), 704);
+        // 1e7 / 330 = 30303.03 us: 30303 us of lateness leaves 0.03 us, 30304 nothing
+        assert_eq!(
+            sender_need_mbps(eight, 30, 30_303),
+            (eight * 8 * 330).div_ceil(10)
+        );
+        assert_eq!(sender_need_mbps(eight, 30, 30_304), u64::MAX);
+        assert_eq!(sender_need_mbps(eight, 30, u32::MAX), u64::MAX);
+        assert_eq!(sender_need_mbps(0, 30, 3_000), 0);
+        assert_eq!(sender_need_mbps(eight, 0, 3_000), 0);
+        let late = |lateness_us, pct| {
+            decide(&PaceInputs {
+                own_link_mbps: Some(10_000),
+                receiver_link_mbps: Some(1000),
+                frame_wire_bytes: eight,
+                fps: 30,
+                congestion_pct: pct,
+                lateness_us,
+                ..PaceInputs::default()
+            })
+        };
+        assert_eq!(late(3_000, 50), paced(704, PaceSource::Congestion));
+        // 721 x 99 % = 713.8, truncated like every factor
+        assert_eq!(late(3_000, 99), paced(713, PaceSource::Congestion));
+        // 4.5 ms: the need (744) is over the frame spread (721): no cut at all
+        assert_eq!(late(4_500, 50), paced(721, PaceSource::FrameSpread));
     }
 }
