@@ -89,6 +89,8 @@ jobs:
         run: cargo nextest run --locked -p av-ndi
       - name: Run tests (frame-tap)
         run: cargo nextest run --locked -p frame-tap
+      - name: Run tests (preview-layout)
+        run: cargo nextest run --locked -p preview-layout
       - name: Run tests (vdisplay)
         run: cargo nextest run --locked -p vdisplay
       - name: Run tests (vdisplay-config)
