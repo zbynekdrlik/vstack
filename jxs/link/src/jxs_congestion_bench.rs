@@ -802,7 +802,7 @@ fn the_frame_spread_program_output_never_overflows_a_usb_receiver_nic() {
 /// 10th, on 1.5 ms) still costs the packet thread its time, so the floor counts it: left out as a
 /// stall, the cut landed where the sender could not keep up and its own backlog lifted it again
 /// (184 and 150 congestion pace changes after 30 s, against 0). The frame after such a spike waits
-/// its overrun (up to 35.3 ms behind 40 ms), never more than the spike, and the climb back at
+/// its overrun (up to 35.3 ms behind 40 ms), never more than the spike - 4 ms, and the climb back at
 /// ~112 s loses as at 20 ms.
 #[test]
 fn a_late_sender_on_a_download_keeps_its_queue_and_steadies_its_pace() {
@@ -827,8 +827,9 @@ fn a_late_sender_on_a_download_keeps_its_queue_and_steadies_its_pace() {
         });
         assert_eq!(o.frames_past_the_pool, 0, "{at}: frames dropped busy");
         // no backlog: a frame waits at most one interval; behind a spike, at most that spike's own
-        // overrun (the spike + the 2 ms produce offset + ~26.7 ms of wire at 8 bpp - one
-        // interval = the spike - 4.67 ms), so a floor that cuts under the sender shows here too
+        // overrun (the spike + the 2 ms produce offset + ~26.65 ms of wire at 8 bpp - one
+        // interval = the spike - 4.69 ms, as measured), so a floor that cuts under the sender shows
+        // here too
         let wait_bound_us = spike.map_or(FRAME_US, |(_, l): (u64, f64)| l - 4_000.0);
         assert!(
             o.max_queue_wait_us < wait_bound_us,
