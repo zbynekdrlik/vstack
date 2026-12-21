@@ -289,6 +289,7 @@ fn the_header_declares_exactly_the_functions_the_library_exports() {
             "cbjxs_set_sender",
             "cbjxs_take_error",
             "cbjxs_take_hold_stats",
+            "cbjxs_take_window_line",
         ]
     );
     for name in &declared {
@@ -408,7 +409,7 @@ fn link_into_shared_object(dir: &Path, flags: &[&str]) -> PathBuf {
                    + (int)cbjxs_local_port(rx) + (int)cbjxs_abi_version()\n\
                    + cbjxs_set_max_bpp(rx, 6) + cbjxs_set_late_ms(rx, 1087) + (int)cbjxs_recv_buffer_bytes(rx)\n\
                    + cbjxs_set_decoder_cores(rx, \"8-11\") + cbjxs_set_hold_ms(rx, 20)\n\
-                   + cbjxs_set_sender(rx, \"10.0.0.5\");\n\
+                   + cbjxs_set_sender(rx, \"10.0.0.5\") + (int)cbjxs_take_window_line(rx, e, sizeof e);\n\
            cbjxs_hold_stats h; r += cbjxs_take_hold_stats(rx, &h);\n\
            cbjxs_close(rx);\n\
            /* issue 1387 slice 3: the sender's ABI rides in the same archive */\n\
