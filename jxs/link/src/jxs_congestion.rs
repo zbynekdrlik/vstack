@@ -905,6 +905,31 @@ mod tests {
         assert_eq!(judge(501), PathState::Overuse);
     }
 
+    /// The quiet envelope is a level's last [`BASE_REPORTS`] full-pace stretches: a 7 ms one stays
+    /// in it through 29 quiet 4 ms reports after it and is gone after the 30th.
+    #[test]
+    fn the_quiet_envelope_keeps_its_last_base_reports() {
+        let judge = |quiet_after: u32| {
+            let mut c = Congestion::default();
+            let tx = 20_000;
+            c.on_report(&rep(1, 0, tx + 4_000, tx), 1.0);
+            c.on_report(&rep(2, 0, tx + 7_000, tx), 2.0);
+            for k in 3..3 + quiet_after {
+                c.on_report(&rep(k, 0, tx + 4_000, tx), k as f64);
+            }
+            // 3.4 ms over the base (> the 3 ms bound), 0.4 ms over a 7 ms envelope
+            let k = 3 + quiet_after;
+            c.on_report(&rep(k, 0, tx + 7_400, tx), k as f64).state
+        };
+        assert_eq!(BASE_REPORTS, 30);
+        assert_ne!(
+            judge(29),
+            PathState::Overuse,
+            "the 7 ms stretch is still in it"
+        );
+        assert_eq!(judge(30), PathState::Overuse, "the 7 ms stretch is gone");
+    }
+
     /// vstack#121: a delay overuse read over the sender's own backlog still reads overuse and still
     /// asks the auto bpp (owner 21.12.2026, camera-box#1637), but holds the pace factor; a lost
     /// slice on such a report still cuts it, and without the backlog the same delay cuts as before.

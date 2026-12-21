@@ -487,6 +487,11 @@ mod tests {
         assert_eq!(sender_need_mbps(eight, 30, 30_304), u64::MAX);
         assert_eq!(sender_need_mbps(eight, 30, u32::MAX), u64::MAX);
         assert_eq!(sender_need_mbps(0, 30, 3_000), 0);
+        assert_eq!(
+            sender_need_mbps(0, 30, u32::MAX),
+            0,
+            "an empty frame needs nothing"
+        );
         assert_eq!(sender_need_mbps(eight, 0, 3_000), 0);
         let late = |lateness_us, pct| {
             decide(&PaceInputs {

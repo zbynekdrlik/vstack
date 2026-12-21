@@ -942,6 +942,15 @@ mod tests {
         p.on_report_t(&report(1000));
         p.set_congestion_pct(50);
         assert_eq!(p.decision().mbps, 704);
+        let mut even = PaceControl::new(0, None);
+        even.set_own_link(Some(10_000));
+        even.on_frames(1920, 1080, 8);
+        even.on_report_t(&report(1000));
+        even.changed();
+        for extra_us in [3_000.0, 1_000.0, 9_000.0, 2_000.0] {
+            even.on_wire((bytes_us + extra_us) / 1000.0);
+        }
+        assert_eq!(even.lateness_p50_us(), 2_000, "of four: the lower middle");
         let mut early = PaceControl::new(0, None);
         early.set_own_link(Some(10_000));
         early.on_frames(1920, 1080, 8);
