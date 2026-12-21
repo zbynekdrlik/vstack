@@ -94,8 +94,9 @@ pub struct PaceControl {
     /// The sender is behind its own frames (module doc, vstack#121): no congestion factor.
     own_backlog: bool,
     /// The status window's longest queue wait a report held (100 ns, each report's window, what
-    /// decides a held overuse) and its frames taken in the own backlog.
-    window_report_backlog_100ns: i64,
+    /// decides a held overuse; `None` = no report judged in the window) and its frames taken in
+    /// the own backlog.
+    window_report_backlog_100ns: Option<i64>,
     window_backlogged: u64,
     /// The status window's paced frames' lateness (us, the ones the floor counts): sum and count.
     window_lateness_sum_us: i64,
@@ -159,7 +160,7 @@ impl PaceControl {
             lateness_us: std::collections::VecDeque::with_capacity(SEND_SPANS),
             queue_waits: std::collections::VecDeque::with_capacity(QUEUE_WAITS),
             own_backlog: false,
-            window_report_backlog_100ns: 0,
+            window_report_backlog_100ns: None,
             window_backlogged: 0,
             window_lateness_sum_us: 0,
             window_lateness_frames: 0,
@@ -222,7 +223,8 @@ impl PaceControl {
         // there, the queuing delay still covers the path (review round 2)
         let line_rate = self.current.is_some_and(|d| d.mbps == 0);
         let backlog_max_100ns = self.queue_wait_in_window_100ns(r.last_timecode_100ns);
-        self.window_report_backlog_100ns = self.window_report_backlog_100ns.max(backlog_max_100ns);
+        self.window_report_backlog_100ns =
+            Some((self.window_report_backlog_100ns.unwrap_or(0)).max(backlog_max_100ns));
         let send_span_us = (!spans.is_empty() && !line_rate)
             .then(|| spans[(spans.len() - 1) / 2].max(wire_floor_us.unwrap_or(0)));
         let before = self.congestion.state();
@@ -459,7 +461,7 @@ impl PaceControl {
     /// The status line's pace fields; the window's own-backlog fields start over.
     pub fn fill(&mut self, w: &mut crate::jxs_link::SendWindow) {
         w.own_backlog_ms_max =
-            std::mem::take(&mut self.window_report_backlog_100ns) as f64 / 10_000.0;
+            (self.window_report_backlog_100ns.take()).map(|b| b as f64 / 10_000.0);
         w.own_backlogged = std::mem::take(&mut self.window_backlogged);
         let (sum_us, frames) = (
             std::mem::take(&mut self.window_lateness_sum_us),
@@ -925,7 +927,7 @@ mod tests {
         p.fill(&mut w);
         assert_eq!(
             (w.own_backlog_ms_max, w.own_backlogged),
-            (0.0, 2),
+            (Some(0.0), 2),
             "the window's one report (before these frames) held none of their waits"
         );
         p.on_report_t(&ReceiverReport {
@@ -934,7 +936,7 @@ mod tests {
         });
         p.set_congestion_pct(50);
         p.fill(&mut w);
-        assert_eq!((w.own_backlog_ms_max, w.own_backlogged), (33.3334, 0));
+        assert_eq!((w.own_backlog_ms_max, w.own_backlogged), (Some(33.3334), 0));
         assert_eq!(
             p.on_frame_taken(TC + 999_999, 83_332).map(|d| d.source),
             Some(PaceSource::Congestion),
@@ -949,7 +951,7 @@ mod tests {
         p.fill(&mut again);
         assert_eq!(
             (again.own_backlog_ms_max, again.own_backlogged),
-            (0.0, 0),
+            (Some(0.0), 0),
             "a fresh window"
         );
     }

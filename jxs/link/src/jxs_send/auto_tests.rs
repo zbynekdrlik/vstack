@@ -462,14 +462,16 @@ fn the_window_reads_the_waits_and_the_lateness_the_packet_thread_gives_the_pace(
     assert_eq!(windows.len(), 2, "two status windows within 16 s");
     let (burst, steady) = (windows[0], windows[1]);
     assert!(
-        burst.reports > 0 && burst.own_backlog_ms_max > 33.4 && burst.own_backlogged > 0,
+        burst.reports > 0
+            && burst.own_backlog_ms_max.is_some_and(|m| m > 33.4)
+            && burst.own_backlogged > 0,
         "the third frame of a burst waits behind its own sender: {}",
         burst.status_line()
     );
     assert!(
         steady.reports > 0
             && steady.frames > 0
-            && steady.own_backlog_ms_max < 33.3
+            && steady.own_backlog_ms_max.is_some_and(|m| m < 33.3)
             && steady.own_backlogged == 0,
         "a steady link never waits an interval: {}",
         steady.status_line()
