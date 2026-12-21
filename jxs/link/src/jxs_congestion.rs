@@ -389,11 +389,12 @@ impl Congestion {
         )
     }
 
-    /// A judged stretch into its level's quiet envelope (fed at the full pace only).
+    /// A judged stretch into its level's quiet envelope (fed at the full pace only). One a call,
+    /// so an `if` caps it: a `while` there is a loop a mutant makes endless (ci-mutants).
     fn feed_envelope(&mut self, regime: Option<u32>, stretch: i64) {
         let quiet = self.quiet_envelope.entry(regime).or_default();
         quiet.push_back(stretch);
-        while quiet.len() > BASE_REPORTS {
+        if quiet.len() > BASE_REPORTS {
             quiet.pop_front();
         }
     }
