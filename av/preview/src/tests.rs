@@ -52,6 +52,54 @@ fn layout_3_scales_with_the_screen() {
 }
 
 #[test]
+fn a_1080p_screen_is_all_layout() {
+    let l = layout(1920, 1080);
+    assert_eq!(l.band, rect(0, 0, 1920, 810));
+    assert_eq!(l.rest, [rect(1920, 0, 0, 1080), rect(0, 1080, 1920, 0)]);
+}
+
+#[test]
+fn a_bigger_screen_keeps_the_1080p_layout_at_its_top_left() {
+    let big = layout(3840, 2160);
+    let hd = layout(1920, 1080);
+    assert_eq!(
+        (big.camera, big.tiles, big.tile_row, big.panels, big.band),
+        (hd.camera, hd.tiles, hd.tile_row, hd.panels, hd.band)
+    );
+    assert_eq!(
+        big.rest,
+        [rect(1920, 0, 1920, 1080), rect(0, 1080, 3840, 1080)]
+    );
+    // only one side bigger: the area stays 1080p
+    assert_eq!(layout(2560, 1080).camera, hd.camera);
+    assert_eq!(
+        layout(2560, 1080).rest,
+        [rect(1920, 0, 640, 1080), rect(0, 1080, 2560, 0)]
+    );
+    assert_eq!(
+        layout(1920, 1200).rest,
+        [rect(1920, 0, 0, 1080), rect(0, 1080, 1920, 120)]
+    );
+}
+
+#[test]
+fn a_screen_of_another_shape_gets_a_16_by_9_area_so_nothing_is_stretched() {
+    // 5:4: the area is as wide as the screen
+    let l = layout(1280, 1024);
+    assert_eq!(l.camera, rect(160, 0, 960, 540));
+    assert_eq!(l.tile_row, rect(0, 540, 1280, 180));
+    assert_eq!(l.rest, [rect(1280, 0, 0, 720), rect(0, 720, 1280, 304)]);
+    // wider than 16:9: the area is as high as the screen
+    let l = layout(1600, 720);
+    assert_eq!(l.camera, rect(160, 0, 960, 540));
+    assert_eq!(l.rest, [rect(1280, 0, 320, 720), rect(0, 720, 1600, 0)]);
+    // portrait
+    let l = layout(1080, 1920);
+    assert_eq!(l.band, rect(0, 0, 1080, 456));
+    assert_eq!(l.rest, [rect(1080, 0, 0, 607), rect(0, 607, 1080, 1313)]);
+}
+
+#[test]
 fn the_tiles_are_ableset_camera_info_pvw_pgm_from_the_interkom_quadrants() {
     // strih-snv "Interkom": PVW top left, PGM top right, Camera info bottom left, Ableset bottom right
     assert_eq!(TILE_QUADRANTS, [(1, 1), (0, 1), (0, 0), (1, 0)]);
@@ -223,8 +271,8 @@ fn each_tile_shows_its_interkom_quadrant_halved() {
         stride: 64,
         fourcc: BGRA,
     };
-    // a 16x8 screen: tiles 4x2 in rows 6..8
-    let l = layout(16, 8);
+    // a 16x9 screen: tiles 4x2 in rows 7..9
+    let l = layout(16, 9);
     let stride = 16 * 4;
     let mut row = vec![0u8; stride * l.tile_row.h as usize];
     draw_tiles(&p, &l, &mut row, stride);
@@ -287,6 +335,108 @@ fn the_mailbox_works_across_threads() {
     let (mut seen, mut out) = (0, Vec::new());
     assert!(m.take_newer(&mut seen, &mut out));
     assert_eq!((seen, out), (50, vec![50; 4]));
+}
+
+#[test]
+fn the_mailbox_hands_over_while_both_sides_run() {
+    let m = Arc::new(Mailbox::default());
+    let producer = {
+        let m = Arc::clone(&m);
+        std::thread::spawn(move || {
+            for i in 1..=3000u32 {
+                let mut buf = i.to_le_bytes().to_vec();
+                m.put(&mut buf);
+                if i % 100 == 0 {
+                    std::thread::yield_now();
+                }
+            }
+        })
+    };
+    let (mut seen, mut out, mut last, mut takes) = (0u64, Vec::new(), 0u32, 0);
+    let start = Instant::now();
+    while last < 3000 {
+        assert!(start.elapsed() < Duration::from_secs(10), "stuck at {last}");
+        if m.take_newer(&mut seen, &mut out) {
+            let got = u32::from_le_bytes(out[..4].try_into().unwrap());
+            // always newer than the last one taken, and the buffer that sequence number put
+            assert!(got > last, "{got} after {last}");
+            assert_eq!(seen, u64::from(got));
+            (last, takes) = (got, takes + 1);
+        }
+    }
+    producer.join().unwrap();
+    assert!(takes >= 1);
+    assert!(!m.take_newer(&mut seen, &mut out), "the last one was taken");
+}
+
+#[test]
+fn a_failing_screen_is_logged_at_once_then_every_300th_time() {
+    let logged: Vec<u64> = (1..=901).filter(|&n| write_error_due(n)).collect();
+    assert_eq!(logged, [1, 300, 600, 900]);
+}
+
+#[test]
+fn the_feeds_run_only_while_a_monitor_is_connected() {
+    assert_eq!(feed_change(true, false), FeedChange::Start);
+    assert_eq!(feed_change(false, true), FeedChange::Stop);
+    assert_eq!(feed_change(true, true), FeedChange::Keep);
+    assert_eq!(feed_change(false, false), FeedChange::Keep);
+}
+
+#[test]
+fn tiles_are_cut_at_most_every_25_ms() {
+    let t0 = Instant::now();
+    let ms = |n| t0 + Duration::from_millis(n);
+    assert!(tile_due(None, t0));
+    assert!(!tile_due(Some(t0), ms(24)));
+    assert!(tile_due(Some(t0), ms(25)));
+    // a 60 fps interkom gives every second picture, a 30 fps one every picture
+    let cut = |every: u64| {
+        let mut last = None;
+        (0..60u64)
+            .filter(|i| {
+                let now = t0 + Duration::from_micros(i * every);
+                let due = tile_due(last, now);
+                if due {
+                    last = Some(now);
+                }
+                due
+            })
+            .count()
+    };
+    assert_eq!(cut(16_667), 30);
+    assert_eq!(cut(33_333), 60);
+    // a clock that went back cuts nothing until it passes the last cut
+    assert!(!tile_due(Some(ms(50)), ms(10)));
+}
+
+#[test]
+fn the_screen_takes_a_camera_picture_at_once_panels_soon_and_everything_each_second() {
+    use ScreenWrite::*;
+    let ms = Duration::from_millis;
+    // first turn, and each second
+    assert_eq!(screen_write(false, false, None, None), Everything);
+    assert_eq!(
+        screen_write(true, true, Some(ms(5)), Some(ms(1000))),
+        Everything
+    );
+    assert_eq!(
+        screen_write(false, false, Some(ms(5)), Some(ms(999))),
+        Nothing
+    );
+    // a camera picture goes out at once
+    assert_eq!(screen_write(true, false, Some(ms(1)), Some(ms(10))), Band);
+    // new panels ride on the next camera picture, or go alone after 100 ms
+    assert_eq!(
+        screen_write(false, true, Some(ms(99)), Some(ms(500))),
+        Nothing
+    );
+    assert_eq!(
+        screen_write(false, true, Some(ms(100)), Some(ms(500))),
+        Band
+    );
+    assert_eq!(screen_write(false, true, None, Some(ms(500))), Band);
+    assert_eq!(screen_write(false, false, None, Some(ms(500))), Nothing);
 }
 
 fn faces(activity: &str, list: &[(u32, u32, u32, u32)], locked: Option<usize>) -> Faces {
@@ -592,6 +742,65 @@ fn an_autofocus_that_never_answers_costs_the_timeout_only() {
     assert!(hold.join().unwrap(), "fetch_faces never connected");
 }
 
+/// A local server that accepts once and drips `bytes`, one every `every`, ignoring a closed peer.
+fn serve_dripping(bytes: Vec<u8>, every: Duration) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let Ok((mut s, _)) = listener.accept() else {
+            return;
+        };
+        let mut req = [0u8; 512];
+        let _ = s.read(&mut req);
+        for b in bytes {
+            if s.write_all(&[b]).is_err() {
+                return;
+            }
+            std::thread::sleep(every);
+        }
+    });
+    addr
+}
+
+#[test]
+fn a_reply_that_trickles_in_costs_the_timeout_only() {
+    // a whole reply, one byte every 30 ms: about 4 s in all
+    let addr = serve_dripping(reply("HTTP/1.1 200 OK", BODY), Duration::from_millis(30));
+    let start = Instant::now();
+    assert_eq!(fetch_faces(addr, Duration::from_millis(200)), None);
+    assert!(
+        start.elapsed() < Duration::from_millis(400),
+        "{:?}",
+        start.elapsed()
+    );
+    // the same reply at once is read
+    let (addr, server) = serve_once(reply("HTTP/1.1 200 OK", BODY));
+    assert!(fetch_faces(addr, Duration::from_millis(200)).is_some());
+    server.join().unwrap();
+}
+
+#[test]
+fn a_reply_longer_than_any_agreed_one_is_refused() {
+    // valid JSON, padded in front past 64 KiB
+    let body = format!("{}{BODY}", " ".repeat(64 * 1024));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut req = [0u8; 512];
+        let _ = s.read(&mut req);
+        // the reader may hang up before it all went out
+        let _ = s.write_all(&reply("HTTP/1.1 200 OK", &body));
+    });
+    assert_eq!(fetch_faces(addr, Duration::from_millis(500)), None);
+    server.join().unwrap();
+    // just under the cap it is read
+    let body = format!("{}{BODY}", " ".repeat(60 * 1024));
+    let (addr, server) = serve_once(reply("HTTP/1.1 200 OK", &body));
+    assert!(fetch_faces(addr, Duration::from_millis(500)).is_some());
+    server.join().unwrap();
+}
+
 #[test]
 fn faces_older_than_a_second_are_not_drawn() {
     let at = Instant::now();
@@ -614,6 +823,242 @@ fn autofocus_answering_or_not_is_logged_once_per_change() {
     assert_eq!(faces_log_line(Some(false), false), None);
     assert_eq!(faces_log_line(Some(true), false), Some(off));
     assert_eq!(faces_log_line(Some(false), true), Some(on));
+}
+
+// ----- autofocus's side panels (/api/panels, autofocus#5) -----
+
+/// Both panels as `/api/panels` sends them: left panel pixel (x, y) is [x, y, 1, 255] (x and y
+/// truncated to a byte), the right one [x, y, 2, 255].
+fn panels() -> Vec<u8> {
+    let (w, h) = PANEL_SIZE;
+    [coords(w, h, 1), coords(w, h, 2)].concat()
+}
+
+fn panels_reply(status: &str, extra: &str, body: &[u8]) -> Vec<u8> {
+    let mut v = format!(
+        "{status}\r\nx-panel-width: 240\r\nx-panel-height: 810\r\nx-panel-count: 2\r\nx-panel-format: BGRA\r\n{extra}content-length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    v.extend_from_slice(body);
+    v
+}
+
+#[test]
+fn the_panels_sit_left_and_right_of_the_camera() {
+    let l = layout(1920, 1080);
+    assert_eq!(l.panels, [rect(0, 0, 240, 810), rect(1680, 0, 240, 810)]);
+    assert_eq!(PANEL_BYTES, 1_555_200);
+    // 1366x768 holds a 1365x767 area: the panels fill it beside the camera, the rest is outside
+    let l = layout(1366, 768);
+    assert_eq!(l.camera, rect(171, 0, 1023, 576));
+    assert_eq!(l.panels, [rect(0, 0, 171, 576), rect(1194, 0, 171, 576)]);
+    assert_eq!(l.band, rect(0, 0, 1365, 576));
+    assert_eq!(l.rest, [rect(1365, 0, 1, 767), rect(0, 767, 1366, 1)]);
+    // an odd camera margin (1918x1080 holds a 1918x1078 area): the right panel takes the extra
+    // column
+    let l = layout(1918, 1080);
+    assert_eq!(l.camera, rect(240, 0, 1437, 809));
+    assert_eq!(l.panels, [rect(0, 0, 240, 809), rect(1677, 0, 241, 809)]);
+    assert_eq!(l.rest, [rect(1918, 0, 0, 1078), rect(0, 1078, 1918, 2)]);
+}
+
+#[test]
+fn a_panels_reply_is_read_with_its_tag() {
+    let body = panels();
+    let got = parse_panels_response(&panels_reply(
+        "HTTP/1.1 200 OK",
+        "ETag: \"p-17\"\r\n",
+        &body,
+    ));
+    assert_eq!(
+        got,
+        Some(PanelsReply::New {
+            etag: Some("\"p-17\"".into()),
+            pixels: body.clone()
+        })
+    );
+    // header names in any case, no tag
+    let ok = panels_reply("HTTP/1.1 200 OK", "", &body);
+    let head = std::str::from_utf8(&ok[..ok.len() - body.len()])
+        .unwrap()
+        .replace("x-panel-width", "X-Panel-Width");
+    let raw = [head.as_bytes(), &body].concat();
+    assert_eq!(
+        parse_panels_response(&raw),
+        Some(PanelsReply::New {
+            etag: None,
+            pixels: body
+        })
+    );
+    assert_eq!(
+        parse_panels_response(b"HTTP/1.1 304 Not Modified\r\netag: \"p-17\"\r\n\r\n"),
+        Some(PanelsReply::Unchanged)
+    );
+}
+
+#[test]
+fn panels_of_another_size_or_format_are_refused() {
+    let body = panels();
+    let ok = panels_reply("HTTP/1.1 200 OK", "", &body);
+    assert!(parse_panels_response(&ok).is_some());
+    let swap = |from: &str, to: &str| {
+        let head = std::str::from_utf8(&ok[..ok.len() - body.len()])
+            .unwrap()
+            .replace(from, to);
+        [head.as_bytes(), &body].concat()
+    };
+    for (from, to) in [
+        ("x-panel-width: 240", "x-panel-width: 241"),
+        ("x-panel-height: 810", "x-panel-height: 800"),
+        ("x-panel-count: 2", "x-panel-count: 1"),
+        ("x-panel-format: BGRA", "x-panel-format: RGBA"),
+        ("x-panel-format: BGRA", "x-panel-colours: BGRA"),
+        ("HTTP/1.1 200 OK", "HTTP/1.1 404 Not Found"),
+        ("HTTP/1.1 200 OK", "RTSP/1.0 200 OK"),
+    ] {
+        assert_eq!(parse_panels_response(&swap(from, to)), None, "{to}");
+    }
+    assert!(matches!(
+        parse_panels_response(&swap("BGRA", "bgra")),
+        Some(PanelsReply::New { .. })
+    ));
+    // a body one byte short or long
+    for len in [PANEL_BYTES - 1, PANEL_BYTES + 1] {
+        let raw = panels_reply("HTTP/1.1 200 OK", "", &vec![7u8; len]);
+        assert_eq!(parse_panels_response(&raw), None, "{len}");
+    }
+    // a tag that would break the next request's header is dropped, the panels kept
+    let raw = panels_reply("HTTP/1.1 200 OK", "etag: \"a\u{7f}b\"\r\n", &body);
+    assert_eq!(
+        parse_panels_response(&raw),
+        Some(PanelsReply::New {
+            etag: None,
+            pixels: body
+        })
+    );
+}
+
+#[test]
+fn the_panels_are_fetched_whole_and_asked_for_with_their_tag() {
+    let body = panels();
+    let (addr, server) = serve_once(panels_reply("HTTP/1.1 200 OK", "etag: \"p-1\"\r\n", &body));
+    let got = fetch_panels(addr, Duration::from_millis(500), None);
+    let req = server.join().unwrap();
+    assert!(req.starts_with("GET /api/panels HTTP/1.1\r\n"), "{req}");
+    assert!(!req.to_ascii_lowercase().contains("if-none-match"), "{req}");
+    assert!(req.ends_with("\r\n\r\n"), "{req}");
+    assert_eq!(
+        got,
+        Some(PanelsReply::New {
+            etag: Some("\"p-1\"".into()),
+            pixels: body
+        })
+    );
+    let (addr, server) = serve_once(b"HTTP/1.1 304 Not Modified\r\n\r\n".to_vec());
+    let got = fetch_panels(addr, Duration::from_millis(500), Some("\"p-1\""));
+    let req = server.join().unwrap();
+    assert!(req.contains("\r\nIf-None-Match: \"p-1\"\r\n"), "{req}");
+    assert!(req.ends_with("\r\n\r\n"), "{req}");
+    assert_eq!(got, Some(PanelsReply::Unchanged));
+    // nothing listens
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    assert_eq!(fetch_panels(port, Duration::from_millis(300), None), None);
+}
+
+#[test]
+fn panels_stay_while_confirmed_and_go_black_a_second_after_the_last_answer() {
+    let t0 = Instant::now();
+    let s = |ms| t0 + Duration::from_millis(ms);
+    let new = |tag: &str| {
+        Some(PanelsReply::New {
+            etag: Some(tag.into()),
+            pixels: vec![tag.len() as u8],
+        })
+    };
+    let mut poll = PanelPoll::default();
+    assert_eq!(poll.etag(), None);
+    // no autofocus from the start: nothing on the screen to clear
+    assert_eq!(poll.answered(None, s(0)), PanelUpdate::Keep);
+    assert_eq!(poll.answered(None, s(5000)), PanelUpdate::Keep);
+    assert_eq!(poll.answered(new("a"), s(5000)), PanelUpdate::Draw(vec![1]));
+    assert_eq!(poll.etag(), Some("a"));
+    assert_eq!(
+        poll.answered(Some(PanelsReply::Unchanged), s(5900)),
+        PanelUpdate::Keep
+    );
+    // the 304 at 5.9 s confirmed them: a miss is fine up to 6.9 s
+    assert_eq!(poll.answered(None, s(6900)), PanelUpdate::Keep);
+    assert_eq!(poll.etag(), Some("a"));
+    assert_eq!(poll.answered(None, s(6901)), PanelUpdate::Clear);
+    // blacked out once; the next read asks without a tag, so it gets whole panels
+    assert_eq!(poll.etag(), None);
+    assert_eq!(poll.answered(None, s(9000)), PanelUpdate::Keep);
+    assert_eq!(
+        poll.answered(new("bb"), s(9100)),
+        PanelUpdate::Draw(vec![2])
+    );
+    assert_eq!(poll.etag(), Some("bb"));
+    assert_eq!(poll.answered(None, s(10_100)), PanelUpdate::Keep);
+    assert_eq!(poll.answered(None, s(10_101)), PanelUpdate::Clear);
+}
+
+#[test]
+fn the_panels_are_copied_beside_the_camera_and_nothing_else_changes() {
+    let l = layout(1920, 1080);
+    let stride = 1920 * 4;
+    let mut dst = vec![9u8; stride * 1080];
+    draw_panels(&panels(), &l, &mut dst, stride);
+    assert_eq!(px(&dst, stride, 0, 0), [0, 0, 1, 255]);
+    assert_eq!(px(&dst, stride, 239, 809), [239, (809 % 256) as u8, 1, 255]);
+    assert_eq!(px(&dst, stride, 1680, 0), [0, 0, 2, 255]);
+    assert_eq!(
+        px(&dst, stride, 1919, 809),
+        [239, (809 % 256) as u8, 2, 255]
+    );
+    for (x, y) in [(240, 0), (1679, 809), (0, 810), (1919, 810)] {
+        assert_eq!(px(&dst, stride, x, y), [9; 4], "({x}, {y})");
+    }
+    // a 720p screen: each 240x810 panel scaled into 160x540
+    let l = layout(1280, 720);
+    let stride = 1280 * 4;
+    let mut dst = vec![9u8; stride * 720];
+    draw_panels(&panels(), &l, &mut dst, stride);
+    assert_eq!(px(&dst, stride, 159, 539), [238, (808 % 256) as u8, 1, 255]);
+    assert_eq!(px(&dst, stride, 1120 + 3, 2), [4, 3, 2, 255]);
+    assert_eq!(px(&dst, stride, 160, 0), [9; 4]);
+}
+
+#[test]
+fn anything_but_whole_panels_blacks_them_out() {
+    let l = layout(1920, 1080);
+    let stride = 1920 * 4;
+    for pixels in [Vec::new(), vec![5u8; PANEL_BYTES - 4]] {
+        let mut dst = vec![9u8; stride * 1080];
+        draw_panels(&pixels, &l, &mut dst, stride);
+        for (x, y) in [(0, 0), (239, 809), (1680, 0), (1919, 809)] {
+            assert_eq!(px(&dst, stride, x, y), [0, 0, 0, 255], "({x}, {y})");
+        }
+        for (x, y) in [(240, 0), (1679, 809), (0, 810)] {
+            assert_eq!(px(&dst, stride, x, y), [9; 4], "({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn the_panels_log_only_when_they_start_or_stop_coming() {
+    let on =
+        "preview: autofocus sends its panels, layout 3 shows them beside the camera (vstack#119)";
+    let off = "preview: no panels from autofocus at 127.0.0.1:8797, layout 3 keeps the sides black (vstack#119)";
+    assert_eq!(panels_log_line(None, true), Some(on));
+    assert_eq!(panels_log_line(None, false), Some(off));
+    assert_eq!(panels_log_line(Some(true), true), None);
+    assert_eq!(panels_log_line(Some(false), false), None);
+    assert_eq!(panels_log_line(Some(true), false), Some(off));
+    assert_eq!(panels_log_line(Some(false), true), Some(on));
 }
 
 #[cfg(unix)]
@@ -679,6 +1124,58 @@ mod framebuffer_write {
                 assert_eq!(*b, if inside { c[i] } else { 0 }, "{r:?} byte {i}");
             }
         }
+    }
+
+    #[test]
+    fn a_narrower_block_lands_row_by_row_at_its_place() {
+        // a 5x4 screen (stride 20); a 3x2 block of stride 12 at (2, 1)
+        let block: Vec<u8> = (100..124).collect();
+        let f = tempfile::tempfile().unwrap();
+        f.set_len(80).unwrap();
+        write_block_at(&f, &block, 12, 20, rect(2, 1, 3, 2)).unwrap();
+        let got = file_bytes(&f, 80);
+        let mut want = vec![0u8; 80];
+        want[28..40].copy_from_slice(&block[..12]);
+        want[48..60].copy_from_slice(&block[12..]);
+        assert_eq!(got, want);
+        // only the first `to.w` pixels of a wider block row go out
+        let f = tempfile::tempfile().unwrap();
+        f.set_len(80).unwrap();
+        write_block_at(&f, &block, 12, 20, rect(0, 2, 2, 2)).unwrap();
+        let got = file_bytes(&f, 80);
+        let mut want = vec![0u8; 80];
+        want[40..48].copy_from_slice(&block[..8]);
+        want[60..68].copy_from_slice(&block[12..20]);
+        assert_eq!(got, want);
+        // whole screen rows from a block laid out like the screen
+        let rows: Vec<u8> = (0..40).collect();
+        let f = tempfile::tempfile().unwrap();
+        f.set_len(80).unwrap();
+        write_block_at(&f, &rows, 20, 20, rect(0, 1, 5, 2)).unwrap();
+        let got = file_bytes(&f, 80);
+        assert_eq!(
+            (&got[..20], &got[20..60], &got[60..]),
+            (&[0u8; 20][..], &rows[..], &[0u8; 20][..])
+        );
+    }
+
+    #[test]
+    fn a_block_too_short_or_too_narrow_is_an_error() {
+        let f = tempfile::tempfile().unwrap();
+        let block = vec![1u8; 23];
+        for (stride_b, r) in [
+            (12, rect(0, 0, 3, 2)), // needs 24 bytes
+            (8, rect(0, 0, 3, 1)),  // 12 bytes a row from rows of 8
+            (12, rect(3, 0, 3, 1)), // past the screen's right edge
+        ] {
+            let e = write_block_at(&f, &block, stride_b, 20, r).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{r:?}");
+        }
+        // the last row needs only its own pixels, not a whole block row
+        write_block_at(&f, &block[..20], 12, 20, rect(0, 0, 2, 2)).unwrap();
+        // no rows: nothing to write, even from an empty block
+        write_block_at(&f, &[], 12, 20, rect(1, 0, 3, 0)).unwrap();
+        assert_eq!(f.metadata().unwrap().len(), 20 + 8);
     }
 
     #[test]

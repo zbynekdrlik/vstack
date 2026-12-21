@@ -357,7 +357,9 @@ async fn run_capture_loop(
     }
 
     // vstack#106: what the cameraman preview does, served on video.json's `display`.
-    let display_status = Arc::new(camera_box::display_status::DisplayStatus::default());
+    let display_status = Arc::new(camera_box::display_status::DisplayStatus::following(
+        Arc::clone(&preview_switch),
+    ));
 
     // Start display thread if configured (LOW PRIORITY - different core)
     let display_handle = if let Some(config) = display_config {

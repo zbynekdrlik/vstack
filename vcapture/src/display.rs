@@ -9,7 +9,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 
-use crate::preview_layout::{write_rect_at, Rect};
+use crate::preview_layout::{write_block_at, write_rect_at, Rect};
 
 // Framebuffer ioctl constants
 const FBIOGET_VSCREENINFO: libc::c_ulong = 0x4600;
@@ -330,9 +330,16 @@ impl FramebufferDisplay {
         Ok(())
     }
 
-    /// vstack#119: write `bytes` at byte `offset` of the framebuffer.
-    pub fn write_at(&self, bytes: &[u8], offset: u64) -> Result<()> {
-        self.file.write_all_at(bytes, offset)?;
+    /// vstack#119: write `block`, rows of `block_stride` bytes, to the rectangle `to` of the
+    /// screen.
+    pub fn write_block(&self, block: &[u8], block_stride: usize, to: Rect) -> Result<()> {
+        write_block_at(
+            &self.file,
+            block,
+            block_stride,
+            self.line_length as usize,
+            to,
+        )?;
         Ok(())
     }
 

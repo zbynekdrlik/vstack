@@ -191,12 +191,22 @@ paths:
   `cargo check -p vcapture --features probe --lib --target x86_64-pc-windows-gnu`.
 - **The cameraman preview has three pictures (vstack#119, owner 21.12.2026).**
   - A double press cycles strih interkom, the local camera, then layout 3, then back.
-  - Layout 3 is the camera at 3/4 of the screen, centred at the top, with autofocus's faces drawn on it, over four tiles.
-  - The tiles are cut from the SAME interkom NDI feed. They are the quadrants of the strih scene "Interkom", in the order Ableset (bottom right), Camera info (bottom left), PVW (top left), PGM (top right) (`TILE_QUADRANTS` in `av/preview`). A change to that scene on a strih moves the tiles, so check it there before blaming the camera.
-  - Faces come from autofocus's `GET 127.0.0.1:8797/api/faces` (autofocus#5), 4x a second, only while layout 3 shows. Without autofocus, layout 3 shows no faces and nothing else changes.
-  - The pure part is the `preview-layout` crate (`av/preview`), tested pixel by pixel. It is a crate of its own so each mutant tests in under a second; inside vcapture each would rebuild the capture program (~40 s, 310 mutants overran the shards). The threads (`preview-tiles`, `preview-faces`) are in `ndi_display.rs` and are excluded from mutation like vdisplay's device code.
-  - The screen is written only where it changed (`preview_layout::write_rect_at`).
-  - video.json `display.mode` names the choice (`interkom` / `camera` / `camera_info`).
+  - Layout 3: the camera at 3/4 of the area, centred at the top, with autofocus's faces drawn on it. autofocus's two panels sit beside it, four tiles below. The area is the largest 16:9 part of the screen at its top left, at most 1920x1080.
+  - The tiles are the quadrants of the strih scene "Interkom", cut from the interkom NDI feed even on a box whose preview shows another source. The order is Ableset (bottom right), Camera info (bottom left), PVW (top left), PGM (top right) (`TILE_QUADRANTS` in `av/preview`). A change to that scene on a strih moves the tiles, so check it there before blaming the camera.
+  - autofocus (127.0.0.1:8797, autofocus#5) is read 4 times a second, only while layout 3 shows:
+    - `/api/faces` gives the faces;
+    - `/api/panels` gives both side panels as ready BGRA pixels, with an ETag (owner: "autofocus veci daj robit autofocusu"). What they show is autofocus's business.
+    - Without autofocus there are no faces, and the panels go black after 1 s.
+  - Threads:
+    - `preview-tiles` lives as long as the display loop and holds an NDI receiver only while layout 3 shows on a monitor. One thread, so presses or a flapping monitor never stack receivers.
+    - `preview-af` is per showing and not joined. One turn has a 200 ms budget per read.
+  - What reaches fb0:
+    - the camera band (camera and panels, whole rows) with each camera picture;
+    - the tile row with each tile row (at most every 25 ms, so a 60 fps interkom gives 30);
+    - the whole screen once a second.
+    - fbcon is bound on the cameras (a login on tty1, its cursor blinking), and this overwrites it as the other pictures do. Never write a black area only once.
+  - The pure part is the `preview-layout` crate (`av/preview`), tested pixel by pixel. It is a crate of its own because inside vcapture each mutant would rebuild the capture program (~40 s, and 310 mutants overran the shards). The loops in `ndi_display.rs` are excluded from mutation like vdisplay's device code.
+  - video.json `display.mode` (`interkom` / `camera` / `camera_info`) reads the switch itself, so a press shows at once.
 - **video.json `display` (vstack#106) is the cameraman HDMI preview, for dcontroller#294:**
   - `display_status::DisplayStatus` is written by the display thread.
   - On and showing = `connected && drawing`. `drawing` means a framebuffer write succeeded

@@ -12,12 +12,14 @@ use crate::display::{connected_connectors, FramebufferDisplay};
 use crate::display_status::{DisplayPhase, DisplayStatus};
 use crate::ndi::NdiReceiver;
 use crate::preview_layout::{
-    draw_faces, draw_scaled, draw_tiles, faces_log_line, fetch_faces, fresh_faces, layout, Faces,
-    Layout, Mailbox, Picture, Rect, AUTOFOCUS_ADDR, FACES_EVERY,
+    draw_faces, draw_panels, draw_scaled, draw_tiles, faces_log_line, feed_change, fetch_faces,
+    fetch_panels, fresh_faces, layout, panels_log_line, screen_write, tile_due, write_error_due,
+    Faces, FeedChange, Layout, Mailbox, PanelPoll, PanelUpdate, Picture, Rect, ScreenWrite,
+    AUTOFOCUS_ADDR, FACES_EVERY,
 };
 use crate::preview_source::{
     pick_preview_source, preview_log_level, preview_log_line, resolve_followed_preview_source,
-    strih_lan_log_line, PreviewLogLevel, PreviewResolution, STRIH_DNS_NAME,
+    strih_lan_log_line, PreviewLogLevel, PreviewResolution, DEFAULT_PREVIEW_SOURCE, STRIH_DNS_NAME,
 };
 use crate::preview_tap::{PreviewSource, PreviewTap, TapFrame};
 use std::sync::Mutex;
@@ -218,72 +220,64 @@ fn render_local_preview(
     );
 }
 
-/// vstack#119: the threads that feed layout 3 besides the capture tap: the strih tiles and
-/// autofocus's faces. They run only while layout 3 is shown on a monitor.
-struct Layout3Feeds {
-    stop: Arc<AtomicBool>,
+/// vstack#119: layout 3's strih tiles. One thread for the whole display loop, so a monitor that
+/// comes and goes, or a press during an NDI search (a find window of up to 30 s cannot be cut
+/// short), never stacks receivers. It holds a receiver only while `want` is set.
+struct TileFeed {
+    want: Arc<AtomicBool>,
     tiles: Arc<Mailbox>,
-    faces: Arc<Mutex<Option<(Faces, Instant)>>>,
-    face_poll: Option<std::thread::JoinHandle<()>>,
+    /// The bytes of one row of a tile buffer: the layout's width, not the screen's.
+    stride: usize,
+    seen: u64,
 }
 
-impl Layout3Feeds {
-    /// Start both threads. They are spawned from the display thread, so they keep its nice 19 and
-    /// its cores off the capture core.
-    fn start(config: &NdiDisplayConfig, lay: Layout, stride: usize) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
+impl TileFeed {
+    /// Spawned from the display thread, so it keeps its nice 19 and its cores off the capture
+    /// core. None when no thread can be had (logged); the next showing of layout 3 tries again.
+    fn start(config: &NdiDisplayConfig, running: &Arc<AtomicBool>, lay: Layout) -> Option<Self> {
+        let want = Arc::new(AtomicBool::new(false));
         let tiles = Arc::new(Mailbox::default());
-        let faces = Arc::new(Mutex::new(None));
-        {
-            let (config, stop, tiles) = (config.clone(), Arc::clone(&stop), Arc::clone(&tiles));
-            // Not joined: a connect in progress ends with its find window (30 s) at the latest,
-            // and the display must not wait for it.
-            if let Err(e) = std::thread::Builder::new()
-                .name("preview-tiles".into())
-                .spawn(move || run_tile_feed(&config, &stop, &tiles, lay, stride))
-            {
-                tracing::warn!("preview: layout 3 shows no strih tiles, no thread: {}", e);
-            }
-        }
-        let face_poll = {
-            let (stop, faces) = (Arc::clone(&stop), Arc::clone(&faces));
-            std::thread::Builder::new()
-                .name("preview-faces".into())
-                .spawn(move || run_face_poll(&stop, &faces))
-                .map_err(|e| tracing::warn!("preview: layout 3 draws no faces, no thread: {}", e))
-                .ok()
+        let stride = lay.tile_row.w as usize * 4;
+        // The tiles are the interkom's quadrants: a box whose preview shows another source (an
+        // explicit `--display`, cam2's program monitor) still cuts them from the interkom.
+        let config = NdiDisplayConfig {
+            source_name: DEFAULT_PREVIEW_SOURCE.to_string(),
+            ..config.clone()
         };
-        Self {
-            stop,
+        let (w, t, r) = (Arc::clone(&want), Arc::clone(&tiles), Arc::clone(running));
+        std::thread::Builder::new()
+            .name("preview-tiles".into())
+            .spawn(move || run_tile_feed(&config, &r, &w, &t, lay, stride))
+            .map_err(|e| tracing::warn!("preview: layout 3 shows no strih tiles, no thread: {}", e))
+            .ok()?;
+        Some(Self {
+            want,
             tiles,
-            faces,
-            face_poll,
-        }
+            stride,
+            seen: 0,
+        })
     }
 }
 
-impl Drop for Layout3Feeds {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        // at most one poll: FACES_EVERY plus the 200 ms timeouts of one fetch
-        if let Some(t) = self.face_poll.take() {
-            let _ = t.join();
-        }
-    }
-}
-
-/// vstack#119: receive the strih interkom feed and cut it into layout 3's tile row, until `stop`.
+/// vstack#119: receive the strih interkom feed and cut it into layout 3's tile row while `want`
+/// is set, until `running` ends. Without `want` it holds no receiver (#528).
 fn run_tile_feed(
     config: &NdiDisplayConfig,
-    stop: &AtomicBool,
+    running: &AtomicBool,
+    want: &AtomicBool,
     tiles: &Mailbox,
     lay: Layout,
     stride: usize,
 ) {
-    let mut last_resolution = None;
-    let mut last_strih_lan = None;
-    let mut row = vec![0u8; stride * lay.tile_row.h as usize];
-    while !stop.load(Ordering::Relaxed) {
+    let (mut last_resolution, mut last_strih_lan) = (None, None);
+    let rows = lay.tile_row.h as usize;
+    let mut row = vec![0u8; stride * rows];
+    let wanted = || running.load(Ordering::Relaxed) && want.load(Ordering::Relaxed);
+    while running.load(Ordering::Relaxed) {
+        if !wanted() {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
         let mut receiver =
             match connect_preview_receiver(config, None, &mut last_resolution, &mut last_strih_lan)
             {
@@ -291,8 +285,8 @@ fn run_tile_feed(
                 Err(e) => {
                     tracing::warn!("preview: layout 3 tiles: {}, retrying in 5 s", e);
                     for _ in 0..50 {
-                        if stop.load(Ordering::Relaxed) {
-                            return;
+                        if !wanted() {
+                            break;
                         }
                         std::thread::sleep(Duration::from_millis(100));
                     }
@@ -303,11 +297,17 @@ fn run_tile_feed(
             "preview: layout 3 tiles from '{}' (vstack#119)",
             receiver.source_name()
         );
-        let mut last_frame = Instant::now();
-        while !stop.load(Ordering::Relaxed) {
-            match receiver.capture_held(100) {
-                Ok(Some(crate::ndi::Held::Video(v))) => {
-                    last_frame = Instant::now();
+        let (mut last_frame, mut last_cut) = (Instant::now(), None);
+        while wanted() {
+            match receiver.capture_held_video(100) {
+                Ok(Some(v)) => {
+                    let now = Instant::now();
+                    last_frame = now;
+                    // a 60 fps interkom: every second picture (memory traffic, vstack#95)
+                    if !tile_due(last_cut, now) {
+                        continue;
+                    }
+                    last_cut = Some(now);
                     let picture = Picture {
                         data: v.data(),
                         width: v.width(),
@@ -315,13 +315,13 @@ fn run_tile_feed(
                         stride: v.stride(),
                         fourcc: v.fourcc(),
                     };
-                    row.resize(stride * lay.tile_row.h as usize, 0);
+                    row.resize(stride * rows, 0);
                     draw_tiles(&picture, &lay, &mut row, stride);
                     drop(v);
                     tiles.put(&mut row);
                 }
-                Ok(_) if last_frame.elapsed() < Duration::from_secs(10) => {}
-                Ok(_) => {
+                Ok(None) if last_frame.elapsed() < Duration::from_secs(10) => {}
+                Ok(None) => {
                     tracing::warn!("preview: layout 3 tiles: no frame for 10 s, reconnecting");
                     break;
                 }
@@ -334,35 +334,115 @@ fn run_tile_feed(
     }
 }
 
-/// vstack#119: read autofocus's faces every [`FACES_EVERY`] until `stop`.
-fn run_face_poll(stop: &AtomicBool, faces: &Mutex<Option<(Faces, Instant)>>) {
+/// vstack#119: autofocus's faces and panels for layout 3, read while the feed lives. The poll
+/// thread is not joined: one turn takes at most two 200 ms reads, so a stopped poll is gone
+/// within half a second and the display never waits for it.
+struct AutofocusFeed {
+    stop: Arc<AtomicBool>,
+    faces: Arc<Mutex<Option<(Faces, Instant)>>>,
+    /// Both panels as autofocus sends them; an empty buffer blacks them out.
+    panels: Arc<Mailbox>,
+    panels_seen: u64,
+}
+
+impl AutofocusFeed {
+    fn start() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let faces = Arc::new(Mutex::new(None));
+        let panels = Arc::new(Mailbox::default());
+        let (st, fa, pa) = (Arc::clone(&stop), Arc::clone(&faces), Arc::clone(&panels));
+        if let Err(e) = std::thread::Builder::new()
+            .name("preview-af".into())
+            .spawn(move || run_autofocus_poll(&st, &fa, &pa))
+        {
+            tracing::warn!(
+                "preview: layout 3 draws no faces and no panels, no thread: {}",
+                e
+            );
+        }
+        Self {
+            stop,
+            faces,
+            panels,
+            panels_seen: 0,
+        }
+    }
+}
+
+impl Drop for AutofocusFeed {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// vstack#119: read autofocus's faces and side panels every [`FACES_EVERY`] until `stop`. The
+/// panels are asked for with their ETag, so unchanged ones cost a 304 and no copy.
+fn run_autofocus_poll(
+    stop: &AtomicBool,
+    faces: &Mutex<Option<(Faces, Instant)>>,
+    panels: &Mailbox,
+) {
     let addr = std::net::SocketAddr::from(AUTOFOCUS_ADDR);
-    let mut answered = None;
+    let timeout = Duration::from_millis(200);
+    let (mut faces_answered, mut panels_answered) = (None, None);
+    let mut poll = PanelPoll::default();
     while !stop.load(Ordering::Relaxed) {
-        let got = fetch_faces(addr, Duration::from_millis(200));
-        if let Some(line) = faces_log_line(answered, got.is_some()) {
+        let got = fetch_faces(addr, timeout);
+        if let Some(line) = faces_log_line(faces_answered, got.is_some()) {
             tracing::info!("{}", line);
-            answered = Some(got.is_some());
+            faces_answered = Some(got.is_some());
         }
         if let Some(f) = got {
             *faces.lock().unwrap_or_else(|p| p.into_inner()) = Some((f, Instant::now()));
         }
-        std::thread::sleep(FACES_EVERY);
+        let reply = fetch_panels(addr, timeout, poll.etag());
+        if let Some(line) = panels_log_line(panels_answered, reply.is_some()) {
+            tracing::info!("{}", line);
+            panels_answered = Some(reply.is_some());
+        }
+        match poll.answered(reply, Instant::now()) {
+            PanelUpdate::Draw(mut pixels) => panels.put(&mut pixels),
+            PanelUpdate::Clear => panels.put(&mut Vec::new()),
+            PanelUpdate::Keep => {}
+        }
+        let slept = Instant::now();
+        while slept.elapsed() < FACES_EVERY && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 }
 
-/// vstack#119: show layout 3, the local camera with autofocus's faces over four strih tiles,
-/// until the switch moves on (or on shutdown). The screen is written only where something
-/// changed: the camera area for a new tap frame, the tile row for a new strih frame (the capture
-/// box's USB card minds memory traffic, vstack#95). Renders and feeds only with a monitor.
+/// A framebuffer write of layout 3: counted for video.json, warned at the first failure and then
+/// every 300th, like the other pictures.
+fn note_layout_write(status: &DisplayStatus, result: Result<()>, errors: &mut u64) {
+    note_write(status, &result);
+    if let Err(e) = result {
+        *errors += 1;
+        if write_error_due(*errors) {
+            tracing::warn!(
+                "preview: layout 3 cannot write the framebuffer ({} times): {}",
+                errors,
+                e
+            );
+        }
+    }
+}
+
+/// vstack#119: show layout 3, the local camera with autofocus's faces and panels over four strih
+/// tiles, until the switch moves on (or on shutdown). Renders and feeds only with a monitor.
+/// What reaches the screen: the camera band (the camera and both panels, whole rows) with each
+/// camera picture, the tile row with each tile row, and the whole screen once a second, so
+/// whatever the console draws on fb0 goes as it does in the other pictures.
+#[allow(clippy::too_many_arguments)]
 fn render_camera_info(
     display: &mut FramebufferDisplay,
     tap: &PreviewTap,
-    running: &AtomicBool,
+    running: &Arc<AtomicBool>,
     connector_present: &mut bool,
     logged_connector_state: &mut Option<bool>,
     status: &DisplayStatus,
     config: &NdiDisplayConfig,
+    tile_feed: &mut Option<TileFeed>,
 ) {
     tracing::info!(
         "preview: showing layout 3, the LOCAL camera over Ableset, Camera info, PVW and PGM (double press, vstack#119)"
@@ -370,19 +450,13 @@ fn render_camera_info(
     let (fb_w, fb_h) = display.dimensions();
     let stride = display.line_length() as usize;
     let lay = layout(fb_w, fb_h);
-    let screen = Rect {
-        x: 0,
-        y: 0,
-        w: fb_w,
-        h: fb_h,
-    };
-    // the black bars beside the camera, and black until the first picture
     let mut canvas = vec![0u8; stride * fb_h as usize];
-    let mut feeds: Option<Layout3Feeds> = None;
+    let mut af: Option<AutofocusFeed> = None;
     let mut frame = TapFrame::default();
-    let (mut tile_row, mut tile_seq) = (Vec::new(), 0u64);
-    let (mut camera_frames, mut tile_frames) = (0u64, 0u64);
-    let mut last_check: Option<Instant> = None;
+    let (mut tile_buf, mut panel_buf) = (Vec::new(), Vec::new());
+    let (mut camera_frames, mut tile_frames, mut write_errors) = (0u64, 0u64, 0u64);
+    let (mut last_check, mut last_band, mut last_all) = (None::<Instant>, None, None);
+    let mut panels_pending = false;
     let mut last_report = Instant::now();
     while running.load(Ordering::Relaxed) && tap.switch().source() == PreviewSource::CameraAndInfo {
         if last_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
@@ -394,23 +468,36 @@ fn render_camera_info(
             });
             log_connector_state(*connector_present, logged_connector_state);
             last_check = Some(Instant::now());
-            // #528: nothing is pulled without a monitor
-            match (*connector_present, feeds.is_some()) {
-                (true, false) => {
+            match feed_change(*connector_present, af.is_some()) {
+                FeedChange::Start => {
                     canvas.fill(0);
-                    note_write(status, &display.write_rect(&canvas, screen));
-                    feeds = Some(Layout3Feeds::start(config, lay, stride));
+                    (last_band, last_all, panels_pending) = (None, None, false);
+                    af = Some(AutofocusFeed::start());
+                    if tile_feed.is_none() {
+                        *tile_feed = TileFeed::start(config, running, lay);
+                    }
+                    if let Some(t) = tile_feed.as_mut() {
+                        // no tile row from an earlier showing
+                        t.tiles.take_newer(&mut t.seen, &mut tile_buf);
+                        tile_buf.clear();
+                        t.want.store(true, Ordering::Relaxed);
+                    }
                 }
-                (false, true) => feeds = None,
-                _ => {}
+                FeedChange::Stop => {
+                    af = None;
+                    if let Some(t) = tile_feed.as_ref() {
+                        t.want.store(false, Ordering::Relaxed);
+                    }
+                }
+                FeedChange::Keep => {}
             }
         }
-        let Some(f) = feeds.as_ref() else {
+        let Some(f) = af.as_mut() else {
             std::thread::sleep(Duration::from_millis(10));
             continue;
         };
-        let mut drew = false;
-        if tap.take_newer(&mut frame) {
+        let camera = tap.take_newer(&mut frame);
+        if camera {
             let picture = Picture {
                 data: &frame.data,
                 width: frame.width,
@@ -430,17 +517,52 @@ fn render_camera_info(
                 draw_faces(faces, lay.camera, &mut canvas, stride);
             }
             drop(last);
-            note_write(status, &display.write_rect(&canvas, lay.camera));
             camera_frames += 1;
-            drew = true;
         }
-        if f.tiles.take_newer(&mut tile_seq, &mut tile_row) {
-            let offset = lay.tile_row.y as u64 * stride as u64;
-            note_write(status, &display.write_at(&tile_row, offset));
+        let panels_new = f.panels.take_newer(&mut f.panels_seen, &mut panel_buf);
+        if panels_new {
+            draw_panels(&panel_buf, &lay, &mut canvas, stride);
+            panels_pending = true;
+        }
+        let (tiles_new, tile_stride) = match tile_feed.as_mut() {
+            Some(t) => (t.tiles.take_newer(&mut t.seen, &mut tile_buf), t.stride),
+            None => (false, 0),
+        };
+        let whole_tiles =
+            tile_stride > 0 && tile_buf.len() == tile_stride * lay.tile_row.h as usize;
+        let now = Instant::now();
+        let since = |t: Option<Instant>| t.map(|t| now.saturating_duration_since(t));
+        match screen_write(camera, panels_pending, since(last_band), since(last_all)) {
+            ScreenWrite::Everything => {
+                let r = display.write_rect(&canvas, lay.band);
+                note_layout_write(status, r, &mut write_errors);
+                if !tiles_new {
+                    let r = if whole_tiles {
+                        display.write_block(&tile_buf, tile_stride, lay.tile_row)
+                    } else {
+                        display.write_rect(&canvas, lay.tile_row)
+                    };
+                    note_layout_write(status, r, &mut write_errors);
+                }
+                for rest in lay.rest.into_iter().filter(|r| r.w > 0 && r.h > 0) {
+                    let r = display.write_rect(&canvas, rest);
+                    note_layout_write(status, r, &mut write_errors);
+                }
+                (last_band, last_all, panels_pending) = (Some(now), Some(now), false);
+            }
+            ScreenWrite::Band => {
+                let r = display.write_rect(&canvas, lay.band);
+                note_layout_write(status, r, &mut write_errors);
+                (last_band, panels_pending) = (Some(now), false);
+            }
+            ScreenWrite::Nothing => {}
+        }
+        if tiles_new && whole_tiles {
+            let r = display.write_block(&tile_buf, tile_stride, lay.tile_row);
+            note_layout_write(status, r, &mut write_errors);
             tile_frames += 1;
-            drew = true;
         }
-        if !drew {
+        if !(camera || panels_new || tiles_new) {
             std::thread::sleep(Duration::from_millis(5));
         }
         if last_report.elapsed() >= Duration::from_secs(10) {
@@ -453,7 +575,10 @@ fn render_camera_info(
             (camera_frames, tile_frames, last_report) = (0, 0, Instant::now());
         }
     }
-    drop(feeds);
+    if let Some(t) = tile_feed.as_ref() {
+        t.want.store(false, Ordering::Relaxed);
+    }
+    drop(af);
     tracing::info!("preview: layout 3 ends (vstack#119)");
 }
 
@@ -581,11 +706,12 @@ pub fn run_display_loop(
     // issue 1431: the last strih.lan resolution LOGGED (same once-per-change rule).
     let mut last_strih_lan: Option<Option<std::net::IpAddr>> = None;
 
+    // vstack#119: layout 3's tile thread, started at its first showing and kept for the loop.
+    let mut tile_feed: Option<TileFeed> = None;
+
     // Outer reconnection loop - keeps trying to connect/reconnect
     while running.load(Ordering::Relaxed) {
-        let source = tap.switch().source();
-        status.note_mode(source.mode());
-        match source {
+        match tap.switch().source() {
             // Issue 1501: a double press put the local camera on the preview: no NDI receiver
             // meanwhile.
             PreviewSource::Local => {
@@ -609,6 +735,7 @@ pub fn run_display_loop(
                     &mut logged_connector_state,
                     &status,
                     &config,
+                    &mut tile_feed,
                 );
                 continue;
             }
@@ -805,7 +932,8 @@ pub fn run_display_loop(
         // Receiver will be dropped here, then we retry connection in outer loop
         // vstack#106: nothing is received any more (stall, error, unplug or double press)
         status.note_phase(DisplayPhase::Searching);
-        if running.load(Ordering::Relaxed) {
+        // vstack#119: a double press that left the interkom shows its picture at once
+        if running.load(Ordering::Relaxed) && tap.switch().source() == PreviewSource::Strih {
             tracing::info!("NDI display: disconnected, will reconnect in 2s...");
             std::thread::sleep(std::time::Duration::from_secs(2));
         }

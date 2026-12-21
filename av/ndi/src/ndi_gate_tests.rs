@@ -2211,6 +2211,41 @@ fn a_held_frame_is_the_sdks_buffer_freed_once_when_dropped() {
     );
 }
 
+/// vstack#119: `capture_held_video` asks for video only. The source's audio never reaches the
+/// caller and a video frame is lent like `capture_held`'s.
+#[test]
+fn a_video_only_capture_passes_no_audio_pointer() {
+    let mut r = fake_receiver(RECEIVER);
+    // a source that only has audio to give: without an audio pointer nothing comes back
+    with_fake(|f| f.audio = Some(fltp(2, 3, 12, Some(fltp_planes(2, 3, 12)))));
+    assert!(r.capture_held_video(40).unwrap().is_none());
+    assert_eq!(take_calls(), [capture_call()]);
+    with_fake(|f| f.audio = None);
+    let bytes = pattern(32, 7, 3);
+    with_fake(|f| f.capture = Some(bgra_script(bytes.clone())));
+    let v = r
+        .capture_held_video(40)
+        .unwrap()
+        .expect("a held video frame");
+    let sdk_ptr = with_fake(|f| f.capture_buffer.as_ptr() as usize);
+    assert_eq!(v.data().as_ptr() as usize, sdk_ptr);
+    assert_eq!((v.data(), v.width(), v.height()), (&bytes[..], 3, 2));
+    assert_eq!(take_calls(), [capture_call()], "not freed while held");
+    drop(v);
+    assert_eq!(
+        take_calls(),
+        [Call::RecvFree {
+            recv: RECEIVER,
+            xres: 3,
+            data: sdk_ptr
+        }]
+    );
+    // nothing to capture
+    with_fake(|f| f.capture = None);
+    assert!(r.capture_held_video(40).unwrap().is_none());
+    assert_eq!(take_calls(), [capture_call()]);
+}
+
 /// The receiver dropped (a reconnect) while a frame is still drawn: the SDK instance lives until
 /// that frame is freed, then goes.
 #[test]
