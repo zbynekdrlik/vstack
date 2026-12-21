@@ -425,7 +425,7 @@ pub struct SendWindow {
     pub codec_ms_sum: f64,
     /// vstack#121: the longest wait of a frame in the sender's own queue (its submit to the packet
     /// thread taking it), ms, and the frames taken while the sender was behind its own frames
-    /// (sent with no congestion factor, `PaceControl::on_queue_wait`).
+    /// (sent with no congestion factor, `PaceControl::on_frame_taken`).
     pub own_backlog_ms_max: f64,
     pub own_backlogged: u64,
     /// The frame's genlock timecode -> the wall clock when the capture thread hands it to the

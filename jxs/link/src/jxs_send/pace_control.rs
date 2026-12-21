@@ -277,7 +277,8 @@ impl PaceControl {
 
     /// The packet thread takes a frame that waited `wait_100ns` in the sender's own queue since its
     /// submit (vstack#121): the wait first, then the pace decision for that frame, which the wait
-    /// can move ([`Self::changed`]). The packet thread's only way in, so the order is fixed.
+    /// can move. The only public way in (`on_queue_wait` and `changed` are private), so the
+    /// order is fixed.
     pub fn on_frame_taken(&mut self, timecode_100ns: u64, wait_100ns: i64) -> Option<PaceDecision> {
         self.on_queue_wait(timecode_100ns, wait_100ns);
         self.changed()
@@ -285,7 +286,7 @@ impl PaceControl {
 
     /// A frame the packet thread takes now: its timecode and how long it waited in the sender's own
     /// queue since its submit (100 ns, vstack#121). Before the pace decision of that frame.
-    pub fn on_queue_wait(&mut self, timecode_100ns: u64, wait_100ns: i64) {
+    fn on_queue_wait(&mut self, timecode_100ns: u64, wait_100ns: i64) {
         let interval = self.frame_interval_100ns();
         if wait_100ns > interval {
             self.own_backlog = true;
@@ -431,7 +432,7 @@ impl PaceControl {
 
     /// The decision when it differs from the one in force (the first call always answers),
     /// logged once; `None` = keep the running schedule.
-    pub fn changed(&mut self) -> Option<PaceDecision> {
+    fn changed(&mut self) -> Option<PaceDecision> {
         let d = self.decision();
         if self.current == Some(d) {
             return None;
