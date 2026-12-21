@@ -789,19 +789,21 @@ fn the_frame_spread_program_output_never_overflows_a_usb_receiver_nic() {
 /// thread its MEAN, not its p50: a floor on the p50 sawed the 17 ms case's pace 66 times, and its
 /// frames waited 38.5 ms behind their own sender. At 20 ms the auto bpp settles at 4 bpp, and its
 /// one climb back to 5 bpp at 111 s loses for a second (the port at ~96 %, and a spike's ~15 ms
-/// wait leaves the next frames no gap): that case keeps its queue and its pace, not the plain
-/// download's loss bound. The p50 floor lost to 113.9 s there too; base lost less, but ran 2.7 s
-/// behind its own frames (2154 past the pool). A sender whose mean lateness puts the floor over
+/// wait leaves the next frames no gap): that case keeps its queue and its pace, and its loss is
+/// bounded at its own measure (99 lossy frames, the last at 111.9 s: at most 110, before 115 s),
+/// not the plain download's. The p50 floor lost to 113.9 s there too; base lost less, but ran
+/// 2.7 s behind its own frames (2154 past the pool). A sender whose mean lateness puts the floor over
 /// the frame spread (over ~3.64 ms: the frame at 1/1.1 of the interval with it takes more than 80
 /// %) gets no pace cut at all, whatever its frame's size: the bench's frame is 3-5 % under the
 /// pace's estimate at 5-6 bpp, so against the estimate its 4.5 ms read as ~2.9 ms and still cut.
 #[test]
 fn a_late_sender_on_a_download_keeps_its_queue_and_steadies_its_pace() {
-    for (lateness_us, spike, loss_bound) in [
-        (3_000.0, None, true),
-        (4_500.0, None, true),
-        (1_500.0, Some((5, 17_000.0)), true),
-        (1_500.0, Some((5, 20_000.0)), false),
+    // (lateness, spike, most lossy frames, the last loss before)
+    for (lateness_us, spike, lossy_max, last_lossy_before_s) in [
+        (3_000.0, None, 90, 95.0),
+        (4_500.0, None, 90, 95.0),
+        (1_500.0, Some((5, 17_000.0)), 90, 95.0),
+        (1_500.0, Some((5, 20_000.0)), 110, 115.0),
     ] {
         let o = run(Scenario {
             send_lateness_us: lateness_us,
@@ -837,18 +839,16 @@ fn a_late_sender_on_a_download_keeps_its_queue_and_steadies_its_pace() {
         );
         assert!(o.first_congestion_step_s.is_some_and(|t| t < 66.0), "{at}");
         assert!(o.worst_frame_loss < 0.25, "{at}: {}", o.worst_frame_loss);
-        if loss_bound {
-            assert!(
-                o.last_lossy_s.is_none_or(|t| t < 95.0),
-                "{at}: {:?}",
-                o.last_lossy_s
-            );
-            assert!(
-                o.lossy_frames_download <= 90,
-                "{at}: {}",
-                o.lossy_frames_download
-            );
-        }
+        assert!(
+            o.last_lossy_s.is_none_or(|t| t < last_lossy_before_s),
+            "{at}: {:?}",
+            o.last_lossy_s
+        );
+        assert!(
+            o.lossy_frames_download <= lossy_max,
+            "{at}: {}",
+            o.lossy_frames_download
+        );
         assert_eq!(o.bpp_at_end, 8, "{at}");
         assert_eq!(o.pace_at_end, (721, Some(PaceSource::FrameSpread)), "{at}");
     }
