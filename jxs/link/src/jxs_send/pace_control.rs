@@ -1083,6 +1083,38 @@ mod tests {
         );
     }
 
+    /// vstack#121 review round 4: a frame held longer than one interval inside its own sends is
+    /// a host stall, the own backlog's case, not the packet thread's lateness: one 100 ms frame
+    /// among 29 at 3 ms read 6.2 ms and lifted a cut for a second. A frame late by up to one
+    /// interval (33 333 us at 30 fps) counts, the skewed 17-20 ms ones too.
+    #[test]
+    fn a_frame_stalled_longer_than_one_interval_never_lifts_the_floor() {
+        // 29 frames 3 ms late and a last one `last_us` late (exact: a 200 ms span and the bytes
+        // that leave the rest of it at 721 Mb/s), then a report at a 50 % factor
+        let with = |last_us: u64| {
+            let mut c = PaceControl::new(0, None);
+            c.set_own_link(Some(10_000));
+            c.on_frames(1920, 1080, 8);
+            c.on_report_t(&report(1000));
+            assert_eq!(c.changed().map(|d| d.mbps), Some(721));
+            for l in std::iter::repeat_n(3_000, 29).chain([last_us]) {
+                c.on_wire(200.0, ((200_000 - l) * 721).div_ceil(8));
+            }
+            c.on_report_t(&report(1000));
+            c.set_congestion_pct(50);
+            (c.cut_lateness_us, c.decision().mbps)
+        };
+        assert_eq!(with(3_000), (3_000, 704));
+        assert_eq!(with(17_000), (3_466, 716), "a skewed frame counts");
+        assert_eq!(with(33_333), (4_011, 721), "one interval late still counts");
+        assert_eq!(
+            with(33_334),
+            (3_000, 704),
+            "longer than one interval: a stall"
+        );
+        assert_eq!(with(100_000), (3_000, 704), "a 100 ms stall lifts no cut");
+    }
+
     /// vstack#121: a cut held at its floor keeps its pace through the packet thread's jitter: the
     /// floor takes a new lateness at a report, and only once it moved MORE than 0.5 ms.
     #[test]
