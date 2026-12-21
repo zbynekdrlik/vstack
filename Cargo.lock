@@ -1771,6 +1771,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "preview-layout"
+version = "1.9.21"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "proc-macro-crate"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2698,6 +2707,7 @@ dependencies = [
  "libloading",
  "lz4_flex",
  "pretty_assertions",
+ "preview-layout",
  "proptest",
  "qpsk-marker",
  "qrcode",

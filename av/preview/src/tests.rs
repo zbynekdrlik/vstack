@@ -62,11 +62,11 @@ fn the_tiles_are_ableset_camera_info_pvw_pgm_from_the_interkom_quadrants() {
 }
 
 #[test]
+/// The values vcapture's full-screen `display::convert_uyvy_to_bgra` gives for the same bytes.
 fn yuv_pixels_convert_like_the_full_screen_path_in_either_byte_order() {
     // U=90 Y0=60 V=200 Y1=180, the display's BT.601 integer formula
     let uyvy = [90u8, 60, 200, 180];
     let yuyv = [60u8, 90, 180, 200];
-    let full = crate::display::convert_uyvy_to_bgra(&uyvy, 2, 1);
     for (data, fourcc) in [(&uyvy[..], UYVY), (&yuyv[..], YUYV)] {
         let p = Picture {
             data,
@@ -76,14 +76,8 @@ fn yuv_pixels_convert_like_the_full_screen_path_in_either_byte_order() {
             fourcc,
         };
         let f = Format::of(fourcc);
-        assert_eq!(
-            sample(&p, f, 0, 0),
-            <[u8; 4]>::try_from(&full[0..4]).unwrap()
-        );
-        assert_eq!(
-            sample(&p, f, 1, 0),
-            <[u8; 4]>::try_from(&full[4..8]).unwrap()
-        );
+        assert_eq!(sample(&p, f, 0, 0), [0, 22, 160, 255]);
+        assert_eq!(sample(&p, f, 1, 0), [113, 142, 255, 255]);
     }
     assert_eq!(bt601(100, 0, 0), [100, 100, 100, 255]);
     assert_eq!(bt601(0, 0, 200), [0, 0, 255, 255]);
@@ -570,4 +564,119 @@ fn autofocus_answering_or_not_is_logged_once_per_change() {
     assert_eq!(faces_log_line(Some(false), false), None);
     assert_eq!(faces_log_line(Some(true), false), Some(off));
     assert_eq!(faces_log_line(Some(false), true), Some(on));
+}
+
+#[cfg(unix)]
+mod framebuffer_write {
+    use super::*;
+    use std::os::unix::fs::FileExt;
+
+    fn canvas(stride: usize, rows: usize) -> Vec<u8> {
+        (0..stride * rows).map(|i| (i % 251) as u8).collect()
+    }
+
+    fn file_bytes(f: &std::fs::File, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        f.read_exact_at(&mut out, 0).unwrap();
+        out
+    }
+
+    #[test]
+    fn a_rectangle_moves_only_its_own_bytes_to_the_framebuffer() {
+        // a 5x4 screen (stride 20); the rectangle (1, 1) 3x2
+        let c = canvas(20, 4);
+        let f = tempfile::tempfile().unwrap();
+        f.set_len(80).unwrap();
+        let r = Rect {
+            x: 1,
+            y: 1,
+            w: 3,
+            h: 2,
+        };
+        write_rect_at(&f, &c, 20, r).unwrap();
+        let got = file_bytes(&f, 80);
+        for (i, b) in got.iter().enumerate() {
+            let (x, y) = ((i % 20) / 4, i / 20);
+            let inside = (1..4).contains(&x) && (1..3).contains(&y);
+            assert_eq!(*b, if inside { c[i] } else { 0 }, "byte {i} ({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn a_rectangle_of_whole_rows_moves_those_rows() {
+        let c = canvas(20, 4);
+        let f = tempfile::tempfile().unwrap();
+        f.set_len(80).unwrap();
+        write_rect_at(
+            &f,
+            &c,
+            20,
+            Rect {
+                x: 0,
+                y: 2,
+                w: 5,
+                h: 2,
+            },
+        )
+        .unwrap();
+        let got = file_bytes(&f, 80);
+        assert_eq!(&got[..40], &[0u8; 40][..]);
+        assert_eq!(&got[40..], &c[40..]);
+    }
+
+    #[test]
+    fn a_rectangle_outside_the_canvas_is_an_error() {
+        let c = canvas(20, 4);
+        let f = tempfile::tempfile().unwrap();
+        for r in [
+            Rect {
+                x: 0,
+                y: 3,
+                w: 5,
+                h: 2,
+            },
+            Rect {
+                x: 2,
+                y: 3,
+                w: 3,
+                h: 2,
+            },
+            Rect {
+                x: 4,
+                y: 3,
+                w: 2,
+                h: 1,
+            },
+        ] {
+            let e = write_rect_at(&f, &c, 20, r).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{r:?}");
+        }
+        // the empty rectangle writes nothing and is fine
+        let empty = tempfile::tempfile().unwrap();
+        write_rect_at(
+            &empty,
+            &c,
+            20,
+            Rect {
+                x: 1,
+                y: 1,
+                w: 0,
+                h: 0,
+            },
+        )
+        .unwrap();
+        write_rect_at(
+            &empty,
+            &c,
+            20,
+            Rect {
+                x: 1,
+                y: 1,
+                w: 2,
+                h: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(empty.metadata().unwrap().len(), 0);
+    }
 }

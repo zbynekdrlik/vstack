@@ -77,9 +77,10 @@ pub use av_ndi::preview_source;
 // Issue 1501: the power button single/double press classifier and the cameraman preview's
 // source switch + local-camera frame tap. Pure std, Tier-0.
 pub mod button_press;
-/// vstack#119: layout 3 of the cameraman preview (geometry, drawing, autofocus's faces). Pure but
-/// for one local HTTP GET.
-pub mod preview_layout;
+/// vstack#119: layout 3 of the cameraman preview (geometry, drawing, autofocus's faces), a crate
+/// of its own so its mutants test in seconds. Only the Linux display uses it.
+#[cfg(target_os = "linux")]
+pub use preview_layout;
 pub mod preview_tap;
 
 // #367 — colour-scale reference layout (pure geometry + colour table). Cross-platform, no

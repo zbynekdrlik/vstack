@@ -1,7 +1,8 @@
 //! vstack#119 (owner 21.12.2026): layout 3 of the cameraman preview, its pure part. The local
 //! camera, with autofocus's faces drawn on it, over a row of four tiles cut from the strih
-//! interkom feed. Nothing here touches a device: `ndi_display` feeds it pictures and writes what
-//! it draws to the framebuffer. [`fetch_faces`] is the one I/O, a local HTTP GET.
+//! interkom feed. Nothing here needs a device: vcapture's `ndi_display` feeds it pictures and
+//! writes what it draws to the framebuffer through [`write_rect_at`]. [`fetch_faces`] is a local
+//! HTTP GET. A crate of its own so each mutant builds and tests in seconds.
 //!
 //! The geometry on a W x H framebuffer:
 //! - the tiles are W/4 x H/4, side by side in the bottom row;
@@ -391,6 +392,37 @@ pub fn faces_log_line(answered: Option<bool>, now: bool) -> Option<&'static str>
     })
 }
 
+#[cfg(unix)]
+/// vstack#119: write `rect` of `canvas` (rows of `stride` bytes, laid out like `file`) to the same
+/// bytes of `file`. A rectangle of whole rows is one write; otherwise each row is one write, so
+/// only the rectangle's bytes move. A rectangle the canvas does not hold is an error.
+pub fn write_rect_at(
+    file: &impl std::os::unix::fs::FileExt,
+    canvas: &[u8],
+    stride: usize,
+    rect: Rect,
+) -> std::io::Result<()> {
+    let outside = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "vstack#119: the rectangle lies outside the canvas",
+        )
+    };
+    let (x0, width) = (rect.x as usize * 4, rect.w as usize * 4);
+    if x0 == 0 && width == stride {
+        let start = rect.y as usize * stride;
+        let bytes = canvas
+            .get(start..start + rect.h as usize * stride)
+            .ok_or_else(outside)?;
+        return file.write_all_at(bytes, start as u64);
+    }
+    for y in rect.y..rect.y + rect.h {
+        let start = y as usize * stride + x0;
+        let bytes = canvas.get(start..start + width).ok_or_else(outside)?;
+        file.write_all_at(bytes, start as u64)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
-#[path = "preview_layout_tests.rs"]
 mod tests;
