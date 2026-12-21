@@ -20,11 +20,14 @@
 //!
 //! **The cut never goes below what this sender sustains** (vstack#121): each frame's send span
 //! minus its bytes' time at the pace in force is the packet thread's own lateness (~3 ms on
-//! strih-snv), and the floor of a cut ([`pace_auto::sender_need_mbps`]) counts its p50. At the
-//! plain frame's need (1.1x) such a sender filled its whole interval: a backlog never drained, and
-//! on a download the backlog lifted the cut, drained, and the cut came back, a sawtooth. The floor
-//! takes the p50 at a report and only once it moved more than [`LATENESS_STEP_US`]: a cut held at
-//! its floor keeps its pace through the packet thread's jitter (~26 Mb/s a ms at 8 bpp).
+//! strih-snv), and the floor of a cut ([`pace_auto::sender_need_mbps`]) counts its MEAN over the
+//! last second: keeping up depends on the mean time a frame takes, and a p50 hid a right-skewed
+//! lateness (review round 3: 1.5 ms on four frames and 17 ms on the fifth read 1.5 ms, and the
+//! sawtooth came back). At the plain frame's need (1.1x) such a sender filled its whole interval: a
+//! backlog never drained, and on a download the backlog lifted the cut, drained, and the cut came
+//! back, a sawtooth. The floor takes the mean at a report and only once it moved more than
+//! [`LATENESS_STEP_US`]: a cut held at its floor keeps its pace through the packet thread's jitter
+//! (~26 Mb/s a ms at 8 bpp).
 
 use crate::jxs_congestion::{
     Congestion, CongestionStep, PathDelay, PathReport, PathState, StretchMode,
@@ -185,7 +188,7 @@ impl PaceControl {
         }
         self.last_report_seq = Some(r.seq);
         self.receiver_link_mbps = (r.link_mbps > 0).then_some(r.link_mbps);
-        let lateness = self.lateness_p50_us();
+        let lateness = self.lateness_mean_us();
         if lateness.abs_diff(self.cut_lateness_us) > LATENESS_STEP_US {
             self.cut_lateness_us = lateness;
         }
@@ -286,15 +289,14 @@ impl PaceControl {
         self.queue_waits.back().map_or(0, |(_, w)| *w)
     }
 
-    /// The packet thread's own lateness (us): the p50 of the recent paced frames' send span minus
-    /// their bytes' time at the pace, never below 0 (none known = 0).
-    fn lateness_p50_us(&self) -> u32 {
-        let mut l: Vec<i64> = self.lateness_us.iter().copied().collect();
-        if l.is_empty() {
+    /// The packet thread's own lateness (us): the MEAN over the recent paced frames of their send
+    /// span beyond their bytes' time at the pace, never below 0 (none known = 0).
+    fn lateness_mean_us(&self) -> u32 {
+        let n = self.lateness_us.len() as i64;
+        if n == 0 {
             return 0;
         }
-        l.sort_unstable();
-        l[(l.len() - 1) / 2].clamp(0, u32::MAX as i64) as u32
+        (self.lateness_us.iter().sum::<i64>() / n).clamp(0, u32::MAX as i64) as u32
     }
 
     /// This sender's own MEAN delay (us) over the frames the report's second covers: timecodes in
