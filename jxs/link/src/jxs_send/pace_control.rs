@@ -656,4 +656,139 @@ mod tests {
         assert_eq!(queued[4], None);
         assert!(queued[6].is_some());
     }
+
+    /// What one frame did in [`run_host_stall`]: when it was ready, when its first send left, its
+    /// send span and the pace it ran at (us, Mb/s).
+    #[derive(Debug, Clone, Copy)]
+    struct SimFrame {
+        tc: u64,
+        ready_us: f64,
+        start_us: f64,
+        wire_us: f64,
+        pace_mbps: u32,
+    }
+
+    /// vstack#121: the strih program sender (8 bpp, 10 GbE into stream's 1 GbE) on a CLEAN path,
+    /// its host stalled once for `stall_us` at `stall_at_us`. Modelled as measured on strih-snv
+    /// (21.12.2026): a frame's first slice is ready 4 ms after its timecode, its sends take its
+    /// bytes at the pace plus ~3 ms of the packet thread's own lateness (`wire_ms_avg` 29-30 at 721
+    /// Mb/s, where the bytes alone take 26.7 ms), and a frame waits for the one before it. The
+    /// receiver reports once a second over the frames FINISHED in its second, by arrival, so a
+    /// period holds fewer frames during a stall and more while the sender catches up; the sender
+    /// judges each report with its own frames of the newest second by timecode. Reports reach the
+    /// sender 1 ms after they are sent, `phase_us` into each second.
+    fn run_host_stall(stall_at_us: f64, stall_us: f64, phase_us: f64) -> Vec<SimFrame> {
+        const TC: u64 = 17_617_300_000_000_000;
+        const FRAME_US: f64 = 1_000_000.0 / 30.0;
+        const READY_US: f64 = 4_000.0;
+        const LATENESS_US: f64 = 3_000.0;
+        const PATH_US: f64 = 400.0;
+        const RX_AHEAD_US: f64 = 1_000_000.0;
+        let mut p = PaceControl::new(0, None);
+        p.set_own_link(Some(10_000));
+        let bytes = pace_auto::frame_wire_bytes(1920, 1080, 8) as f64;
+        let mut frames: Vec<SimFrame> = Vec::new();
+        let mut pace = 0u32;
+        let mut end_prev = 0.0f64;
+        let mut next_report = 1u32;
+        let report_at = |j: u32| j as f64 * 1_000_000.0 + phase_us;
+        for k in 0..(20 * 30) {
+            let ready = k as f64 * FRAME_US + READY_US;
+            let mut start = ready.max(end_prev);
+            if (stall_at_us..stall_at_us + stall_us).contains(&start) {
+                start = stall_at_us + stall_us;
+            }
+            // the reports the sender has read by this frame's start
+            while report_at(next_report) + 1_000.0 <= start {
+                let (from, to) = (report_at(next_report - 1), report_at(next_report));
+                let period: Vec<&SimFrame> = frames
+                    .iter()
+                    .filter(|f| (from..to).contains(&(f.start_us + f.wire_us + PATH_US)))
+                    .collect();
+                let n = period.len() as f64;
+                let mut spans: Vec<u32> = period.iter().map(|f| f.wire_us as u32).collect();
+                spans.sort_unstable();
+                let delay =
+                    |f: &&SimFrame| RX_AHEAD_US + f.start_us + PATH_US - (f.tc - TC) as f64 / 10.0;
+                let r = ReceiverReport {
+                    seq: next_report,
+                    camera_id: 100,
+                    frames: period.len() as u32,
+                    link_mbps: 1000,
+                    last_timecode_100ns: period.iter().map(|f| f.tc).max().unwrap_or(0),
+                    delay_mean_us: (n > 0.0)
+                        .then(|| (period.iter().map(delay).sum::<f64>() / n) as i32),
+                    delay_spread_us: (n > 0.0).then_some(500),
+                    span_p50_us: spans.get(spans.len().saturating_sub(1) / 2).copied(),
+                    ..ReceiverReport::default()
+                };
+                p.on_report(&r, to / 1e6);
+                next_report += 1;
+            }
+            p.on_frames(1920, 1080, 8);
+            if let Some(d) = p.changed() {
+                pace = d.mbps;
+            }
+            let wire = bytes * 8.0 / pace as f64 + LATENESS_US;
+            let tc = TC + k * 333_333;
+            p.on_wire(wire / 1000.0);
+            p.on_first_send(tc, TC as i64 + (start * 10.0) as i64, 0);
+            frames.push(SimFrame {
+                tc,
+                ready_us: ready,
+                start_us: start,
+                wire_us: wire,
+                pace_mbps: pace,
+            });
+            end_prev = start + wire;
+        }
+        frames
+    }
+
+    /// vstack#121 (strih-snv 21.12.2026, v1.9.20): one ~130 ms stall of the sender's own host on a
+    /// clean path. The frames it held back leave back to back, so the receiver's second holds
+    /// other frames than the sender's own second: their means differ by a share of the backlog,
+    /// over the 4 ms queue bound, and the congestion control read "overuse". It cut the pace to
+    /// the frame's need (634 Mb/s at 8 bpp), where the packet thread's own lateness leaves no
+    /// slack, so the backlog the stall left never drained (15-30 s of a full queue live, 2 frames
+    /// dropped behind the pool). The owner (camera-box#1637, 21.12.2026) keeps the bpp steps: a
+    /// step may come, but the pace must keep the frame spread while the sender drains its own
+    /// backlog, and the queue is gone within ~2 s.
+    #[test]
+    fn a_host_stall_on_a_clean_path_drains_its_backlog_at_the_frame_spread() {
+        let stall_at = 10_300_000.0;
+        let stall = 130_000.0;
+        for phase in [0.0, 250_000.0, 500_000.0, 750_000.0] {
+            let frames = run_host_stall(stall_at, stall, phase);
+            let wait = |f: &SimFrame| f.start_us - f.ready_us;
+            assert!(
+                frames
+                    .iter()
+                    .filter(|f| (5_000_000.0..stall_at).contains(&f.start_us))
+                    .all(|f| wait(f) < 1.0 && f.pace_mbps == 721),
+                "phase {phase}: the quiet sender keeps up at the frame spread"
+            );
+            let worst = frames.iter().map(wait).fold(0.0, f64::max);
+            assert!(worst >= 100_000.0, "phase {phase}: the stall queues frames");
+            for f in frames.iter().filter(|f| f.start_us >= stall_at) {
+                assert!(
+                    wait(f) < 1.0 || f.pace_mbps >= 721,
+                    "phase {phase}: a frame {:.1} ms behind ran at {} Mb/s, under the frame \
+                     spread: the backlog cannot drain",
+                    wait(f) / 1000.0,
+                    f.pace_mbps
+                );
+            }
+            let late = frames
+                .iter()
+                .filter(|f| f.start_us >= stall_at + stall + 2_000_000.0)
+                .map(wait)
+                .fold(0.0, f64::max);
+            assert!(
+                late < 1.0,
+                "phase {phase}: the queue is gone 2 s after the stall, still {:.1} ms behind",
+                late / 1000.0
+            );
+        }
+    }
 }
