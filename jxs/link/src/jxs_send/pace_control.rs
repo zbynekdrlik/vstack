@@ -1124,12 +1124,14 @@ mod tests {
         );
     }
 
-    /// vstack#121 review round 4: a frame held longer than one interval inside its own sends is
-    /// a host stall, the own backlog's case, not the packet thread's lateness: one 100 ms frame
-    /// among 29 at 3 ms read 6.2 ms and lifted a cut for a second. A frame late by up to one
-    /// interval (33 333 us at 30 fps) counts, the skewed 17-20 ms ones too.
+    /// vstack#121 review round 5: a frame later than one interval still cost the packet thread
+    /// its time, so the floor counts it like any other. Left out as a stall (round 4), a spike
+    /// just over one interval that recurs (36 ms on every 8th frame, 40 ms on every 10th) put the
+    /// cut where the sender could not keep up, and its own backlog lifted the cut again: 184 and
+    /// 150 congestion pace changes after 30 s in the bench, against 0. An occasional 100-130 ms
+    /// stall gained nothing from leaving it out.
     #[test]
-    fn a_frame_stalled_longer_than_one_interval_never_lifts_the_floor() {
+    fn a_frame_later_than_one_interval_still_costs_the_floor_its_time() {
         // 29 frames 3 ms late and a last one `last_us` late (exact: a 200 ms span and the bytes
         // that leave the rest of it at 721 Mb/s), then a report at a 50 % factor
         let with = |last_us: u64| {
@@ -1147,17 +1149,14 @@ mod tests {
         };
         assert_eq!(with(3_000), (3_000, 704));
         assert_eq!(with(17_000), (3_466, 716), "a skewed frame counts");
-        assert_eq!(with(33_333), (4_011, 721), "one interval late still counts");
-        assert_eq!(
-            with(33_334),
-            (3_000, 704),
-            "longer than one interval: a stall"
-        );
-        assert_eq!(with(100_000), (3_000, 704), "a 100 ms stall lifts no cut");
+        assert_eq!(with(33_333), (4_011, 721), "one interval late counts");
+        assert_eq!(with(33_334), (4_011, 721), "longer than one interval too");
+        assert_eq!(with(40_000), (4_233, 721), "a 40 ms spike costs its time");
+        assert_eq!(with(100_000), (6_233, 721), "a 100 ms stall too");
     }
 
     /// vstack#121 review round 4: the status window reads the mean lateness of its paced frames,
-    /// unclamped (an early frame reads below 0) and without a stall over one interval: what the
+    /// unclamped (an early frame reads below 0), a frame over one interval too: what the
     /// floor counts. It starts over with each window; a line-rate window has none.
     #[test]
     fn the_window_reads_the_mean_lateness_of_its_paced_frames() {
@@ -1174,8 +1173,8 @@ mod tests {
         p.fill(&mut w);
         assert_eq!(
             w.lateness_ms_avg,
-            Some(2.0),
-            "(1 - 2 + 7) / 3 ms, the stall left out"
+            Some(14.0),
+            "(1 - 2 + 7 + 50) / 4 ms, the frame over one interval in it"
         );
         p.on_wire(200.0, ((200_000 - 3_000) * 721u64).div_ceil(8));
         p.fill(&mut w);
