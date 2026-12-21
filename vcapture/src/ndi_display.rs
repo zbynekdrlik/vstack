@@ -238,12 +238,7 @@ impl TileFeed {
         let want = Arc::new(AtomicBool::new(false));
         let tiles = Arc::new(Mailbox::default());
         let stride = lay.tile_row.w as usize * 4;
-        // The tiles are the interkom's quadrants: a box whose preview shows another source (an
-        // explicit `--display`, cam2's program monitor) still cuts them from the interkom.
-        let config = NdiDisplayConfig {
-            source_name: DEFAULT_PREVIEW_SOURCE.to_string(),
-            ..config.clone()
-        };
+        let config = tile_feed_config(config);
         let (w, t, r) = (Arc::clone(&want), Arc::clone(&tiles), Arc::clone(running));
         std::thread::Builder::new()
             .name("preview-tiles".into())
@@ -256,6 +251,16 @@ impl TileFeed {
             stride,
             seen: 0,
         })
+    }
+}
+
+/// vstack#119: the receiver settings of layout 3's tiles: `config`'s, on the interkom. The tiles
+/// are the interkom's quadrants, so a box whose preview shows another source (an explicit
+/// `--display`, cam2's program monitor) still cuts them from the interkom.
+fn tile_feed_config(config: &NdiDisplayConfig) -> NdiDisplayConfig {
+    NdiDisplayConfig {
+        source_name: DEFAULT_PREVIEW_SOURCE.to_string(),
+        ..config.clone()
     }
 }
 
@@ -1108,5 +1113,23 @@ mod tests {
         assert!(!config.source_name.is_empty());
         assert!(!config.fb_device.is_empty());
         assert!(config.find_timeout_secs > 0);
+    }
+    /// vstack#119: layout 3's tiles are the interkom's quadrants, also on a box whose preview
+    /// shows another source; the rest of the settings stay the box's.
+    #[test]
+    fn layout_3_tiles_come_from_the_interkom_whatever_the_preview_shows() {
+        let cam2 = NdiDisplayConfig {
+            source_name: "STRIH-SNV (2ME PGM)".to_string(),
+            fb_device: "/dev/fb1".to_string(),
+            find_timeout_secs: 12,
+        };
+        let tiles = tile_feed_config(&cam2);
+        assert_eq!(tiles.source_name, "STRIH-SNV (interkom)");
+        assert!(follows_strih_lan(&tiles.source_name));
+        assert_eq!(
+            (tiles.fb_device.as_str(), tiles.find_timeout_secs),
+            ("/dev/fb1", 12)
+        );
+        assert_eq!(cam2.source_name, "STRIH-SNV (2ME PGM)");
     }
 }

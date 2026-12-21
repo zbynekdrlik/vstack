@@ -448,15 +448,15 @@ fn get(
         match stream.read(&mut chunk) {
             Ok(0) => return Some(raw),
             Ok(n) if raw.len() + n <= max => raw.extend_from_slice(&chunk[..n]),
-            Ok(_) => return None,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
+            Ok(_) | Err(_) => return None,
         }
     }
 }
 
 /// The longest faces reply taken; a list of faces is far shorter.
 const MAX_REPLY: usize = 64 * 1024;
+/// The longest panels reply taken: both panels and a head of up to 64 KiB.
+const MAX_PANELS_REPLY: usize = PANEL_BYTES + MAX_REPLY;
 
 /// One read of autofocus's faces; None when autofocus does not answer within `timeout` or answers
 /// with anything but the agreed JSON.
@@ -516,13 +516,7 @@ pub fn fetch_panels(
     etag: Option<&str>,
 ) -> Option<PanelsReply> {
     let extra = etag.map_or(String::new(), |t| format!("If-None-Match: {t}\r\n"));
-    let raw = get(
-        addr,
-        timeout,
-        "/api/panels",
-        &extra,
-        PANEL_BYTES + 16 * 1024,
-    )?;
+    let raw = get(addr, timeout, "/api/panels", &extra, MAX_PANELS_REPLY)?;
     parse_panels_response(&raw)
 }
 

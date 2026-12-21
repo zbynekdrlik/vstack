@@ -651,12 +651,24 @@ fn anything_else_gives_no_faces() {
     }
 }
 
-/// A one-shot autofocus on a local port: checks the request, sends `reply`, closes.
+/// A one-shot autofocus on a local port: checks the request, sends `reply`, closes. Its join
+/// fails when nobody connected within 2 s (a reader that never asked).
 fn serve_once(reply: Vec<u8>) -> (SocketAddr, std::thread::JoinHandle<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
     let server = std::thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
+        let start = Instant::now();
+        let mut s = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(_) if start.elapsed() < Duration::from_secs(2) => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => panic!("nobody asked: {e}"),
+            }
+        };
+        s.set_nonblocking(false).unwrap();
         let mut req = [0u8; 512];
         let n = s.read(&mut req).unwrap();
         s.write_all(&reply).unwrap();
@@ -967,6 +979,23 @@ fn the_panels_are_fetched_whole_and_asked_for_with_their_tag() {
         .local_addr()
         .unwrap();
     assert_eq!(fetch_panels(port, Duration::from_millis(300), None), None);
+    // a head of 60 KiB is still read; past 64 KiB the reply is longer than any agreed one
+    for (pad, read) in [(60 * 1024, true), (70 * 1024, false)] {
+        let extra = format!("x-pad: {}\r\n", "p".repeat(pad));
+        let raw = panels_reply("HTTP/1.1 200 OK", &extra, &panels());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = s.read(&mut req);
+            // the reader may hang up before it all went out
+            let _ = s.write_all(&raw);
+        });
+        let got = fetch_panels(addr, Duration::from_millis(500), None);
+        assert_eq!(got.is_some(), read, "{pad}");
+        server.join().unwrap();
+    }
 }
 
 #[test]
@@ -1147,6 +1176,13 @@ mod framebuffer_write {
         want[40..48].copy_from_slice(&block[..8]);
         want[60..68].copy_from_slice(&block[12..20]);
         assert_eq!(got, want);
+        // whole screen rows from a block with wider rows than the screen's: row by row
+        let wide: Vec<u8> = (0..48).collect();
+        let f = tempfile::tempfile().unwrap();
+        f.set_len(80).unwrap();
+        write_block_at(&f, &wide, 24, 20, rect(0, 1, 5, 2)).unwrap();
+        let got = file_bytes(&f, 80);
+        assert_eq!((&got[20..40], &got[40..60]), (&wide[..20], &wide[24..44]));
         // whole screen rows from a block laid out like the screen
         let rows: Vec<u8> = (0..40).collect();
         let f = tempfile::tempfile().unwrap();
