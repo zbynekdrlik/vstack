@@ -362,15 +362,18 @@ fn the_sender_paces_to_the_link_the_receivers_report_names() {
     assert!(w.frames > 0, "{}", w.status_line());
 }
 
-/// vstack#121 review round 3: the packet thread gives the pace each frame's wait in the sender's
-/// own queue (its submit to the thread taking it) before that frame's pace decision. Three
-/// 960x540 frames at once on a 100 Mb/s pace (~23 ms of wire each): the third waits ~46 ms behind
-/// the paced sends of the two before, more than one interval, so the sender is behind its own
-/// frames and sends with no congestion factor; the status window shows the wait and the frames
-/// taken that way. The same link fed one frame every 50 ms never waits an interval.
+/// vstack#121 review rounds 3 and 4: what the packet thread gives the pace, read back from the
+/// status window. Three 960x540 frames at once on a fixed 100 Mb/s pace (~26 ms of wire each): the
+/// third waits ~50 ms behind the paced sends of the two before, more than one interval, so the
+/// sender is behind its own frames (`own_backlogged`). The reports name the newest timecode the
+/// receiver got, and find that wait by the frames' own timecodes (`own_backlog_ms_max`, what
+/// decides a held queue-only overuse). The same link fed one frame every 50 ms, its timecodes 3 s
+/// on so that no report's 2 s window reaches back, never waits an interval. On loopback a paced
+/// frame's send span is the time of the bytes that left on its pace, so the mean lateness the pace
+/// records (`lateness_ms_avg`) stays near 0 in both.
 #[cfg(feature = "jxs")]
 #[test]
-fn a_frame_behind_its_own_senders_paced_sends_shows_in_the_window() {
+fn the_window_reads_the_waits_and_the_lateness_the_packet_thread_gives_the_pace() {
     use std::time::{Duration, Instant};
     let mut rx = crate::jxs_recv::JxsRecvSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     rx.set_timeout(Some(Duration::from_millis(5))).unwrap();
@@ -382,56 +385,105 @@ fn a_frame_behind_its_own_senders_paced_sends_shows_in_the_window() {
     let (w, ht) = (960u32, 540u32);
     let frame: Vec<u8> = (0..w * ht * 2).map(|i| (i * 7 % 251) as u8).collect();
     let t0 = 1_761_730_000i64 * 10_000_000;
-    let mut k = 0i64;
-    let mut offer = |h: &JxsHandoff| {
+    let tc = |k: i64| t0 + k * 10_000_000 / 30;
+    let offer = |h: &JxsHandoff, k: i64| {
         h.offer(&JxsFrame {
             data: &frame,
             width: w,
             height: ht,
             stride: w * 2,
             yuyv: true,
-            timecode_100ns: t0 + k * 10_000_000 / 30,
+            timecode_100ns: tc(k),
             capture_realtime_100ns: 0,
             emit_fps: 30,
-        });
-        k += 1;
+        })
     };
     let start = Instant::now();
-    let mut next = start;
+    let (mut next, mut last_report) = (start, start);
+    let (mut k, mut seq) = (0i64, 0u32);
+    let mut sender: Option<std::net::SocketAddr> = None;
+    let mut newest = 0u64;
+    let mut reports_from = 0u64;
     let mut windows = Vec::new();
     while start.elapsed() < Duration::from_secs(16) && windows.len() < 2 {
+        let bursts = windows.is_empty();
         if Instant::now() >= next {
-            if windows.is_empty() {
+            if bursts {
                 // bursts until 4.4 s: the first window (5 s) ends with its queue drained
                 if start.elapsed() < Duration::from_millis(4_400) {
                     for _ in 0..3 {
-                        offer(&h);
+                        offer(&h, k);
+                        k += 1;
                     }
                 }
                 next += Duration::from_millis(200);
             } else {
-                offer(&h);
+                offer(&h, k);
+                k += 1;
                 next += Duration::from_millis(50);
             }
         }
-        rx.recv_batch_from(|_, _, _| {}).unwrap();
+        rx.recv_batch_from(|d, _, from| {
+            sender = from;
+            if d[0] != jxs_link::fec::FEC_MAGIC {
+                let hd = jxs_link::PacketHeader::decode(d).unwrap();
+                newest = newest.max(hd.timecode_100ns);
+            }
+        })
+        .unwrap();
+        // the bursts' reports end at 4.6 s, so each is judged before the first window ends; the
+        // steady ones start with the steady frames
+        let reporting = if bursts {
+            start.elapsed() < Duration::from_millis(4_600)
+        } else {
+            newest >= reports_from
+        };
+        if reporting && last_report.elapsed() >= Duration::from_millis(200) {
+            if let Some(to) = sender {
+                let r = jxs_link::ReceiverReport {
+                    camera_id: 5,
+                    seq,
+                    frames: 6,
+                    last_timecode_100ns: newest,
+                    ..Default::default()
+                };
+                rx.send_report(to, &r).unwrap();
+                seq += 1;
+            }
+            last_report = Instant::now();
+        }
         if let Some((_, win)) = h.take_window() {
             windows.push(win);
             next = Instant::now();
+            k += 90;
+            reports_from = tc(k) as u64;
         }
     }
     assert_eq!(windows.len(), 2, "two status windows within 16 s");
     let (burst, steady) = (windows[0], windows[1]);
     assert!(
-        burst.own_backlog_ms_max > 33.4 && burst.own_backlogged > 0,
+        burst.reports > 0 && burst.own_backlog_ms_max > 33.4 && burst.own_backlogged > 0,
         "the third frame of a burst waits behind its own sender: {}",
         burst.status_line()
     );
     assert!(
-        steady.frames > 0 && steady.own_backlog_ms_max < 33.3 && steady.own_backlogged == 0,
+        steady.reports > 0
+            && steady.frames > 0
+            && steady.own_backlog_ms_max < 33.3
+            && steady.own_backlogged == 0,
         "a steady link never waits an interval: {}",
         steady.status_line()
     );
+    // measured -0.01..0.15 ms; a late wake keeps at most half a burst of credit (~1 ms at
+    // 100 Mb/s), so no frame reads much below 0
+    for win in [burst, steady] {
+        let late = win.lateness_ms_avg.expect("paced frames");
+        assert!(
+            (-1.5..5.0).contains(&late),
+            "the pace records the span beyond the bytes that left: {}",
+            win.status_line()
+        );
+    }
 }
 
 /// Review of vstack#97: on a paced link the packet thread may still be sending one frame when the
