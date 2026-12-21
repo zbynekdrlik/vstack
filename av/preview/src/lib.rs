@@ -176,11 +176,38 @@ impl Format {
 
 const BLACK: [u8; 4] = [0, 0, 0, 255];
 
+/// `(k * c) / 256` for each chroma byte, `c` = byte - 128, in Rust's integer division (towards 0).
+const fn chroma_table(k: i32) -> [i32; 256] {
+    let mut t = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = (k * (i as i32 - 128)) / 256;
+        i += 1;
+    }
+    t
+}
+
+/// BT.601's chroma terms by table, so a pixel costs adds and clamps (vstack#119: converting pixel
+/// by pixel through [`sample`] was most of layout 3's 36 % of a core on cam5).
+static RV: [i32; 256] = chroma_table(359);
+static GU: [i32; 256] = chroma_table(88);
+static GV: [i32; 256] = chroma_table(183);
+static BU: [i32; 256] = chroma_table(454);
+
 /// BT.601 to BGRA, the same integer formula as the display's full-screen conversion.
 fn bt601(y: i32, u: i32, v: i32) -> [u8; 4] {
     let r = (y + (359 * v) / 256).clamp(0, 255) as u8;
     let g = (y - (88 * u) / 256 - (183 * v) / 256).clamp(0, 255) as u8;
     let b = (y + (454 * u) / 256).clamp(0, 255) as u8;
+    [b, g, r, 255]
+}
+
+/// [`bt601`] from the bytes as stored (`u`, `v` biased by 128), by table.
+fn bt601_bytes(y: u8, u: u8, v: u8) -> [u8; 4] {
+    let (y, u, v) = (y as i32, u as usize, v as usize);
+    let r = (y + RV[v]).clamp(0, 255) as u8;
+    let g = (y - GU[u] - GV[v]).clamp(0, 255) as u8;
+    let b = (y + BU[u]).clamp(0, 255) as u8;
     [b, g, r, 255]
 }
 
@@ -220,17 +247,107 @@ fn sample(p: &Picture, format: Format, x: u32, y: u32) -> [u8; 4] {
 
 /// Draw `from`, a rectangle of `src`, into `to`, a rectangle of `dst` (BGRA rows of `dst_stride`
 /// bytes), nearest neighbour. Rows of `to` that `dst` does not hold are left out.
+///
+/// A row whose source pixels all lie in the picture and its bytes is converted from one source
+/// row slice with the column offsets worked out once (vstack#119: pixel by pixel, the camera took
+/// 6.1 ms a frame on dev1 and pushed cam5's card into re-timing). Any other row goes pixel by
+/// pixel through [`sample`], black where it leaves the picture. Both give the same pixels.
 pub fn draw_scaled(src: &Picture, from: Rect, dst: &mut [u8], dst_stride: usize, to: Rect) {
     let format = Format::of(src.fourcc);
     let xs: Vec<u32> = (0..to.w).map(|dx| from.x + dx * from.w / to.w).collect();
+    let cols = Columns::new(format, src.width, &xs);
     for dy in 0..to.h {
         let sy = from.y + dy * from.h / to.h;
         let start = (to.y + dy) as usize * dst_stride + to.x as usize * 4;
         let Some(row) = dst.get_mut(start..start + to.w as usize * 4) else {
             return;
         };
-        for (px, &sx) in row.as_chunks_mut::<4>().0.iter_mut().zip(&xs) {
-            *px = sample(src, format, sx, sy);
+        let out = row.as_chunks_mut::<4>().0;
+        match cols
+            .as_ref()
+            .and_then(|c| Some((c, c.source_row(src, sy)?)))
+        {
+            Some((c, line)) => c.convert(format, line, out),
+            None => {
+                for (px, &sx) in out.iter_mut().zip(&xs) {
+                    *px = sample(src, format, sx, sy);
+                }
+            }
+        }
+    }
+}
+
+/// Where column `x` reads in a source row: the first byte of its 4-byte group (a YUV pair or one
+/// RGB pixel) and the byte of its own luma (for RGB, the group again).
+fn column_bytes(format: Format, x: usize) -> (usize, usize) {
+    let pair = (x & !1) * 2;
+    match format {
+        // the pair's lumas are bytes 1 and 3 (UYVY) or 0 and 2 (YUYV)
+        Format::Uyvy => (pair, pair + 1 + (x & 1) * 2),
+        Format::Yuyv => (pair, pair + (x & 1) * 2),
+        Format::Bgra | Format::Rgba => (x * 4, x * 4),
+    }
+}
+
+/// Where each output column reads in a source row ([`column_bytes`]), for columns that all lie in
+/// the picture.
+struct Columns {
+    groups: Vec<(usize, usize)>,
+    /// Bytes a source row must hold for every column: the end of the furthest group (the largest
+    /// group start + 4).
+    need: usize,
+}
+
+impl Columns {
+    /// `None` when a column lies outside the picture: then every row goes pixel by pixel.
+    fn new(format: Format, width: u32, xs: &[u32]) -> Option<Self> {
+        if xs.iter().any(|&x| x >= width) {
+            return None;
+        }
+        let groups: Vec<(usize, usize)> = xs
+            .iter()
+            .map(|&x| column_bytes(format, x as usize))
+            .collect();
+        let need = groups.iter().map(|&(g, _)| g + 4).max().unwrap_or(0);
+        Some(Columns { groups, need })
+    }
+
+    /// The first [`Columns::need`] bytes of source row `sy`; `None` when `sy` lies outside the
+    /// picture or the data ends sooner.
+    fn source_row<'a>(&self, src: &Picture<'a>, sy: u32) -> Option<&'a [u8]> {
+        if sy >= src.height {
+            return None;
+        }
+        let start = sy as usize * src.stride as usize;
+        src.data.get(start..start + self.need)
+    }
+
+    /// One output row from `line`, which holds every column's group ([`Columns::source_row`]).
+    fn convert(&self, format: Format, line: &[u8], out: &mut [[u8; 4]]) {
+        let pairs = out.iter_mut().zip(&self.groups);
+        match format {
+            Format::Uyvy => {
+                for (px, &(g, l)) in pairs {
+                    *px = bt601_bytes(line[l], line[g], line[g + 2]);
+                }
+            }
+            Format::Yuyv => {
+                for (px, &(g, l)) in pairs {
+                    *px = bt601_bytes(line[l], line[g + 1], line[g + 3]);
+                }
+            }
+            Format::Bgra => {
+                for (px, &(g, _)) in pairs {
+                    let m = &line[g..g + 4];
+                    *px = [m[0], m[1], m[2], 255];
+                }
+            }
+            Format::Rgba => {
+                for (px, &(g, _)) in pairs {
+                    let m = &line[g..g + 4];
+                    *px = [m[2], m[1], m[0], 255];
+                }
+            }
         }
     }
 }

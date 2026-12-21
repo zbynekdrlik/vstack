@@ -255,6 +255,133 @@ fn a_scaled_draw_stops_where_the_destination_ends_and_skips_an_empty_target() {
 }
 
 #[test]
+fn the_table_conversion_gives_the_formula_s_pixel_for_every_byte() {
+    for y in 0..=255u8 {
+        for u in 0..=255u8 {
+            for v in 0..=255u8 {
+                assert_eq!(
+                    bt601_bytes(y, u, v),
+                    bt601(y as i32, u as i32 - 128, v as i32 - 128),
+                    "y {y} u {u} v {v}"
+                );
+            }
+        }
+    }
+}
+
+/// Bytes that differ everywhere, so a pixel read from the wrong place shows.
+fn noise(len: usize, seed: u32) -> Vec<u8> {
+    let mut s = seed.wrapping_mul(2_654_435_761) | 1;
+    (0..len)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            (s >> 7) as u8
+        })
+        .collect()
+}
+
+/// [`draw_scaled`] one pixel at a time through [`sample`]: what the row path must give.
+fn draw_by_sample(src: &Picture, from: Rect, dst: &mut [u8], dst_stride: usize, to: Rect) {
+    let format = Format::of(src.fourcc);
+    for dy in 0..to.h {
+        for dx in 0..to.w {
+            let (sx, sy) = (from.x + dx * from.w / to.w, from.y + dy * from.h / to.h);
+            let i = (to.y + dy) as usize * dst_stride + (to.x + dx) as usize * 4;
+            dst[i..i + 4].copy_from_slice(&sample(src, format, sx, sy));
+        }
+    }
+}
+
+#[test]
+fn a_scaled_draw_gives_the_pixels_of_one_by_one_sampling() {
+    // 37x23 with 12 padding bytes a row and three rows' bytes past the last row: a column or row
+    // read past the picture would pick those up instead of black
+    let (w, h) = (37u32, 23u32);
+    let cases = [
+        (rect(0, 0, 37, 23), rect(2, 1, 27, 17)), // 3/4, like the camera
+        (rect(18, 11, 19, 12), rect(0, 0, 9, 6)), // a quadrant halved, odd start row
+        (rect(3, 2, 10, 7), rect(1, 3, 29, 20)),  // enlarged
+        (rect(30, 0, 12, 23), rect(0, 0, 12, 23)), // right edge past the picture
+        (rect(0, 20, 37, 6), rect(0, 0, 37, 6)),  // bottom edge past the picture
+        (rect(36, 22, 1, 1), rect(5, 5, 3, 2)), // the last pixel; in UYVY/YUYV x 36's pair ends in the padding, so its V is a padding byte
+    ];
+    for fourcc in [UYVY, YUYV, BGRA, RGBA] {
+        let bpp = if Format::of(fourcc) == Format::Bgra || Format::of(fourcc) == Format::Rgba {
+            4
+        } else {
+            2
+        };
+        let stride = w * bpp + 12;
+        let data = noise((stride * (h + 3)) as usize, fourcc);
+        let p = Picture {
+            data: &data,
+            width: w,
+            height: h,
+            stride,
+            fourcc,
+        };
+        for (i, &(from, to)) in cases.iter().enumerate() {
+            let dst_stride = 40 * 4;
+            let mut got = noise(dst_stride * 30, 7);
+            let mut want = got.clone();
+            draw_scaled(&p, from, &mut got, dst_stride, to);
+            draw_by_sample(&p, from, &mut want, dst_stride, to);
+            assert!(got == want, "fourcc {fourcc:08x} case {i}");
+        }
+        // bytes that end inside the last row: its pixels past the end go black, as sampled
+        let short = Picture {
+            data: &data[..(stride * (h - 1) + w * bpp / 2) as usize],
+            ..p
+        };
+        let (from, to) = (rect(0, 0, w, h), rect(0, 0, w, h));
+        let mut got = vec![9u8; (w * 4 * h) as usize];
+        let mut want = got.clone();
+        draw_scaled(&short, from, &mut got, (w * 4) as usize, to);
+        draw_by_sample(&short, from, &mut want, (w * 4) as usize, to);
+        assert!(got == want, "fourcc {fourcc:08x} short");
+    }
+}
+
+#[test]
+fn a_row_is_converted_whole_when_its_bytes_reach_the_last_column() {
+    // UYVY 6 wide: columns 0, 3, 5 read the pairs at bytes 0, 4, 8, so a row needs 12 bytes
+    let c = Columns::new(Format::Uyvy, 6, &[0, 3, 5]).unwrap();
+    assert_eq!(c.groups, [(0, 1), (4, 7), (8, 11)]);
+    assert_eq!(c.need, 12);
+    // two rows of 16 bytes and row 2's 12 bytes, which lie past the picture
+    let data = [0u8; 16 * 2 + 12];
+    let p = Picture {
+        data: &data,
+        width: 6,
+        height: 2,
+        stride: 16,
+        fourcc: UYVY,
+    };
+    assert_eq!(c.source_row(&p, 1).map(<[u8]>::len), Some(12));
+    let short = Picture {
+        data: &data[..16 + 11],
+        ..p
+    };
+    assert_eq!(c.source_row(&short, 1), None);
+    assert_eq!(c.source_row(&p, 2), None);
+    // YUYV: the lumas are bytes 0 and 2 of the pair
+    let c = Columns::new(Format::Yuyv, 6, &[1, 4]).unwrap();
+    assert_eq!(c.groups, [(0, 2), (8, 8)]);
+    // BGRA: column 2 is bytes 8..12
+    let c = Columns::new(Format::Bgra, 3, &[2, 0]).unwrap();
+    assert_eq!(c.groups, [(8, 8), (0, 0)]);
+    assert_eq!(c.need, 12);
+    // a column outside the picture: every row goes pixel by pixel
+    assert!(Columns::new(Format::Bgra, 3, &[0, 3]).is_none());
+    // the camera: every row of a 1080p YUYV picture (3840 bytes) holds all 1440 columns
+    let xs: Vec<u32> = (0..1440).map(|dx| dx * 1920 / 1440).collect();
+    assert_eq!(Columns::new(Format::Yuyv, 1920, &xs).unwrap().need, 3840);
+    assert_eq!(Columns::new(Format::Yuyv, 3, &[]).unwrap().need, 0);
+}
+
+#[test]
 fn each_tile_shows_its_interkom_quadrant_halved() {
     // a 16x8 interkom: quadrant tags 1 TL, 2 TR, 3 BL, 4 BR; pixel = [x, y, tag]
     let mut src = Vec::new();
