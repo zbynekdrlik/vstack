@@ -205,6 +205,10 @@ paths:
     - the tile row with each tile row (at most every 25 ms, so a 60 fps interkom gives 30);
     - the whole screen once a second.
     - fbcon is bound on the cameras (a login on tty1, its cursor blinking), and this overwrites it as the other pictures do. Never write a black area only once.
+  - Its drawing reaches the card. On cam5 (2 cores, 21.12.2026) layout 3 took vcapture from 151 % to 187 % of a core. In that hour the card re-timed 58 times instead of 1, and the grid crossed 8 times instead of 3. No captured picture was lost.
+    - The cost was `draw_scaled` converting pixel by pixel: 6.1 ms a frame on dev1. Converted row by row with chroma tables (1.9.23) it takes 2.65 ms.
+    - Before you change what layout 3 draws, time it on dev1 against 1920x1080 YUYV.
+    - Then compare an hour on a camera off the program: `#1482 capture phase step` lines per 10 min, `crossings=`, and the CPU from systemd's `Consumed` line. Compare the same hour on another camera that is on strih.
   - The pure part is the `preview-layout` crate (`av/preview`), tested pixel by pixel. It is a crate of its own because inside vcapture each mutant would rebuild the capture program (~40 s, and 310 mutants overran the shards). The loops in `ndi_display.rs` are excluded from mutation like vdisplay's device code.
   - video.json `display.mode` (`interkom` / `camera` / `camera_info`) reads the switch itself, so a press shows at once.
   - Checking it on a camera, without the button:
