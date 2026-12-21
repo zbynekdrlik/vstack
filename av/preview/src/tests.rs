@@ -87,6 +87,27 @@ fn yuv_pixels_convert_like_the_full_screen_path_in_either_byte_order() {
 }
 
 #[test]
+fn a_yuv_pixel_is_read_from_its_own_row_and_macropixel() {
+    // 4x2 UYVY with a padded stride: grey macropixels (U = V = 128), luma 10 * (pixel + 1)
+    let mut data = Vec::new();
+    for row in [[10u8, 20, 30, 40], [50, 60, 70, 80]] {
+        data.extend_from_slice(&[128, row[0], 128, row[1], 128, row[2], 128, row[3], 0, 0]);
+    }
+    let p = Picture {
+        data: &data,
+        width: 4,
+        height: 2,
+        stride: 10,
+        fourcc: UYVY,
+    };
+    for (i, luma) in [10u8, 20, 30, 40, 50, 60, 70, 80].into_iter().enumerate() {
+        let (x, y) = (i as u32 % 4, i as u32 / 4);
+        let got = sample(&p, Format::Uyvy, x, y);
+        assert_eq!(got, [luma, luma, luma, 255], "({x}, {y})");
+    }
+}
+
+#[test]
 fn rgb_pixels_pass_or_swap_and_unknown_fourccs_read_as_uyvy() {
     let data = [10u8, 20, 30, 40];
     let p = |fourcc| Picture {
@@ -404,11 +425,13 @@ fn the_locked_face_is_drawn_over_the_others() {
     draw_faces(&both(Some(1)), cam, &mut dst, stride);
     assert_eq!(px(&dst, stride, 15, 0), GREEN);
     assert_eq!(px(&dst, stride, 0, 10), WHITE);
-    // a locked index past the list draws the faces once, all white
-    let mut dst = vec![0u8; stride * 40];
-    draw_faces(&both(Some(5)), cam, &mut dst, stride);
-    assert_eq!(px(&dst, stride, 15, 0), WHITE);
-    assert_eq!(px(&dst, stride, 0, 0), WHITE);
+    // a locked index at or past the end of the list draws the faces once, all white
+    for locked in [2, 5] {
+        let mut dst = vec![0u8; stride * 40];
+        draw_faces(&both(Some(locked)), cam, &mut dst, stride);
+        assert_eq!(px(&dst, stride, 15, 0), WHITE, "locked {locked}");
+        assert_eq!(px(&dst, stride, 0, 0), WHITE, "locked {locked}");
+    }
 }
 
 #[test]
@@ -511,6 +534,24 @@ fn the_faces_are_fetched_from_autofocus_over_http() {
 }
 
 #[test]
+fn a_long_list_of_faces_is_read_whole() {
+    // 40 faces: far past the 1 KiB a smaller read cap would cut, far below the 64 KiB one
+    let many: Vec<String> = (0..40)
+        .map(|i| format!(r#"{{"x":{},"y":100,"width":40,"height":50}}"#, i * 45))
+        .collect();
+    let body = format!(
+        r#"{{"activity":"holding","faces":[{}],"locked":3}}"#,
+        many.join(",")
+    );
+    assert!(body.len() > 1100, "{}", body.len());
+    let (addr, server) = serve_once(reply("HTTP/1.1 200 OK", &body));
+    let got = fetch_faces(addr, Duration::from_millis(500)).unwrap();
+    assert_eq!((got.faces.len(), got.locked), (40, Some(3)));
+    assert_eq!(got.faces[39].x, 39 * 45);
+    server.join().unwrap();
+}
+
+#[test]
 fn no_autofocus_or_a_bad_reply_gives_no_faces() {
     // nothing listens on a port that was just freed
     let port = TcpListener::bind("127.0.0.1:0")
@@ -527,10 +568,19 @@ fn no_autofocus_or_a_bad_reply_gives_no_faces() {
 fn an_autofocus_that_never_answers_costs_the_timeout_only() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
+    // holds the connection without a word; gives up after 2 s if nobody connects
+    listener.set_nonblocking(true).unwrap();
     let hold = std::thread::spawn(move || {
-        let (s, _) = listener.accept().unwrap();
-        std::thread::sleep(Duration::from_millis(900));
-        drop(s);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            if let Ok((s, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_millis(900));
+                drop(s);
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
     });
     let start = Instant::now();
     assert_eq!(fetch_faces(addr, Duration::from_millis(200)), None);
@@ -539,7 +589,7 @@ fn an_autofocus_that_never_answers_costs_the_timeout_only() {
         "{:?}",
         start.elapsed()
     );
-    hold.join().unwrap();
+    assert!(hold.join().unwrap(), "fetch_faces never connected");
 }
 
 #[test]
@@ -603,6 +653,35 @@ mod framebuffer_write {
     }
 
     #[test]
+    fn a_rectangle_at_the_left_or_right_edge_moves_only_its_own_bytes() {
+        let c = canvas(20, 4);
+        for r in [
+            Rect {
+                x: 0,
+                y: 1,
+                w: 3,
+                h: 2,
+            },
+            Rect {
+                x: 2,
+                y: 1,
+                w: 3,
+                h: 2,
+            },
+        ] {
+            let f = tempfile::tempfile().unwrap();
+            f.set_len(80).unwrap();
+            write_rect_at(&f, &c, 20, r).unwrap();
+            let got = file_bytes(&f, 80);
+            for (i, b) in got.iter().enumerate() {
+                let (x, y) = ((i % 20) as u32 / 4, i / 20);
+                let inside = (r.x..r.x + r.w).contains(&x) && (1..3).contains(&y);
+                assert_eq!(*b, if inside { c[i] } else { 0 }, "{r:?} byte {i}");
+            }
+        }
+    }
+
+    #[test]
     fn a_rectangle_of_whole_rows_moves_those_rows() {
         let c = canvas(20, 4);
         let f = tempfile::tempfile().unwrap();
@@ -645,6 +724,19 @@ mod framebuffer_write {
                 x: 4,
                 y: 3,
                 w: 2,
+                h: 1,
+            },
+            // past the right edge: it would spill into the next row
+            Rect {
+                x: 1,
+                y: 0,
+                w: 5,
+                h: 1,
+            },
+            Rect {
+                x: 6,
+                y: 0,
+                w: 0,
                 h: 1,
             },
         ] {

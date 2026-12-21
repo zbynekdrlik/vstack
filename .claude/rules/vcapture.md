@@ -1,6 +1,7 @@
 ---
 paths:
   - "vcapture/**"
+  - "av/preview/**"
 ---
 
 # vcapture: the camera capture program and its measuring tools (vstack#72)
@@ -191,10 +192,10 @@ paths:
 - **The cameraman preview has three pictures (vstack#119, owner 21.12.2026).**
   - A double press cycles strih interkom, the local camera, then layout 3, then back.
   - Layout 3 is the camera at 3/4 of the screen, centred at the top, with autofocus's faces drawn on it, over four tiles.
-  - The tiles are cut from the SAME interkom NDI feed. They are the quadrants of the strih scene "Interkom", in the order Ableset (bottom right), Camera info (bottom left), PVW (top left), PGM (top right) (`preview_layout::TILE_QUADRANTS`). A change to that scene on a strih moves the tiles, so check it there before blaming the camera.
+  - The tiles are cut from the SAME interkom NDI feed. They are the quadrants of the strih scene "Interkom", in the order Ableset (bottom right), Camera info (bottom left), PVW (top left), PGM (top right) (`TILE_QUADRANTS` in `av/preview`). A change to that scene on a strih moves the tiles, so check it there before blaming the camera.
   - Faces come from autofocus's `GET 127.0.0.1:8797/api/faces` (autofocus#5), 4x a second, only while layout 3 shows. Without autofocus, layout 3 shows no faces and nothing else changes.
-  - The pure part is in `preview_layout.rs` and is tested pixel by pixel. The threads (`preview-tiles`, `preview-faces`) are in `ndi_display.rs` and are excluded from mutation like vdisplay's device code.
-  - The screen is written only where it changed (`display::write_rect_at`).
+  - The pure part is the `preview-layout` crate (`av/preview`), tested pixel by pixel. It is a crate of its own so each mutant tests in under a second; inside vcapture each would rebuild the capture program (~40 s, 310 mutants overran the shards). The threads (`preview-tiles`, `preview-faces`) are in `ndi_display.rs` and are excluded from mutation like vdisplay's device code.
+  - The screen is written only where it changed (`preview_layout::write_rect_at`).
   - video.json `display.mode` names the choice (`interkom` / `camera` / `camera_info`).
 - **video.json `display` (vstack#106) is the cameraman HDMI preview, for dcontroller#294:**
   - `display_status::DisplayStatus` is written by the display thread.

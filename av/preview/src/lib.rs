@@ -170,9 +170,6 @@ fn sample(p: &Picture, format: Format, x: u32, y: u32) -> [u8; 4] {
 /// Draw `from`, a rectangle of `src`, into `to`, a rectangle of `dst` (BGRA rows of `dst_stride`
 /// bytes), nearest neighbour. Rows of `to` that `dst` does not hold are left out.
 pub fn draw_scaled(src: &Picture, from: Rect, dst: &mut [u8], dst_stride: usize, to: Rect) {
-    if to.w == 0 || to.h == 0 {
-        return;
-    }
     let format = Format::of(src.fourcc);
     let xs: Vec<u32> = (0..to.w).map(|dx| from.x + dx * from.w / to.w).collect();
     for dy in 0..to.h {
@@ -395,7 +392,7 @@ pub fn faces_log_line(answered: Option<bool>, now: bool) -> Option<&'static str>
 #[cfg(unix)]
 /// vstack#119: write `rect` of `canvas` (rows of `stride` bytes, laid out like `file`) to the same
 /// bytes of `file`. A rectangle of whole rows is one write; otherwise each row is one write, so
-/// only the rectangle's bytes move. A rectangle the canvas does not hold is an error.
+/// only the rectangle's bytes move. A rectangle past the right edge or the canvas is an error.
 pub fn write_rect_at(
     file: &impl std::os::unix::fs::FileExt,
     canvas: &[u8],
@@ -409,7 +406,10 @@ pub fn write_rect_at(
         )
     };
     let (x0, width) = (rect.x as usize * 4, rect.w as usize * 4);
-    if x0 == 0 && width == stride {
+    if x0 + width > stride {
+        return Err(outside());
+    }
+    if width == stride {
         let start = rect.y as usize * stride;
         let bytes = canvas
             .get(start..start + rect.h as usize * stride)

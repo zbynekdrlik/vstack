@@ -35,7 +35,7 @@ exclude_re = [
   # source or autofocus). Layout 3's decisions live in the preview-layout crate, which is tested
   # pixel by pixel: layout, draw_scaled, draw_tiles, draw_faces, Mailbox, write_rect_at,
   # fetch_faces. What is left here opens the receiver, loops, sleeps and writes the device.
-  '^vcapture/src/ndi_display\.rs:[0-9]+:[0-9]+: .* (in|replace) (render_camera_info|run_tile_feed|run_face_poll|connect_preview_receiver|run_display_loop|Layout3Feeds::start|<impl Drop for Layout3Feeds>::drop)( |$)',
+  '^vcapture/src/ndi_display\.rs:[0-9]+:[0-9]+: (.* in |replace )(render_camera_info|run_tile_feed|run_face_poll|connect_preview_receiver|run_display_loop|Layout3Feeds::start|<impl Drop for Layout3Feeds>::drop)( |$)',
   '^vcapture/src/display\.rs:[0-9]+:[0-9]+: replace FramebufferDisplay::(line_length|write_rect|write_at) ',
   # vstack#51 vdisplay, device-bound plumbing (not equivalent: CI has no DRM card, ALSA device or
   # NDI source). Each function's decisions live in pure, tested code (pick_connector, pick_mode,
