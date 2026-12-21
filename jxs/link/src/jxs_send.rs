@@ -7,7 +7,8 @@
 //!
 //! When set, the capture thread hands each emitted frame over through [`JxsHandoff::offer`] right
 //! after its genlock timecode is fixed and BEFORE the NDI send: it converts the YUYV frame
-//! straight into one of [`FRAMES_IN_FLIGHT`] reusable planar pictures (AVX2, no separate copy) and
+//! straight into one of the link's reusable planar pictures ([`FRAMES_IN_FLIGHT`], more on a link
+//! whose receiver holds a reserve, vstack#117; AVX2, no separate copy) and
 //! queues it, never waiting. With every picture in use the frame is dropped and counted
 //! (`dropped_busy`). The timecode is the SAME value the NDI frame carries.
 //!
@@ -74,7 +75,16 @@ pub const UDP_GRO: libc::c_int = 104;
 /// (vstack#27). The spare absorbs one encode of up to three frame intervals (100 ms at 30 fps):
 /// with two, an 84 ms encode while OBS started dropped frames on strih-snv (vstack#30). In the
 /// steady state an encode (~28 ms) is shorter than a frame interval, so the spare stays unused.
+/// A link whose receiver holds a resend reserve holds more ([`MAX_FRAMES_IN_FLIGHT`], vstack#117).
 pub const FRAMES_IN_FLIGHT: usize = 3;
+/// vstack#117: the most pictures a link holds. A link whose receiver holds a resend reserve gets as
+/// many pictures as whole frame intervals fit in that reserve, at least [`FRAMES_IN_FLIGHT`] and at
+/// most this: 8 absorb a host stall of ~266 ms at 30 fps, twice the ~100-140 ms OBS stalls on
+/// strih-snv (21.12.2026).
+pub const MAX_FRAMES_IN_FLIGHT: usize = 8;
+// the feeder's job queue (`FRAMES_IN_FLIGHT * 4`) takes the deepest pool's frames and a session
+// change: a full queue only makes the feeder wait, but it must never wait in the steady state
+const _: () = assert!(FRAMES_IN_FLIGHT * 4 >= MAX_FRAMES_IN_FLIGHT + 2);
 /// The environment variable that names the encoder's cores explicitly (a cpulist, `0-1`); it must
 /// lie inside the off-capture cores (issue 1198 split), else it is ignored with a WARN.
 pub const CORES_ENV: &str = "CAMERA_BOX_JXS_CORES";
@@ -132,11 +142,25 @@ fn monotonic_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// The pictures a link holds (vstack#117): [`FRAMES_IN_FLIGHT`] unless the link was made with
+/// more.
+#[derive(Debug)]
+#[cfg_attr(not(feature = "jxs"), allow(dead_code))]
+struct Pool(usize);
+
+impl Default for Pool {
+    fn default() -> Self {
+        Self(FRAMES_IN_FLIGHT)
+    }
+}
+
 /// Counters the capture thread and the two sender threads share (read and reset by the status
 /// line).
 #[derive(Debug, Default)]
 #[cfg_attr(not(feature = "jxs"), allow(dead_code))]
 struct Stats {
+    /// The link's pictures (the status window's `in_flight` cap).
+    pool: Pool,
     dropped_busy: AtomicU64,
     not_yuyv: AtomicBool,
     convert_errors: AtomicU64,
@@ -196,7 +220,7 @@ impl Stats {
         w.convert_ms_max = self.convert_ns_max.swap(0, Ordering::Relaxed) as f64 / 1e6;
         let now = self.in_flight.load(Ordering::Relaxed);
         w.in_flight_max = self.in_flight_max.swap(now, Ordering::Relaxed) as u64;
-        w.in_flight_cap = FRAMES_IN_FLIGHT as u64;
+        w.in_flight_cap = self.pool.0 as u64;
         if let Ok(mut a) = self.handoff_age.lock() {
             let [stamp, capture] = std::mem::take(&mut *a);
             w.handoff_age = stamp;
@@ -612,7 +636,7 @@ fn start_with_socket(
         socket.send_buffer(),
         bpp_mode_text(opts.bpp),
         jxs_link::JXS_FPS,
-        FRAMES_IN_FLIGHT,
+        opts.frames_in_flight,
         slice_threads_for(&cores),
         opts.fifo
             .map(|p| format!(
@@ -998,6 +1022,45 @@ mod tests {
         assert_eq!(taken, [tc(0), tc(2), tc(4)]);
         h.offer(&jf(&frame, 64, 8, tc(6), true));
         assert_eq!(h.dropped_busy(), 1, "the pool is bounded");
+    }
+
+    /// vstack#117: on strih-snv OBS ran short of CPU for ~100-140 ms at a time, and the program
+    /// sender dropped the frame that found its three pictures busy. Its receiver holds an 800 ms
+    /// resend reserve and pins that much later, so the link takes a stall of its whole pool: eight
+    /// frames handed over with no picture back are all taken, only the ninth is dropped.
+    #[cfg(feature = "jxs")]
+    #[test]
+    fn a_link_with_a_receiver_reserve_takes_a_stall_of_eight_frames() {
+        let opts = SenderOptions::new(BppMode::Fixed(8), None).with_resend(800, 0);
+        let (h, ready) = JxsHandoff::unstarted_with(opts.frames_in_flight);
+        let frame = vec![1u8; 64 * 8 * 2];
+        for k in 0..8 {
+            h.offer(&jf(&frame, 64, 8, tc(2 * k), true));
+        }
+        assert_eq!(
+            h.dropped_busy(),
+            0,
+            "a frame was dropped while the stall stayed inside the reserve"
+        );
+        let taken: Vec<i64> = std::iter::from_fn(|| ready.try_recv().ok())
+            .map(|r| r.timecode_100ns)
+            .collect();
+        assert_eq!(taken, (0..8).map(|k| tc(2 * k)).collect::<Vec<_>>());
+        h.offer(&jf(&frame, 64, 8, tc(16), true));
+        assert_eq!(h.dropped_busy(), 1, "the pool is bounded");
+    }
+
+    /// vstack#117: the status window's `in_flight=n/cap` names the link's own pool.
+    #[cfg(feature = "jxs")]
+    #[test]
+    fn the_window_names_the_links_own_pool() {
+        let (h, _ready) = JxsHandoff::unstarted_with(MAX_FRAMES_IN_FLIGHT);
+        let mut w = jxs_link::SendWindow::default();
+        h.stats.drain_into(&mut w);
+        assert_eq!(w.in_flight_cap, MAX_FRAMES_IN_FLIGHT as u64);
+        let (h, _ready) = JxsHandoff::unstarted_with(FRAMES_IN_FLIGHT);
+        h.stats.drain_into(&mut w);
+        assert_eq!(w.in_flight_cap, FRAMES_IN_FLIGHT as u64);
     }
 
     #[cfg(feature = "jxs")]

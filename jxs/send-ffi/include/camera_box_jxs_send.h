@@ -108,7 +108,10 @@ typedef struct cbjxs_send_config {
 	 * as the live sends, ahead of the live sends still queued. resend_cap = the most datagrams
 	 * resent for one frame, 0 = 64, at most 4096 (more fails the open); resends also take at most 10 % of the pace per second (of
 	 * 1 Gb/s while unpaced). The status line counts resend_requests, resent, resend_missed,
-	 * resend_capped and resend_fails. */
+	 * resend_capped and resend_fails. vstack#117: the sender also holds as many pictures as whole
+	 * frame intervals fit in the reserve, 3 to 8 (800 ms = 8, ~6 MB each at 1080p), so a stall of
+	 * the calling process up to that many intervals costs latency inside the receiver's pin instead
+	 * of dropped_busy frames. */
 	uint16_t resend_hold_ms;
 	uint16_t resend_cap;
 	/* ABI 5 (vstack#45): SCHED_FIFO for the sender threads (jxs-feed, jxs-open and the encoder's

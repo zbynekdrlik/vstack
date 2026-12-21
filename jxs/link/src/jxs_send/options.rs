@@ -273,6 +273,9 @@ pub struct SenderOptions {
     /// sends 8972 only while a probe of the path passes (`jxs_link::jumbo`). The receiver needs
     /// no setting.
     pub datagram: crate::jxs_link::DatagramSize,
+    /// vstack#117: the pictures the link holds (`FRAMES_IN_FLIGHT` unless a receiver's reserve
+    /// allows more, [`Self::with_resend`]).
+    pub(crate) frames_in_flight: usize,
     /// Test only: how much longer than the library's own time closing an encoder session takes
     /// on any thread, and opening one for a step (vstack#97: an open took 50-120 ms on a loaded camera).
     #[cfg(test)]
@@ -291,9 +294,15 @@ impl SenderOptions {
             send_slice_us: 0,
             send_nice: 0,
             datagram: crate::jxs_link::DatagramSize::DEFAULT,
+            frames_in_flight: super::FRAMES_IN_FLIGHT,
             #[cfg(test)]
             session_stall: std::time::Duration::ZERO,
         }
+    }
+
+    /// vstack#117: the pictures the link holds (set only through [`Self::with_resend`]).
+    pub fn frames_in_flight(&self) -> usize {
+        self.frames_in_flight
     }
 
     /// vstack#58: the permission to try jumbo (see the field).
@@ -317,6 +326,13 @@ impl SenderOptions {
     /// vstack#38: resends for a receiver that holds `hold_ms` (0 = off), at most `cap` datagrams
     /// per frame (0 = 64). The sender keeps the frames that reserve needs: the receiver's held
     /// frames plus one.
+    ///
+    /// vstack#117: that receiver pins its pictures `hold_ms` later, so a frame that leaves up to
+    /// the reserve late still makes its pin. The link then holds as many pictures as whole frame
+    /// intervals fit in the reserve (at least `FRAMES_IN_FLIGHT`, at most
+    /// `MAX_FRAMES_IN_FLIGHT`), and a host stall costs latency instead of a frame. A camera's
+    /// 27 ms hold is under one interval: it keeps 3, because there a frame held back misses the
+    /// pin anyway.
     pub fn with_resend(self, hold_ms: u32, cap: u32) -> Self {
         let resend_frames = if hold_ms == 0 {
             0
@@ -324,9 +340,12 @@ impl SenderOptions {
             crate::jxs_link::HoldConfig::new(hold_ms, crate::jxs_link::JXS_FPS as u32).slots as u32
                 + 1
         };
+        let reserve_frames = (hold_ms as u64 * crate::jxs_link::JXS_FPS / 1000) as usize;
         Self {
             resend_frames,
             resend_cap: cap,
+            frames_in_flight: reserve_frames
+                .clamp(super::FRAMES_IN_FLIGHT, super::MAX_FRAMES_IN_FLIGHT),
             ..self
         }
     }
@@ -369,6 +388,32 @@ mod tests {
         assert_eq!(o.with_resend(100, 200).resend_frames, 3 + 3 + 1);
         assert_eq!(o.with_resend(100, 200).resend_cap, 200);
         assert_eq!(o.with_resend(0, 200).resend_frames, 0, "0 = off");
+    }
+
+    /// vstack#117: a receiver that holds a reserve pins its pictures that much later, so the link
+    /// holds as many pictures as whole frame intervals fit in it, 3 to 8.
+    #[test]
+    fn the_pool_is_as_deep_as_the_receivers_reserve_allows() {
+        use super::super::{FRAMES_IN_FLIGHT, MAX_FRAMES_IN_FLIGHT};
+        let o = SenderOptions::new(BppMode::Fixed(8), None);
+        assert_eq!(o.frames_in_flight(), FRAMES_IN_FLIGHT, "no reserve");
+        let pool = |hold_ms| o.with_resend(hold_ms, 0).frames_in_flight();
+        assert_eq!(pool(0), FRAMES_IN_FLIGHT, "resends off");
+        assert_eq!(
+            pool(27),
+            FRAMES_IN_FLIGHT,
+            "a camera's hold is under one frame"
+        );
+        assert_eq!(pool(133), FRAMES_IN_FLIGHT, "3.99 intervals");
+        assert_eq!(pool(134), 4, "4.02 intervals");
+        assert_eq!(pool(200), 6);
+        assert_eq!(pool(266), 7, "7.98 intervals");
+        assert_eq!(pool(267), MAX_FRAMES_IN_FLIGHT);
+        assert_eq!(
+            pool(800),
+            MAX_FRAMES_IN_FLIGHT,
+            "the program link to the stream"
+        );
     }
 
     #[test]
