@@ -1077,9 +1077,9 @@ mod tests {
             "a resend of 5 % between its sends: 3 ms late, not 4.3"
         );
         assert_eq!(
-            cut_after(0, 40_000.0),
+            cut_after(0, 30_000.0),
             721,
-            "nothing paced in a 40 ms span: the floor is over the frame spread"
+            "nothing paced in a 30 ms span: the floor is over the frame spread"
         );
     }
 
