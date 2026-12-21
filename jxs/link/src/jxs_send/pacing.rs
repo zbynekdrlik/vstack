@@ -345,7 +345,6 @@ mod tests {
         assert_eq!(rest.paced_span_bytes(), after);
     }
 
-    /// A frame's sends fold up: errors and waits add, the first send stays the first.
     /// vstack#121: a frame's paced span runs from its first paced send's departed bytes to its
     /// last one's; a send with none paced keeps both.
     #[test]
@@ -376,6 +375,7 @@ mod tests {
         assert_eq!(first_only.paced_span_bytes(), 0);
     }
 
+    /// A frame's sends fold up: errors and waits add, the first send stays the first.
     #[test]
     fn slice_sends_fold_into_the_frames_sum() {
         let t0 = std::time::Instant::now();

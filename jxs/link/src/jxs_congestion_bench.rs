@@ -792,10 +792,12 @@ fn the_frame_spread_program_output_never_overflows_a_usb_receiver_nic() {
 /// wait leaves the next frames no gap): that case keeps its queue and its pace, and its loss is
 /// bounded at its own measure (99 lossy frames, the last at 111.9 s: at most 110, before 115 s),
 /// not the plain download's. The p50 floor lost to 113.9 s there too; base lost less, but ran
-/// 2.7 s behind its own frames (2154 past the pool). A sender whose mean lateness puts the floor over
-/// the frame spread (over ~3.64 ms: the frame at 1/1.1 of the interval with it takes more than 80
-/// %) gets no pace cut at all, whatever its frame's size: the bench's frame is 3-5 % under the
-/// pace's estimate at 5-6 bpp, so against the estimate its 4.5 ms read as ~2.9 ms and still cut.
+/// 2.7 s behind its own frames (2154 past the pool). A sender whose mean lateness puts the floor at
+/// the frame spread gets no pace cut at all, whatever its frame's size: over 3636 us (1e6 / 33 -
+/// 1e6 / 37.5) the frame at 1/1.1 of the interval with it takes more than 80 %, and the Mb/s
+/// rounding moves that by some tens of us (at 8 bpp the floor reaches the 721 spread at 3620 us
+/// and is over it from 3657 us; 745 at 4.5 ms). The bench's frame is 3-5 % under the pace's
+/// estimate at 5-6 bpp, so against the estimate its 4.5 ms read as ~2.9 ms and still cut.
 #[test]
 fn a_late_sender_on_a_download_keeps_its_queue_and_steadies_its_pace() {
     // (lateness, spike, most lossy frames, the last loss before)
