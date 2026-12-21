@@ -305,7 +305,7 @@ fn a_scaled_draw_gives_the_pixels_of_one_by_one_sampling() {
         (rect(3, 2, 10, 7), rect(1, 3, 29, 20)),  // enlarged
         (rect(30, 0, 12, 23), rect(0, 0, 12, 23)), // right edge past the picture
         (rect(0, 20, 37, 6), rect(0, 0, 37, 6)),  // bottom edge past the picture
-        (rect(36, 22, 1, 1), rect(5, 5, 3, 2)), // the last pixel: x 36 reads its pair's second half from the padding
+        (rect(36, 22, 1, 1), rect(5, 5, 3, 2)), // the last pixel; in UYVY/YUYV x 36's pair ends in the padding, so its V is a padding byte
     ];
     for fourcc in [UYVY, YUYV, BGRA, RGBA] {
         let bpp = if Format::of(fourcc) == Format::Bgra || Format::of(fourcc) == Format::Rgba {
