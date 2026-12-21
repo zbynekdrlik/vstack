@@ -3,6 +3,7 @@ paths:
   - ".github/workflows/**"
   - ".cargo/mutants.toml"
   - "Cargo.toml"
+  - ".config/nextest.toml"
 ---
 
 # CI and mutation testing (vstack#6)
@@ -51,6 +52,7 @@ paths:
 - **Memory: run mutants locally with `--jobs 1`** (and the `mutants` profile's 2 test threads). A live-codec test process holds 1.5-3 GB. On 30.11.2026 `--jobs 2` with a test per CPU filled dev1's 32 GB, the OOM killer hit other accounts and every session froze. This account now has a 12 GB cap, and past it its own processes are killed.
 - Prefer making such a loop bounded in the product code when its turns are countable: vstack#38's `FrameAssembler::deliver` turns at most once per slot (`for _ in 0..slots`), so the `oldest -> Some(0)` mutant ends instead of filling the runner's memory.
 - cargo-mutants 27.1.0's `exclude_re` (config and `-E`) does not drop "delete field X from struct Y expression" mutants. For an equivalent one, set that field as a statement after the struct expression (`a.size = ...`), with a comment saying why (vstack#45, `set_current_thread_slice_ns`).
+- **A test that fails in cargo-mutants' copy of the tree makes every mutant look caught.** cargo-mutants builds in a copy without `.git`, so `build_id_1593`'s `a_git_checkout_build_names_its_own_commit_1593` always failed there. A mutant no real test catches was counted as caught (vstack#119, 21.12.2026: `replace run_power_button_loop with ()`). The `mutants` profile leaves that test out. When a mutant's "caught" looks too easy, read which test failed in `mutants.out/log/<mutant>.log`.
 - `jxs_send::tests::a_1080p_stream_splits_its_slowest_frame_and_prices_the_readings` asserts `probe_ns_max < 5 ms` and fails on a loaded box (a parallel nextest or cargo build): a local `cargo mutants` baseline run beside other work dies on it ("cargo test failed in an unmutated tree"). Once the tree was proven green by a quiet full run, use `--baseline=skip` locally (vstack#58).
 - cargo-mutants skips only a plain `#[cfg(test)]` module: `#[cfg(all(test, feature = "jxs"))]` gets its test helpers mutated (missed mutants in a `tests::run` loop, vstack#58). Gate the parent module on the feature and keep `#[cfg(test)]` on the tests. Bit-packed flags (`1 << 63 | a << 48 | ...`) give equivalent `|`/`^` mutants: keep such a value in a `Mutex<Option<T>>` instead.
 - **Runners are pinned to `ubuntu-24.04` (vstack#67, 9.12.2026):** `ubuntu-latest` moved to the ubuntu-26.04 image (20261207), where some runners' `apt-get update` fetched only packages.microsoft.com (no Ubuntu archive), so `nasm`/`libasound2-dev` were "Unable to locate" and a random job failed in 3 runs out of 4. 24.04 is also the boxes' release (noble). Move to a newer image only on purpose, with one full green run.
