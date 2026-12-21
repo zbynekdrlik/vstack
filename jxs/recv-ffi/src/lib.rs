@@ -25,7 +25,7 @@ use svt_jpegxs_sys::ChromaFormat;
 pub use jxs_send_ffi;
 
 /// `CBJXS_ABI_VERSION` of `include/camera_box_jxs.h`.
-pub const CBJXS_ABI_VERSION: u32 = 9;
+pub const CBJXS_ABI_VERSION: u32 = 10;
 
 /// `cbjxs_frame.chroma` (`CBJXS_CHROMA_*`; the same numbers as the sender's `CBJXS_SEND_I420` /
 /// `_I422` / `_I444`).
@@ -528,6 +528,35 @@ pub unsafe extern "C" fn cbjxs_take_error(
     }
 }
 
+/// vstack#124: the receiver's `jxs recv:` line of its last finished window (every 5 s), once:
+/// per window, stamp to first datagram, first to last datagram and stamp to decoded, so strih's
+/// log tells the camera and the network from its own receive and decode.
+///
+/// # Safety
+/// `rx` is NULL or a live receiver; `buf` is NULL or valid for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn cbjxs_take_window_line(
+    rx: *mut CbjxsReceiver,
+    buf: *mut c_char,
+    len: usize,
+) -> usize {
+    let Some(r) = rx.as_mut() else {
+        return 0;
+    };
+    if r.poisoned || buf.is_null() || len == 0 {
+        return 0;
+    }
+    match catch_unwind(AssertUnwindSafe(|| r.rx.take_window_line())) {
+        Ok(Some(line)) => write_c(buf, len, &line),
+        Ok(None) => 0,
+        Err(_) => {
+            r.poisoned = true;
+            r.error = Some("the receiver panicked; close and reopen it".into());
+            0
+        }
+    }
+}
+
 /// # Safety
 /// `rx` is NULL or a live receiver from `cbjxs_open`, not used again afterwards.
 #[no_mangle]
@@ -591,6 +620,69 @@ mod tests {
         let mut b = [0 as c_char; 32];
         assert_eq!(unsafe { cbjxs_take_error(rx, b.as_mut_ptr(), b.len()) }, 12);
         assert_eq!(unsafe { cbjxs_take_error(rx, b.as_mut_ptr(), b.len()) }, 0);
+        unsafe { cbjxs_close(rx) };
+    }
+
+    /// vstack#124: the receiver's window line (stamp to first datagram, spread, stamp to decoded)
+    /// comes out through the C ABI, each window once. NULL, an empty buffer and a poisoned
+    /// receiver give 0, and a NULL or empty buffer leaves the line for the next call, as
+    /// `cbjxs_take_error` does.
+    #[test]
+    fn take_window_line_hands_each_window_line_out_once() {
+        let mut cfg = ReceiverConfig::new(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        cfg.window = Duration::from_millis(200);
+        let rx = Box::into_raw(Box::new(CbjxsReceiver {
+            rx: JxsReceiver::bind(cfg).unwrap(),
+            port: 0,
+            error: None,
+            poisoned: false,
+        }));
+        let take =
+            move |buf: *mut c_char, len: usize| unsafe { cbjxs_take_window_line(rx, buf, len) };
+        let mut b = [0 as c_char; 2048];
+        assert_eq!(take(b.as_mut_ptr(), b.len()), 0, "no window yet");
+        // the first poll starts the receiver's thread, which rolls the windows
+        let mut f = CbjxsFrame::default();
+        assert_eq!(unsafe { cbjxs_next_frame(rx, 0, &mut f) }, 0);
+        // five windows roll while only NULL and empty buffers ask: they take nothing
+        let mut tiny = [7 as c_char; 10];
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < Duration::from_millis(1000) {
+            assert_eq!(take(std::ptr::null_mut(), 10), 0);
+            assert_eq!(take(tiny.as_mut_ptr(), 0), 0);
+            assert_eq!(
+                unsafe { cbjxs_take_window_line(std::ptr::null_mut(), tiny.as_mut_ptr(), 10) },
+                0
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(tiny, [7 as c_char; 10], "nothing written");
+        let n = take(b.as_mut_ptr(), b.len());
+        let line = unsafe { std::ffi::CStr::from_ptr(b.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(n > 0, "the newest window's line is still there");
+        assert_eq!(n, line.len(), "{line}");
+        assert!(line.starts_with("jxs recv: fps="), "{line}");
+        for key in [
+            " latency_ms_p50/p99/max=",
+            " first_arrival_ms_p50/max=",
+            " spread_ms_p50/max=",
+        ] {
+            assert!(line.contains(key), "{key} in {line}");
+        }
+        assert_eq!(
+            take(b.as_mut_ptr(), b.len()),
+            0,
+            "once: the next window is 200 ms away"
+        );
+        unsafe { (*rx).poisoned = true };
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            take(b.as_mut_ptr(), b.len()),
+            0,
+            "a poisoned receiver hands out nothing"
+        );
         unsafe { cbjxs_close(rx) };
     }
 

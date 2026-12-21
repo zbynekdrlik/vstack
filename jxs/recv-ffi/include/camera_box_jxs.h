@@ -21,12 +21,13 @@ extern "C" {
 #endif
 
 /* Bumped on any change of a struct or a signature below. */
-#define CBJXS_ABI_VERSION 9u /* 3: cbjxs_stats.link_mbps + fec_repaired; 4: cbjxs_set_late_ms (issue 1387);
+#define CBJXS_ABI_VERSION 10u /* 3: cbjxs_stats.link_mbps + fec_repaired; 4: cbjxs_set_late_ms (issue 1387);
                               * 5: cbjxs_stats.decoder_opens (was reserved2, vstack #20);
                               * 6: cbjxs_set_decoder_cores (vstack#30);
                               * 7: cbjxs_set_hold_ms, cbjxs_take_hold_stats (vstack#38);
                               * 8: cbjxs_set_sender, cbjxs_stats.foreign_sender (vstack#47);
-                              * 9: cbjxs_stats.jumbo_dgrams + probes (vstack#58) */
+                              * 9: cbjxs_stats.jumbo_dgrams + probes (vstack#58);
+                              * 10: cbjxs_take_window_line (vstack#124) */
 
 /* cbjxs_frame.chroma (ABI 2, issue 1387 slice 3: the strih program reaches the stream as 4:2:0).
  * The same numbers as the sender's CBJXS_SEND_I420 / _I422 / _I444. */
@@ -196,6 +197,18 @@ int cbjxs_get_stats(const cbjxs_receiver *rx, cbjxs_stats *out);
 /* The newest error (socket or decoder) since the last call, NUL-terminated into buf. Returns the
  * bytes written without the NUL, 0 = none. */
 size_t cbjxs_take_error(cbjxs_receiver *rx, char *buf, size_t len);
+
+/* ABI 10 (vstack#124): the receiver's status line of its last finished 5 s window, once, the
+ * same "jxs recv: ..." line jxs-recv-probe prints: per window the frames' stamp to decoded
+ * (latency_ms_p50/p99/max), stamp to first datagram (first_arrival_ms_p50/max) and first to last
+ * datagram (spread_ms_p50/max), with the window's counters. Stamp to first datagram is the
+ * camera's send plus the network; decoded is taken on the thread that calls cbjxs_next_frame, so
+ * stamp to decoded adds this host's receive and decode. NUL-terminated into buf, cut at a
+ * character boundary when it does not fit (2048 bytes hold the whole line). Returns the bytes
+ * written without the NUL, 0 = no new window, a NULL argument, len 0 or a receiver a panic made
+ * unusable. The window rolls on the receiver's own thread, which the first cbjxs_next_frame
+ * starts; call it after each cbjxs_next_frame or on a timer, and log what it returns. */
+size_t cbjxs_take_window_line(cbjxs_receiver *rx, char *buf, size_t len);
 
 /* Close the socket and free everything (NULL is a no-op). */
 void cbjxs_close(cbjxs_receiver *rx);
