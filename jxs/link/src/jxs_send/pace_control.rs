@@ -916,22 +916,23 @@ mod tests {
     }
 
     /// vstack#121: the packet thread's lateness is a paced frame's send span beyond its bytes' time
-    /// at the pace in force, its p50 over the last second, never negative; a line-rate frame or one
-    /// sent before any decision has none.
+    /// at the pace in force, and the floor of a cut counts its MEAN over the last second, never
+    /// below 0 as a whole (review round 3: keeping up depends on the mean time a frame takes, and a
+    /// p50 hid a right-skewed lateness); a line-rate frame or one sent before any decision has none.
     #[test]
     fn the_lateness_is_the_send_span_beyond_the_bytes_at_the_pace() {
         let mut p = PaceControl::new(0, None);
         p.set_own_link(Some(10_000));
         p.on_frames(1920, 1080, 8);
         p.on_wire(40.0);
-        assert_eq!(p.lateness_p50_us(), 0, "no decision in force yet");
+        assert!(p.lateness_us.is_empty(), "no decision in force yet");
         p.on_report_t(&report(1000));
         assert_eq!(p.changed().map(|d| d.mbps), Some(721));
-        let bytes_us = (pace_auto::frame_wire_bytes(1920, 1080, 8) * 8 / 721) as f64;
-        for extra_us in [3_000.0, 1_000.0, 9_000.0] {
+        let bytes = pace_auto::frame_wire_bytes(1920, 1080, 8);
+        let bytes_us = (bytes * 8 / 721) as f64;
+        for extra_us in [1_000.0, 7_000.0, 1_000.0] {
             p.on_wire((bytes_us + extra_us) / 1000.0);
         }
-        assert_eq!(p.lateness_p50_us(), 3_000, "the p50 of 1, 3 and 9 ms");
         // the floor of a cut takes it at the next report: 704 Mb/s at 3 ms (`sender_need_mbps`)
         p.set_congestion_pct(50);
         assert_eq!(
@@ -941,23 +942,30 @@ mod tests {
         );
         p.on_report_t(&report(1000));
         p.set_congestion_pct(50);
-        assert_eq!(p.decision().mbps, 704);
-        let mut even = PaceControl::new(0, None);
-        even.set_own_link(Some(10_000));
-        even.on_frames(1920, 1080, 8);
-        even.on_report_t(&report(1000));
-        even.changed();
-        for extra_us in [3_000.0, 1_000.0, 9_000.0, 2_000.0] {
-            even.on_wire((bytes_us + extra_us) / 1000.0);
-        }
-        assert_eq!(even.lateness_p50_us(), 2_000, "of four: the lower middle");
-        let mut early = PaceControl::new(0, None);
-        early.set_own_link(Some(10_000));
-        early.on_frames(1920, 1080, 8);
-        early.on_report_t(&report(1000));
-        early.changed();
-        early.on_wire(bytes_us / 1000.0 - 2.0);
-        assert_eq!(early.lateness_p50_us(), 0, "early is no lateness");
+        assert_eq!(
+            p.decision().mbps,
+            704,
+            "the mean of 1, 7 and 1 ms is 3 ms (their p50 is 1 ms)"
+        );
+        let floor_of = |extra_us: &[f64]| {
+            let mut c = PaceControl::new(0, None);
+            c.set_own_link(Some(10_000));
+            c.on_frames(1920, 1080, 8);
+            c.on_report_t(&report(1000));
+            c.changed();
+            for e in extra_us {
+                c.on_wire((bytes_us + e) / 1000.0);
+            }
+            c.on_report_t(&report(1000));
+            c.set_congestion_pct(50);
+            c.decision().mbps
+        };
+        assert_eq!(floor_of(&[-2_000.0]), 634, "early is no lateness");
+        assert_eq!(
+            floor_of(&[-1_000.0, 4_000.0]),
+            pace_auto::sender_need_mbps(bytes, 30, 1_500) as u32,
+            "an early frame counts in the mean: (4 - 1) / 2 ms"
+        );
         let mut line = PaceControl::new(0, None);
         line.set_own_link(Some(1000));
         line.on_frames(1920, 1080, 8);
