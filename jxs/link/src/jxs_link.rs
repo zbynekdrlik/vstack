@@ -425,14 +425,17 @@ pub struct SendWindow {
     pub codec_ms_sum: f64,
     /// vstack#121: the longest wait of a frame in the sender's own queue (its submit to the packet
     /// thread taking it) that a report of the window held, ms: each report's newest 2 s by
-    /// timecode, what decides a held queue-only overuse (0 = none, or no report). And the frames
-    /// taken while the sender was behind its own frames (sent with no congestion factor,
+    /// timecode, what decides a held queue-only overuse (0.0 = no wait in their windows; `None`
+    /// = the pace judged no report in the window, `-` on the line). And the frames taken while the
+    /// sender was behind its own frames: a wait over one 30 fps interval (`JXS_FPS`, 33.3 ms on
+    /// every link) until one under a quarter (sent with no congestion factor,
     /// `PaceControl::on_frame_taken`).
-    pub own_backlog_ms_max: f64,
+    pub own_backlog_ms_max: Option<f64>,
     pub own_backlogged: u64,
     /// vstack#121: the mean lateness of the window's paced frames, ms: each one's send span beyond
-    /// the time of the bytes that left on its pace, unclamped, a stall over one interval left out
-    /// (the samples the floor of a cut counts; `None` = no paced frame).
+    /// the time of the bytes that left on its pace, unclamped, a frame later than one interval
+    /// too (the samples the floor of a cut counts; `None` = no paced frame in the window, e.g. at
+    /// line rate).
     pub lateness_ms_avg: Option<f64>,
     /// The frame's genlock timecode -> the wall clock when the capture thread hands it to the
     /// JPEG XS thread ([`HandoffAge`]).
@@ -712,7 +715,7 @@ impl SendWindow {
     /// there is none.
     pub fn status_line(&self) -> String {
         format!(
-            "jxs send: fps={:.1} bpp={} auto={} bpp_reason={} frames={} slices={} bytes={} dropped_busy={} in_flight={}/{} convert_ms_avg/max={:.2}/{:.2} handoff_age_ms_avg/min/max={} capture_age_ms_avg/min/max={} first_slice_ms_avg/max={:.2}/{:.2} encode_ms_avg/max={:.2}/{:.2} send_errors={} encode_errors={} report_age_s={} reports={} pace_mbps={} wire_ms_avg/max={:.2}/{:.2} pace_src={} rx_link_mbps={} tx_link_mbps={} path={} cong_pct={} queue_ms={} fec_sent={} fec_repaired={} slot_fills={} {} {} {} {} rx_slices_lost={} rx_bpp_cap={} rx_late={} encode_load={:.2} own_backlog_ms_max={:.1} own_backlogged={} lateness_ms_avg={} (issue 1387)",
+            "jxs send: fps={:.1} bpp={} auto={} bpp_reason={} frames={} slices={} bytes={} dropped_busy={} in_flight={}/{} convert_ms_avg/max={:.2}/{:.2} handoff_age_ms_avg/min/max={} capture_age_ms_avg/min/max={} first_slice_ms_avg/max={:.2}/{:.2} encode_ms_avg/max={:.2}/{:.2} send_errors={} encode_errors={} report_age_s={} reports={} pace_mbps={} wire_ms_avg/max={:.2}/{:.2} pace_src={} rx_link_mbps={} tx_link_mbps={} path={} cong_pct={} queue_ms={} fec_sent={} fec_repaired={} slot_fills={} {} {} {} {} rx_slices_lost={} rx_bpp_cap={} rx_late={} encode_load={:.2} own_backlog_ms_max={} own_backlogged={} lateness_ms_avg={} (issue 1387)",
             if self.window_s > 0.0 {
                 self.frames as f64 / self.window_s
             } else {
@@ -765,7 +768,8 @@ impl SendWindow {
             } else {
                 0.0
             },
-            self.own_backlog_ms_max,
+            self.own_backlog_ms_max
+                .map_or("-".to_string(), |b| format!("{b:.1}")),
             self.own_backlogged,
             self.lateness_ms_avg
                 .map_or("-".to_string(), |l| format!("{l:.2}")),
@@ -1077,7 +1081,7 @@ mod tests {
         w.rx_bpp_cap = 6;
         w.rx_late_frames = 2;
         w.codec_ms_sum = 26.0;
-        w.own_backlog_ms_max = 41.27;
+        w.own_backlog_ms_max = Some(41.27);
         w.own_backlogged = 3;
         w.lateness_ms_avg = Some(-0.374);
         w.slot_fills = 1;
@@ -1231,7 +1235,7 @@ mod tests {
         let line = w.status_line();
         assert!(
             line.ends_with(
-                " slot_fills=0 enc_threads=7 slow_wait_ms=10.30 slow_coded_ms=102.00 slow_enc_cpu_ms=12.25 slow_send_minflt/majflt/nivcsw=1/0/2 slow_wholeproc_minflt/majflt/nivcsw=-/-/- probe_us_avg/max=4.0/5.0 resend_requests=- resent=- resend_missed=- resend_capped=- resend_fails=- pace_credit_sends=- pace_restarts=- pace_late_us_max=- pace_train_bytes_max=- datagram=1472 jumbo=off jumbo_ups=0 jumbo_downs=0 jumbo_down=- probes=0/0 rx_slices_lost=0 rx_bpp_cap=0 rx_late=0 encode_load=0.00 own_backlog_ms_max=0.0 own_backlogged=0 lateness_ms_avg=- (issue 1387)"
+                " slot_fills=0 enc_threads=7 slow_wait_ms=10.30 slow_coded_ms=102.00 slow_enc_cpu_ms=12.25 slow_send_minflt/majflt/nivcsw=1/0/2 slow_wholeproc_minflt/majflt/nivcsw=-/-/- probe_us_avg/max=4.0/5.0 resend_requests=- resent=- resend_missed=- resend_capped=- resend_fails=- pace_credit_sends=- pace_restarts=- pace_late_us_max=- pace_train_bytes_max=- datagram=1472 jumbo=off jumbo_ups=0 jumbo_downs=0 jumbo_down=- probes=0/0 rx_slices_lost=0 rx_bpp_cap=0 rx_late=0 encode_load=0.00 own_backlog_ms_max=- own_backlogged=0 lateness_ms_avg=- (issue 1387)"
             ),
             "the first frame at the max is kept: {line}"
         );
@@ -1251,7 +1255,7 @@ mod tests {
         });
         assert!(
             w.status_line().ends_with(
-                " resend_requests=3 resent=17 resend_missed=1 resend_capped=2 resend_fails=4 pace_credit_sends=- pace_restarts=- pace_late_us_max=- pace_train_bytes_max=- datagram=1472 jumbo=off jumbo_ups=0 jumbo_downs=0 jumbo_down=- probes=0/0 rx_slices_lost=0 rx_bpp_cap=0 rx_late=0 encode_load=0.00 own_backlog_ms_max=0.0 own_backlogged=0 lateness_ms_avg=- (issue 1387)"
+                " resend_requests=3 resent=17 resend_missed=1 resend_capped=2 resend_fails=4 pace_credit_sends=- pace_restarts=- pace_late_us_max=- pace_train_bytes_max=- datagram=1472 jumbo=off jumbo_ups=0 jumbo_downs=0 jumbo_down=- probes=0/0 rx_slices_lost=0 rx_bpp_cap=0 rx_late=0 encode_load=0.00 own_backlog_ms_max=- own_backlogged=0 lateness_ms_avg=- (issue 1387)"
             ),
             "{}",
             w.status_line()

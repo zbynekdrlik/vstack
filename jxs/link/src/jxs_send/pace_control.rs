@@ -11,8 +11,11 @@
 //!
 //! **The sender's own backlog is drained at the frame spread** (vstack#121, strih-snv 21.12.2026):
 //! a frame that waited in the sender's own queue more than one frame interval (from its submit to
-//! the packet thread taking it, [`PaceControl::on_queue_wait`]: its host stalled, the frames behind
-//! it queued) puts the sender in backlog until a frame waits under a quarter interval. Meanwhile
+//! the packet thread taking it, [`PaceControl::on_frame_taken`]: its host stalled, the frames
+//! behind it queued) puts the sender in backlog until a frame waits under a quarter interval. The
+//! interval is the 30 fps one (`JXS_FPS`, 33.3 ms) on every link, like the rest of the pace: a link
+//! emitting at 25 fps (every frame sent, 40 ms apart) enters the backlog a little early, which only
+//! lifts a cut sooner (review round 5). Meanwhile
 //! the pace applies no congestion factor: the frame spread's 20 % slack is what drains the backlog.
 //! A report whose window holds such a wait holds a queue-only overuse (`crate::jxs_congestion`
 //! module doc). Only the wait the pace can drain counts: a delay before the sender (OBS's render,
@@ -79,6 +82,7 @@ pub struct PaceControl {
     width: u32,
     height: u32,
     bpp: u32,
+    /// `JXS_FPS` on every link: the spread, the need and the own backlog's interval assume it.
     fps: u32,
     /// The congestion controller's factor in percent (100 = none).
     congestion_pct: u32,
@@ -94,8 +98,9 @@ pub struct PaceControl {
     /// The sender is behind its own frames (module doc, vstack#121): no congestion factor.
     own_backlog: bool,
     /// The status window's longest queue wait a report held (100 ns, each report's window, what
-    /// decides a held overuse) and its frames taken in the own backlog.
-    window_report_backlog_100ns: i64,
+    /// decides a held overuse; `None` = no report judged in the window) and its frames taken in
+    /// the own backlog.
+    window_report_backlog_100ns: Option<i64>,
     window_backlogged: u64,
     /// The status window's paced frames' lateness (us, the ones the floor counts): sum and count.
     window_lateness_sum_us: i64,
@@ -159,7 +164,7 @@ impl PaceControl {
             lateness_us: std::collections::VecDeque::with_capacity(SEND_SPANS),
             queue_waits: std::collections::VecDeque::with_capacity(QUEUE_WAITS),
             own_backlog: false,
-            window_report_backlog_100ns: 0,
+            window_report_backlog_100ns: None,
             window_backlogged: 0,
             window_lateness_sum_us: 0,
             window_lateness_frames: 0,
@@ -222,7 +227,8 @@ impl PaceControl {
         // there, the queuing delay still covers the path (review round 2)
         let line_rate = self.current.is_some_and(|d| d.mbps == 0);
         let backlog_max_100ns = self.queue_wait_in_window_100ns(r.last_timecode_100ns);
-        self.window_report_backlog_100ns = self.window_report_backlog_100ns.max(backlog_max_100ns);
+        self.window_report_backlog_100ns =
+            Some((self.window_report_backlog_100ns.unwrap_or(0)).max(backlog_max_100ns));
         let send_span_us = (!spans.is_empty() && !line_rate)
             .then(|| spans[(spans.len() - 1) / 2].max(wire_floor_us.unwrap_or(0)));
         let before = self.congestion.state();
@@ -266,7 +272,7 @@ impl PaceControl {
         }
     }
 
-    /// One frame interval (100 ns).
+    /// One 30 fps frame interval (`JXS_FPS`, 100 ns), whatever the link's emit rate (module doc).
     fn frame_interval_100ns(&self) -> i64 {
         10_000_000 / self.fps.max(1) as i64
     }
@@ -376,8 +382,9 @@ impl PaceControl {
     /// One whole frame's send span (first send -> last send, ms), sent at the decision in force,
     /// and the wire bytes that left on its pace within that span (`SliceSent::paced_span_bytes`):
     /// at a pace, the span beyond their time is the packet thread's lateness (vstack#121). A frame
-    /// smaller than [`Self::frame_wire_bytes`] or a resend between its sends counts as what left;
-    /// a frame later than one interval is a stall and no lateness.
+    /// smaller than `Self::frame_wire_bytes` or a resend between its sends counts as what left.
+    /// A frame later than one interval counts too: it cost the packet thread that time (review
+    /// round 5: left out, a recurring 36-40 ms spike sawed the pace).
     pub fn on_wire(&mut self, wire_ms: f64, paced_wire_bytes: u64) {
         if self.send_spans_us.len() == SEND_SPANS {
             self.send_spans_us.pop_front();
@@ -390,12 +397,6 @@ impl PaceControl {
         let bytes_us =
             (paced_wire_bytes.saturating_mul(8) / mbps as u64).min(i64::MAX as u64) as i64;
         let late_us = span_us as i64 - bytes_us;
-        // held longer than one interval inside its own sends: a host stall, the own backlog's
-        // case (the frames behind it wait in the queue), not the packet thread's lateness
-        // (review round 4: one 100 ms stall lifted a cut for a second)
-        if late_us > self.frame_interval_100ns() / 10 {
-            return;
-        }
         if self.lateness_us.len() == SEND_SPANS {
             self.lateness_us.pop_front();
         }
@@ -464,7 +465,7 @@ impl PaceControl {
     /// The status line's pace fields; the window's own-backlog fields start over.
     pub fn fill(&mut self, w: &mut crate::jxs_link::SendWindow) {
         w.own_backlog_ms_max =
-            std::mem::take(&mut self.window_report_backlog_100ns) as f64 / 10_000.0;
+            (self.window_report_backlog_100ns.take()).map(|b| b as f64 / 10_000.0);
         w.own_backlogged = std::mem::take(&mut self.window_backlogged);
         let (sum_us, frames) = (
             std::mem::take(&mut self.window_lateness_sum_us),
@@ -930,16 +931,22 @@ mod tests {
         p.fill(&mut w);
         assert_eq!(
             (w.own_backlog_ms_max, w.own_backlogged),
-            (0.0, 2),
-            "no report yet"
+            (Some(0.0), 2),
+            "the window's one report (before these frames) held none of their waits"
         );
         p.on_report_t(&ReceiverReport {
             last_timecode_100ns: TC + 666_666,
             ..report(1000)
         });
+        // a later report of the same window, 2 s on, holds none of these waits: the window keeps
+        // the longest over its reports
+        p.on_report_t(&ReceiverReport {
+            last_timecode_100ns: TC + 666_666 + 20_000_001,
+            ..report(1000)
+        });
         p.set_congestion_pct(50);
         p.fill(&mut w);
-        assert_eq!((w.own_backlog_ms_max, w.own_backlogged), (33.3334, 0));
+        assert_eq!((w.own_backlog_ms_max, w.own_backlogged), (Some(33.3334), 0));
         assert_eq!(
             p.on_frame_taken(TC + 999_999, 83_332).map(|d| d.source),
             Some(PaceSource::Congestion),
@@ -954,7 +961,7 @@ mod tests {
         p.fill(&mut again);
         assert_eq!(
             (again.own_backlog_ms_max, again.own_backlogged),
-            (0.0, 0),
+            (Some(0.0), 0),
             "a fresh window"
         );
     }
@@ -1124,12 +1131,14 @@ mod tests {
         );
     }
 
-    /// vstack#121 review round 4: a frame held longer than one interval inside its own sends is
-    /// a host stall, the own backlog's case, not the packet thread's lateness: one 100 ms frame
-    /// among 29 at 3 ms read 6.2 ms and lifted a cut for a second. A frame late by up to one
-    /// interval (33 333 us at 30 fps) counts, the skewed 17-20 ms ones too.
+    /// vstack#121 review round 5: a frame later than one interval still cost the packet thread
+    /// its time, so the floor counts it like any other. Left out as a stall (round 4), a spike
+    /// just over one interval that recurs (36 ms on every 8th frame, 40 ms on every 10th) put the
+    /// cut where the sender could not keep up, and its own backlog lifted the cut again: 184 and
+    /// 150 congestion pace changes after 30 s in the bench, against 0. An occasional 100-130 ms
+    /// stall gained nothing from leaving it out.
     #[test]
-    fn a_frame_stalled_longer_than_one_interval_never_lifts_the_floor() {
+    fn a_frame_later_than_one_interval_still_costs_the_floor_its_time() {
         // 29 frames 3 ms late and a last one `last_us` late (exact: a 200 ms span and the bytes
         // that leave the rest of it at 721 Mb/s), then a report at a 50 % factor
         let with = |last_us: u64| {
@@ -1147,17 +1156,49 @@ mod tests {
         };
         assert_eq!(with(3_000), (3_000, 704));
         assert_eq!(with(17_000), (3_466, 716), "a skewed frame counts");
-        assert_eq!(with(33_333), (4_011, 721), "one interval late still counts");
-        assert_eq!(
-            with(33_334),
-            (3_000, 704),
-            "longer than one interval: a stall"
+        assert_eq!(with(33_333), (4_011, 721), "one interval late counts");
+        assert_eq!(with(33_334), (4_011, 721), "longer than one interval too");
+        assert_eq!(with(40_000), (4_233, 721), "a 40 ms spike costs its time");
+        assert_eq!(with(100_000), (6_233, 721), "a 100 ms stall too");
+    }
+
+    /// vstack#121 review round 5: a window in which the pace judged no report (the receiver gone,
+    /// its reports off) knows no wait a report held, so the line reads `-` there, not 0.0, even
+    /// with frames taken in the own backlog; a report whose window holds no wait reads 0.0.
+    #[test]
+    fn a_window_with_no_report_reads_no_backlog_figure() {
+        const TC: u64 = 17_617_300_000_000_000;
+        let mut p = PaceControl::new(0, None);
+        p.set_own_link(Some(10_000));
+        p.on_frames(1920, 1080, 8);
+        p.on_frame_taken(TC, 400_000);
+        let mut w = crate::jxs_link::SendWindow::default();
+        p.fill(&mut w);
+        let line = w.status_line();
+        assert!(
+            line.contains(" own_backlog_ms_max=- own_backlogged=1 "),
+            "no report: {line}"
         );
-        assert_eq!(with(100_000), (3_000, 704), "a 100 ms stall lifts no cut");
+        p.on_report_t(&ReceiverReport {
+            last_timecode_100ns: TC - 1,
+            ..report(1000)
+        });
+        p.fill(&mut w);
+        let line = w.status_line();
+        assert!(
+            line.contains(" own_backlog_ms_max=0.0 own_backlogged=0 "),
+            "a report, no wait in its window: {line}"
+        );
+        p.fill(&mut w);
+        let line = w.status_line();
+        assert!(
+            line.contains(" own_backlog_ms_max=- own_backlogged=0 "),
+            "the next window has no report again: {line}"
+        );
     }
 
     /// vstack#121 review round 4: the status window reads the mean lateness of its paced frames,
-    /// unclamped (an early frame reads below 0) and without a stall over one interval: what the
+    /// unclamped (an early frame reads below 0), a frame over one interval too: what the
     /// floor counts. It starts over with each window; a line-rate window has none.
     #[test]
     fn the_window_reads_the_mean_lateness_of_its_paced_frames() {
@@ -1174,8 +1215,8 @@ mod tests {
         p.fill(&mut w);
         assert_eq!(
             w.lateness_ms_avg,
-            Some(2.0),
-            "(1 - 2 + 7) / 3 ms, the stall left out"
+            Some(14.0),
+            "(1 - 2 + 7 + 50) / 4 ms, the frame over one interval in it"
         );
         p.on_wire(200.0, ((200_000 - 3_000) * 721u64).div_ceil(8));
         p.fill(&mut w);

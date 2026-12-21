@@ -797,7 +797,13 @@ fn the_frame_spread_program_output_never_overflows_a_usb_receiver_nic() {
 /// 1e6 / 37.5) the frame at 1/1.1 of the interval with it takes more than 80 %, and the Mb/s
 /// rounding moves that by some tens of us (at 8 bpp the floor reaches the 721 spread at 3620 us
 /// and is over it from 3657 us; 745 at 4.5 ms). The bench's frame is 3-5 % under the pace's
-/// estimate at 5-6 bpp, so against the estimate its 4.5 ms read as ~2.9 ms and still cut.
+/// estimate at 5-6 bpp, so against the estimate its 4.5 ms read as ~2.9 ms and still cut. Review
+/// round 5: a spike just over one interval that recurs (36 ms on every 8th frame, 40 ms on every
+/// 10th, on 1.5 ms) still costs the packet thread its time, so the floor counts it: left out as a
+/// stall, the cut landed where the sender could not keep up and its own backlog lifted it again
+/// (184 and 150 congestion pace changes after 30 s, against 0). The frame after such a spike waits
+/// its overrun (up to 35.3 ms behind 40 ms), never more than the spike, and the climb back at
+/// ~112 s loses as at 20 ms.
 #[test]
 fn a_late_sender_on_a_download_keeps_its_queue_and_steadies_its_pace() {
     // (lateness, spike, most lossy frames, the last loss before)
@@ -806,6 +812,8 @@ fn a_late_sender_on_a_download_keeps_its_queue_and_steadies_its_pace() {
         (4_500.0, None, 90, 95.0),
         (1_500.0, Some((5, 17_000.0)), 90, 95.0),
         (1_500.0, Some((5, 20_000.0)), 110, 115.0),
+        (1_500.0, Some((8, 36_000.0)), 90, 115.0),
+        (1_500.0, Some((10, 40_000.0)), 90, 115.0),
     ] {
         let o = run(Scenario {
             send_lateness_us: lateness_us,
@@ -818,8 +826,10 @@ fn a_late_sender_on_a_download_keeps_its_queue_and_steadies_its_pace() {
             (lateness_us * (n - 1) as f64 + l) / n as f64
         });
         assert_eq!(o.frames_past_the_pool, 0, "{at}: frames dropped busy");
+        // no backlog: a frame waits at most one interval, or one spike longer than that
+        let spike_us = spike.map_or(0.0, |(_, l): (u64, f64)| l);
         assert!(
-            o.max_queue_wait_us < FRAME_US,
+            o.max_queue_wait_us < FRAME_US.max(spike_us),
             "{at}: a frame waited {:.1} ms behind its own sender",
             o.max_queue_wait_us / 1000.0
         );
