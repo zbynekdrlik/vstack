@@ -190,6 +190,12 @@ impl JxsHandoff {
             .collect()
     }
 
+    /// vstack#117: a hand-off with a pool of `frames` pictures (stub: the default pool).
+    #[cfg(test)]
+    pub(super) fn unstarted_with(_frames: usize) -> (Self, Receiver<Ready>) {
+        Self::unstarted()
+    }
+
     /// A hand-off with its pool of pictures and no threads yet: offers fill the pictures
     /// into the returned ready queue, nobody drains it until [`Self::start_threads`].
     pub(super) fn unstarted() -> (Self, Receiver<Ready>) {
