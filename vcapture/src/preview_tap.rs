@@ -1,13 +1,14 @@
 //! Issue 1501: the cameraman preview's source switch and the local-camera frame tap.
 //!
 //! After every camera-box start the HDMI preview shows the strih NDI feed. A double press of the
-//! power button flips [`PreviewSwitch`] to the local camera and back. While it says local, the
-//! capture thread offers every second emitted frame to [`PreviewTap`]: one row memcpy into a free
-//! slot under `try_lock`, a busy slot is a counted skip, never a wait. The display thread takes the
-//! newest frame. While the switch says strih, `offer` returns after one atomic load.
+//! power button moves [`PreviewSwitch`] on: strih, the local camera, the local camera over the
+//! strih tiles (vstack#119, layout 3), strih again. While it shows the camera, the capture thread
+//! offers every second emitted frame to [`PreviewTap`]: one row memcpy into a free slot under
+//! `try_lock`, a busy slot is a counted skip, never a wait. The display thread takes the newest
+//! frame. While the switch says strih, `offer` returns after one atomic load.
 //! Pure std, no I/O, so it unit-tests on default features.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Owner 13.11.2026: the preview switches by a command too, not only the button (an injected KEY_POWER
@@ -60,12 +61,67 @@ pub enum PreviewSource {
     Strih,
     /// The camera this box grabs.
     Local,
+    /// vstack#119, layout 3: the camera this box grabs with autofocus's faces on it, over a row of
+    /// four tiles cut from the strih interkom feed (Ableset, Camera info, PVW, PGM).
+    CameraAndInfo,
 }
 
-/// The shared switch: the button thread flips it, the capture and display threads read it.
+impl PreviewSource {
+    /// The next picture of the double-press cycle.
+    pub fn next(self) -> Self {
+        match self {
+            PreviewSource::Strih => PreviewSource::Local,
+            PreviewSource::Local => PreviewSource::CameraAndInfo,
+            PreviewSource::CameraAndInfo => PreviewSource::Strih,
+        }
+    }
+
+    /// Whether the preview draws the local camera, so the capture thread feeds the tap.
+    pub fn shows_camera(self) -> bool {
+        self != PreviewSource::Strih
+    }
+
+    /// video.json's `display.mode`.
+    pub fn mode(self) -> &'static str {
+        match self {
+            PreviewSource::Strih => "interkom",
+            PreviewSource::Local => "camera",
+            PreviewSource::CameraAndInfo => "camera_info",
+        }
+    }
+
+    /// For the log line of a double press.
+    pub fn describe(self) -> &'static str {
+        match self {
+            PreviewSource::Strih => "the strih NDI feed",
+            PreviewSource::Local => "the LOCAL camera",
+            PreviewSource::CameraAndInfo => {
+                "the LOCAL camera over Ableset, Camera info, PVW and PGM (layout 3)"
+            }
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => PreviewSource::Local,
+            2 => PreviewSource::CameraAndInfo,
+            _ => PreviewSource::Strih,
+        }
+    }
+
+    fn as_u8(self) -> u8 {
+        match self {
+            PreviewSource::Strih => 0,
+            PreviewSource::Local => 1,
+            PreviewSource::CameraAndInfo => 2,
+        }
+    }
+}
+
+/// The shared switch: the button thread moves it on, the capture and display threads read it.
 #[derive(Debug, Default)]
 pub struct PreviewSwitch {
-    local: AtomicBool,
+    source: AtomicU8,
 }
 
 impl PreviewSwitch {
@@ -74,20 +130,15 @@ impl PreviewSwitch {
     }
 
     pub fn source(&self) -> PreviewSource {
-        if self.local.load(Ordering::Relaxed) {
-            PreviewSource::Local
-        } else {
-            PreviewSource::Strih
-        }
+        PreviewSource::from_u8(self.source.load(Ordering::Relaxed))
     }
 
-    /// Flip to the other source; returns the new one.
+    /// Move on to the next picture of the cycle; returns the new one. Only the button thread
+    /// calls it, so a plain load and store cannot lose a press.
     pub fn toggle(&self) -> PreviewSource {
-        if self.local.fetch_xor(true, Ordering::Relaxed) {
-            PreviewSource::Strih
-        } else {
-            PreviewSource::Local
-        }
+        let next = self.source().next();
+        self.source.store(next.as_u8(), Ordering::Relaxed);
+        next
     }
 }
 
@@ -154,7 +205,7 @@ impl PreviewTap {
         stride: u32,
         fourcc: u32,
     ) -> OfferResult {
-        if self.switch.source() != PreviewSource::Local {
+        if !self.switch.source().shows_camera() {
             return OfferResult::Inactive;
         }
         let n = self.offers.fetch_add(1, Ordering::Relaxed);
@@ -278,14 +329,57 @@ mod tests {
         assert!(yuyv_to_uyvy(&[]).is_empty());
     }
 
+    /// vstack#119 (owner 21.12.2026): a double press moves on strih -> camera -> layout 3 -> strih.
     #[test]
-    fn the_switch_starts_on_strih_and_toggles_back_and_forth() {
+    fn the_switch_starts_on_strih_and_cycles_through_the_three_pictures() {
         let s = PreviewSwitch::new();
         assert_eq!(s.source(), PreviewSource::Strih);
         assert_eq!(s.toggle(), PreviewSource::Local);
         assert_eq!(s.source(), PreviewSource::Local);
+        assert_eq!(s.toggle(), PreviewSource::CameraAndInfo);
+        assert_eq!(s.source(), PreviewSource::CameraAndInfo);
         assert_eq!(s.toggle(), PreviewSource::Strih);
         assert_eq!(s.source(), PreviewSource::Strih);
+    }
+
+    #[test]
+    fn each_picture_names_its_mode_and_whether_it_shows_the_camera() {
+        let all = [
+            PreviewSource::Strih,
+            PreviewSource::Local,
+            PreviewSource::CameraAndInfo,
+        ];
+        assert_eq!(
+            all.map(PreviewSource::mode),
+            ["interkom", "camera", "camera_info"]
+        );
+        assert_eq!(all.map(PreviewSource::shows_camera), [false, true, true]);
+        assert_eq!(
+            all.map(PreviewSource::describe),
+            [
+                "the strih NDI feed",
+                "the LOCAL camera",
+                "the LOCAL camera over Ableset, Camera info, PVW and PGM (layout 3)"
+            ]
+        );
+        for p in all {
+            assert_eq!(PreviewSource::from_u8(p.as_u8()), p);
+        }
+        assert_eq!(PreviewSource::from_u8(7), PreviewSource::Strih);
+    }
+
+    #[test]
+    fn layout_3_feeds_the_tap_like_the_local_camera() {
+        let s = PreviewSwitch::new();
+        s.toggle();
+        s.toggle();
+        assert_eq!(s.source(), PreviewSource::CameraAndInfo);
+        let tap = PreviewTap::new(s);
+        let f = frame(4, 2, 8, 1);
+        assert_eq!(tap.offer(&f, 4, 2, 8, YUYV), OfferResult::Stored);
+        let mut out = TapFrame::default();
+        assert!(tap.take_newer(&mut out));
+        assert_eq!(out.data, f);
     }
 
     #[test]
@@ -367,6 +461,8 @@ mod tests {
         let f = frame(4, 2, 8, 1);
         assert_eq!(tap.offer(&f, 4, 2, 8, YUYV), OfferResult::Stored);
         s.toggle();
+        s.toggle();
+        assert_eq!(s.source(), PreviewSource::Strih);
         assert_eq!(tap.offer(&f, 4, 2, 8, YUYV), OfferResult::Inactive);
         assert_eq!(tap.counters().0, 1);
     }

@@ -95,10 +95,7 @@ pub fn run_power_button_loop(
             tracing::info!(
                 "preview: double press (via {}) -> the cameraman preview shows {} (issue 1501)",
                 path,
-                match now {
-                    crate::preview_tap::PreviewSource::Local => "the LOCAL camera",
-                    crate::preview_tap::PreviewSource::Strih => "the strih NDI feed",
-                }
+                now.describe()
             );
         }
     };

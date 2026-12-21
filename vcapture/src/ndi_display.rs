@@ -11,11 +11,17 @@ use std::sync::Arc;
 use crate::display::{connected_connectors, FramebufferDisplay};
 use crate::display_status::{DisplayPhase, DisplayStatus};
 use crate::ndi::NdiReceiver;
+use crate::preview_layout::{
+    draw_faces, draw_scaled, draw_tiles, faces_log_line, fetch_faces, fresh_faces, layout, Faces,
+    Layout, Mailbox, Picture, Rect, AUTOFOCUS_ADDR, FACES_EVERY,
+};
 use crate::preview_source::{
     pick_preview_source, preview_log_level, preview_log_line, resolve_followed_preview_source,
     strih_lan_log_line, PreviewLogLevel, PreviewResolution, STRIH_DNS_NAME,
 };
 use crate::preview_tap::{PreviewSource, PreviewTap, TapFrame};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// DRM sysfs class dir whose connector `status` files report monitor presence (#135).
 const DRM_CLASS_DIR: &str = "/sys/class/drm";
@@ -25,6 +31,7 @@ const DRM_CLASS_DIR: &str = "/sys/class/drm";
 const CONNECTOR_RECHECK_FRAMES: u64 = 30;
 
 /// NDI display configuration
+#[derive(Clone)]
 pub struct NdiDisplayConfig {
     /// PREFERRED NDI source name, matched EXACTLY (no longer a substring). When it is not on the
     /// LAN the display falls back to the one discovered `STRIH-<box> (interkom)` output, but only
@@ -211,6 +218,307 @@ fn render_local_preview(
     );
 }
 
+/// vstack#119: the threads that feed layout 3 besides the capture tap: the strih tiles and
+/// autofocus's faces. They run only while layout 3 is shown on a monitor.
+struct Layout3Feeds {
+    stop: Arc<AtomicBool>,
+    tiles: Arc<Mailbox>,
+    faces: Arc<Mutex<Option<(Faces, Instant)>>>,
+    face_poll: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Layout3Feeds {
+    /// Start both threads. They are spawned from the display thread, so they keep its nice 19 and
+    /// its cores off the capture core.
+    fn start(config: &NdiDisplayConfig, lay: Layout, stride: usize) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let tiles = Arc::new(Mailbox::default());
+        let faces = Arc::new(Mutex::new(None));
+        {
+            let (config, stop, tiles) = (config.clone(), Arc::clone(&stop), Arc::clone(&tiles));
+            // Not joined: a connect in progress ends with its find window (30 s) at the latest,
+            // and the display must not wait for it.
+            if let Err(e) = std::thread::Builder::new()
+                .name("preview-tiles".into())
+                .spawn(move || run_tile_feed(&config, &stop, &tiles, lay, stride))
+            {
+                tracing::warn!("preview: layout 3 shows no strih tiles, no thread: {}", e);
+            }
+        }
+        let face_poll = {
+            let (stop, faces) = (Arc::clone(&stop), Arc::clone(&faces));
+            std::thread::Builder::new()
+                .name("preview-faces".into())
+                .spawn(move || run_face_poll(&stop, &faces))
+                .map_err(|e| tracing::warn!("preview: layout 3 draws no faces, no thread: {}", e))
+                .ok()
+        };
+        Self {
+            stop,
+            tiles,
+            faces,
+            face_poll,
+        }
+    }
+}
+
+impl Drop for Layout3Feeds {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // at most one poll: FACES_EVERY plus the 200 ms timeouts of one fetch
+        if let Some(t) = self.face_poll.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// vstack#119: receive the strih interkom feed and cut it into layout 3's tile row, until `stop`.
+fn run_tile_feed(
+    config: &NdiDisplayConfig,
+    stop: &AtomicBool,
+    tiles: &Mailbox,
+    lay: Layout,
+    stride: usize,
+) {
+    let mut last_resolution = None;
+    let mut last_strih_lan = None;
+    let mut row = vec![0u8; stride * lay.tile_row.h as usize];
+    while !stop.load(Ordering::Relaxed) {
+        let mut receiver =
+            match connect_preview_receiver(config, None, &mut last_resolution, &mut last_strih_lan)
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!("preview: layout 3 tiles: {}, retrying in 5 s", e);
+                    for _ in 0..50 {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    continue;
+                }
+            };
+        tracing::info!(
+            "preview: layout 3 tiles from '{}' (vstack#119)",
+            receiver.source_name()
+        );
+        let mut last_frame = Instant::now();
+        while !stop.load(Ordering::Relaxed) {
+            match receiver.capture_held(100) {
+                Ok(Some(crate::ndi::Held::Video(v))) => {
+                    last_frame = Instant::now();
+                    let picture = Picture {
+                        data: v.data(),
+                        width: v.width(),
+                        height: v.height(),
+                        stride: v.stride(),
+                        fourcc: v.fourcc(),
+                    };
+                    row.resize(stride * lay.tile_row.h as usize, 0);
+                    draw_tiles(&picture, &lay, &mut row, stride);
+                    drop(v);
+                    tiles.put(&mut row);
+                }
+                Ok(_) if last_frame.elapsed() < Duration::from_secs(10) => {}
+                Ok(_) => {
+                    tracing::warn!("preview: layout 3 tiles: no frame for 10 s, reconnecting");
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!("preview: layout 3 tiles: {}, reconnecting", e);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// vstack#119: read autofocus's faces every [`FACES_EVERY`] until `stop`.
+fn run_face_poll(stop: &AtomicBool, faces: &Mutex<Option<(Faces, Instant)>>) {
+    let addr = std::net::SocketAddr::from(AUTOFOCUS_ADDR);
+    let mut answered = None;
+    while !stop.load(Ordering::Relaxed) {
+        let got = fetch_faces(addr, Duration::from_millis(200));
+        if let Some(line) = faces_log_line(answered, got.is_some()) {
+            tracing::info!("{}", line);
+            answered = Some(got.is_some());
+        }
+        if let Some(f) = got {
+            *faces.lock().unwrap_or_else(|p| p.into_inner()) = Some((f, Instant::now()));
+        }
+        std::thread::sleep(FACES_EVERY);
+    }
+}
+
+/// vstack#119: show layout 3, the local camera with autofocus's faces over four strih tiles,
+/// until the switch moves on (or on shutdown). The screen is written only where something
+/// changed: the camera area for a new tap frame, the tile row for a new strih frame (the capture
+/// box's USB card minds memory traffic, vstack#95). Renders and feeds only with a monitor.
+fn render_camera_info(
+    display: &mut FramebufferDisplay,
+    tap: &PreviewTap,
+    running: &AtomicBool,
+    connector_present: &mut bool,
+    logged_connector_state: &mut Option<bool>,
+    status: &DisplayStatus,
+    config: &NdiDisplayConfig,
+) {
+    tracing::info!(
+        "preview: showing layout 3, the LOCAL camera over Ableset, Camera info, PVW and PGM (double press, vstack#119)"
+    );
+    let (fb_w, fb_h) = display.dimensions();
+    let stride = display.line_length() as usize;
+    let lay = layout(fb_w, fb_h);
+    let screen = Rect {
+        x: 0,
+        y: 0,
+        w: fb_w,
+        h: fb_h,
+    };
+    // the black bars beside the camera, and black until the first picture
+    let mut canvas = vec![0u8; stride * fb_h as usize];
+    let mut feeds: Option<Layout3Feeds> = None;
+    let mut frame = TapFrame::default();
+    let (mut tile_row, mut tile_seq) = (Vec::new(), 0u64);
+    let (mut camera_frames, mut tile_frames) = (0u64, 0u64);
+    let mut last_check: Option<Instant> = None;
+    let mut last_report = Instant::now();
+    while running.load(Ordering::Relaxed) && tap.switch().source() == PreviewSource::CameraAndInfo {
+        if last_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            *connector_present = poll_connectors(status);
+            status.note_phase(if *connector_present {
+                DisplayPhase::CameraInfo
+            } else {
+                DisplayPhase::NoMonitor
+            });
+            log_connector_state(*connector_present, logged_connector_state);
+            last_check = Some(Instant::now());
+            // #528: nothing is pulled without a monitor
+            match (*connector_present, feeds.is_some()) {
+                (true, false) => {
+                    canvas.fill(0);
+                    note_write(status, &display.write_rect(&canvas, screen));
+                    feeds = Some(Layout3Feeds::start(config, lay, stride));
+                }
+                (false, true) => feeds = None,
+                _ => {}
+            }
+        }
+        let Some(f) = feeds.as_ref() else {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        let mut drew = false;
+        if tap.take_newer(&mut frame) {
+            let picture = Picture {
+                data: &frame.data,
+                width: frame.width,
+                height: frame.height,
+                stride: frame.width * 2,
+                fourcc: frame.fourcc,
+            };
+            let whole = Rect {
+                x: 0,
+                y: 0,
+                w: frame.width,
+                h: frame.height,
+            };
+            draw_scaled(&picture, whole, &mut canvas, stride, lay.camera);
+            let last = f.faces.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(faces) = fresh_faces(&last, Instant::now()) {
+                draw_faces(faces, lay.camera, &mut canvas, stride);
+            }
+            drop(last);
+            note_write(status, &display.write_rect(&canvas, lay.camera));
+            camera_frames += 1;
+            drew = true;
+        }
+        if f.tiles.take_newer(&mut tile_seq, &mut tile_row) {
+            let offset = lay.tile_row.y as u64 * stride as u64;
+            note_write(status, &display.write_at(&tile_row, offset));
+            tile_frames += 1;
+            drew = true;
+        }
+        if !drew {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if last_report.elapsed() >= Duration::from_secs(10) {
+            let secs = last_report.elapsed().as_secs_f64();
+            tracing::info!(
+                "preview: layout 3 at {:.1} fps camera, {:.1} fps tiles",
+                camera_frames as f64 / secs,
+                tile_frames as f64 / secs
+            );
+            (camera_frames, tile_frames, last_report) = (0, 0, Instant::now());
+        }
+    }
+    drop(feeds);
+    tracing::info!("preview: layout 3 ends (vstack#119)");
+}
+
+/// Find and connect the preview's NDI source: the strih behind strih.lan, the preferred name, or
+/// the one `STRIH-<box> (interkom)` output (#1362, issue 1431). `status` keeps video.json's
+/// connectors current through the find window. The `last_*` arguments are the decisions logged
+/// last, so each is logged once per change, never per retry.
+fn connect_preview_receiver(
+    config: &NdiDisplayConfig,
+    status: Option<&DisplayStatus>,
+    last_resolution: &mut Option<PreviewResolution>,
+    last_strih_lan: &mut Option<Option<std::net::IpAddr>>,
+) -> Result<NdiReceiver> {
+    let preferred = config.source_name.as_str();
+    // issue 1431: re-resolve strih.lan on EVERY connect, so a changed router record moves the
+    // preview with the intercom, the shading and the clock at the next reconnect.
+    // issue 1569: only the default cameraman preview follows strih.lan; an explicit other
+    // source (cam2's EVENT program monitor) is matched by its exact name alone.
+    let follow = follows_strih_lan(preferred);
+    let strih_ip = if follow { resolve_strih_lan() } else { None };
+    if follow {
+        if let Some(line) = strih_lan_log_line(last_strih_lan.as_ref(), strih_ip) {
+            tracing::info!("{}", line);
+            *last_strih_lan = Some(strih_ip);
+        }
+    }
+    tracing::info!(
+        "NDI display: connecting to preview source (preferred '{}')...",
+        preferred
+    );
+    let search_label = format!(
+        "the strih interkom output behind {STRIH_DNS_NAME}, {preferred} or the one \
+         STRIH-<box> (interkom) output"
+    );
+    NdiReceiver::connect_with(
+        config.find_timeout_secs,
+        &search_label,
+        |sources, window_elapsed| {
+            // vstack#106: video.json's connectors stay current through the find window (one
+            // finder pass a second); the render gate is checked again once connected.
+            if let Some(status) = status {
+                poll_connectors(status);
+            }
+            let resolution = resolve_followed_preview_source(sources, preferred, strih_ip);
+            let pick = pick_preview_source(&resolution, window_elapsed);
+            // Log only a FINAL decision (a pick, or the end of the find window), and only
+            // when it differs from the last one logged — never once per 1 s finder pass.
+            if let Some(level) = preview_log_level(
+                last_resolution.as_ref(),
+                &resolution,
+                pick.is_some(),
+                window_elapsed,
+            ) {
+                let line = preview_log_line(&resolution, preferred);
+                match level {
+                    PreviewLogLevel::Info => tracing::info!("{}", line),
+                    PreviewLogLevel::Warn => tracing::warn!("{}", line),
+                }
+                *last_resolution = Some(resolution);
+            }
+            pick
+        },
+    )
+}
+
 pub fn run_display_loop(
     config: NdiDisplayConfig,
     running: Arc<AtomicBool>,
@@ -275,17 +583,36 @@ pub fn run_display_loop(
 
     // Outer reconnection loop - keeps trying to connect/reconnect
     while running.load(Ordering::Relaxed) {
-        // Issue 1501: a double press put the local camera on the preview: no NDI receiver meanwhile.
-        if tap.switch().source() == PreviewSource::Local {
-            render_local_preview(
-                &mut display,
-                &tap,
-                &running,
-                &mut connector_present,
-                &mut logged_connector_state,
-                &status,
-            );
-            continue;
+        let source = tap.switch().source();
+        status.note_mode(source.mode());
+        match source {
+            // Issue 1501: a double press put the local camera on the preview: no NDI receiver
+            // meanwhile.
+            PreviewSource::Local => {
+                render_local_preview(
+                    &mut display,
+                    &tap,
+                    &running,
+                    &mut connector_present,
+                    &mut logged_connector_state,
+                    &status,
+                );
+                continue;
+            }
+            // vstack#119: layout 3 runs its own NDI receiver for the tiles.
+            PreviewSource::CameraAndInfo => {
+                render_camera_info(
+                    &mut display,
+                    &tap,
+                    &running,
+                    &mut connector_present,
+                    &mut logged_connector_state,
+                    &status,
+                    &config,
+                );
+                continue;
+            }
+            PreviewSource::Strih => {}
         }
         // #528: poll connector presence BEFORE connecting the NDI receiver — a monitor-less
         // cambox must not pull+decode the interkom NDI stream at all (previously this connected
@@ -307,54 +634,12 @@ pub fn run_display_loop(
         // name when it is announced, else the ONE `STRIH-<box> (interkom)` output (after the
         // whole find window), never a pick between two strih boxes. A strih swap/rename is
         // therefore picked up on the next reconnect without a new binary.
-        let preferred = config.source_name.as_str();
-        // issue 1431: re-resolve strih.lan on EVERY connect, so a changed router record moves the
-        // preview with the intercom, the shading and the clock at the next reconnect.
-        // issue 1569: only the default cameraman preview follows strih.lan; an explicit other
-        // source (cam2's EVENT program monitor) is matched by its exact name alone.
-        let follow = follows_strih_lan(preferred);
-        let strih_ip = if follow { resolve_strih_lan() } else { None };
-        if follow {
-            if let Some(line) = strih_lan_log_line(last_strih_lan.as_ref(), strih_ip) {
-                tracing::info!("{}", line);
-                last_strih_lan = Some(strih_ip);
-            }
-        }
         status.note_phase(DisplayPhase::Searching);
-        tracing::info!(
-            "NDI display: connecting to preview source (preferred '{}')...",
-            preferred
-        );
-        let search_label = format!(
-            "the strih interkom output behind {STRIH_DNS_NAME}, {preferred} or the one \
-             STRIH-<box> (interkom) output"
-        );
-        let mut receiver = match NdiReceiver::connect_with(
-            config.find_timeout_secs,
-            &search_label,
-            |sources, window_elapsed| {
-                // vstack#106: video.json's connectors stay current through the find window (one
-                // finder pass a second); the render gate is checked again once connected.
-                poll_connectors(&status);
-                let resolution = resolve_followed_preview_source(sources, preferred, strih_ip);
-                let pick = pick_preview_source(&resolution, window_elapsed);
-                // Log only a FINAL decision (a pick, or the end of the find window), and only
-                // when it differs from the last one logged — never once per 1 s finder pass.
-                if let Some(level) = preview_log_level(
-                    last_resolution.as_ref(),
-                    &resolution,
-                    pick.is_some(),
-                    window_elapsed,
-                ) {
-                    let line = preview_log_line(&resolution, preferred);
-                    match level {
-                        PreviewLogLevel::Info => tracing::info!("{}", line),
-                        PreviewLogLevel::Warn => tracing::warn!("{}", line),
-                    }
-                    last_resolution = Some(resolution);
-                }
-                pick
-            },
+        let mut receiver = match connect_preview_receiver(
+            &config,
+            Some(&status),
+            &mut last_resolution,
+            &mut last_strih_lan,
         ) {
             Ok(r) => {
                 status.note_receiving(r.source_name());
@@ -395,9 +680,9 @@ pub fn run_display_loop(
 
         // Inner display loop - runs until source disappears
         while running.load(Ordering::Relaxed) {
-            if tap.switch().source() == PreviewSource::Local {
+            if tap.switch().source() != PreviewSource::Strih {
                 // Issue 1501: drop the receiver (like a monitor unplug); the outer loop renders
-                // the local camera and reconnects when the switch comes back.
+                // the local camera or layout 3 and reconnects when the switch comes back.
                 break;
             }
             // Capture frame with 100ms timeout

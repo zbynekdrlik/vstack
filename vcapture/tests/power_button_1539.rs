@@ -127,12 +127,17 @@ fn a_quick_double_press_flips_the_preview_1539() {
         rig.wait_preview(PreviewSource::Local, Duration::from_millis(1000)),
         "double press = preview switch"
     );
-    // a second double press flips it back
-    std::thread::sleep(Duration::from_millis(600));
-    rig.press(1);
-    std::thread::sleep(Duration::from_millis(150));
-    rig.press(1);
-    assert!(rig.wait_preview(PreviewSource::Strih, Duration::from_millis(1000)));
+    // vstack#119: the second double press shows layout 3, the third the strih feed again
+    for want in [PreviewSource::CameraAndInfo, PreviewSource::Strih] {
+        std::thread::sleep(Duration::from_millis(600));
+        rig.press(1);
+        std::thread::sleep(Duration::from_millis(150));
+        rig.press(1);
+        assert!(
+            rig.wait_preview(want, Duration::from_millis(1000)),
+            "{want:?}"
+        );
+    }
 }
 
 #[test]

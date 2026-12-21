@@ -9,6 +9,8 @@ use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 
+use crate::preview_layout::Rect;
+
 // Framebuffer ioctl constants
 const FBIOGET_VSCREENINFO: libc::c_ulong = 0x4600;
 const FBIOGET_FSCREENINFO: libc::c_ulong = 0x4602;
@@ -316,6 +318,24 @@ impl FramebufferDisplay {
         dst
     }
 
+    /// vstack#119: the framebuffer's row length in bytes.
+    pub fn line_length(&self) -> u32 {
+        self.line_length
+    }
+
+    /// vstack#119: write `rect` of `canvas`, a whole screen laid out like the framebuffer, to the
+    /// same place on the screen.
+    pub fn write_rect(&self, canvas: &[u8], rect: Rect) -> Result<()> {
+        write_rect_at(&self.file, canvas, self.line_length as usize, rect)?;
+        Ok(())
+    }
+
+    /// vstack#119: write `bytes` at byte `offset` of the framebuffer.
+    pub fn write_at(&self, bytes: &[u8], offset: u64) -> Result<()> {
+        self.file.write_all_at(bytes, offset)?;
+        Ok(())
+    }
+
     /// Clear the display to black
     #[allow(dead_code)]
     pub fn clear(&mut self) -> Result<()> {
@@ -324,6 +344,37 @@ impl FramebufferDisplay {
         self.file.write_all(&black)?;
         Ok(())
     }
+}
+
+/// vstack#119: write `rect` of `canvas` (rows of `stride` bytes, laid out like `file`) to the same
+/// bytes of `file`. A rectangle of whole rows is one write; otherwise each row is one write, so
+/// only the rectangle's bytes move. A rectangle the canvas does not hold is an error.
+pub fn write_rect_at(
+    file: &impl FileExt,
+    canvas: &[u8],
+    stride: usize,
+    rect: Rect,
+) -> std::io::Result<()> {
+    let outside = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "vstack#119: the rectangle lies outside the canvas",
+        )
+    };
+    let (x0, width) = (rect.x as usize * 4, rect.w as usize * 4);
+    if x0 == 0 && width == stride {
+        let start = rect.y as usize * stride;
+        let bytes = canvas
+            .get(start..start + rect.h as usize * stride)
+            .ok_or_else(outside)?;
+        return file.write_all_at(bytes, start as u64);
+    }
+    for y in rect.y..rect.y + rect.h {
+        let start = y as usize * stride + x0;
+        let bytes = canvas.get(start..start + width).ok_or_else(outside)?;
+        file.write_all_at(bytes, start as u64)?;
+    }
+    Ok(())
 }
 
 // Standalone conversion functions for testing and potential reuse
@@ -503,6 +554,117 @@ pub fn connected_connectors(drm_class_dir: &str) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ----- vstack#119: a rectangle of the screen to the framebuffer -----
+
+    fn canvas(stride: usize, rows: usize) -> Vec<u8> {
+        (0..stride * rows).map(|i| (i % 251) as u8).collect()
+    }
+
+    fn file_bytes(f: &std::fs::File, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        f.read_exact_at(&mut out, 0).unwrap();
+        out
+    }
+
+    #[test]
+    fn a_rectangle_moves_only_its_own_bytes_to_the_framebuffer() {
+        // a 5x4 screen (stride 20); the rectangle (1, 1) 3x2
+        let c = canvas(20, 4);
+        let f = tempfile::tempfile().unwrap();
+        f.set_len(80).unwrap();
+        let r = Rect {
+            x: 1,
+            y: 1,
+            w: 3,
+            h: 2,
+        };
+        write_rect_at(&f, &c, 20, r).unwrap();
+        let got = file_bytes(&f, 80);
+        for (i, b) in got.iter().enumerate() {
+            let (x, y) = ((i % 20) / 4, i / 20);
+            let inside = (1..4).contains(&x) && (1..3).contains(&y);
+            assert_eq!(*b, if inside { c[i] } else { 0 }, "byte {i} ({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn a_rectangle_of_whole_rows_moves_those_rows() {
+        let c = canvas(20, 4);
+        let f = tempfile::tempfile().unwrap();
+        f.set_len(80).unwrap();
+        write_rect_at(
+            &f,
+            &c,
+            20,
+            Rect {
+                x: 0,
+                y: 2,
+                w: 5,
+                h: 2,
+            },
+        )
+        .unwrap();
+        let got = file_bytes(&f, 80);
+        assert_eq!(&got[..40], &[0u8; 40][..]);
+        assert_eq!(&got[40..], &c[40..]);
+    }
+
+    #[test]
+    fn a_rectangle_outside_the_canvas_is_an_error() {
+        let c = canvas(20, 4);
+        let f = tempfile::tempfile().unwrap();
+        for r in [
+            Rect {
+                x: 0,
+                y: 3,
+                w: 5,
+                h: 2,
+            },
+            Rect {
+                x: 2,
+                y: 3,
+                w: 3,
+                h: 2,
+            },
+            Rect {
+                x: 4,
+                y: 3,
+                w: 2,
+                h: 1,
+            },
+        ] {
+            let e = write_rect_at(&f, &c, 20, r).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{r:?}");
+        }
+        // the empty rectangle writes nothing and is fine
+        let empty = tempfile::tempfile().unwrap();
+        write_rect_at(
+            &empty,
+            &c,
+            20,
+            Rect {
+                x: 1,
+                y: 1,
+                w: 0,
+                h: 0,
+            },
+        )
+        .unwrap();
+        write_rect_at(
+            &empty,
+            &c,
+            20,
+            Rect {
+                x: 1,
+                y: 1,
+                w: 2,
+                h: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(empty.metadata().unwrap().len(), 0);
+    }
 
     // ----- #244: reusable per-frame zero scratch buffer (no per-frame alloc) -----
 

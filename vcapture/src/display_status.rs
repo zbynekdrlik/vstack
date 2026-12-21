@@ -32,6 +32,8 @@ pub enum DisplayPhase {
     Receiving,
     /// Showing the local camera (the power button's double press, issue 1501).
     Local,
+    /// Showing layout 3: the local camera over four strih tiles (vstack#119).
+    CameraInfo,
 }
 
 impl DisplayPhase {
@@ -42,6 +44,7 @@ impl DisplayPhase {
             DisplayPhase::Searching => "searching",
             DisplayPhase::Receiving => "receiving",
             DisplayPhase::Local => "local",
+            DisplayPhase::CameraInfo => "camera_info",
         }
     }
 }
@@ -57,6 +60,7 @@ pub struct Framebuffer {
 #[derive(Debug, Default)]
 struct Inner {
     phase: Option<DisplayPhase>,
+    mode: Option<&'static str>,
     framebuffer: Option<Framebuffer>,
     connectors: Option<Vec<String>>,
     source: Option<String>,
@@ -77,6 +81,9 @@ pub struct DisplayStatus {
 pub struct DisplaySnapshot {
     /// None: the display thread never started.
     pub phase: Option<DisplayPhase>,
+    /// vstack#119: the picture the double press chose (`interkom`, `camera`, `camera_info`);
+    /// shown or not, as `phase` tells.
+    pub mode: Option<&'static str>,
     pub framebuffer: Option<Framebuffer>,
     /// The connected DRM connectors (`card1-HDMI-A-1`); None: the sysfs layout is unknown.
     pub connectors: Option<Vec<String>>,
@@ -100,9 +107,14 @@ impl DisplayStatus {
         i.phase = Some(phase);
         match phase {
             DisplayPhase::Receiving => {}
-            DisplayPhase::Local => i.source = Some("local".into()),
+            DisplayPhase::Local | DisplayPhase::CameraInfo => i.source = Some("local".into()),
             _ => i.source = None,
         }
+    }
+
+    /// vstack#119: the picture the double press chose, [`crate::preview_tap::PreviewSource::mode`].
+    pub fn note_mode(&self, mode: &'static str) {
+        self.lock().mode = Some(mode);
     }
 
     /// The NDI source the display thread receives (phase [`DisplayPhase::Receiving`]).
@@ -140,6 +152,7 @@ impl DisplayStatus {
         let i = self.lock();
         DisplaySnapshot {
             phase: i.phase,
+            mode: i.mode,
             framebuffer: i.framebuffer.clone(),
             connectors: i.connectors.clone(),
             source: i.source.clone(),
@@ -179,6 +192,7 @@ impl DisplaySnapshot {
     pub fn to_json(&self) -> Value {
         json!({
             "state": self.phase.map_or("off", DisplayPhase::as_str),
+            "mode": self.mode,
             "connected": self.connected(),
             "connectors": self.connectors,
             "framebuffer": self.framebuffer.as_ref().map(|f| json!({
