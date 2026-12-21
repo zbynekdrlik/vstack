@@ -301,11 +301,11 @@ fn a_scaled_draw_gives_the_pixels_of_one_by_one_sampling() {
     let (w, h) = (37u32, 23u32);
     let cases = [
         (rect(0, 0, 37, 23), rect(2, 1, 27, 17)), // 3/4, like the camera
-        (rect(18, 11, 19, 12), rect(0, 0, 9, 6)), // a quadrant halved, odd start
+        (rect(18, 11, 19, 12), rect(0, 0, 9, 6)), // a quadrant halved, odd start row
         (rect(3, 2, 10, 7), rect(1, 3, 29, 20)),  // enlarged
         (rect(30, 0, 12, 23), rect(0, 0, 12, 23)), // right edge past the picture
         (rect(0, 20, 37, 6), rect(0, 0, 37, 6)),  // bottom edge past the picture
-        (rect(36, 22, 1, 1), rect(5, 5, 3, 2)),   // the last pixel, odd x
+        (rect(36, 22, 1, 1), rect(5, 5, 3, 2)), // the last pixel: x 36 reads its pair's second half from the padding
     ];
     for fourcc in [UYVY, YUYV, BGRA, RGBA] {
         let bpp = if Format::of(fourcc) == Format::Bgra || Format::of(fourcc) == Format::Rgba {
@@ -375,6 +375,9 @@ fn a_row_is_converted_whole_when_its_bytes_reach_the_last_column() {
     assert_eq!(c.need, 12);
     // a column outside the picture: every row goes pixel by pixel
     assert!(Columns::new(Format::Bgra, 3, &[0, 3]).is_none());
+    // the camera: every row of a 1080p YUYV picture (3840 bytes) holds all 1440 columns
+    let xs: Vec<u32> = (0..1440).map(|dx| dx * 1920 / 1440).collect();
+    assert_eq!(Columns::new(Format::Yuyv, 1920, &xs).unwrap().need, 3840);
     assert_eq!(Columns::new(Format::Yuyv, 3, &[]).unwrap().need, 0);
 }
 

@@ -2,8 +2,8 @@
 //! the 1440x810 camera area, and the four tiles from a 1920x1080 UYVY interkom picture. Run it
 //! before and after a change to the drawing:
 //! `cargo run --release -p preview-layout --example time_draw`.
-//! On dev1 (Ryzen 7 5800X) the row path takes 2.65 ms for the camera and 1.16 ms for the tiles;
-//! pixel by pixel took 6.1 and 2.7 ms.
+//! On dev1 (Ryzen 7 5800X) the row path takes about 2.75 ms for the camera and 1.2 ms for the
+//! tiles; pixel by pixel took 6.1 and 2.7 ms.
 
 use preview_layout::{draw_scaled, draw_tiles, layout, Picture, Rect};
 use std::hint::black_box;
