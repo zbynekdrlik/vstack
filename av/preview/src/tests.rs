@@ -487,7 +487,8 @@ fn a_turn_writes_what_changed_and_the_tile_row_at_most_once() {
     // a new showing starts black, with nothing on the screen
     sc.canvas.fill(7);
     sc.tiles = vec![9; 1920 * 4 * 270];
-    sc.turn(t0 + ms(2010), false, true, false);
+    // new panels 10 ms after the band wait
+    assert_eq!(sc.turn(t0 + ms(2010), false, true, false), []);
     sc.restart();
     assert!(sc.canvas.iter().all(|&b| b == 0));
     assert!(sc.tiles.is_empty() && !sc.whole_tiles());
