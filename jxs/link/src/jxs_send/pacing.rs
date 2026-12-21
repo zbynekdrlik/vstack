@@ -92,8 +92,10 @@ mod tests {
         // the schedule's span: every send ready at once, at 500 Mb/s
         let mut plan = PaceSchedule::new(500).unwrap();
         let mut last_departure = 0;
+        let mut before_last = 0;
         for b in &bufs {
             for r in send_ranges(b.len(), segments_per_send(true)) {
+                before_last = plan.departed_bytes();
                 last_departure = plan.depart(0, wire_bytes(r.len()));
             }
         }
@@ -111,13 +113,21 @@ mod tests {
         });
         let mut pace = PaceSchedule::new(500).unwrap();
         let mut paced_ns = 0;
+        let mut frame = SliceSent::default();
         let t0 = monotonic_ns();
         for b in &bufs {
             let sent = tx.send_slice_paced(b, Some(&mut pace));
             assert_eq!(sent.errors, 0);
             paced_ns += sent.paced_ns;
+            frame.add(sent);
         }
         let t1 = monotonic_ns();
+        // vstack#121: the frame's span carries every byte that left before its last send
+        assert_eq!(pace.departed_bytes(), plan.departed_bytes());
+        assert_eq!(
+            (frame.first_departed, frame.last_departed),
+            (Some(0), Some(before_last))
+        );
         assert_eq!(reader.join().unwrap(), datagrams, "every datagram arrived");
         assert!(
             t1 - t0 >= last_departure,
@@ -132,11 +142,19 @@ mod tests {
             t1 - t0
         );
         // line rate: the same frame, no waits, every send at once
-        let line = bufs
-            .iter()
-            .map(|b| tx.send_slice_paced(b, None).paced_ns)
-            .sum::<u64>();
-        assert_eq!(line, 0);
+        let line = bufs.iter().map(|b| tx.send_slice_paced(b, None)).fold(
+            SliceSent::default(),
+            |mut f, s| {
+                f.add(s);
+                f
+            },
+        );
+        assert_eq!(line.paced_ns, 0);
+        assert_eq!(
+            (line.first_departed, line.paced_span_bytes()),
+            (None, 0),
+            "nothing left on a pace"
+        );
     }
 
     /// vstack#27: a paced frame queued whole sends only its first burst at once (the schedule
@@ -157,6 +175,8 @@ mod tests {
         let mut datagrams = 0;
         let mut plan = PaceSchedule::new(500).unwrap();
         let mut last_departure = 0;
+        let mut before_last = 0;
+        let mut first_burst = 0;
         for i in 0..40u8 {
             let base = jxs_link::PacketHeader {
                 camera_id: 100,
@@ -169,7 +189,11 @@ mod tests {
             let mut b = Vec::new();
             jxs_link::build_slice_datagrams(base, &slice, &mut b).unwrap();
             for r in send_ranges(b.len(), segments_per_send(true)) {
+                before_last = plan.departed_bytes();
                 last_departure = plan.depart(0, wire_bytes(r.len()));
+                if bursts == 0 {
+                    first_burst = plan.departed_bytes();
+                }
                 bursts += 1;
             }
             datagrams += b.len().div_ceil(DATAGRAM_LEN);
@@ -206,6 +230,16 @@ mod tests {
             t1 - t0
         );
         assert_eq!(reader.join().unwrap(), datagrams, "every datagram arrived");
+        // vstack#121: each paced send notes the bytes that left before it
+        assert_eq!((now.first_departed, now.last_departed), (Some(0), Some(0)));
+        assert_eq!(
+            (rest.first_departed, rest.last_departed),
+            (Some(first_burst), Some(before_last))
+        );
+        let mut frame = now;
+        frame.add(again);
+        frame.add(rest);
+        assert_eq!(frame.paced_span_bytes(), before_last);
         // an emptied queue sends nothing
         assert!(tx.send_queued_paced(&mut queue, &mut pace).first.is_none());
         queue.push(&vec![0u8; DATAGRAM_LEN * 20]);
@@ -273,6 +307,36 @@ mod tests {
     }
 
     /// A frame's sends fold up: errors and waits add, the first send stays the first.
+    /// vstack#121: a frame's paced span runs from its first paced send's departed bytes to its
+    /// last one's; a send with none paced keeps both.
+    #[test]
+    fn paced_departures_fold_into_the_frames_span() {
+        let mut frame = SliceSent::default();
+        assert_eq!(frame.paced_span_bytes(), 0);
+        frame.add(SliceSent {
+            first_departed: Some(100),
+            last_departed: Some(300),
+            ..SliceSent::default()
+        });
+        assert_eq!(frame.paced_span_bytes(), 200);
+        frame.add(SliceSent::default());
+        frame.add(SliceSent {
+            first_departed: Some(500),
+            last_departed: Some(900),
+            ..SliceSent::default()
+        });
+        assert_eq!(
+            (frame.first_departed, frame.last_departed),
+            (Some(100), Some(900))
+        );
+        assert_eq!(frame.paced_span_bytes(), 800);
+        let first_only = SliceSent {
+            first_departed: Some(7),
+            ..SliceSent::default()
+        };
+        assert_eq!(first_only.paced_span_bytes(), 0);
+    }
+
     #[test]
     fn slice_sends_fold_into_the_frames_sum() {
         let t0 = std::time::Instant::now();
@@ -284,11 +348,13 @@ mod tests {
             errors: 2,
             first: Some(t0),
             paced_ns: 300,
+            ..SliceSent::default()
         });
         frame.add(SliceSent {
             errors: 3,
             first: Some(t1),
             paced_ns: 400,
+            ..SliceSent::default()
         });
         assert_eq!(
             (frame.errors, frame.paced_ns, frame.first),

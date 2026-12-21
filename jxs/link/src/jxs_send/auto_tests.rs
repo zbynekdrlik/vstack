@@ -362,6 +362,78 @@ fn the_sender_paces_to_the_link_the_receivers_report_names() {
     assert!(w.frames > 0, "{}", w.status_line());
 }
 
+/// vstack#121 review round 3: the packet thread gives the pace each frame's wait in the sender's
+/// own queue (its submit to the thread taking it) before that frame's pace decision. Three
+/// 960x540 frames at once on a 100 Mb/s pace (~23 ms of wire each): the third waits ~46 ms behind
+/// the paced sends of the two before, more than one interval, so the sender is behind its own
+/// frames and sends with no congestion factor; the status window shows the wait and the frames
+/// taken that way. The same link fed one frame every 50 ms never waits an interval.
+#[cfg(feature = "jxs")]
+#[test]
+fn a_frame_behind_its_own_senders_paced_sends_shows_in_the_window() {
+    use std::time::{Duration, Instant};
+    let mut rx = crate::jxs_recv::JxsRecvSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    rx.set_timeout(Some(Duration::from_millis(5))).unwrap();
+    let port = rx.local_addr().unwrap().port();
+    let (mut h, ready_rx) = JxsHandoff::unstarted();
+    let socket = JxsSocket::connect(&format!("127.0.0.1:{port}")).unwrap();
+    let opts = SenderOptions::new(BppMode::Fixed(4), None).with_pace(100);
+    assert!(h.start_threads(ready_rx, socket, 5, vec![0, 1], opts));
+    let (w, ht) = (960u32, 540u32);
+    let frame: Vec<u8> = (0..w * ht * 2).map(|i| (i * 7 % 251) as u8).collect();
+    let t0 = 1_761_730_000i64 * 10_000_000;
+    let mut k = 0i64;
+    let mut offer = |h: &JxsHandoff| {
+        h.offer(&JxsFrame {
+            data: &frame,
+            width: w,
+            height: ht,
+            stride: w * 2,
+            yuyv: true,
+            timecode_100ns: t0 + k * 10_000_000 / 30,
+            capture_realtime_100ns: 0,
+            emit_fps: 30,
+        });
+        k += 1;
+    };
+    let start = Instant::now();
+    let mut next = start;
+    let mut windows = Vec::new();
+    while start.elapsed() < Duration::from_secs(16) && windows.len() < 2 {
+        if Instant::now() >= next {
+            if windows.is_empty() {
+                // bursts until 4.4 s: the first window (5 s) ends with its queue drained
+                if start.elapsed() < Duration::from_millis(4_400) {
+                    for _ in 0..3 {
+                        offer(&h);
+                    }
+                }
+                next += Duration::from_millis(200);
+            } else {
+                offer(&h);
+                next += Duration::from_millis(50);
+            }
+        }
+        rx.recv_batch_from(|_, _, _| {}).unwrap();
+        if let Some((_, win)) = h.take_window() {
+            windows.push(win);
+            next = Instant::now();
+        }
+    }
+    assert_eq!(windows.len(), 2, "two status windows within 16 s");
+    let (burst, steady) = (windows[0], windows[1]);
+    assert!(
+        burst.own_backlog_ms_max > 33.4 && burst.own_backlogged > 0,
+        "the third frame of a burst waits behind its own sender: {}",
+        burst.status_line()
+    );
+    assert!(
+        steady.frames > 0 && steady.own_backlog_ms_max < 33.3 && steady.own_backlogged == 0,
+        "a steady link never waits an interval: {}",
+        steady.status_line()
+    );
+}
+
 /// Review of vstack#97: on a paced link the packet thread may still be sending one frame when the
 /// next ones are submitted (OBS ran late for a second and handed them over together). Their wait
 /// for it is no codec time: the encoder is idle, so the quality climbs. Three 720p frames every

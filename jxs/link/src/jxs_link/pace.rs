@@ -191,6 +191,9 @@ pub struct PaceSchedule {
     train_start_ns: u64,
     train_bytes: u64,
     stats: PaceStats,
+    /// Wire bytes this schedule departed, all of them (vstack#121: a frame's span is read against
+    /// the bytes that left on the pace within it, resends and probes included).
+    departed: u64,
 }
 
 impl PaceSchedule {
@@ -204,6 +207,7 @@ impl PaceSchedule {
             train_start_ns: 0,
             train_bytes: 0,
             stats: PaceStats::default(),
+            departed: 0,
         })
     }
 
@@ -256,6 +260,7 @@ impl PaceSchedule {
             }
         };
         self.bits += wire_bytes as u128 * 8;
+        self.departed += wire_bytes;
         if self.train_bytes > 0 && depart < self.train_start_ns + tolerance {
             self.train_bytes += wire_bytes;
         } else {
@@ -264,6 +269,11 @@ impl PaceSchedule {
         }
         self.stats.train_bytes_max = self.stats.train_bytes_max.max(self.train_bytes);
         depart
+    }
+
+    /// The wire bytes departed on this schedule so far (vstack#121).
+    pub fn departed_bytes(&self) -> u64 {
+        self.departed
     }
 
     /// What the schedule did since the last take (vstack#37).
@@ -642,6 +652,19 @@ mod tests {
                 train_bytes_max: 200,
             }
         );
+    }
+
+    /// vstack#121: the schedule counts every byte it departs, back to back, on credit or after an
+    /// idle gap.
+    #[test]
+    fn the_schedule_counts_every_departed_byte() {
+        let mut p = PaceSchedule::new(1000).unwrap();
+        assert_eq!(p.departed_bytes(), 0);
+        p.depart(0, 1538);
+        p.depart(0, 24_608);
+        assert_eq!(p.departed_bytes(), 26_146);
+        p.depart(1_000_000_000, 100);
+        assert_eq!(p.departed_bytes(), 26_246, "after an idle gap");
     }
 
     #[test]
