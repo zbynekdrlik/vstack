@@ -1231,7 +1231,7 @@ mod tests {
         let line = w.status_line();
         assert!(
             line.ends_with(
-                " slot_fills=0 enc_threads=7 slow_wait_ms=10.30 slow_coded_ms=102.00 slow_enc_cpu_ms=12.25 slow_send_minflt/majflt/nivcsw=1/0/2 slow_wholeproc_minflt/majflt/nivcsw=-/-/- probe_us_avg/max=4.0/5.0 resend_requests=- resent=- resend_missed=- resend_capped=- resend_fails=- pace_credit_sends=- pace_restarts=- pace_late_us_max=- pace_train_bytes_max=- datagram=1472 jumbo=off jumbo_ups=0 jumbo_downs=0 jumbo_down=- probes=0/0 rx_slices_lost=0 rx_bpp_cap=0 rx_late=0 encode_load=0.00 own_backlog_ms_max=0.0 own_backlogged=0 lateness_ms_avg=- (issue 1387)"
+                " slot_fills=0 enc_threads=7 slow_wait_ms=10.30 slow_coded_ms=102.00 slow_enc_cpu_ms=12.25 slow_send_minflt/majflt/nivcsw=1/0/2 slow_wholeproc_minflt/majflt/nivcsw=-/-/- probe_us_avg/max=4.0/5.0 resend_requests=- resent=- resend_missed=- resend_capped=- resend_fails=- pace_credit_sends=- pace_restarts=- pace_late_us_max=- pace_train_bytes_max=- datagram=1472 jumbo=off jumbo_ups=0 jumbo_downs=0 jumbo_down=- probes=0/0 rx_slices_lost=0 rx_bpp_cap=0 rx_late=0 encode_load=0.00 own_backlog_ms_max=- own_backlogged=0 lateness_ms_avg=- (issue 1387)"
             ),
             "the first frame at the max is kept: {line}"
         );
@@ -1251,7 +1251,7 @@ mod tests {
         });
         assert!(
             w.status_line().ends_with(
-                " resend_requests=3 resent=17 resend_missed=1 resend_capped=2 resend_fails=4 pace_credit_sends=- pace_restarts=- pace_late_us_max=- pace_train_bytes_max=- datagram=1472 jumbo=off jumbo_ups=0 jumbo_downs=0 jumbo_down=- probes=0/0 rx_slices_lost=0 rx_bpp_cap=0 rx_late=0 encode_load=0.00 own_backlog_ms_max=0.0 own_backlogged=0 lateness_ms_avg=- (issue 1387)"
+                " resend_requests=3 resent=17 resend_missed=1 resend_capped=2 resend_fails=4 pace_credit_sends=- pace_restarts=- pace_late_us_max=- pace_train_bytes_max=- datagram=1472 jumbo=off jumbo_ups=0 jumbo_downs=0 jumbo_down=- probes=0/0 rx_slices_lost=0 rx_bpp_cap=0 rx_late=0 encode_load=0.00 own_backlog_ms_max=- own_backlogged=0 lateness_ms_avg=- (issue 1387)"
             ),
             "{}",
             w.status_line()

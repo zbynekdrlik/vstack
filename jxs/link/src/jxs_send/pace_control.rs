@@ -923,10 +923,11 @@ mod tests {
         // the window's longest wait is the one a report's window held, by the frames' timecodes
         let mut w = crate::jxs_link::SendWindow::default();
         p.fill(&mut w);
-        assert_eq!(
-            (w.own_backlog_ms_max, w.own_backlogged),
-            (0.0, 2),
-            "no report yet"
+        assert!(
+            w.status_line()
+                .contains(" own_backlog_ms_max=- own_backlogged=2 "),
+            "no report yet: {}",
+            w.status_line()
         );
         p.on_report_t(&ReceiverReport {
             last_timecode_100ns: TC + 666_666,
@@ -1148,6 +1149,41 @@ mod tests {
         assert_eq!(with(33_334), (4_011, 721), "longer than one interval too");
         assert_eq!(with(40_000), (4_233, 721), "a 40 ms spike costs its time");
         assert_eq!(with(100_000), (6_233, 721), "a 100 ms stall too");
+    }
+
+    /// vstack#121 review round 5: a window in which the pace judged no report (the receiver gone,
+    /// its reports off) knows no wait a report held, so the line reads `-` there, not 0.0, even
+    /// with frames taken in the own backlog; a report whose window holds no wait reads 0.0.
+    #[test]
+    fn a_window_with_no_report_reads_no_backlog_figure() {
+        const TC: u64 = 17_617_300_000_000_000;
+        let mut p = PaceControl::new(0, None);
+        p.set_own_link(Some(10_000));
+        p.on_frames(1920, 1080, 8);
+        p.on_frame_taken(TC, 400_000);
+        let mut w = crate::jxs_link::SendWindow::default();
+        p.fill(&mut w);
+        let line = w.status_line();
+        assert!(
+            line.contains(" own_backlog_ms_max=- own_backlogged=1 "),
+            "no report: {line}"
+        );
+        p.on_report_t(&ReceiverReport {
+            last_timecode_100ns: TC - 1,
+            ..report(1000)
+        });
+        p.fill(&mut w);
+        let line = w.status_line();
+        assert!(
+            line.contains(" own_backlog_ms_max=0.0 own_backlogged=0 "),
+            "a report, no wait in its window: {line}"
+        );
+        p.fill(&mut w);
+        let line = w.status_line();
+        assert!(
+            line.contains(" own_backlog_ms_max=- own_backlogged=0 "),
+            "the next window has no report again: {line}"
+        );
     }
 
     /// vstack#121 review round 4: the status window reads the mean lateness of its paced frames,
