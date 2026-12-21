@@ -940,4 +940,55 @@ mod tests {
         assert_eq!(s.fired.stretch_us, Some((3_500, 3_000)));
         assert_eq!(s.fired.to_string(), "queue:5.0>4.0,stretch:3.5>3.0,loss:3");
     }
+
+    /// vstack#121 review round 2: the sender's own backlog holds only a QUEUE overuse. A stretch
+    /// growing 4.0 -> 6.1 ms over its quiet base, the first two reports over the own backlog,
+    /// judges exactly as without the backlog: none held, the same cuts and bpp asks. Before, the
+    /// held first report fed the quiet envelope at the full pace, every later one read clean
+    /// against it, and the stretch bound never fired again.
+    #[test]
+    fn the_senders_own_backlog_never_changes_a_stretchs_verdict() {
+        let run = |backlog: bool| {
+            let mut c = Congestion::default();
+            for k in 1..=10 {
+                c.on_report(&rep(k, 0, 20_000, 20_000), k as f64);
+            }
+            (11..=18u32)
+                .map(|k| {
+                    let r = PathReport {
+                        own_backlog: backlog && k <= 12,
+                        ..rep(k, 0, 24_000 + 300 * (k - 11), 20_000)
+                    };
+                    let s = c.on_report(&r, k as f64);
+                    (s.state, s.factor, s.bpp_down, s.held)
+                })
+                .collect::<Vec<_>>()
+        };
+        let plain = run(false);
+        assert_eq!(run(true), plain, "the backlog changed a stretch's verdict");
+        let cuts = plain.windows(2).filter(|w| w[1].1 < w[0].1).count() + 1;
+        assert_eq!(cuts, 5, "{plain:?}");
+        assert!(plain.iter().all(|s| !s.3), "never held");
+    }
+
+    /// vstack#121 review round 2: a held report never feeds the quiet envelope: its stretch (2.9
+    /// ms, under the 3 ms bound) is no quiet level, so a 3.2 ms stretch after it still fires.
+    #[test]
+    fn a_held_report_never_feeds_the_quiet_envelope() {
+        let mut c = Congestion::default();
+        for k in 1..=10 {
+            c.on_report(&rep(k, 0, 20_000, 20_000), k as f64);
+        }
+        let s = c.on_report(
+            &PathReport {
+                own_backlog: true,
+                ..rep(11, 4_700, 22_900, 20_000)
+            },
+            11.0,
+        );
+        assert!(s.held, "a queue-only overuse over the own backlog");
+        let s = c.on_report(&rep(12, 0, 23_200, 20_000), 12.0);
+        assert_eq!(s.fired.stretch_us, Some((3_200, 3_000)));
+        assert!(s.changed, "the stretch cuts");
+    }
 }
