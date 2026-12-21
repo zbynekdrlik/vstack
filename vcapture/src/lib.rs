@@ -21,7 +21,7 @@ pub mod config;
 pub mod display;
 #[cfg(target_os = "linux")]
 pub mod grab_record;
-// Issue 1501: the power button (its double press flips the cameraman preview). The microphone
+// Issue 1501: the power button (its double press cycles the cameraman preview, vstack#119). The microphone
 // and the VBAN intercom left this crate with camera-box issue 1566 (intercom-cambox.service).
 #[cfg(target_os = "linux")]
 pub mod power_button;

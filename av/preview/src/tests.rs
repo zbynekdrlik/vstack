@@ -439,6 +439,87 @@ fn the_screen_takes_a_camera_picture_at_once_panels_soon_and_everything_each_sec
     assert_eq!(screen_write(false, false, None, Some(ms(500))), Nothing);
 }
 
+#[test]
+fn a_turn_writes_what_changed_and_the_tile_row_at_most_once() {
+    use Put::*;
+    let ms = Duration::from_millis;
+    let mut sc = Screen::new(1920, 1080, 1920 * 4);
+    let (band, row) = (sc.lay.band, sc.lay.tile_row);
+    assert_eq!(tile_row_stride(&sc.lay), 1920 * 4);
+    assert_eq!(sc.canvas.len(), 1920 * 4 * 1080);
+    let t0 = Instant::now();
+    // first turn: the whole screen; no tile row yet, so the canvas's black one
+    assert_eq!(
+        sc.turn(t0, false, false, false),
+        [Canvas(band), Canvas(row)]
+    );
+    assert_eq!(sc.turn(t0 + ms(10), true, false, false), [Canvas(band)]);
+    assert_eq!(sc.turn(t0 + ms(20), false, false, false), []);
+    // a whole tile row goes out on its own
+    sc.tiles = vec![9; 1920 * 4 * 270];
+    assert!(sc.whole_tiles());
+    assert_eq!(sc.turn(t0 + ms(30), false, false, true), [Tiles]);
+    assert_eq!(
+        sc.turn(t0 + ms(40), true, false, true),
+        [Canvas(band), Tiles]
+    );
+    // new panels wait for a camera picture, or go alone 100 ms after the band
+    assert_eq!(sc.turn(t0 + ms(45), false, true, false), []);
+    assert_eq!(sc.turn(t0 + ms(139), false, false, false), []);
+    assert_eq!(sc.turn(t0 + ms(140), false, false, false), [Canvas(band)]);
+    assert_eq!(sc.turn(t0 + ms(150), false, false, false), []);
+    // each second the whole screen, with the newest tile row once
+    assert_eq!(
+        sc.turn(t0 + ms(1000), false, false, true),
+        [Canvas(band), Tiles]
+    );
+    assert_eq!(sc.turn(t0 + ms(1010), false, false, false), []);
+    // a block that is no whole row is never shown; the second's write gives the black row
+    sc.tiles = vec![9; 1920 * 4 * 270 - 1];
+    assert!(!sc.whole_tiles());
+    assert_eq!(sc.turn(t0 + ms(1020), false, false, true), []);
+    assert_eq!(
+        sc.turn(t0 + ms(2000), false, false, true),
+        [Canvas(band), Canvas(row)]
+    );
+    // a new showing starts black, with nothing on the screen
+    sc.canvas.fill(7);
+    sc.tiles = vec![9; 1920 * 4 * 270];
+    sc.turn(t0 + ms(2010), false, true, false);
+    sc.restart();
+    assert!(sc.canvas.iter().all(|&b| b == 0));
+    assert!(sc.tiles.is_empty() && !sc.whole_tiles());
+    assert_eq!(
+        sc.turn(t0 + ms(2020), false, false, false),
+        [Canvas(band), Canvas(row)]
+    );
+    assert_eq!(
+        sc.turn(t0 + ms(2130), false, false, false),
+        [],
+        "no panels pending"
+    );
+}
+
+#[test]
+fn the_whole_screen_includes_the_area_outside_layout_3() {
+    let mut sc = Screen::new(1918, 1080, 1918 * 4);
+    let lay = sc.lay;
+    assert_eq!(lay.rest, [rect(1918, 0, 0, 1078), rect(0, 1078, 1918, 2)]);
+    assert_eq!(
+        sc.turn(Instant::now(), false, false, false),
+        [
+            Put::Canvas(lay.band),
+            Put::Canvas(lay.tile_row),
+            Put::Canvas(rect(0, 1078, 1918, 2))
+        ],
+        "the empty column is left out"
+    );
+    // a screen too small for a tile row never takes an empty block as one
+    let tiny = Screen::new(2, 2, 8);
+    assert_eq!(tiny.lay.tile_row.h, 0);
+    assert!(!tiny.whole_tiles());
+}
+
 fn faces(activity: &str, list: &[(u32, u32, u32, u32)], locked: Option<usize>) -> Faces {
     Faces {
         activity: activity.into(),

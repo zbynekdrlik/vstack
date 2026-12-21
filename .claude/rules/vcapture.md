@@ -18,8 +18,8 @@ paths:
   in v1.9.7) and one merge commit. The import's second parent `e4191ff5fc` is the imported freeze
   tree. Features `probe` and `jxs`.
 - **No in-program intercom (camera-box issue 1566, v1.9.7):** every camera runs
-  intercom-cambox.service. The power button stays (`power_button.rs`: its double press flips the
-  cameraman preview; a single press is only logged). The cameras' config.toml still carry an
+  intercom-cambox.service. The power button stays (`power_button.rs`: its double press cycles the
+  cameraman preview, vstack#119; a single press is only logged). The cameras' config.toml still carry an
   `[intercom]` table: it loads, ignored (serde without `deny_unknown_fields`; keep it that way).
 - `vcapture --version` prints `vcapture X.Y.Z+g<10 hex>`: the workspace version plus vstack's commit
   (`build.rs` runs `git rev-parse` in the checkout, else `GITHUB_SHA`, else `nogit`). The installers

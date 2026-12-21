@@ -1,7 +1,8 @@
 //! vstack#119 (owner 21.12.2026): layout 3 of the cameraman preview, its pure part. The local
 //! camera, with autofocus's faces drawn on it, over a row of four tiles cut from the strih
-//! interkom feed. Nothing here needs a device: vcapture's `ndi_display` feeds it pictures and
-//! writes what it draws to the framebuffer through [`write_rect_at`]. [`fetch_faces`] is a local
+//! interkom feed. Nothing here needs a device: vcapture's `ndi_display` feeds it pictures, asks
+//! [`Screen::turn`] what to write, and writes it to the framebuffer through [`write_rect_at`] and
+//! [`write_block_at`]. [`fetch_faces`] is a local
 //! HTTP GET. A crate of its own so each mutant builds and tests in seconds.
 //!
 //! The geometry, in the largest 16:9 area of the screen at its top left, at most 1920x1080 (W x H):
@@ -746,6 +747,104 @@ pub fn screen_write(
         ScreenWrite::Band
     } else {
         ScreenWrite::Nothing
+    }
+}
+
+/// The bytes per row of the tile row's own block: its width in BGRA.
+pub fn tile_row_stride(lay: &Layout) -> usize {
+    lay.tile_row.w as usize * 4
+}
+
+/// One framebuffer write of a layout 3 turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Put {
+    /// This area of [`Screen::canvas`].
+    Canvas(Rect),
+    /// [`Screen::tiles`], the newest tile row, at [`Layout::tile_row`].
+    Tiles,
+}
+
+/// Layout 3's screen: the canvas the camera, faces and panels are drawn into, the newest tile
+/// row, and what of them is not on the screen yet. The display loop draws, asks [`Screen::turn`]
+/// what to write, and writes it.
+pub struct Screen {
+    pub lay: Layout,
+    /// Bytes per screen row.
+    pub stride: usize,
+    /// The whole screen, BGRA.
+    pub canvas: Vec<u8>,
+    /// The newest tile row, [`tile_row_stride`] bytes per row; anything else is not shown.
+    pub tiles: Vec<u8>,
+    last_band: Option<Instant>,
+    last_all: Option<Instant>,
+    panels_pending: bool,
+}
+
+impl Screen {
+    /// A black screen of `fb_w` x `fb_h` with `stride` bytes per row.
+    pub fn new(fb_w: u32, fb_h: u32, stride: usize) -> Self {
+        Screen {
+            lay: layout(fb_w, fb_h),
+            stride,
+            canvas: vec![0; stride * fb_h as usize],
+            tiles: Vec::new(),
+            last_band: None,
+            last_all: None,
+            panels_pending: false,
+        }
+    }
+
+    /// A new showing, or a monitor back: black, no tile row, nothing on the screen yet.
+    pub fn restart(&mut self) {
+        self.canvas.fill(0);
+        self.tiles.clear();
+        (self.last_band, self.last_all, self.panels_pending) = (None, None, false);
+    }
+
+    /// Whether [`Screen::tiles`] holds a whole tile row.
+    pub fn whole_tiles(&self) -> bool {
+        self.tiles.len() == tile_row_stride(&self.lay) * self.lay.tile_row.h as usize
+            && !self.tiles.is_empty()
+    }
+
+    /// The writes of the turn at `now`, in order: `camera`, a new camera picture is in the
+    /// canvas; `panels`, new panels are; `tiles`, a new tile row is in [`Screen::tiles`]. The
+    /// tile row goes out at most once a turn: the newest whole row, or black from the canvas
+    /// while there is none.
+    pub fn turn(&mut self, now: Instant, camera: bool, panels: bool, tiles: bool) -> Vec<Put> {
+        self.panels_pending |= panels;
+        let since = |t: Option<Instant>| t.map(|t| now.saturating_duration_since(t));
+        let whole = self.whole_tiles();
+        let mut puts = Vec::with_capacity(4);
+        match screen_write(
+            camera,
+            self.panels_pending,
+            since(self.last_band),
+            since(self.last_all),
+        ) {
+            ScreenWrite::Everything => {
+                puts.push(Put::Canvas(self.lay.band));
+                puts.push(if whole {
+                    Put::Tiles
+                } else {
+                    Put::Canvas(self.lay.tile_row)
+                });
+                let rest = self.lay.rest.into_iter().filter(|r| r.w > 0 && r.h > 0);
+                puts.extend(rest.map(Put::Canvas));
+                (self.last_band, self.last_all) = (Some(now), Some(now));
+                self.panels_pending = false;
+            }
+            ScreenWrite::Band => {
+                puts.push(Put::Canvas(self.lay.band));
+                self.last_band = Some(now);
+                self.panels_pending = false;
+            }
+            ScreenWrite::Nothing => {}
+        }
+        if tiles && whole && !puts.contains(&Put::Tiles) {
+            puts.push(Put::Tiles);
+        }
+        puts
     }
 }
 

@@ -43,8 +43,9 @@ fn is_power_key_press(event: &[u8; 24]) -> bool {
     event_type == 1 && event_code == 116 && event_value == 1
 }
 
-/// Issue 1501: the power button. A double press flips the cameraman preview between the strih NDI
-/// feed and the local camera (`crate::preview_tap::PreviewSwitch`); a single press (told apart after
+/// Issue 1501: the power button. A double press cycles the cameraman preview: the strih NDI feed,
+/// the local camera, layout 3 (vstack#119), then the strih feed again
+/// (`crate::preview_tap::PreviewSwitch`); a single press (told apart after
 /// the double-press window, `crate::button_press`) is only logged. Spawned by main.rs for every box.
 pub fn run_power_button_monitor(
     preview: Arc<crate::preview_tap::PreviewSwitch>,
@@ -74,7 +75,7 @@ pub fn run_power_button_loop(
     }
 
     tracing::info!(
-        "Power button: double press flips the preview ({} devices)",
+        "Power button: double press cycles the preview, strih -> camera -> layout 3 ({} devices)",
         devices.len()
     );
     let mut event_buf = [0u8; 24];

@@ -13,8 +13,8 @@ use crate::display_status::{DisplayPhase, DisplayStatus};
 use crate::ndi::NdiReceiver;
 use crate::preview_layout::{
     draw_faces, draw_panels, draw_scaled, draw_tiles, faces_log_line, feed_change, fetch_faces,
-    fetch_panels, fresh_faces, layout, panels_log_line, screen_write, tile_due, write_error_due,
-    Faces, FeedChange, Layout, Mailbox, PanelPoll, PanelUpdate, Picture, Rect, ScreenWrite,
+    fetch_panels, fresh_faces, panels_log_line, tile_due, tile_row_stride, write_error_due, Faces,
+    FeedChange, Layout, Mailbox, PanelPoll, PanelUpdate, Picture, Put, Rect, Screen,
     AUTOFOCUS_ADDR, FACES_EVERY,
 };
 use crate::preview_source::{
@@ -171,7 +171,7 @@ fn note_write(status: &DisplayStatus, result: &Result<()>) {
 /// Run the NDI display loop with automatic reconnection
 /// This should be called from a low-priority thread
 /// Issue 1501: show the local camera from `tap` while its switch says local. Returns when the
-/// switch goes back to the strih feed (or on shutdown). Renders only with a monitor present, and
+/// switch moves on (or on shutdown). Renders only with a monitor present, and
 /// sleeps 10 ms when the tap holds no newer frame.
 fn render_local_preview(
     display: &mut FramebufferDisplay,
@@ -212,7 +212,11 @@ fn render_local_preview(
     }
     let (stored, busy, malformed) = tap.counters();
     tracing::info!(
-        "preview: back to the strih NDI feed after {} local frames (tap stored={} busy_skips={} malformed={})",
+        "preview: leaving the LOCAL camera for {} after {} local frames (tap stored={} busy_skips={} malformed={})",
+        match tap.switch().source() {
+            PreviewSource::Local => "the shutdown",
+            next => next.describe(),
+        },
         shown,
         stored,
         busy,
@@ -225,9 +229,9 @@ fn render_local_preview(
 /// short), never stacks receivers. It holds a receiver only while `want` is set.
 struct TileFeed {
     want: Arc<AtomicBool>,
+    /// The newest tile row, [`tile_row_stride`] bytes per row (the layout's width, not the
+    /// screen's).
     tiles: Arc<Mailbox>,
-    /// The bytes of one row of a tile buffer: the layout's width, not the screen's.
-    stride: usize,
     seen: u64,
 }
 
@@ -237,7 +241,7 @@ impl TileFeed {
     fn start(config: &NdiDisplayConfig, running: &Arc<AtomicBool>, lay: Layout) -> Option<Self> {
         let want = Arc::new(AtomicBool::new(false));
         let tiles = Arc::new(Mailbox::default());
-        let stride = lay.tile_row.w as usize * 4;
+        let stride = tile_row_stride(&lay);
         let config = tile_feed_config(config);
         let (w, t, r) = (Arc::clone(&want), Arc::clone(&tiles), Arc::clone(running));
         std::thread::Builder::new()
@@ -248,7 +252,6 @@ impl TileFeed {
         Some(Self {
             want,
             tiles,
-            stride,
             seen: 0,
         })
     }
@@ -417,8 +420,9 @@ fn run_autofocus_poll(
     }
 }
 
-/// A framebuffer write of layout 3: counted for video.json, warned at the first failure and then
-/// every 300th, like the other pictures.
+/// The framebuffer writes of one layout 3 turn, `result` the first failure: one presented picture
+/// for video.json, as in the other pictures (however many areas the turn wrote), or a write
+/// error, warned at the first failure and then every 300th.
 fn note_layout_write(status: &DisplayStatus, result: Result<()>, errors: &mut u64) {
     note_write(status, &result);
     if let Err(e) = result {
@@ -453,15 +457,13 @@ fn render_camera_info(
         "preview: showing layout 3, the LOCAL camera over Ableset, Camera info, PVW and PGM (double press, vstack#119)"
     );
     let (fb_w, fb_h) = display.dimensions();
-    let stride = display.line_length() as usize;
-    let lay = layout(fb_w, fb_h);
-    let mut canvas = vec![0u8; stride * fb_h as usize];
+    let mut screen = Screen::new(fb_w, fb_h, display.line_length() as usize);
+    let (lay, stride) = (screen.lay, screen.stride);
     let mut af: Option<AutofocusFeed> = None;
     let mut frame = TapFrame::default();
-    let (mut tile_buf, mut panel_buf) = (Vec::new(), Vec::new());
+    let mut panel_buf = Vec::new();
     let (mut camera_frames, mut tile_frames, mut write_errors) = (0u64, 0u64, 0u64);
-    let (mut last_check, mut last_band, mut last_all) = (None::<Instant>, None, None);
-    let mut panels_pending = false;
+    let mut last_check = None::<Instant>;
     let mut last_report = Instant::now();
     while running.load(Ordering::Relaxed) && tap.switch().source() == PreviewSource::CameraAndInfo {
         if last_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
@@ -475,18 +477,16 @@ fn render_camera_info(
             last_check = Some(Instant::now());
             match feed_change(*connector_present, af.is_some()) {
                 FeedChange::Start => {
-                    canvas.fill(0);
-                    (last_band, last_all, panels_pending) = (None, None, false);
                     af = Some(AutofocusFeed::start());
                     if tile_feed.is_none() {
                         *tile_feed = TileFeed::start(config, running, lay);
                     }
                     if let Some(t) = tile_feed.as_mut() {
-                        // no tile row from an earlier showing
-                        t.tiles.take_newer(&mut t.seen, &mut tile_buf);
-                        tile_buf.clear();
+                        // past the tile row of an earlier showing, which restart drops
+                        t.tiles.take_newer(&mut t.seen, &mut screen.tiles);
                         t.want.store(true, Ordering::Relaxed);
                     }
+                    screen.restart();
                 }
                 FeedChange::Stop => {
                     af = None;
@@ -516,55 +516,40 @@ fn render_camera_info(
                 w: frame.width,
                 h: frame.height,
             };
-            draw_scaled(&picture, whole, &mut canvas, stride, lay.camera);
+            draw_scaled(&picture, whole, &mut screen.canvas, stride, lay.camera);
             let last = f.faces.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(faces) = fresh_faces(&last, Instant::now()) {
-                draw_faces(faces, lay.camera, &mut canvas, stride);
+                draw_faces(faces, lay.camera, &mut screen.canvas, stride);
             }
             drop(last);
             camera_frames += 1;
         }
         let panels_new = f.panels.take_newer(&mut f.panels_seen, &mut panel_buf);
         if panels_new {
-            draw_panels(&panel_buf, &lay, &mut canvas, stride);
-            panels_pending = true;
+            draw_panels(&panel_buf, &lay, &mut screen.canvas, stride);
         }
-        let (tiles_new, tile_stride) = match tile_feed.as_mut() {
-            Some(t) => (t.tiles.take_newer(&mut t.seen, &mut tile_buf), t.stride),
-            None => (false, 0),
+        let tiles_new = match tile_feed.as_mut() {
+            Some(t) => t.tiles.take_newer(&mut t.seen, &mut screen.tiles),
+            None => false,
         };
-        let whole_tiles =
-            tile_stride > 0 && tile_buf.len() == tile_stride * lay.tile_row.h as usize;
-        let now = Instant::now();
-        let since = |t: Option<Instant>| t.map(|t| now.saturating_duration_since(t));
-        match screen_write(camera, panels_pending, since(last_band), since(last_all)) {
-            ScreenWrite::Everything => {
-                let r = display.write_rect(&canvas, lay.band);
-                note_layout_write(status, r, &mut write_errors);
-                if !tiles_new {
-                    let r = if whole_tiles {
-                        display.write_block(&tile_buf, tile_stride, lay.tile_row)
-                    } else {
-                        display.write_rect(&canvas, lay.tile_row)
-                    };
-                    note_layout_write(status, r, &mut write_errors);
+        let puts = screen.turn(Instant::now(), camera, panels_new, tiles_new);
+        let mut written = Ok(());
+        for put in &puts {
+            let r = match *put {
+                Put::Canvas(area) => display.write_rect(&screen.canvas, area),
+                Put::Tiles => {
+                    display.write_block(&screen.tiles, tile_row_stride(&lay), lay.tile_row)
                 }
-                for rest in lay.rest.into_iter().filter(|r| r.w > 0 && r.h > 0) {
-                    let r = display.write_rect(&canvas, rest);
-                    note_layout_write(status, r, &mut write_errors);
-                }
-                (last_band, last_all, panels_pending) = (Some(now), Some(now), false);
+            };
+            // the first failure is the one to tell; the other areas are still written
+            if written.is_ok() {
+                written = r;
             }
-            ScreenWrite::Band => {
-                let r = display.write_rect(&canvas, lay.band);
-                note_layout_write(status, r, &mut write_errors);
-                (last_band, panels_pending) = (Some(now), false);
-            }
-            ScreenWrite::Nothing => {}
         }
-        if tiles_new && whole_tiles {
-            let r = display.write_block(&tile_buf, tile_stride, lay.tile_row);
-            note_layout_write(status, r, &mut write_errors);
+        if !puts.is_empty() {
+            note_layout_write(status, written, &mut write_errors);
+        }
+        if tiles_new && puts.contains(&Put::Tiles) {
             tile_frames += 1;
         }
         if !(camera || panels_new || tiles_new) {
@@ -1131,5 +1116,21 @@ mod tests {
             ("/dev/fb1", 12)
         );
         assert_eq!(cam2.source_name, "STRIH-SNV (2ME PGM)");
+    }
+
+    /// vstack#119: video.json reads layout 3 like the other pictures: a turn that wrote is one
+    /// presented picture, a failed one a write error (and the warning's count).
+    #[test]
+    fn a_layout_3_turn_counts_once_for_video_json() {
+        let status = DisplayStatus::following(crate::preview_tap::PreviewSwitch::new());
+        let mut errors = 0;
+        note_layout_write(&status, Ok(()), &mut errors);
+        let s = status.snapshot(Instant::now());
+        assert_eq!((s.frames_presented, s.write_errors, errors), (1, 0, 0));
+        assert!(s.drawing());
+        note_layout_write(&status, Err(anyhow::anyhow!("fb0 gone")), &mut errors);
+        note_layout_write(&status, Err(anyhow::anyhow!("fb0 gone")), &mut errors);
+        let s = status.snapshot(Instant::now());
+        assert_eq!((s.frames_presented, s.write_errors, errors), (1, 2, 2));
     }
 }

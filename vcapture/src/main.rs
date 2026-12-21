@@ -347,8 +347,9 @@ async fn run_capture_loop(
     // Shared flag for graceful shutdown
     let running = Arc::new(AtomicBool::new(true));
 
-    // Issue 1501: the power button. A double press flips the cameraman preview's source (strih
-    // NDI feed after every start, the local camera on a double press). Its own thread on every box.
+    // Issue 1501: the power button. A double press cycles the cameraman preview (the strih NDI
+    // feed after every start, then the local camera, then layout 3, vstack#119). Its own thread
+    // on every box.
     let preview_switch = camera_box::preview_tap::PreviewSwitch::new();
     let preview_tap = camera_box::preview_tap::PreviewTap::new(Arc::clone(&preview_switch));
     {
