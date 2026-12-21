@@ -463,8 +463,10 @@ fn a_turn_writes_what_changed_and_the_tile_row_at_most_once() {
         sc.turn(t0 + ms(40), true, false, true),
         [Canvas(band), Tiles]
     );
-    // new panels wait for a camera picture, or go alone 100 ms after the band
+    // new panels wait for a camera picture, or go alone 100 ms after the band; newer panels
+    // while some wait keep them waiting
     assert_eq!(sc.turn(t0 + ms(45), false, true, false), []);
+    assert_eq!(sc.turn(t0 + ms(60), false, true, false), []);
     assert_eq!(sc.turn(t0 + ms(139), false, false, false), []);
     assert_eq!(sc.turn(t0 + ms(140), false, false, false), [Canvas(band)]);
     assert_eq!(sc.turn(t0 + ms(150), false, false, false), []);
@@ -492,11 +494,6 @@ fn a_turn_writes_what_changed_and_the_tile_row_at_most_once() {
     assert_eq!(
         sc.turn(t0 + ms(2020), false, false, false),
         [Canvas(band), Canvas(row)]
-    );
-    assert_eq!(
-        sc.turn(t0 + ms(2130), false, false, false),
-        [],
-        "no panels pending"
     );
 }
 

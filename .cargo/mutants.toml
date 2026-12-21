@@ -39,7 +39,7 @@ exclude_re = [
   #   tile_due, screen_write, write_error_due, and Screen: what each turn of layout 3 writes, the
   #   tile row's check and a new showing's reset;
   # - preview_tap: PreviewSource::next / mode / shows_camera;
-  # - here: tile_feed_config and note_layout_write (not excluded).
+  # - here: tile_feed_config and note_layout_turn (not excluded): one count per turn.
   # Still untested in render_camera_info: the order of the feed start against the stale tile
   # row's drop, and that every planned write is made. render_local_preview (issue 1501, the
   # local camera picture) is in this set since vstack#119 changed its log line; it reads the tap

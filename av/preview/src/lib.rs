@@ -716,8 +716,9 @@ pub const REFRESH_EVERY: Duration = Duration::from_secs(1);
 /// New panels wait at most this long for a camera picture to take them to the screen.
 pub const BAND_WAIT: Duration = Duration::from_millis(100);
 
-/// Whether the `errors`-th failed framebuffer write of layout 3 is logged: the first, then every
-/// 300th (about ten seconds of pictures), as the other pictures do.
+/// Whether the `errors`-th failed turn of layout 3 (a turn whose framebuffer writes failed) is
+/// logged: the first, then every 300th (5-10 s: a turn takes a camera picture, a tile row or
+/// both), as the other pictures do.
 pub fn write_error_due(errors: u64) -> bool {
     errors == 1 || errors.is_multiple_of(300)
 }
@@ -794,11 +795,12 @@ impl Screen {
         }
     }
 
-    /// A new showing, or a monitor back: black, no tile row, nothing on the screen yet.
+    /// A new showing, or a monitor back: black, no tile row, nothing on the screen yet. The next
+    /// turn writes the whole screen, which also takes any panels still pending.
     pub fn restart(&mut self) {
         self.canvas.fill(0);
         self.tiles.clear();
-        (self.last_band, self.last_all, self.panels_pending) = (None, None, false);
+        self.last_all = None;
     }
 
     /// Whether [`Screen::tiles`] holds a whole tile row.

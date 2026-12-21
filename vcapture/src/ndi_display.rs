@@ -168,8 +168,6 @@ fn note_write(status: &DisplayStatus, result: &Result<()>) {
     }
 }
 
-/// Run the NDI display loop with automatic reconnection
-/// This should be called from a low-priority thread
 /// Issue 1501: show the local camera from `tap` while its switch says local. Returns when the
 /// switch moves on (or on shutdown). Renders only with a monitor present, and
 /// sleeps 10 ms when the tap holds no newer frame.
@@ -420,17 +418,34 @@ fn run_autofocus_poll(
     }
 }
 
-/// The framebuffer writes of one layout 3 turn, `result` the first failure: one presented picture
-/// for video.json, as in the other pictures (however many areas the turn wrote), or a write
-/// error, warned at the first failure and then every 300th.
-fn note_layout_write(status: &DisplayStatus, result: Result<()>, errors: &mut u64) {
+/// The framebuffer writes of one layout 3 turn: one presented picture for video.json, as in the
+/// other pictures, however many areas the turn wrote; or one write error, the turn's first
+/// failure, warned at the first failed turn and then every 300th. A turn that wrote nothing
+/// counts nothing.
+fn note_layout_turn(
+    status: &DisplayStatus,
+    writes: impl IntoIterator<Item = Result<()>>,
+    failed_turns: &mut u64,
+) {
+    let mut wrote = false;
+    let mut first_err = None;
+    for w in writes {
+        wrote = true;
+        if let (Err(e), None) = (w, &first_err) {
+            first_err = Some(e);
+        }
+    }
+    if !wrote {
+        return;
+    }
+    let result = first_err.map_or(Ok(()), Err);
     note_write(status, &result);
     if let Err(e) = result {
-        *errors += 1;
-        if write_error_due(*errors) {
+        *failed_turns += 1;
+        if write_error_due(*failed_turns) {
             tracing::warn!(
-                "preview: layout 3 cannot write the framebuffer ({} times): {}",
-                errors,
+                "preview: layout 3 cannot write the framebuffer ({} failed turns): {}",
+                failed_turns,
                 e
             );
         }
@@ -462,7 +477,7 @@ fn render_camera_info(
     let mut af: Option<AutofocusFeed> = None;
     let mut frame = TapFrame::default();
     let mut panel_buf = Vec::new();
-    let (mut camera_frames, mut tile_frames, mut write_errors) = (0u64, 0u64, 0u64);
+    let (mut camera_frames, mut tile_frames, mut failed_turns) = (0u64, 0u64, 0u64);
     let mut last_check = None::<Instant>;
     let mut last_report = Instant::now();
     while running.load(Ordering::Relaxed) && tap.switch().source() == PreviewSource::CameraAndInfo {
@@ -533,22 +548,17 @@ fn render_camera_info(
             None => false,
         };
         let puts = screen.turn(Instant::now(), camera, panels_new, tiles_new);
-        let mut written = Ok(());
-        for put in &puts {
-            let r = match *put {
+        // every planned area is written, also after a failed one
+        let writes: Vec<Result<()>> = puts
+            .iter()
+            .map(|put| match *put {
                 Put::Canvas(area) => display.write_rect(&screen.canvas, area),
                 Put::Tiles => {
                     display.write_block(&screen.tiles, tile_row_stride(&lay), lay.tile_row)
                 }
-            };
-            // the first failure is the one to tell; the other areas are still written
-            if written.is_ok() {
-                written = r;
-            }
-        }
-        if !puts.is_empty() {
-            note_layout_write(status, written, &mut write_errors);
-        }
+            })
+            .collect();
+        note_layout_turn(status, writes, &mut failed_turns);
         if tiles_new && puts.contains(&Put::Tiles) {
             tile_frames += 1;
         }
@@ -634,6 +644,8 @@ fn connect_preview_receiver(
     )
 }
 
+/// Run the NDI display loop with automatic reconnection
+/// This should be called from a low-priority thread
 pub fn run_display_loop(
     config: NdiDisplayConfig,
     running: Arc<AtomicBool>,
@@ -1119,18 +1131,34 @@ mod tests {
     }
 
     /// vstack#119: video.json reads layout 3 like the other pictures: a turn that wrote is one
-    /// presented picture, a failed one a write error (and the warning's count).
+    /// presented picture however many areas it wrote, a failed one is one write error with its
+    /// first failure, and a turn that wrote nothing counts nothing.
     #[test]
     fn a_layout_3_turn_counts_once_for_video_json() {
         let status = DisplayStatus::following(crate::preview_tap::PreviewSwitch::new());
-        let mut errors = 0;
-        note_layout_write(&status, Ok(()), &mut errors);
-        let s = status.snapshot(Instant::now());
-        assert_eq!((s.frames_presented, s.write_errors, errors), (1, 0, 0));
-        assert!(s.drawing());
-        note_layout_write(&status, Err(anyhow::anyhow!("fb0 gone")), &mut errors);
-        note_layout_write(&status, Err(anyhow::anyhow!("fb0 gone")), &mut errors);
-        let s = status.snapshot(Instant::now());
-        assert_eq!((s.frames_presented, s.write_errors, errors), (1, 2, 2));
+        let read = |s: &DisplayStatus| {
+            let s = s.snapshot(Instant::now());
+            let drawing = s.drawing();
+            (s.frames_presented, s.write_errors, s.last_error, drawing)
+        };
+        let mut failed = 0;
+        note_layout_turn(&status, [], &mut failed);
+        assert_eq!((read(&status), failed), ((0, 0, None, false), 0));
+        note_layout_turn(&status, [Ok(()), Ok(()), Ok(())], &mut failed);
+        assert_eq!((read(&status), failed), ((1, 0, None, true), 0));
+        let turn = [
+            Ok(()),
+            Err(anyhow::anyhow!("fb0 gone")),
+            Err(anyhow::anyhow!("later")),
+        ];
+        note_layout_turn(&status, turn, &mut failed);
+        let (presented, errors, last, _) = read(&status);
+        assert_eq!((presented, errors, failed), (1, 1, 1));
+        assert!(
+            last.is_some_and(|e| e.contains("fb0 gone")),
+            "the first failure"
+        );
+        note_layout_turn(&status, [Err(anyhow::anyhow!("again"))], &mut failed);
+        assert_eq!((read(&status).1, failed), (2, 2));
     }
 }
