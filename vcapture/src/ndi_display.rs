@@ -8,6 +8,7 @@ use anyhow::Result;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use crate::capture_power::sleep_while;
 use crate::display::{connected_connectors, FramebufferDisplay};
 use crate::display_status::{DisplayPhase, DisplayStatus};
 use crate::ndi::NdiReceiver;
@@ -226,6 +227,7 @@ fn render_local_preview(
 /// comes and goes, or a press during an NDI search (a find window of up to 30 s cannot be cut
 /// short), never stacks receivers. It holds a receiver only while `want` is set.
 struct TileFeed {
+    thread: std::thread::JoinHandle<()>,
     want: Arc<AtomicBool>,
     /// The newest tile row, [`tile_row_stride`] bytes per row (the layout's width, not the
     /// screen's).
@@ -242,12 +244,13 @@ impl TileFeed {
         let stride = tile_row_stride(&lay);
         let config = tile_feed_config(config);
         let (w, t, r) = (Arc::clone(&want), Arc::clone(&tiles), Arc::clone(running));
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("preview-tiles".into())
             .spawn(move || run_tile_feed(&config, &r, &w, &t, lay, stride))
             .map_err(|e| tracing::warn!("preview: layout 3 shows no strih tiles, no thread: {}", e))
             .ok()?;
         Some(Self {
+            thread,
             want,
             tiles,
             seen: 0,
@@ -284,21 +287,26 @@ fn run_tile_feed(
             std::thread::sleep(Duration::from_millis(100));
             continue;
         }
-        let mut receiver =
-            match connect_preview_receiver(config, None, &mut last_resolution, &mut last_strih_lan)
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!("preview: layout 3 tiles: {}, retrying in 5 s", e);
-                    for _ in 0..50 {
-                        if !wanted() {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(100));
+        let mut receiver = match connect_preview_receiver(
+            config,
+            running,
+            None,
+            &mut last_resolution,
+            &mut last_strih_lan,
+        ) {
+            Ok(r) => r,
+            Err(_) if !running.load(Ordering::Relaxed) => break,
+            Err(e) => {
+                tracing::warn!("preview: layout 3 tiles: {}, retrying in 5 s", e);
+                for _ in 0..50 {
+                    if !wanted() {
+                        break;
                     }
-                    continue;
+                    std::thread::sleep(Duration::from_millis(100));
                 }
-            };
+                continue;
+            }
+        };
         tracing::info!(
             "preview: layout 3 tiles from '{}' (vstack#119)",
             receiver.source_name()
@@ -585,9 +593,11 @@ fn render_camera_info(
 /// Find and connect the preview's NDI source: the strih behind strih.lan, the preferred name, or
 /// the one `STRIH-<box> (interkom)` output (#1362, issue 1431). `status` keeps video.json's
 /// connectors current through the find window. The `last_*` arguments are the decisions logged
-/// last, so each is logged once per change, never per retry.
+/// last, so each is logged once per change, never per retry. The search ends once `running` is
+/// cleared (vstack#134).
 fn connect_preview_receiver(
     config: &NdiDisplayConfig,
+    running: &AtomicBool,
     status: Option<&DisplayStatus>,
     last_resolution: &mut Option<PreviewResolution>,
     last_strih_lan: &mut Option<Option<std::net::IpAddr>>,
@@ -613,9 +623,10 @@ fn connect_preview_receiver(
         "the strih interkom output behind {STRIH_DNS_NAME}, {preferred} or the one \
          STRIH-<box> (interkom) output"
     );
-    NdiReceiver::connect_with(
+    NdiReceiver::connect_while(
         config.find_timeout_secs,
         &search_label,
+        || running.load(Ordering::Relaxed),
         |sources, window_elapsed| {
             // vstack#106: video.json's connectors stay current through the find window (one
             // finder pass a second); the render gate is checked again once connected.
@@ -663,7 +674,7 @@ pub fn run_display_loop(
     let mut attempt = 0u32;
     loop {
         if !running.load(Ordering::Relaxed) {
-            anyhow::bail!("Shutdown requested");
+            return Ok(());
         }
         attempt = attempt.saturating_add(1);
         match FramebufferDisplay::open(&config.fb_device) {
@@ -684,7 +695,7 @@ pub fn run_display_loop(
                         e
                     );
                 }
-                std::thread::sleep(std::time::Duration::from_secs(2));
+                sleep_while(&running, Duration::from_secs(2));
             }
         }
     }
@@ -766,6 +777,7 @@ pub fn run_display_loop(
         status.note_phase(DisplayPhase::Searching);
         let mut receiver = match connect_preview_receiver(
             &config,
+            &running,
             Some(&status),
             &mut last_resolution,
             &mut last_strih_lan,
@@ -780,9 +792,10 @@ pub fn run_display_loop(
                 );
                 r
             }
+            Err(_) if !running.load(Ordering::Relaxed) => break,
             Err(e) => {
                 tracing::warn!("Failed to connect to NDI source: {}, retrying in 5s...", e);
-                std::thread::sleep(std::time::Duration::from_secs(5));
+                sleep_while(&running, Duration::from_secs(5));
                 continue;
             }
         };
@@ -937,10 +950,16 @@ pub fn run_display_loop(
         // vstack#119: a double press that left the interkom shows its picture at once
         if running.load(Ordering::Relaxed) && tap.switch().source() == PreviewSource::Strih {
             tracing::info!("NDI display: disconnected, will reconnect in 2s...");
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            sleep_while(&running, Duration::from_secs(2));
         }
     }
 
+    // the tiles' receiver goes with the loop (vstack#134)
+    if let Some(t) = tile_feed {
+        if t.thread.join().is_err() {
+            tracing::error!("preview: the layout 3 tile thread had panicked");
+        }
+    }
     tracing::info!("NDI display stopped");
     Ok(())
 }

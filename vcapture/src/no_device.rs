@@ -14,7 +14,7 @@
 //!
 //! This module holds the PURE loop decision (parameterised over a device-probe closure and a
 //! sleep closure) so it unit-tests Tier-0 on default features. The real probe
-//! (`config::find_capture_device_opt`, a `v4l` scan) and the real sleep (`std::thread::sleep`)
+//! (`config::find_capture_device_opt`, a `v4l` scan) and the real sleep (`capture_power::sleep_while`)
 //! are injected by `src/main.rs`.
 
 use std::time::Duration;
@@ -32,15 +32,20 @@ pub const NO_DEVICE_RETRY_SECS: u64 = 30;
 /// is present. Returns as soon as `detect` yields a device path.
 ///
 /// - `detect`: probes for a capture device, `Some(path)` when one is present, `None` otherwise.
-/// - `sleep`: called with the backoff `Duration` on each no-device cycle (real: `thread::sleep`).
-pub fn wait_for_capture_device<D, S>(mut detect: D, mut sleep: S) -> String
+/// - `sleep`: called with the backoff `Duration` on each no-device cycle.
+/// - `running`: `false` gives up with `None` (vstack#134: the camera was switched off).
+pub fn wait_for_capture_device<D, S>(
+    mut detect: D,
+    mut sleep: S,
+    running: impl Fn() -> bool,
+) -> Option<String>
 where
     D: FnMut() -> Option<String>,
     S: FnMut(Duration),
 {
-    loop {
+    while running() {
         if let Some(path) = detect() {
-            return path;
+            return Some(path);
         }
         // One clear, operator-actionable line per cycle — this is the cause a
         // `journalctl -u camera-box` glance must show, instead of it being buried in the
@@ -48,4 +53,5 @@ where
         tracing::warn!("{}", NO_CAPTURE_DEVICE_MSG);
         sleep(Duration::from_secs(NO_DEVICE_RETRY_SECS));
     }
+    None
 }

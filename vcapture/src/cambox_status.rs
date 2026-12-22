@@ -8,7 +8,7 @@
 //! capture path. Rates of loss stay in `/video.json` (they need a window per reader).
 
 use crate::cambox_video_stats::{CounterSnapshot, JxsQuality, NodeMeta};
-use rig_service::Machine;
+use rig_service::{Machine, PowerState};
 use serde_json::{json, Value};
 
 /// The contract's path on the video server's port.
@@ -55,8 +55,10 @@ impl Health {
 pub fn judge(meta: &NodeMeta, s: &CounterSnapshot) -> (Health, Vec<String>) {
     let mut found: Vec<(Health, String)> = Vec::new();
     let now = s.now_mono_ms;
+    // the run's own age: a camera switched on again has the grace anew (vstack#134)
+    let age = now.saturating_sub(s.capture_since_mono_ms);
     match s.window_mono_ms {
-        None if now <= STATUS_GRACE_MS => found.push((
+        None if age <= STATUS_GRACE_MS => found.push((
             Health::Warn,
             "the capture is starting: no 5-s window yet".to_string(),
         )),
@@ -64,7 +66,7 @@ pub fn judge(meta: &NodeMeta, s: &CounterSnapshot) -> (Health, Vec<String>) {
             Health::Bad,
             format!(
                 "the capture delivered no 5-s window in {} s since the start",
-                now / 1000
+                age / 1000
             ),
         )),
         Some(at) if now.saturating_sub(at) > WINDOW_STALE_MS => found.push((
@@ -88,7 +90,7 @@ pub fn judge(meta: &NodeMeta, s: &CounterSnapshot) -> (Health, Vec<String>) {
 /// device streams, and the NDI sender may still be warming up (the #944 emit watchdog waits for the
 /// first emit too).
 fn judge_window(meta: &NodeMeta, s: &CounterSnapshot, found: &mut Vec<(Health, String)>) {
-    let worst = if s.now_mono_ms <= STATUS_GRACE_MS {
+    let worst = if s.now_mono_ms.saturating_sub(s.capture_since_mono_ms) <= STATUS_GRACE_MS {
         Health::Warn
     } else {
         Health::Bad
@@ -315,14 +317,20 @@ pub fn read_machine(path: &std::path::Path) -> (Option<Machine>, Option<String>)
 }
 
 /// The status document: the contract's fields, judged from the snapshot. A refused machine file
-/// warns.
-/// `switchable: false`: the capture is camera-box's systemd unit, never switched by this API.
+/// warns. An `off` camera that is fine is ok: no frame is no fault, and it holds no link.
 pub fn render_status(
     meta: &NodeMeta,
     s: &CounterSnapshot,
     machine: (Option<Machine>, Option<String>),
+    state: PowerState,
 ) -> Value {
-    let (mut health, mut problems) = judge(meta, s);
+    let (mut health, mut problems, link) = match state {
+        PowerState::On => {
+            let (health, problems) = judge(meta, s);
+            (health, problems, jxs_link(meta, s))
+        }
+        PowerState::Off => (Health::Ok, Vec::new(), None),
+    };
     let (machine, machine_error) = machine;
     if let Some(e) = &machine_error {
         health = health.max(Health::Warn);
@@ -337,10 +345,10 @@ pub fn render_status(
         "contract": rig_service::CONTRACT,
         "machine": machine,
         "machine_error": machine_error,
-        "state": "on",
-        "switchable": false,
+        "state": state,
+        "switchable": true,
         "node": meta.node,
-        "links": jxs_link(meta, s).into_iter().collect::<Vec<_>>(),
+        "links": link.into_iter().collect::<Vec<_>>(),
     })
 }
 
@@ -350,19 +358,25 @@ pub fn render_status(
 fn add_config(doc: &mut Value, source: &str, error: Option<&str>) {
     doc["config_source"] = json!(source);
     doc["config_error"] = json!(error);
-    let Some(e) = error else { return };
+    if let Some(e) = error {
+        warn(doc, format!("the camera's settings: {e}"));
+    }
+}
+
+/// Add a problem that makes an ok node warn.
+fn warn(doc: &mut Value, problem: String) {
     if doc["health"] == Health::Ok.name() {
         doc["health"] = json!(Health::Warn.name());
     }
     if let Some(problems) = doc["problems"].as_array_mut() {
-        problems.push(json!(format!("the camera's settings: {e}")));
+        problems.push(json!(problem));
     }
 }
 
 /// The body of each path the `:8896` server answers: `/video.json` and [`PATH`], both from the
 /// same snapshot; `None` = 404. The machine file is read per status request (mediabox may write
 /// it after the start). `config` = where the node's settings came from and what is wrong with them
-/// ([`add_config`]).
+/// ([`add_config`]). `power` = the camera's on/off and what is wrong with the saved one.
 pub fn render_route(
     path: &str,
     meta: &NodeMeta,
@@ -370,13 +384,18 @@ pub fn render_route(
     now_unix_ms: u64,
     machine_file: &std::path::Path,
     config: Option<(&str, Option<&str>)>,
+    power: (PowerState, Option<&str>),
 ) -> Option<String> {
     if path == crate::cambox_video_stats::PATH {
         Some(crate::cambox_video_stats::render_json(meta, s, now_unix_ms).to_string())
     } else if path == PATH {
-        let mut doc = render_status(meta, s, read_machine(machine_file));
+        let mut doc = render_status(meta, s, read_machine(machine_file), power.0);
         if let Some((source, error)) = config {
             add_config(&mut doc, source, error);
+        }
+        doc["state_error"] = json!(power.1);
+        if let Some(e) = power.1 {
+            warn(&mut doc, format!("on/off state: {e}"));
         }
         Some(doc.to_string())
     } else {

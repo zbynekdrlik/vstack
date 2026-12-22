@@ -285,24 +285,12 @@ async fn main() -> Result<()> {
     let config = Config::load(&args.config)?;
     tracing::info!("Hostname: {}", config.hostname);
 
-    // Determine device path
-    let device_path = if let Some(ref device) = args.device {
-        device.clone()
-    } else if config.device == "auto" {
-        // #828 — auto-detect with a slow, clearly-logged IN-PROCESS retry instead of bailing.
-        // A box whose USB grabber is absent (removed / dead / not yet fitted) settles into a
-        // quiet retry — one clear "no capture device — check the grabber" line per cycle — and
-        // auto-recovers within one interval when a grabber (re-)appears, rather than exiting into
-        // a ~3 s `Restart=always` storm (cam4 incident: NRestarts=27719). `RestartSec=3` stays
-        // fast for a genuine mid-stream transient crash; the systemd StartLimit is only a
-        // belt-and-braces cap on any OTHER runaway.
-        camera_box::no_device::wait_for_capture_device(
-            camera_box::config::find_capture_device_opt,
-            std::thread::sleep,
-        )
-    } else {
+    // Determine device path. `None` = auto-detect, at each start of the capture side.
+    let device = match args.device {
+        Some(ref device) => Some(device.clone()),
+        None if config.device == "auto" => None,
         // An explicitly-configured device path is used as-is (existing behaviour).
-        config.device_path()?
+        None => Some(config.device_path()?),
     };
 
     // Determine display source (CLI overrides config overrides the #528 fleet-wide default).
@@ -322,79 +310,260 @@ async fn main() -> Result<()> {
         no_display_opt_out,
     );
 
-    // Run the capture loop with optional display
-    run_capture_loop(
-        &device_path,
-        &config.ndi_name,
-        &config.hostname,
-        display_config,
-        args.record_grab.clone(),
-        args.record_grab_ts.clone(),
-    )
-    .await
-}
-
-async fn run_capture_loop(
-    device_path: &str,
-    ndi_name: &str,
-    // #685 — this box's hostname (CAM1-CAM6), used ONLY to resolve its grabber model for a
-    // per-model capture-rate tolerance (see `capture_rate_health::grabber_model_for_hostname`).
-    hostname: &str,
-    display_config: Option<NdiDisplayConfig>,
-    record_grab: Option<String>,
-    record_grab_ts: String,
-) -> Result<()> {
-    // Shared flag for graceful shutdown
-    let running = Arc::new(AtomicBool::new(true));
-
-    // Issue 1501: the power button. A double press cycles the cameraman preview (the strih NDI
-    // feed after every start, then the local camera, then layout 3, vstack#119). Its own thread
-    // on every box.
+    // vstack#134: from here on SIGUSR1 (one double press) never ends the process, also while the
+    // camera is off and no button thread runs.
+    camera_box::preview_tap::install_preview_toggle_signal();
     let preview_switch = camera_box::preview_tap::PreviewSwitch::new();
-    let preview_tap = camera_box::preview_tap::PreviewTap::new(Arc::clone(&preview_switch));
-    {
-        let (p, r) = (Arc::clone(&preview_switch), Arc::clone(&running));
-        std::thread::spawn(move || camera_box::power_button::run_power_button_monitor(p, r));
-    }
 
     // vstack#106: what the cameraman preview does, served on video.json's `display`.
     let display_status = Arc::new(camera_box::display_status::DisplayStatus::following(
         Arc::clone(&preview_switch),
     ));
 
+    // Issue 1540 slice 2 -- the cumulative video counters for dcontroller, served on
+    // `:8896/video.json` by their own SCHED_OTHER thread. The capture loop folds each finished
+    // 5-s window in (atomics, never per frame) and polls the JPEG XS window once a second.
+    let video_counters = Arc::new(
+        camera_box::cambox_video_stats::CamboxVideoCounters::with_display(Arc::clone(
+            &display_status,
+        )),
+    );
+
+    // Prefers the real OS-level hostname over the config's: see `os_hostname`.
+    let resolved_hostname = {
+        let os = os_hostname();
+        if os.is_empty() {
+            config.hostname.clone()
+        } else {
+            os
+        }
+    };
+
+    // Issue 1387 -- the JPEG XS link beside NDI. OFF without a target: the config dcontroller saved
+    // over `/api/config` (vstack#126), else CAMERA_BOX_JXS_TARGET=host:port.
+    let jxs_env = camera_box::jxs_send::JxsSender::env_settings();
+    let config_file: PathBuf = std::env::var_os(camera_box::config_api::FILE_ENV)
+        .unwrap_or_else(|| camera_box::config_api::DEFAULT_FILE.into())
+        .into();
+    let camera_config = camera_box::config_api::Running::load(
+        &config_file,
+        camera_box::camera_config::CameraConfig::from_box(
+            jxs_env.target.clone(),
+            std::env::var("CAMERA_BOX_JXS_TARGET_NAME").ok().as_deref(),
+            jxs_env.resend_hold_ms,
+            jxs_env
+                .options
+                .as_ref()
+                .map_or(camera_box::jxs_send::DEFAULT_AUTO_MAX_BPP, |o| o.bpp.max()),
+            camera_box::jxs_link::camera_id_from_hostname(&resolved_hostname),
+        ),
+    );
+    if let Some(e) = &camera_config.error {
+        tracing::warn!("the camera's settings: {e} (vstack#126)");
+    }
+    tracing::info!(
+        "camera config ({}): {:?} (vstack#126)",
+        camera_config.source(),
+        camera_config.config.jxs
+    );
+
+    // vstack#134: the API lives as long as the process; the capture side below comes and goes.
+    let power = Arc::new(camera_box::capture_power::PowerApi::load(
+        config_file.with_file_name(camera_box::capture_power::FILE_NAME),
+    ));
+    let config_api = Arc::new(camera_box::config_api::ConfigApi::new(
+        camera_config,
+        config_file,
+        None,
+        Arc::clone(&video_counters),
+    ));
+    camera_box::cambox_video_http::start_from_env(
+        camera_box::cambox_video_stats::NodeMeta::of_this_box(&resolved_hostname, &config.ndi_name),
+        Arc::clone(&video_counters),
+        Arc::clone(&config_api),
+        Arc::clone(&power),
+    );
+
+    let side = CaptureSide {
+        device,
+        ndi_name: config.ndi_name.clone(),
+        resolved_hostname,
+        display_config,
+        record_grab: args.record_grab.clone(),
+        record_grab_ts: args.record_grab_ts.clone(),
+        preview_switch,
+        display_status,
+        video_counters,
+        jxs_env,
+        config_api,
+        power: Arc::clone(power.switch()),
+    };
+    let (ended, mut side_ended) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("capture-side".into())
+        .spawn(move || {
+            let mut screen = side
+                .display_config
+                .as_ref()
+                .map(|d| camera_box::display::DarkScreen::new(&d.fb_device));
+            let result = side.power.follow(
+                |running| side.run(running),
+                |first| {
+                    if let Some(screen) = &mut screen {
+                        screen.keep(first);
+                    }
+                },
+            );
+            let _ = ended.send(result); // main() went first: the process ends anyway
+        })?;
+
+    tokio::select! {
+        signal = signal::ctrl_c() => signal?,
+        result = &mut side_ended => return match result {
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(ended)) => anyhow::bail!("the capture side ended ({ended:?})"),
+            Err(_) => anyhow::bail!("the capture side's thread panicked"),
+        },
+    }
+    tracing::info!("Shutdown signal received");
+    power.switch().close();
+    if let Ok(Err(e)) = side_ended.await {
+        tracing::warn!("the capture side ended with: {e:#}");
+    }
+    tracing::info!("vcapture stopped");
+    Ok(())
+}
+
+/// How long the capture side's threads get to end, together: an NDI send, a finder pass and a
+/// name lookup in progress all fit.
+const STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The capture side: what runs while the camera is on (vstack#134), with what outlives one run.
+struct CaptureSide {
+    /// `None` = auto-detect.
+    device: Option<String>,
+    ndi_name: String,
+    resolved_hostname: String,
+    display_config: Option<NdiDisplayConfig>,
+    record_grab: Option<String>,
+    record_grab_ts: String,
+    preview_switch: Arc<camera_box::preview_tap::PreviewSwitch>,
+    display_status: Arc<camera_box::display_status::DisplayStatus>,
+    video_counters: Arc<camera_box::cambox_video_stats::CamboxVideoCounters>,
+    jxs_env: camera_box::jxs_send::EnvSettings,
+    config_api: Arc<camera_box::config_api::ConfigApi>,
+    power: Arc<camera_box::capture_power::PowerSwitch>,
+}
+
+/// What one run started and its end waits for.
+#[derive(Default)]
+struct Started {
+    threads: Vec<(&'static str, std::thread::JoinHandle<()>)>,
+    /// The `ndi-send` thread was left in a send: the NDI name is still on the network.
+    ndi_left: Arc<AtomicBool>,
+}
+
+impl CaptureSide {
+    /// One run: up to `running` cleared, and all that it started gone. A part that does not end
+    /// ends the process, so an off is never half an off: systemd starts it anew in the saved state.
+    fn run(&self, running: &Arc<AtomicBool>) -> Result<()> {
+        // as after a start: the strih picture, no press left over from the time off
+        camera_box::preview_tap::take_preview_toggle_request();
+        self.preview_switch.reset();
+        self.video_counters.note_capture_started();
+        let mut started = Started::default();
+        if let Err(e) = run_capture_loop(self, running, &mut started) {
+            if running.load(Ordering::Relaxed) {
+                return Err(e);
+            }
+            tracing::warn!("the camera was switched off while it started: {e:#}");
+        }
+        self.config_api.detach();
+        let mut left = camera_box::capture_power::join_all(started.threads, STOP_LIMIT);
+        if started.ndi_left.load(Ordering::Relaxed) {
+            left.push("ndi-send");
+        }
+        if !left.is_empty() {
+            tracing::error!("the capture side did not stop, still running: {left:?} (vstack#134)");
+            if !self.power.closed() {
+                std::process::exit(camera_box::capture_power::STOP_STUCK_EXIT_CODE);
+            }
+        }
+        self.video_counters.note_capture_stopped();
+        tracing::info!("the capture side stopped (vstack#134)");
+        Ok(())
+    }
+}
+
+fn run_capture_loop(
+    side: &CaptureSide,
+    running: &Arc<AtomicBool>,
+    started: &mut Started,
+) -> Result<()> {
+    let CaptureSide {
+        ndi_name,
+        record_grab,
+        record_grab_ts,
+        preview_switch,
+        display_status,
+        video_counters,
+        ..
+    } = side;
+    let resolved_hostname = side.resolved_hostname.clone();
+    let device_path = match &side.device {
+        Some(device) => device.clone(),
+        // #828 — auto-detect with a slow, clearly-logged IN-PROCESS retry instead of bailing.
+        // A box whose USB grabber is absent (removed / dead / not yet fitted) settles into a
+        // quiet retry — one clear "no capture device — check the grabber" line per cycle — and
+        // auto-recovers within one interval when a grabber (re-)appears, rather than exiting into
+        // a ~3 s `Restart=always` storm (cam4 incident: NRestarts=27719). `RestartSec=3` stays
+        // fast for a genuine mid-stream transient crash; the systemd StartLimit is only a
+        // belt-and-braces cap on any OTHER runaway.
+        None => match camera_box::no_device::wait_for_capture_device(
+            camera_box::config::find_capture_device_opt,
+            |time| camera_box::capture_power::sleep_while(running, time),
+            || running.load(Ordering::Relaxed),
+        ) {
+            Some(device) => device,
+            None => return Ok(()), // switched off meanwhile
+        },
+    };
+    let device_path = device_path.as_str();
+
+    // Issue 1501: the power button. A double press cycles the cameraman preview (the strih NDI
+    // feed after every start, then the local camera, then layout 3, vstack#119). Its own thread
+    // on every box.
+    let preview_tap = camera_box::preview_tap::PreviewTap::new(Arc::clone(preview_switch));
+    {
+        let (p, r) = (Arc::clone(preview_switch), Arc::clone(running));
+        started.threads.push((
+            "power button",
+            std::thread::spawn(move || camera_box::power_button::run_power_button_monitor(p, r)),
+        ));
+    }
+
     // Start display thread if configured (LOW PRIORITY - different core)
-    let display_handle = if let Some(config) = display_config {
-        let running_clone = Arc::clone(&running);
+    if let Some(config) = side.display_config.clone() {
+        let running_clone = Arc::clone(running);
         let tap = Arc::clone(&preview_tap);
-        let status = Arc::clone(&display_status);
+        let status = Arc::clone(display_status);
         tracing::info!("Starting NDI display for source: {}", config.source_name);
 
-        Some(std::thread::spawn(move || {
+        let display = std::thread::spawn(move || {
             // Apply low priority settings BEFORE doing anything
             ndi_display::apply_low_priority();
 
             if let Err(e) = ndi_display::run_display_loop(config, running_clone, tap, status) {
                 tracing::error!("NDI display error: {}", e);
             }
-        }))
-    } else {
-        None
-    };
+        });
+        started.threads.push(("display", display));
+    }
 
     // #685/#728/#729 — resolve this box's grabber model ONCE, up front, BEFORE deciding which
     // v4l2 controls to enforce (colour policy, #729) and BEFORE the capture-rate self-heal
     // envelope (#685/#663) — both consumers now share ONE detection instead of drifting apart.
-    // Prefers the real OS-level hostname (`os_hostname()`) over the config-derived `hostname`
-    // parameter — see that function's doc for why (the deployed fleet's config.toml doesn't set
-    // it). `Copy`, so it moves into the `'static` spawn_blocking closure below for free.
-    let resolved_hostname = {
-        let os = os_hostname();
-        if os.is_empty() {
-            hostname.to_string()
-        } else {
-            os
-        }
-    };
+    // `Copy`, so it moves into the `'static` capture closure below for free.
     // #728 — best-effort RUNTIME detection: read the actual plugged-in card's V4L2 `card`
     // string. A physical card swap changes what's plugged in without changing the box's
     // hostname, so the static hostname->model table alone silently desyncs from reality the
@@ -465,10 +634,12 @@ async fn run_capture_loop(
     let frame_rate = capture.frame_rate();
     tracing::info!("Capturing at {}x{}", width, height);
     #[cfg(target_os = "linux")]
-    camera_box::usb_workers::keep_raised();
+    if let Some(t) = camera_box::usb_workers::keep_raised(Arc::clone(running)) {
+        started.threads.push(("usb-workers", t));
+    }
 
     // #663 — owned copy of the resolved device path for the self-heal USB reset (the capture
-    // loop below runs on a `'static` spawn_blocking closure, so the borrowed `device_path: &str`
+    // loop below runs on a `'static` thread closure, so the borrowed `device_path: &str`
     // parameter can't be captured directly).
     let device_path_owned = device_path.to_string();
 
@@ -531,72 +702,31 @@ async fn run_capture_loop(
         ),
     );
 
-    // Issue 1387 -- the JPEG XS link beside NDI. OFF without a target: the config dcontroller saved
-    // over `/api/config` (vstack#126), else CAMERA_BOX_JXS_TARGET=host:port. With one the
+    // Issue 1387 -- the JPEG XS link beside NDI, off without a target. With one the
     // `jxs-feed` + `jxs-send` threads on the off-capture cores encode the SAME emitted frame +
     // genlock timecode (two frames in flight) and send it slice by slice to that one receiver.
-    let jxs_env = camera_box::jxs_send::JxsSender::env_settings();
-    let config_file: std::path::PathBuf = std::env::var_os(camera_box::config_api::FILE_ENV)
-        .unwrap_or_else(|| camera_box::config_api::DEFAULT_FILE.into())
-        .into();
-    let camera_config = camera_box::config_api::Running::load(
-        &config_file,
-        camera_box::camera_config::CameraConfig::from_box(
-            jxs_env.target.clone(),
-            std::env::var("CAMERA_BOX_JXS_TARGET_NAME").ok().as_deref(),
-            jxs_env.resend_hold_ms,
-            jxs_env
-                .options
-                .as_ref()
-                .map_or(camera_box::jxs_send::DEFAULT_AUTO_MAX_BPP, |o| o.bpp.max()),
-            camera_box::jxs_link::camera_id_from_hostname(&resolved_hostname),
-        ),
-    );
-    if let Some(e) = &camera_config.error {
-        tracing::warn!("the camera's settings: {e} (vstack#126)");
-    }
-    tracing::info!(
-        "camera config ({}): {:?} (vstack#126)",
-        camera_config.source(),
-        camera_config.config.jxs
-    );
-    let jxs_hostname = resolved_hostname.clone();
-    let (jxs_switch, jxs_feed) = camera_box::jxs_switch::start(
-        &camera_config.config.jxs,
-        Box::new(move |to| {
-            camera_box::jxs_send::JxsSender::start_camera_link(
-                to.target().as_deref(),
-                &jxs_hostname,
-                &jxs_env,
-                to.bpp_max,
-                to.resend_hold_ms,
-                (width, height),
-            )
-        }),
-    )?;
+    let (jxs_hostname, jxs_env) = (resolved_hostname.clone(), side.jxs_env.clone());
+    let jxs_feed = side.config_api.attach(|first| {
+        camera_box::jxs_switch::start(
+            first,
+            Box::new(move |to| {
+                camera_box::jxs_send::JxsSender::start_camera_link(
+                    to.target().as_deref(),
+                    &jxs_hostname,
+                    &jxs_env,
+                    to.bpp_max,
+                    to.resend_hold_ms,
+                    (width, height),
+                )
+            }),
+        )
+    })?;
     let jxs_sender = Some(jxs_feed);
 
-    // Issue 1540 slice 2 -- the cumulative video counters for dcontroller, served read-only on
-    // `:8896/video.json` by their own SCHED_OTHER thread. The capture loop folds each finished
-    // 5-s window in (atomics, never per frame) and polls the JPEG XS window once a second.
-    let video_counters = Arc::new(
-        camera_box::cambox_video_stats::CamboxVideoCounters::with_display(Arc::clone(
-            &display_status,
-        )),
-    );
     // Issue 1592 -- the input format negotiated at the open (the 12.12 cam4 ran 1280x720 @ 25 from
     // its Teradek receiver and nothing outside the box could tell): the EVENT check grades it.
     video_counters.note_capture_format(width, height, frame_rate.numerator, frame_rate.denominator);
-    camera_box::cambox_video_http::start_from_env(
-        camera_box::cambox_video_stats::NodeMeta::of_this_box(&resolved_hostname, ndi_name),
-        Arc::clone(&video_counters),
-        camera_box::config_api::ConfigApi::new(
-            camera_config,
-            config_file,
-            jxs_switch,
-            Arc::clone(&video_counters),
-        ),
-    );
+    let video_counters = Arc::clone(video_counters);
 
     // #174 cam1-capture render-time QR burn — TEST MODE ONLY. Gated behind
     // CAMERA_BOX_BURN_RUN_ID (mirrors the strih/stream DistroAV burn run_id env): when
@@ -644,11 +774,11 @@ async fn run_capture_loop(
     // failure is fatal (the operator asked to record — don't silently NDI-only).
     let (grab_width, grab_height) = capture.dimensions();
     let grab_stride = capture.frame_info().stride;
-    let mut grab_recorder = match &record_grab {
+    let mut grab_recorder = match record_grab {
         Some(dest) => {
             let rec = camera_box::grab_record::GrabRecorder::connect(
                 dest,
-                std::path::Path::new(&record_grab_ts),
+                std::path::Path::new(record_grab_ts),
                 grab_width,
                 grab_height,
                 grab_stride,
@@ -700,77 +830,38 @@ async fn run_capture_loop(
     {
         let heartbeat = Arc::clone(&wedge_heartbeat_ns);
         let emit_liveness_watchdog = Arc::clone(&emit_liveness);
-        let running_watchdog = Arc::clone(&running);
-        std::thread::Builder::new()
+        let running_watchdog = Arc::clone(running);
+        let watchdog = std::thread::Builder::new()
             .name("capture-wedge-watchdog".into())
             .spawn(move || {
-                // Poll well inside the wedge threshold so the watchdog itself can never add more
-                // than one poll interval of detection latency.
-                let poll_interval = std::time::Duration::from_secs(5);
-                while running_watchdog.load(Ordering::Relaxed) {
-                    std::thread::sleep(poll_interval);
-                    if !running_watchdog.load(Ordering::Relaxed) {
-                        break; // normal shutdown in progress — never misreport as a wedge
-                    }
-                    let now_ns = wedge_watchdog_epoch.elapsed().as_nanos() as u64;
-                    let last_progress_ns = heartbeat.load(Ordering::Relaxed);
-                    let seconds_since_last_progress =
-                        now_ns.saturating_sub(last_progress_ns) as f64 / 1_000_000_000.0;
-                    if camera_box::capture_wedge::evaluate_wedge(
-                        seconds_since_last_progress,
-                        camera_box::capture_wedge::CAPTURE_WEDGE_THRESHOLD_S,
-                    ) == camera_box::capture_wedge::WedgeVerdict::Wedged
-                    {
-                        tracing::error!(
-                            "{}",
-                            camera_box::capture_wedge::capture_wedge_message(
-                                seconds_since_last_progress,
-                                camera_box::capture_wedge::CAPTURE_WEDGE_THRESHOLD_S,
-                            )
-                        );
-                        // The capture loop is provably dead (its own blocking dequeue never
-                        // returned) — a graceful in-process shutdown of ITS state is not
-                        // reachable from here, so exit immediately. systemd's Restart=always
-                        // (camera-box.service, unchanged) brings the process back up against a
-                        // fresh device open.
-                        std::process::exit(camera_box::capture_wedge::CAPTURE_WEDGE_EXIT_CODE);
-                    }
-
-                    // #944 — emit-freeze check. Reached only when #945 said the capture thread is
-                    // NOT wedged (its dequeue is returning). `seconds_since_last_progress` above is
-                    // the capture-return staleness; combined with the emit heartbeat's staleness it
-                    // discriminates a frozen OUTPUT (dequeue returning, no good frame emitted — e.g.
-                    // a corrupted-buffer stream) from a thread wedge (#945's domain). Disarmed until
-                    // the first emit (heartbeat == 0).
-                    if let Some(trip) =
-                        emit_liveness_watchdog.check(now_ns, seconds_since_last_progress)
-                    {
-                        tracing::error!(
-                            "{}",
-                            camera_box::emit_freeze::emit_freeze_trip_message(
-                                trip,
-                                seconds_since_last_progress,
-                            )
-                        );
-                        // The capture thread is alive but the NDI output is frozen — a graceful
-                        // in-process teardown of the sender is not cleanly reachable from here
-                        // (it may be owned by the burn thread), so exit immediately. systemd's
-                        // Restart=always tears the sender down (source goes gone, not frozen)
-                        // and re-opens the device — the same recovery shape as #945.
-                        std::process::exit(camera_box::emit_freeze::EMIT_FREEZE_EXIT_CODE);
-                    }
-                }
-            })
-            .expect("failed to spawn #945 capture-wedge watchdog thread");
+                let Some(trip) = camera_box::capture_watchdog::watch(
+                    &running_watchdog,
+                    camera_box::capture_watchdog::POLL,
+                    || wedge_watchdog_epoch.elapsed().as_nanos() as u64,
+                    &heartbeat,
+                    &emit_liveness_watchdog,
+                ) else {
+                    return; // the run ended
+                };
+                tracing::error!("{}", trip.message());
+                // Wedged, the capture loop's own dequeue never returns; frozen, the sender may be
+                // owned by the burn thread: no graceful teardown is reachable from here. systemd's
+                // Restart=always tears the sender down (source goes gone, not frozen) and brings
+                // the process back up against a fresh device open.
+                std::process::exit(trip.exit_code());
+            })?;
+        started.threads.push(("capture-wedge-watchdog", watchdog));
     }
 
-    // Spawn capture loop in blocking task - minimal overhead for lowest latency
-    let running_capture = Arc::clone(&running);
+    // The capture loop on a thread of its own, a new one each run: it pins itself and goes FIFO.
+    let running_capture = Arc::clone(running);
+    let ndi_left = Arc::clone(&started.ndi_left);
     // #944 — the capture loop stamps this on every actual emit; `wedge_watchdog_epoch` (Copy)
     // moves into the closure so both the stamp here and the watchdog poll share one epoch.
     let emit_liveness_capture = Arc::clone(&emit_liveness);
     let preview_tap_capture = Arc::clone(&preview_tap);
-    let capture_handle = tokio::task::spawn_blocking(move || {
+    let capture_thread = std::thread::Builder::new().name("capture".into());
+    let capture_handle = capture_thread.spawn(move || {
         // Apply real-time optimizations BEFORE entering the capture loop
         apply_realtime_optimizations();
 
@@ -2369,9 +2460,12 @@ async fn run_capture_loop(
                 camera_box::ndi_send_thread::Joined::Panicked => {
                     tracing::error!("vstack#97 ndi-send thread panicked during shutdown")
                 }
-                camera_box::ndi_send_thread::Joined::StillRunning => tracing::warn!(
-                    "vstack#97 ndi-send thread still in an NDI send after 2 s at shutdown; left detached, the process exit ends it"
-                ),
+                camera_box::ndi_send_thread::Joined::StillRunning => {
+                    ndi_left.store(true, Ordering::Relaxed);
+                    tracing::warn!(
+                        "vstack#97 ndi-send thread still in an NDI send after 2 s at shutdown; left detached, the process exit ends it"
+                    )
+                }
             }
         }
 
@@ -2410,10 +2504,8 @@ async fn run_capture_loop(
         }
 
         // #663 — self-heal exit, AFTER all the shutdown cleanup above has run (burn ring drain,
-        // grab-recorder flush, burn-thread join, capture-stats sidecar write). `main()`'s own
-        // shutdown path only ever proceeds past `signal::ctrl_c().await` on an actual Ctrl+C —
-        // this capture loop exiting on its own (self-heal) would otherwise leave `main()` awaiting
-        // a signal that never comes, so the process must exit explicitly here to actually restart
+        // grab-recorder flush, burn-thread join, capture-stats sidecar write). The run ends
+        // with this thread, so the process must exit here, with the trigger's own code, to restart
         // via systemd's `Restart=always`.
         if let Some(code) = pending_self_heal_exit_code {
             tracing::warn!(
@@ -2422,26 +2514,17 @@ async fn run_capture_loop(
             );
             std::process::exit(code);
         }
-    });
+    })?;
 
-    // Wait for shutdown signal
     tracing::info!("Streaming started. Press Ctrl+C to stop.");
-    signal::ctrl_c().await?;
-    tracing::info!("Shutdown signal received");
-
-    // Signal all threads to stop
-    running.store(false, Ordering::Relaxed);
-
-    // Wait for capture loop (with timeout)
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), capture_handle).await;
-
-    // Wait for display thread if running
-    if let Some(handle) = display_handle {
-        let _ = handle.join();
+    while running.load(Ordering::Relaxed) && !capture_handle.is_finished() {
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
-
-    tracing::info!("vcapture stopped");
-
+    started.threads.push(("capture", capture_handle));
+    if running.load(Ordering::Relaxed) {
+        anyhow::bail!("the capture thread ended by itself (its panic is above)");
+    }
+    tracing::info!("the capture side stops");
     Ok(())
 }
 

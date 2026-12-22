@@ -307,12 +307,46 @@ impl FramebufferDisplay {
     }
 
     /// Clear the display to black
-    #[allow(dead_code)]
     pub fn clear(&mut self) -> Result<()> {
         let black = vec![0u8; (self.line_length * self.height) as usize];
         self.file.seek(SeekFrom::Start(0))?;
         self.file.write_all(&black)?;
         Ok(())
+    }
+}
+
+/// vstack#134: the HDMI screen while the camera is off: black, the text console hidden. The console
+/// is put in graphics mode as vdisplay does it, because nothing overdraws its cursor any more, and
+/// checked again (a login that ends on tty1 brings the text back).
+pub struct DarkScreen {
+    fb_device: String,
+    console: rig_core::console::Console,
+}
+
+impl DarkScreen {
+    pub fn new(fb_device: &str) -> Self {
+        Self {
+            fb_device: fb_device.to_string(),
+            console: rig_core::console::Console::default(),
+        }
+    }
+
+    /// Black the screen out when off begins (`first`), and whenever the console had come back.
+    pub fn keep(&mut self, first: bool) {
+        let hidden = rig_core::console::hide();
+        let came_back = matches!(hidden, Ok(rig_core::console::Outcome::Hidden { .. }));
+        match self.console.report(hidden).0 {
+            Some((true, line)) => tracing::warn!("{line}"),
+            Some((false, line)) => tracing::info!("{line}"),
+            None => {}
+        }
+        if !(first || came_back) {
+            return;
+        }
+        // no framebuffer: no screen to black out
+        if let Err(e) = FramebufferDisplay::open(&self.fb_device).and_then(|mut d| d.clear()) {
+            tracing::info!("the screen was not blacked out: {e:#} (vstack#134)");
+        }
     }
 }
 

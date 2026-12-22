@@ -640,6 +640,10 @@ pub mod cambox_video_stats;
 // vstack#126: the settings dcontroller sets over `/api/config` (the JPEG XS target), and the link
 // that follows them at run time.
 pub mod camera_config;
+/// vstack#134: the camera's own on/off, `PUT /api/state`.
+#[cfg(target_os = "linux")]
+pub mod capture_power;
+pub mod capture_watchdog;
 #[cfg(target_os = "linux")]
 pub mod config_api;
 #[cfg(target_os = "linux")]

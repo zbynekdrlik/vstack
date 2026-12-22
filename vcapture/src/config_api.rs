@@ -6,8 +6,9 @@
 
 use crate::cambox_video_http::{Request, Response};
 use crate::cambox_video_stats::CamboxVideoCounters;
+use crate::camera_config::JxsTarget;
 use crate::camera_config::{schema, CameraConfig};
-use crate::jxs_switch::JxsSwitch;
+use crate::jxs_switch::{JxsFeed, JxsSwitch};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -113,7 +114,8 @@ pub fn lost_at_reboot(file: &Path) -> Option<String> {
 pub struct ConfigApi {
     running: Mutex<Running>,
     file: PathBuf,
-    switch: JxsSwitch,
+    /// The running link's switch, `None` while the camera is off (vstack#134).
+    switch: Mutex<Option<JxsSwitch>>,
     counters: Arc<CamboxVideoCounters>,
 }
 
@@ -121,13 +123,13 @@ impl ConfigApi {
     pub fn new(
         running: Running,
         file: PathBuf,
-        switch: JxsSwitch,
+        switch: Option<JxsSwitch>,
         counters: Arc<CamboxVideoCounters>,
     ) -> Self {
         Self {
             running: Mutex::new(running),
             file,
-            switch,
+            switch: Mutex::new(switch),
             counters,
         }
     }
@@ -138,6 +140,33 @@ impl ConfigApi {
 
     pub fn running(&self) -> Running {
         self.lock().clone()
+    }
+
+    fn switch(&self) -> MutexGuard<'_, Option<JxsSwitch>> {
+        self.switch.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The capture side starts: `start` the link of the config the API holds and follow its
+    /// changes from now on. A config set while the link started (a name lookup) is applied too.
+    pub fn attach(
+        &self,
+        start: impl FnOnce(&JxsTarget) -> std::io::Result<(JxsSwitch, JxsFeed)>,
+    ) -> std::io::Result<JxsFeed> {
+        let first = self.running().config.jxs;
+        let (switch, feed) = start(&first)?;
+        let running = self.lock();
+        if !running.config.jxs.same_link(&first) {
+            switch.change(&running.config.jxs, || {
+                self.counters.note_jxs_link_changed()
+            });
+        }
+        *self.switch() = Some(switch);
+        Ok(feed)
+    }
+
+    /// The capture side ended: a config is only saved until the next [`Self::attach`].
+    pub fn detach(&self) {
+        *self.switch() = None;
     }
 
     /// The answer to a request this API serves, `None` = not its path or method.
@@ -180,22 +209,22 @@ impl ConfigApi {
             );
         }
         let relink = !running.config.jxs.same_link(&new.jxs);
+        let switch = self.switch();
         // the contract's §5: every change with its caller, before and after
         tracing::info!(
             "api: config set by {}, saved to {}, {}: before {:?} after {:?}",
             req.who,
             self.file.display(),
-            if relink {
-                "the JPEG XS link restarts"
-            } else {
-                "the JPEG XS link runs on"
+            match (switch.is_some(), relink) {
+                (false, _) => "applied when the camera is switched on",
+                (true, true) => "the JPEG XS link restarts",
+                (true, false) => "the JPEG XS link runs on",
             },
             running.config.jxs,
             new.jxs
         );
-        if relink {
-            self.switch
-                .change(&new.jxs, || self.counters.note_jxs_link_changed());
+        if let Some(switch) = switch.as_ref().filter(|_| relink) {
+            switch.change(&new.jxs, || self.counters.note_jxs_link_changed());
         }
         *running = Running {
             config: new,

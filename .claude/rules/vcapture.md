@@ -60,8 +60,7 @@ paths:
   rate below `RATE_OK` (95 %: a source clock 119 ppm slow is fine) or no negotiated rate, a JPEG XS
   link not up after the grace, its newest window stale (> 15 s, windows every 5 s) or with 0 frames,
   an unreadable `/etc/mediabox/machine.json`. Inside the grace a slow rate or a window that sent
-  nothing to NDI only warns (the first window's clock starts before the device streams). `switchable: false` (camera-box's systemd unit owns
-  on/off). The machine file is read per request; its parsing is the shared `rig-service` crate
+  nothing to NDI only warns (the first window's clock starts before the device streams). `switchable: true` since vstack#134. The machine file is read per request; its parsing is the shared `rig-service` crate
   (vdisplay re-exports it as `vdisplay_config::rig`). Loss rates stay in `/video.json`.
 - **The JPEG XS link in the status (vstack#98, contract v2 §1.6):** `/api/status` carries `links`,
   one `{id: "jxs", to: <target host>, kind: "jpeg-xs", direction: "up", health, problems, detail}`
@@ -72,6 +71,10 @@ paths:
   receiver cap. A step down that loses nothing is
   `ok`, its reason in the detail (vstack#112, owner 18.12.2026). These warnings stay on the link, never on the
   node's health: a camera capped at 4 bpp is still a healthy camera. The status `app` is `vcapture`.
+- **On/off, `PUT /api/state` (vstack#134):** `main.rs` starts devices, senders and threads only in
+  `run_capture_loop`, once per on; each new thread there goes into `Started`, or an off leaks it.
+  A part that does not end within 15 s exits 83, and systemd restarts into the saved state. After
+  the first off tty1 stays in graphics mode (`rig_core::console`; text back: `vdisplay.md`).
 - **`/api/config` on `:8896` (vstack#126):** where the JPEG XS picture goes, its resend reserve and
   its bpp ceiling (`camera_config`, `config_api`, `jxs_switch`). A saved
   `/var/lib/private/vcapture/config.json` wins over the drop-in's target, target name, resend hold and bpp

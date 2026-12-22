@@ -140,6 +140,12 @@ impl PreviewSwitch {
         self.source.store(next.as_u8(), Ordering::Relaxed);
         next
     }
+
+    /// Back to the strih feed, as after a start (vstack#134: the camera was switched off).
+    pub fn reset(&self) {
+        self.source
+            .store(PreviewSource::Strih.as_u8(), Ordering::Relaxed);
+    }
 }
 
 /// One packed frame (no row padding) as the capture delivered it.
@@ -282,6 +288,15 @@ mod tests {
     use super::*;
 
     const YUYV: u32 = u32::from_le_bytes(*b"YUYV");
+
+    /// vstack#134: a camera switched on again shows the strih picture, as after a start.
+    #[test]
+    fn a_reset_goes_back_to_the_strih_picture() {
+        let switch = PreviewSwitch::new();
+        assert_ne!(switch.toggle(), PreviewSource::Strih);
+        switch.reset();
+        assert_eq!(switch.source(), PreviewSource::Strih);
+    }
 
     /// Owner 13.11.2026: switch the preview by a command, not the button. One request = one flip, taken
     /// once; a real SIGUSR1 after the install is a request (the handler only stores the flag).

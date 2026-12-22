@@ -152,6 +152,12 @@ impl DisplayStatus {
         self.lock().last_error = Some((error.to_string(), now));
     }
 
+    /// vstack#134: the display thread ended with the camera's off: nothing it said holds any more.
+    /// The run's totals stay.
+    pub fn note_stopped(&self) {
+        *self.lock() = Inner::default();
+    }
+
     pub fn snapshot(&self, now: Instant) -> DisplaySnapshot {
         let i = self.lock();
         DisplaySnapshot {
