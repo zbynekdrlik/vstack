@@ -314,7 +314,7 @@ fn a_reader_learns_at_once_that_the_writer_is_gone() {
     let t = std::thread::spawn(move || drop(w));
     let from = Instant::now();
     // the wake-up can come before the end or with it
-    let end = (0..2).find_map(|_| r.wait(Duration::from_secs(60)).err());
+    let end = (0..2).find_map(|_| r.wait(2 * SOON).err());
     assert!(matches!(end, Some(ShareError::Closed)), "{end:?}");
     assert!(from.elapsed() < SOON, "by its end, not by the timeout");
     t.join().expect("the writer's end");
