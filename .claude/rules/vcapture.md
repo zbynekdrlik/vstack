@@ -72,6 +72,16 @@ paths:
   receiver cap. A step down that loses nothing is
   `ok`, its reason in the detail (vstack#112, owner 18.12.2026). These warnings stay on the link, never on the
   node's health: a camera capped at 4 bpp is still a healthy camera. The status `app` is `vcapture`.
+- **`/api/config` on `:8896` (vstack#126):** where the JPEG XS picture goes, its resend reserve and
+  its bpp ceiling (`camera_config`, `config_api`, `jxs_switch`). A saved
+  `/var/lib/private/vcapture/config.json` wins over the drop-in's target, target name, resend hold and bpp
+  ceiling for good, so changing those in the drop-in does nothing on a box that has one: read the
+  status' `config_source` first. The rest (`_BPP` = a fixed quality, `_BPP_MIN`, `_PACE_MBPS`,
+  `_DATAGRAM`, `_RESEND_CAP`, `_CORES`, `_FIFO_PRIO`) still comes from the drop-in. That
+  directory is on the cameras' one partition that outlives a reboot, and the unit is
+  `ProtectSystem=strict`: without camera-box's `ReadWritePaths` a PUT answers 500, and without its
+  `After=cambox-state.service` a boot may miss the file (camera-box#1643). `resend_hold_ms`
+  must equal the receiver's own reserve, so it changes with the strih.
 - **`capture_lost` is not a picture loss (vstack#93, camera-box#1387):** it is the emit grid's
   repeats (`sent - captured` per window), so a source whose clock is slower than the grid raises it
   evenly with nothing lost. cam7's 28 an hour were first read as such a clock (119 ppm slow); its
@@ -205,16 +215,23 @@ paths:
     - the tile row with each tile row (at most every 25 ms, so a 60 fps interkom gives 30);
     - the whole screen once a second.
     - fbcon is bound on the cameras (a login on tty1, its cursor blinking), and this overwrites it as the other pictures do. Never write a black area only once.
-  - Its drawing reaches the card. On cam5 (2 cores, 21.12.2026) layout 3 took vcapture from 151 % to 187 % of a core. In that hour the card re-timed 58 times instead of 1, and the grid crossed 8 times instead of 3. No captured picture was lost.
-    - The cost was `draw_scaled` converting pixel by pixel: 6.1 ms a frame on dev1. Converted row by row with chroma tables (1.9.23) it takes about 2.75 ms (`time_draw`).
+  - Its drawing reaches the card. On cam5 (4 cores, vcapture's drawing on CPUs 0-1, 21.12.2026) layout 3 took vcapture from 151 % to 187 % of a core. In that hour the card re-timed 58 times instead of 1, and the grid crossed 8 times instead of 3. No captured picture was lost.
+    - The CPU cost was `draw_scaled` converting pixel by pixel: 6.1 ms a frame on dev1. Converted row by row with chroma tables (1.9.23) it takes about 2.75 ms (`time_draw`).
     - Before and after you change what layout 3 draws, time it on dev1: `cargo run --release -p preview-layout --example time_draw`.
     - Then compare an hour on a camera off the program: `#1482 capture phase step` lines per 10 min, `crossings=`, and the CPU from systemd's `Consumed` line (or `/proc/<pid>/stat` utime+stime). Compare the same hour on another camera whose preview shows strih interkom, not layout 3. Read the journal with the `chrt -i 0 nice -n 19 ionice -c3 journalctl --since <full date>` form above.
+    - The CPU load itself is not what re-times the card: the local camera picture costs as much (175 %) and re-times 8 times an hour. More memory traffic is not either (an artificial load above layout 3's: 1 step in 25 min). See the next point.
   - The pure part is the `preview-layout` crate (`av/preview`), tested pixel by pixel. It is a crate of its own because inside vcapture each mutant would rebuild the capture program (~40 s, and 310 mutants overran the shards). The loops in `ndi_display.rs` are excluded from mutation like vdisplay's device code.
   - video.json `display.mode` (`interkom` / `camera` / `camera_info`) reads the switch itself, so a press shows at once.
   - Checking it on a camera, without the button:
     - `systemctl kill -s SIGUSR1 --kill-whom=main vcapture.service` is one double press (owner 13.11.2026). Two of them show layout 3, a third returns to strih.
     - Then read `/dev/fb0` (1920x1080, 32 bpp, stride 7680) region by region with python on the box, sampling every 6th pixel: camera, panels, the four tiles.
     - Back on strih, read the interkom picture's quadrants the same way. Each tile must match its quadrant's mean and non-black share. A black tile whose quadrant is black too is the strih's picture, not a fault (cam5, 21.12.2026, vstack#119).
+- **The card re-times when the kernel's USB copy workers wait for a CPU (vstack#95, vstack#119, 22.12.2026):**
+  - `uvcvideo` copies the card's data in unbound kernel workers (`kworker/u*`, nice -20), and a USB request goes back to the card only after its copy. All vcapture's normal threads, dsync (FIFO 50) and the test painter (FIFO 40) run on CPUs 0-1, where these workers may run too.
+  - A hold of 1.4-1.7 ms was followed 0.5 s later by a `#1482 capture phase step` line (cam5, 22.12.2026).
+  - With the workers on CPU 2 only (`/sys/devices/virtual/workqueue/cpumask` 7 -> 4), layout 3 went from 35 steps an hour to 12. The setting is the box's: camera-box#1639.
+  - To see it: bpftrace, `kprobe:uvc_video_complete` against `kprobe:usb_submit_urb` keyed by `arg0`, print turnarounds over 700 us. On the strih picture there were 2 in 7 min, with layout 3 82 in 2 min. Not on a camera on the program (see above).
+  - A comparison camera needs a monitor too: cam3 has none (`waiting_for_framebuffer`), so it draws nothing.
 - **video.json `display` (vstack#106) is the cameraman HDMI preview, for dcontroller#294:**
   - `display_status::DisplayStatus` is written by the display thread.
   - On and showing = `connected && drawing`. `drawing` means a framebuffer write succeeded

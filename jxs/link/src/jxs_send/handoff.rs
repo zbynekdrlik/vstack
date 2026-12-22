@@ -227,6 +227,17 @@ impl JxsHandoff {
         )
     }
 
+    /// Give every free picture the size of the frames to come (vstack#126): ~7 MB each, locked in
+    /// memory as they are allocated, which the capture thread must not wait for in a running show.
+    fn size_pictures(&self, width: u32, height: u32) {
+        for _ in 0..self.stats.pool.0 {
+            if self.free_rx.try_recv().is_ok() {
+                let pic = new_picture(width, height, ChromaFormat::Yuv422);
+                let _ = self.free_tx.try_send(pic);
+            }
+        }
+    }
+
     /// Start `jxs-feed` on `ready_rx` and `jxs-send`; `false` (logged) when a thread could
     /// not be spawned.
     pub(super) fn start_threads(
@@ -332,6 +343,9 @@ pub(super) fn spawn(
     opts: SenderOptions,
 ) -> Option<JxsHandoff> {
     let (mut h, ready_rx) = JxsHandoff::unstarted_with(opts.frames_in_flight);
+    if let Some((width, height)) = opts.picture {
+        h.size_pictures(width, height);
+    }
     // a failed start drops `h`: the closed ready queue ends a feeder already started
     h.start_threads(ready_rx, socket, camera_id, cores, opts)
         .then_some(h)

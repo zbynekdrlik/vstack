@@ -17,7 +17,7 @@ pub mod jxs_congestion;
 mod jxs_congestion_bench;
 // The pure helpers of the jxs-encode-bench bin (synthetic content, percentiles).
 pub mod jxs_bench;
-// The cambox JPEG XS sender (off unless CAMERA_BOX_JXS_TARGET is set) and the receive side the
+// The cambox JPEG XS sender (off without a target) and the receive side the
 // jxs-recv-probe bin and the loopback tests use. The codec itself needs the `jxs` feature.
 #[cfg(target_os = "linux")]
 pub mod jxs_recv;

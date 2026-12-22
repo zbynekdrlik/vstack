@@ -637,9 +637,16 @@ pub mod log_filter;
 pub mod cambox_status;
 pub mod cambox_video_http;
 pub mod cambox_video_stats;
+// vstack#126: the settings dcontroller sets over `/api/config` (the JPEG XS target), and the link
+// that follows them at run time.
+pub mod camera_config;
+#[cfg(target_os = "linux")]
+pub mod config_api;
+#[cfg(target_os = "linux")]
+pub mod jxs_switch;
 // Issue 1387: the JPEG XS link, in vstack since issue 1487 (`camera-box-jxs`): the pure wire
-// format, bpp and congestion control on every platform; the cambox sender (off unless
-// CAMERA_BOX_JXS_TARGET is set) and the receive side on Linux. The codec needs the `jxs` feature.
+// format, bpp and congestion control on every platform; the cambox sender (off without
+// a target) and the receive side on Linux. The codec needs the `jxs` feature.
 pub use camera_box_jxs::{jxs_auto_bpp, jxs_bench, jxs_congestion, jxs_link};
 #[cfg(target_os = "linux")]
 pub use camera_box_jxs::{jxs_recv, jxs_send};

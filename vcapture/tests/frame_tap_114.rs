@@ -261,7 +261,7 @@ fn the_journal_line_is_there_only_for_a_reader() {
 }
 
 fn served(c: &CamboxVideoCounters) -> Value {
-    let meta = NodeMeta::from_env("cam5", "usb", false);
+    let meta = NodeMeta::of_this_box("cam5", "usb");
     render_json(&meta, &c.snapshot(), now_unix_ms())["frame_tap"].clone()
 }
 

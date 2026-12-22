@@ -55,6 +55,26 @@ impl BppMode {
             Self::Auto { min, .. } => min,
         }
     }
+
+    /// The highest bpp the sender may run.
+    pub fn max(&self) -> u32 {
+        match *self {
+            Self::Fixed(b) => b,
+            Self::Auto { max, .. } => max,
+        }
+    }
+
+    /// The same way of picking with `cap` as its ceiling (vstack#126): the automatic one climbs to
+    /// `cap` (its floor comes down with it), a fixed one runs at it.
+    pub fn with_max(self, cap: u32) -> Self {
+        match self {
+            Self::Fixed(_) => Self::Fixed(cap),
+            Self::Auto { min, .. } => Self::Auto {
+                min: min.min(cap),
+                max: cap,
+            },
+        }
+    }
 }
 
 /// The bpp mode from [`BPP_ENV`] / [`BPP_MIN_ENV`] / [`BPP_MAX_ENV`], plus a warning per value it
@@ -231,7 +251,7 @@ pub fn parse_resend(hold: Option<&str>, cap: Option<&str>) -> (u32, u32, Vec<Str
 /// The "link ON" line's resend words.
 pub fn resend_text(o: &SenderOptions) -> String {
     if o.resend_frames == 0 {
-        format!("resends off (no {RESEND_HOLD_ENV})")
+        "resends off (the receiver holds no reserve)".to_string()
     } else {
         let cap = if o.resend_cap == 0 {
             MAX_RESEND_PER_FRAME
@@ -273,6 +293,9 @@ pub struct SenderOptions {
     /// sends 8972 only while a probe of the path passes (`jxs_link::jumbo`). The receiver needs
     /// no setting.
     pub datagram: crate::jxs_link::DatagramSize,
+    /// vstack#126: the size of the frames to come, so the link's pictures are allocated where it is
+    /// started, not by its first offers on the capture thread (`None` = by those).
+    pub(crate) picture: Option<(u32, u32)>,
     /// vstack#117: the pictures the link holds (`FRAMES_IN_FLIGHT` unless a receiver's reserve
     /// allows more, [`Self::with_resend`]).
     pub(crate) frames_in_flight: usize,
@@ -294,6 +317,7 @@ impl SenderOptions {
             send_slice_us: 0,
             send_nice: 0,
             datagram: crate::jxs_link::DatagramSize::DEFAULT,
+            picture: None,
             frames_in_flight: super::FRAMES_IN_FLIGHT,
             #[cfg(test)]
             session_stall: std::time::Duration::ZERO,
@@ -303,6 +327,14 @@ impl SenderOptions {
     /// vstack#117: the pictures the link holds (set only through [`Self::with_resend`]).
     pub fn frames_in_flight(&self) -> usize {
         self.frames_in_flight
+    }
+
+    /// vstack#126: the frames to come are `width` x `height`.
+    pub fn with_picture(self, width: u32, height: u32) -> Self {
+        Self {
+            picture: Some((width, height)),
+            ..self
+        }
     }
 
     /// vstack#58: the permission to try jumbo (see the field).
@@ -359,7 +391,7 @@ impl SenderOptions {
 /// The "link ON" line's bpp words.
 pub fn bpp_mode_text(m: BppMode) -> String {
     match m {
-        BppMode::Fixed(b) => format!("{b} bpp (fixed by {BPP_ENV}, auto off)"),
+        BppMode::Fixed(b) => format!("{b} bpp (fixed, auto off)"),
         BppMode::Auto { min, max } => format!(
             "auto bpp {min}..={max} (starts at {min}, climbs only on the receiver's reports)"
         ),
@@ -369,6 +401,19 @@ pub fn bpp_mode_text(m: BppMode) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// vstack#126: the camera's config sets the ceiling, never a way of picking the box does not
+    /// have.
+    #[test]
+    fn a_ceiling_is_a_fixed_bpps_value_and_moves_the_automatic_ones_top() {
+        let auto = BppMode::Auto { min: 4, max: 8 };
+        assert_eq!((auto.max(), BppMode::Fixed(6).max()), (8, 6));
+        assert_eq!(auto.with_max(10), BppMode::Auto { min: 4, max: 10 });
+        assert_eq!(auto.with_max(4), BppMode::Auto { min: 4, max: 4 });
+        assert_eq!(auto.with_max(3), BppMode::Auto { min: 3, max: 3 });
+        assert_eq!(BppMode::Fixed(6).with_max(5), BppMode::Fixed(5));
+        assert_eq!(BppMode::Fixed(6).with_max(8), BppMode::Fixed(8));
+    }
 
     #[test]
     fn the_datagram_permission_is_kept_beside_the_other_options() {
@@ -501,7 +546,7 @@ mod tests {
         let o = SenderOptions::new(BppMode::Fixed(4), None);
         assert_eq!(
             resend_text(&o),
-            "resends off (no CAMERA_BOX_JXS_RESEND_HOLD_MS)"
+            "resends off (the receiver holds no reserve)"
         );
         assert_eq!(
             resend_text(&o.with_resend(70, 0)),

@@ -147,8 +147,10 @@ fn judge_window(meta: &NodeMeta, s: &CounterSnapshot, found: &mut Vec<(Health, S
 /// The JPEG XS link to `target`: up within the grace, and its newest window fresh and not empty.
 fn judge_jxs(target: &str, s: &CounterSnapshot, found: &mut Vec<(Health, String)>) {
     let now = s.now_mono_ms;
+    // the link's own age: a target changed at run time has the grace anew (vstack#126)
+    let age = now.saturating_sub(s.jxs_since_mono_ms);
     if s.jxs_connected_at_ms.is_none() {
-        if now > STATUS_GRACE_MS {
+        if age > STATUS_GRACE_MS {
             found.push((
                 Health::Warn,
                 format!("the JPEG XS link to {target} is not up"),
@@ -168,7 +170,7 @@ fn judge_jxs(target: &str, s: &CounterSnapshot, found: &mut Vec<(Health, String)
             Health::Warn,
             format!("the JPEG XS link to {target} sent no frame in its newest window"),
         )),
-        (None, _) if now > STATUS_GRACE_MS => found.push((
+        (None, _) if age > STATUS_GRACE_MS => found.push((
             Health::Warn,
             format!("the JPEG XS link to {target} is up but reports no window"),
         )),
@@ -177,7 +179,7 @@ fn judge_jxs(target: &str, s: &CounterSnapshot, found: &mut Vec<(Health, String)
 }
 
 /// vstack#98 (contract v2 §1.6): the JPEG XS link this node sends, as one `links` entry, `None`
-/// without a link. `to` is the receiving machine's rig name (`CAMERA_BOX_JXS_TARGET_NAME`).
+/// without a link. `to` is the receiving machine's rig name (the config's `jxs.name`).
 /// `detail` reads `<bpp> bpp (cap <n>|auto|auto, <step-down reason>|fixed) · <fps> fps · lost
 /// <n>/<w> s` from the newest send window. Bad when it carries no picture (not up after the
 /// grace, stopped, a window of no frame): then the detail names only the last bpp and no quality
@@ -220,7 +222,7 @@ pub fn jxs_link(meta: &NodeMeta, s: &CounterSnapshot) -> Option<Value> {
                 let mut warns = link_warnings(&q);
                 if meta.jxs_target_name.is_none() {
                     warns.push(
-                        "the receiving machine's name is not set (CAMERA_BOX_JXS_TARGET_NAME)"
+                        "the receiving machine's name is not set (jxs.name in /api/config)"
                             .to_string(),
                     );
                 }
@@ -342,20 +344,41 @@ pub fn render_status(
     })
 }
 
+/// vstack#126: where the settings the node runs on came from (`config_source`: `saved` over the
+/// API, or the box's own `drop-in`) and why a saved file or the drop-in's target was refused
+/// or will not outlive a reboot (`config_error`, a warning).
+fn add_config(doc: &mut Value, source: &str, error: Option<&str>) {
+    doc["config_source"] = json!(source);
+    doc["config_error"] = json!(error);
+    let Some(e) = error else { return };
+    if doc["health"] == Health::Ok.name() {
+        doc["health"] = json!(Health::Warn.name());
+    }
+    if let Some(problems) = doc["problems"].as_array_mut() {
+        problems.push(json!(format!("the camera's settings: {e}")));
+    }
+}
+
 /// The body of each path the `:8896` server answers: `/video.json` and [`PATH`], both from the
 /// same snapshot; `None` = 404. The machine file is read per status request (mediabox may write
-/// it after the start).
+/// it after the start). `config` = where the node's settings came from and what is wrong with them
+/// ([`add_config`]).
 pub fn render_route(
     path: &str,
     meta: &NodeMeta,
     s: &CounterSnapshot,
     now_unix_ms: u64,
     machine_file: &std::path::Path,
+    config: Option<(&str, Option<&str>)>,
 ) -> Option<String> {
     if path == crate::cambox_video_stats::PATH {
         Some(crate::cambox_video_stats::render_json(meta, s, now_unix_ms).to_string())
     } else if path == PATH {
-        Some(render_status(meta, s, read_machine(machine_file)).to_string())
+        let mut doc = render_status(meta, s, read_machine(machine_file));
+        if let Some((source, error)) = config {
+            add_config(&mut doc, source, error);
+        }
+        Some(doc.to_string())
     } else {
         None
     }

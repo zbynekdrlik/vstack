@@ -529,11 +529,50 @@ async fn run_capture_loop(
         ),
     );
 
-    // Issue 1387 -- the JPEG XS link beside NDI. OFF unless CAMERA_BOX_JXS_TARGET=host:port is
-    // set: then the `jxs-feed` + `jxs-send` threads on the off-capture cores encode the SAME
-    // emitted frame + genlock timecode (two frames in flight) and send it slice by slice to that
-    // one receiver. Unset = `None`, nothing created.
-    let jxs_sender = camera_box::jxs_send::JxsSender::start_from_env(&resolved_hostname);
+    // Issue 1387 -- the JPEG XS link beside NDI. OFF without a target: the config dcontroller saved
+    // over `/api/config` (vstack#126), else CAMERA_BOX_JXS_TARGET=host:port. With one the
+    // `jxs-feed` + `jxs-send` threads on the off-capture cores encode the SAME emitted frame +
+    // genlock timecode (two frames in flight) and send it slice by slice to that one receiver.
+    let jxs_env = camera_box::jxs_send::JxsSender::env_settings();
+    let config_file: std::path::PathBuf = std::env::var_os(camera_box::config_api::FILE_ENV)
+        .unwrap_or_else(|| camera_box::config_api::DEFAULT_FILE.into())
+        .into();
+    let camera_config = camera_box::config_api::Running::load(
+        &config_file,
+        camera_box::camera_config::CameraConfig::from_box(
+            jxs_env.target.clone(),
+            std::env::var("CAMERA_BOX_JXS_TARGET_NAME").ok().as_deref(),
+            jxs_env.resend_hold_ms,
+            jxs_env
+                .options
+                .as_ref()
+                .map_or(camera_box::jxs_send::DEFAULT_AUTO_MAX_BPP, |o| o.bpp.max()),
+            camera_box::jxs_link::camera_id_from_hostname(&resolved_hostname),
+        ),
+    );
+    if let Some(e) = &camera_config.error {
+        tracing::warn!("the camera's settings: {e} (vstack#126)");
+    }
+    tracing::info!(
+        "camera config ({}): {:?} (vstack#126)",
+        camera_config.source(),
+        camera_config.config.jxs
+    );
+    let jxs_hostname = resolved_hostname.clone();
+    let (jxs_switch, jxs_feed) = camera_box::jxs_switch::start(
+        &camera_config.config.jxs,
+        Box::new(move |to| {
+            camera_box::jxs_send::JxsSender::start_camera_link(
+                to.target().as_deref(),
+                &jxs_hostname,
+                &jxs_env,
+                to.bpp_max,
+                to.resend_hold_ms,
+                (width, height),
+            )
+        }),
+    )?;
+    let jxs_sender = Some(jxs_feed);
 
     // Issue 1540 slice 2 -- the cumulative video counters for dcontroller, served read-only on
     // `:8896/video.json` by their own SCHED_OTHER thread. The capture loop folds each finished
@@ -547,12 +586,14 @@ async fn run_capture_loop(
     // its Teradek receiver and nothing outside the box could tell): the EVENT check grades it.
     video_counters.note_capture_format(width, height, frame_rate.numerator, frame_rate.denominator);
     camera_box::cambox_video_http::start_from_env(
-        camera_box::cambox_video_stats::NodeMeta::from_env(
-            &resolved_hostname,
-            ndi_name,
-            jxs_sender.is_some(),
-        ),
+        camera_box::cambox_video_stats::NodeMeta::of_this_box(&resolved_hostname, ndi_name),
         Arc::clone(&video_counters),
+        camera_box::config_api::ConfigApi::new(
+            camera_config,
+            config_file,
+            jxs_switch,
+            Arc::clone(&video_counters),
+        ),
     );
 
     // #174 cam1-capture render-time QR burn — TEST MODE ONLY. Gated behind
@@ -939,7 +980,7 @@ async fn run_capture_loop(
             let burn_jxs_link = jxs_sender.take();
             if burn_jxs_link.is_some() {
                 tracing::info!(
-                    "jxs send: burn mode -- the JPEG XS link is offered the BURNED frame on the cam1-burn thread, after the QR and before the NDI send; the starvation repeats stay NDI-only (issue 1387)"
+                    "jxs send: burn mode -- the JPEG XS link, when it is on, is offered the BURNED frame on the cam1-burn thread, after the QR and before the NDI send; the starvation repeats stay NDI-only (issue 1387)"
                 );
             }
             // #279 FIX 4 — whether genlock paces the pipeline. ON: the capture thread already
@@ -2290,8 +2331,8 @@ async fn run_capture_loop(
                         &mut last_jxs_poll,
                         std::time::Instant::now(),
                     ) {
-                        if let Some(h) = jxs_sender.as_ref().and_then(|l| l.handoff()) {
-                            video_counters.note_jxs_poll(h.take_window());
+                        if let Some(link) = jxs_sender.as_ref() {
+                            link.poll(|window| video_counters.note_jxs_poll(window));
                         }
                     }
                 }

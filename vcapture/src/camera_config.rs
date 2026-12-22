@@ -1,0 +1,227 @@
+//! vstack#126 -- the settings of this camera that dcontroller sets over the rig-service contract
+//! (`GET`/`PUT /api/config`, `GET /api/schema`, docs/rig-service-contract.md §1): where the JPEG XS
+//! picture goes, its resends and its bits per pixel. Pure: the file and the running link are
+//! [`crate::config_api`]'s.
+
+use camera_box_jxs::jxs_link::assembler::MAX_HOLD_MS;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+/// The only config format so far.
+pub const CONFIG_VERSION: u32 = 1;
+/// The highest bits per pixel the JPEG XS link carries (`jxs_send::MAX_BPP`, Linux only there).
+pub const BPP_MAX: u32 = 12;
+#[cfg(target_os = "linux")]
+const _: () = assert!(BPP_MAX == crate::jxs_send::MAX_BPP);
+/// The longest host name DNS carries.
+pub const HOST_MAX: usize = 253;
+/// The longest rig name of a machine.
+pub const NAME_MAX: usize = 63;
+
+/// The whole config. Every key is required and an unknown one refused: a PUT replaces it all, so a
+/// forgotten key must never pass for a wanted default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraConfig {
+    pub version: u32,
+    pub jxs: JxsTarget,
+}
+
+/// The JPEG XS link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JxsTarget {
+    /// The receiver's host name or IPv4 address, empty = the link is off.
+    pub host: String,
+    pub port: u16,
+    /// The receiving machine's rig name (the status link's `to`), empty = not known.
+    pub name: String,
+    /// The reserve the receiver holds, so what it misses can be sent again; 0 = no resends.
+    pub resend_hold_ms: u32,
+    /// The most bits per pixel the sender may use (with a fixed quality: that quality).
+    pub bpp_max: u32,
+}
+
+impl JxsTarget {
+    /// `host:port`, `None` = the link is off.
+    pub fn target(&self) -> Option<String> {
+        (!self.host.is_empty()).then(|| format!("{}:{}", self.host, self.port))
+    }
+
+    /// The receiving machine's rig name, when it is known.
+    pub fn machine(&self) -> Option<String> {
+        (!self.name.is_empty()).then(|| self.name.clone())
+    }
+
+    /// Whether both run the same link: the machine's name is only shown, never sent.
+    pub fn same_link(&self, other: &Self) -> bool {
+        (self.target(), self.resend_hold_ms, self.bpp_max)
+            == (other.target(), other.resend_hold_ms, other.bpp_max)
+    }
+}
+
+/// A name of letters, digits, `-`, `_` and `.` (what a host or a rig name is made of).
+fn is_name(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+impl CameraConfig {
+    /// A PUT's body or the saved file; the error names the field.
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let c: Self = serde_json::from_str(text).map_err(|e| format!("config: {e}"))?;
+        c.validate()?;
+        Ok(c)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let j = &self.jxs;
+        if self.version != CONFIG_VERSION {
+            return Err(format!(
+                "version {}: this build reads version {CONFIG_VERSION}",
+                self.version
+            ));
+        }
+        if j.host.len() > HOST_MAX || !is_name(&j.host) {
+            return Err(format!(
+                "jxs.host {:?}: a host name or an IPv4 address, empty = the link is off",
+                j.host
+            ));
+        }
+        if j.port == 0 {
+            return Err("jxs.port 0: 1..=65535".to_string());
+        }
+        if j.name.len() > NAME_MAX || !is_name(&j.name) {
+            return Err(format!(
+                "jxs.name {:?}: the receiving machine's rig name, at most {NAME_MAX} characters",
+                j.name
+            ));
+        }
+        if j.resend_hold_ms > MAX_HOLD_MS {
+            return Err(format!(
+                "jxs.resend_hold_ms {}: 0..={MAX_HOLD_MS}",
+                j.resend_hold_ms
+            ));
+        }
+        if !(1..=BPP_MAX).contains(&j.bpp_max) {
+            return Err(format!("jxs.bpp_max {}: 1..={BPP_MAX}", j.bpp_max));
+        }
+        Ok(())
+    }
+
+    /// The JSON the file holds and the API answers.
+    pub fn to_json(&self) -> String {
+        let mut s = serde_json::to_string_pretty(self).expect("a config always serializes");
+        s.push('\n');
+        s
+    }
+
+    pub fn etag(&self) -> String {
+        rig_service::etag(&self.to_json())
+    }
+
+    /// The config a box starts with: its environment (`target` = `CAMERA_BOX_JXS_TARGET`, already
+    /// parsed). A box without a target, or with one this config cannot hold, starts with the link
+    /// off, the reason beside it; `camera` is its number (a camera's link goes to port 7000 + it).
+    pub fn from_box(
+        target: Result<Option<String>, String>,
+        name: Option<&str>,
+        resend_hold_ms: u32,
+        bpp_max: u32,
+        camera: u8,
+    ) -> (Self, Option<String>) {
+        let off = Self {
+            version: CONFIG_VERSION,
+            jxs: JxsTarget {
+                host: String::new(),
+                port: 7000 + u16::from(camera),
+                name: String::new(),
+                resend_hold_ms,
+                bpp_max,
+            },
+        };
+        let target = match target {
+            Ok(None) => return (off, None),
+            Ok(Some(t)) => t,
+            Err(e) => return (off, Some(e)),
+        };
+        let mut on = off.clone();
+        let (host, port) = target.rsplit_once(':').unwrap_or((&target, ""));
+        on.jxs.host = host.to_string();
+        on.jxs.port = port.parse().unwrap_or(0);
+        if let Err(e) = on.validate() {
+            return (off, Some(e));
+        }
+        // the name is only shown: a wrong one never costs the picture
+        let mut named = on.clone();
+        named.jxs.name = name.unwrap_or("").trim().to_string();
+        match named.validate() {
+            Ok(()) => (named, None),
+            Err(e) => (on, Some(e)),
+        }
+    }
+}
+
+/// The config's JSON Schema (draft 2020-12), dcontroller's form; the bounds are `validate`'s.
+pub fn schema() -> Value {
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Camera config",
+        "description": "What this camera sends over JPEG XS and where (vstack#126).",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["version", "jxs"],
+        "properties": {
+            "version": {
+                "title": "Config format",
+                "type": "integer",
+                "const": CONFIG_VERSION
+            },
+            "jxs": {
+                "title": "JPEG XS link",
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["host", "port", "name", "resend_hold_ms", "bpp_max"],
+                "properties": {
+                    "host": {
+                        "title": "Receiver",
+                        "description": "The receiver's host name or IPv4 address; empty = the link is off. A change restarts only this link, never NDI.",
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9._-]*$",
+                        "maxLength": HOST_MAX
+                    },
+                    "port": {
+                        "title": "Port",
+                        "description": "The UDP port the receiver listens on for this camera.",
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": u16::MAX
+                    },
+                    "name": {
+                        "title": "Receiving machine",
+                        "description": "The receiver's rig name, e.g. strih-snv: the status link's `to`. Change it together with the receiver.",
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9._-]*$",
+                        "maxLength": NAME_MAX
+                    },
+                    "resend_hold_ms": {
+                        "title": "Resend reserve",
+                        "description": "The reserve the receiver holds for this camera, so what it misses is sent again; 0 = no resends. Must be the receiver's own value.",
+                        "type": "integer",
+                        "unit": "ms",
+                        "minimum": 0,
+                        "maximum": MAX_HOLD_MS
+                    },
+                    "bpp_max": {
+                        "title": "Most bits per pixel",
+                        "description": "The ceiling of the automatic quality; on a camera whose drop-in fixes the quality, that quality.",
+                        "type": "integer",
+                        "unit": "bpp",
+                        "minimum": 1,
+                        "maximum": BPP_MAX
+                    }
+                }
+            }
+        }
+    })
+}
