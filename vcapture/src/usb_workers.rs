@@ -18,6 +18,9 @@
 
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// How often new workers are looked for. A new one starts only when all others are busy.
@@ -80,15 +83,15 @@ pub fn set_fifo(pid: i32) -> io::Result<()> {
     Err(io::Error::last_os_error())
 }
 
-/// Keep the workers at FIFO 1 for as long as the capture runs, on a thread of its own. They stay so
-/// after it ends, until the kernel ends them.
-pub fn keep_raised() {
+/// Keep the workers at FIFO 1 while `running`, on a thread of its own (it waits parked). They stay
+/// so after it ends, until the kernel ends them.
+pub fn keep_raised(running: Arc<AtomicBool>) -> Option<JoinHandle<()>> {
     let spawned = std::thread::Builder::new()
         .name("usb-workers".into())
-        .spawn(|| {
+        .spawn(move || {
             crate::affinity::pin_off_capture_core("usb-workers");
             let mut failed = false;
-            loop {
+            while running.load(Ordering::Relaxed) {
                 match raise_workers(Path::new("/proc"), set_fifo) {
                     Ok(0) => {}
                     Ok(n) => tracing::info!(
@@ -106,10 +109,10 @@ pub fn keep_raised() {
                         }
                     }
                 }
-                std::thread::sleep(LOOK_EVERY);
+                std::thread::park_timeout(LOOK_EVERY);
             }
         });
-    if let Err(e) = spawned {
-        tracing::warn!("usb workers: cannot start the thread: {e} (vstack#119)");
-    }
+    spawned
+        .map_err(|e| tracing::warn!("usb workers: cannot start the thread: {e} (vstack#119)"))
+        .ok()
 }

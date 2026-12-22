@@ -1357,6 +1357,28 @@ impl NdiReceiver {
             timeout_secs,
             label,
             options,
+            || true,
+            pick,
+        )
+    }
+
+    /// [`Self::connect_with`] that gives up within a finder pass (1 s) once `keep` is false
+    /// (vstack#134: a service switched off holds no finder for the rest of the window).
+    pub fn connect_while<F>(
+        timeout_secs: u32,
+        label: &str,
+        keep: impl Fn() -> bool,
+        pick: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(&[crate::preview_source::DiscoveredSource], bool) -> Option<String>,
+    {
+        Self::connect_with_lib_options(
+            Arc::new(NdiLib::load()?),
+            timeout_secs,
+            label,
+            RecvOptions::default(),
+            keep,
             pick,
         )
     }
@@ -1373,7 +1395,14 @@ impl NdiReceiver {
     where
         F: FnMut(&[crate::preview_source::DiscoveredSource], bool) -> Option<String>,
     {
-        Self::connect_with_lib_options(lib, timeout_secs, label, RecvOptions::default(), pick)
+        Self::connect_with_lib_options(
+            lib,
+            timeout_secs,
+            label,
+            RecvOptions::default(),
+            || true,
+            pick,
+        )
     }
 
     fn connect_with_lib_options<F>(
@@ -1381,6 +1410,7 @@ impl NdiReceiver {
         timeout_secs: u32,
         label: &str,
         options: RecvOptions,
+        keep: impl Fn() -> bool,
         mut pick: F,
     ) -> Result<Self>
     where
@@ -1408,6 +1438,10 @@ impl NdiReceiver {
         loop {
             // Wait for sources (1 second intervals)
             unsafe { (lib.find_wait_for_sources)(finder, 1000) };
+            if !keep() {
+                unsafe { (lib.find_destroy)(finder) };
+                anyhow::bail!("the search for NDI source '{}' was stopped", label);
+            }
             let window_elapsed = start.elapsed() >= timeout;
 
             // Get current sources. The returned array (and its name pointers) is owned by the

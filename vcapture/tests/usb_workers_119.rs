@@ -68,7 +68,7 @@ fn setting_a_task_that_is_not_there_says_so() {
 fn the_capture_keeps_them_raised() {
     let main = include_str!("../src/main.rs");
     assert_eq!(
-        main.matches("camera_box::usb_workers::keep_raised();")
+        main.matches("camera_box::usb_workers::keep_raised(Arc::clone(running))")
             .count(),
         1
     );

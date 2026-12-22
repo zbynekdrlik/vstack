@@ -12,7 +12,7 @@ fn the_endpoint_is_started_once_before_the_capture_thread() {
     assert_eq!(s.matches("cambox_video_http::start_from_env(").count(), 1);
     let start = s.find("cambox_video_http::start_from_env(").unwrap();
     let capture = s
-        .find("tokio::task::spawn_blocking(move ||")
+        .find("capture_thread.spawn(move ||")
         .expect("capture spawn");
     assert!(
         start < capture,
