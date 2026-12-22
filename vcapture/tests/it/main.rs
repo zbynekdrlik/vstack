@@ -127,6 +127,7 @@ mod partial_schema_gate;
 mod power_button_1539;
 #[cfg(feature = "jxs")]
 mod power_cycle_leak_134;
+mod power_memory_134;
 mod power_state_134;
 mod probe_tools_release_72;
 mod qpsk_channel_pick_parity_1367;
