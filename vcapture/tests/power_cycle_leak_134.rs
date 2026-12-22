@@ -5,7 +5,7 @@
 #![cfg(feature = "jxs")]
 
 use camera_box::camera_config::{CameraConfig, JxsTarget};
-use camera_box::capture_power::{join_all, Ended, PowerSwitch};
+use camera_box::capture_power::{join_all, Ended, PowerSwitch, IDLE_EVERY};
 use camera_box::config_api::{ConfigApi, Running};
 use camera_box::frame_tap_feed::FrameTapFeed;
 use camera_box::jxs_send::{JxsFrame, JxsSender};
@@ -114,11 +114,16 @@ fn many_rounds_leave_no_thread_and_no_descriptor() {
     });
 
     let mut buf = [0u8; 9000];
+    let mut late = 0;
     let mut round = || {
         while receiver.set_nonblocking(true).is_ok() && receiver.recv(&mut buf).is_ok() {}
+        let on = Instant::now();
         switch.set(On).unwrap();
         let before = offered.load(Ordering::Relaxed);
         within("it runs", || offered.load(Ordering::Relaxed) >= before + 10);
+        // an on that waits for the next idle look: said soon, not after 20 such rounds
+        late += usize::from(on.elapsed() >= IDLE_EVERY / 2);
+        assert!(late < 3, "each on waits {:?}", on.elapsed());
         receiver.set_nonblocking(false).unwrap();
         receiver
             .set_read_timeout(Some(Duration::from_secs(20)))
