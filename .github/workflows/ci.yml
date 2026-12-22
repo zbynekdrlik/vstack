@@ -222,8 +222,13 @@ jobs:
           key: coverage
       # Lines measured 93.39% on the first run (41440116096); the gate holds that floor and moves
       # only by a commit. cambox keeps its own floor in `Code Coverage (cambox)` (vstack#72).
+      # Ignored (vstack#131): card-share's code that only runs on a graphics card, which CI has not;
+      # its tests run by hand on dev1 (.claude/rules/card-share.md). Its layouts and the core count.
       - name: Coverage (fails under the threshold)
-        run: cargo llvm-cov nextest --locked --workspace --exclude vcapture --all-features --fail-under-lines 93
+        run: >-
+          cargo llvm-cov nextest --locked --workspace --exclude vcapture --all-features
+          --ignore-filename-regex 'av/share/src/vulkan/(device|image|timeline|writer|reader)\.rs'
+          --fail-under-lines 93
 
   cambox-coverage:
     name: Code Coverage (cambox)

@@ -37,3 +37,5 @@ The rules for writers and readers are in the crate's documentation (`av/share/sr
   pictures) could not be tried there.
 - **A reader has at least `slots - 1` steps of the writer**, 33 ms with 3 slots at 60 a second. A reader
   that is refused often needs more slots, not another check.
+- **A program that writes must not fork without `exec`:** the child inherits the lock on the name
+  (`crew.lock`), and the next writer gets `NameTaken` until that child ends.
