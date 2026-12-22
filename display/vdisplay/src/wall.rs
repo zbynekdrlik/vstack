@@ -41,6 +41,12 @@ const AFTER_NS: i64 = 1_500_000;
 const HALF_LESS_NS: i64 = 2_000_000;
 /// What a due time must move back out of the span for before it counts as out.
 const HYSTERESIS_NS: i64 = 1_000_000;
+/// How much closer than the limit outputs without a common moment must come to have one again.
+const CLOSER_NS: i64 = 300_000;
+/// A refresh this far from where the last ones put it is a new phase, not a wobbling stamp.
+const NEW_PHASE_NS: i64 = 1_000_000;
+/// A stamp moves its output's phase by one part in so many of its distance from it.
+const SETTLE: i64 = 32;
 /// The timecodes remembered: more than the pictures any screen holds.
 const REMEMBERED: usize = 64;
 /// An output that refreshed, or a screen that got a picture, longer ago is not there; a
@@ -196,8 +202,13 @@ impl Wall {
     pub fn shown(&self, key: &Arc<str>, timecode: i64, at: Instant, period: Duration) -> bool {
         let (at, period) = (self.ns(at), period.as_nanos() as i64);
         let mut s = self.lock();
-        let moved = s.outputs.get(key).is_some_and(|o| o.moved);
-        s.outputs.insert(key.clone(), Output { at, period, moved });
+        let old = s.outputs.get(key).copied();
+        let output = Output {
+            at: old.map_or(at, |o| o.settled(at, period)),
+            period,
+            moved: old.is_some_and(|o| o.moved),
+        };
+        s.outputs.insert(key.clone(), output);
         if stamp_ns(timecode).is_none() {
             return false;
         }
@@ -236,8 +247,9 @@ impl Wall {
         {
             return Some(format!("it refreshes at another rate than {k}"));
         }
-        (others.next().is_some() && s.span().is_none())
-            .then(|| "the outputs refresh too far apart to change together".to_string())
+        (others.next().is_some() && s.span().is_none()).then(|| {
+            "the outputs refresh too far apart, or too fast, to change together".to_string()
+        })
     }
 }
 
@@ -282,6 +294,22 @@ impl Span {
         } else {
             due
         }
+    }
+}
+
+impl Output {
+    /// Where the refresh stamped `at` lies by the ones before it: the stamps wobble by up to
+    /// 0.67 ms, the refreshes do not.
+    fn settled(&self, at: i64, period: i64) -> i64 {
+        if period <= 0 || period != self.period || at - self.at >= LIVE_NS {
+            return at;
+        }
+        let half = period / 2;
+        let off = (at - self.at + half).rem_euclid(period) - half;
+        if off.abs() >= NEW_PHASE_NS {
+            return at;
+        }
+        at - off + off / SETTLE
     }
 }
 
@@ -391,7 +419,7 @@ impl State {
         let (first, last) = (live().map(phase).min()?, live().map(phase).max()?);
         // once they have none, they must come clearly closer to have one again
         let together = (half - HALF_LESS_NS).min(period - BEFORE_NS - AFTER_NS - HYSTERESIS_NS);
-        let limit = together - if self.split { HYSTERESIS_NS } else { 0 };
+        let limit = together - if self.split { CLOSER_NS } else { 0 };
         let clear = last - first <= limit;
         clear.then_some(Span {
             from,
