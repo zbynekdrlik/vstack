@@ -6,6 +6,7 @@ use camera_box::cambox_status::{
 };
 use camera_box::cambox_video_http;
 use camera_box::cambox_video_stats::{CounterSnapshot, NodeMeta};
+use rig_service::PowerState;
 use serde_json::Value;
 
 const START: u64 = 1_795_142_950_000;
@@ -139,7 +140,12 @@ fn every_problem_is_listed_and_the_worst_sets_the_health() {
 fn the_status_carries_the_contract_fields() {
     let machine =
         rig_service::machine_from_json(r#"{"name": "cam2", "addresses": ["10.77.9.62"]}"#).unwrap();
-    let v = render_status(&meta(None), &running(NOW), (Some(machine), None));
+    let v = render_status(
+        &meta(None),
+        &running(NOW),
+        (Some(machine), None),
+        PowerState::On,
+    );
     assert_eq!(v["app"], "vcapture");
     assert_eq!(v["version"], "1.9.4+g0123456789");
     assert_eq!(v["run_id"], "b0a1:12345");
@@ -150,17 +156,22 @@ fn the_status_carries_the_contract_fields() {
     assert_eq!(v["machine"]["addresses"][0], "10.77.9.62");
     assert_eq!(v["machine_error"], Value::Null);
     assert_eq!(v["state"], "on");
-    assert_eq!(v["switchable"], false);
+    assert_eq!(v["switchable"], true);
 }
 
 #[test]
 fn an_unreadable_machine_file_warns_and_a_missing_one_does_not() {
-    let v = render_status(&meta(None), &running(NOW), (None, None));
+    let v = render_status(&meta(None), &running(NOW), (None, None), PowerState::On);
     assert_eq!(
         (v["health"].as_str(), v["machine"].is_null()),
         (Some("ok"), true)
     );
-    let v = render_status(&meta(None), &running(NOW), (None, Some("bad json".into())));
+    let v = render_status(
+        &meta(None),
+        &running(NOW),
+        (None, Some("bad json".into())),
+        PowerState::On,
+    );
     assert_eq!(v["health"], "warn");
     assert_eq!(v["machine_error"], "bad json");
     assert!(
@@ -190,23 +201,57 @@ fn the_machine_file_is_read_missing_or_refused() {
 fn the_server_answers_the_status_beside_the_counters() {
     let f = std::path::Path::new("/nonexistent/vstack91/machine.json");
     let s = running(NOW);
-    let status = render_route(PATH, &meta(None), &s, START + NOW, f, None).expect("status");
+    let status = render_route(
+        PATH,
+        &meta(None),
+        &s,
+        START + NOW,
+        f,
+        None,
+        (PowerState::On, None),
+    )
+    .expect("status");
     let v: Value = serde_json::from_str(&status).unwrap();
     assert_eq!(
         (v["app"].as_str(), v["health"].as_str()),
         (Some("vcapture"), Some("ok"))
     );
-    let video = render_route("/video.json", &meta(None), &s, START + NOW, f, None).expect("video");
+    let video = render_route(
+        "/video.json",
+        &meta(None),
+        &s,
+        START + NOW,
+        f,
+        None,
+        (PowerState::On, None),
+    )
+    .expect("video");
     assert_eq!(
         serde_json::from_str::<Value>(&video).unwrap()["kind"],
         "cambox"
     );
     assert_eq!(
-        render_route("/nope", &meta(None), &s, START + NOW, f, None),
+        render_route(
+            "/nope",
+            &meta(None),
+            &s,
+            START + NOW,
+            f,
+            None,
+            (PowerState::On, None)
+        ),
         None
     );
     let (r, _) = cambox_video_http::route(Some("GET /api/status HTTP/1.1\r\n\r\n"), |p| {
-        render_route(p, &meta(None), &s, START + NOW, f, None)
+        render_route(
+            p,
+            &meta(None),
+            &s,
+            START + NOW,
+            f,
+            None,
+            (PowerState::On, None),
+        )
     });
     assert_eq!(r.status, 200);
 }
@@ -279,12 +324,21 @@ fn start_from_env_is_off_at_port_zero_and_serves_the_status_otherwise() {
         );
         let running = config_api::Running::load(&file, own);
         let (switch, _feed) = jxs_switch::start(&running.config.jxs, Box::new(|_| None)).unwrap();
-        config_api::ConfigApi::new(running, file, switch, counters.clone())
+        std::sync::Arc::new(config_api::ConfigApi::new(
+            running,
+            file,
+            Some(switch),
+            counters.clone(),
+        ))
     };
+    let state = dir.path().join("state.json");
+    std::fs::write(&state, r#"{"state":"off"}"#).unwrap();
+    let power = std::sync::Arc::new(camera_box::capture_power::PowerApi::load(state));
     assert!(!cambox_video_http::start_from_env(
         meta(None),
         counters.clone(),
-        config()
+        config(),
+        power.clone()
     ));
     let free = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
     let port = free.local_addr().unwrap().port();
@@ -293,7 +347,8 @@ fn start_from_env_is_off_at_port_zero_and_serves_the_status_otherwise() {
     assert!(cambox_video_http::start_from_env(
         meta(None),
         counters.clone(),
-        config()
+        config(),
+        power.clone()
     ));
     use std::io::{Read, Write};
     let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -302,6 +357,24 @@ fn start_from_env_is_off_at_port_zero_and_serves_the_status_otherwise() {
     c.read_to_string(&mut out).unwrap();
     assert!(
         out.starts_with("HTTP/1.1 200") && out.contains("\"app\":\"vcapture\""),
+        "{out}"
+    );
+    // vstack#134: the saved off shows, and a PUT reads the new state back
+    assert!(out.contains("\"state\":\"off\""), "{out}");
+    let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let body = r#"{"state":"on"}"#;
+    write!(
+        c,
+        "PUT /api/state HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut out = String::new();
+    c.read_to_string(&mut out).unwrap();
+    assert!(
+        out.starts_with("HTTP/1.1 202 Accepted\r\n")
+            && out.contains("\"app\":\"vcapture\"")
+            && out.contains("\"state\":\"on\""),
         "{out}"
     );
     // vstack#126: the link and its source come from the config
@@ -694,11 +767,11 @@ fn a_link_with_no_picture_is_bad_and_claims_no_quality() {
 
 #[test]
 fn the_status_carries_its_links_and_names_vcapture() {
-    let v = render_status(&m(), &linked_with(clean()), (None, None));
+    let v = render_status(&m(), &linked_with(clean()), (None, None), PowerState::On);
     assert_eq!(v["app"], "vcapture");
     assert_eq!(v["links"].as_array().map(Vec::len), Some(1));
     assert_eq!(v["links"][0]["to"], "strih-snv");
-    let v = render_status(&meta(None), &running(NOW), (None, None));
+    let v = render_status(&meta(None), &running(NOW), (None, None), PowerState::On);
     assert_eq!(v["links"], serde_json::json!([]), "no link, no entry");
 }
 

@@ -198,7 +198,7 @@ fn rig(file: std::path::PathBuf) -> Rig {
     .unwrap();
     let counters = Arc::new(CamboxVideoCounters::default());
     Rig {
-        api: ConfigApi::new(running, file, switch, counters.clone()),
+        api: ConfigApi::new(running, file, Some(switch), counters.clone()),
         counters,
         starts,
         _feed: feed,
@@ -356,8 +356,9 @@ fn the_status_gives_a_new_link_its_grace_and_names_a_refused_config() {
     assert_eq!(judge(&m, &s).0, Health::Ok);
 
     let none = std::path::Path::new("/nonexistent/machine.json");
+    let on = (rig_service::PowerState::On, None);
     let status = |config| -> Value {
-        serde_json::from_str(&render_route("/api/status", &m, &s, 0, none, config).unwrap())
+        serde_json::from_str(&render_route("/api/status", &m, &s, 0, none, config, on).unwrap())
             .unwrap()
     };
     let v = status(Some(("saved", None)));
@@ -374,7 +375,16 @@ fn the_status_gives_a_new_link_its_grace_and_names_a_refused_config() {
     // a warning never hides a bad node
     s.window_mono_ms = Some(0);
     let v: Value = serde_json::from_str(
-        &render_route("/api/status", &m, &s, 0, none, Some(("drop-in", Some("x")))).unwrap(),
+        &render_route(
+            "/api/status",
+            &m,
+            &s,
+            0,
+            none,
+            Some(("drop-in", Some("x"))),
+            on,
+        )
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(v["health"], "bad");
@@ -489,7 +499,7 @@ fn a_put_moves_the_running_picture_to_the_new_receiver() {
     )
     .unwrap();
     let counters = Arc::new(CamboxVideoCounters::default());
-    let api = ConfigApi::new(running, file, switch, counters.clone());
+    let api = ConfigApi::new(running, file, Some(switch), counters.clone());
     let (w, h) = (1920u32, 1080u32);
     let picture = vec![0x80u8; (w * h * 2) as usize];
     let mut k = 0i64;

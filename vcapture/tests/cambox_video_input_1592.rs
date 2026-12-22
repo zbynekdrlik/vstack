@@ -171,7 +171,7 @@ fn the_format_is_noted_once_from_the_open_before_the_capture_thread() {
         .find("VideoCapture::open_with_controls(")
         .expect("the open");
     let spawn = s
-        .find("tokio::task::spawn_blocking(move ||")
+        .find("capture_thread.spawn(move ||")
         .expect("capture spawn");
     assert!(
         open < at && at < spawn,
