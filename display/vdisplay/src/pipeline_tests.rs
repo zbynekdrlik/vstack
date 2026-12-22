@@ -2164,6 +2164,7 @@ fn a_wall_s_picture_that_missed_its_refresh_is_left_out_for_the_next() {
     assert_eq!(take(ms(500)), Some(4));
     assert_eq!(take(ms(1)), None);
     assert_eq!(c.video_dropped.load(Ordering::Relaxed), 2);
+    assert_eq!(c.wall_late.load(Ordering::Relaxed), 2);
 }
 
 #[test]

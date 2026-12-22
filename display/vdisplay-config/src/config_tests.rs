@@ -317,6 +317,7 @@ fn rates_are_per_second_over_the_window() {
         audio_reopen_drops: 0,
         av_corrections: 0,
         wall_apart: 0,
+        wall_late: 0,
         minor_faults: 1_000,
         cpu_us: 3_000_000,
     };
@@ -330,7 +331,8 @@ fn rates_are_per_second_over_the_window() {
         audio_overruns: 0,
         audio_reopen_drops: 0,
         av_corrections: 0,
-        wall_apart: 0,
+        wall_apart: 3,
+        wall_late: 5,
         minor_faults: 5_000,
         // 0.7 s of CPU over the 2 s: 35 % of one core
         cpu_us: 3_700_000,
@@ -342,7 +344,8 @@ fn rates_are_per_second_over_the_window() {
             video_received_fps: 50.0,
             video_presented_fps: 50.0,
             video_dropped_ps: 1.0,
-            wall_apart_ps: 0.0,
+            wall_apart_ps: 1.5,
+            wall_late_ps: 2.5,
             audio_frames_ps: 47.0,
             audio_underruns_ps: 1.0,
             minor_faults_ps: 2_000.0,

@@ -20,11 +20,11 @@ fn code(n: u64) -> i64 {
 fn a_timecode_is_due_at_one_moment_for_every_screen() {
     let w = Wall::default();
     let t = Instant::now() + Duration::from_secs(1);
-    let first = w.due(code(0), t, RESERVE);
+    let first = w.due(&key("A"), code(0), t, RESERVE);
     assert_eq!(first, t + RESERVE);
     // the other screen gets it 9 ms later, the third before the first got it
-    assert_eq!(w.due(code(0), t + us(9_000), RESERVE), first);
-    assert_eq!(w.due(code(0), t - us(4_000), RESERVE), first);
+    assert_eq!(w.due(&key("B"), code(0), t + us(9_000), RESERVE), first);
+    assert_eq!(w.due(&key("C"), code(0), t - us(4_000), RESERVE), first);
 }
 
 #[test]
@@ -32,32 +32,44 @@ fn a_late_arrival_moves_nothing_and_an_early_one_sets_the_step() {
     let w = Wall::default();
     let t = Instant::now() + Duration::from_secs(1);
     let at = |n: u64| t + Duration::from_nanos((code(n) - code(0)) as u64 * 100);
-    w.due(code(0), at(0), RESERVE);
-    assert_eq!(w.due(code(1), at(1) + us(12_000), RESERVE), at(1) + RESERVE);
+    w.due(&key("A"), code(0), at(0), RESERVE);
     assert_eq!(
-        w.due(code(2), at(2) - us(3_000), RESERVE),
+        w.due(&key("A"), code(1), at(1) + us(12_000), RESERVE),
+        at(1) + RESERVE
+    );
+    assert_eq!(
+        w.due(&key("A"), code(2), at(2) - us(3_000), RESERVE),
         at(2) - us(3_000) + RESERVE
     );
-    assert_eq!(w.due(code(3), at(3), RESERVE), at(3) - us(3_000) + RESERVE);
+    assert_eq!(
+        w.due(&key("A"), code(3), at(3), RESERVE),
+        at(3) - us(3_000) + RESERVE
+    );
     // the early one counts for one window more, then is forgotten
     let kept = 2 + 60 * 9;
     for n in 4..=60 * 11 {
-        let due = w.due(code(n), at(n), RESERVE);
+        let due = w.due(&key("A"), code(n), at(n), RESERVE);
         if n <= kept {
             assert_eq!(due, at(n) - us(3_000) + RESERVE, "picture {n}");
         }
     }
-    assert_eq!(w.due(code(661), at(661), RESERVE), at(661) + RESERVE);
+    assert_eq!(
+        w.due(&key("A"), code(661), at(661), RESERVE),
+        at(661) + RESERVE
+    );
 }
 
 #[test]
 fn another_sender_clock_starts_over() {
     let w = Wall::default();
     let t = Instant::now() + Duration::from_secs(5);
-    w.due(code(0), t, RESERVE);
+    w.due(&key("A"), code(0), t, RESERVE);
     let later = t + us(16_667);
-    assert_eq!(w.due(code(600), later, RESERVE), later + RESERVE);
-    assert_eq!(w.due(code(0) + 1, later, RESERVE), later + RESERVE);
+    assert_eq!(w.due(&key("A"), code(600), later, RESERVE), later + RESERVE);
+    assert_eq!(
+        w.due(&key("A"), code(0) + 1, later, RESERVE),
+        later + RESERVE
+    );
 }
 
 /// Three outputs 0, 1.8 and 2.7 ms apart; the pictures' clock runs `ppm` against theirs for
@@ -77,7 +89,7 @@ fn play(ppm: f64, secs: u64) -> Vec<(u64, u64)> {
     for n in 0..secs * 60 {
         let ns = PERIOD.as_nanos() as f64 * n as f64 * (1.0 + ppm / 1e6);
         let at = t + Duration::from_nanos(ns as u64);
-        let due = w.due(code(0) + (ns / 100.0) as i64, at, RESERVE);
+        let due = w.due(&key("A"), code(0) + (ns / 100.0) as i64, at, RESERVE);
         let shown = phases.map(|p| {
             let since = (due + us(1_000)).duration_since(t + p).as_nanos();
             (since / PERIOD.as_nanos() + 1) as u64
@@ -119,19 +131,6 @@ fn an_output_that_shows_a_picture_a_refresh_later_is_told() {
     assert!(w.shown(&key("A"), 8, t + us(40_000) - PERIOD, PERIOD));
 }
 
-/// Outputs half a period apart leave no moment clear of all: the due time stays.
-#[test]
-fn outputs_spread_over_the_period_move_nothing() {
-    let w = Wall::default();
-    let t = Instant::now();
-    w.shown(&key("A"), 1, t, PERIOD);
-    w.shown(&key("B"), 1, t + PERIOD / 2, PERIOD);
-    for n in 0..16 {
-        let at = t + us(1_000 * n);
-        assert_eq!(w.due(n as i64 * 10_000, at, RESERVE), at + RESERVE);
-    }
-}
-
 /// One output alone still keeps its flips clear of its own refresh; one that stopped no longer
 /// counts, whatever its phase.
 #[test]
@@ -147,7 +146,7 @@ fn an_output_that_stopped_is_left_out() {
     let due = |before: u64, refresh: Instant| {
         let at = refresh - us(before) - RESERVE;
         let sent = Duration::from_secs(1) + at.duration_since(t);
-        w.due((sent.as_nanos() / 100) as i64, at, RESERVE)
+        w.due(&key("A"), (sent.as_nanos() / 100) as i64, at, RESERVE)
     };
     let near = |a: Instant, b: Instant| {
         let off = a.max(b) - a.min(b);
@@ -168,10 +167,10 @@ fn an_output_that_stopped_is_left_out() {
 fn a_silence_starts_the_step_over() {
     let w = Wall::default();
     let t = Instant::now() + Duration::from_secs(1);
-    w.due(code(0), t, RESERVE);
+    w.due(&key("A"), code(0), t, RESERVE);
     // back after 6 s, 144 ms later against the sender's clock than before
     let at = t + Duration::from_secs(6) + us(144_000);
-    assert_eq!(w.due(code(360), at, RESERVE), at + RESERVE);
+    assert_eq!(w.due(&key("A"), code(360), at, RESERVE), at + RESERVE);
 }
 
 #[test]
@@ -180,25 +179,21 @@ fn a_picture_without_a_timecode_has_only_its_arrival() {
     let t = Instant::now() + Duration::from_secs(1);
     for (n, none) in [0, -1, i64::MAX, i64::MIN, 0, i64::MAX].iter().enumerate() {
         let at = t + PERIOD * n as u32;
-        assert_eq!(w.due(*none, at, RESERVE), at + RESERVE);
+        assert_eq!(w.due(&key("A"), *none, at, RESERVE), at + RESERVE);
     }
-    // one that stands still is none either
-    w.due(code(1), t, RESERVE);
+    // a timecode that comes back seconds later is a new start
+    w.due(&key("A"), code(1), t, RESERVE);
     let at = t + Duration::from_secs(3);
-    assert_eq!(w.due(code(1), at, RESERVE), at + RESERVE);
+    assert_eq!(w.due(&key("A"), code(1), at, RESERVE), at + RESERVE);
 }
 
 #[test]
-fn outputs_of_two_rates_move_nothing_and_say_so() {
+fn outputs_of_two_rates_say_so() {
     let w = Wall::default();
     let (a, b) = (key("A"), key("B"));
     let t = Instant::now();
     w.shown(&a, 1, t, PERIOD);
     w.shown(&b, 1, t, Duration::from_nanos(16_683_293));
-    for n in 0..16 {
-        let at = t + us(1_000 * n);
-        assert_eq!(w.due(1 + n as i64 * 10_000, at, RESERVE), at + RESERVE);
-    }
     assert!(w.problem("A").unwrap().contains("another rate than B"));
     // 20 ppm apart is one rate
     w.shown(&b, 2, t, PERIOD + Duration::from_nanos(333));
@@ -206,43 +201,78 @@ fn outputs_of_two_rates_move_nothing_and_say_so() {
 }
 
 #[test]
-fn a_screen_of_another_sender_is_told_after_two_seconds() {
+fn a_screen_of_another_sender_is_told_after_two_seconds_and_keeps_its_own_time() {
     let w = Wall::default();
     let (a, b) = (key("A"), key("B"));
-    let t = Instant::now();
-    for n in 1..=120 {
+    let t = Instant::now() + Duration::from_secs(1);
+    // B's sender runs 300 ms behind A's
+    let sent = |n: u64| (code(n), code(n) + 7 - 3_000_000);
+    for n in 0..120 {
         assert_eq!(w.problem("A"), None, "picture {n}");
         let at = t + PERIOD * n as u32;
-        w.shown(&a, n, at, PERIOD);
-        w.shown(&b, 500_000 + n, at, PERIOD);
+        w.due(&a, sent(n).0, at, RESERVE);
+        w.due(&b, sent(n).1, at, RESERVE);
     }
-    assert!(w.problem("A").unwrap().contains("another sender"));
+    for k in ["A", "B"] {
+        assert!(w.problem(k).unwrap().contains("another sender"));
+    }
+    for n in 120..140 {
+        let at = t + PERIOD * n as u32;
+        for (k, c) in [(&a, sent(n).0), (&b, sent(n).1)] {
+            let due = w.due(k, c, at, RESERVE);
+            assert!(due > at + RESERVE - us(200) && due < at + RESERVE + us(200));
+        }
+    }
     // one common picture and both are in step
-    w.shown(&a, 121, t + PERIOD * 121, PERIOD);
-    w.shown(&b, 121, t + PERIOD * 121, PERIOD);
+    let at = t + PERIOD * 140;
+    assert_eq!(
+        w.due(&a, code(140), at, RESERVE),
+        w.due(&b, code(140), at, RESERVE)
+    );
     assert_eq!((w.problem("A"), w.problem("B")), (None, None));
     // alone there is nobody to match
     let alone = Wall::default();
-    for n in 1..=200 {
-        alone.shown(&a, n, t + PERIOD * n as u32, PERIOD);
+    for n in 0..200 {
+        alone.due(&a, code(n), t + PERIOD * n as u32, RESERVE);
     }
     assert_eq!(alone.problem("A"), None);
+}
+
+/// 60 pictures a second on two 30 Hz outputs half a period apart show odd and even ones.
+#[test]
+fn screens_that_show_different_pictures_of_one_sender_have_one_sender() {
+    let w = Wall::default();
+    let (a, b) = (key("A"), key("B"));
+    let t = Instant::now() + Duration::from_secs(1);
+    for n in 0..200u64 {
+        let at = t + PERIOD * n as u32;
+        w.due(&a, code(n), at, RESERVE);
+        w.due(&b, code(n), at, RESERVE);
+        let by = if n % 2 == 0 { &a } else { &b };
+        w.shown(by, code(n), at, PERIOD * 2);
+    }
+    assert!(w.problem("A").unwrap().contains("too far apart"));
 }
 
 #[test]
 fn a_due_time_holds_a_second_and_the_older_pictures_too() {
     let w = Wall::default();
     let t = Instant::now() + Duration::from_secs(1);
-    let first = w.due(code(0), t, RESERVE);
+    let first = w.due(&key("A"), code(0), t, RESERVE);
     for n in 1..=20 {
         // each one earlier against the sender's clock than the last
-        w.due(code(n), t + PERIOD * n as u32 - us(200 * n), RESERVE);
+        w.due(
+            &key("A"),
+            code(n),
+            t + PERIOD * n as u32 - us(200 * n),
+            RESERVE,
+        );
     }
-    assert_eq!(w.due(code(0), t + us(500_000), RESERVE), first);
+    assert_eq!(w.due(&key("B"), code(0), t + us(500_000), RESERVE), first);
     // exactly a second after it was due it is no timecode any more
     let at = first + Duration::from_secs(1);
-    assert_eq!(w.due(code(0), at - us(1), RESERVE), first);
-    assert_eq!(w.due(code(0), at, RESERVE), at + RESERVE);
+    assert_eq!(w.due(&key("B"), code(0), at - us(1), RESERVE), first);
+    assert_eq!(w.due(&key("B"), code(0), at, RESERVE), at + RESERVE);
 }
 
 #[test]
@@ -250,8 +280,11 @@ fn a_step_of_exactly_a_second_or_a_window_is_the_old_clock() {
     let w = Wall::default();
     let t = Instant::now() + Duration::from_secs(1);
     let sec = Duration::from_secs(1);
-    w.due(code(0), t, RESERVE);
-    assert_eq!(w.due(code(60), t + sec * 2, RESERVE), t + sec + RESERVE);
+    w.due(&key("A"), code(0), t, RESERVE);
+    assert_eq!(
+        w.due(&key("A"), code(60), t + sec * 2, RESERVE),
+        t + sec + RESERVE
+    );
 
     // 5 s of silence are not yet a new start, and the first step counts to the end of the
     // window after its own
@@ -259,7 +292,7 @@ fn a_step_of_exactly_a_second_or_a_window_is_the_old_clock() {
     let late = us(10_000);
     let due = |after_us: u64, late: Duration| {
         let sent = code(0) + after_us as i64 * 10;
-        w.due(sent, t + us(after_us) + late, RESERVE)
+        w.due(&key("A"), sent, t + us(after_us) + late, RESERVE)
     };
     due(0, us(0));
     let old = |after_us: u64| t + us(after_us) + RESERVE;
@@ -280,8 +313,9 @@ fn only_another_output_s_showing_is_apart() {
     assert!(!w.shown(&b, 7, t + Duration::from_secs(1), PERIOD));
     assert!(!w.shown(&b, 7, t + Duration::from_secs(2), PERIOD));
     // more than half a period is another refresh
-    assert!(!w.shown(&b, 7, t + PERIOD / 2, PERIOD));
-    assert!(w.shown(&b, 7, t + PERIOD / 2 + us(1), PERIOD));
+    let t = t + Duration::from_secs(2);
+    assert!(!w.shown(&a, 7, t + PERIOD / 2, PERIOD));
+    assert!(w.shown(&a, 7, t + PERIOD / 2 + us(1), PERIOD));
 }
 
 #[test]
@@ -312,7 +346,7 @@ fn a_due_time_moves_to_half_a_millisecond_after_the_refresh() {
     );
     w.shown(&key("B"), 1, t, period);
     let refresh = t + period * 3;
-    let due = |w: &Wall, n: u64, at: Instant| w.due(n as i64, at - RESERVE, RESERVE);
+    let due = |w: &Wall, n: u64, at: Instant| w.due(&key("A"), n as i64, at - RESERVE, RESERVE);
     assert_eq!(due(&w, 1, refresh), refresh + us(500));
 }
 
@@ -325,7 +359,12 @@ fn a_due_time_at_the_span_s_end_is_clear_of_it() {
     // sent and received on one clock, due at the given moment
     let due = |at: Instant| {
         let at = at - RESERVE;
-        w.due(at.duration_since(t).as_nanos() as i64 / 100, at, RESERVE)
+        w.due(
+            &key("A"),
+            at.duration_since(t).as_nanos() as i64 / 100,
+            at,
+            RESERVE,
+        )
     };
     let near = |a: Instant, b: Instant| a.max(b) - a.min(b) < us(1);
     let end = refresh + us(500);
@@ -336,14 +375,14 @@ fn a_due_time_at_the_span_s_end_is_clear_of_it() {
 }
 
 #[test]
-fn a_span_of_exactly_half_a_period_still_moves() {
+fn a_span_of_exactly_half_a_period_still_has_a_common_moment() {
     let w = Wall::default();
     let t = Instant::now() + Duration::from_secs(1);
-    let spread = PERIOD / 2 - us(2_500);
+    let spread = PERIOD / 2 - us(3_500);
     w.shown(&key("A"), 1, t, PERIOD);
     w.shown(&key("B"), 1, t + spread, PERIOD);
     let refresh = t + PERIOD * 3;
-    let due = w.due(1, refresh - RESERVE, RESERVE);
+    let due = w.due(&key("A"), 1, refresh - RESERVE, RESERVE);
     assert_eq!(due, refresh + spread + us(500));
 }
 
@@ -360,4 +399,88 @@ fn a_seat_tells_its_own_screen_s_problem() {
     assert_eq!(seat.problem(), None);
     seat.wall.shown(&key("B"), 1, t, Duration::from_millis(20));
     assert!(seat.problem().unwrap().contains("another rate than B"));
+}
+
+/// The sender's clock set back by half a second, less than a new clock's step.
+#[test]
+fn a_smaller_step_back_is_followed_after_half_a_second() {
+    let w = Wall::default();
+    let a = key("A");
+    let t = Instant::now() + Duration::from_secs(1);
+    let at = |n: u64| t + PERIOD * n as u32;
+    for n in 0..60 {
+        w.due(&a, code(n), at(n), RESERVE);
+    }
+    let back = |n: u64| code(n) - 5_000_000;
+    for n in 60..89 {
+        assert!(w.due(&a, back(n), at(n), RESERVE) < at(n), "picture {n}");
+    }
+    for n in 92..200 {
+        let due = w.due(&a, back(n), at(n), RESERVE);
+        let off = due.max(at(n) + RESERVE) - due.min(at(n) + RESERVE);
+        assert!(off < us(200), "picture {n}: {off:?}");
+    }
+}
+
+#[test]
+fn pictures_late_now_and_then_are_no_step() {
+    let w = Wall::default();
+    let a = key("A");
+    let t = Instant::now() + Duration::from_secs(1);
+    let at = |n: u64| t + PERIOD * n as u32;
+    for n in 0..200 {
+        // 50 ms late for 0.4 s, then one in time
+        let late = if n % 25 == 0 { us(0) } else { us(50_000) };
+        let due = w.due(&a, code(n), at(n) + late, RESERVE);
+        assert!(due < at(n) + RESERVE + us(200), "picture {n}");
+    }
+}
+
+/// vstack#130 review: two outputs half a period apart, or of two rates, and each picture was due
+/// just before one's refresh: that one missed every second picture.
+#[test]
+fn without_a_common_moment_each_output_keeps_clear_of_its_own_refresh() {
+    for (phase, period, why) in [
+        (PERIOD / 2, PERIOD, "too far apart"),
+        (us(3_000), Duration::from_millis(20), "another rate than A"),
+    ] {
+        let w = Wall::default();
+        let (a, b) = (key("A"), key("B"));
+        let t = Instant::now() + Duration::from_secs(1);
+        w.shown(&a, 1, t, PERIOD);
+        w.shown(&b, 1, t + phase, period);
+        assert!(w.problem("B").unwrap().contains(why));
+        for (k, refresh) in [(&a, t + PERIOD * 3), (&b, t + phase + period * 3)] {
+            let w = &w;
+            let at = |before: Duration| refresh - before - RESERVE;
+            // no timecode: due by its arrival alone
+            assert_eq!(w.due(k, 0, at(us(500)), RESERVE), refresh + us(500));
+            assert_eq!(w.due(k, 0, at(us(6_000)), RESERVE), refresh - us(6_000));
+        }
+    }
+}
+
+#[test]
+fn pictures_without_a_timecode_are_not_compared_and_said() {
+    let w = Wall::default();
+    let (a, b) = (key("A"), key("B"));
+    let t = Instant::now() + Duration::from_secs(1);
+    for (n, none) in [0, i64::MAX, 0].into_iter().enumerate() {
+        let at = t + PERIOD * n as u32;
+        w.due(&a, none, at, RESERVE);
+        assert_eq!(
+            w.problem("A").is_some(),
+            n > 0,
+            "alone there is nothing to align"
+        );
+        w.due(&b, none, at, RESERVE);
+        assert!(!w.shown(&a, none, at, PERIOD));
+        assert!(!w.shown(&b, none, at + PERIOD, PERIOD));
+    }
+    assert!(w.problem("B").unwrap().contains("no timecode"));
+    // a timecode seen again after a second counts anew
+    w.shown(&a, 9, t, PERIOD);
+    let later = t + Duration::from_secs(2);
+    assert!(!w.shown(&b, 9, later, PERIOD));
+    assert!(w.shown(&a, 9, later + PERIOD, PERIOD));
 }

@@ -604,9 +604,12 @@ fn a_drm_mode_s_period_comes_from_its_timing() {
 
 #[test]
 fn the_monotonic_clock_runs_with_instant() {
-    let (a, t) = (monotonic(), Instant::now());
+    let t = Instant::now();
+    let a = monotonic();
     std::thread::sleep(Duration::from_millis(5));
     let b = monotonic();
     assert!(a > Duration::ZERO && b - a >= Duration::from_millis(5));
-    assert!(instant_of(a, b, Instant::now()) <= t + Duration::from_millis(1));
+    // the moment of `a` was after `t`, however long this thread stood in between
+    let at = instant_of(a, b, Instant::now());
+    assert!(at >= t && at <= Instant::now() - Duration::from_millis(5));
 }
