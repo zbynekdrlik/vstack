@@ -24,7 +24,8 @@ pub struct Running {
     pub config: CameraConfig,
     /// Saved over the API; `false` = the box's own environment.
     pub saved: bool,
-    /// Why the saved file or the environment's target was refused.
+    /// Why the saved file or the environment's target was refused, or why the saved config will
+    /// not outlive a reboot.
     pub error: Option<String>,
 }
 
@@ -42,7 +43,7 @@ impl Running {
                 Ok(config) => Self {
                     config,
                     saved: true,
-                    error: None,
+                    error: lost_at_reboot(file),
                 },
                 Err(e) => own(Some(format!("{}: {e}", file.display()))),
             },
@@ -67,10 +68,16 @@ pub fn save(file: &Path, text: &str) -> std::io::Result<()> {
     let dir = file.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let tmp = file.with_extension("tmp");
-    let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, file)?;
+    let written = std::fs::File::create(&tmp)
+        .and_then(|mut f| {
+            f.write_all(text.as_bytes())?;
+            f.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, file));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     // the config is already replaced: a directory that cannot be flushed is no failed save
     if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
         tracing::warn!(
@@ -79,6 +86,23 @@ pub fn save(file: &Path, text: &str) -> std::io::Result<()> {
         );
     }
     Ok(())
+}
+
+/// A camera without its persistent partition keeps the services' state in memory (camera-box's
+/// `cambox-state.service`): the reason to warn, `None` = `file` lies on a disk.
+pub fn lost_at_reboot(file: &Path) -> Option<String> {
+    let path = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).ok()?;
+    // SAFETY: a zeroed statfs is a valid one, and both pointers live through the call
+    let (ok, fs) = unsafe {
+        let mut fs: libc::statfs = std::mem::zeroed();
+        (libc::statfs(path.as_ptr(), &mut fs) == 0, fs)
+    };
+    (ok && fs.f_type == libc::TMPFS_MAGIC).then(|| {
+        format!(
+            "{} is kept in memory only, the next reboot forgets it",
+            file.display()
+        )
+    })
 }
 
 pub struct ConfigApi {
@@ -171,7 +195,7 @@ impl ConfigApi {
         *running = Running {
             config: new,
             saved: true,
-            error: None,
+            error: lost_at_reboot(&self.file),
         };
         config_answer(&running.config)
     }

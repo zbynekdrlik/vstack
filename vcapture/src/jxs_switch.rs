@@ -4,8 +4,9 @@
 //! [`JxsSwitch`] and replaces the link behind it. The link sits in a mutex the offering side only
 //! ever `try_lock`s: the switch holds it for one move, so the worst case is one frame that skips
 //! JPEG XS, never a wait. Closing the old link (it joins its threads) and starting the new one (it
-//! resolves a name) run on the `jxs-switch` thread, the old one first: two encoders never share the
-//! cores.
+//! resolves a name, and allocates its pictures) run on the `jxs-switch` thread, the old one first:
+//! two encoders never share the cores. Changes run one after another, so one that corrects a
+//! mistyped host waits for that host's name lookup to end.
 
 use crate::camera_config::JxsTarget;
 use crate::jxs_link::SendWindow;

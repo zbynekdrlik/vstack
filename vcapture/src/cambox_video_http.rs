@@ -1,4 +1,4 @@
-//! Issue 1540 slice 2 -- the read-only HTTP endpoint of the cambox video counters
+//! Issue 1540 slice 2 -- the HTTP endpoint of the cambox video counters
 //! (`GET :8896/video.json`, [`crate::cambox_video_stats`]).
 //!
 //! A plain std `TcpListener` on its own thread: the endpoint is one read-only GET every 5-10 s
@@ -8,7 +8,8 @@
 //! the server past it), and at most [`MAX_REQUEST_BYTES`] of request line + headers. A body is read
 //! only for a PUT, at most [`MAX_BODY_BYTES`]. GET (or HEAD) of [`crate::cambox_video_stats::PATH`] = 200 `application/json`;
 //! another path = 404; another method = 405; an oversize, timed-out or unparsable request = 400.
-//! The thread runs at SCHED_OTHER and only reads atomics, so the capture path never waits on it.
+//! The thread runs at SCHED_OTHER; the capture path never waits on it: it reads atomics, and a new
+//! config reaches the JPEG XS link through a slot the capture only tries ([`crate::jxs_switch`]).
 //!
 //! It listens on every interface without authentication: the rig LAN is the only network a
 //! cambox is on. The one thing a client can change is the config (`PUT /api/config`, vstack#126,

@@ -38,7 +38,7 @@ pub struct JxsTarget {
     pub name: String,
     /// The reserve the receiver holds, so what it misses can be sent again; 0 = no resends.
     pub resend_hold_ms: u32,
-    /// The most bits per pixel the sender may use.
+    /// The most bits per pixel the sender may use (with a fixed quality: that quality).
     pub bpp_max: u32,
 }
 
@@ -149,10 +149,15 @@ impl CameraConfig {
         let (host, port) = target.rsplit_once(':').unwrap_or((&target, ""));
         on.jxs.host = host.to_string();
         on.jxs.port = port.parse().unwrap_or(0);
-        on.jxs.name = name.unwrap_or("").trim().to_string();
-        match on.validate() {
-            Ok(()) => (on, None),
-            Err(e) => (off, Some(e)),
+        if let Err(e) = on.validate() {
+            return (off, Some(e));
+        }
+        // the name is only shown: a wrong one never costs the picture
+        let mut named = on.clone();
+        named.jxs.name = name.unwrap_or("").trim().to_string();
+        match named.validate() {
+            Ok(()) => (named, None),
+            Err(e) => (on, Some(e)),
         }
     }
 }
@@ -209,7 +214,7 @@ pub fn schema() -> Value {
                     },
                     "bpp_max": {
                         "title": "Most bits per pixel",
-                        "description": "The ceiling of the automatic quality.",
+                        "description": "The ceiling of the automatic quality; on a camera whose drop-in fixes the quality, that quality.",
                         "type": "integer",
                         "unit": "bpp",
                         "minimum": 1,

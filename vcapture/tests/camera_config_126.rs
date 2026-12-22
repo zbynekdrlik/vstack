@@ -119,6 +119,12 @@ fn a_box_starts_with_its_drop_in() {
     let (off, error) = from(Ok(Some("[::1]:7003".into())));
     assert_eq!(off.jxs.target(), None);
     assert!(error.unwrap().starts_with("jxs.host"));
+    // a name it cannot take is only left out: the picture goes on
+    let target = Ok(Some("strih.lan:7003".into()));
+    let (on, error) = CameraConfig::from_box(target, Some("strih snv"), 27, 8, 3);
+    assert_eq!(on.jxs.target(), Some("strih.lan:7003".into()));
+    assert_eq!(on.jxs.machine(), None);
+    assert!(error.unwrap().starts_with("jxs.name"));
 }
 
 #[test]
@@ -145,6 +151,25 @@ fn a_saved_config_wins_over_the_drop_in_and_a_broken_one_does_not() {
                 .unwrap()
                 .starts_with(&dir.path().display().to_string())
     );
+}
+
+#[test]
+fn a_config_kept_in_memory_only_says_so() {
+    let ram = tempfile::tempdir_in("/dev/shm").unwrap();
+    let file = ram.path().join("config.json");
+    let r = rig(file.clone());
+    assert_eq!(r.api.running().error, None, "nothing saved yet");
+    let body = config("y", 2).to_json();
+    assert_eq!(r.ask("PUT", "/api/config", None, &body).0, 200);
+    let e = r.api.running().error.unwrap();
+    assert!(e.contains("next reboot forgets"), "{e}");
+    let again = Running::load(&file, (config("x", 1), None));
+    assert_eq!((again.source(), again.error), ("saved", Some(e)));
+    // no half-written file stays when the rename fails (the target is a directory)
+    let dir = ram.path().join("dir.json");
+    std::fs::create_dir(&dir).unwrap();
+    assert!(save(&dir, "{}").is_err());
+    assert!(!ram.path().join("dir.tmp").exists());
 }
 
 /// The API over a link that never starts: each start asked for is noted.
@@ -341,10 +366,7 @@ fn the_status_gives_a_new_link_its_grace_and_names_a_refused_config() {
         (&v["config_error"], &v["health"]),
         (&json!("bad file"), &json!("warn"))
     );
-    assert_eq!(
-        v["problems"],
-        json!(["the camera's settings were refused: bad file"])
-    );
+    assert_eq!(v["problems"], json!(["the camera's settings: bad file"]));
     // a warning never hides a bad node
     s.window_mono_ms = Some(0);
     let v: Value = serde_json::from_str(
@@ -457,6 +479,7 @@ fn a_put_moves_the_running_picture_to_the_new_receiver() {
                 &env,
                 to.bpp_max,
                 to.resend_hold_ms,
+                (1920, 1080),
             )
         }),
     )

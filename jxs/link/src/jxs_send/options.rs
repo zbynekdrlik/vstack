@@ -65,10 +65,10 @@ impl BppMode {
     }
 
     /// The same way of picking with `cap` as its ceiling (vstack#126): the automatic one climbs to
-    /// `cap` (its floor comes down with it), a fixed one never goes over it.
+    /// `cap` (its floor comes down with it), a fixed one runs at it.
     pub fn with_max(self, cap: u32) -> Self {
         match self {
-            Self::Fixed(b) => Self::Fixed(b.min(cap)),
+            Self::Fixed(_) => Self::Fixed(cap),
             Self::Auto { min, .. } => Self::Auto {
                 min: min.min(cap),
                 max: cap,
@@ -293,6 +293,9 @@ pub struct SenderOptions {
     /// sends 8972 only while a probe of the path passes (`jxs_link::jumbo`). The receiver needs
     /// no setting.
     pub datagram: crate::jxs_link::DatagramSize,
+    /// vstack#126: the size of the frames to come, so the link's pictures are allocated where it is
+    /// started, not by its first offers on the capture thread (`None` = by those).
+    pub(crate) picture: Option<(u32, u32)>,
     /// vstack#117: the pictures the link holds (`FRAMES_IN_FLIGHT` unless a receiver's reserve
     /// allows more, [`Self::with_resend`]).
     pub(crate) frames_in_flight: usize,
@@ -314,6 +317,7 @@ impl SenderOptions {
             send_slice_us: 0,
             send_nice: 0,
             datagram: crate::jxs_link::DatagramSize::DEFAULT,
+            picture: None,
             frames_in_flight: super::FRAMES_IN_FLIGHT,
             #[cfg(test)]
             session_stall: std::time::Duration::ZERO,
@@ -323,6 +327,14 @@ impl SenderOptions {
     /// vstack#117: the pictures the link holds (set only through [`Self::with_resend`]).
     pub fn frames_in_flight(&self) -> usize {
         self.frames_in_flight
+    }
+
+    /// vstack#126: the frames to come are `width` x `height`.
+    pub fn with_picture(self, width: u32, height: u32) -> Self {
+        Self {
+            picture: Some((width, height)),
+            ..self
+        }
     }
 
     /// vstack#58: the permission to try jumbo (see the field).
@@ -393,14 +405,14 @@ mod tests {
     /// vstack#126: the camera's config sets the ceiling, never a way of picking the box does not
     /// have.
     #[test]
-    fn a_ceiling_caps_a_fixed_bpp_and_moves_the_automatic_ones_top() {
+    fn a_ceiling_is_a_fixed_bpps_value_and_moves_the_automatic_ones_top() {
         let auto = BppMode::Auto { min: 4, max: 8 };
         assert_eq!((auto.max(), BppMode::Fixed(6).max()), (8, 6));
         assert_eq!(auto.with_max(10), BppMode::Auto { min: 4, max: 10 });
         assert_eq!(auto.with_max(4), BppMode::Auto { min: 4, max: 4 });
         assert_eq!(auto.with_max(3), BppMode::Auto { min: 3, max: 3 });
         assert_eq!(BppMode::Fixed(6).with_max(5), BppMode::Fixed(5));
-        assert_eq!(BppMode::Fixed(6).with_max(8), BppMode::Fixed(6));
+        assert_eq!(BppMode::Fixed(6).with_max(8), BppMode::Fixed(8));
     }
 
     #[test]

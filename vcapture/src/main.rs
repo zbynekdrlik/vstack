@@ -568,6 +568,7 @@ async fn run_capture_loop(
                 &jxs_env,
                 to.bpp_max,
                 to.resend_hold_ms,
+                (width, height),
             )
         }),
     )?;

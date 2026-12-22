@@ -756,6 +756,6 @@ fn a_link_without_the_receivers_name_says_so() {
     );
     assert_eq!(
         problems(&l),
-        ["the receiving machine's name is not set (CAMERA_BOX_JXS_TARGET_NAME)"]
+        ["the receiving machine's name is not set (jxs.name in /api/config)"]
     );
 }

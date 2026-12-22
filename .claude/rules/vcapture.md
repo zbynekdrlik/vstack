@@ -77,7 +77,8 @@ paths:
   `/var/lib/private/vcapture/config.json` wins over the drop-in's `CAMERA_BOX_JXS_*` for good, so a
   changed drop-in does nothing on a box that has one: read the status' `config_source` first. That
   directory is on the cameras' one partition that outlives a reboot, and the unit is
-  `ProtectSystem=strict`: without camera-box's `ReadWritePaths` a PUT answers 500. `resend_hold_ms`
+  `ProtectSystem=strict`: without camera-box's `ReadWritePaths` a PUT answers 500, and without its
+  `After=cambox-state.service` a boot may miss the file (camera-box#1643). `resend_hold_ms`
   must equal the receiver's own reserve, so it changes with the strih.
 - **`capture_lost` is not a picture loss (vstack#93, camera-box#1387):** it is the emit grid's
   repeats (`sent - captured` per window), so a source whose clock is slower than the grid raises it

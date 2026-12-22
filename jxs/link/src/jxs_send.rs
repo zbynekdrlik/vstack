@@ -1,9 +1,9 @@
 //! Issue 1387 -- the cambox JPEG XS sender (slice 1: one configured receiver, no OBS side yet;
 //! slice 1b: two frames in flight, the hand-off before the NDI send, AVX2 conversion).
 //!
-//! OFF by default: without a target (`CAMERA_BOX_JXS_TARGET`, vstack#126: the camera's config), [`JxsSender::start_link`]
-//! returns `None`, no thread, socket or encoder exists, and the capture loop's NDI path is
-//! byte-identical (its only new statement is an `if let Some(..)` on that `None`).
+//! OFF by default: without a target (`CAMERA_BOX_JXS_TARGET`, or the camera's saved config,
+//! vstack#126) [`JxsSender::start_camera_link`] returns `None`, no thread, socket or encoder exists,
+//! and the capture loop's NDI path does not change.
 //!
 //! When set, the capture thread hands each emitted frame over through [`JxsHandoff::offer`] right
 //! after its genlock timecode is fixed and BEFORE the NDI send: it converts the YUYV frame
@@ -257,7 +257,7 @@ impl JxsHandoff {
     }
 }
 
-/// The cambox link as the capture loop holds it ([`JxsSender::start_link`]): the hand-off
+/// The cambox link as the capture loop holds it ([`JxsSender::start_camera_link`]): the hand-off
 /// once the link socket connected. A socket that cannot connect yet (no route while the network
 /// comes up after a power cycle or a move) is retried on its own thread, never given up (issue
 /// 1387, 1.11.2026: every SNV camera came back black on JPEG XS after a reboot while NDI
@@ -431,8 +431,8 @@ impl JxsSender {
     }
 
     /// Start the camera's link to `target` (`host:port`; `None` / blank = `None`, nothing
-    /// created) with the box's own settings `env`, at most `bpp_max` bits per pixel, resending
-    /// for a receiver that holds `resend_hold_ms` (0 = off). A socket that cannot connect yet
+    /// created) with the box's own settings `env`, `bpp_max` as [`BppMode::with_max`] takes it, `picture` the
+    /// size of its frames, resending for a receiver that holds `resend_hold_ms` (0 = off). A socket that cannot connect yet
     /// retries every [`CONNECT_RETRY`] ([`JxsLink`]), any other failure is logged and the link
     /// stays off (`None`), never the capture loop.
     pub fn start_camera_link(
@@ -441,6 +441,7 @@ impl JxsSender {
         env: &EnvSettings,
         bpp_max: u32,
         resend_hold_ms: u32,
+        picture: (u32, u32),
     ) -> Option<JxsLink> {
         if jxs_link::parse_target(target) == Ok(None) {
             return None;
@@ -461,7 +462,8 @@ impl JxsSender {
                 bpp: opts.bpp.with_max(bpp_max),
                 ..opts
             }
-            .with_resend(resend_hold_ms, env.resend_cap),
+            .with_resend(resend_hold_ms, env.resend_cap)
+            .with_picture(picture.0, picture.1),
             JxsSocket::connect,
             CONNECT_RETRY,
         )
@@ -536,7 +538,7 @@ impl JxsSender {
 #[cfg(not(feature = "jxs"))]
 fn start_worker(target: String, _camera_id: u8, _opts: SenderOptions) -> Option<JxsHandoff> {
     tracing::error!(
-        "{TARGET_ENV}={target} is set, but this camera-box was built without the `jxs` feature -- \
+        "a JPEG XS target ({target}) is set, but this camera-box was built without the `jxs` feature -- \
          the JPEG XS link stays off (issue 1387)"
     );
     None
@@ -559,7 +561,7 @@ fn start_worker(target: String, camera_id: u8, opts: SenderOptions) -> Option<Jx
         Ok(s) => s,
         Err(e) => {
             tracing::error!(
-                "{TARGET_ENV}={target}: {e} -- the JPEG XS link stays off (issue 1387)"
+                "JPEG XS target {target}: {e} -- the JPEG XS link stays off (issue 1387)"
             );
             return None;
         }
@@ -584,14 +586,14 @@ where
         }
         Err(e) if !connect_error_retries(&e) => {
             tracing::error!(
-                "{TARGET_ENV}={target}: {e} -- the JPEG XS link stays off (issue 1387)"
+                "JPEG XS target {target}: {e} -- the JPEG XS link stays off (issue 1387)"
             );
             return None;
         }
         Err(e) => e,
     };
     tracing::warn!(
-        "{TARGET_ENV}={target}: {first} -- the JPEG XS link retries every {} ms until it connects, NDI is not affected (issue 1387)",
+        "JPEG XS target {target}: {first} -- the JPEG XS link retries every {} ms until it connects, NDI is not affected (issue 1387)",
         retry.as_millis()
     );
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -615,7 +617,12 @@ where
                     return;
                 }
                 tries += 1;
-                match connect(&target) {
+                let tried = connect(&target);
+                // a name lookup can outlast the link that wanted it
+                if wanted.strong_count() == 0 {
+                    return;
+                }
+                match tried {
                     Ok(socket) => {
                         tracing::info!(
                             "jxs send: {target} connected after {tries} tries (issue 1387)"
@@ -628,13 +635,13 @@ where
                     }
                     Err(e) if !connect_error_retries(&e) => {
                         tracing::error!(
-                            "{TARGET_ENV}={target}: {e} -- the JPEG XS link stays off (issue 1387)"
+                            "JPEG XS target {target}: {e} -- the JPEG XS link stays off (issue 1387)"
                         );
                         return;
                     }
                     Err(e) => {
                         if let Some(line) = log.note(tries, &e.to_string()) {
-                            tracing::warn!("{TARGET_ENV}={target}: {line} (issue 1387)");
+                            tracing::warn!("JPEG XS target {target}: {line} (issue 1387)");
                         }
                     }
                 }
@@ -644,7 +651,7 @@ where
         Ok(_) => Some(JxsLink::pending(rx, alive)),
         Err(e) => {
             tracing::error!(
-                "{TARGET_ENV}={shown}: cannot start the retry thread: {e} -- the JPEG XS link stays off (issue 1387)"
+                "JPEG XS target {shown}: cannot start the retry thread: {e} -- the JPEG XS link stays off (issue 1387)"
             );
             None
         }
@@ -1564,7 +1571,7 @@ mod tests {
         let start = || {
             let env = JxsSender::env_settings();
             let target = env.target.clone().expect("a target");
-            JxsSender::start_camera_link(target.as_deref(), "CAM5", &env, 8, 0)
+            JxsSender::start_camera_link(target.as_deref(), "CAM5", &env, 8, 0, (1920, 1080))
         };
         assert!(start().is_none());
         std::env::set_var(jxs_link::DATAGRAM_ENV, "8972");
@@ -1576,6 +1583,23 @@ mod tests {
         assert!(link.handoff().is_some(), "the permitted link comes up");
         std::env::remove_var(TARGET_ENV);
         std::env::remove_var(jxs_link::DATAGRAM_ENV);
+    }
+
+    /// vstack#126: a link started in a running show finds its pictures ready: the capture thread
+    /// allocates none.
+    #[cfg(feature = "jxs")]
+    #[test]
+    fn a_link_that_knows_its_frames_has_every_picture_sized_before_the_first_one() {
+        let sizes = |opts: SenderOptions| {
+            let h = JxsSender::start_with_options(Some("127.0.0.1:9"), "CAM5", opts).unwrap();
+            h.hold_spare(0)
+                .iter()
+                .map(|p| (p.planes().width(), p.planes().height()))
+                .collect::<Vec<_>>()
+        };
+        let opts = SenderOptions::new(BppMode::Fixed(4), None).with_resend(150, 0);
+        assert_eq!(sizes(opts.with_picture(1920, 1080)), [(1920, 1080); 4]);
+        assert_eq!(sizes(opts), [(0, 0); 4]);
     }
 
     /// vstack#126: a camera pointed at another receiver drops the link that never connected; its
