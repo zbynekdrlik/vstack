@@ -392,17 +392,60 @@ fn a_dead_writers_socket_is_replaced_and_nothing_else_is() {
     assert_eq!(std::fs::read(&socket).expect("there"), b"someone's file");
 }
 
+/// Two programs start and end under one name again and again. Whoever has the name can be reached
+/// under it, all the time it has it.
+#[test]
+fn a_living_writer_never_loses_its_name_to_another() {
+    let base = Base::new();
+    let end = Instant::now() + Duration::from_secs(2);
+    let bound: Vec<u32> = std::thread::scope(|s| {
+        let program = |me: u8| {
+            let name = base.name();
+            move || {
+                let mut bound = 0;
+                while Instant::now() < end {
+                    let handout = Handout {
+                        blob: vec![me],
+                        ..Handout::default()
+                    };
+                    let _w = match ShareWriter::bind(&name, &SPEC, handout, None) {
+                        Ok(w) => w,
+                        Err(ShareError::NameTaken) => continue,
+                        Err(e) => panic!("program {me}, after {bound}: {e}"),
+                    };
+                    let r = ShareReader::connect(&name);
+                    let r = r.unwrap_or_else(|e| panic!("program {me}, after {bound}: {e}"));
+                    assert_eq!(r.blob(), [me], "the other one has the name too");
+                    bound += 1;
+                }
+                bound
+            }
+        };
+        let programs = [1, 2].map(|me| s.spawn(program(me)));
+        programs.map(|p| p.join().expect("a program")).to_vec()
+    });
+    assert!(bound.iter().all(|n| *n > 0), "{bound:?}: no contest");
+}
+
 #[test]
 fn the_socket_is_for_the_owner_and_its_group_only() {
     let base = Base::new();
-    let mine = std::fs::metadata(base.0.path()).expect("stat").gid();
-    for (gid, mode) in [(Some(mine), 0o660), (None, 0o600)] {
-        let _w = ShareWriter::bind(&base.name(), &SPEC, Handout::default(), gid).expect("bind");
+    let bind = |gid| ShareWriter::bind(&base.name(), &SPEC, Handout::default(), gid);
+    let socket = || {
         let m = std::fs::metadata(base.name().socket()).expect("stat");
         assert!(m.file_type().is_socket());
-        assert_eq!(m.permissions().mode() & 0o777, mode);
-        assert_eq!(m.gid(), mine);
-    }
+        (m.permissions().mode() & 0o777, m.gid())
+    };
+    let own = rustix::process::getegid();
+    let groups = rustix::process::getgroups().expect("this account's groups");
+    let second = groups.into_iter().find(|g| *g != own).expect(
+        "this test needs an account with a second group: a socket has the first one without a chown",
+    );
+    let w = bind(Some(second.as_raw())).expect("bind");
+    assert_eq!(socket(), (0o660, second.as_raw()));
+    drop(w);
+    let _w = bind(None).expect("bind");
+    assert_eq!(socket(), (0o600, own.as_raw()));
 }
 
 /// Two programs built from different tags: both numbers are in the message.

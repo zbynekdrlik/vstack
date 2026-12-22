@@ -411,6 +411,31 @@ fn a_writer_ends_after_its_last_picture() {
     assert!(took < LIMIT, "{took:?}");
     let p = pictures.newest_finished(&share, Duration::ZERO);
     assert_eq!(p.expect("look").map(|p| p.number), Some(1));
+    drop(painter); // lets the last picture go: its images and its semaphore are still there
+    let p = pictures.newest_finished(&share, LIMIT);
+    assert_eq!(p.expect("look").map(|p| p.number), Some(2));
+    let mut copier = Copier::new(&gpu, &HD);
+    let p = share.newest().expect("the last picture");
+    copier.start(&pictures, &p, 0);
+    assert!(copier.finish(&pictures, &p, 2, How::Plain));
+}
+
+/// Offered under an older drawing's value, the picture would count as finished too early.
+#[test]
+fn a_drawing_begun_anew_cannot_be_committed_by_its_old_self() {
+    let base = Base::new();
+    let gpu = Gpu::drawing();
+    let card = gpu.card(Entry::Ash);
+    let mut w = CardWriter::bind(&card, &base.name(NAME), &HD, None).expect("bind");
+    let (old, new) = (w.begin(), w.begin());
+    assert_eq!(old.slot(), new.slot());
+    let refused = w.commit(old, 0);
+    assert!(refused.is_err(), "{refused:?}");
+    let share = ShareReader::connect(&base.name(NAME)).expect("connect");
+    assert_eq!(share.newest(), None);
+    let signal = new.signal();
+    assert_eq!(w.commit(new, 0).expect("the last one begun"), 1);
+    assert_eq!(share.newest().map(|p| p.timeline_value), Some(signal));
 }
 
 /// Nothing may be left in a program's output that a test did not look at.
