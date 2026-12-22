@@ -509,7 +509,7 @@ mod tests {
 
     // ---- parity pins: the Tier-0 slot table vs the probe-side writers and ids ----
     // (The corner slots are pinned to the shipped burn-geom.hpp by
-    // tests/burn_regions_cpp_parity_1370.rs, which runs on default features.)
+    // tests/it/burn_regions_cpp_parity_1370.rs, which runs on default features.)
 
     #[test]
     fn camera_slot_matches_the_cam1_burn_writer_at_the_design_height_1370() {

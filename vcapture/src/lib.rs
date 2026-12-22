@@ -132,7 +132,7 @@ pub mod qpsk_channel_select;
 pub mod av_sync_dock;
 // Issue 1367 — the live dock's per-channel marker decode + channel pick: the Rust reference of
 // vendor/av-sync-dock/src/camera-box-channel-pick.hpp, compared push by push with the C++ by
-// tests/qpsk_channel_pick_parity_1367.rs.
+// tests/it/qpsk_channel_pick_parity_1367.rs.
 pub mod av_sync_dock_channels;
 
 // #364 — per-camera COLOUR-correctness gate (pure decision + sampler). Iterates the SAME
@@ -153,13 +153,13 @@ pub mod render_budget;
 // issue 1424 — the Rust twin of the vendored libobs header `obs-drm-output-audio-match.h`: which
 // ALSA hw PCM carries the fixed HDMI output's own connector (EDID vs per-PCM ELD), its IEC958 switch, and
 // how one program-mix block is placed against the picture. Pure, so it unit-tests Tier-0;
-// `tests/drm_output_audio_1424.rs` compiles the C header and requires the same answers.
+// `tests/it/drm_output_audio_1424.rs` compiles the C header and requires the same answers.
 pub mod drm_output_audio_match;
 
 // issue 1424 (owner 24.10.2026, design 6386467303 layer 3) — the Rust twin of the vendored libobs
 // header `obs-drm-output-retry.h`: when a dormant vk-direct HDMI output retries its start, when a live
 // one whose present loop died is released, and how the present loop backs off rebuilding a presentation
-// whose monitor went away. Pure; `tests/drm_output_retry_1424.rs` compiles the C header and requires
+// whose monitor went away. Pure; `tests/it/drm_output_retry_1424.rs` compiles the C header and requires
 // the same answers.
 pub mod drm_output_retry;
 
@@ -440,14 +440,14 @@ pub use rig_core::genlock_backlog;
 // when shallower, only while the tick is on the grid). `genlock_backlog::should_converge_phase`
 // stays inert for N==1; the SOURCE wrappers (the C `genlock_should_converge_phase`, the probe
 // `ReleaseCadence`) route an N==1 tick here, and the C `genlock_n1_*` helpers in obs-source.c are
-// held identical by `tests/genlock_relock_selection_parity.rs`.
+// held identical by `tests/it/genlock_relock_selection_parity.rs`.
 pub use rig_core::genlock_n1_depth;
 
 // #1355 — ONE per-second genlock frame grid: the sender stamps, the receiver ts-align deadline
 // and the render tick all floor on the same per-second grid, so the receiver no longer walks
 // 10 ns/s (0.864 ms/day) against the senders. In rig-core, std-only (Tier-0 verifiable); the C
 // port `vendor/obs-studio/libobs/obs-genlock-grid.h` is held identical by the committed parity
-// gate in `tests/genlock_grid_parity_1355.rs`.
+// gate in `tests/it/genlock_grid_parity_1355.rs`.
 pub use rig_core::genlock_grid;
 
 // Issue 1357 — which cores the vendored genlock render tick may be pinned to: only the cores that
@@ -466,7 +466,7 @@ pub mod genlock_grid_bench;
 // 30 fps strih canvas) presents the stamp `grid_floor(T − 50 ms − pin, canvas / N)` at render tick
 // T — a pure function of the tick and the pin, so every camera lands on the same frame after every
 // restart. Crate-root + std-only (Tier-0); the C `genlock_n2_*` block in obs-source.c is held
-// identical by `tests/genlock_n2_grid_parity_1367.rs`, and the probe `ReleaseCadence` delegates
+// identical by `tests/it/genlock_n2_grid_parity_1367.rs`, and the probe `ReleaseCadence` delegates
 // its N>=2 ticks here.
 pub use rig_core::genlock_n2_grid;
 
@@ -505,7 +505,7 @@ const _: () = assert!(
 // DATE step (the wall moves, the media clock does not) re-grids the tick in ONE tick instead of the
 // 2 ms/tick slew-back that left the tick and the sender's floored stamps off phase. Crate-root +
 // std-only (Tier-0 verifiable); the C twin `vendor/obs-studio/libobs/obs-genlock-wall-step.h` is held
-// identical by the committed parity gate `tests/genlock_wall_step_parity_1372.rs`.
+// identical by the committed parity gate `tests/it/genlock_wall_step_parity_1372.rs`.
 pub use rig_core::genlock_wall_step;
 
 // Issue 1367 (ROZHODNUTÉ 5857354949) — the genlock audio-buffering FLOOR: every OBS launch starts
@@ -514,7 +514,7 @@ pub use rig_core::genlock_wall_step;
 // longer depends on a startup race; plus the band that keeps the #1355 absolute level target within
 // the level servo's reach. Crate-root + std-only (Tier-0); the C twin
 // `vendor/obs-studio/libobs/obs-genlock-audio-buffering.h` is held identical by the committed
-// parity gate `tests/genlock_audio_buffering_parity_1367.rs`.
+// parity gate `tests/it/genlock_audio_buffering_parity_1367.rs`.
 pub use rig_core::genlock_audio_buffering;
 
 // Issue 1372 — the two-clock WALL-STEP bench: the logged −51 ms fleet date step replayed against the
@@ -529,7 +529,7 @@ mod genlock_wall_step_bench;
 // follow its own step (a cambox's stamps follow within one frame: `genlock_stamp::StampOffset`). A booking
 // reaches only a source that was releasing at the step. Crate-root + std-only (Tier-0); the C twin
 // `vendor/obs-studio/libobs/obs-genlock-fifo-relabel.h` is held identical by the committed parity
-// gate `tests/genlock_fifo_relabel_parity_1372.rs`.
+// gate `tests/it/genlock_fifo_relabel_parity_1372.rs`.
 pub use rig_core::genlock_fifo_relabel;
 
 // Issue 1372 part B — the two-clock bench of the relabel: the measured +1543.16 ms and the quantized
@@ -553,18 +553,18 @@ pub mod os_clock_discipline;
 // #1298 — the pure LOCKED/DEGRADED/UNLOCKED decision for the in-OBS genlock statusbar
 // indicator. Crate-root + std-only so it is Tier-0 verifiable; the C port in
 // `vendor/obs-studio/frontend/widgets/GenlockLockState.hpp` is held identical by the
-// committed parity gate `tests/genlock_lock_state_parity.rs`.
+// committed parity gate `tests/it/genlock_lock_state_parity.rs`.
 pub use rig_core::genlock_lock_state;
 // Issue 1387: the in-OBS JPEG XS indicator decision (OFF / OK / DEGRADED / DOWN) + the Sources-dock
 // transport tag. The C port is vendor/obs-studio/frontend/widgets/GenlockJxsState.hpp, parity-gated
-// by tests/genlock_jxs_state_parity_1387.rs.
+// by tests/it/genlock_jxs_state_parity_1387.rs.
 pub use rig_core::genlock_jxs_state;
 
 // #1303 — the pure receiver-side AUDIO ↔ video-FIFO pairing decision (issue 1367: audio placed at
 // its NDI timecode + the video's MEASURED stamp→present delay through the live wall→mono offset;
 // the two-clock bench stays here as a test-only child of this re-export). Std-only; the C
 // mirror (`genlock_audio_*` in `vendor/obs-studio/libobs/obs-source.c`) is held identical by the
-// committed parity gate `tests/genlock_audio_pairing_parity.rs`.
+// committed parity gate `tests/it/genlock_audio_pairing_parity.rs`.
 #[allow(unused_attributes)] // only the test build reads the path: no src/genlock_audio_pairing/ exists
 #[path = "."]
 pub mod genlock_audio_pairing {
@@ -791,7 +791,7 @@ pub mod aux_tick;
 // W×H frame, pure + Tier-0 like aux_tick/colour_scale. The probe-gated recording decode
 // (src/probe/burn_region_decode.rs) crops a missing expected burn's own slot so optical content in
 // the #202 bottom tile cannot hide it, and colour_sample pads the same slots. Corners are pinned
-// to the shipped burn-geom.hpp by tests/burn_regions_cpp_parity_1370.rs; the camera slot and the
+// to the shipped burn-geom.hpp by tests/it/burn_regions_cpp_parity_1370.rs; the camera slot and the
 // run_id map by probe-gated tests in burn_region_decode.rs.
 pub use burn_geom::burn_regions;
 // issue 1367 — find a node burn's white quiet-zone box inside its slot crop (pure, Tier-0 beside

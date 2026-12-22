@@ -1,6 +1,6 @@
 //! issue 1367 — the N==1 PIN-DERIVED DEPTH. The Tier-0 authority; the C `genlock_n1_*` helpers
-//! (obs-source.c) mirror this in lock-step (tests/genlock_relock_selection_parity.rs +
-//! tests/genlock_shallow_depth_parity_1367.rs; the unit tests live in genlock_n1_depth_tests.rs).
+//! (obs-source.c) mirror this in lock-step (tests/it/genlock_relock_selection_parity.rs +
+//! tests/it/genlock_shallow_depth_parity_1367.rs; the unit tests live in genlock_n1_depth_tests.rs).
 //!
 //! WHY. A deep N==1 input (the stream `NDI 2ME PGM`, pin 987) has TWO absorbing depths. A strih OBS
 //! restart empties the FIFO, the release keeps its locked boundary, GAP-RESYNCs onto the first

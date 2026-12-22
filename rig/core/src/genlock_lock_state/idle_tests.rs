@@ -7,7 +7,7 @@
 //! goes backward clears the ring and the class (a reconnect), and an input that leaves the scan is
 //! forgotten (its return is a first sight). [`Ring`] is that mechanic in a few lines, so each case
 //! below reads like the input's real life; the shipped C++ ring is replayed against the same rule
-//! in `tests/genlock_idle_class_1302.rs`.
+//! in `tests/it/genlock_idle_class_1302.rs`.
 
 use super::*;
 use std::collections::VecDeque;

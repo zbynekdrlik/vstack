@@ -57,7 +57,7 @@
 //! learned yet.
 //!
 //! The C twin is `vendor/obs-studio/libobs/obs-genlock-fifo-relabel.h` (stdint + the wall-step
-//! header only); `tests/genlock_fifo_relabel_parity_1372.rs` compiles it and requires byte-identical
+//! header only); `tests/it/genlock_fifo_relabel_parity_1372.rs` compiles it and requires byte-identical
 //! results. The two-clock bench is camera-box's test-only `genlock_fifo_relabel_bench`.
 
 use crate::genlock_wall_step::{wall_offset_ns, WallStepState};

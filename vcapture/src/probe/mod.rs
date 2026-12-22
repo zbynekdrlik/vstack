@@ -3,7 +3,7 @@
 //! Pure, unit-tested logic: `payload`, `luma`, `qr`, `analyzer`, `differ`,
 //! `genlock`, plus the `kms`/`presenter` decision functions. `recording`'s
 //! per-frame decode is pure-tested; its ffmpeg/ffprobe glue is exercised
-//! end-to-end by the `tests/recording_decode.rs` integration test (not the `recording_decode`
+//! end-to-end by the `tests/it/recording_decode.rs` integration test (not the `recording_decode`
 //! module, which is the per-frame decode core split out of `qr`, issue 1374).
 //! Hardware glue (excluded from coverage): `fb`, `kms` (live DRM), `painter`,
 //! `reader`, `run`, `multi_reader`.

@@ -2,7 +2,7 @@
 //! the system C compiler compiles `include/camera_box_jxs_send.h` and prints every struct size,
 //! field offset and constant, each must equal the Rust side; the header declares exactly the
 //! functions the library exports, each `#[no_mangle]`. (That the one DistroAV archive carries
-//! these symbols is pinned by jxs-recv-ffi's `tests/abi.rs` shared-object link.)
+//! these symbols is pinned by jxs-recv-ffi's `tests/it/abi.rs` shared-object link.)
 #![cfg(target_os = "linux")]
 
 use jxs_send_ffi::*;

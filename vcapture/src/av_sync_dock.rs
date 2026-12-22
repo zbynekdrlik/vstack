@@ -241,7 +241,7 @@ pub fn otsu_threshold(hist: &[u64; 256]) -> u8 {
 /// (the OBS audio thread until issue 1381) cost 6.8 ms of thread CPU per stereo 1024-frame push for
 /// music and 35 ms for a 442 Hz tone on an N100. Re-screening the cut tail keeps the reported
 /// markers the same as that whole-window decode's (whose first sight of a marker can be such a cut
-/// refine) on every fixture tested (`tests/av_sync_dock_streaming_decoder_1381.rs`).
+/// refine) on every fixture tested (`tests/it/av_sync_dock_streaming_decoder_1381.rs`).
 ///
 /// The absolute sample index is stream-relative and monotone; the caller maps it to an OBS timestamp
 /// using the callback clock (kept in the C++ glue, drift-anchored per callback). The false CRC-4
@@ -1867,7 +1867,7 @@ mod tests {
         // default, with no env/WebSocket/per-source escape hatch. This is the pure Tier-0 half of
         // the #942 fix; the C++ caller (vendor/av-sync-dock/src/sync-test-output-audio.cpp) gates its
         // own actuator-write call site on the mirrored cb_dock_lock_may_actuate() and is pinned by
-        // the vendored-source guard in tests/genlock_preload.rs.
+        // the vendored-source guard in tests/it/genlock_preload.rs.
         assert!(
             !dock_lock_may_actuate(),
             "#942: DOCK_LOCK_ACTUATION_ENABLED must stay hard-locked false -- the dock corrector \

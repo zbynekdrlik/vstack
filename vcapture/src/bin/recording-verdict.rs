@@ -12639,7 +12639,7 @@ mod tests {
             "sanity: the existing per-cambox (stream) sweep is completely untouched and stays clean: {v}"
         );
         // `pass` is intentionally not asserted: the report-only FOLD semantics (a failing imag
-        // segment no longer reds overall_pass) are proven in the Tier-0 `tests/imag_leg_gate.rs`,
+        // segment no longer reds overall_pass) are proven in the Tier-0 `tests/it/imag_leg_gate.rs`,
         // and this synthetic fixture's overall verdict also runs the unrelated #373 span gate.
         let _ = pass;
 
@@ -13148,7 +13148,7 @@ mod tests {
     /// "green" runs it passed were FALSELY green — the phase lottery (3.97 vs 85 ms) hid a real
     /// delivery-spread failure — so #1142 flips it LIVE. Pinned BOTH directions via the pure fold at
     /// the wiring, plus the surfaced `gates_overall_pass` JSON field. (The Tier-0
-    /// `tests/delivery_spread_gate.rs` pins the seam's pure contract; this pins it AT the wiring.)
+    /// `tests/it/delivery_spread_gate.rs` pins the seam's pure contract; this pins it AT the wiring.)
     #[test]
     fn all_cambox_delivery_latency_spread_folds_blocking_since_1142() {
         // #1142 — the seam is BLOCKING: a wide delivery spread now REDs a run.
@@ -13181,7 +13181,7 @@ mod tests {
         // the blocking seam now folds to FAIL (a wide spread REDs the run). This does not assert on
         // the fixture's own `overall_pass` (the minimal 2-window recording reds for unrelated
         // reasons too, e.g. the #373 duration floor) — the pure seam contract is verified here, with
-        // `tests/delivery_spread_gate.rs` covering it Tier-0 as well.
+        // `tests/it/delivery_spread_gate.rs` covering it Tier-0 as well.
         assert!(
             !camera_box::delivery_spread_gate::folds_into_overall_pass(false),
             "#1142 blocking: a FAILING delivery spread must fold to FAIL while the seam is LIVE"
@@ -17985,7 +17985,7 @@ mod tests {
         // borderline min_secs), which feeds the now-BLOCKING presence term — so the overall verdict
         // depends on span, not on this content failure, and must not be a flaky assertion here. The
         // fold semantics (content fails report-only, presence fails blocking) are proven in the
-        // Tier-0 `tests/imag_leg_gate.rs`.
+        // Tier-0 `tests/it/imag_leg_gate.rs`.
         assert_eq!(
             v["full_chain"]["loss"]["imag"]["zero_loss"],
             serde_json::json!(false)

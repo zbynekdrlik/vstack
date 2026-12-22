@@ -3,7 +3,7 @@
  * A thin C face over camera_box::jxs_recv::JxsReceiver, the SAME receive loop jxs-recv-probe runs:
  * UDP reassembly, slice-wise SVT-JPEG-XS decode, concealment of a lost slice from the previous
  * frame, and the 32-byte receiver report back to the sender once a second (the cambox's automatic
- * bpp climbs only on it). Linux only. Written by hand; tests/abi.rs in this crate compiles it with
+ * bpp climbs only on it). Linux only. Written by hand; tests/it/abi.rs in this crate compiles it with
  * the system C compiler and pins every size, offset and function name against the Rust side.
  *
  * Threading: one receiver is used from one thread at a time (open, next_frame, stats and close may

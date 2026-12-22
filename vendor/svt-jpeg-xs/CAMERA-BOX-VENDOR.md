@@ -15,7 +15,7 @@
   process runs as root. camera-box runs as root, so upstream's block put the encoder workers ABOVE
   the capture thread (SCHED_FIFO 90) on the encoder cores; a worker now keeps its creator's
   scheduling (SCHED_OTHER, or the opt-in `CAMERA_BOX_JXS_FIFO_PRIO`). Pinned by
-  `tests/jxs_wiring_1387.rs` `the_vendored_codec_never_raises_its_workers_to_a_realtime_policy`.
+  `tests/it/jxs_wiring_1387.rs` `the_vendored_codec_never_raises_its_workers_to_a_realtime_policy`.
   Re-apply it after every update (step 1 below copies upstream verbatim).
 - **Thread names** (vstack#30, 21.11.2026): `SvtThreads.c` / `SvtThreads.h`. On Linux,
   `SVT_CREATE_THREAD` passes its stage function's name to `svt_jxs_create_named_thread`, and every

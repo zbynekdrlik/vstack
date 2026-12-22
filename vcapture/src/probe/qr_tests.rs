@@ -234,7 +234,7 @@ fn full_frame_otsu_union_recovers_a_softened_burn_bare_rqrr_misses() {
     // tiled+upscaled robust pass recovers" gap is a size-disparity / detector-coverage
     // effect that only reproduces on real encoder-degraded 4K frames — it is locked on
     // REAL pixels by `fast_then_robust_falls_back_to_robust_on_a_real_burn_unreadable_frame`
-    // (below) and by tests/burn_fixture_decode.rs.
+    // (below) and by tests/it/burn_fixture_decode.rs.
     let left = Payload {
         run_id: 136_141_133,
         frame_id: 4000,

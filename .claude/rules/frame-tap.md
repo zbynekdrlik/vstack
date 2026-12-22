@@ -2,7 +2,7 @@
 paths:
   - "av/tap/**"
   - "vcapture/src/frame_tap_feed.rs"
-  - "vcapture/tests/frame_tap_114.rs"
+  - "vcapture/tests/it/frame_tap_114.rs"
 ---
 
 # The frame tap (vstack#114): the grabber's newest frames for another process on the box

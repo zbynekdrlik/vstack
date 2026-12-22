@@ -3,7 +3,7 @@
 //! `camera-box` re-exports each module at its old path (`camera_box::genlock_grid`, ...), and
 //! `camera-box-jxs` depends on this crate instead of on the appliance, so the static library the
 //! OBS build links carries none of the appliance. Each module exists once: `genlock_grid` is the
-//! Rust authority of `obs-genlock-grid.h`, pinned by `tests/genlock_grid_parity_1355.rs`.
+//! Rust authority of `obs-genlock-grid.h`, pinned by `tests/it/genlock_grid_parity_1355.rs`.
 
 #[cfg(target_os = "linux")]
 pub mod affinity;

@@ -64,7 +64,7 @@
 //! A box with no valid file keeps the plan above unchanged.
 //!
 //! The C twin is `vendor/obs-studio/libobs/obs-genlock-audio-buffering.h` (stdint/stdbool only).
-//! `tests/genlock_audio_buffering_parity_1367.rs` compiles it as-is, requires byte-identical results,
+//! `tests/it/genlock_audio_buffering_parity_1367.rs` compiles it as-is, requires byte-identical results,
 //! and lifts the C defines.
 //!
 //! Pure `std`, no `crate::` imports — standalone-rustc Tier-0 testable.

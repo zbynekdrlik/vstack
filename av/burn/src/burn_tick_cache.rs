@@ -21,7 +21,7 @@
 //! recorded program frame carries).
 //!
 //! Tier-0 authority for camera-box's C mirror `vendor/distroav/src/burn-tick-cache.hpp` (byte-identical,
-//! proven by camera-box's C-parity harness in `tests/burn_tick_cache_parity.rs`). Pure `std` so it
+//! proven by vcapture's C-parity harness in `tests/it/burn_tick_cache_parity.rs`). Pure `std` so it
 //! unit-tests on default features.
 //!
 //! This module has NO production Rust consumer: the filter runs the C header, not this. It exists

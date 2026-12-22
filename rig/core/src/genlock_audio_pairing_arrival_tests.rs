@@ -2,7 +2,7 @@
 //! arrival-basis source whose stamps drifted 70 ms or more from its own continuation continues the
 //! timeline instead of being re-placed by its stamps. A `#[path]` child of `genlock_audio_pairing`
 //! (split to keep each file under the ~1000-line budget). The C port is held equal by
-//! `tests/genlock_audio_asrc_basis_parity_1425.rs`; the behaviour through OBS's ingest by
+//! `tests/it/genlock_audio_asrc_basis_parity_1425.rs`; the behaviour through OBS's ingest by
 //! `tests/genlock_audio_arrival_rebase_1425.rs` and the bench `src/asrc_arrival_rebase_bench.rs`.
 
 use super::*;

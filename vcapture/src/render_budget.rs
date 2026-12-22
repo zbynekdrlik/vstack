@@ -184,7 +184,7 @@ pub fn aux_consumed_ns(elapsed_ns: u64, last_tick_total_ns: u64, self_last_ns: u
 /// `vendor/obs-studio/libobs/obs.c` (`obs_aux_sender_should_skip()` is its `self_last_ns = 0`
 /// case, the #879 aux ndi_filter senders). Never-warmed / no interval / not ticking -> render;
 /// else the canvas-rate effective divisor, `consumed` from [`aux_consumed_ns`] and a 90 % budget
-/// go to [`display_should_skip`]. Parity with the shipped C: `tests/drm_output_view_mv_budget_1346.rs`.
+/// go to [`display_should_skip`]. Parity with the shipped C: `tests/it/drm_output_view_mv_budget_1346.rs`.
 pub fn aux_sender_should_skip_excluding(
     render_divisor: u32,
     frame_counter: u32,

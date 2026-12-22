@@ -1,7 +1,7 @@
 //! Issue 1387 slice 2: a C ABI over camera-box's JPEG XS receiver.
 //!
 //! The strih OBS source (`vendor/distroav/src/jxs-source.cpp`) links this crate's static library
-//! and calls the functions declared in `include/camera_box_jxs.h` (written by hand; `tests/abi.rs`
+//! and calls the functions declared in `include/camera_box_jxs.h` (written by hand; `tests/it/abi.rs`
 //! pins every size, offset and name against this file). Every call wraps ONE existing type,
 //! `camera_box_jxs::jxs_recv::JxsReceiver`, the receive loop `jxs-recv-probe` runs too: reassembly,
 //! slice-wise decode, concealment and the 32-byte receiver report back to the sender all happen

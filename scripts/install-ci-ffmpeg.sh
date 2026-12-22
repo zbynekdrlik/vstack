@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # vstack#72: ffmpeg + ffprobe for cambox's tests (the recorded-file analysis path spawns them to get
-# gray8 rawvideo frames; tests/recording_decode.rs drives it). As camera-box's ci.yml did at
+# gray8 rawvideo frames; tests/it/recording_decode.rs drives it). As camera-box's ci.yml did at
 # 50571bddc2: a static build, not `apt-get install ffmpeg` (87 packages from an often throttled
 # mirror stalled CI there), from camera-box's own mirror release (BtbN prunes dated builds after
 # about two weeks), checked by sha256. Installs into /usr/local/bin (CI runners only).
