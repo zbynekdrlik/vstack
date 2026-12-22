@@ -9,9 +9,7 @@
 //! codes). Here we prove the WHOLE chain on real audit lines, using only the
 //! crate's public API — the same fields the `--verdict-source` mode maps.
 //!
-//! Tier-0: `cargo test --no-run --test resolume_verdict_pipeline` then run the
-//! compiled binary directly (the #477 pattern — `# airuleset:build-ok` is a
-//! no-op here).
+//! Tier-0: `cargo nextest run -p vcapture --test it resolume_verdict_pipeline::`.
 
 use camera_box::jitter_audit::{parse_audit_lines, summarize_all, AuditSummary};
 use camera_box::resolume_playback::{evaluate, PlaybackBounds, PlaybackWindow};
