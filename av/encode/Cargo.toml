@@ -1,0 +1,50 @@
+[package]
+name = "card-encode"
+version.workspace = true
+edition.workspace = true
+description = "H.264 and H.265 written on the graphics card from card-share's pictures (vstack#131)"
+license.workspace = true
+publish = false
+
+[features]
+# The encoder itself, through Vulkan Video (loaded at run time).
+vulkan = ["card-share/vulkan", "dep:pixelforge", "dep:pfash", "dep:tracing", "dep:rustix"]
+
+[lib]
+path = "src/lib.rs"
+
+# The writer whose pictures the card's tests encode, in a process of its own.
+[[bin]]
+name = "card-encode-test-program"
+path = "tests/card/program.rs"
+required-features = ["vulkan"]
+test = false
+
+# Needs a card and fails without one. CI has none and runs with --all-features, so `test = false`
+# keeps it out of every run that does not name it. How to run it: .claude/rules/card-encode.md
+[[test]]
+name = "card"
+path = "tests/card/main.rs"
+required-features = ["vulkan"]
+test = false
+
+# From a picture to its packet, at 1080p60.
+[[example]]
+name = "card_encode_latency"
+path = "examples/card_encode_latency.rs"
+required-features = ["vulkan"]
+
+# Linux only, as card-share is. On another system the crate is empty.
+[target.'cfg(target_os = "linux")'.dependencies]
+card-share = { path = "../share" }
+tracing = { version = "0.1", optional = true }
+# Exact: its releases break every few weeks, and what this crate relies on beyond its documentation
+# (.claude/rules/card-encode.md) was looked up in this one.
+pixelforge = { version = "=0.16.0", optional = true }
+# pixelforge's own copy of ash: Cargo resolves the version it is built with.
+pfash = { package = "pixelforge-ash", version = "0.38.1", features = ["loaded"], optional = true }
+# The clock of the tests' writer: a program gets no dev-dependencies.
+rustix = { version = "1.1", features = ["time"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile = "3.9"

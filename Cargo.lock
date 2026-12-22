@@ -163,7 +163,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "av-capture"
-version = "1.9.29"
+version = "1.9.30"
 dependencies = [
  "anyhow",
  "rig-core",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "av-ndi"
-version = "1.9.29"
+version = "1.9.30"
 dependencies = [
  "anyhow",
  "av-capture",
@@ -370,7 +370,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "burn-geom"
-version = "1.9.29"
+version = "1.9.30"
 
 [[package]]
 name = "bytemuck"
@@ -406,7 +406,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "camera-box-jxs"
-version = "1.9.29"
+version = "1.9.30"
 dependencies = [
  "libc",
  "rig-core",
@@ -416,8 +416,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "card-encode"
+version = "1.9.30"
+dependencies = [
+ "card-share",
+ "pixelforge",
+ "pixelforge-ash",
+ "rustix 1.1.6",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "card-share"
-version = "1.9.29"
+version = "1.9.30"
 dependencies = [
  "ash",
  "libc",
@@ -950,7 +962,7 @@ dependencies = [
 
 [[package]]
 name = "frame-tap"
-version = "1.9.29"
+version = "1.9.30"
 dependencies = [
  "rustix 1.1.6",
  "tempfile",
@@ -963,6 +975,15 @@ name = "funty"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6d5a32815ae3f33302d95fdcb2ce17862f8c65363dcfd29360480ba1001fc9c"
+
+[[package]]
+name = "futures-channel"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f9e3d69d39e4862ffed03ed071a76f9a13ba1d9109d355b0f0aa6b15e393c4"
+dependencies = [
+ "futures-core",
+]
 
 [[package]]
 name = "futures-core"
@@ -1338,7 +1359,7 @@ dependencies = [
 
 [[package]]
 name = "jxs-recv-ffi"
-version = "1.9.29"
+version = "1.9.30"
 dependencies = [
  "camera-box-jxs",
  "jxs-send-ffi",
@@ -1349,7 +1370,7 @@ dependencies = [
 
 [[package]]
 name = "jxs-send-ffi"
-version = "1.9.29"
+version = "1.9.30"
 dependencies = [
  "camera-box-jxs",
  "rig-core",
@@ -1766,6 +1787,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
+name = "pixelforge"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c18b0b4f9aea0273b778e5d9d02242a979a4db469689b9313b33fd1f0992b96f"
+dependencies = [
+ "futures-channel",
+ "futures-core",
+ "pixelforge-ash",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "pixelforge-ash"
+version = "0.38.1+1.4.352.f4c2ca3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d81c4ac49b6f49a334783c30092ad10953deb6345f6e0fc287ed49f47675232"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1843,7 +1886,7 @@ dependencies = [
 
 [[package]]
 name = "preview-layout"
-version = "1.9.29"
+version = "1.9.30"
 dependencies = [
  "serde",
  "serde_json",
@@ -1896,7 +1939,7 @@ checksum = "9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f"
 
 [[package]]
 name = "qpsk-marker"
-version = "1.9.29"
+version = "1.9.30"
 
 [[package]]
 name = "qrcode"
@@ -2045,7 +2088,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "rig-core"
-version = "1.9.29"
+version = "1.9.30"
 dependencies = [
  "libc",
  "tracing",
@@ -2053,7 +2096,7 @@ dependencies = [
 
 [[package]]
 name = "rig-service"
-version = "1.9.29"
+version = "1.9.30"
 dependencies = [
  "serde",
  "serde_json",
@@ -2380,7 +2423,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "svt-jpegxs-sys"
-version = "1.9.29"
+version = "1.9.30"
 dependencies = [
  "cmake",
  "libc",
@@ -2772,7 +2815,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vcapture"
-version = "1.9.29"
+version = "1.9.30"
 dependencies = [
  "alsa",
  "anyhow",
@@ -2812,7 +2855,7 @@ dependencies = [
 
 [[package]]
 name = "vdisplay"
-version = "1.9.29"
+version = "1.9.30"
 dependencies = [
  "anyhow",
  "av-ndi",
@@ -2840,7 +2883,7 @@ dependencies = [
 
 [[package]]
 name = "vdisplay-config"
-version = "1.9.29"
+version = "1.9.30"
 dependencies = [
  "rig-service",
  "serde",

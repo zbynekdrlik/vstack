@@ -30,13 +30,14 @@ impl fmt::Display for CardIds {
 
 /// One plane's image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Shape {
+pub struct Shape {
     pub format: vk::Format,
     pub extent: vk::Extent2D,
 }
 
-/// The planes of a picture.
-pub(crate) fn shapes(spec: &ShareSpec) -> Result<Vec<Shape>, CardError> {
+/// The planes of a picture, see the table in [`crate::vulkan`]. For a program that makes or takes
+/// such images itself.
+pub fn shapes(spec: &ShareSpec) -> Result<Vec<Shape>, CardError> {
     let ShareSpec { width, height, .. } = *spec;
     let shape = |format, across, down| {
         if width % across != 0 || height % down != 0 {
