@@ -50,7 +50,8 @@ impl Handout {
 /// The answer's fixed part: magic, version, status, the number of [`Handout::descriptors`].
 const HEAD: usize = 20;
 /// One byte more than the longest answer, so a longer one shows.
-const ROOM: usize = HEAD + MAX_BLOB + 1;
+const ROOM: usize = 1045;
+const _: () = assert!(ROOM == HEAD + MAX_BLOB + 1);
 const OK: u32 = 0;
 const FULL: u32 = 1;
 
