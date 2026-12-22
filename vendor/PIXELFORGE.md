@@ -11,7 +11,7 @@
 - **`pixelforge.patch`** adds H.264 constrained baseline (`EncodeConfig::h264_constrained_baseline`):
   `profile_idc` 66 with constraint flags 0 and 1, no CABAC, no 8x8 transform, the level by the
   profile's own bit rates, and an error for 4:4:4 or B pictures. 0.16.0 writes High at the lowest.
-- **It stays here** (owner, 22.12.2026): no public fork and no word to the author before 22.1.2027.
+- **It stays in this repository** (owner, 22.12.2026); looked at again after 22.1.2027.
 
 `scripts/pixelforge-copy.sh check` proves the second and third point against crates.io; CI's `Lint` runs
 it. How to change the copy or raise the version: `.claude/rules/card-encode.md`.
