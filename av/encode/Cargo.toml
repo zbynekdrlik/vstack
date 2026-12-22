@@ -38,9 +38,8 @@ required-features = ["vulkan"]
 [target.'cfg(target_os = "linux")'.dependencies]
 card-share = { path = "../share" }
 tracing = { version = "0.1", optional = true }
-# Exact: its releases break every few weeks, and what this crate relies on beyond its documentation
-# (.claude/rules/card-encode.md) was looked up in this one.
-pixelforge = { version = "=0.16.0", optional = true }
+# Our copy of 0.16.0 with constrained baseline: vendor/PIXELFORGE.md, .claude/rules/card-encode.md.
+pixelforge = { path = "../../vendor/pixelforge", optional = true }
 # pixelforge's own copy of ash: Cargo resolves the version it is built with.
 pfash = { package = "pixelforge-ash", version = "0.38.1", features = ["loaded"], optional = true }
 # The clock of the tests' writer: a program gets no dev-dependencies.

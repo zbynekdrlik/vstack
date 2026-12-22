@@ -8,7 +8,7 @@
 //!
 //! **What goes in and what comes out.** A card writes 4:2:0 and 4:4:4, never 4:2:2:
 //!
-//! | picture | [`Profile::H264High`], [`Profile::H265Main`] | [`Profile::H264High444`], [`Profile::H265Main444`] |
+//! | picture | [`Profile::H264ConstrainedBaseline`], [`Profile::H264High`], [`Profile::H265Main`] | [`Profile::H264High444`], [`Profile::H265Main444`] |
 //! |---|---|---|
 //! | [`PixelFormat::Yuv420`] | as it is | refused |
 //! | [`PixelFormat::Yuv422`] | two rows of the colour become one | refused |
