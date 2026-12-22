@@ -33,10 +33,15 @@ impl Running {
     /// The saved config at `file`, else the box's own (`from_box`). A file that is refused or
     /// cannot be read leaves the box on its own values, the reason beside them.
     pub fn load(file: &Path, from_box: (CameraConfig, Option<String>)) -> Self {
-        let own = |error| Self {
-            config: from_box.0.clone(),
+        let (config, refused) = from_box;
+        // both reasons: with a broken file and a broken drop-in, mending one is not enough
+        let own = |file_error: Option<String>| Self {
+            config: config.clone(),
             saved: false,
-            error,
+            error: match (file_error, &refused) {
+                (Some(f), Some(r)) => Some(format!("{f}; {r}")),
+                (f, r) => f.or_else(|| r.clone()),
+            },
         };
         match std::fs::read_to_string(file) {
             Ok(text) => match CameraConfig::from_json(&text) {
@@ -47,7 +52,7 @@ impl Running {
                 },
                 Err(e) => own(Some(format!("{}: {e}", file.display()))),
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => own(from_box.1.clone()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => own(None),
             Err(e) => own(Some(format!("{}: {e}", file.display()))),
         }
     }

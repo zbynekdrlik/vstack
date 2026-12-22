@@ -74,8 +74,10 @@ paths:
   node's health: a camera capped at 4 bpp is still a healthy camera. The status `app` is `vcapture`.
 - **`/api/config` on `:8896` (vstack#126):** where the JPEG XS picture goes, its resend reserve and
   its bpp ceiling (`camera_config`, `config_api`, `jxs_switch`). A saved
-  `/var/lib/private/vcapture/config.json` wins over the drop-in's `CAMERA_BOX_JXS_*` for good, so a
-  changed drop-in does nothing on a box that has one: read the status' `config_source` first. That
+  `/var/lib/private/vcapture/config.json` wins over the drop-in's target, target name, resend hold and bpp
+  ceiling for good, so changing those in the drop-in does nothing on a box that has one: read the
+  status' `config_source` first. The rest (`_BPP` = a fixed quality, `_BPP_MIN`, `_PACE_MBPS`,
+  `_DATAGRAM`, `_RESEND_CAP`, `_CORES`, `_FIFO_PRIO`) still comes from the drop-in. That
   directory is on the cameras' one partition that outlives a reboot, and the unit is
   `ProtectSystem=strict`: without camera-box's `ReadWritePaths` a PUT answers 500, and without its
   `After=cambox-state.service` a boot may miss the file (camera-box#1643). `resend_hold_ms`

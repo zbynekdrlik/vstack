@@ -251,7 +251,7 @@ pub fn parse_resend(hold: Option<&str>, cap: Option<&str>) -> (u32, u32, Vec<Str
 /// The "link ON" line's resend words.
 pub fn resend_text(o: &SenderOptions) -> String {
     if o.resend_frames == 0 {
-        format!("resends off (no {RESEND_HOLD_ENV})")
+        "resends off (the receiver holds no reserve)".to_string()
     } else {
         let cap = if o.resend_cap == 0 {
             MAX_RESEND_PER_FRAME
@@ -391,7 +391,7 @@ impl SenderOptions {
 /// The "link ON" line's bpp words.
 pub fn bpp_mode_text(m: BppMode) -> String {
     match m {
-        BppMode::Fixed(b) => format!("{b} bpp (fixed by {BPP_ENV}, auto off)"),
+        BppMode::Fixed(b) => format!("{b} bpp (fixed, auto off)"),
         BppMode::Auto { min, max } => format!(
             "auto bpp {min}..={max} (starts at {min}, climbs only on the receiver's reports)"
         ),
@@ -546,7 +546,7 @@ mod tests {
         let o = SenderOptions::new(BppMode::Fixed(4), None);
         assert_eq!(
             resend_text(&o),
-            "resends off (no CAMERA_BOX_JXS_RESEND_HOLD_MS)"
+            "resends off (the receiver holds no reserve)"
         );
         assert_eq!(
             resend_text(&o.with_resend(70, 0)),

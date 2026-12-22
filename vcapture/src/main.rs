@@ -551,7 +551,7 @@ async fn run_capture_loop(
         ),
     );
     if let Some(e) = &camera_config.error {
-        tracing::error!("camera config refused: {e} (vstack#126)");
+        tracing::warn!("the camera's settings: {e} (vstack#126)");
     }
     tracing::info!(
         "camera config ({}): {:?} (vstack#126)",
@@ -980,7 +980,7 @@ async fn run_capture_loop(
             let burn_jxs_link = jxs_sender.take();
             if burn_jxs_link.is_some() {
                 tracing::info!(
-                    "jxs send: burn mode -- the JPEG XS link is offered the BURNED frame on the cam1-burn thread, after the QR and before the NDI send; the starvation repeats stay NDI-only (issue 1387)"
+                    "jxs send: burn mode -- the JPEG XS link, when it is on, is offered the BURNED frame on the cam1-burn thread, after the QR and before the NDI send; the starvation repeats stay NDI-only (issue 1387)"
                 );
             }
             // #279 FIX 4 — whether genlock paces the pipeline. ON: the capture thread already

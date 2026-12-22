@@ -142,7 +142,11 @@ fn a_saved_config_wins_over_the_drop_in_and_a_broken_one_does_not() {
     std::fs::write(&file, "{").unwrap();
     let r = Running::load(&file, own());
     assert_eq!((r.source(), &r.config), ("drop-in", &own().0));
-    assert!(r.error.unwrap().starts_with(&file.display().to_string()));
+    let e = r.error.unwrap();
+    assert!(
+        e.starts_with(&file.display().to_string()) && e.ends_with("; why"),
+        "{e}"
+    );
     // a directory: it cannot be read
     let r = Running::load(dir.path(), own());
     assert!(

@@ -1,8 +1,8 @@
 //! Issue 1540 slice 2 -- the HTTP endpoint of the cambox video counters
 //! (`GET :8896/video.json`, [`crate::cambox_video_stats`]).
 //!
-//! A plain std `TcpListener` on its own thread: the endpoint is one read-only GET every 5-10 s
-//! from dcontroller, so no HTTP framework or async runtime enters the appliance process. One
+//! A plain std `TcpListener` on its own thread: the endpoint is one GET every 5-10 s and a
+//! rare PUT from dcontroller, so no HTTP framework or async runtime enters the appliance process. One
 //! connection is served at a time, so each one has ONE deadline of [`CONNECTION_DEADLINE`] for its
 //! whole request and the drain after the answer (a client trickling a byte at a time cannot hold
 //! the server past it), and at most [`MAX_REQUEST_BYTES`] of request line + headers. A body is read
