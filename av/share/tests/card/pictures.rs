@@ -26,7 +26,7 @@ fn bytes_per_pixel(format: vk::Format) -> usize {
     match format {
         vk::Format::R8_UNORM => 1,
         vk::Format::R8G8_UNORM => 2,
-        vk::Format::R8G8B8A8_UNORM => 4,
+        vk::Format::R8G8B8A8_UNORM | vk::Format::B8G8R8A8_UNORM => 4,
         other => panic!("{other:?}"),
     }
 }
@@ -268,4 +268,69 @@ impl<'a> Copier<'a> {
             }
         })
     }
+}
+
+/// One plane of four bytes a pixel, tightly packed, is [`pattern`] `n`.
+pub fn is_pattern(bytes: &[u8], n: u64, width: u32) -> bool {
+    let mut all = bytes.iter().enumerate();
+    all.all(|(at, b)| *b == pattern(n, 0, 4, width as usize, at))
+}
+
+/// Fill a new image with [`pattern`] `n` and give it away to a program that knows nothing of ours.
+pub fn upload_pattern(gpu: &Gpu, plane: &Plane, n: u64) {
+    let (regions, len) = regions(&[*plane]);
+    let mut from = HostBuffer::new(gpu, len);
+    let (width, per) = (plane.extent.width as usize, bytes_per_pixel(plane.format));
+    for (at, b) in from.bytes().iter_mut().enumerate() {
+        *b = pattern(n, 0, per, width, at);
+    }
+    let (commands, fence) = (gpu.commands(), gpu.fence());
+    gpu.begin(commands);
+    let (top, copy) = (
+        vk::PipelineStageFlags::TOP_OF_PIPE,
+        vk::PipelineStageFlags::TRANSFER,
+    );
+    let bottom = vk::PipelineStageFlags::BOTTOM_OF_PIPE;
+    let general = vk::ImageLayout::GENERAL;
+    let first = vk::ImageMemoryBarrier::default()
+        .image(plane.image)
+        .subresource_range(Plane::RANGE)
+        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+        .new_layout(general)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+    let last = first
+        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+        .dst_access_mask(vk::AccessFlags::empty())
+        .old_layout(general)
+        .src_queue_family_index(gpu.family)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT);
+    let none = vk::DependencyFlags::empty();
+    // SAFETY: `commands` is being recorded; the buffer holds the region.
+    unsafe {
+        let d = &gpu.device;
+        d.cmd_pipeline_barrier(commands, top, copy, none, &[], &[], &[first]);
+        d.cmd_copy_buffer_to_image(commands, from.buffer, plane.image, general, &regions);
+        d.cmd_pipeline_barrier(commands, copy, bottom, none, &[], &[], &[last]);
+    }
+    gpu.submit(commands, None, None, fence);
+    gpu.wait(fence);
+}
+
+/// Copy an image in `GENERAL` to the CPU, after what `first` records.
+pub fn image_to_buffer(gpu: &Gpu, plane: &Plane, first: impl FnOnce(vk::CommandBuffer)) -> Vec<u8> {
+    let (regions, len) = regions(&[*plane]);
+    let mut to = HostBuffer::new(gpu, len);
+    let (commands, fence) = (gpu.commands(), gpu.fence());
+    gpu.begin(commands);
+    first(commands);
+    let general = vk::ImageLayout::GENERAL;
+    // SAFETY: `commands` is being recorded; the buffer holds the region.
+    unsafe {
+        gpu.device
+            .cmd_copy_image_to_buffer(commands, plane.image, general, to.buffer, &regions)
+    };
+    gpu.submit(commands, None, None, fence);
+    gpu.wait(fence);
+    to.bytes().to_vec()
 }

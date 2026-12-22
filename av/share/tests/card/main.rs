@@ -2,6 +2,8 @@
 //! and does not run them; `.claude/rules/card-share.md` says how to.
 #![cfg(target_os = "linux")]
 
+mod dmabuf;
+mod foreign;
 mod gpu;
 mod pictures;
 

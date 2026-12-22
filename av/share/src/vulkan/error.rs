@@ -21,6 +21,8 @@ pub enum CardError {
     NotEnabled(&'static str),
     /// The card or its driver cannot share such an image.
     Unsupported(&'static str),
+    /// The card cannot read a DMA-BUF with this DRM format modifier.
+    Modifier(u64),
     /// The writer draws on another card, or with another version of the driver: its memory cannot
     /// be opened here.
     OtherCard { writer: CardIds, reader: CardIds },
@@ -53,6 +55,9 @@ impl fmt::Display for CardError {
             CardError::NoVulkan(e) => write!(f, "no Vulkan: {e}"),
             CardError::NotEnabled(what) => write!(f, "the device was made without {what}"),
             CardError::Unsupported(what) => f.write_str(what),
+            CardError::Modifier(m) => {
+                write!(f, "the card cannot read the DRM format modifier {m:#018x}")
+            }
             CardError::OtherCard { writer, reader } => {
                 let what = if writer.device == reader.device {
                     "driver"

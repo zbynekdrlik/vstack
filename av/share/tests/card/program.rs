@@ -6,7 +6,12 @@
 //! then wait). It prints `up` when its pictures can be read.
 //!
 //! `reader NAME BASE COUNT`: read COUNT pictures and print `read=N refused=N wrong=N`.
+//!
+//! `dmabuf NAME BASE FORMAT WIDTH HEIGHT MODIFIER`: draw a picture into a DMA-BUF as Chromium would,
+//! print its descriptor's number, offset and stride, and wait until the standard input closes.
 
+#[cfg(target_os = "linux")]
+mod foreign;
 #[cfg(target_os = "linux")]
 mod gpu;
 #[cfg(target_os = "linux")]
@@ -28,6 +33,13 @@ fn main() {
         }
         ["reader", name, base, count] => {
             reader(&share_name(base, name), count.parse().expect("a number"))
+        }
+        ["dmabuf", _, _, format, width, height, modifier] => {
+            let extent = card_share::vulkan::ash::vk::Extent2D {
+                width: width.parse().expect("a width"),
+                height: height.parse().expect("a height"),
+            };
+            dmabuf(format, extent, modifier.parse().expect("a number"));
         }
         _ => panic!("arguments: {args:?}"),
     }
@@ -134,6 +146,25 @@ fn reader(name: &card_share::ShareName, count: u32) {
         wrong += u32::from(!whole);
     }
     println!("read={read} refused={refused} wrong={wrong}");
+}
+
+#[cfg(target_os = "linux")]
+fn dmabuf(format: &str, extent: card_share::vulkan::ash::vk::Extent2D, modifier: u64) {
+    use card_share::vulkan::ash::vk::QueueFlags;
+    use card_share::vulkan::{DMA_BUF_EXTENSIONS, REQUIRED_EXTENSIONS};
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
+    let extensions = [&REQUIRED_EXTENSIONS[..], &DMA_BUF_EXTENSIONS].concat();
+    let gpu = gpu::Gpu::open_with(QueueFlags::GRAPHICS, QueueFlags::empty(), &extensions);
+    let format = match format {
+        "bgra" => foreign::BGRA,
+        "rgba" => foreign::RGBA,
+        _ => panic!("format: {format}"),
+    };
+    let (fd, offset, stride) = foreign::draw(&gpu, format, extent, modifier);
+    println!("up\n{} {offset} {stride}", fd.as_raw_fd());
+    let _ = std::io::stdin().read_to_end(&mut Vec::new());
 }
 
 #[cfg(not(target_os = "linux"))]

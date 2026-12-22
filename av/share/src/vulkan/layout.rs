@@ -152,6 +152,15 @@ impl Description {
     }
 }
 
+/// Whether a card that offers `known` for a format can read a DMA-BUF of one plane with `modifier`,
+/// to copy from and to sample.
+pub(crate) fn check_modifier(
+    _known: &[vk::DrmFormatModifierPropertiesEXT],
+    _modifier: u64,
+) -> Result<(), CardError> {
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "layout_tests.rs"]
 mod tests;

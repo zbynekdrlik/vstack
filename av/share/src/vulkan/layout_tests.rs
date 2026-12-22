@@ -129,3 +129,31 @@ fn memory_that_does_not_fit_the_pictures_is_refused() {
         Err(CardError::AlreadyOpened)
     ));
 }
+
+#[test]
+fn a_modifier_needs_one_plane_and_both_ways_to_read_it() {
+    use vk::FormatFeatureFlags as F;
+    let both = F::TRANSFER_SRC | F::SAMPLED_IMAGE;
+    let one = |modifier, planes, features| {
+        vk::DrmFormatModifierPropertiesEXT::default()
+            .drm_format_modifier(modifier)
+            .drm_format_modifier_plane_count(planes)
+            .drm_format_modifier_tiling_features(features)
+    };
+    let known = [
+        one(0, 1, both | F::BLIT_SRC),
+        one(1, 2, both),
+        one(2, 1, F::TRANSFER_SRC),
+        one(3, 1, F::SAMPLED_IMAGE),
+        one(4, 1, both),
+    ];
+    let good = |m| match check_modifier(&known, m) {
+        Ok(()) => true,
+        Err(CardError::Modifier(of)) if of == m => false,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        [0, 1, 2, 3, 4, 5].map(good),
+        [true, false, false, false, true, false]
+    );
+}
