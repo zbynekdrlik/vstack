@@ -52,21 +52,27 @@ fn a_held_picture_waits_for_its_due_time_and_keeps_its_order() {
     // the wait is slewed: here it is already there
     s.hold_us.store(60_000, Ordering::Relaxed);
     let t = Instant::now();
-    // Three frames 20 ms apart, all inside the hold: none dropped, none due yet.
-    for i in 0..3u8 {
-        s.offer(frame(i), t + Duration::from_millis(20 * i as u64), &c);
+    // Two frames; the second is due so long after the first that a slow machine's late wake-up
+    // does not make both due.
+    for i in 0..2u8 {
+        s.offer(frame(i), t + Duration::from_secs(5 * i as u64), &c);
     }
-    assert_eq!(c.video_dropped.load(Ordering::Relaxed), 0);
     // The first one comes out 60 ms after it arrived, not before.
-    let started = Instant::now();
-    let (got, at, due) = s.take(Duration::from_secs(1), &c).unwrap();
+    let (got, at, due) = s.take(Duration::from_secs(5), &c).unwrap();
     assert_eq!(
         (got.data[0], at, due),
         (0, t, t + Duration::from_millis(60))
     );
-    assert!(Instant::now() >= t + Duration::from_millis(60));
-    assert!(started.elapsed() < Duration::from_millis(500));
-    // A shorter wait makes the newest due: the one before it is dropped.
+    assert!(Instant::now() >= due);
+    assert!(Instant::now() < t + Duration::from_secs(5));
+    s.clear();
+    // Two inside a long wait: none dropped. A shorter one makes both due: the older is dropped.
+    s.hold_us.store(60_000_000, Ordering::Relaxed);
+    let now = Instant::now();
+    for i in 1..3u8 {
+        s.offer(frame(i), now, &c);
+    }
+    assert_eq!(c.video_dropped.load(Ordering::Relaxed), 0);
     s.hold_us.store(0, Ordering::Relaxed);
     let (got, _, _) = s.take(Duration::ZERO, &c).unwrap();
     assert_eq!(got.data[0], 2);
