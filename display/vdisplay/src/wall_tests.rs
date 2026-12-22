@@ -255,7 +255,7 @@ fn screens_that_show_different_pictures_of_one_sender_have_one_sender() {
 }
 
 #[test]
-fn a_due_time_holds_a_second_and_the_older_pictures_too() {
+fn a_due_time_holds_a_while_and_the_older_pictures_too() {
     let w = Wall::default();
     let t = Instant::now() + Duration::from_secs(1);
     let first = w.due(&key("A"), code(0), t, RESERVE);
@@ -268,9 +268,9 @@ fn a_due_time_holds_a_second_and_the_older_pictures_too() {
             RESERVE,
         );
     }
-    assert_eq!(w.due(&key("B"), code(0), t + us(500_000), RESERVE), first);
-    // exactly a second after it was due it is no timecode any more
-    let at = first + Duration::from_secs(1);
+    assert_eq!(w.due(&key("B"), code(0), t + us(90_000), RESERVE), first);
+    // 100 ms after the first screen got it, it is another picture's
+    let at = t + us(100_000);
     assert_eq!(w.due(&key("B"), code(0), at - us(1), RESERVE), first);
     assert_eq!(w.due(&key("B"), code(0), at, RESERVE), at + RESERVE);
 }
@@ -401,25 +401,94 @@ fn a_seat_tells_its_own_screen_s_problem() {
     assert!(seat.problem().unwrap().contains("another rate than B"));
 }
 
-/// The sender's clock set back by half a second, less than a new clock's step.
+/// The sender's clock set back by half a second, less than a new clock's step: to timecodes it
+/// has used already, or to others.
 #[test]
 fn a_smaller_step_back_is_followed_after_half_a_second() {
+    let near = |a: Instant, b: Instant| a.max(b) - a.min(b) < us(200);
+    for (back, used) in [(5_000_000, true), (5_000_007, false)] {
+        let w = Wall::default();
+        let (a, b) = (key("A"), key("B"));
+        let t = Instant::now() + Duration::from_secs(1);
+        let at = |n: u64| t + PERIOD * n as u32;
+        for n in 0..60 {
+            w.due(&a, code(n), at(n), RESERVE);
+            w.due(&b, code(n), at(n), RESERVE);
+        }
+        for n in 60..200 {
+            // the other screen asks first now
+            let due = w.due(&b, code(n) - back, at(n), RESERVE);
+            assert_eq!(w.due(&a, code(n) - back, at(n), RESERVE), due, "{n}");
+            let ready = (used && n < 90) || n >= 92;
+            if ready || n < 89 {
+                assert_eq!(near(due, at(n) + RESERVE), ready, "picture {n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_timecode_that_stands_still_has_only_its_arrival() {
     let w = Wall::default();
-    let a = key("A");
     let t = Instant::now() + Duration::from_secs(1);
-    let at = |n: u64| t + PERIOD * n as u32;
-    for n in 0..60 {
-        w.due(&a, code(n), at(n), RESERVE);
+    for n in 0..200 {
+        let at = t + PERIOD * n;
+        assert_eq!(w.due(&key("A"), 77, at, RESERVE), at + RESERVE);
     }
-    let back = |n: u64| code(n) - 5_000_000;
-    for n in 60..89 {
-        assert!(w.due(&a, back(n), at(n), RESERVE) < at(n), "picture {n}");
+}
+
+#[test]
+fn a_picture_without_a_timecode_keeps_clear_of_the_refreshes_too() {
+    let w = Wall::default();
+    let t = Instant::now() + Duration::from_secs(1);
+    w.shown(&key("A"), 1, t, PERIOD);
+    w.shown(&key("B"), 1, t + us(1_829), PERIOD);
+    let refresh = t + PERIOD * 3;
+    let due = w.due(&key("A"), 0, refresh - us(500) - RESERVE, RESERVE);
+    assert_eq!(due, refresh + us(1_829) + us(500));
+}
+
+/// vstack#130 review: a screen of another sender that paused came back into the others' step.
+#[test]
+fn a_screen_of_another_sender_stays_apart_after_a_pause() {
+    let w = Wall::default();
+    let (a, b, c) = (key("A"), key("B"), key("C"));
+    let t = Instant::now() + Duration::from_secs(1);
+    for n in 0..600u64 {
+        let at = t + PERIOD * n as u32;
+        let due = w.due(&a, code(n), at, RESERVE);
+        assert_eq!(w.due(&b, code(n), at, RESERVE), due);
+        // C's clock runs 300 ms ahead of theirs; it pauses for two seconds
+        if !(300..420).contains(&n) {
+            w.due(&c, code(n) + 3_000_007, at, RESERVE);
+        }
+        if n > 200 {
+            assert!(due >= at + RESERVE - us(200), "picture {n}");
+        }
     }
-    for n in 92..200 {
-        let due = w.due(&a, back(n), at(n), RESERVE);
-        let off = due.max(at(n) + RESERVE) - due.min(at(n) + RESERVE);
-        assert!(off < us(200), "picture {n}: {off:?}");
-    }
+    assert!(w.problem("C").unwrap().contains("another sender"));
+    assert_eq!(w.problem("A"), None);
+}
+
+/// Outputs right at the limit do not change their mind with every refresh.
+#[test]
+fn outputs_that_had_no_common_moment_must_come_closer_for_one() {
+    let w = Wall::default();
+    let (a, b) = (key("A"), key("B"));
+    let t = Instant::now() + Duration::from_secs(1);
+    let far = PERIOD / 2 - us(3_500);
+    let apart = |spread: Duration| {
+        w.shown(&a, 1, t, PERIOD);
+        w.shown(&b, 1, t + spread, PERIOD);
+        w.due(&a, 0, t, RESERVE);
+        w.problem("A").is_some_and(|p| p.contains("too far apart"))
+    };
+    assert!(!apart(far));
+    assert!(apart(far + us(1)));
+    assert!(apart(far));
+    assert!(apart(far - us(999)));
+    assert!(!apart(far - us(1_000)));
+    assert!(!apart(far));
 }
 
 #[test]

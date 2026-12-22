@@ -2164,7 +2164,6 @@ fn a_wall_s_picture_that_missed_its_refresh_is_left_out_for_the_next() {
     assert_eq!(take(ms(500)), Some(4));
     assert_eq!(take(ms(1)), None);
     assert_eq!(c.video_dropped.load(Ordering::Relaxed), 2);
-    assert_eq!(c.wall_late.load(Ordering::Relaxed), 2);
 }
 
 #[test]
@@ -2223,8 +2222,7 @@ fn a_wall_s_picture_waits_for_the_reserve_and_not_for_the_sound() {
         stop.clone(),
     );
     let drawer = std::thread::spawn(move || draw_frames(&LoopCanvas, &p, &a, &sh, &cc, &st));
-    let show = |timecode_100ns| {
-        let at = Instant::now();
+    let show_from = |timecode_100ns, at: Instant| {
         let f = ReceivedFrame {
             timecode_100ns,
             ..bgrx(1)
@@ -2233,7 +2231,12 @@ fn a_wall_s_picture_waits_for_the_reserve_and_not_for_the_sound() {
         let (d, _, due) = shared.take(Duration::from_secs(5), &c).expect("drawn");
         (d.timecode, due.saturating_duration_since(at))
     };
+    let show = |timecode_100ns| show_from(timecode_100ns, Instant::now());
     let first = show(17_000_000_000_000_000);
+    assert_eq!(c.wall_late.load(Ordering::Relaxed), 0);
+    // 60 ms on its way with a reserve of 50: too late
+    show_from(0, Instant::now() - Duration::from_millis(60));
+    assert_eq!(c.wall_late.load(Ordering::Relaxed), 1);
     tx.send(wall_config(None)).unwrap();
     let alone = show(17_000_000_000_166_667);
     // alone, the wait for the sound is its own and stays
