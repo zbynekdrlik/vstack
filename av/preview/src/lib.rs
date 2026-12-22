@@ -176,39 +176,32 @@ impl Format {
 
 const BLACK: [u8; 4] = [0, 0, 0, 255];
 
-/// `(k * c) / 256` for each chroma byte, `c` = byte - 128, in Rust's integer division (towards 0).
-const fn chroma_table(k: i32) -> [i32; 256] {
+/// `k * (byte - zero) + round` for each byte, in 1/65536.
+const fn table(k: i32, zero: i32, round: i32) -> [i32; 256] {
     let mut t = [0; 256];
     let mut i = 0;
     while i < 256 {
-        t[i] = (k * (i as i32 - 128)) / 256;
+        t[i] = k * (i as i32 - zero) + round;
         i += 1;
     }
     t
 }
 
-/// BT.601's chroma terms by table, so a pixel costs adds and clamps (vstack#119: converting pixel
+/// BT.709's terms by table, so a pixel costs adds, shifts and clamps (vstack#119: converting pixel
 /// by pixel through [`sample`] was most of layout 3's 36 % of a core on cam5).
-static RV: [i32; 256] = chroma_table(359);
-static GU: [i32; 256] = chroma_table(88);
-static GV: [i32; 256] = chroma_table(183);
-static BU: [i32; 256] = chroma_table(454);
+static YT: [i32; 256] = table(76_309, 16, 32_768);
+static RV: [i32; 256] = table(117_489, 128, 0);
+static GU: [i32; 256] = table(-13_975, 128, 0);
+static GV: [i32; 256] = table(-34_925, 128, 0);
+static BU: [i32; 256] = table(138_438, 128, 0);
 
-/// BT.601 to BGRA, the same integer formula as the display's full-screen conversion.
-fn bt601(y: i32, u: i32, v: i32) -> [u8; 4] {
-    let r = (y + (359 * v) / 256).clamp(0, 255) as u8;
-    let g = (y - (88 * u) / 256 - (183 * v) / 256).clamp(0, 255) as u8;
-    let b = (y + (454 * u) / 256).clamp(0, 255) as u8;
-    [b, g, r, 255]
-}
-
-/// [`bt601`] from the bytes as stored (`u`, `v` biased by 128), by table.
-fn bt601_bytes(y: u8, u: u8, v: u8) -> [u8; 4] {
-    let (y, u, v) = (y as i32, u as usize, v as usize);
-    let r = (y + RV[v]).clamp(0, 255) as u8;
-    let g = (y - GU[u] - GV[v]).clamp(0, 255) as u8;
-    let b = (y + BU[u]).clamp(0, 255) as u8;
-    [b, g, r, 255]
+/// One video pixel for the monitor, as BGRA: BT.709 in the limited range (black 16, white 235), as
+/// the capture cards and NDI deliver it, to full-range RGB (vstack#133: put through unchanged,
+/// black was grey). `u` and `v` as stored.
+pub fn bt709(y: u8, u: u8, v: u8) -> [u8; 4] {
+    let (y, u, v) = (YT[y as usize], u as usize, v as usize);
+    let c = |x: i32| (x >> 16).clamp(0, 255) as u8;
+    [c(y + BU[u]), c(y + GU[u] + GV[v]), c(y + RV[v]), 255]
 }
 
 /// The BGRA pixel at (`x`, `y`); black outside the picture or its bytes.
@@ -229,7 +222,7 @@ fn sample(p: &Picture, format: Format, x: u32, y: u32) -> [u8; 4] {
                 (m[1], m[0], m[3], m[2])
             };
             let luma = if x & 1 == 0 { y0 } else { y1 };
-            bt601(luma as i32, u as i32 - 128, v as i32 - 128)
+            bt709(luma, u, v)
         }
         Format::Bgra | Format::Rgba => {
             let i = row + x as usize * 4;
@@ -328,12 +321,12 @@ impl Columns {
         match format {
             Format::Uyvy => {
                 for (px, &(g, l)) in pairs {
-                    *px = bt601_bytes(line[l], line[g], line[g + 2]);
+                    *px = bt709(line[l], line[g], line[g + 2]);
                 }
             }
             Format::Yuyv => {
                 for (px, &(g, l)) in pairs {
-                    *px = bt601_bytes(line[l], line[g + 1], line[g + 3]);
+                    *px = bt709(line[l], line[g + 1], line[g + 3]);
                 }
             }
             Format::Bgra => {

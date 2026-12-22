@@ -225,9 +225,13 @@ impl FramebufferDisplay {
         let fourcc_str = std::str::from_utf8(&fourcc_bytes).unwrap_or("????");
 
         match fourcc_str {
-            "UYVY" => Ok(self.uyvy_to_bgra(data, width, height)),
+            "UYVY" => Ok(convert_uyvy_to_bgra(data, width, height)),
             // issue 1501: the local camera preview hands the capture's YUYV frames.
-            "YUYV" => Ok(self.uyvy_to_bgra(&crate::preview_tap::yuyv_to_uyvy(data), width, height)),
+            "YUYV" => Ok(convert_uyvy_to_bgra(
+                &crate::preview_tap::yuyv_to_uyvy(data),
+                width,
+                height,
+            )),
             "BGRA" | "BGRX" => Ok(data.to_vec()),
             "RGBA" => Ok(self.rgba_to_bgra(data)),
             _ => {
@@ -236,50 +240,9 @@ impl FramebufferDisplay {
                     fourcc_str,
                     fourcc
                 );
-                Ok(self.uyvy_to_bgra(data, width, height))
+                Ok(convert_uyvy_to_bgra(data, width, height))
             }
         }
-    }
-
-    /// Convert UYVY to BGRA
-    fn uyvy_to_bgra(&self, uyvy: &[u8], width: u32, height: u32) -> Vec<u8> {
-        let mut bgra = Vec::with_capacity((width * height * 4) as usize);
-
-        for y in 0..height as usize {
-            for x in (0..width as usize).step_by(2) {
-                let idx = (y * width as usize + x) * 2;
-                if idx + 3 >= uyvy.len() {
-                    break;
-                }
-
-                let u = uyvy[idx] as i32 - 128;
-                let y0 = uyvy[idx + 1] as i32;
-                let v = uyvy[idx + 2] as i32 - 128;
-                let y1 = uyvy[idx + 3] as i32;
-
-                // YUV to RGB (BT.601)
-                let r0 = (y0 + (359 * v) / 256).clamp(0, 255) as u8;
-                let g0 = (y0 - (88 * u) / 256 - (183 * v) / 256).clamp(0, 255) as u8;
-                let b0 = (y0 + (454 * u) / 256).clamp(0, 255) as u8;
-
-                let r1 = (y1 + (359 * v) / 256).clamp(0, 255) as u8;
-                let g1 = (y1 - (88 * u) / 256 - (183 * v) / 256).clamp(0, 255) as u8;
-                let b1 = (y1 + (454 * u) / 256).clamp(0, 255) as u8;
-
-                // BGRA format
-                bgra.push(b0);
-                bgra.push(g0);
-                bgra.push(r0);
-                bgra.push(255);
-
-                bgra.push(b1);
-                bgra.push(g1);
-                bgra.push(r1);
-                bgra.push(255);
-            }
-        }
-
-        bgra
     }
 
     /// Convert RGBA to BGRA (swap R and B)
@@ -356,7 +319,7 @@ impl FramebufferDisplay {
 // Standalone conversion functions for testing and potential reuse
 // These mirror the FramebufferDisplay methods but don't require a framebuffer
 
-/// Convert UYVY to BGRA (standalone version for testing)
+/// Convert UYVY to BGRA for the monitor, with layout 3's conversion ([`preview_layout::bt709`])
 pub fn convert_uyvy_to_bgra(uyvy: &[u8], width: u32, height: u32) -> Vec<u8> {
     let mut bgra = Vec::with_capacity((width * height * 4) as usize);
 
@@ -367,30 +330,9 @@ pub fn convert_uyvy_to_bgra(uyvy: &[u8], width: u32, height: u32) -> Vec<u8> {
                 break;
             }
 
-            let u = uyvy[idx] as i32 - 128;
-            let y0 = uyvy[idx + 1] as i32;
-            let v = uyvy[idx + 2] as i32 - 128;
-            let y1 = uyvy[idx + 3] as i32;
-
-            // YUV to RGB (BT.601)
-            let r0 = (y0 + (359 * v) / 256).clamp(0, 255) as u8;
-            let g0 = (y0 - (88 * u) / 256 - (183 * v) / 256).clamp(0, 255) as u8;
-            let b0 = (y0 + (454 * u) / 256).clamp(0, 255) as u8;
-
-            let r1 = (y1 + (359 * v) / 256).clamp(0, 255) as u8;
-            let g1 = (y1 - (88 * u) / 256 - (183 * v) / 256).clamp(0, 255) as u8;
-            let b1 = (y1 + (454 * u) / 256).clamp(0, 255) as u8;
-
-            // BGRA format
-            bgra.push(b0);
-            bgra.push(g0);
-            bgra.push(r0);
-            bgra.push(255);
-
-            bgra.push(b1);
-            bgra.push(g1);
-            bgra.push(r1);
-            bgra.push(255);
+            let (u, y0, v, y1) = (uyvy[idx], uyvy[idx + 1], uyvy[idx + 2], uyvy[idx + 3]);
+            bgra.extend_from_slice(&preview_layout::bt709(y0, u, v));
+            bgra.extend_from_slice(&preview_layout::bt709(y1, u, v));
         }
     }
 
