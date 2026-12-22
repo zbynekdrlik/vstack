@@ -48,37 +48,45 @@ impl Gpu {
     }
 
     pub fn open_with(want: vk::QueueFlags, not: vk::QueueFlags, extensions: &[&CStr]) -> Self {
+        let (entry, instance, physical) = the_card();
+        // SAFETY: the card belongs to the instance.
+        let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
+        let family = families
+            .iter()
+            .position(|f| f.queue_flags.contains(want) && !f.queue_flags.intersects(not))
+            .expect("a queue family") as u32;
+        let mut none = vk::PhysicalDeviceFeatures2::default();
+        let one = [(family, 1)];
+        Self::make((entry, instance, physical), &one, extensions, &mut none)
+    }
+
+    /// With `queues` of a family and how many of it, the first family's first one for this program,
+    /// and the features in `more` beside the timeline semaphore.
+    pub fn make(
+        (entry, instance, physical): (ash::Entry, ash::Instance, vk::PhysicalDevice),
+        queues: &[(u32, usize)],
+        extensions: &[&CStr],
+        more: &mut dyn vk::ExtendsDeviceCreateInfo,
+    ) -> Self {
+        let family = queues[0].0;
+        let queues: Vec<_> = queues
+            .iter()
+            .map(|(family, count)| {
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(*family)
+                    .queue_priorities(&[1.0; 4][..*count])
+            })
+            .collect();
+        let names: Vec<_> = extensions.iter().map(|e| e.as_ptr()).collect();
+        let mut timeline =
+            vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
+        let info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .enabled_extension_names(&names)
+            .push_next(&mut timeline)
+            .push_next(more);
         // SAFETY: plain Vulkan set-up; every handle comes from the call before.
         unsafe {
-            let entry = ash::Entry::load().expect("libvulkan.so.1");
-            let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
-            let info = vk::InstanceCreateInfo::default().application_info(&app);
-            let instance = entry.create_instance(&info, None).expect(
-                "a Vulkan instance: this needs an NVIDIA card, see .claude/rules/card-share.md",
-            );
-            let cards = instance.enumerate_physical_devices().expect("the cards");
-            let nvidia = |p: &vk::PhysicalDevice| {
-                instance.get_physical_device_properties(*p).vendor_id == 0x10de
-            };
-            let physical = cards
-                .into_iter()
-                .find(nvidia)
-                .expect("an NVIDIA card, see .claude/rules/card-share.md");
-            let families = instance.get_physical_device_queue_family_properties(physical);
-            let family = families
-                .iter()
-                .position(|f| f.queue_flags.contains(want) && !f.queue_flags.intersects(not))
-                .expect("a queue family") as u32;
-            let queues = [vk::DeviceQueueCreateInfo::default()
-                .queue_family_index(family)
-                .queue_priorities(&[1.0])];
-            let names: Vec<_> = extensions.iter().map(|e| e.as_ptr()).collect();
-            let mut timeline =
-                vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
-            let info = vk::DeviceCreateInfo::default()
-                .queue_create_infos(&queues)
-                .enabled_extension_names(&names)
-                .push_next(&mut timeline);
             let device = instance
                 .create_device(physical, &info, None)
                 .expect("a device");
@@ -230,6 +238,28 @@ impl Gpu {
                 .expect("bind");
             (buffer, memory)
         }
+    }
+}
+
+/// The NVIDIA card. Panics without one.
+pub fn the_card() -> (ash::Entry, ash::Instance, vk::PhysicalDevice) {
+    // SAFETY: plain Vulkan set-up; every handle comes from the call before.
+    unsafe {
+        let entry = ash::Entry::load().expect("libvulkan.so.1");
+        let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
+        let info = vk::InstanceCreateInfo::default().application_info(&app);
+        let instance = entry.create_instance(&info, None).expect(
+            "a Vulkan instance: this needs an NVIDIA card, see .claude/rules/card-share.md",
+        );
+        let cards = instance.enumerate_physical_devices().expect("the cards");
+        let nvidia = |p: &vk::PhysicalDevice| {
+            instance.get_physical_device_properties(*p).vendor_id == 0x10de
+        };
+        let physical = cards
+            .into_iter()
+            .find(nvidia)
+            .expect("an NVIDIA card, see .claude/rules/card-share.md");
+        (entry, instance, physical)
     }
 }
 

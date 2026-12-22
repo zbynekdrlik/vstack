@@ -91,6 +91,8 @@ jobs:
         run: cargo nextest run --locked -p frame-tap
       - name: Run tests (card-share)
         run: cargo nextest run --locked -p card-share
+      - name: Run tests (card-encode)
+        run: cargo nextest run --locked -p card-encode --all-features
       - name: Run tests (preview-layout)
         run: cargo nextest run --locked -p preview-layout
       - name: Run tests (vdisplay)
@@ -226,10 +228,11 @@ jobs:
       # only by a commit. cambox keeps its own floor in `Code Coverage (cambox)` (vstack#72).
       # Ignored (vstack#131): card-share's code that only runs on a graphics card, which CI has not;
       # its tests run by hand on dev1 (.claude/rules/card-share.md). Its layouts and the core count.
+      # Likewise card-encode's (.claude/rules/card-encode.md). Its settings, packets and errors count.
       - name: Coverage (fails under the threshold)
         run: >-
           cargo llvm-cov nextest --locked --workspace --exclude vcapture --all-features
-          --ignore-filename-regex 'av/share/src/vulkan/(device|dmabuf|image|timeline|writer|reader)\.rs'
+          --ignore-filename-regex 'av/share/src/vulkan/(device|dmabuf|image|timeline|writer|reader)\.rs|av/encode/src/vulkan/(device|encoder|image|load)\.rs'
           --fail-under-lines 93
 
   cambox-coverage:
