@@ -67,6 +67,8 @@ impl Process {
         let mut child = Command::new(env!("CARGO_BIN_EXE_card-share-read"))
             .args(["vswitcher/crew", "--base"])
             .arg(base.0.path())
+            // far more than a test takes: a writer that never closes must not hang it
+            .args(["--seconds", "20"])
             .stdout(Stdio::piped())
             .spawn()
             .expect("start card-share-read");
