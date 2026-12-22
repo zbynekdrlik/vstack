@@ -181,17 +181,21 @@ fn judge_window(c: &ScreenConfig, w: &HealthWindow, out: &mut Vec<(Health, Strin
             "pictures arrive but none reaches the screen (HDMI output)".to_string(),
         ));
     } else {
-        let late = c.video.wall_reserve_ms;
-        if let Some(ms) = late.filter(|_| r.wall_late_ps >= WALL_LATE_WARN_PS) {
-            // the drops it causes are not told as a second reason
-            out.push((
-                Health::Warn,
-                format!(
-                    "{:.1} pictures/s come too late for the wall: raise wall_reserve_ms ({ms})",
-                    r.wall_late_ps
-                ),
-            ));
-        } else if r.video_dropped_ps >= DROPS_WARN_PS {
+        let mut reserve_cures = 0.0;
+        if let Some(ms) = c.video.wall_reserve_ms {
+            if r.wall_late_ps >= WALL_LATE_WARN_PS {
+                // a late picture costs at most itself: those drops are not a second reason
+                reserve_cures = r.wall_late_ps;
+                out.push((
+                    Health::Warn,
+                    format!(
+                        "{:.1} pictures/s come too late for the wall: raise wall_reserve_ms ({ms})",
+                        r.wall_late_ps
+                    ),
+                ));
+            }
+        }
+        if r.video_dropped_ps - reserve_cures >= DROPS_WARN_PS {
             out.push((
                 Health::Warn,
                 format!(
@@ -408,6 +412,13 @@ mod tests {
         });
         assert_eq!((h, p.len()), (Health::Warn, 1), "{p:?}");
         assert!(p[0].contains("frames/s dropped"), "{p:?}");
+        // both: a sender faster than the output, and pictures too late
+        let (h, p) = verdict(|s, c| {
+            w(s).rates.video_dropped_ps = 10.0;
+            w(s).rates.wall_late_ps = 0.6;
+            c.video.wall_reserve_ms = Some(15);
+        });
+        assert_eq!((h, p.len()), (Health::Warn, 2), "{p:?}");
         let (h, p) = verdict(|s, _| s.wall_problem = Some("two senders".into()));
         assert_eq!(h, Health::Warn);
         assert!(p[0].contains("two senders"), "{p:?}");

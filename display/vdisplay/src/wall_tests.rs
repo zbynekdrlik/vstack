@@ -83,7 +83,8 @@ fn play(ppm: f64, secs: u64) -> Vec<(u64, u64)> {
     for (k, p) in keys.iter().zip(phases) {
         w.shown(k, 0, t + p, PERIOD);
     }
-    // the refresh each output shows picture n in: the first whose flip can still be queued
+    // the refresh each output shows picture n in: the first whose flip can still be queued, which
+    // took up to 2.5 ms on cam3
     let mut last: Option<u64> = None;
     let (mut repeats, mut lost) = (0, 0);
     for n in 0..secs * 60 {
@@ -91,7 +92,7 @@ fn play(ppm: f64, secs: u64) -> Vec<(u64, u64)> {
         let at = t + Duration::from_nanos(ns as u64);
         let due = w.due(&key("A"), code(0) + (ns / 100.0) as i64, at, RESERVE);
         let shown = phases.map(|p| {
-            let since = (due + us(1_000)).duration_since(t + p).as_nanos();
+            let since = (due + us(3_900)).duration_since(t + p).as_nanos();
             (since / PERIOD.as_nanos() + 1) as u64
         });
         assert_eq!(shown[0], shown[1], "picture {n}");
@@ -137,7 +138,7 @@ fn an_output_that_shows_a_picture_a_refresh_later_is_told() {
 fn an_output_that_stopped_is_left_out() {
     let w = Wall::default();
     let t = Instant::now();
-    // 2.7 ms before B's phase: with A in the span a due time 3 ms before B's refresh moves
+    // 2.7 ms before B's phase: with A in the span a due time 5 ms before B's refresh moves
     w.shown(&key("A"), 1, t, PERIOD);
     w.shown(&key("B"), 1, t + us(2_742), PERIOD);
     // the reserve fits before it
@@ -152,15 +153,15 @@ fn an_output_that_stopped_is_left_out() {
         let off = a.max(b) - a.min(b);
         assert!(off < us(1), "{off:?} apart");
     };
-    near(due(3_000, refresh), refresh + us(500));
+    near(due(5_000, refresh), refresh + us(1_500));
     // 1.5 s later only B refreshes
     let last = t + us(2_742) + PERIOD * 90;
     w.shown(&key("B"), 2, last, PERIOD);
     let refresh = last + PERIOD * 3;
     // past the hysteresis' reach first, so the last move no longer counts
     near(due(8_000, refresh), refresh - us(8_000));
-    near(due(3_000, refresh), refresh - us(3_000));
-    near(due(1_900, refresh), refresh + us(500));
+    near(due(5_000, refresh), refresh - us(5_000));
+    near(due(3_900, refresh), refresh + us(1_500));
 }
 
 #[test]
@@ -331,9 +332,11 @@ fn an_output_that_stopped_a_second_ago_is_no_problem() {
     }
 }
 
-/// The span around one output's refresh to the nanosecond, with a period of odd length.
+/// The span around one output's refresh to the nanosecond, with a period of odd length. The card's
+/// stamps of one output's refreshes lie up to 0.67 ms apart (cam3, 22.12.2026): due 0.5 ms after
+/// one, a picture was taken as due before it and left out.
 #[test]
-fn a_due_time_moves_to_half_a_millisecond_after_the_refresh() {
+fn a_due_time_moves_to_a_millisecond_and_a_half_after_the_refresh() {
     let period = Duration::from_nanos(16_666_341);
     let t = Instant::now() + Duration::from_secs(2);
     let w = Wall::default();
@@ -347,7 +350,7 @@ fn a_due_time_moves_to_half_a_millisecond_after_the_refresh() {
     w.shown(&key("B"), 1, t, period);
     let refresh = t + period * 3;
     let due = |w: &Wall, n: u64, at: Instant| w.due(&key("A"), n as i64, at - RESERVE, RESERVE);
-    assert_eq!(due(&w, 1, refresh), refresh + us(500));
+    assert_eq!(due(&w, 1, refresh), refresh + us(1_500));
 }
 
 #[test]
@@ -367,23 +370,23 @@ fn a_due_time_at_the_span_s_end_is_clear_of_it() {
         )
     };
     let near = |a: Instant, b: Instant| a.max(b) - a.min(b) < us(1);
-    let end = refresh + us(500);
+    let end = refresh + us(1_500);
     assert_eq!(due(end), end);
-    // not moved: the reach before the refresh is 2 ms, not 3
-    let early = refresh + PERIOD - us(2_500);
+    // not moved: the reach before the refresh is 4 ms, not 5
+    let early = refresh + PERIOD - us(4_500);
     assert!(near(due(early), early));
 }
 
 #[test]
-fn a_span_of_exactly_half_a_period_still_has_a_common_moment() {
+fn a_span_right_at_the_limit_still_has_a_common_moment() {
     let w = Wall::default();
     let t = Instant::now() + Duration::from_secs(1);
-    let spread = PERIOD / 2 - us(3_500);
+    let spread = PERIOD / 2 - us(2_000);
     w.shown(&key("A"), 1, t, PERIOD);
     w.shown(&key("B"), 1, t + spread, PERIOD);
     let refresh = t + PERIOD * 3;
     let due = w.due(&key("A"), 1, refresh - RESERVE, RESERVE);
-    assert_eq!(due, refresh + spread + us(500));
+    assert_eq!(due, refresh + spread + us(1_500));
 }
 
 #[test]
@@ -445,7 +448,7 @@ fn a_picture_without_a_timecode_keeps_clear_of_the_refreshes_too() {
     w.shown(&key("B"), 1, t + us(1_829), PERIOD);
     let refresh = t + PERIOD * 3;
     let due = w.due(&key("A"), 0, refresh - us(500) - RESERVE, RESERVE);
-    assert_eq!(due, refresh + us(1_829) + us(500));
+    assert_eq!(due, refresh + us(1_829) + us(1_500));
 }
 
 /// vstack#130 review: a screen of another sender that paused came back into the others' step.
@@ -470,25 +473,48 @@ fn a_screen_of_another_sender_stays_apart_after_a_pause() {
     assert_eq!(w.problem("A"), None);
 }
 
+/// The first picture is due before any output has shown one.
+#[test]
+fn a_wall_that_starts_has_a_common_moment_up_to_the_limit() {
+    let t = Instant::now() + Duration::from_secs(1);
+    // 60 Hz outputs 6.3 ms apart, and 120 Hz ones 1.8 ms
+    for (spread, period) in [(us(6_300), PERIOD), (us(1_800), PERIOD / 2)] {
+        let w = Wall::default();
+        let (a, b) = (key("A"), key("B"));
+        w.due(&a, code(0), t, RESERVE);
+        w.due(&b, code(0), t, RESERVE);
+        w.shown(&a, code(0), t, period);
+        w.shown(&b, code(0), t + spread, period);
+        w.due(&a, code(1), t + PERIOD, RESERVE);
+        assert_eq!(w.problem("A"), None, "{spread:?}");
+    }
+}
+
 /// Outputs right at the limit do not change their mind with every refresh.
 #[test]
 fn outputs_that_had_no_common_moment_must_come_closer_for_one() {
     let w = Wall::default();
     let (a, b) = (key("A"), key("B"));
     let t = Instant::now() + Duration::from_secs(1);
-    let far = PERIOD / 2 - us(3_500);
+    let far = PERIOD / 2 - us(2_000);
+    let refreshes = std::cell::Cell::new(0);
+    // told after the refreshes of five seconds, which settle a phase
     let apart = |spread: Duration| {
-        w.shown(&a, 1, t, PERIOD);
-        w.shown(&b, 1, t + spread, PERIOD);
-        w.due(&a, 0, t, RESERVE);
+        for _ in 0..300 {
+            let at = t + PERIOD * refreshes.get();
+            refreshes.set(refreshes.get() + 1);
+            w.shown(&a, 1, at, PERIOD);
+            w.shown(&b, 1, at + spread, PERIOD);
+            w.due(&a, 0, at, RESERVE);
+        }
         w.problem("A").is_some_and(|p| p.contains("too far apart"))
     };
-    assert!(!apart(far));
-    assert!(apart(far + us(1)));
-    assert!(apart(far));
-    assert!(apart(far - us(999)));
-    assert!(!apart(far - us(1_000)));
-    assert!(!apart(far));
+    assert!(!apart(far - us(1)));
+    assert!(apart(far + us(2)));
+    assert!(apart(far - us(1)));
+    assert!(apart(far - us(298)));
+    assert!(!apart(far - us(302)));
+    assert!(!apart(far - us(1)));
 }
 
 #[test]
@@ -523,7 +549,7 @@ fn without_a_common_moment_each_output_keeps_clear_of_its_own_refresh() {
             let w = &w;
             let at = |before: Duration| refresh - before - RESERVE;
             // no timecode: due by its arrival alone
-            assert_eq!(w.due(k, 0, at(us(500)), RESERVE), refresh + us(500));
+            assert_eq!(w.due(k, 0, at(us(500)), RESERVE), refresh + us(1_500));
             assert_eq!(w.due(k, 0, at(us(6_000)), RESERVE), refresh - us(6_000));
         }
     }
@@ -552,4 +578,148 @@ fn pictures_without_a_timecode_are_not_compared_and_said() {
     let later = t + Duration::from_secs(2);
     assert!(!w.shown(&b, 9, later, PERIOD));
     assert!(w.shown(&a, 9, later + PERIOD, PERIOD));
+}
+
+/// At 120 Hz the moments kept clear take most of a period: what is left must still be one.
+#[test]
+fn a_fast_output_s_span_leaves_a_part_of_the_period() {
+    let period = PERIOD / 2;
+    let t = Instant::now() + Duration::from_secs(1);
+    let apart = |spread: Duration| {
+        let w = Wall::default();
+        w.shown(&key("A"), 1, t, period);
+        w.shown(&key("B"), 1, t + spread, period);
+        w.problem("A").is_some()
+    };
+    let far = period - us(6_500);
+    assert!(!apart(far));
+    assert!(apart(far + us(1)));
+}
+
+#[test]
+fn pictures_exactly_a_step_late_are_late_and_a_little_more_is_a_step() {
+    for (late, moved) in [(us(20_000), us(0)), (us(20_001), us(20_001))] {
+        let w = Wall::default();
+        let t = Instant::now() + Duration::from_secs(1);
+        let due = |ms: u64, late: Duration| {
+            let at = t + Duration::from_millis(ms);
+            let due = w.due(&key("A"), code(0) + ms as i64 * 10_000, at + late, RESERVE);
+            due.duration_since(at)
+        };
+        assert_eq!(due(0, us(0)), RESERVE);
+        for ms in (10..500).step_by(10) {
+            assert_eq!(due(ms, late), RESERVE, "{ms} ms");
+        }
+        assert_eq!(due(600, late), RESERVE + moved);
+    }
+}
+
+/// A timecode that stands still says nothing of its sender: no other screen's pictures are missed.
+#[test]
+fn a_timecode_that_stands_still_makes_no_other_sender() {
+    let w = Wall::default();
+    let t = Instant::now() + Duration::from_secs(1);
+    for n in 0..300 {
+        let at = t + PERIOD * n;
+        w.due(&key("A"), code(0), at, RESERVE);
+        w.due(&key("B"), 0, at, RESERVE);
+    }
+    assert_eq!(w.problem("A"), None);
+}
+
+/// An output without a mode has no period.
+#[test]
+fn an_output_without_a_period_moves_nothing() {
+    let w = Wall::default();
+    let t = Instant::now() + Duration::from_secs(1);
+    for n in 0..2 {
+        w.shown(&key("A"), 1, t + PERIOD * n, Duration::ZERO);
+        assert_eq!(w.due(&key("A"), 0, t, RESERVE), t + RESERVE);
+    }
+}
+
+#[test]
+fn a_screen_whose_pictures_stopped_a_second_ago_is_no_company() {
+    let t = Instant::now() + Duration::from_secs(3);
+    let sec = Duration::from_secs(1);
+    for (after, told) in [(sec - us(1), true), (sec, false), (sec * 2, false)] {
+        let w = Wall::default();
+        w.due(&key("B"), 0, t, RESERVE);
+        w.due(&key("A"), 0, t + after, RESERVE);
+        assert_eq!(w.problem("A").is_some(), told, "{after:?}");
+    }
+}
+
+/// Pictures lost by the refreshes, pictures apart, and how often the wall said it is split, over
+/// 60 s of two outputs `spread` apart whose stamps lie up to 0.67 ms late.
+fn wobble(period: Duration, spread: Duration) -> usize {
+    let w = Wall::default();
+    let (a, b) = (key("A"), key("B"));
+    let t = Instant::now() + Duration::from_secs(1);
+    let mut seed = 7u64;
+    let mut late = || {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        us((seed >> 33) % 670)
+    };
+    let mut split = 0;
+    for n in 0..6_000u32 {
+        let at = t + period * n;
+        w.shown(&a, 0, at + late(), period);
+        w.shown(&b, 0, at + spread + late(), period);
+        w.due(&a, 0, at, RESERVE);
+        split += usize::from(w.problem("A").is_some());
+    }
+    split
+}
+
+/// vstack#130 review: the card's stamps of one output's refreshes wobble, and outputs near the
+/// limit changed between one moment and one each, losing pictures every time.
+#[test]
+fn stamps_that_wobble_do_not_split_the_wall() {
+    // nearer to the limit than one stamp's wobble
+    assert_eq!(wobble(PERIOD, us(5_900)), 0);
+    assert_eq!(wobble(PERIOD / 2, us(1_400)), 0);
+    // 144 Hz, in step
+    assert_eq!(wobble(Duration::from_nanos(6_944_444), us(0)), 0);
+    // and past the limit it stays split
+    assert_eq!(wobble(PERIOD, us(6_800)), 6_000);
+}
+
+/// An output that starts anew has a new phase, and that one counts at once.
+#[test]
+fn a_new_phase_counts_at_once() {
+    let w = Wall::default();
+    let t = Instant::now() + Duration::from_secs(1);
+    for n in 0..100 {
+        w.shown(&key("A"), 1, t + PERIOD * n, PERIOD);
+    }
+    let moved = t + PERIOD * 100 + us(3_000);
+    w.shown(&key("A"), 1, moved, PERIOD);
+    let refresh = moved + PERIOD * 3;
+    let due = w.due(&key("A"), 0, refresh - RESERVE, RESERVE);
+    assert_eq!(due, refresh + us(1_500));
+}
+
+#[test]
+fn outputs_too_fast_for_a_common_moment_say_so() {
+    let w = Wall::default();
+    let t = Instant::now() + Duration::from_secs(1);
+    for k in ["A", "B"] {
+        w.shown(&key(k), 1, t, Duration::from_nanos(4_166_667));
+    }
+    assert!(w.problem("A").unwrap().contains("too fast"));
+}
+
+/// Another mode: its first refresh is the phase, though it comes where the old one's would.
+#[test]
+fn a_new_period_starts_the_phase_over() {
+    let w = Wall::default();
+    let t = Instant::now() + Duration::from_secs(1);
+    w.shown(&key("A"), 1, t, PERIOD);
+    let period = Duration::from_millis(20);
+    let at = t + period + us(500);
+    w.shown(&key("A"), 1, at, period);
+    let refresh = at + period * 2;
+    let due = w.due(&key("A"), 0, refresh - RESERVE, RESERVE);
+    assert_eq!(due, refresh + us(1_500));
 }
