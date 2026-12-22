@@ -124,7 +124,14 @@ impl PowerSwitch {
 
     /// End the run in progress and start the next one, the state stays on. For a run whose device
     /// has to be opened again; nothing happens when it stops already.
-    pub fn reopen(&self) {}
+    pub fn reopen(&self) {
+        let mut i = self.lock();
+        if i.settled() && i.run.is_some() {
+            i.again = true;
+            i.stop();
+            self.changed.notify_all();
+        }
+    }
 
     /// The process ends: stop the run in progress, start no other.
     pub fn close(&self) {
@@ -200,8 +207,9 @@ impl PowerSwitch {
             let mut i = self.lock();
             i.run = None;
             i.stopping = None;
+            let again = std::mem::take(&mut i.again);
             self.changed.notify_all();
-            if i.state == PowerState::On && !i.closed {
+            if i.state == PowerState::On && !i.closed && !again {
                 return Ok(Ended::ByItself);
             }
         }

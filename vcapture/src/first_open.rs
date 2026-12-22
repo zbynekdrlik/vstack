@@ -25,12 +25,20 @@ pub struct FirstOpen {
 
 impl FirstOpen {
     /// A good picture went out.
-    pub fn good(&self) {}
+    pub fn good(&self) {
+        self.tries.store(0, Ordering::Relaxed);
+    }
 
     /// Asked at a bad buffer, in the clock of `emit`: the number of the new try, from 1, when the
     /// device has to be opened again.
-    pub fn again(&self, _emit: &EmitLiveness, _now_ns: u64) -> Option<u32> {
-        None
+    pub fn again(&self, emit: &EmitLiveness, now_ns: u64) -> Option<u32> {
+        let tries = self.tries.load(Ordering::Relaxed);
+        let only_bad = Duration::from_nanos(emit.only_corrupted_ns(now_ns)?);
+        if only_bad < ONLY_BAD || tries as usize >= PAUSES.len() {
+            return None;
+        }
+        self.tries.store(tries + 1, Ordering::Relaxed);
+        Some(tries + 1)
     }
 
     /// How long a run waits before it opens the device.
