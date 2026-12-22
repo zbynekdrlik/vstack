@@ -470,6 +470,23 @@ fn a_screen_of_another_sender_stays_apart_after_a_pause() {
     assert_eq!(w.problem("A"), None);
 }
 
+/// The first picture is due before any output has shown one.
+#[test]
+fn a_wall_that_starts_has_a_common_moment_up_to_the_limit() {
+    let t = Instant::now() + Duration::from_secs(1);
+    // 60 Hz outputs 4.7 ms apart, and 120 Hz ones in step
+    for (spread, period) in [(us(4_700), PERIOD), (us(0), PERIOD / 2)] {
+        let w = Wall::default();
+        let (a, b) = (key("A"), key("B"));
+        w.due(&a, code(0), t, RESERVE);
+        w.due(&b, code(0), t, RESERVE);
+        w.shown(&a, code(0), t, period);
+        w.shown(&b, code(0), t + spread, period);
+        w.due(&a, code(1), t + PERIOD, RESERVE);
+        assert_eq!(w.problem("A"), None, "{spread:?}");
+    }
+}
+
 /// Outputs right at the limit do not change their mind with every refresh.
 #[test]
 fn outputs_that_had_no_common_moment_must_come_closer_for_one() {
