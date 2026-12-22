@@ -1,0 +1,577 @@
+//! vstack#126: dcontroller sets where a camera sends its JPEG XS picture (`/api/config` on `:8896`):
+//! saved first, applied to the running link, read back in the status.
+
+use camera_box::cambox_video_http::{serve_api, Request};
+use camera_box::cambox_video_stats::{render_json, CamboxVideoCounters, JxsWindow, NodeMeta};
+use camera_box::camera_config::{schema, CameraConfig, JxsTarget};
+use camera_box::config_api::{save, ConfigApi, Running};
+use camera_box::jxs_switch::{self, JxsFeed};
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+
+fn config(host: &str, port: u16) -> CameraConfig {
+    CameraConfig {
+        version: 1,
+        jxs: JxsTarget {
+            host: host.into(),
+            port,
+            name: "strih-snv".into(),
+            resend_hold_ms: 27,
+            bpp_max: 8,
+        },
+    }
+}
+
+fn meta() -> NodeMeta {
+    NodeMeta {
+        node: "cam3".into(),
+        ndi_name: "CAM3 (usb)".into(),
+        jxs_target: None,
+        jxs_target_name: None,
+        run_start_unix_ms: 1_795_142_950_000,
+        run_id: None,
+        version: "1.9.25".into(),
+    }
+}
+
+#[test]
+fn a_config_is_taken_whole_and_a_wrong_one_names_its_field() {
+    let c = config("strih.lan", 7003);
+    assert_eq!(CameraConfig::from_json(&c.to_json()), Ok(c.clone()));
+    let with = |key: &str, value: Value| {
+        let mut v: Value = serde_json::from_str(&c.to_json()).unwrap();
+        v["jxs"][key] = value;
+        CameraConfig::from_json(&v.to_string())
+    };
+    for (key, good) in [
+        ("host", json!("")),
+        ("host", json!("10.77.9.22")),
+        ("host", json!("a".repeat(253))),
+        ("port", json!(1)),
+        ("port", json!(65535)),
+        ("name", json!("")),
+        ("name", json!("a".repeat(63))),
+        ("resend_hold_ms", json!(0)),
+        ("resend_hold_ms", json!(1000)),
+        ("bpp_max", json!(1)),
+        ("bpp_max", json!(12)),
+    ] {
+        assert!(with(key, good.clone()).is_ok(), "{key} {good}");
+    }
+    for (key, bad) in [
+        ("host", json!("strih.lan:7003")),
+        ("host", json!("strih lan")),
+        ("host", json!("a".repeat(254))),
+        ("port", json!(0)),
+        ("name", json!("strih snv")),
+        ("name", json!("a".repeat(64))),
+        ("resend_hold_ms", json!(1001)),
+        ("bpp_max", json!(0)),
+        ("bpp_max", json!(13)),
+    ] {
+        let e = with(key, bad.clone()).unwrap_err();
+        assert!(e.starts_with(&format!("jxs.{key} ")), "{bad}: {e}");
+    }
+    assert!(with("bpp", json!(4)).unwrap_err().contains("`bpp`"));
+    let mut v: Value = serde_json::from_str(&c.to_json()).unwrap();
+    v["version"] = json!(2);
+    let e = CameraConfig::from_json(&v.to_string()).unwrap_err();
+    assert!(e.starts_with("version 2"), "{e}");
+    // the whole object: a missing key is no default
+    v["version"] = json!(1);
+    v["jxs"].as_object_mut().unwrap().remove("resend_hold_ms");
+    let e = CameraConfig::from_json(&v.to_string()).unwrap_err();
+    assert!(e.contains("resend_hold_ms"), "{e}");
+}
+
+#[test]
+fn the_schema_lists_every_key_with_the_bounds_the_config_takes() {
+    let s = schema();
+    let c: Value = serde_json::from_str(&config("x", 1).to_json()).unwrap();
+    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(&s["properties"]), keys(&c));
+    let jxs = &s["properties"]["jxs"];
+    assert_eq!(keys(&jxs["properties"]), keys(&c["jxs"]));
+    assert_eq!(jxs["required"].as_array().unwrap().len(), 5);
+    let bounds = |key: &str| {
+        let p = &jxs["properties"][key];
+        (p["minimum"].as_u64(), p["maximum"].as_u64())
+    };
+    assert_eq!(bounds("port"), (Some(1), Some(65535)));
+    assert_eq!(bounds("resend_hold_ms"), (Some(0), Some(1000)));
+    assert_eq!(bounds("bpp_max"), (Some(1), Some(12)));
+}
+
+#[test]
+fn a_box_starts_with_its_drop_in() {
+    let from = |target| CameraConfig::from_box(target, Some(" strih-snv "), 27, 8, 3);
+    assert_eq!(
+        from(Ok(Some("strih.lan:7003".into()))),
+        (config("strih.lan", 7003), None)
+    );
+    // no target: the link is off, the port the one this camera's receiver would listen on
+    let (off, error) = from(Ok(None));
+    assert_eq!((off.jxs.target(), off.jxs.port, error), (None, 7003, None));
+    assert_eq!(off.validate(), Ok(()));
+    let (off, error) = from(Err("no port".into()));
+    assert_eq!((off.jxs.target(), error), (None, Some("no port".into())));
+    let (off, error) = from(Ok(Some("[::1]:7003".into())));
+    assert_eq!(off.jxs.target(), None);
+    assert!(error.unwrap().starts_with("jxs.host"));
+}
+
+#[test]
+fn a_saved_config_wins_over_the_drop_in_and_a_broken_one_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("vcapture/config.json");
+    let own = || (config("strih.lan", 7003), Some("why".to_string()));
+    let r = Running::load(&file, own());
+    assert_eq!((r.config, r.saved), (own().0, false));
+    assert_eq!(r.error, own().1, "the drop-in's own refusal");
+    save(&file, &config("10.77.8.22", 7003).to_json()).unwrap();
+    let r = Running::load(&file, own());
+    assert_eq!(r.config.jxs.host, "10.77.8.22");
+    assert_eq!((r.source(), r.error), ("saved", None));
+    std::fs::write(&file, "{").unwrap();
+    let r = Running::load(&file, own());
+    assert_eq!((r.source(), &r.config), ("drop-in", &own().0));
+    assert!(r.error.unwrap().starts_with(&file.display().to_string()));
+    // a directory: it cannot be read
+    let r = Running::load(dir.path(), own());
+    assert!(
+        !r.saved
+            && r.error
+                .unwrap()
+                .starts_with(&dir.path().display().to_string())
+    );
+}
+
+/// The API over a link that never starts: each start asked for is noted.
+struct Rig {
+    api: ConfigApi,
+    counters: Arc<CamboxVideoCounters>,
+    starts: Arc<Mutex<Vec<JxsTarget>>>,
+    _feed: JxsFeed,
+}
+
+fn rig(file: std::path::PathBuf) -> Rig {
+    let starts: Arc<Mutex<Vec<JxsTarget>>> = Arc::default();
+    let noted = starts.clone();
+    let running = Running::load(&file, (config("strih.lan", 7003), None));
+    let (switch, feed) = jxs_switch::start(
+        &running.config.jxs,
+        Box::new(move |to| {
+            noted.lock().unwrap().push(to.clone());
+            None
+        }),
+    )
+    .unwrap();
+    let counters = Arc::new(CamboxVideoCounters::default());
+    Rig {
+        api: ConfigApi::new(running, file, switch, counters.clone()),
+        counters,
+        starts,
+        _feed: feed,
+    }
+}
+
+impl Rig {
+    fn ask(&self, method: &str, path: &str, if_match: Option<&str>, body: &str) -> (u16, Value) {
+        let r = self
+            .api
+            .answer(&Request {
+                method: method.into(),
+                path: path.into(),
+                if_match: if_match.map(str::to_string),
+                body: body.into(),
+                who: "test".into(),
+            })
+            .expect("the API's own path");
+        let v = serde_json::from_str(&r.body).expect("json");
+        if r.status == 200 && path == "/api/config" {
+            assert_eq!(r.etag, Some(self.api.running().config.etag()));
+        }
+        (r.status, v)
+    }
+
+    fn started(&self, count: usize) -> Vec<JxsTarget> {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while self.starts.lock().unwrap().len() < count && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        self.starts.lock().unwrap().clone()
+    }
+}
+
+#[test]
+fn a_put_is_saved_applied_and_read_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("new/config.json");
+    let r = rig(file.clone());
+    let read = r.api.running().config.etag();
+    r.counters.note_jxs_connected(1);
+    let to = config("10.77.8.22", 7003);
+    let (code, v) = r.ask("PUT", "/api/config", Some(&read), &to.to_json());
+    assert_eq!((code, v["jxs"]["host"].as_str()), (200, Some("10.77.8.22")));
+    assert_eq!(r.started(2)[1], to.jxs);
+    assert_eq!(r.counters.snapshot().jxs_connected_at_ms, None);
+    assert_eq!(r.ask("GET", "/api/config", None, "").1, v);
+    assert_eq!(r.api.running().source(), "saved");
+    // the next start of the program runs on it
+    assert_eq!(Running::load(&file, (config("x", 1), None)).config, to);
+
+    // the revision it was read at is gone: refused, nothing changes
+    let (code, v) = r.ask("PUT", "/api/config", Some(&read), &config("y", 2).to_json());
+    assert_eq!(code, 412);
+    assert!(v["error"].as_str().unwrap().contains("changed"), "{v}");
+    let (code, v) = r.ask("PUT", "/api/config", None, "{}");
+    assert_eq!(code, 400);
+    assert!(v["error"].as_str().unwrap().contains("version"), "{v}");
+    assert_eq!(r.api.running().config, to);
+    assert_eq!(r.ask("GET", "/api/schema", None, ""), (200, schema()));
+}
+
+#[test]
+fn a_put_that_keeps_the_link_does_not_restart_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = rig(dir.path().join("config.json"));
+    r.counters.note_jxs_connected(1);
+    let mut to = config("strih.lan", 7003);
+    to.jxs.name = "strih-pp".into();
+    assert_eq!(r.ask("PUT", "/api/config", None, &to.to_json()).0, 200);
+    assert!(r.counters.snapshot().jxs_connected_at_ms.is_some());
+    // each part of the link restarts it
+    for (n, change) in [
+        |j: &mut JxsTarget| j.port = 7004,
+        |j: &mut JxsTarget| j.resend_hold_ms = 0,
+        |j: &mut JxsTarget| j.bpp_max = 4,
+        |j: &mut JxsTarget| j.host = String::new(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        change(&mut to.jxs);
+        assert_eq!(r.ask("PUT", "/api/config", None, &to.to_json()).0, 200);
+        assert_eq!(r.started(n + 2).len(), n + 2);
+    }
+    assert_eq!(r.started(5)[1].name, "strih-pp");
+}
+
+#[test]
+fn a_config_that_cannot_be_saved_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("file"), "").unwrap();
+    // its directory is a file, as unwritable as a camera's read-only root
+    let r = rig(dir.path().join("file/config.json"));
+    let before = r.api.running();
+    let (code, v) = r.ask("PUT", "/api/config", None, &config("y", 2).to_json());
+    assert_eq!(code, 500);
+    assert!(v["error"].as_str().unwrap().contains("not saved"), "{v}");
+    assert_eq!(r.api.running(), before);
+    assert_eq!(r.started(1).len(), 1);
+}
+
+#[test]
+fn a_new_link_starts_its_counters_anew_and_the_nodes_total_goes_on() {
+    let c = CamboxVideoCounters::default();
+    let window = JxsWindow {
+        frames: 150,
+        slices: 2400,
+        dropped_busy: 2,
+        bpp: 8,
+        ..Default::default()
+    };
+    c.note_jxs_connected(1_795_142_951_000);
+    c.note_jxs_window(7, &window);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    c.note_jxs_link_changed();
+    let s = c.snapshot();
+    assert!(s.jxs_since_mono_ms >= 5);
+    let zero = camera_box::cambox_video_stats::CounterSnapshot {
+        now_mono_ms: s.now_mono_ms,
+        jxs_since_mono_ms: s.jxs_since_mono_ms,
+        jxs_dropped_before: 2,
+        ..CamboxVideoCounters::default().snapshot()
+    };
+    assert_eq!(s, zero, "nothing of the old link is left");
+    // the new link's first window is no gap in the old one's numbers
+    c.note_jxs_window(1, &window);
+    let s = c.snapshot();
+    assert_eq!((s.jxs_windows_unread, s.jxs_frames), (0, 150));
+    let doc = render_json(&meta(), &s, 1);
+    assert_eq!(doc["send_dropped_busy"], 4);
+}
+
+#[test]
+fn the_status_gives_a_new_link_its_grace_and_names_a_refused_config() {
+    use camera_box::cambox_status::{judge, render_route, Health, STATUS_GRACE_MS};
+    let mut m = meta();
+    m.jxs_target = Some("strih.lan:7003".into());
+    let mut s = camera_box::cambox_video_stats::CounterSnapshot {
+        now_mono_ms: 1_000_000,
+        window_mono_ms: Some(999_000),
+        window_fps_milli: Some(50_000),
+        capture_fps_milli: Some(50_000),
+        ..Default::default()
+    };
+    assert_eq!(judge(&m, &s).0, Health::Warn, "up since the start");
+    s.jxs_since_mono_ms = s.now_mono_ms - STATUS_GRACE_MS;
+    assert_eq!(judge(&m, &s).0, Health::Ok);
+    s.jxs_since_mono_ms -= 1;
+    assert_eq!(judge(&m, &s).0, Health::Warn);
+    // connected, no window yet: the same grace
+    s.jxs_connected_at_ms = Some(1);
+    assert_eq!(judge(&m, &s).0, Health::Warn);
+    s.jxs_since_mono_ms += 1;
+    assert_eq!(judge(&m, &s).0, Health::Ok);
+
+    let none = std::path::Path::new("/nonexistent/machine.json");
+    let status = |config| -> Value {
+        serde_json::from_str(&render_route("/api/status", &m, &s, 0, none, config).unwrap())
+            .unwrap()
+    };
+    let v = status(Some(("saved", None)));
+    assert_eq!(
+        (&v["config_source"], &v["config_error"], &v["health"]),
+        (&json!("saved"), &Value::Null, &json!("ok"))
+    );
+    let v = status(Some(("drop-in", Some("bad file"))));
+    assert_eq!(
+        (&v["config_error"], &v["health"]),
+        (&json!("bad file"), &json!("warn"))
+    );
+    assert_eq!(
+        v["problems"],
+        json!(["the camera's settings were refused: bad file"])
+    );
+    // a warning never hides a bad node
+    s.window_mono_ms = Some(0);
+    let v: Value = serde_json::from_str(
+        &render_route("/api/status", &m, &s, 0, none, Some(("drop-in", Some("x")))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(v["health"], "bad");
+}
+
+/// One raw exchange with the server.
+fn talk(port: u16, request: &str) -> String {
+    let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    // a server that refuses early may stop reading
+    let _ = c.write_all(request.as_bytes());
+    let _ = c.shutdown(std::net::Shutdown::Write);
+    let mut out = String::new();
+    c.read_to_string(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn the_server_reads_a_puts_headers_and_body_and_refuses_a_bad_length() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        serve_api(
+            listener,
+            |_| None,
+            |r: &Request| {
+                (r.path == "/echo").then(|| camera_box::cambox_video_http::Response {
+                    etag: Some("\"t\"".into()),
+                    ..camera_box::cambox_video_http::Response::json(200, "OK", format!("{r:?}"))
+                })
+            },
+        )
+    });
+    let body = "x".repeat(16 * 1024);
+    let put = |length: &str, body: &str| {
+        talk(
+            port,
+            &format!(
+                "PUT /echo?q HTTP/1.1\r\nIF-match: \"a\"\r\nIf-Match: \"b\"\r\nUser-Agent: d\"c\r\n{length}\r\n{body}"
+            ),
+        )
+    };
+    let ok = put(&format!("Content-Length: {}\r\n", body.len()), &body);
+    assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "{ok}");
+    assert!(ok.contains("\r\nETag: \"t\"\r\n"), "{ok}");
+    for part in [
+        r#"if_match: Some("\"a\", \"b\"")"#,
+        r#"path: "/echo""#,
+        &format!("body: \"{body}\""),
+        "who: \"127.0.0.1:",
+        r#" \"d\\\"c\"""#,
+    ] {
+        assert!(ok.contains(part), "{part}: {ok}");
+    }
+    // only its Content-Length is the body
+    assert!(put("Content-Length: 2\r\n", "abcd").contains("body: \"ab\""));
+    for (length, body, code) in [
+        ("", "x", "411"),
+        ("Content-Length: x\r\n", "x", "400"),
+        ("Content-Length: 16385\r\n", "x", "413"),
+        ("Content-Length: 5\r\n", "x", "400"),
+    ] {
+        let r = put(length, body);
+        assert!(r.starts_with(&format!("HTTP/1.1 {code} ")), "{length}: {r}");
+        assert!(r.contains("{\"error\":"), "{r}");
+    }
+    let head = talk(port, "HEAD /echo HTTP/1.1\r\n\r\n");
+    assert!(
+        head.ends_with("\r\n\r\n") && head.contains("200 OK"),
+        "{head}"
+    );
+    assert!(talk(port, "PUT /nope HTTP/1.1\r\nContent-Length: 0\r\n\r\n").contains(" 405 "));
+}
+
+/// The whole way with the real sender: the frames go to one receiver, a PUT moves them to another,
+/// and the first one gets nothing more.
+#[cfg(feature = "jxs")]
+#[test]
+fn a_put_moves_the_running_picture_to_the_new_receiver() {
+    use camera_box::jxs_send::{JxsFrame, JxsSender};
+    use std::time::{Duration, Instant};
+    let rx = || {
+        let s = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        s.set_nonblocking(true).unwrap();
+        let port = s.local_addr().unwrap().port();
+        (s, port)
+    };
+    let ((a, port_a), (b, port_b)) = (rx(), rx());
+    let got = |s: &std::net::UdpSocket| {
+        let mut buf = [0u8; 9000];
+        let mut n = 0;
+        while s.recv(&mut buf).is_ok() {
+            n += 1;
+        }
+        n
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.json");
+    let running = Running::load(&file, (config("127.0.0.1", port_a), None));
+    let env = JxsSender::env_settings();
+    let (switch, feed) = jxs_switch::start(
+        &running.config.jxs,
+        Box::new(move |to| {
+            JxsSender::start_camera_link(
+                to.target().as_deref(),
+                "CAM3",
+                &env,
+                to.bpp_max,
+                to.resend_hold_ms,
+            )
+        }),
+    )
+    .unwrap();
+    let counters = Arc::new(CamboxVideoCounters::default());
+    let api = ConfigApi::new(running, file, switch, counters.clone());
+    let (w, h) = (1920u32, 1080u32);
+    let picture = vec![0x80u8; (w * h * 2) as usize];
+    let mut k = 0i64;
+    // offer the picture at 30 fps until `done`; false = not within 20 s
+    let mut run = |feed: &JxsFeed, done: &mut dyn FnMut() -> bool| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < end {
+            feed.offer(&JxsFrame {
+                data: &picture,
+                width: w,
+                height: h,
+                stride: w * 2,
+                yuyv: true,
+                timecode_100ns: 17_618_456_000_000_000 + k * 10_000_000 / 30,
+                capture_realtime_100ns: 0,
+                emit_fps: 30,
+            });
+            feed.poll(|window| counters.note_jxs_poll(window));
+            k += 1;
+            std::thread::sleep(Duration::from_millis(33));
+            if done() {
+                return true;
+            }
+        }
+        false
+    };
+    assert!(
+        run(&feed, &mut || got(&a) > 0),
+        "the first receiver's picture"
+    );
+    let put = Request {
+        method: "PUT".into(),
+        path: "/api/config".into(),
+        if_match: None,
+        body: config("127.0.0.1", port_b).to_json(),
+        who: "test".into(),
+    };
+    assert_eq!(api.answer(&put).unwrap().status, 200);
+    assert!(
+        run(&feed, &mut || got(&b) > 0),
+        "the second receiver's picture"
+    );
+    // the old link closed before the new one started
+    got(&a);
+    let mut turns = 0;
+    assert!(run(&feed, &mut || {
+        turns += 1;
+        turns == 10
+    }));
+    assert_eq!(got(&a), 0, "the first receiver gets nothing more");
+    assert!(counters.snapshot().jxs_connected_at_ms.is_some());
+    // off: nothing leaves
+    let off = Request {
+        body: config("", port_b).to_json(),
+        ..put
+    };
+    assert_eq!(api.answer(&off).unwrap().status, 200);
+    std::thread::sleep(Duration::from_millis(500));
+    got(&b);
+    turns = 0;
+    assert!(run(&feed, &mut || {
+        turns += 1;
+        turns == 5
+    }));
+    assert_eq!(got(&b), 0);
+}
+
+/// The capture ended: the link it had is closed, and one started for a late change too.
+#[cfg(feature = "jxs")]
+#[test]
+fn no_link_outlives_the_capture() {
+    use camera_box::jxs_send::{BppMode, JxsSender, SenderOptions};
+    // each running link holds one clone, in its connector that never connects
+    let held = Arc::new(());
+    let of_links = held.clone();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let starts = asked.clone();
+    let (switch, feed) = jxs_switch::start(
+        &config("a", 1).jxs,
+        Box::new(move |to| {
+            let holds = of_links.clone();
+            starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            JxsSender::start_retrying(
+                to.target().as_deref(),
+                "CAM3",
+                SenderOptions::new(BppMode::Fixed(4), None),
+                move |_: &str| {
+                    let _ = &holds;
+                    Err(std::io::Error::from_raw_os_error(libc::ENETUNREACH))
+                },
+                std::time::Duration::from_millis(5),
+            )
+        }),
+    )
+    .unwrap();
+    let within = |what: &str, done: &dyn Fn() -> bool| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !done() {
+            assert!(std::time::Instant::now() < end, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let links = || Arc::strong_count(&held) - 2;
+    assert_eq!(links(), 1);
+    drop(feed);
+    within("the capture's link closes", &|| links() == 0);
+    switch.change(&config("b", 2).jxs, || ());
+    within("the late change is taken", &|| {
+        asked.load(std::sync::atomic::Ordering::SeqCst) == 2
+    });
+    within("its link closes too", &|| links() == 0);
+}

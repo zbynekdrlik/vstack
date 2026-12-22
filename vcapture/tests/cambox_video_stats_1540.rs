@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use camera_box::cambox_video_http;
 use camera_box::cambox_video_stats::{
-    jxs_target, poll_due, port_from_env, render_json, rfc3339_utc, run_id, CamboxVideoCounters,
-    CaptureWindow, CounterSnapshot, JxsWindow, NodeMeta, DEFAULT_PORT, PATH, SCHEMA,
+    poll_due, port_from_env, render_json, rfc3339_utc, run_id, CamboxVideoCounters, CaptureWindow,
+    CounterSnapshot, JxsWindow, NodeMeta, DEFAULT_PORT, PATH, SCHEMA,
 };
 use serde_json::Value;
 
@@ -386,17 +386,6 @@ fn a_poll_marks_the_link_up_and_folds_a_published_window() {
     assert_eq!(s.jxs_dropped_busy, 1);
     assert_eq!(s.jxs_bpp, Some(3));
     assert_eq!(s.jxs_latency_us, Some(2000));
-}
-
-#[test]
-fn the_jxs_target_is_listed_only_when_the_link_was_started() {
-    assert_eq!(
-        jxs_target(true, Some(" 10.77.9.202:5004 ")).as_deref(),
-        Some("10.77.9.202:5004")
-    );
-    assert_eq!(jxs_target(false, Some("10.77.9.202:5004")), None);
-    assert_eq!(jxs_target(true, Some("  ")), None);
-    assert_eq!(jxs_target(true, None), None);
 }
 
 #[test]

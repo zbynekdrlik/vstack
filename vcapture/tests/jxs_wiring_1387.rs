@@ -19,7 +19,7 @@ fn read(rel: &str) -> String {
 #[test]
 fn the_cambox_entry_retries_with_the_real_socket_every_second() {
     let s = vstack::read("jxs/link/src/jxs_send.rs");
-    let start = s.find("pub fn start_from_env(").expect("the entry");
+    let start = s.find("pub fn start_camera_link(").expect("the entry");
     let body = &s[start..];
     let body = &body[..body[1..]
         .find("\n    pub fn ")
@@ -36,15 +36,15 @@ fn the_cambox_entry_retries_with_the_real_socket_every_second() {
 /// timecode is fixed and BEFORE the #1242 stagger sleep and the NDI send, so the JPEG XS path
 /// never waits for the NDI send call; it passes the very timecode variable the NDI frame carries.
 #[test]
-fn the_capture_loop_starts_the_link_only_from_the_env_and_offers_before_the_ndi_send() {
+fn the_capture_loop_starts_the_link_in_one_place_and_offers_before_the_ndi_send() {
     let m = read("src/main.rs");
     assert_eq!(
-        m.matches("JxsSender::start_from_env(").count(),
+        m.matches("JxsSender::start_camera_link(").count(),
         1,
         "one entry point"
     );
     assert_eq!(m.matches("jxs.offer(").count(), 1, "one hand-off");
-    let start = m.find("JxsSender::start_from_env(").unwrap();
+    let start = m.find("JxsSender::start_camera_link(").unwrap();
     let timecode = m
         .find(
             "let capture_timecode_100ns = camera_box::genlock_stamp::genlock_emit_timecode_100ns(",

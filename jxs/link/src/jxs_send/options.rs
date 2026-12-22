@@ -55,6 +55,26 @@ impl BppMode {
             Self::Auto { min, .. } => min,
         }
     }
+
+    /// The highest bpp the sender may run.
+    pub fn max(&self) -> u32 {
+        match *self {
+            Self::Fixed(b) => b,
+            Self::Auto { max, .. } => max,
+        }
+    }
+
+    /// The same way of picking with `cap` as its ceiling (vstack#126): the automatic one climbs to
+    /// `cap` (its floor comes down with it), a fixed one never goes over it.
+    pub fn with_max(self, cap: u32) -> Self {
+        match self {
+            Self::Fixed(b) => Self::Fixed(b.min(cap)),
+            Self::Auto { min, .. } => Self::Auto {
+                min: min.min(cap),
+                max: cap,
+            },
+        }
+    }
 }
 
 /// The bpp mode from [`BPP_ENV`] / [`BPP_MIN_ENV`] / [`BPP_MAX_ENV`], plus a warning per value it
@@ -369,6 +389,19 @@ pub fn bpp_mode_text(m: BppMode) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// vstack#126: the camera's config sets the ceiling, never a way of picking the box does not
+    /// have.
+    #[test]
+    fn a_ceiling_caps_a_fixed_bpp_and_moves_the_automatic_ones_top() {
+        let auto = BppMode::Auto { min: 4, max: 8 };
+        assert_eq!((auto.max(), BppMode::Fixed(6).max()), (8, 6));
+        assert_eq!(auto.with_max(10), BppMode::Auto { min: 4, max: 10 });
+        assert_eq!(auto.with_max(4), BppMode::Auto { min: 4, max: 4 });
+        assert_eq!(auto.with_max(3), BppMode::Auto { min: 3, max: 3 });
+        assert_eq!(BppMode::Fixed(6).with_max(5), BppMode::Fixed(5));
+        assert_eq!(BppMode::Fixed(6).with_max(8), BppMode::Fixed(6));
+    }
 
     #[test]
     fn the_datagram_permission_is_kept_beside_the_other_options() {

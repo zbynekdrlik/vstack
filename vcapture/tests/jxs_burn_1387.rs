@@ -2,7 +2,7 @@
 //! fixture `.claude/rules/pattern-change-needs-decode-fixture.md` asks for.
 //!
 //! The burn thread's own step (`probe::burn_jxs::burn_then_offer_jxs`) burns the cam1 QR into a
-//! synthetic YUYV frame and offers it to the link type the capture loop holds (`JxsLink`, started
+//! synthetic YUYV frame and offers it to the link type the capture loop holds (`JxsFeed`, started
 //! with the real socket). The slices cross loopback UDP, the real decoder rebuilds the picture,
 //! and the repo's own QR decode (`probe::qr::decode_qr_luma`) reads the burned payload back from
 //! the RECEIVED luma. Before slice 1a the link saw the frame before the burn: no QR on JPEG XS.
@@ -99,15 +99,26 @@ fn receive_one(rx: &mut JxsRecvSocket) -> (FrameReport, YuvPlanes) {
 fn in_burn_mode_the_jpeg_xs_link_carries_the_burned_frame_and_its_qr_decodes() {
     let mut rx = JxsRecvSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
     rx.set_timeout(Some(Duration::from_millis(100))).unwrap();
-    let target = format!("127.0.0.1:{}", rx.local_addr().unwrap().port());
-    let link = JxsSender::start_retrying(
-        Some(&target),
-        "CAM5",
-        SenderOptions::new(BppMode::Fixed(DEFAULT_BPP), None),
-        JxsSocket::connect,
-        Duration::from_secs(1),
+    let target = camera_box::camera_config::JxsTarget {
+        host: "127.0.0.1".into(),
+        port: rx.local_addr().unwrap().port(),
+        name: String::new(),
+        resend_hold_ms: 0,
+        bpp_max: DEFAULT_BPP,
+    };
+    let (_switch, link) = camera_box::jxs_switch::start(
+        &target,
+        Box::new(|to| {
+            JxsSender::start_retrying(
+                to.target().as_deref(),
+                "CAM5",
+                SenderOptions::new(BppMode::Fixed(DEFAULT_BPP), None),
+                JxsSocket::connect,
+                Duration::from_secs(1),
+            )
+        }),
     )
-    .expect("the link starts when the target is set");
+    .unwrap();
 
     let raw = yuyv_frame();
     let raw_luma = luma_of(&raw);

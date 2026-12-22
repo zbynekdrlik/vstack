@@ -54,7 +54,7 @@ fn the_window_counts_go_into_the_right_fields() {
 fn the_jxs_window_is_polled_at_most_once_a_second() {
     let s = main_rs();
     assert_eq!(
-        s.matches("video_counters.note_jxs_poll(h.take_window());")
+        s.matches("link.poll(|window| video_counters.note_jxs_poll(window));")
             .count(),
         1
     );
@@ -62,9 +62,7 @@ fn the_jxs_window_is_polled_at_most_once_a_second() {
         .find("if camera_box::cambox_video_stats::poll_due(")
         .expect("the 1-s poll gate");
     let take = s
-        .find("video_counters.note_jxs_poll(h.take_window());")
+        .find("link.poll(|window| video_counters.note_jxs_poll(window));")
         .unwrap();
     assert!(poll < take);
-    // the link's target is listed only when the sender was started
-    assert!(s.contains("jxs_sender.is_some(),"));
 }

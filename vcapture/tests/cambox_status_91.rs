@@ -190,20 +190,23 @@ fn the_machine_file_is_read_missing_or_refused() {
 fn the_server_answers_the_status_beside_the_counters() {
     let f = std::path::Path::new("/nonexistent/vstack91/machine.json");
     let s = running(NOW);
-    let status = render_route(PATH, &meta(None), &s, START + NOW, f).expect("status");
+    let status = render_route(PATH, &meta(None), &s, START + NOW, f, None).expect("status");
     let v: Value = serde_json::from_str(&status).unwrap();
     assert_eq!(
         (v["app"].as_str(), v["health"].as_str()),
         (Some("vcapture"), Some("ok"))
     );
-    let video = render_route("/video.json", &meta(None), &s, START + NOW, f).expect("video");
+    let video = render_route("/video.json", &meta(None), &s, START + NOW, f, None).expect("video");
     assert_eq!(
         serde_json::from_str::<Value>(&video).unwrap()["kind"],
         "cambox"
     );
-    assert_eq!(render_route("/nope", &meta(None), &s, START + NOW, f), None);
+    assert_eq!(
+        render_route("/nope", &meta(None), &s, START + NOW, f, None),
+        None
+    );
     let (r, _) = cambox_video_http::route(Some("GET /api/status HTTP/1.1\r\n\r\n"), |p| {
-        render_route(p, &meta(None), &s, START + NOW, f)
+        render_route(p, &meta(None), &s, START + NOW, f, None)
     });
     assert_eq!(r.status, 200);
 }
@@ -263,15 +266,29 @@ fn start_from_env_is_off_at_port_zero_and_serves_the_status_otherwise() {
     let counters = std::sync::Arc::new(CamboxVideoCounters::default());
     // this test binary's only env writer
     std::env::set_var(PORT_ENV, "0");
+    let dir = tempfile::tempdir().unwrap();
+    let config = || {
+        use camera_box::{camera_config::CameraConfig, config_api, jxs_switch};
+        let file = dir.path().join("config.json");
+        let own = CameraConfig::from_box(Ok(Some("strih.lan:7002".into())), None, 0, 8, 2);
+        let running = config_api::Running::load(&file, own);
+        let (switch, _feed) = jxs_switch::start(&running.config.jxs, Box::new(|_| None)).unwrap();
+        config_api::ConfigApi::new(running, file, switch, counters.clone())
+    };
     assert!(!cambox_video_http::start_from_env(
         meta(None),
-        counters.clone()
+        counters.clone(),
+        config()
     ));
     let free = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
     let port = free.local_addr().unwrap().port();
     drop(free);
     std::env::set_var(PORT_ENV, port.to_string());
-    assert!(cambox_video_http::start_from_env(meta(None), counters));
+    assert!(cambox_video_http::start_from_env(
+        meta(None),
+        counters.clone(),
+        config()
+    ));
     use std::io::{Read, Write};
     let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     write!(c, "GET {PATH} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
@@ -281,6 +298,9 @@ fn start_from_env_is_off_at_port_zero_and_serves_the_status_otherwise() {
         out.starts_with("HTTP/1.1 200") && out.contains("\"app\":\"vcapture\""),
         "{out}"
     );
+    // vstack#126: the link and its source come from the config
+    assert!(out.contains("\"config_source\":\"drop-in\""), "{out}");
+    assert!(out.contains("\"to\":\"strih.lan\""), "{out}");
 }
 
 #[test]
@@ -737,19 +757,5 @@ fn a_link_without_the_receivers_name_says_so() {
     assert_eq!(
         problems(&l),
         ["the receiving machine's name is not set (CAMERA_BOX_JXS_TARGET_NAME)"]
-    );
-}
-
-#[test]
-fn the_receivers_name_comes_with_the_target() {
-    use camera_box::cambox_video_stats::jxs_target;
-    assert_eq!(
-        jxs_target(true, Some(" strih-pp ")),
-        Some("strih-pp".into())
-    );
-    assert_eq!(
-        jxs_target(false, Some("strih-pp")),
-        None,
-        "no link, no name"
     );
 }

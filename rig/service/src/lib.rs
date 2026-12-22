@@ -91,6 +91,25 @@ pub fn state_json(state: PowerState) -> String {
     serde_json::to_string(&StateBody { state }).unwrap_or_default()
 }
 
+/// A config's revision for `ETag` / `If-Match` (§1.2): a 64-bit FNV-1a of its JSON text, quoted.
+/// Equal texts give equal tags, and a write against another tag is stale.
+pub fn etag(text: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("\"{h:016x}\"")
+}
+
+/// Whether a PUT's `If-Match` header lets it replace the config whose tag is `now` (RFC 9110
+/// 13.1.1): `*` (any config: there always is one), or a list naming the tag. A weak tag (`W/`)
+/// never matches: If-Match compares strongly.
+pub fn if_match_allows(header: &str, now: &str) -> bool {
+    let header = header.trim();
+    header == "*" || header.split(',').map(str::trim).any(|t| t == now)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,6 +146,20 @@ mod tests {
             let e = machine_from_json(text).unwrap_err();
             assert!(e.contains(want), "{text}: {e}");
             assert!(e.starts_with(MACHINE_FILE), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_tag_names_the_text_and_if_match_takes_only_that_tag_or_any() {
+        // FNV-1a's published vectors: the tag must not move between builds
+        assert_eq!(etag(""), "\"cbf29ce484222325\"");
+        assert_eq!(etag("a"), "\"af63dc4c8601ec8c\"");
+        let now = etag("a");
+        for ok in ["*", " * ", &now, &format!("\"x\", {now}")] {
+            assert!(if_match_allows(ok, &now), "{ok}");
+        }
+        for stale in ["", "\"x\"", &format!("W/{now}"), &etag("b"), "*, \"x\""] {
+            assert!(!if_match_allows(stale, &now), "{stale}");
         }
     }
 

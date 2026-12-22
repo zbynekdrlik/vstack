@@ -449,24 +449,14 @@ impl Config {
     /// The config's revision for `ETag` / `If-Match` (dcontroller#197): a 64-bit FNV-1a of its
     /// JSON, quoted. Equal configs give equal tags, and a write against another tag is stale.
     pub fn etag(&self) -> String {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in self.to_json().bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        format!("\"{h:016x}\"")
+        rig_service::etag(&self.to_json())
     }
 
     /// Whether a PUT's `If-Match` header lets it replace this config (RFC 9110 13.1.1): `*`
     /// (any config: there always is one), or a list naming this config's tag. A weak tag (`W/`)
     /// never matches: If-Match compares strongly.
     pub fn if_match_allows(&self, header: &str) -> bool {
-        let header = header.trim();
-        if header == "*" {
-            return true;
-        }
-        let now = self.etag();
-        header.split(',').map(str::trim).any(|t| t == now)
+        rig_service::if_match_allows(header, &self.etag())
     }
 
     /// The pretty JSON a config file holds.

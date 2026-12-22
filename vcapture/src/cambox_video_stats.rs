@@ -299,6 +299,10 @@ pub struct CamboxVideoCounters {
     ndi_dropped_busy: AtomicU64,
     ndi_sent: AtomicU64,
     jxs_connected_at_ms: AtomicU64,
+    /// When the running link was started, on the counters' clock (0 = with the counters).
+    jxs_since_mono_ms: AtomicU64,
+    /// Frames the links before this one dropped busy (the node's total goes on).
+    jxs_dropped_before: AtomicU64,
     jxs_frames: AtomicU64,
     jxs_slices: AtomicU64,
     jxs_bytes: AtomicU64,
@@ -360,6 +364,8 @@ impl Default for CamboxVideoCounters {
             ndi_dropped_busy: z(),
             ndi_sent: z(),
             jxs_connected_at_ms: AtomicU64::new(NONE),
+            jxs_since_mono_ms: z(),
+            jxs_dropped_before: z(),
             jxs_frames: z(),
             jxs_slices: z(),
             jxs_bytes: z(),
@@ -608,6 +614,51 @@ impl CamboxVideoCounters {
         }
     }
 
+    /// vstack#126: the JPEG XS link was replaced. Everything counted per link starts anew (its
+    /// `counters_since` moves with the connect), so the new receiver never shows the old one's
+    /// figures; the node's own total of dropped frames goes on.
+    pub fn note_jxs_link_changed(&self) {
+        add(
+            &self.jxs_dropped_before,
+            self.jxs_dropped_busy.swap(0, Ordering::Relaxed),
+        );
+        for total in [
+            &self.jxs_frames,
+            &self.jxs_slices,
+            &self.jxs_bytes,
+            &self.jxs_send_errors,
+            &self.jxs_encode_errors,
+            &self.jxs_slot_fills,
+            &self.jxs_fec_sent,
+            &self.jxs_fec_repaired,
+            &self.jxs_windows,
+            &self.jxs_windows_unread,
+            &self.jxs_last_seq,
+            &self.jxs_jumbo_ups,
+            &self.jxs_jumbo_downs,
+            &self.jxs_probes_sent,
+            &self.jxs_probes_answered,
+        ] {
+            total.store(0, Ordering::Relaxed);
+        }
+        for newest in [
+            &self.jxs_connected_at_ms,
+            &self.jxs_bpp,
+            &self.jxs_pace_mbps,
+            &self.jxs_latency_us,
+            &self.jxs_datagram,
+            &self.jxs_jumbo_state,
+            &self.jxs_jumbo_down_last,
+            &self.jxs_window_mono_ms,
+            &self.jxs_window_frames,
+        ] {
+            newest.store(NONE, Ordering::Relaxed);
+        }
+        *self.jxs_quality.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.jxs_since_mono_ms
+            .store(self.mono_ms(), Ordering::Relaxed);
+    }
+
     /// The current totals.
     pub fn snapshot(&self) -> CounterSnapshot {
         // in a `let`: as part of the literal below the lock would be held until its end, and the
@@ -626,6 +677,8 @@ impl CamboxVideoCounters {
             ndi_dropped_busy: get(&self.ndi_dropped_busy),
             ndi_sent: get(&self.ndi_sent),
             jxs_connected_at_ms: opt(&self.jxs_connected_at_ms),
+            jxs_since_mono_ms: get(&self.jxs_since_mono_ms),
+            jxs_dropped_before: get(&self.jxs_dropped_before),
             jxs_frames: get(&self.jxs_frames),
             jxs_slices: get(&self.jxs_slices),
             jxs_bytes: get(&self.jxs_bytes),
@@ -686,6 +739,10 @@ pub struct CounterSnapshot {
     /// vstack#97: NDI frames sent (by the `ndi-send` thread, or where they were emitted).
     pub ndi_sent: u64,
     pub jxs_connected_at_ms: Option<u64>,
+    /// vstack#126: when the running link was started, ms on the counters' clock.
+    pub jxs_since_mono_ms: u64,
+    /// Frames the links before this one dropped busy.
+    pub jxs_dropped_before: u64,
     pub jxs_frames: u64,
     pub jxs_slices: u64,
     pub jxs_bytes: u64,
@@ -749,10 +806,9 @@ pub struct NodeMeta {
     pub node: String,
     /// The NDI source name this box sends (`CAM2 (usb)`).
     pub ndi_name: String,
-    /// `CAMERA_BOX_JXS_TARGET` (`host:port`), `None` = the JPEG XS link is off.
+    /// The JPEG XS link's target (`host:port`), `None` = the link is off.
     pub jxs_target: Option<String>,
-    /// vstack#98: the receiving machine's rig name (`CAMERA_BOX_JXS_TARGET_NAME`, e.g.
-    /// `strih-snv`), the status link's `to`: dcontroller's map matches `to` by name, never by
+    /// vstack#98: the receiving machine's rig name (e.g. `strih-snv`), the status link's `to`: dcontroller's map matches `to` by name, never by
     /// address. `None` = not set.
     pub jxs_target_name: Option<String>,
     /// When the capture loop started (the counters' origin), unix milliseconds.
@@ -764,34 +820,19 @@ pub struct NodeMeta {
 }
 
 impl NodeMeta {
-    /// This node now: the lower-case hostname, its NDI name, the JPEG XS target from
-    /// `CAMERA_BOX_JXS_TARGET` only when the link was started (`jxs_on`), the run id from `/proc`.
-    pub fn from_env(hostname: &str, ndi_name: &str, jxs_on: bool) -> Self {
+    /// This node now: the lower-case hostname, its NDI name, the run id from `/proc`. The JPEG XS
+    /// target is the config's (vstack#126), set at each read.
+    pub fn of_this_box(hostname: &str, ndi_name: &str) -> Self {
         Self {
             node: hostname.to_lowercase(),
             ndi_name: ndi_name.to_string(),
-            jxs_target: jxs_target(
-                jxs_on,
-                std::env::var("CAMERA_BOX_JXS_TARGET").ok().as_deref(),
-            ),
-            jxs_target_name: jxs_target(
-                jxs_on,
-                std::env::var("CAMERA_BOX_JXS_TARGET_NAME").ok().as_deref(),
-            ),
+            jxs_target: None,
+            jxs_target_name: None,
             run_start_unix_ms: now_unix_ms(),
             run_id: read_run_id(),
             version: crate::build_id::VERSION.to_string(),
         }
     }
-}
-
-/// The listed JPEG XS target: the trimmed env value, only when the link was started (a target
-/// the sender refused never shows as a connection that can never come up).
-pub fn jxs_target(jxs_on: bool, env_value: Option<&str>) -> Option<String> {
-    env_value
-        .map(str::trim)
-        .filter(|t| jxs_on && !t.is_empty())
-        .map(str::to_string)
 }
 
 /// Whether a once-a-second poll is due; `last` moves to `now` when it is.
@@ -944,7 +985,7 @@ pub fn render_json(meta: &NodeMeta, s: &CounterSnapshot, read_at_unix_ms: u64) -
         "capture_lost_pictures": s.capture_dropped.saturating_add(s.capture_gap_pictures),
         "source_rate_ppm": s.source_rate_ppm_milli.map(|m| m as f64 / 1000.0),
         "emit_frames": s.emit_frames,
-        "send_dropped_busy": s.jxs_dropped_busy,
+        "send_dropped_busy": s.jxs_dropped_before.saturating_add(s.jxs_dropped_busy),
         "capture_format": capture_format,
         "capture_fps": s.window_fps_milli.map(from_milli),
         "luma_p99": s.window_luma_p99,

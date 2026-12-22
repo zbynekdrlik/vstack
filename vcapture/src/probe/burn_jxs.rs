@@ -12,7 +12,8 @@
 //! Production (no burn) is untouched: the capture loop offers the raw frame as before.
 
 use crate::capture::FrameInfo;
-use crate::jxs_send::{JxsFrame, JxsLink};
+use crate::jxs_send::JxsFrame;
+use crate::jxs_switch::JxsFeed;
 use crate::probe::payload::Payload;
 use crate::probe::qr::{burn_qr_yuyv, CAM1_BURN_QR_PX};
 
@@ -55,7 +56,7 @@ pub fn burn_then_offer_jxs(
     buf: &mut [u8],
     info: &FrameInfo,
     qr: Option<&Payload>,
-    jxs: Option<(&JxsLink, &BurnJxsOffer)>,
+    jxs: Option<(&JxsFeed, &BurnJxsOffer)>,
 ) {
     if let Some(payload) = qr {
         burn_qr_yuyv(

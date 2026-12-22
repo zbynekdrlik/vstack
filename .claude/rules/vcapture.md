@@ -72,6 +72,13 @@ paths:
   receiver cap. A step down that loses nothing is
   `ok`, its reason in the detail (vstack#112, owner 18.12.2026). These warnings stay on the link, never on the
   node's health: a camera capped at 4 bpp is still a healthy camera. The status `app` is `vcapture`.
+- **`/api/config` on `:8896` (vstack#126):** where the JPEG XS picture goes, its resend reserve and
+  its bpp ceiling (`camera_config`, `config_api`, `jxs_switch`). A saved
+  `/var/lib/private/vcapture/config.json` wins over the drop-in's `CAMERA_BOX_JXS_*` for good, so a
+  changed drop-in does nothing on a box that has one: read the status' `config_source` first. That
+  directory is on the cameras' one partition that outlives a reboot, and the unit is
+  `ProtectSystem=strict`: without camera-box's `ReadWritePaths` a PUT answers 500. `resend_hold_ms`
+  must equal the receiver's own reserve, so it changes with the strih.
 - **`capture_lost` is not a picture loss (vstack#93, camera-box#1387):** it is the emit grid's
   repeats (`sent - captured` per window), so a source whose clock is slower than the grid raises it
   evenly with nothing lost. cam7's 28 an hour were first read as such a clock (119 ppm slow); its
