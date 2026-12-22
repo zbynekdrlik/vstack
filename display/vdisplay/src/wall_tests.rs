@@ -497,18 +497,24 @@ fn outputs_that_had_no_common_moment_must_come_closer_for_one() {
     let (a, b) = (key("A"), key("B"));
     let t = Instant::now() + Duration::from_secs(1);
     let far = PERIOD / 2 - us(2_000);
+    let refreshes = std::cell::Cell::new(0);
+    // told after the refreshes of five seconds, which settle a phase
     let apart = |spread: Duration| {
-        w.shown(&a, 1, t, PERIOD);
-        w.shown(&b, 1, t + spread, PERIOD);
-        w.due(&a, 0, t, RESERVE);
+        for _ in 0..300 {
+            let at = t + PERIOD * refreshes.get();
+            refreshes.set(refreshes.get() + 1);
+            w.shown(&a, 1, at, PERIOD);
+            w.shown(&b, 1, at + spread, PERIOD);
+            w.due(&a, 0, at, RESERVE);
+        }
         w.problem("A").is_some_and(|p| p.contains("too far apart"))
     };
-    assert!(!apart(far));
-    assert!(apart(far + us(1)));
-    assert!(apart(far));
-    assert!(apart(far - us(999)));
-    assert!(!apart(far - us(1_000)));
-    assert!(!apart(far));
+    assert!(!apart(far - us(1)));
+    assert!(apart(far + us(2)));
+    assert!(apart(far - us(1)));
+    assert!(apart(far - us(298)));
+    assert!(!apart(far - us(302)));
+    assert!(!apart(far - us(1)));
 }
 
 #[test]
@@ -640,4 +646,64 @@ fn a_screen_whose_pictures_stopped_a_second_ago_is_no_company() {
         w.due(&key("A"), 0, t + after, RESERVE);
         assert_eq!(w.problem("A").is_some(), told, "{after:?}");
     }
+}
+
+/// Pictures lost by the refreshes, pictures apart, and how often the wall said it is split, over
+/// 60 s of two outputs `spread` apart whose stamps lie up to 0.67 ms late.
+fn wobble(period: Duration, spread: Duration) -> usize {
+    let w = Wall::default();
+    let (a, b) = (key("A"), key("B"));
+    let t = Instant::now() + Duration::from_secs(1);
+    let mut seed = 7u64;
+    let mut late = || {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        us((seed >> 33) % 670)
+    };
+    let mut split = 0;
+    for n in 0..6_000u32 {
+        let at = t + period * n;
+        w.shown(&a, 0, at + late(), period);
+        w.shown(&b, 0, at + spread + late(), period);
+        w.due(&a, 0, at, RESERVE);
+        split += usize::from(w.problem("A").is_some());
+    }
+    split
+}
+
+/// vstack#130 review: the card's stamps of one output's refreshes wobble, and outputs near the
+/// limit changed between one moment and one each, losing pictures every time.
+#[test]
+fn stamps_that_wobble_do_not_split_the_wall() {
+    // nearer to the limit than one stamp's wobble
+    assert_eq!(wobble(PERIOD, us(5_900)), 0);
+    assert_eq!(wobble(PERIOD / 2, us(1_400)), 0);
+    // 144 Hz, in step
+    assert_eq!(wobble(Duration::from_nanos(6_944_444), us(0)), 0);
+    // and past the limit it stays split
+    assert_eq!(wobble(PERIOD, us(6_800)), 6_000);
+}
+
+/// An output that starts anew has a new phase, and that one counts at once.
+#[test]
+fn a_new_phase_counts_at_once() {
+    let w = Wall::default();
+    let t = Instant::now() + Duration::from_secs(1);
+    for n in 0..100 {
+        w.shown(&key("A"), 1, t + PERIOD * n, PERIOD);
+    }
+    let moved = t + PERIOD * 100 + us(3_000);
+    w.shown(&key("A"), 1, moved, PERIOD);
+    let refresh = moved + PERIOD * 3;
+    let due = w.due(&key("A"), 0, refresh - RESERVE, RESERVE);
+    assert_eq!(due, refresh + us(1_500));
+}
+
+#[test]
+fn outputs_too_fast_for_a_common_moment_say_so() {
+    let w = Wall::default();
+    let t = Instant::now() + Duration::from_secs(1);
+    for k in ["A", "B"] {
+        w.shown(&key(k), 1, t, Duration::from_nanos(4_166_667));
+    }
+    assert!(w.problem("A").unwrap().contains("too fast"));
 }
