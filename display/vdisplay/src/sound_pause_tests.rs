@@ -25,8 +25,12 @@ fn frame(length_ms: u32, stamp: i64) -> ReceivedAudio {
 fn second(lengths: (u32, u32), arrivals_ms: u64, stamps: (i64, i64)) -> Option<Pause> {
     let t = Instant::now();
     let mut a = Arrivals::default();
-    assert_eq!(a.note(&frame(lengths.0, stamps.0), t), None, "the first");
-    a.note(&frame(lengths.1, stamps.1), t + ms(arrivals_ms))
+    assert_eq!(
+        a.note(&frame(lengths.0, stamps.0), t, || 0),
+        None,
+        "the first"
+    );
+    a.note(&frame(lengths.1, stamps.1), t + ms(arrivals_ms), || 0)
 }
 
 #[test]
@@ -55,17 +59,18 @@ fn a_source_with_changing_frame_lengths_is_measured_by_the_longer_one() {
 fn a_pause_carries_both_lengths_and_every_frame_is_the_next_ones_predecessor() {
     let t = Instant::now();
     let mut a = Arrivals::default();
-    a.note(&frame(20, T0), t);
-    a.note(&frame(20, T0 + 20 * MS), t + ms(20));
+    a.note(&frame(20, T0), t, || 0);
+    a.note(&frame(20, T0 + 20 * MS), t + ms(20), || 0);
     assert_eq!(
-        a.note(&frame(20, T0 + 460 * MS), t + ms(462)),
+        a.note(&frame(20, T0 + 460 * MS), t + ms(462), || 0),
         Some(Pause {
             arrivals: ms(442),
             sender: Some(ms(440)),
             frame: ms(20),
+            dropped: 0,
         })
     );
-    assert_eq!(a.note(&frame(20, T0 + 480 * MS), t + ms(482)), None);
+    assert_eq!(a.note(&frame(20, T0 + 480 * MS), t + ms(482), || 0), None);
 }
 
 #[test]
@@ -94,6 +99,7 @@ fn the_stamps_say_who_paused() {
             arrivals: ms(arrivals),
             sender: Some(ms(sender)),
             frame: ms(20),
+            dropped: 0,
         }
         .cause()
     };
@@ -120,6 +126,7 @@ fn the_line_names_both_lengths_and_what_follows() {
                 arrivals: ms(440),
                 sender,
                 frame: ms(20),
+                dropped: 0,
             },
         )
     };
@@ -147,6 +154,7 @@ fn pauses_are_logged_at_most_once_per_period_with_the_longest_and_their_number()
         arrivals: ms(arrivals),
         sender: Some(ms(sender)),
         frame: ms(20),
+        dropped: 0,
     };
     let t = Instant::now();
     let mut log = PauseLog::default();
@@ -172,5 +180,53 @@ fn pauses_are_logged_at_most_once_per_period_with_the_longest_and_their_number()
     assert_eq!(
         log.to_log(due + UNDERRUN_LOG_EVERY),
         Some(pause_line(1, &pause(70, 70)))
+    );
+}
+
+#[test]
+fn the_dropped_frames_are_asked_for_at_the_first_frame_and_at_a_pause_only() {
+    let t = Instant::now();
+    let mut a = Arrivals::default();
+    let never = || panic!("asked for a frame in time");
+    // 5 were thrown away before the first frame: none of this sound's
+    assert_eq!(a.note(&frame(20, T0), t, || 5), None);
+    assert_eq!(a.note(&frame(20, T0 + 20 * MS), t + ms(20), never), None);
+    let p = a
+        .note(&frame(20, T0 + 460 * MS), t + ms(460), || 7)
+        .unwrap();
+    assert_eq!(p.dropped, 2);
+    // the next pause counts from this one
+    let p = a
+        .note(&frame(20, T0 + 900 * MS), t + ms(900), || 7)
+        .unwrap();
+    assert_eq!(p.dropped, 0);
+    let p = a.note(&frame(20, T0 + 1400 * MS), t + ms(1400), || 8);
+    assert_eq!(p.unwrap().dropped, 1);
+    // a count that went backwards is no loss
+    let p = a.note(&frame(20, T0 + 1900 * MS), t + ms(1900), || 0);
+    assert_eq!(p.unwrap().dropped, 0);
+}
+
+/// Thrown-away frames leave a gap in the stamps that the sender did not make.
+#[test]
+fn a_pause_with_frames_thrown_away_is_never_the_senders() {
+    for sender in [Some(ms(440)), Some(ms(200)), Some(ms(20)), None] {
+        let p = Pause {
+            arrivals: ms(440),
+            sender,
+            frame: ms(20),
+            dropped: 1,
+        };
+        assert_eq!(p.cause(), Cause::Way, "{sender:?}");
+    }
+    let p = Pause {
+        arrivals: ms(440),
+        sender: Some(ms(438)),
+        frame: ms(20),
+        dropped: 3,
+    };
+    assert_eq!(
+        pause_line(2, &p),
+        "audio: 2 pause(s) in the sound since the last such line, the longest: 440 ms between two arrivals, 438 ms between the sender's stamps (a frame is 20 ms): 3 sound frame(s) were thrown away because vdisplay took them too late"
     );
 }

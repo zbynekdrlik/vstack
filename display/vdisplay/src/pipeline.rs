@@ -1313,7 +1313,7 @@ pub fn run_feed(
                 Some(Held::Audio(a)) => {
                     last_frame = Instant::now();
                     last_audio = last_frame;
-                    if let Some(p) = arrivals.note(&a, last_frame) {
+                    if let Some(p) = arrivals.note(&a, last_frame, || rx.dropped_audio_frames()) {
                         if count_pause(id, &fed, p.cause()) {
                             pauses.note(p);
                         }

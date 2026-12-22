@@ -37,6 +37,9 @@ pub struct Pause {
     pub sender: Option<Duration>,
     /// The longer of the two frames: what lies between two arrivals without a pause.
     pub frame: Duration,
+    /// The source's sound frames the SDK threw away since the last look, because vdisplay took
+    /// them too late.
+    pub dropped: u64,
 }
 
 impl Pause {
@@ -67,7 +70,14 @@ pub struct Arrivals {
 impl Arrivals {
     /// The frame `a` arrived `at`: the pause before it, if there was one. NDI sound comes in
     /// bursts of a frame or two, so a pause is more than two frames' length and [`JITTER`].
-    pub fn note(&mut self, a: &ReceivedAudio, at: Instant) -> Option<Pause> {
+    /// `dropped` reads how many sound frames the SDK has thrown away so far: asked at the first
+    /// frame and at a pause only.
+    pub fn note(
+        &mut self,
+        a: &ReceivedAudio,
+        at: Instant,
+        _dropped: impl FnOnce() -> i64,
+    ) -> Option<Pause> {
         let us = u64::from(a.samples_per_channel) * 1_000_000 / u64::from(a.sample_rate.max(1));
         let length = Duration::from_micros(us);
         let stamp = stamp_ns(a.timestamp_100ns);
@@ -81,6 +91,7 @@ impl Arrivals {
                 .and_then(|(before, now)| u64::try_from(now - before).ok())
                 .map(Duration::from_nanos),
             frame,
+            dropped: 0,
         })
     }
 }
