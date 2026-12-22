@@ -61,7 +61,7 @@ fn main() -> anyhow::Result<()> {
                 let mut sender = NdiSender::new(&format!("WALL-{n}"), rate)?;
                 let clean = background(n);
                 let mut picture = clean.clone();
-                let mut late = 0;
+                let (mut late, mut worst) = (0, Duration::ZERO);
                 for frame in 0..secs * FPS {
                     let x = frame as usize * 16 % W;
                     picture.copy_from_slice(&clean);
@@ -71,10 +71,7 @@ fn main() -> anyhow::Result<()> {
                         fill(&mut picture, 64 + bit * 112, 40, 96, 96, luma);
                     }
                     let due = start + Duration::from_nanos(frame * 1_000_000_000 / FPS);
-                    match due.checked_duration_since(Instant::now()) {
-                        Some(wait) => std::thread::sleep(wait),
-                        None => late += 1,
-                    }
+                    std::thread::sleep(due.saturating_duration_since(Instant::now()));
                     let timecode = (frame * 10_000_000 / FPS) as i64;
                     sender.send_frame_data_with_timecode(
                         &picture,
@@ -84,6 +81,15 @@ fn main() -> anyhow::Result<()> {
                         W as u32 * 2,
                         timecode,
                     )?;
+                    // sent over half a frame late: the receiver is not to blame for it
+                    let behind = due.elapsed();
+                    if behind > Duration::from_micros(500_000 / FPS) {
+                        late += 1;
+                        worst = worst.max(behind);
+                    }
+                    if frame % (10 * FPS) == 10 * FPS - 1 {
+                        eprintln!("WALL-{n} {}s late {late} worst {worst:?}", frame / FPS + 1);
+                    }
                 }
                 Ok(late)
             })

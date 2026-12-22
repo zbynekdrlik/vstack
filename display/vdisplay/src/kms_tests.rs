@@ -596,3 +596,17 @@ fn a_flip_s_stamp_is_that_long_ago() {
     assert_eq!(instant_of(ms(995), ms(1_000), now), now - ms(5));
     assert_eq!(instant_of(ms(1_001), ms(1_000), now), now);
 }
+
+#[test]
+fn a_drm_mode_s_period_comes_from_its_timing() {
+    assert_eq!(period(&cea_mode(P1080_50).unwrap()).as_nanos(), 20_000_000);
+}
+
+#[test]
+fn the_monotonic_clock_runs_with_instant() {
+    let (a, t) = (monotonic(), Instant::now());
+    std::thread::sleep(Duration::from_millis(5));
+    let b = monotonic();
+    assert!(a > Duration::ZERO && b - a >= Duration::from_millis(5));
+    assert!(instant_of(a, b, Instant::now()) <= t + Duration::from_millis(1));
+}

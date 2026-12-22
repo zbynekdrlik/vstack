@@ -357,15 +357,7 @@ pub const HOLD_STEP_US: i64 = 4_000;
 pub trait DelayItem {
     fn bytes(&self) -> usize;
     /// How long after its arrival it is due, besides the wait for the sound (a wall's).
-    fn wait(&self) -> Duration {
-        Duration::ZERO
-    }
-}
-
-impl DelayItem for ReceivedFrame {
-    fn bytes(&self) -> usize {
-        self.data.len()
-    }
+    fn wait(&self) -> Duration;
 }
 
 /// A picture the screen can draw: the SDK's own buffer ([`HeldVideo`], drawn without a copy and
@@ -374,9 +366,7 @@ pub trait VideoFrame {
     fn fourcc(&self) -> u32;
     fn picture(&self) -> Picture<'_>;
     /// The sender's timecode (100 ns units).
-    fn timecode(&self) -> i64 {
-        0
-    }
+    fn timecode(&self) -> i64;
 }
 
 impl VideoFrame for HeldVideo {
@@ -442,9 +432,6 @@ pub struct Shared<F = Drawn> {
     /// When a late picture was last left out with no newer one waiting.
     left_out: Mutex<Option<Instant>>,
 }
-
-/// How often a late picture is left out with no newer one waiting ([`Shared::take_after`]).
-pub const LEAVE_OUT_EVERY: Duration = Duration::from_secs(1);
 
 /// `out_kind`'s value for an output that never opened and failed: [`OutputKind::Rgb`] to
 /// [`Shared::output`] (BGRX, no screen takes anything), out of a shared receiver's choice.
@@ -553,7 +540,7 @@ impl<F: DelayItem> Shared<F> {
     /// [`Self::take`] on a wall, whose output last refreshed at `refreshed`: a frame due before
     /// that has missed its refresh, and shown now it would make every later one miss its own
     /// too. It is left out (dropped) when a newer one waits; with none waiting, as a short
-    /// reserve leaves it, once in [`LEAVE_OUT_EVERY`], so a stream late for good still shows.
+    /// reserve leaves it, once a second, so a stream late for good still shows.
     pub fn take_after(
         &self,
         refreshed: Option<Instant>,
@@ -572,7 +559,7 @@ impl<F: DelayItem> Shared<F> {
                 }
                 if held.len() == 1 {
                     let mut last = self.left_out.lock().unwrap_or_else(|e| e.into_inner());
-                    if last.is_some_and(|t| now.saturating_duration_since(t) < LEAVE_OUT_EVERY) {
+                    if last.is_some_and(|t| now.saturating_duration_since(t).as_secs() == 0) {
                         break;
                     }
                     *last = Some(now);

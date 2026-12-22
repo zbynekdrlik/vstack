@@ -78,7 +78,7 @@ exclude_re = [
   # comes only from a real NDI capture (the fake SDK is av-ndi's private test code). Its
   # accessors are tested there and the delay line and draw over the same trait with copied
   # frames; this two-line field mapping itself is verified only on a box (the picture shows).
-  '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: replace <impl VideoFrame for HeldVideo>::(fourcc|picture) -> .*$',
+  '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: replace <impl VideoFrame for HeldVideo>::(fourcc|picture|timecode) -> .*$',
   '^display/vdisplay/src/console\.rs:[0-9]+:[0-9]+: (replace hide -> .*|.* in hide)$',
   '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: replace keep_console_hidden with \(\)$',
   '^display/vdisplay/src/main\.rs:[0-9]+:[0-9]+: .* in main$',

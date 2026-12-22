@@ -2118,6 +2118,15 @@ fn a_failure_is_new_once_until_it_is_over() {
 /// A wall's drawn picture: its number, and its wait after its arrival.
 struct Due(u8, Duration);
 
+impl DelayItem for ReceivedFrame {
+    fn bytes(&self) -> usize {
+        self.data.len()
+    }
+    fn wait(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
 impl DelayItem for Due {
     fn bytes(&self) -> usize {
         1
@@ -2155,6 +2164,29 @@ fn a_wall_s_picture_that_missed_its_refresh_is_left_out_for_the_next() {
     assert_eq!(take(ms(500)), Some(4));
     assert_eq!(take(ms(1)), None);
     assert_eq!(c.video_dropped.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn the_wait_for_the_sound_counts_before_a_picture_is_called_late() {
+    let ms = Duration::from_millis;
+    let s = Shared::<Due>::default();
+    let c = Counters::default();
+    s.hold_us.store(50_000, Ordering::Relaxed);
+    s.hold_target_us.store(50_000, Ordering::Relaxed);
+    let t = Instant::now() - ms(100);
+    s.offer(Due(1, ms(0)), t, &c);
+    let taken = s.take_after(Some(t + ms(40)), ms(1), &c);
+    assert_eq!(taken.map(|(f, ..)| f.0), Some(1));
+}
+
+#[test]
+fn a_received_frame_keeps_the_sender_s_timecode() {
+    let f = || ReceivedFrame {
+        timecode_100ns: 77,
+        ..bgrx(1)
+    };
+    assert_eq!(f().timecode(), 77);
+    assert_eq!(Frame::One(f()).timecode(), 77);
 }
 
 fn wall_config(ms: Option<u32>) -> ScreenConfig {
@@ -2203,6 +2235,9 @@ fn a_wall_s_picture_waits_for_the_reserve_and_not_for_the_sound() {
     let first = show(17_000_000_000_000_000);
     tx.send(wall_config(None)).unwrap();
     let alone = show(17_000_000_000_166_667);
+    // alone, the wait for the sound is its own and stays
+    shared.hold_us.store(90_000, Ordering::Relaxed);
+    let with_sound = show(17_000_000_000_333_334);
     stop.store(true, Ordering::Relaxed);
     arrivals.wake();
     drawer.join().unwrap();
@@ -2210,6 +2245,7 @@ fn a_wall_s_picture_waits_for_the_reserve_and_not_for_the_sound() {
     // to the nanosecond the clock's step is kept in
     assert!(first.1.abs_diff(Duration::from_millis(50)) < Duration::from_micros(1));
     assert_eq!(alone.1, Duration::ZERO, "it left the wall");
+    assert_eq!(with_sound.1, Duration::from_millis(90));
 }
 
 #[test]
