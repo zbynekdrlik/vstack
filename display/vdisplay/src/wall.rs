@@ -447,6 +447,12 @@ impl Seat {
         Some(Duration::from_millis(ms.into()))
     }
 
+    /// When the wall shows the screen's picture stamped `timecode` that arrived `at`; `None` =
+    /// on no screen.
+    pub fn due(&self, timecode: i64, at: Instant, reserve: Duration) -> Option<Instant> {
+        Some(self.wall.due(&self.key, timecode, at, reserve))
+    }
+
     /// Why the screen cannot keep step with its wall.
     pub fn problem(&self) -> Option<String> {
         self.wall.problem(&self.key)

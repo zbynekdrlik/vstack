@@ -2,7 +2,7 @@
 //! atomics the threads bump; the status reports them and their rate over the last window.
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 pub use vdisplay_config::{Rates, Totals, VideoBandwidth};
 
 /// The most draw times kept per rate period (a second holds 60 at 60 fps): later ones in the
@@ -73,6 +73,45 @@ pub fn cpu_us() -> u64 {
     rusage(libc::RUSAGE_SELF).map_or(0, |u| timeval_us(u.ru_utime) + timeval_us(u.ru_stime))
 }
 
+/// Where a frame that never showed went (vstack#130): each has its own cause and its own cure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lost {
+    /// More came than may wait for the drawer.
+    Arrival,
+    /// No buffer to draw into.
+    Buffer,
+    /// More waited drawn than the delay line holds.
+    Full,
+    /// A newer one was due too when the screen could take one.
+    Overtaken,
+    /// It was due before a refresh that showed another one.
+    Missed,
+    /// Its flip failed.
+    Flip,
+}
+
+impl Lost {
+    /// How the log says each, in the enum's order.
+    pub(crate) const LINE: [&'static str; 6] = [
+        "waiting to be drawn",
+        "with no buffer",
+        "over the delay line's bound",
+        "overtaken by a newer due one",
+        "due before a refresh already used",
+        "in a failed flip",
+    ];
+}
+
+/// How often lost frames are logged at most.
+pub const LOST_LOG_EVERY: Duration = Duration::from_secs(10);
+
+/// What [`Counters::lost_line`] told last, and when.
+#[derive(Debug, Default)]
+pub struct Told {
+    at: Option<Instant>,
+    lost: [u64; Lost::LINE.len()],
+}
+
 #[derive(Debug, Default)]
 pub struct Counters {
     pub video_received: AtomicU64,
@@ -80,6 +119,8 @@ pub struct Counters {
     pub video_presented: AtomicU64,
     /// Frames never shown: replaced by a newer one first, or lost with a failed flip.
     pub video_dropped: AtomicU64,
+    /// The same frames by where they went ([`Lost`]).
+    pub lost: [AtomicU64; Lost::LINE.len()],
     /// Frames that could not be drawn (shorter than their size claims): received = presented +
     /// dropped + unreadable (+ the one waiting).
     pub video_unreadable: AtomicU64,
@@ -223,6 +264,34 @@ impl Counters {
         }
     }
 
+    /// `n` frames never show: they went at `place`.
+    pub fn lose(&self, place: Lost, n: u64) {
+        Self::add(&self.video_dropped, n);
+        Self::add(&self.lost[place as usize], n);
+    }
+
+    /// The frames lost since the last line, by place; `None` for none, or within
+    /// [`LOST_LOG_EVERY`] of it (they add up meanwhile).
+    pub fn lost_line(&self, told: &mut Told, now: Instant) -> Option<String> {
+        let soon = |t| now.saturating_duration_since(t) < LOST_LOG_EVERY;
+        if told.at.is_some_and(soon) {
+            return None;
+        }
+        let lost = self.lost.each_ref().map(|a| a.load(Ordering::Relaxed));
+        let parts: Vec<String> = (lost.iter().zip(told.lost).zip(Lost::LINE))
+            .filter(|((now, before), _)| *now > before)
+            .map(|((now, before), what)| format!("{} {what}", now - before))
+            .collect();
+        if parts.is_empty() {
+            return None;
+        }
+        *told = Told {
+            at: Some(now),
+            lost,
+        };
+        Some(format!("video: pictures not shown: {}", parts.join(", ")))
+    }
+
     pub fn add(counter: &AtomicU64, n: u64) {
         counter.fetch_add(n, Ordering::Relaxed);
     }
@@ -266,6 +335,30 @@ mod tests {
                 cpu_us: got.cpu_us,
             }
         );
+    }
+
+    #[test]
+    fn lost_frames_are_told_by_place_once_a_while() {
+        let c = Counters::default();
+        let (mut told, t) = (Told::default(), Instant::now());
+        assert_eq!(c.lost_line(&mut told, t), None);
+        c.lose(Lost::Missed, 2);
+        c.lose(Lost::Arrival, 1);
+        c.lose(Lost::Buffer, 0);
+        assert_eq!(c.video_dropped.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            c.lost_line(&mut told, t).as_deref(),
+            Some("video: pictures not shown: 1 waiting to be drawn, 2 due before a refresh already used")
+        );
+        c.lose(Lost::Missed, 1);
+        let soon = t + LOST_LOG_EVERY - Duration::from_nanos(1);
+        assert_eq!(c.lost_line(&mut told, soon), None);
+        c.lose(Lost::Missed, 3);
+        assert_eq!(
+            c.lost_line(&mut told, t + LOST_LOG_EVERY).as_deref(),
+            Some("video: pictures not shown: 4 due before a refresh already used")
+        );
+        assert_eq!(c.lost_line(&mut told, t + 3 * LOST_LOG_EVERY), None);
     }
 
     /// Touching fresh pages counts their faults, in the process's and in the thread's counter.
