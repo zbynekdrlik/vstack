@@ -310,16 +310,23 @@ impl JxsHandoff {
     }
 }
 
-/// How long dropping the hand-off waits for its threads before it leaves them detached (a
-/// wedged library call never returns; the capture loop's shutdown must not hang on it).
+/// How long closing the hand-off waits for its threads (a wedged library call never returns; the
+/// capture loop's shutdown must not hang on it).
 const JOIN_BOUND: Duration = Duration::from_secs(2);
 
-impl Drop for JxsHandoff {
-    fn drop(&mut self) {
+impl JxsHandoff {
+    /// Close the link; its threads that still run after [`JOIN_BOUND`] (vstack#134: they and
+    /// their socket are not gone yet).
+    pub fn close(mut self) -> Vec<JoinHandle<()>> {
+        self.stop()
+    }
+
+    fn stop(&mut self) -> Vec<JoinHandle<()>> {
         // closing the ready queue ends the feeder, which closes the job queue and ends the
         // packet thread after the frames it still holds
         self.ready_tx = None;
         let deadline = Instant::now() + JOIN_BOUND;
+        let mut left = Vec::new();
         for w in self.workers.drain(..) {
             while !w.is_finished() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
@@ -328,11 +335,20 @@ impl Drop for JxsHandoff {
                 let _ = w.join();
             } else {
                 tracing::warn!(
-                    "jxs send: thread {:?} still runs after {JOIN_BOUND:?} -- left detached (issue 1387)",
+                    "jxs send: thread {:?} still runs after {JOIN_BOUND:?} (issue 1387)",
                     w.thread().name()
                 );
+                left.push(w);
             }
         }
+        left
+    }
+}
+
+impl Drop for JxsHandoff {
+    fn drop(&mut self) {
+        // what still runs is left detached
+        self.stop();
     }
 }
 

@@ -12,8 +12,9 @@
 //! config reaches the JPEG XS link through a slot the capture only tries ([`crate::jxs_switch`]).
 //!
 //! It listens on every interface without authentication: the rig LAN is the only network a
-//! cambox is on. The one thing a client can change is the config (`PUT /api/config`, vstack#126,
-//! [`crate::config_api`]), each change logged with its caller.
+//! cambox is on. A client can change two things: the config (`PUT /api/config`, vstack#126,
+//! [`crate::config_api`]) and the camera's on/off (`PUT /api/state`, vstack#134,
+//! [`crate::capture_power`]), each change logged with its caller.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -342,12 +343,13 @@ pub fn serve_api(
 
 /// Start the endpoint for this node: the port from [`crate::cambox_video_stats::PORT_ENV`]
 /// (`0` = off, a bad value = one WARN and the default), each document rendered from a fresh
-/// snapshot of `counters` with `read_at` = now and the JPEG XS target `config` runs on.
+/// snapshot of `counters` with `read_at` = now, the JPEG XS target `config` runs on and `power`'s state.
 #[cfg(target_os = "linux")]
 pub fn start_from_env(
     meta: crate::cambox_video_stats::NodeMeta,
     counters: std::sync::Arc<crate::cambox_video_stats::CamboxVideoCounters>,
-    config: crate::config_api::ConfigApi,
+    config: std::sync::Arc<crate::config_api::ConfigApi>,
+    power: std::sync::Arc<crate::capture_power::PowerApi>,
 ) -> bool {
     use crate::cambox_video_stats as stats;
     let env = std::env::var(stats::PORT_ENV).ok();
@@ -362,27 +364,35 @@ pub fn start_from_env(
             stats::DEFAULT_PORT
         }
     };
-    let config = std::sync::Arc::new(config);
-    let of_answer = config.clone();
+    let (config_api, power_api) = (config.clone(), power.clone());
+    let render = std::sync::Arc::new(move |path: &str| {
+        let running = config.running();
+        let meta = stats::NodeMeta {
+            jxs_target: running.config.jxs.target(),
+            jxs_target_name: running.config.jxs.machine(),
+            ..meta.clone()
+        };
+        let (state, state_error) = power.now();
+        crate::cambox_status::render_route(
+            path,
+            &meta,
+            &counters.snapshot(),
+            stats::now_unix_ms(),
+            std::path::Path::new(rig_service::MACHINE_FILE),
+            Some((running.source(), running.error.as_deref())),
+            (state, state_error.as_deref()),
+        )
+    });
+    let read_back = render.clone();
     spawn_api(
         port,
-        move |path| {
-            let running = config.running();
-            let meta = stats::NodeMeta {
-                jxs_target: running.config.jxs.target(),
-                jxs_target_name: running.config.jxs.machine(),
-                ..meta.clone()
-            };
-            crate::cambox_status::render_route(
-                path,
-                &meta,
-                &counters.snapshot(),
-                stats::now_unix_ms(),
-                std::path::Path::new(rig_service::MACHINE_FILE),
-                Some((running.source(), running.error.as_deref())),
-            )
+        move |path| render(path),
+        move |req| {
+            let status = || read_back(crate::cambox_status::PATH).unwrap_or_default();
+            config_api
+                .answer(req)
+                .or_else(|| power_api.answer(req, status))
         },
-        move |req| of_answer.answer(req),
     )
 }
 

@@ -113,6 +113,7 @@ fn in_burn_mode_the_jpeg_xs_link_carries_the_burned_frame_and_its_qr_decodes() {
                 to.target().as_deref(),
                 "CAM5",
                 SenderOptions::new(BppMode::Fixed(DEFAULT_BPP), None),
+                || true,
                 JxsSocket::connect,
                 Duration::from_secs(1),
             )

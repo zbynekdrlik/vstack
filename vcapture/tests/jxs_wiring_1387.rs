@@ -27,7 +27,7 @@ fn the_cambox_entry_retries_with_the_real_socket_every_second() {
     assert!(body.contains("Self::start_retrying("), "{body}");
     assert!(body.contains("JxsSocket::connect,"), "{body}");
     assert!(
-        body.contains("JxsSocket::connect, CONNECT_RETRY)"),
+        body.contains("JxsSocket::connect,\n            CONNECT_RETRY,\n        )"),
         "{body}"
     );
     assert!(s.contains(

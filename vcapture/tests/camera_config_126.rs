@@ -198,7 +198,7 @@ fn rig(file: std::path::PathBuf) -> Rig {
     .unwrap();
     let counters = Arc::new(CamboxVideoCounters::default());
     Rig {
-        api: ConfigApi::new(running, file, switch, counters.clone()),
+        api: ConfigApi::new(running, file, Some(switch), counters.clone()),
         counters,
         starts,
         _feed: feed,
@@ -356,8 +356,9 @@ fn the_status_gives_a_new_link_its_grace_and_names_a_refused_config() {
     assert_eq!(judge(&m, &s).0, Health::Ok);
 
     let none = std::path::Path::new("/nonexistent/machine.json");
+    let on = (rig_service::PowerState::On, None);
     let status = |config| -> Value {
-        serde_json::from_str(&render_route("/api/status", &m, &s, 0, none, config).unwrap())
+        serde_json::from_str(&render_route("/api/status", &m, &s, 0, none, config, on).unwrap())
             .unwrap()
     };
     let v = status(Some(("saved", None)));
@@ -374,7 +375,16 @@ fn the_status_gives_a_new_link_its_grace_and_names_a_refused_config() {
     // a warning never hides a bad node
     s.window_mono_ms = Some(0);
     let v: Value = serde_json::from_str(
-        &render_route("/api/status", &m, &s, 0, none, Some(("drop-in", Some("x")))).unwrap(),
+        &render_route(
+            "/api/status",
+            &m,
+            &s,
+            0,
+            none,
+            Some(("drop-in", Some("x"))),
+            on,
+        )
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(v["health"], "bad");
@@ -484,12 +494,13 @@ fn a_put_moves_the_running_picture_to_the_new_receiver() {
                 to.bpp_max,
                 to.resend_hold_ms,
                 (1920, 1080),
+                || true,
             )
         }),
     )
     .unwrap();
     let counters = Arc::new(CamboxVideoCounters::default());
-    let api = ConfigApi::new(running, file, switch, counters.clone());
+    let api = ConfigApi::new(running, file, Some(switch), counters.clone());
     let (w, h) = (1920u32, 1080u32);
     let picture = vec![0x80u8; (w * h * 2) as usize];
     let mut k = 0i64;
@@ -557,7 +568,7 @@ fn a_put_moves_the_running_picture_to_the_new_receiver() {
     assert_eq!(got(&b), 0);
 }
 
-/// The capture ended: the link it had is closed, and one started for a late change too.
+/// The capture ended: the link it had is closed, and a late change starts none.
 #[cfg(feature = "jxs")]
 #[test]
 fn one_link_runs_at_a_time_and_none_outlives_the_capture() {
@@ -590,6 +601,7 @@ fn one_link_runs_at_a_time_and_none_outlives_the_capture() {
                 to.target().as_deref(),
                 "CAM3",
                 SenderOptions::new(BppMode::Fixed(4), None),
+                || true,
                 move |_: &str| {
                     let _ = &holds;
                     Err(std::io::Error::from_raw_os_error(libc::ENETUNREACH))
@@ -619,9 +631,13 @@ fn one_link_runs_at_a_time_and_none_outlives_the_capture() {
     assert_eq!(*asked.lock().unwrap(), [0, 0, 0]);
     drop(feed);
     within("the capture's link closes", &|| links() == 0);
+    // vstack#134: nothing opens after the capture's end, not even for a moment
     switch.change(&config("b", 2).jxs, || ());
-    within("the late change is taken", &|| {
-        asked.lock().unwrap().len() == 4
-    });
-    within("its link closes too", &|| links() == 0);
+    switch.close().join().unwrap();
+    assert_eq!(asked.lock().unwrap().len(), 3);
+    assert_eq!(
+        Arc::strong_count(&held),
+        1,
+        "no link, and no thread to start one"
+    );
 }

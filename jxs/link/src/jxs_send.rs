@@ -255,6 +255,10 @@ impl JxsHandoff {
     pub fn take_window(&self) -> Option<(u64, jxs_link::SendWindow)> {
         match self.never {}
     }
+
+    pub fn close(self) -> Vec<std::thread::JoinHandle<()>> {
+        match self.never {}
+    }
 }
 
 /// The cambox link as the capture loop holds it ([`JxsSender::start_camera_link`]): the hand-off
@@ -265,6 +269,8 @@ impl JxsHandoff {
 pub struct JxsLink {
     ready: std::cell::OnceCell<JxsHandoff>,
     pending: Option<std::sync::mpsc::Receiver<JxsHandoff>>,
+    /// The `jxs-connect` thread of a link that had to retry.
+    connector: Option<std::thread::JoinHandle<()>>,
     /// Held while the link is: the `jxs-connect` thread stops retrying once it is gone.
     _alive: std::sync::Arc<()>,
 }
@@ -277,15 +283,21 @@ impl JxsLink {
         Self {
             ready,
             pending: None,
+            connector: None,
             _alive: Default::default(),
         }
     }
 
     #[cfg_attr(not(feature = "jxs"), allow(dead_code))]
-    fn pending(rx: std::sync::mpsc::Receiver<JxsHandoff>, alive: std::sync::Arc<()>) -> Self {
+    fn pending(
+        rx: std::sync::mpsc::Receiver<JxsHandoff>,
+        connector: std::thread::JoinHandle<()>,
+        alive: std::sync::Arc<()>,
+    ) -> Self {
         Self {
             ready: std::cell::OnceCell::new(),
             pending: Some(rx),
+            connector: Some(connector),
             _alive: alive,
         }
     }
@@ -305,6 +317,27 @@ impl JxsLink {
         if let Some(h) = self.handoff() {
             h.offer(frame);
         }
+    }
+
+    /// Close the link and hand over its threads that still run (vstack#134): one the encoder
+    /// library holds past [`JxsHandoff::close`]'s bound, a `jxs-connect` in a name lookup. The
+    /// link is all gone once they have ended.
+    pub fn close(self) -> Vec<std::thread::JoinHandle<()>> {
+        let Self {
+            ready,
+            pending,
+            connector,
+            _alive,
+        } = self;
+        drop(_alive);
+        // a hand-off `jxs-connect` still has on offer comes back to it, and it closes that one
+        drop(pending);
+        let mut left = ready.into_inner().map_or_else(Vec::new, JxsHandoff::close);
+        if let Some(connector) = connector {
+            connector.thread().unpark(); // out of its wait for the next try
+            left.push(connector);
+        }
+        left
     }
 }
 
@@ -454,7 +487,7 @@ impl JxsSender {
     /// created) with the box's own settings `env`, `bpp_max` as [`BppMode::with_max`] takes it, `picture` the
     /// size of its frames, resending for a receiver that holds `resend_hold_ms` (0 = off). A socket that cannot connect yet
     /// retries every [`CONNECT_RETRY`] ([`JxsLink`]), any other failure is logged and the link
-    /// stays off (`None`), never the capture loop.
+    /// stays off (`None`), never the capture loop. `on` = [`Self::start_retrying`]'s.
     pub fn start_camera_link(
         target: Option<&str>,
         hostname: &str,
@@ -462,6 +495,7 @@ impl JxsSender {
         bpp_max: u32,
         resend_hold_ms: u32,
         picture: (u32, u32),
+        on: impl Fn() -> bool + Send + 'static,
     ) -> Option<JxsLink> {
         if jxs_link::parse_target(target) == Ok(None) {
             return None;
@@ -473,7 +507,14 @@ impl JxsSender {
                 return None;
             }
         };
-        Self::start_retrying(target, hostname, opts, JxsSocket::connect, CONNECT_RETRY)
+        Self::start_retrying(
+            target,
+            hostname,
+            opts,
+            on,
+            JxsSocket::connect,
+            CONNECT_RETRY,
+        )
     }
 
     /// The target passed in and the default bpp (tests).
@@ -513,11 +554,14 @@ impl JxsSender {
 
     /// The cambox entry: like [`Self::start_with_options`], but a socket that cannot connect yet
     /// is tried again every `retry` on its own thread ([`JxsLink`]); `connect` is
-    /// [`JxsSocket::connect`] in production (a test injects a failing one).
+    /// [`JxsSocket::connect`] in production (a test injects a failing one). Once `on` is false
+    /// (the camera was switched off, vstack#134) no link opens, also not when a name lookup ends
+    /// only then.
     pub fn start_retrying<C>(
         value: Option<&str>,
         hostname: &str,
         opts: SenderOptions,
+        on: impl Fn() -> bool + Send + 'static,
         connect: C,
         retry: std::time::Duration,
     ) -> Option<JxsLink>
@@ -536,6 +580,7 @@ impl JxsSender {
             target,
             jxs_link::camera_id_from_hostname(hostname),
             opts,
+            on,
             connect,
             retry,
         )
@@ -556,6 +601,7 @@ fn start_link_worker<C>(
     target: String,
     camera_id: u8,
     opts: SenderOptions,
+    _on: impl Fn() -> bool + Send + 'static,
     _connect: C,
     _retry: std::time::Duration,
 ) -> Option<JxsLink> {
@@ -581,13 +627,19 @@ fn start_link_worker<C>(
     target: String,
     camera_id: u8,
     opts: SenderOptions,
+    on: impl Fn() -> bool + Send + 'static,
     mut connect: C,
     retry: std::time::Duration,
 ) -> Option<JxsLink>
 where
     C: FnMut(&str) -> std::io::Result<JxsSocket> + Send + 'static,
 {
-    let first = match connect(&target) {
+    let first = connect(&target);
+    if !on() {
+        tracing::info!("jxs send: {target} is no longer wanted (vstack#134)");
+        return None;
+    }
+    let first = match first {
         Ok(socket) => {
             return start_with_socket(socket, &target, camera_id, opts).map(JxsLink::ready)
         }
@@ -603,9 +655,10 @@ where
         "JPEG XS target {target}: {first} -- the JPEG XS link retries every {} ms until it connects, NDI is not affected (issue 1387)",
         retry.as_millis()
     );
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let (tx, rx) = std::sync::mpsc::sync_channel(0);
     let alive = std::sync::Arc::new(());
-    let wanted = std::sync::Arc::downgrade(&alive);
+    let link = std::sync::Arc::downgrade(&alive);
+    let wanted = move || link.strong_count() > 0 && on();
     let shown = target.clone();
     let spawned = std::thread::Builder::new()
         .name("jxs-connect".to_string())
@@ -615,8 +668,8 @@ where
             crate::affinity::pin_off_capture_core("jxs-connect");
             let mut log = RetryLog::seeded(&first.to_string());
             for tries in 2u64.. {
-                std::thread::sleep(retry);
-                if wanted.strong_count() == 0 {
+                std::thread::park_timeout(retry); // `JxsLink::close` ends it at once
+                if !wanted() {
                     tracing::info!(
                         "jxs send: {target} is no longer wanted (vstack#126)"
                     );
@@ -624,7 +677,7 @@ where
                 }
                 let tried = connect(&target);
                 // a name lookup can outlast the link that wanted it
-                if wanted.strong_count() == 0 {
+                if !wanted() {
                     return;
                 }
                 match tried {
@@ -633,8 +686,13 @@ where
                             "jxs send: {target} connected after {tries} tries (issue 1387)"
                         );
                         if let Some(h) = start_with_socket(socket, &target, camera_id, opts) {
-                            // a dropped link (camera-box stopping) drops the hand-off here
-                            let _ = tx.send(h);
+                            // taken at the link's next frame; a link closed meanwhile gives the
+                            // hand-off back, and this thread ends only once its threads have
+                            if let Err(std::sync::mpsc::SendError(h)) = tx.send(h) {
+                                for thread in h.close() {
+                                    let _ = thread.join();
+                                }
+                            }
                         }
                         return;
                     }
@@ -653,7 +711,7 @@ where
             }
         });
     match spawned {
-        Ok(_) => Some(JxsLink::pending(rx, alive)),
+        Ok(connector) => Some(JxsLink::pending(rx, connector, alive)),
         Err(e) => {
             tracing::error!(
                 "JPEG XS target {shown}: cannot start the retry thread: {e} -- the JPEG XS link stays off (issue 1387)"
@@ -1354,6 +1412,7 @@ mod tests {
             Some(&target),
             "CAM5",
             SenderOptions::new(BppMode::Fixed(DEFAULT_BPP), None),
+            || true,
             move |t: &str| {
                 if tries.fetch_add(1, Ordering::SeqCst) < 3 {
                     Err(std::io::Error::from_raw_os_error(libc::ENETUNREACH))
@@ -1486,6 +1545,7 @@ mod tests {
             Some("127.0.0.1:9"),
             "CAM5",
             SenderOptions::new(BppMode::Fixed(DEFAULT_BPP), None),
+            || true,
             move |t: &str| {
                 if gate.load(Ordering::SeqCst) {
                     JxsSocket::connect(t)
@@ -1576,7 +1636,15 @@ mod tests {
         let start = || {
             let env = JxsSender::env_settings();
             let target = env.target.clone().expect("a target");
-            JxsSender::start_camera_link(target.as_deref(), "CAM5", &env, 8, 0, (1920, 1080))
+            JxsSender::start_camera_link(
+                target.as_deref(),
+                "CAM5",
+                &env,
+                8,
+                0,
+                (1920, 1080),
+                || true,
+            )
         };
         assert!(start().is_none());
         std::env::set_var(jxs_link::DATAGRAM_ENV, "8972");
@@ -1643,6 +1711,7 @@ mod tests {
             Some("127.0.0.1:9"),
             "CAM5",
             SenderOptions::new(BppMode::Fixed(DEFAULT_BPP), None),
+            || true,
             move |_: &str| {
                 tries.fetch_add(1, Ordering::SeqCst);
                 Err(std::io::Error::from_raw_os_error(libc::ENETUNREACH))
@@ -1672,6 +1741,7 @@ mod tests {
             Some("127.0.0.1:9"),
             "CAM5",
             SenderOptions::new(BppMode::Fixed(DEFAULT_BPP), None),
+            || true,
             move |_: &str| {
                 tries.fetch_add(1, Ordering::SeqCst);
                 Err(std::io::Error::new(
@@ -1753,5 +1823,131 @@ mod tests {
     #[test]
     fn a_build_without_the_codec_stays_off_even_with_a_target() {
         assert!(JxsSender::start(Some("127.0.0.1:9"), "CAM5").is_none());
+    }
+
+    /// vstack#134: an encoder thread that hangs is handed over, not forgotten: the caller sees
+    /// that the link is not gone yet.
+    #[cfg(feature = "jxs")]
+    #[test]
+    fn a_closed_link_hands_over_the_threads_that_still_run() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = rx.local_addr().unwrap().port();
+        let start = |stall| {
+            let (mut h, ready_rx) = JxsHandoff::unstarted();
+            let socket = JxsSocket::connect(&format!("127.0.0.1:{port}")).unwrap();
+            let opts = SenderOptions {
+                session_stall: stall,
+                ..SenderOptions::new(BppMode::Fixed(4), None)
+            };
+            assert!(h.start_threads(ready_rx, socket, 5, vec![], opts));
+            h.offer(&jf(&vec![1u8; 256 * 64 * 2], 256, 64, tc(0), true));
+            JxsLink::ready(h)
+        };
+        assert_eq!(start(std::time::Duration::ZERO).close().len(), 0);
+        // its session takes 4 s to open: past the close's 2 s
+        let link = start(std::time::Duration::from_secs(4));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let left = link.close();
+        assert!(!left.is_empty());
+        for thread in left {
+            thread.join().unwrap();
+        }
+    }
+
+    /// vstack#134: the camera went off while the name was looked up: the socket that comes of it
+    /// starts no link, at the first try and at a later one.
+    #[cfg(feature = "jxs")]
+    #[test]
+    fn a_name_lookup_that_ends_after_the_off_opens_no_link() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = format!("127.0.0.1:{}", rx.local_addr().unwrap().port());
+        for fails in [0, 1] {
+            let on = Arc::new(AtomicBool::new(true));
+            let (asked, off, mut tries) = (on.clone(), on.clone(), 0);
+            let link = JxsSender::start_retrying(
+                Some(&to),
+                "CAM5",
+                SenderOptions::new(BppMode::Fixed(4), None),
+                move || asked.load(Ordering::Relaxed),
+                move |target: &str| {
+                    tries += 1;
+                    if tries <= fails {
+                        return Err(std::io::Error::from_raw_os_error(libc::ENETUNREACH));
+                    }
+                    off.store(false, Ordering::Relaxed); // the off comes during the lookup
+                    JxsSocket::connect(target)
+                },
+                std::time::Duration::from_millis(5),
+            );
+            assert_eq!(link.is_some(), fails > 0);
+            if let Some(link) = link {
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !link.connector.as_ref().unwrap().is_finished() {
+                    assert!(std::time::Instant::now() < end, "the retry goes on");
+                    assert!(link.handoff().is_none());
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                assert!(link.handoff().is_none());
+            }
+        }
+    }
+
+    /// vstack#134: closing a link that waits for its next try ends the wait at once.
+    #[cfg(feature = "jxs")]
+    #[test]
+    fn a_closed_link_does_not_wait_out_the_retry() {
+        let link = JxsSender::start_retrying(
+            Some("127.0.0.1:9"),
+            "CAM5",
+            SenderOptions::new(BppMode::Fixed(4), None),
+            || true,
+            |_: &str| Err(std::io::Error::from_raw_os_error(libc::ENETUNREACH)),
+            std::time::Duration::from_secs(600),
+        )
+        .unwrap();
+        let start = std::time::Instant::now();
+        let left = link.close();
+        assert_eq!(left.len(), 1);
+        for thread in left {
+            thread.join().unwrap();
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(60));
+    }
+
+    /// vstack#134: connected, but no frame took the hand-off before the close: it goes back to the
+    /// connecting thread, which ends only after the link's own threads.
+    #[cfg(feature = "jxs")]
+    #[test]
+    fn a_link_nobody_took_is_closed_by_the_thread_that_connected_it() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = format!("127.0.0.1:{}", rx.local_addr().unwrap().port());
+        let (done, connected) = std::sync::mpsc::channel();
+        let mut tries = 0;
+        let link = JxsSender::start_retrying(
+            Some(&to),
+            "CAM5",
+            SenderOptions::new(BppMode::Fixed(4), None),
+            || true,
+            move |target: &str| {
+                tries += 1;
+                if tries == 1 {
+                    return Err(std::io::Error::from_raw_os_error(libc::ENETUNREACH));
+                }
+                let socket = JxsSocket::connect(target);
+                done.send(()).unwrap();
+                socket
+            },
+            std::time::Duration::from_millis(5),
+        )
+        .unwrap();
+        connected.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let left = link.close();
+        assert_eq!(left.len(), 1);
+        for thread in left {
+            thread.join().unwrap();
+        }
     }
 }

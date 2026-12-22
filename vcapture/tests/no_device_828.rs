@@ -12,8 +12,9 @@ fn returns_first_device_without_sleeping_when_present_immediately() {
     let got = camera_box::no_device::wait_for_capture_device(
         || Some("/dev/video0".to_string()),
         |_d| sleeps += 1,
+        || true,
     );
-    assert_eq!(got, "/dev/video0");
+    assert_eq!(got.as_deref(), Some("/dev/video0"));
     assert_eq!(sleeps, 0, "a healthy box must not sleep/churn at startup");
 }
 
@@ -22,9 +23,12 @@ fn retries_until_a_device_appears_then_returns_it() {
     // No device on the first two probes, then a grabber appears (e.g. USB (re-)plugged).
     let mut seq = vec![None, None, Some("/dev/video1".to_string())].into_iter();
     let mut sleeps = 0usize;
-    let got =
-        camera_box::no_device::wait_for_capture_device(|| seq.next().flatten(), |_d| sleeps += 1);
-    assert_eq!(got, "/dev/video1");
+    let got = camera_box::no_device::wait_for_capture_device(
+        || seq.next().flatten(),
+        |_d| sleeps += 1,
+        || true,
+    );
+    assert_eq!(got.as_deref(), Some("/dev/video1"));
     assert_eq!(
         sleeps, 2,
         "must back off once per no-device cycle (2 no-device probes -> 2 sleeps) before recovering"
@@ -41,6 +45,10 @@ fn backoff_uses_the_configured_retry_interval_and_clear_message() {
     // Each no-device cycle sleeps for exactly the configured interval.
     let mut seq = vec![None, Some("/dev/video1".to_string())].into_iter();
     let mut last = Duration::ZERO;
-    let _ = camera_box::no_device::wait_for_capture_device(|| seq.next().flatten(), |d| last = d);
+    let _ = camera_box::no_device::wait_for_capture_device(
+        || seq.next().flatten(),
+        |d| last = d,
+        || true,
+    );
     assert_eq!(last, Duration::from_secs(30));
 }
