@@ -42,11 +42,16 @@
 //! record [`CardPictures::record_acquire`] and the reading, submit, wait for the own fence, and only
 //! then [`crate::ShareReader::still_valid`]. No work of a reader waits for the writer's semaphore.
 //!
+//! **A web page's picture** from Chromium is not part of a share: the program that draws with it opens
+//! it with [`DmaBufImage`] on its own device and copies it into an image of its own.
+//!
 //! **Tests.** What needs a card is in the test target `card`, which fails without one. CI has no
 //! card and does not run it: run it by hand before a release that changes this module
 //! (`.claude/rules/card-share.md`).
 
+mod descriptor;
 mod device;
+mod dmabuf;
 mod error;
 mod image;
 mod layout;
@@ -56,6 +61,7 @@ mod writer;
 
 pub use ash;
 pub use device::{CardDevice, REQUIRED_EXTENSIONS};
+pub use dmabuf::{DmaBuf, DmaBufImage, DMA_BUF_EXTENSIONS};
 pub use error::CardError;
 pub use image::Plane;
 pub use layout::CardIds;

@@ -91,12 +91,7 @@ impl CardDevice {
             (c"vkGetSemaphoreFdKHR", "VK_KHR_external_semaphore_fd"),
             (c"vkGetSemaphoreCounterValue", "Vulkan 1.2"),
         ] {
-            // SAFETY: a valid device and a C string.
-            let found =
-                unsafe { instance.get_device_proc_addr(device.handle(), function.as_ptr()) };
-            if found.is_none() {
-                return Err(CardError::NotEnabled(what));
-            }
+            look_for(&instance, &device, function, what)?;
         }
         let mut ids = vk::PhysicalDeviceIDProperties::default();
         let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut ids);
@@ -116,8 +111,24 @@ impl CardDevice {
         })))
     }
 
+    /// [`CardError::NotEnabled`] with `what` unless the device has `function`.
+    pub(super) fn has(&self, function: &CStr, what: &'static str) -> Result<(), CardError> {
+        look_for(&self.0.instance, &self.0.device, function, what)
+    }
+
     /// The card and the driver this device is on.
     pub fn ids(&self) -> CardIds {
         self.0.ids
     }
+}
+
+fn look_for(
+    instance: &ash::Instance,
+    device: &ash::Device,
+    function: &CStr,
+    what: &'static str,
+) -> Result<(), CardError> {
+    // SAFETY: a valid device and a C string.
+    let found = unsafe { instance.get_device_proc_addr(device.handle(), function.as_ptr()) };
+    found.map(|_| ()).ok_or(CardError::NotEnabled(what))
 }

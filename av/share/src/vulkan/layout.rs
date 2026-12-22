@@ -152,6 +152,53 @@ impl Description {
     }
 }
 
+/// Whether a card that offers `known` for a format can read a DMA-BUF of one plane with `modifier`,
+/// to copy from and to sample.
+pub(crate) fn check_modifier(
+    known: &[vk::DrmFormatModifierPropertiesEXT],
+    modifier: u64,
+) -> Result<(), CardError> {
+    use vk::FormatFeatureFlags as Feature;
+    let reads = [Feature::TRANSFER_SRC, Feature::SAMPLED_IMAGE];
+    let fits = |k: &vk::DrmFormatModifierPropertiesEXT| {
+        k.drm_format_modifier == modifier
+            && k.drm_format_modifier_plane_count == 1
+            && reads
+                .iter()
+                .all(|r| k.drm_format_modifier_tiling_features.contains(*r))
+    };
+    if known.iter().any(fits) {
+        Ok(())
+    } else {
+        Err(CardError::Modifier(modifier))
+    }
+}
+
+/// Whether a buffer of `len` bytes holds a picture that lies in it like this. A driver may take the
+/// numbers as they are and read behind the buffer. A tiled picture takes at least as much.
+pub(crate) fn check_lies(
+    format: vk::Format,
+    extent: vk::Extent2D,
+    offset: u64,
+    stride: u32,
+    len: u64,
+) -> Result<(), CardError> {
+    let pixel = match format {
+        vk::Format::B8G8R8A8_UNORM | vk::Format::R8G8B8A8_UNORM => 4,
+        _ => return Err(CardError::Unsupported("a DMA-BUF is BGRA or RGBA, 8 bit")),
+    };
+    if u64::from(stride) < u64::from(extent.width) * pixel {
+        return Err(CardError::Unsupported("the DMA-BUF's rows overlap"));
+    }
+    let rows = u64::from(stride) * u64::from(extent.height);
+    if offset.checked_add(rows).is_none_or(|end| end > len) {
+        return Err(CardError::Unsupported(
+            "the picture is longer than its DMA-BUF",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "layout_tests.rs"]
 mod tests;

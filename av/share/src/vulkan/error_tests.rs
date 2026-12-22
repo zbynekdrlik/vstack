@@ -19,6 +19,10 @@ fn an_error_names_the_call_or_what_is_missing() {
         ),
         (CardError::Unsupported("too large"), "card share: too large"),
         (
+            CardError::Modifier(0x0100_0000_0000_0001),
+            "card share: the card cannot read the DRM format modifier 0x0100000000000001",
+        ),
+        (
             CardError::BadHandout("cut"),
             "card share: the writer's memory: cut",
         ),

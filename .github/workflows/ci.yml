@@ -193,7 +193,9 @@ jobs:
         working-directory: display/vdisplay-ui/e2e
         run: |
           npm ci
-          npx playwright install --with-deps chromium
+          # Without --with-deps: the runner image has every library Chromium needs; it only fetched
+          # fonts and upgrades from Ubuntu's mirror, which took over 16 min on 22.12.2026.
+          npx playwright install chromium
       - name: Run the page tests
         working-directory: display/vdisplay-ui/e2e
         run: npx playwright test
@@ -227,7 +229,7 @@ jobs:
       - name: Coverage (fails under the threshold)
         run: >-
           cargo llvm-cov nextest --locked --workspace --exclude vcapture --all-features
-          --ignore-filename-regex 'av/share/src/vulkan/(device|image|timeline|writer|reader)\.rs'
+          --ignore-filename-regex 'av/share/src/vulkan/(device|dmabuf|image|timeline|writer|reader)\.rs'
           --fail-under-lines 93
 
   cambox-coverage:
