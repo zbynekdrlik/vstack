@@ -1492,7 +1492,7 @@ pub fn draw_frames<F: VideoFrame>(
             drawn.timecode = timecode;
             drawn.wait = due.map_or(Duration::ZERO, |due| due.saturating_duration_since(at));
             // ready only after its due time: the wall's reserve did not cover its way here
-            let late = due.is_some_and(|due| Instant::now() > due);
+            let late = due.is_some_and(|due| due.checked_duration_since(Instant::now()).is_none());
             Counters::add(&counters.wall_late, late.into());
             shared.offer(drawn, at, counters);
         }

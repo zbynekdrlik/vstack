@@ -10,7 +10,7 @@
 
 use av_capture::capture::FrameRate;
 use av_ndi::ndi::NdiSender;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const W: usize = 1920;
 const H: usize = 1080;
@@ -61,7 +61,7 @@ fn main() -> anyhow::Result<()> {
                 let mut sender = NdiSender::new(&format!("WALL-{n}"), rate)?;
                 let clean = background(n);
                 let mut picture = clean.clone();
-                let (mut late, mut worst) = (0, Duration::ZERO);
+                let (mut total, mut late, mut worst) = (0, 0, Duration::ZERO);
                 for frame in 0..secs * FPS {
                     let x = frame as usize * 16 % W;
                     picture.copy_from_slice(&clean);
@@ -81,17 +81,20 @@ fn main() -> anyhow::Result<()> {
                         W as u32 * 2,
                         timecode,
                     )?;
-                    // sent over half a frame late: the receiver is not to blame for it
+                    // sent over half a frame late: the receiver is not to blame for it. Told every
+                    // 10 s with the time, to hold against what the receiver lost in them
                     let behind = due.elapsed();
                     if behind > Duration::from_micros(500_000 / FPS) {
                         late += 1;
                         worst = worst.max(behind);
                     }
                     if frame % (10 * FPS) == 10 * FPS - 1 {
-                        eprintln!("WALL-{n} {}s late {late} worst {worst:?}", frame / FPS + 1);
+                        let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+                        eprintln!("{} WALL-{n} late {late} worst {worst:?}", now.as_secs());
+                        (total, late, worst) = (total + late, 0, Duration::ZERO);
                     }
                 }
-                Ok(late)
+                Ok(total + late)
             })
         })
         .collect();

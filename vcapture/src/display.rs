@@ -154,7 +154,7 @@ impl FramebufferDisplay {
         fourcc: u32,
     ) -> Result<()> {
         // Convert to BGRA for framebuffer
-        let bgra_data = self.convert_to_bgra(data, width, height, fourcc)?;
+        let bgra_data = to_bgra(data, width, height, fourcc);
 
         // #135: NEVER software-upscale beyond the source. Render at min(fb, source)
         // per axis — a 1080p source on a (possibly latched 4K phantom) fb renders 1:1
@@ -211,50 +211,6 @@ impl FramebufferDisplay {
         }
 
         Ok(())
-    }
-
-    /// Convert various formats to BGRA
-    fn convert_to_bgra(
-        &mut self,
-        data: &[u8],
-        width: u32,
-        height: u32,
-        fourcc: u32,
-    ) -> Result<Vec<u8>> {
-        let fourcc_bytes = fourcc.to_le_bytes();
-        let fourcc_str = std::str::from_utf8(&fourcc_bytes).unwrap_or("????");
-
-        match fourcc_str {
-            "UYVY" => Ok(convert_uyvy_to_bgra(data, width, height)),
-            // issue 1501: the local camera preview hands the capture's YUYV frames.
-            "YUYV" => Ok(convert_uyvy_to_bgra(
-                &crate::preview_tap::yuyv_to_uyvy(data),
-                width,
-                height,
-            )),
-            "BGRA" | "BGRX" => Ok(data.to_vec()),
-            "RGBA" => Ok(self.rgba_to_bgra(data)),
-            _ => {
-                tracing::warn!(
-                    "Unknown fourcc: {} (0x{:08x}), treating as UYVY",
-                    fourcc_str,
-                    fourcc
-                );
-                Ok(convert_uyvy_to_bgra(data, width, height))
-            }
-        }
-    }
-
-    /// Convert RGBA to BGRA (swap R and B)
-    fn rgba_to_bgra(&self, rgba: &[u8]) -> Vec<u8> {
-        let mut bgra = Vec::with_capacity(rgba.len());
-        for chunk in rgba.as_chunks::<4>().0 {
-            bgra.push(chunk[2]); // B
-            bgra.push(chunk[1]); // G
-            bgra.push(chunk[0]); // R
-            bgra.push(chunk[3]); // A
-        }
-        bgra
     }
 
     /// Simple nearest-neighbor scaling
@@ -352,6 +308,25 @@ impl DarkScreen {
 
 // Standalone conversion functions for testing and potential reuse
 // These mirror the FramebufferDisplay methods but don't require a framebuffer
+
+/// A picture in the FourCC the preview got it in, as BGRA for the framebuffer.
+fn to_bgra(data: &[u8], width: u32, height: u32, fourcc: u32) -> Vec<u8> {
+    match &fourcc.to_le_bytes() {
+        b"UYVY" => convert_uyvy_to_bgra(data, width, height),
+        // issue 1501: the local camera preview hands the capture's YUYV frames.
+        b"YUYV" => convert_uyvy_to_bgra(&crate::preview_tap::yuyv_to_uyvy(data), width, height),
+        b"BGRA" | b"BGRX" => data.to_vec(),
+        b"RGBA" => convert_rgba_to_bgra(data),
+        name => {
+            tracing::warn!(
+                "Unknown fourcc: {} (0x{:08x}), treating as UYVY",
+                String::from_utf8_lossy(name),
+                fourcc
+            );
+            convert_uyvy_to_bgra(data, width, height)
+        }
+    }
+}
 
 /// Convert UYVY to BGRA for the monitor, with layout 3's conversion ([`preview_layout::bt709`])
 pub fn convert_uyvy_to_bgra(uyvy: &[u8], width: u32, height: u32) -> Vec<u8> {
@@ -752,6 +727,29 @@ mod tests {
             "1920x1080\n"
         ));
         assert_eq!(clamp_render_dims(1920, 1080, 1920, 1080), (1920, 1080));
+    }
+
+    /// Each format a preview brings, a black and a white pixel; an unknown one is taken as UYVY.
+    #[test]
+    fn a_frame_of_any_format_reaches_the_monitor_as_bgra() {
+        let want = [0, 0, 0, 255, 255, 255, 255, 255];
+        let uyvy = [128, 16, 128, 235];
+        let rgb = [0, 0, 0, 255, 255, 255, 255, 255];
+        for (fourcc, data) in [
+            (b"UYVY", &uyvy[..]),
+            (b"YUYV", &[16, 128, 235, 128]),
+            (b"BGRA", &rgb),
+            (b"BGRX", &rgb),
+            (b"RGBA", &rgb),
+            (b"NV12", &uyvy),
+        ] {
+            let got = to_bgra(data, 2, 1, u32::from_le_bytes(*fourcc));
+            assert_eq!(got, want, "{}", String::from_utf8_lossy(fourcc));
+        }
+        // red and blue change places in RGBA only
+        let to = |f: &[u8; 4]| to_bgra(&[1, 2, 3, 4], 1, 1, u32::from_le_bytes(*f));
+        assert_eq!(to(b"RGBA"), [3, 2, 1, 4]);
+        assert_eq!(to(b"BGRA"), [1, 2, 3, 4]);
     }
 
     #[test]
