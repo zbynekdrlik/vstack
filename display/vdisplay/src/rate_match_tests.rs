@@ -23,7 +23,7 @@ fn the_sound_passes_untouched_until_it_plays() {
     let mut m = RateMatch::default();
     let s = tone(0, 1601);
     assert_eq!(m.convert(&s, RATE, 2, false).unwrap(), None);
-    m.observe(0.1).unwrap();
+    m.observe(0.1, None).unwrap();
     assert_eq!(m.applied_ppm(), 0.0);
 }
 
@@ -73,7 +73,7 @@ fn hold(m: &mut RateMatch, mut delay_s: f64, ppm: f64, secs: usize) -> f64 {
     for _ in 0..secs * 25 {
         let out = mono(m, true).expect("it plays");
         delay_s += out.len() as f64 / 8000.0 - 0.04 * (1.0 + ppm / 1e6);
-        m.observe(delay_s).unwrap();
+        m.observe(delay_s, None).unwrap();
     }
     delay_s
 }
@@ -137,12 +137,12 @@ fn the_delay_to_keep_is_the_mean_of_a_whole_second_also_after_a_move() {
         m.restart();
         for n in 1..=24 {
             mono(&mut m, true);
-            m.observe(0.1).unwrap();
+            m.observe(0.1, None).unwrap();
             assert!(settling(&m), "after {n} of 25 frames");
         }
         mono(&mut m, true);
         mono(&mut m, true);
-        m.observe(0.1).unwrap();
+        m.observe(0.1, None).unwrap();
         assert!(!settling(&m));
     }
 }
@@ -157,4 +157,37 @@ fn the_rate_found_is_logged_once() {
         1,
         "{text}"
     );
+}
+
+/// Four seconds of 40 ms frames at a steady delay of 0.1 s; one callback leaves `low_ms` queued.
+/// Gives the rate it then steers with (ppm, + = to fill the queue).
+fn steered(low_ms: u64) -> f64 {
+    let mut m = RateMatch::default();
+    for n in 0..100 {
+        mono(&mut m, true);
+        // one low callback is enough, the others leave more
+        let ms = if n == 5 { low_ms } else { 50 };
+        m.observe(0.1, Some(Duration::from_millis(ms))).unwrap();
+    }
+    m.applied_ppm()
+}
+
+#[test]
+fn a_start_that_left_too_little_queued_is_raised() {
+    assert!(steered(50).abs() < 1e-9, "enough was left: the delay stays");
+    assert!(steered(20).abs() < 1e-9, "the margin itself is enough");
+    assert!(
+        steered(4) > 1.0,
+        "16 ms short: the sound is stretched to fill the queue"
+    );
+}
+
+#[test]
+fn a_sample_that_is_no_number_silences_only_itself() {
+    let mut clean = tone(0, 1600);
+    clean[801] = 0.0;
+    let mut broken = clean.clone();
+    broken[801] = f32::NAN;
+    let play = |s: &[f32]| converted(&mut RateMatch::default(), s);
+    assert_eq!(play(&broken), play(&clean));
 }

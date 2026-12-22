@@ -62,6 +62,8 @@ pub struct AudioPath {
     streak: Option<(i64, u32)>,
     /// Keeps the sound at the device's clock (vstack#51).
     rate_match: RateMatch,
+    /// The last frame could not be converted: only the first such frame is logged.
+    unconverted: bool,
 }
 
 impl AudioPath {
@@ -72,6 +74,7 @@ impl AudioPath {
             last_reduction: now,
             streak: None,
             rate_match: RateMatch::default(),
+            unconverted: false,
         }
     }
 
@@ -134,7 +137,10 @@ impl AudioPath {
         }
         let audio_us = audio::audio_delay_us(queue, now);
         counters.sound_delay_us.store(audio_us, Ordering::Relaxed);
-        if let Err(e) = self.rate_match.observe(audio_us as f64 / 1e6) {
+        if let Err(e) = self
+            .rate_match
+            .observe(audio_us as f64 / 1e6, queue.take_low())
+        {
             tracing::warn!("audio: the sound's rate was not moved: {e}");
         }
         let mppm = (self.rate_match.applied_ppm() * 1000.0).round() as i64;
@@ -215,11 +221,13 @@ impl AudioPath {
         let converted = self
             .rate_match
             .convert(&samples, rate, channels as usize, playing);
+        let failed_before = std::mem::replace(&mut self.unconverted, converted.is_err());
         match converted {
-            Ok(Some(converted)) => converted,
-            Ok(None) => samples,
+            Ok(converted) => converted.unwrap_or(samples),
             Err(e) => {
-                tracing::warn!("audio: the sound plays unconverted: {e}");
+                if !failed_before {
+                    tracing::warn!("audio: the sound plays unconverted: {e}");
+                }
                 samples
             }
         }

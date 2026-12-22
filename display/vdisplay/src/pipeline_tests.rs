@@ -2059,3 +2059,46 @@ fn the_sounds_rate_is_reported_while_it_plays() {
     no_sound(&pic(25_000), &c);
     assert_eq!(c.sound_rate_mppm.load(Ordering::Relaxed), 0);
 }
+
+/// A move by the aligner sets a new delay to keep: without it the rate would bring back what was
+/// cut, and the aligner would cut it again.
+#[test]
+fn a_cut_delay_stays_cut() {
+    let t = Instant::now();
+    let mut path = AudioPath::new(AudioSettings::default(), t);
+    let q = stereo_queue();
+    let c = Counters::default();
+    let picture = pic(25_000);
+    let mut out = vec![0f32; 2 * 160];
+    let mut after_cut = None;
+    for n in 0..60 * 25u64 {
+        let now = t + Duration::from_millis(40 * n);
+        q.play(&mut out, now, &c);
+        q.play(&mut out, now, &c);
+        if n == 25 * 10 {
+            // 200 ms arrive at once: the aligner cuts them back to the floor
+            q.push(&vec![0.1; 2 * 1_600], 2, 8_000, &c);
+        }
+        path.on_audio(sound(8_000, vec![0.1; 2 * 320]), now, &q, &c, &picture);
+        let hold = picture.hold_us.load(Ordering::Relaxed);
+        let hold = slew(hold, picture.hold_target_us.load(Ordering::Relaxed));
+        picture.hold_us.store(hold, Ordering::Relaxed);
+        // once the burst has aged out of the floor (12 s later) the last cut is made
+        if n == 800 {
+            assert_eq!(c.audio_underruns.load(Ordering::Relaxed), 0);
+            after_cut = Some((q.queued(), c.av_corrections.load(Ordering::Relaxed)));
+        }
+        if n >= 800 {
+            let mppm = c.sound_rate_mppm.load(Ordering::Relaxed);
+            assert!(mppm.abs() < 5_000, "{mppm} at frame {n}: steering back");
+        }
+    }
+    let (queued, moves) = after_cut.expect("32 s played");
+    assert_eq!(moves, 3, "one at the start, the burst's own, the cut");
+    assert_eq!(c.av_corrections.load(Ordering::Relaxed), moves);
+    let end = q.queued();
+    assert!(
+        end.abs_diff(queued) < Duration::from_millis(9),
+        "{queued:?} then {end:?}"
+    );
+}

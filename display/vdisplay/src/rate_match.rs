@@ -7,11 +7,15 @@
 //! - While nothing plays yet the sound passes untouched: the queue only fills up.
 //! - Once it plays, every sample goes through the converter. It is first run over the sound just
 //!   passed ([`HISTORY`]) and its delay is skipped, so the joint is inaudible.
-//! - The delay to keep is the mean of the first [`SETTLE_S`]; a move by the aligner and an
-//!   underrun measure it again ([`RateMatch::restart`]). The rate found is kept.
+//! - The delay to keep is the mean of the first [`SETTLE_S`], and more where a callback left less
+//!   than [`FLOOR_MARGIN`] queued then: a start before the source's bursts were known would else
+//!   be held on the brink of an underrun for good. A move by the aligner and an underrun measure it
+//!   again ([`RateMatch::restart`]). The rate found is kept.
 
+use crate::audio::FLOOR_MARGIN;
 use dstack_resample::asrc::{Basis, Controller, Step};
 use dstack_resample::{ConvertError, Converter, Fixed};
+use std::time::Duration;
 
 /// The converter's filter length: 24 frames of delay (0.5 ms at 48 kHz), flat to 20 kHz at equal
 /// rates (measured in dstack#382).
@@ -53,8 +57,14 @@ struct Running {
 }
 
 enum Steer {
-    /// Measuring the delay to keep: from which frame of the source, the sum (s) and the count.
-    Settling { from: u64, sum_s: f64, n: u32 },
+    /// Measuring the delay to keep: from which frame of the source, the sum (s) and the count, and
+    /// the least a callback left queued.
+    Settling {
+        from: u64,
+        sum_s: f64,
+        n: u32,
+        low: Duration,
+    },
     Holding {
         controller: Box<Controller>,
         locked: bool,
@@ -104,12 +114,17 @@ impl RateMatch {
         }
         self.waiting.extend_from_slice(samples);
         let mut out = Vec::with_capacity(samples.len() + 2 * BLOCK * self.channels);
-        self.run(&mut out)?;
-        Ok(Some(out))
+        let done = self.run(&mut out);
+        if done.is_err() {
+            self.running = None;
+            self.waiting.clear();
+        }
+        done.map(|()| Some(out))
     }
 
-    /// The sound's whole delay after a frame was queued (queue + device, s): steers the rate.
-    pub fn observe(&mut self, delay_s: f64) -> Result<(), ConvertError> {
+    /// After a frame was queued: the sound's whole delay (queue + device, s) steers the rate.
+    /// `low` = the least a callback left queued since the frame before (`None`: none played).
+    pub fn observe(&mut self, delay_s: f64, low: Option<Duration>) -> Result<(), ConvertError> {
         let rate = f64::from(self.rate);
         let Some(r) = &mut self.running else {
             return Ok(());
@@ -118,11 +133,18 @@ impl RateMatch {
         let source_s = r.taken as f64 / rate;
         let device_s = r.made as f64 / rate - delay_s;
         match &mut r.steer {
-            Steer::Settling { from, sum_s, n } => {
+            Steer::Settling {
+                from,
+                sum_s,
+                n,
+                low: least,
+            } => {
                 *sum_s += delay_s;
                 *n += 1;
+                *least = low.map_or(*least, |low| low.min(*least));
                 if r.taken - *from >= u64::from(self.rate) * SETTLE_S {
-                    let target_s = *sum_s / f64::from(*n);
+                    let short = FLOOR_MARGIN.saturating_sub(*least);
+                    let target_s = *sum_s / f64::from(*n) + short.as_secs_f64();
                     // No re-centre of its own: the aligner cuts an excess, an underrun refills.
                     let mut controller =
                         Controller::new(target_s, 0.0, f64::INFINITY, Basis::Arrival);
@@ -140,6 +162,8 @@ impl RateMatch {
                 }
                 if controller.locked() {
                     self.ppm = controller.rate_ppm();
+                    // a long stall makes the controller forget its rate: it goes on from this
+                    controller.seed_ppm(self.ppm);
                     if !*locked {
                         *locked = true;
                         tracing::info!(
@@ -200,7 +224,8 @@ impl RateMatch {
         for block in self.waiting.chunks_exact(BLOCK * ch) {
             for (f, frame) in block.chunks_exact(ch).enumerate() {
                 for (c, s) in frame.iter().enumerate() {
-                    r.input[c * BLOCK + f] = f64::from(*s);
+                    // a sample that is no number would silence the filter's whole length
+                    r.input[c * BLOCK + f] = if s.is_finite() { f64::from(*s) } else { 0.0 };
                 }
             }
             let (_, frames) = r.converter.process(&r.input, BLOCK, &mut r.output, room)?;
@@ -222,6 +247,7 @@ fn settling(from: u64) -> Steer {
         from,
         sum_s: 0.0,
         n: 0,
+        low: Duration::MAX,
     }
 }
 
