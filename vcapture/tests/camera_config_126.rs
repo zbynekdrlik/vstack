@@ -494,6 +494,7 @@ fn a_put_moves_the_running_picture_to_the_new_receiver() {
                 to.bpp_max,
                 to.resend_hold_ms,
                 (1920, 1080),
+                || true,
             )
         }),
     )
@@ -567,7 +568,7 @@ fn a_put_moves_the_running_picture_to_the_new_receiver() {
     assert_eq!(got(&b), 0);
 }
 
-/// The capture ended: the link it had is closed, and one started for a late change too.
+/// The capture ended: the link it had is closed, and a late change starts none.
 #[cfg(feature = "jxs")]
 #[test]
 fn one_link_runs_at_a_time_and_none_outlives_the_capture() {
@@ -600,6 +601,7 @@ fn one_link_runs_at_a_time_and_none_outlives_the_capture() {
                 to.target().as_deref(),
                 "CAM3",
                 SenderOptions::new(BppMode::Fixed(4), None),
+                || true,
                 move |_: &str| {
                     let _ = &holds;
                     Err(std::io::Error::from_raw_os_error(libc::ENETUNREACH))
@@ -629,9 +631,13 @@ fn one_link_runs_at_a_time_and_none_outlives_the_capture() {
     assert_eq!(*asked.lock().unwrap(), [0, 0, 0]);
     drop(feed);
     within("the capture's link closes", &|| links() == 0);
+    // vstack#134: nothing opens after the capture's end, not even for a moment
     switch.change(&config("b", 2).jxs, || ());
-    within("the late change is taken", &|| {
-        asked.lock().unwrap().len() == 4
-    });
-    within("its link closes too", &|| links() == 0);
+    switch.close().join().unwrap();
+    assert_eq!(asked.lock().unwrap().len(), 3);
+    assert_eq!(
+        Arc::strong_count(&held),
+        1,
+        "no link, and no thread to start one"
+    );
 }

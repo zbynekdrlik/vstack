@@ -83,6 +83,7 @@ fn many_rounds_leave_no_thread_and_no_descriptor() {
                                 to.bpp_max,
                                 to.resend_hold_ms,
                                 (640, 360),
+                                || true,
                             )
                         }),
                     )
@@ -103,7 +104,7 @@ fn many_rounds_leave_no_thread_and_no_descriptor() {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 drop((tap, feed));
-                config.detach();
+                parts.push(("link", config.detach().expect("attached")));
                 let left = join_all(parts, Duration::from_secs(5));
                 assert!(left.is_empty(), "{left:?}");
                 Ok::<(), std::io::Error>(())

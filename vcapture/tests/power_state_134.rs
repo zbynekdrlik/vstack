@@ -97,7 +97,7 @@ fn follow(
 #[test]
 fn off_stops_the_capture_side_and_on_starts_it_again_any_number_of_times() {
     let dir = tempfile::tempdir().unwrap();
-    let api = PowerApi::load(dir.path().join(FILE_NAME));
+    let api = PowerApi::load(dir.path().join(FILE_NAME), Arc::default());
     let side = Arc::new(Side::default());
     let supervisor = follow(api.switch(), &side);
     let up = || side.up.load(Ordering::SeqCst);
@@ -136,7 +136,7 @@ fn off_stops_the_capture_side_and_on_starts_it_again_any_number_of_times() {
 fn a_box_saved_as_off_never_starts_the_capture_side() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join(FILE_NAME);
-    let before = PowerApi::load(file.clone());
+    let before = PowerApi::load(file.clone(), Arc::default());
     let side = Arc::new(Side::default());
     let supervisor = follow(before.switch(), &side);
     within("it runs", || before.switch().settled());
@@ -145,7 +145,7 @@ fn a_box_saved_as_off_never_starts_the_capture_side() {
     supervisor.join().unwrap().unwrap();
 
     // the next process
-    let api = PowerApi::load(file.clone());
+    let api = PowerApi::load(file.clone(), Arc::default());
     assert_eq!(api.now().0, Off);
     let side = Arc::new(Side::default());
     let supervisor = follow(api.switch(), &side);
@@ -182,7 +182,7 @@ fn a_side_that_ends_by_itself_or_fails_ends_the_following() {
 fn a_change_while_the_last_one_still_runs_is_refused_and_nothing_queues() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join(FILE_NAME);
-    let api = PowerApi::load(file.clone());
+    let api = PowerApi::load(file.clone(), Arc::default());
     let (go, hold) = std::sync::mpsc::channel::<()>();
     let switch = api.switch().clone();
     let supervisor = std::thread::spawn(move || {
@@ -219,7 +219,7 @@ fn a_state_that_cannot_be_saved_is_not_applied_and_the_status_says_so() {
     let blocked = dir.path().join("vcapture");
     std::fs::write(&blocked, "").unwrap();
     let file = blocked.join(FILE_NAME);
-    let api = PowerApi::load(file.clone());
+    let api = PowerApi::load(file.clone(), Arc::default());
     let side = Arc::new(Side::default());
     let supervisor = follow(api.switch(), &side);
     within("it runs", || api.switch().settled());
@@ -243,7 +243,7 @@ fn a_state_that_cannot_be_saved_is_not_applied_and_the_status_says_so() {
 fn only_a_put_of_on_or_off_is_taken() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join(FILE_NAME);
-    let api = PowerApi::load(file.clone());
+    let api = PowerApi::load(file.clone(), Arc::default());
     for body in [
         "",
         "{}",
@@ -272,7 +272,7 @@ fn a_missing_state_is_on_and_an_unreadable_one_is_on_with_a_reason() {
     assert_eq!(state, On);
     let refused = format!("{} refused, running on: state: ", file.display());
     assert!(e.as_deref().unwrap().starts_with(&refused), "{e:?}");
-    assert_eq!(PowerApi::load(file.clone()).now(), (On, e));
+    assert_eq!(PowerApi::load(file.clone(), Arc::default()).now(), (On, e));
     // a directory in its place: not read at all
     std::fs::remove_file(&file).unwrap();
     std::fs::create_dir(&file).unwrap();
@@ -571,6 +571,126 @@ fn a_config_set_while_off_is_saved_and_applies_at_the_next_on() {
     starts(&["first", "second", "third", "third", "fourth"]);
 }
 
+/// The answer to `on` counts the start grace from this on, not from the last run's start.
+#[test]
+fn the_answer_to_on_says_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let counters = Arc::new(CamboxVideoCounters::default());
+    let file = dir.path().join(FILE_NAME);
+    std::fs::write(&file, r#"{"state":"off"}"#).unwrap();
+    let api = PowerApi::load(file, counters.clone());
+    std::thread::sleep(Duration::from_millis(30));
+    let since = || counters.snapshot().capture_since_mono_ms;
+    assert_eq!(put(&api, "off").status, 202);
+    assert_eq!(since(), 0, "off again is no start");
+    let mut seen = 0;
+    let r = api.answer(&request("PUT", r#"{"state":"on"}"#), || {
+        seen = since();
+        String::new()
+    });
+    assert_eq!(r.unwrap().status, 202);
+    assert!(seen >= 30, "noted before the status is rendered: {seen}");
+    let supervisor = follow(api.switch(), &Arc::new(Side::default()));
+    within("it runs", || api.switch().settled());
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(put(&api, "on").status, 202);
+    assert_eq!(since(), seen, "on again is no start");
+    api.switch().close();
+    supervisor.join().unwrap().unwrap();
+}
+
+/// The limit runs from the off, also while the run hangs before its joins.
+#[test]
+fn a_stop_that_takes_too_long_is_found_from_the_off() {
+    let limit = Duration::from_millis(200);
+    let long = Duration::from_secs(3600);
+    let switch = Arc::new(PowerSwitch::new(On));
+    let (go, hold) = std::sync::mpsc::channel::<()>();
+    let s = switch.clone();
+    let supervisor = std::thread::spawn(move || {
+        // a device that does not open: the run never looks at its flag
+        s.follow(|_| hold.recv().map_err(|e| e.to_string()), |_| ())
+    });
+    within("it runs", || switch.settled());
+    assert_eq!(switch.stop_left(long), long, "nothing stops");
+    let s = switch.clone();
+    let guard = std::thread::spawn(move || (s.wait_overdue(limit), Instant::now()));
+    std::thread::sleep(limit * 2);
+    assert!(!guard.is_finished(), "a run is no stop");
+    let off = Instant::now();
+    switch.set(Off).unwrap();
+    let (overdue, at) = guard.join().unwrap();
+    assert!(overdue && at - off >= limit, "{:?}", at - off);
+    assert_eq!(switch.stop_left(limit), Duration::ZERO);
+    let left = switch.stop_left(long);
+    assert!(left <= long - limit && left > long / 2, "{left:?}");
+    // it ends after all: the next stop has the whole limit
+    go.send(()).unwrap();
+    within("it stopped", || switch.settled());
+    assert_eq!(switch.stop_left(limit), limit);
+    // a stop in time is none, and the closed switch lets the guard go
+    let s = switch.clone();
+    let guard = std::thread::spawn(move || s.wait_overdue(Duration::from_secs(60)));
+    switch.set(On).unwrap();
+    within("it runs again", || switch.settled());
+    switch.close();
+    go.send(()).unwrap();
+    assert_eq!(supervisor.join().unwrap(), Ok(Ended::Closed));
+    assert!(!guard.join().unwrap());
+}
+
+/// A link's thread that hangs (here a name lookup) counts as a part that still runs, also when a
+/// config change took that link away long before the off.
+#[cfg(feature = "jxs")]
+#[test]
+fn a_jpeg_xs_thread_that_hangs_is_a_part_that_still_runs() {
+    use camera_box::jxs_send::{BppMode, JxsSender, SenderOptions};
+    let target = |host: &str| JxsTarget {
+        host: host.into(),
+        port: 7003,
+        name: String::new(),
+        resend_hold_ms: 0,
+        bpp_max: 4,
+    };
+    for changed in [false, true] {
+        let (go, lookup) = std::sync::mpsc::channel::<()>();
+        let (looking, looks) = std::sync::mpsc::channel::<()>();
+        let slow = Mutex::new(Some((lookup, looking)));
+        let (switch, feed) = jxs_switch::start(
+            &target("slow"),
+            Box::new(move |to| {
+                let (lookup, looking) = slow.lock().unwrap().take()?;
+                let mut first = true;
+                JxsSender::start_retrying(
+                    to.target().as_deref(),
+                    "CAM3",
+                    SenderOptions::new(BppMode::Fixed(4), None),
+                    || true,
+                    move |_: &str| {
+                        if !std::mem::take(&mut first) {
+                            looking.send(()).unwrap();
+                            let _ = lookup.recv();
+                        }
+                        Err(std::io::Error::from_raw_os_error(libc::ENETUNREACH))
+                    },
+                    Duration::from_millis(5),
+                )
+            }),
+        )
+        .unwrap();
+        looks.recv().unwrap();
+        if changed {
+            switch.change(&target(""), || ());
+        }
+        drop(feed);
+        let link = switch.close();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!link.is_finished(), "changed: {changed}");
+        go.send(()).unwrap();
+        assert!(join_all(vec![("link", link)], Duration::from_secs(10)).is_empty());
+    }
+}
+
 /// The program's own wiring, which no test can run (it needs the devices).
 #[test]
 fn the_program_starts_the_capture_side_only_through_the_switch() {
@@ -587,9 +707,17 @@ fn the_program_starts_the_capture_side_only_through_the_switch() {
         "the API is up before the capture side"
     );
     one("|running| side.run(running)");
+    one(".wait_overdue(STOP_LIMIT");
+    one("self.power.stop_left(STOP_LIMIT)");
     one("run_capture_loop(self, running, &mut started)");
     assert!(follow < one("VideoCapture::open_with_controls("));
     assert!(follow < one("NdiSender::new("));
     one("install_preview_toggle_signal()");
-    one("std::process::exit(camera_box::capture_power::STOP_STUCK_EXIT_CODE)");
+    one("camera_box::capture_power::STOP_STUCK_EXIT_CODE");
+    // nothing opens after an off that came while the device opened or the name was looked up
+    let sender = one("NdiSender::new(");
+    let gone = main[..sender]
+        .rfind("return Ok(()); // switched off")
+        .unwrap();
+    assert!(one("JxsSender::start_camera_link(") < gone);
 }

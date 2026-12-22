@@ -333,7 +333,10 @@ fn start_from_env_is_off_at_port_zero_and_serves_the_status_otherwise() {
     };
     let state = dir.path().join("state.json");
     std::fs::write(&state, r#"{"state":"off"}"#).unwrap();
-    let power = std::sync::Arc::new(camera_box::capture_power::PowerApi::load(state));
+    let power = std::sync::Arc::new(camera_box::capture_power::PowerApi::load(
+        state,
+        counters.clone(),
+    ));
     assert!(!cambox_video_http::start_from_env(
         meta(None),
         counters.clone(),
