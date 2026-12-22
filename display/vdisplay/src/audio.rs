@@ -489,10 +489,12 @@ impl Queue {
                 self.playing.store(false, Ordering::Relaxed);
             }
             // under the samples lock, as `take_low`: neither loses the other's value
-            let low = self.low.load(Ordering::Relaxed);
-            if low == 0 || q.len() < low {
-                self.low.store(q.len() + 1, Ordering::Relaxed);
-            }
+            let left = q.len() + 1;
+            let low = match self.low.load(Ordering::Relaxed) {
+                0 => left,
+                low => low.min(left),
+            };
+            self.low.store(low, Ordering::Relaxed);
         }
         let written = self.samples_duration(out.len()).as_micros() as u64;
         self.written_us.store(written, Ordering::Relaxed);

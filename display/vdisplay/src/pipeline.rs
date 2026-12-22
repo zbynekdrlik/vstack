@@ -221,17 +221,23 @@ impl AudioPath {
         let converted = self
             .rate_match
             .convert(&samples, rate, channels as usize, playing);
-        let failed_before = std::mem::replace(&mut self.unconverted, converted.is_err());
+        let first = newly(&mut self.unconverted, converted.is_err());
         match converted {
             Ok(converted) => converted.unwrap_or(samples),
             Err(e) => {
-                if !failed_before {
+                if first {
                     tracing::warn!("audio: the sound plays unconverted: {e}");
                 }
                 samples
             }
         }
     }
+}
+
+/// `is` became true: it was not at the last call, which `was` keeps.
+fn newly(was: &mut bool, is: bool) -> bool {
+    let before = std::mem::replace(was, is);
+    is && !before
 }
 
 /// `n` interleaved samples of `ch` channels at `rate` as µs.

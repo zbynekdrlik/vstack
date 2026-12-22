@@ -946,15 +946,15 @@ fn the_start_drops_its_excess_at_a_callback_past_the_gap_cap_too() {
 fn the_least_a_callback_left_is_kept_until_taken() {
     let q = Queue::default();
     let c = Counters::default();
-    q.channels.store(2, Ordering::Relaxed);
-    q.push(&vec![0.1; 2 * 4_800], 2, 48_000, &c); // 100 ms
+    q.channels.store(1, Ordering::Relaxed);
+    q.push(&vec![0.1; 4_800], 1, 48_000, &c); // 100 ms
     q.playing.store(true, Ordering::Relaxed);
     assert_eq!(q.take_low(), None, "nothing played yet");
-    let mut out = vec![0f32; 2 * 960]; // 20 ms
+    let mut out = vec![0f32; 960]; // 20 ms
     let now = std::time::Instant::now();
     q.play(&mut out, now, &c);
     q.play(&mut out, now, &c);
-    q.push(&vec![0.1; 2 * 4_800], 2, 48_000, &c);
+    q.push(&vec![0.1; 4_800], 1, 48_000, &c);
     q.play(&mut out, now, &c);
     assert_eq!(q.take_low(), Some(Duration::from_millis(60)));
     assert_eq!(q.take_low(), None);

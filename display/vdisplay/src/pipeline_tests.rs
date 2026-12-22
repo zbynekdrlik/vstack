@@ -2102,3 +2102,10 @@ fn a_cut_delay_stays_cut() {
         "{queued:?} then {end:?}"
     );
 }
+
+#[test]
+fn a_failure_is_new_once_until_it_is_over() {
+    let mut was = false;
+    let seen = [false, true, true, false, true].map(|is| newly(&mut was, is));
+    assert_eq!(seen, [false, true, false, false, true]);
+}

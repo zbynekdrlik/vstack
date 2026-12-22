@@ -7,7 +7,7 @@
 //! - While nothing plays yet the sound passes untouched: the queue only fills up.
 //! - Once it plays, every sample goes through the converter. It is first run over the sound just
 //!   passed ([`HISTORY`]) and its delay is skipped, so the joint is inaudible.
-//! - The delay to keep is the mean of the first [`SETTLE_S`], and more where a callback left less
+//! - The delay to keep is the mean of the first second, and more where a callback left less
 //!   than [`FLOOR_MARGIN`] queued then: a start before the source's bursts were known would else
 //!   be held on the brink of an underrun for good. A move by the aligner and an underrun measure it
 //!   again ([`RateMatch::restart`]). The rate found is kept.
@@ -24,8 +24,6 @@ pub const TAPS: usize = 48;
 pub const BLOCK: usize = 64;
 /// The frames of passed sound the converter is run over before it takes the sound over.
 pub const HISTORY: usize = 2 * BLOCK;
-/// How long the delay to keep is measured (s).
-pub const SETTLE_S: u64 = 1;
 
 const _: () = assert!(HISTORY >= 2 * TAPS && HISTORY.is_multiple_of(BLOCK));
 
@@ -142,7 +140,8 @@ impl RateMatch {
                 *sum_s += delay_s;
                 *n += 1;
                 *least = low.map_or(*least, |low| low.min(*least));
-                if r.taken - *from >= u64::from(self.rate) * SETTLE_S {
+                // a second of the source's sound
+                if r.taken - *from >= u64::from(self.rate) {
                     let short = FLOOR_MARGIN.saturating_sub(*least);
                     let target_s = *sum_s / f64::from(*n) + short.as_secs_f64();
                     // No re-centre of its own: the aligner cuts an excess, an underrun refills.
@@ -220,8 +219,8 @@ impl RateMatch {
             return Ok(());
         };
         let room = r.output.len() / ch;
-        let blocks = self.waiting.len() / (BLOCK * ch);
-        for block in self.waiting.chunks_exact(BLOCK * ch) {
+        let mut blocks = self.waiting.chunks_exact(BLOCK * ch);
+        for block in &mut blocks {
             for (f, frame) in block.chunks_exact(ch).enumerate() {
                 for (c, s) in frame.iter().enumerate() {
                     // a sample that is no number would silence the filter's whole length
@@ -237,7 +236,8 @@ impl RateMatch {
             r.taken += BLOCK as u64;
             r.made += frames as u64;
         }
-        self.waiting.drain(..blocks * BLOCK * ch);
+        let rest = blocks.remainder().len();
+        self.waiting.drain(..self.waiting.len() - rest);
         Ok(())
     }
 }
