@@ -58,6 +58,7 @@ mod drm_output_retry_1424;
 mod drm_output_view_mv_budget_1346;
 #[cfg(feature = "probe")]
 mod endpoint_sequence;
+mod first_open_134;
 #[cfg(target_os = "linux")]
 mod frame_tap_114;
 #[cfg(feature = "probe")]

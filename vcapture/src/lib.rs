@@ -881,6 +881,7 @@ pub use av_capture::capture_wedge;
 /// vstack#106: the cameraman HDMI preview's state on video.json.
 pub mod display_status;
 pub mod emit_freeze;
+pub mod first_open;
 /// vstack#114: the newest frames for another process on the box (autofocus).
 #[cfg(target_os = "linux")]
 pub mod frame_tap_feed;

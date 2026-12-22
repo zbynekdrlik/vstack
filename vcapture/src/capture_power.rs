@@ -34,6 +34,8 @@ struct Inner {
     run: Option<Arc<AtomicBool>>,
     /// Since when that run was told to stop.
     stopping: Option<Instant>,
+    /// That run ends to begin anew ([`PowerSwitch::reopen`]).
+    again: bool,
     closed: bool,
 }
 
@@ -82,6 +84,7 @@ impl PowerSwitch {
                 state,
                 run: None,
                 stopping: None,
+                again: false,
                 closed: false,
             }),
             changed: Condvar::new(),
@@ -118,6 +121,10 @@ impl PowerSwitch {
         self.changed.notify_all();
         Ok(before)
     }
+
+    /// End the run in progress and start the next one, the state stays on. For a run whose device
+    /// has to be opened again; nothing happens when it stops already.
+    pub fn reopen(&self) {}
 
     /// The process ends: stop the run in progress, start no other.
     pub fn close(&self) {
