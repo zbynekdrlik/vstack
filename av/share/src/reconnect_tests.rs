@@ -36,3 +36,16 @@ fn a_pause_without_end_is_an_hour() {
     let share = Reconnecting::new(name, Duration::MAX);
     assert_eq!(share.pause, Duration::from_secs(3600));
 }
+
+/// The attempt after giving a connection up waits for the pause: at once, a program that cannot
+/// open the pictures would ask the writer without end.
+#[test]
+fn giving_a_connection_up_waits_for_the_pause() {
+    let dir = tempfile::tempdir().expect("test directory");
+    let name = ShareName::under(dir.path(), "a/b").expect("a name");
+    let mut share = Reconnecting::new(name, Duration::from_secs(60));
+    share.connect_again();
+    // there is no writer: an attempt would be `Down`
+    let event = share.wait(Duration::from_millis(20));
+    assert!(matches!(event, Event::Quiet), "{event:?}");
+}
