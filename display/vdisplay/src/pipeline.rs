@@ -13,6 +13,7 @@ use crate::kms::{KmsOutput, Picture};
 use crate::limiter::Processor;
 use crate::present::{pool_max, Canvas, Drawer, Drawn, Mailbox, Pool, Screen, WALL_ROOM};
 use crate::rate_match::RateMatch;
+use crate::sound_pause::Cause;
 use crate::wall::Seat;
 use av_ndi::ndi::{
     Held, HeldVideo, NdiReceiver, ReceivedAudio, ReceivedFrame, RecvBandwidth, RecvColor,
@@ -1094,6 +1095,12 @@ fn deliver_audio<F>(id: u64, fed: &mut [Fed<F>], show: &Show<'_>, a: ReceivedAud
     if let Some(p) = prev {
         push(p, a);
     }
+}
+
+/// Count a pause in the source's sound on each screen given to receiver `id` that plays it;
+/// whether there is one.
+fn count_pause<F>(_id: u64, _fed: &[Fed<F>], _cause: Cause) -> bool {
+    false
 }
 
 /// The source sends pictures but no sound: the screens given to receiver `id` wait for

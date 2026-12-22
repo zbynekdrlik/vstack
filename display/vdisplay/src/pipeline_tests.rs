@@ -2304,3 +2304,31 @@ fn two_pictures_at_once_both_wait_on_a_wall() {
         assert_eq!(s.counters.video_dropped.load(Ordering::Relaxed), dropped);
     }
 }
+
+/// vstack#51: a pause counts on the screens that play the source's sound, by who made it.
+#[test]
+fn a_pause_in_the_sound_counts_on_the_screens_that_play_it() {
+    let screens = [fed_sink("HDMI-A-1"), fed_sink("HDMI-A-2"), fed_sink("DP-1")];
+    let now = Instant::now();
+    let mut fed: Vec<_> = screens.iter().map(|s| Fed::new(s.clone(), now)).collect();
+    // the first plays it, the second has its sound off, the third is another receiver's
+    assign(&screens[0], 1);
+    assign(&screens[1], 1);
+    fed[1].current.audio.source = AudioSource::Off;
+    assign(&screens[2], 2);
+    let counted = |i: usize| {
+        let t = screens[i].counters.totals();
+        (t.audio_pauses_sender, t.audio_pauses_way)
+    };
+    for (cause, want) in [
+        (Cause::Unknown, (0, 0)),
+        (Cause::Sender, (1, 0)),
+        (Cause::Way, (1, 1)),
+        (Cause::Both, (2, 2)),
+    ] {
+        assert!(count_pause(1, &fed, cause), "{cause:?}: one plays it");
+        assert_eq!(counted(0), want, "{cause:?}");
+    }
+    assert_eq!((counted(1), counted(2)), ((0, 0), (0, 0)));
+    assert!(!count_pause(1, &fed[1..], Cause::Way), "none plays it");
+}

@@ -89,6 +89,10 @@ pub struct Counters {
     pub audio_overruns: AtomicU64,
     /// Audio frames dropped because the device reopened while they were mapped for it.
     pub audio_reopen_drops: AtomicU64,
+    /// Pauses in the sound by the sender's own stamps, and those that arose after its submit
+    /// ([`crate::sound_pause`]); one of both counts in both.
+    pub audio_pauses_sender: AtomicU64,
+    pub audio_pauses_way: AtomicU64,
     /// Times the sound was moved (dropped or padded) to play with the picture.
     pub av_corrections: AtomicU64,
     /// Pictures of a wall shown in another refresh than on its first screen (vstack#130).
@@ -215,6 +219,8 @@ impl Counters {
             audio_underruns: r(&self.audio_underruns),
             audio_overruns: r(&self.audio_overruns),
             audio_reopen_drops: r(&self.audio_reopen_drops),
+            audio_pauses_sender: 0,
+            audio_pauses_way: 0,
             av_corrections: r(&self.av_corrections),
             wall_apart: r(&self.wall_apart),
             wall_late: r(&self.wall_late),
@@ -243,6 +249,8 @@ mod tests {
         Counters::add(&c.audio_underruns, 5);
         Counters::add(&c.audio_overruns, 6);
         Counters::add(&c.audio_reopen_drops, 9);
+        Counters::add(&c.audio_pauses_sender, 10);
+        Counters::add(&c.audio_pauses_way, 11);
         Counters::add(&c.av_corrections, 7);
         let got = c.totals();
         // the process's own faults: some by now, never fewer on the next read
@@ -259,6 +267,8 @@ mod tests {
                 audio_underruns: 5,
                 audio_overruns: 6,
                 audio_reopen_drops: 9,
+                audio_pauses_sender: 10,
+                audio_pauses_way: 11,
                 av_corrections: 7,
                 wall_apart: 0,
                 wall_late: 0,
