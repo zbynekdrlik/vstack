@@ -21,6 +21,9 @@ pub enum Health {
 /// Frames dropped per second from which the picture is judged uneven (a source faster than the
 /// output, or flips missed).
 pub const DROPS_WARN_PS: f64 = 1.0;
+/// The same on a wall: with a reserve too short each screen leaves out up to one picture a
+/// second (vstack#130), which would stay just under [`DROPS_WARN_PS`].
+pub const WALL_DROPS_WARN_PS: f64 = 0.5;
 /// Sound against picture (ms, either side) from which lips are seen out of sync: the ±20 ms
 /// the alignment keeps, with room for a frame's swing.
 pub const AV_OFFSET_WARN_MS: f64 = 45.0;
@@ -186,6 +189,17 @@ fn judge_window(c: &ScreenConfig, w: &HealthWindow, out: &mut Vec<(Health, Strin
                     r.video_dropped_ps, r.video_received_fps, r.video_presented_fps
                 ),
             ));
+        }
+        if let Some(ms) = c.video.wall_reserve_ms {
+            if (WALL_DROPS_WARN_PS..DROPS_WARN_PS).contains(&r.video_dropped_ps) {
+                out.push((
+                    Health::Warn,
+                    format!(
+                        "{:.1} pictures/s come too late for the wall: raise wall_reserve_ms ({ms})",
+                        r.video_dropped_ps
+                    ),
+                ));
+            }
         }
         if r.wall_apart_ps >= DROPS_WARN_PS {
             out.push((
