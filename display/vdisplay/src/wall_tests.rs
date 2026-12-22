@@ -723,3 +723,27 @@ fn a_new_period_starts_the_phase_over() {
     let due = w.due(&key("A"), 0, refresh - RESERVE, RESERVE);
     assert_eq!(due, refresh + us(1_500));
 }
+
+/// A stamp early or late moves the phase by its 32nd part, to the nanosecond; after a second of
+/// silence it is the phase.
+#[test]
+fn a_stamp_moves_the_phase_by_a_part_of_its_distance() {
+    let period = Duration::from_nanos(16_666_341);
+    let t = Instant::now() + Duration::from_secs(2);
+    let end = |n: u32, early: Duration, late: Duration| {
+        let w = Wall::default();
+        w.shown(&key("A"), 1, t, period);
+        w.shown(&key("A"), 1, t + period * n - early + late, period);
+        let refresh = t + period * (n + 2);
+        let due = w.due(&key("A"), 0, refresh - RESERVE, RESERVE);
+        (due - us(1_500), refresh)
+    };
+    let (got, refresh) = end(1, us(0), us(0));
+    assert_eq!(got, refresh);
+    let (got, refresh) = end(1, us(640), us(0));
+    assert_eq!(got, refresh - us(20));
+    let (got, refresh) = end(1, us(0), us(640));
+    assert_eq!(got, refresh + us(20));
+    let (got, refresh) = end(61, us(0), us(640));
+    assert_eq!(got, refresh + us(640));
+}
