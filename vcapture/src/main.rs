@@ -447,8 +447,9 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// How long the capture side gets to end, from the off: an NDI send, a finder pass and a name
-/// lookup in progress all fit.
+/// How long the capture side gets to end, from the off: an NDI send and a finder pass fit, and a
+/// name lookup that is answered. One against dead name servers can take longer (some 10 s a
+/// server): that off ends by `stop_stuck`, in the same saved state.
 const STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// End the process of a capture side that did not stop: systemd starts it anew in the saved state.
