@@ -644,6 +644,8 @@ pub mod camera_config;
 pub mod config_api;
 #[cfg(target_os = "linux")]
 pub mod jxs_switch;
+#[cfg(target_os = "linux")]
+pub mod usb_workers;
 // Issue 1387: the JPEG XS link, in vstack since issue 1487 (`camera-box-jxs`): the pure wire
 // format, bpp and congestion control on every platform; the cambox sender (off without
 // a target) and the receive side on Linux. The codec needs the `jxs` feature.
