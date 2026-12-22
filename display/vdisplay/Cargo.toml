@@ -25,6 +25,9 @@ anyhow = "1"
 # KMS (Smithay drm-rs): the card, the connector, the mode, dumb buffers and page flips.
 # The sound output on ALSA: the crate and version dstack's dlisten uses (house consistency).
 cpal = { version = "=0.18.2", default-features = false }
+# The sound between the source's clock and the device's (vstack#51): dstack's resampler and rate
+# controller, the ones dlisten and SongPlayer run on (house reuse).
+dstack-resample = { git = "https://github.com/zbynekdrlik/dstack", tag = "v0.6.316" }
 drm = "0.15.0"
 # The raw mode struct, for a CEA mode the sink does not list, and MAP_DUMB, for the dumb buffers
 # mapped once (vstack#51) (drm 0.15 builds on drm-ffi 0.9).

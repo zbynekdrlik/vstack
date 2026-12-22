@@ -97,6 +97,9 @@ pub struct Counters {
     /// The sound's own delay: a frame's arrival to its last sample at the device's output (the
     /// queue + the device, µs); 0 while no device plays (a playing one always has a delay).
     pub sound_delay_us: AtomicI64,
+    /// How far the sound's rate is moved to the device's clock (milli-ppm, + = the device is
+    /// the faster one; vstack#51); 0 while no device plays.
+    pub sound_rate_mppm: AtomicI64,
     /// The picture's arrival to its flip (its path + the hold, µs); 0 until a frame is shown.
     pub picture_delay_us: AtomicI64,
     /// How long the picture waits for the sound (µs).

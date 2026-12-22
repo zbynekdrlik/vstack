@@ -12,6 +12,7 @@ use crate::counters::Counters;
 use crate::kms::{KmsOutput, Picture};
 use crate::limiter::Processor;
 use crate::present::{pool_max, Canvas, Drawer, Drawn, Mailbox, Pool, Screen};
+use crate::rate_match::RateMatch;
 use av_ndi::ndi::{
     Held, HeldVideo, NdiReceiver, ReceivedAudio, ReceivedFrame, RecvBandwidth, RecvColor,
     RecvOptions,
@@ -59,6 +60,10 @@ pub struct AudioPath {
     last_reduction: Instant,
     /// The side of the move the last frames needed ([`Move::side`]), and how many in a row.
     streak: Option<(i64, u32)>,
+    /// Keeps the sound at the device's clock (vstack#51).
+    rate_match: RateMatch,
+    /// The last frame could not be converted: only the first such frame is logged.
+    unconverted: bool,
 }
 
 impl AudioPath {
@@ -68,6 +73,8 @@ impl AudioPath {
             processor: None,
             last_reduction: now,
             streak: None,
+            rate_match: RateMatch::default(),
+            unconverted: false,
         }
     }
 
@@ -91,6 +98,10 @@ impl AudioPath {
             no_sound(picture, counters);
             return;
         }
+        // Before the limiter: its ceiling holds for what the device gets.
+        let playing = queue.playing.load(Ordering::Relaxed);
+        a.interleaved_f32 =
+            self.at_device_rate(a.interleaved_f32, a.sample_rate, a.channels, playing);
         let cfg = &self.cfg;
         let p = match &mut self.processor {
             Some((rate, p)) if *rate == a.sample_rate => p,
@@ -107,12 +118,15 @@ impl AudioPath {
                 .store((db * 1000.0).round() as i64, Ordering::Relaxed);
             self.last_reduction = now;
         }
-        queue.push(
-            &a.interleaved_f32,
-            a.channels as usize,
-            a.sample_rate,
-            counters,
-        );
+        // a frame shorter than the converter's block may give nothing yet
+        if !a.interleaved_f32.is_empty() {
+            queue.push(
+                &a.interleaved_f32,
+                a.channels as usize,
+                a.sample_rate,
+                counters,
+            );
+        }
         Counters::add(&counters.audio_frames, 1);
         let ch = queue.channels.load(Ordering::Relaxed) as usize;
         if ch == 0 {
@@ -123,6 +137,14 @@ impl AudioPath {
         }
         let audio_us = audio::audio_delay_us(queue, now);
         counters.sound_delay_us.store(audio_us, Ordering::Relaxed);
+        if let Err(e) = self
+            .rate_match
+            .observe(audio_us as f64 / 1e6, queue.take_low())
+        {
+            tracing::warn!("audio: the sound's rate was not moved: {e}");
+        }
+        let mppm = (self.rate_match.applied_ppm() * 1000.0).round() as i64;
+        counters.sound_rate_mppm.store(mppm, Ordering::Relaxed);
         let path_us = picture.video_delay_us.load(Ordering::Relaxed);
         if path_us == NO_DELAY {
             // No picture on screen: nothing to compare, the sound plays as it comes.
@@ -162,6 +184,9 @@ impl AudioPath {
             if !m.pad.is_zero() {
                 moved |= queue.apply(audio::Align::Pad(m.pad));
             }
+            if moved {
+                self.rate_match.restart();
+            }
             if picture.set_hold(Duration::from_micros(m.hold_us as u64)) {
                 moved = true;
                 let (from, to) = (hold_us / 1000, m.hold_us / 1000);
@@ -184,6 +209,35 @@ impl AudioPath {
             Ordering::Relaxed,
         );
     }
+
+    /// The samples at the device's clock while it plays; as they came where that fails (logged).
+    fn at_device_rate(
+        &mut self,
+        samples: Vec<f32>,
+        rate: u32,
+        channels: u32,
+        playing: bool,
+    ) -> Vec<f32> {
+        let converted = self
+            .rate_match
+            .convert(&samples, rate, channels as usize, playing);
+        let first = newly(&mut self.unconverted, converted.is_err());
+        match converted {
+            Ok(converted) => converted.unwrap_or(samples),
+            Err(e) => {
+                if first {
+                    tracing::warn!("audio: the sound plays unconverted: {e}");
+                }
+                samples
+            }
+        }
+    }
+}
+
+/// `is` became true: it was not at the last call, which `was` keeps.
+fn newly(was: &mut bool, is: bool) -> bool {
+    let before = std::mem::replace(was, is);
+    is && !before
 }
 
 /// `n` interleaved samples of `ch` channels at `rate` as µs.
@@ -199,6 +253,7 @@ fn samples_us(n: usize, rate: u32, ch: usize) -> i64 {
 fn no_sound<F: DelayItem>(picture: &Shared<F>, counters: &Counters) {
     picture.set_hold(Duration::ZERO);
     counters.sound_delay_us.store(0, Ordering::Relaxed);
+    counters.sound_rate_mppm.store(0, Ordering::Relaxed);
     counters.av_offset_us.store(0, Ordering::Relaxed);
 }
 
@@ -887,6 +942,7 @@ fn reset<F>(sink: &Sink<F>) {
     // and the picture of the next source waits for nothing until its sound is measured.
     sink.shared.reset_hold(c);
     c.sound_delay_us.store(0, Ordering::Relaxed);
+    c.sound_rate_mppm.store(0, Ordering::Relaxed);
     c.av_offset_us.store(0, Ordering::Relaxed);
     c.limiter_reduction_mdb.store(0, Ordering::Relaxed);
 }

@@ -91,6 +91,9 @@ pub struct Queue {
     between: Mutex<WindowMax>,
     /// The sound the device took since the last push (samples, all channels).
     since_push: AtomicUsize,
+    /// The least a callback left queued since [`Queue::take_low`], in samples of all channels
+    /// plus one (0 = no callback played since).
+    low: AtomicUsize,
     /// The last source frame queued (samples, all channels).
     last_frame: AtomicUsize,
     /// What the open stream takes per callback (samples, all channels), kept through a `clear`.
@@ -480,13 +483,31 @@ impl Queue {
         }
         if filling {
             out.fill(T::from_sample(0.0));
-        } else if self.fill_from(&mut q, out) {
-            self.note_fill(true, counters);
-            self.playing.store(false, Ordering::Relaxed);
+        } else {
+            if self.fill_from(&mut q, out) {
+                self.note_fill(true, counters);
+                self.playing.store(false, Ordering::Relaxed);
+            }
+            // under the samples lock, as `take_low`: neither loses the other's value
+            let left = q.len() + 1;
+            let low = match self.low.load(Ordering::Relaxed) {
+                0 => left,
+                low => low.min(left),
+            };
+            self.low.store(low, Ordering::Relaxed);
         }
         let written = self.samples_duration(out.len()).as_micros() as u64;
         self.written_us.store(written, Ordering::Relaxed);
         self.written_at_us.store(clock_us(now), Ordering::Relaxed);
+    }
+
+    /// The least sound a callback left queued since the last call; `None` when none played.
+    pub fn take_low(&self) -> Option<Duration> {
+        let _q = self.lock();
+        match self.low.swap(0, Ordering::Relaxed) {
+            0 => None,
+            n => Some(self.samples_duration(n - 1)),
+        }
     }
 
     /// The sound still in the device at `now` (µs): what the last callback found there and what

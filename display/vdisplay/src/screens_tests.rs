@@ -209,6 +209,7 @@ fn a_screen_reports_its_counters_output_and_rates() {
     c.set_ndi_frame(Some((1280, 720)));
     c.av_offset_us.store(-1500, Ordering::Relaxed);
     c.sound_delay_us.store(123_500, Ordering::Relaxed);
+    c.sound_rate_mppm.store(12_300, Ordering::Relaxed);
     c.picture_delay_us.store(97_250, Ordering::Relaxed);
     c.picture_hold_us.store(72_500, Ordering::Relaxed);
     c.limiter_reduction_mdb.store(-3250, Ordering::Relaxed);
@@ -227,6 +228,7 @@ fn a_screen_reports_its_counters_output_and_rates() {
     assert_eq!(st.output_format.as_deref(), Some("UYVY"));
     assert_eq!(st.av_offset_ms, -1.5);
     assert_eq!(st.sound_delay_ms, Some(123.5));
+    assert_eq!(st.sound_rate_ppm, 12.3);
     assert_eq!(st.picture_delay_ms, Some(97.25));
     assert_eq!(st.picture_hold_ms, 72.5);
     assert_eq!(st.limiter_reduction_db, -3.25);

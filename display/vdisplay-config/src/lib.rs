@@ -685,6 +685,10 @@ pub struct ScreenStatus {
     /// device's output (the queue + the device's buffer, ms); `None` while no device plays.
     #[serde(default)]
     pub sound_delay_ms: Option<f64>,
+    /// How far the sound's rate is moved to the device's clock (ppm, + = the device is the
+    /// faster one; vstack#51); 0 while no device plays.
+    #[serde(default)]
+    pub sound_rate_ppm: f64,
     /// The picture's arrival to its flip (ms), the hold included; `None` until a frame is shown.
     #[serde(default)]
     pub picture_delay_ms: Option<f64>,

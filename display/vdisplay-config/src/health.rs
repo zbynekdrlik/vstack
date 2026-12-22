@@ -238,6 +238,7 @@ mod tests {
             },
             av_offset_ms: 3.0,
             sound_delay_ms: Some(80.0),
+            sound_rate_ppm: 0.0,
             picture_delay_ms: Some(77.0),
             picture_hold_ms: 50.0,
             limiter_reduction_db: 0.0,

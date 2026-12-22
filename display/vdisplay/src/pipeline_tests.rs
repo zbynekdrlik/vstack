@@ -1994,3 +1994,118 @@ fn a_moves_side_is_the_sounds_move_else_the_waits() {
     assert!(!early.pad.is_zero() && early.hold_us == 0, "{early:?}");
     assert_eq!(early.side(50_000), 1);
 }
+
+/// `secs` of sound into a device whose clock is `ppm` fast: 30 ms frames at 8 kHz, 20 ms
+/// callbacks, on simulated time. Gives the counters and the moves the aligner made after the
+/// first 10 s.
+fn play_on_a_drifting_device(ppm: f64, secs: u64) -> (Counters, u64) {
+    let t = Instant::now();
+    let mut path = AudioPath::new(AudioSettings::default(), t);
+    let q = stereo_queue();
+    q.device_delay_us.store(20_000, Ordering::Relaxed);
+    let c = Counters::default();
+    let picture = pic(25_000);
+    let mut out = vec![0f32; 2 * 160];
+    let callback_us = 20_000.0 / (1.0 + ppm / 1e6);
+    let mut callbacks = 0u64;
+    let mut moves_at_10_s = 0;
+    for frame in 0..secs * 1_000_000 / 30_000 {
+        let at_us = frame * 30_000;
+        // every callback before this frame arrives (the first one 7 ms in)
+        loop {
+            let due = 7_000.0 + callbacks as f64 * callback_us;
+            if due >= at_us as f64 {
+                break;
+            }
+            q.play(&mut out, t + Duration::from_micros(due as u64), &c);
+            callbacks += 1;
+        }
+        let now = t + Duration::from_micros(at_us);
+        path.on_audio(sound(8_000, vec![0.1; 2 * 240]), now, &q, &c, &picture);
+        let hold = picture.hold_us.load(Ordering::Relaxed);
+        let hold = slew(hold, picture.hold_target_us.load(Ordering::Relaxed));
+        picture.hold_us.store(hold, Ordering::Relaxed);
+        if at_us <= 10_000_000 {
+            moves_at_10_s = c.av_corrections.load(Ordering::Relaxed);
+        }
+    }
+    let moves = c.av_corrections.load(Ordering::Relaxed) - moves_at_10_s;
+    (c, moves)
+}
+
+/// vstack#51, Besiedka 22.12.2026: the HDMI clock ran ~12 ppm faster than the source's, the
+/// queue drained and ran dry about once an hour, whatever `latency_ms` was.
+#[test]
+fn a_faster_device_never_drains_the_queue() {
+    let (c, moves) = play_on_a_drifting_device(200.0, 450);
+    assert_eq!(c.audio_underruns.load(Ordering::Relaxed), 0);
+    assert_eq!(moves, 0, "the sound keeps its delay, the picture its wait");
+}
+
+/// The other side: a slower device filled the queue until the aligner cut the sound.
+#[test]
+fn a_slower_device_never_fills_the_queue() {
+    let (c, moves) = play_on_a_drifting_device(-200.0, 450);
+    assert_eq!(c.audio_underruns.load(Ordering::Relaxed), 0);
+    assert_eq!(moves, 0, "no sound is cut");
+}
+
+/// The rate found is in the status, and gone with the sound.
+#[test]
+fn the_sounds_rate_is_reported_while_it_plays() {
+    let (c, _) = play_on_a_drifting_device(200.0, 150);
+    let mppm = c.sound_rate_mppm.load(Ordering::Relaxed);
+    assert!((180_000..=250_000).contains(&mppm), "{mppm}");
+    no_sound(&pic(25_000), &c);
+    assert_eq!(c.sound_rate_mppm.load(Ordering::Relaxed), 0);
+}
+
+/// A move by the aligner sets a new delay to keep: without it the rate would bring back what was
+/// cut, and the aligner would cut it again.
+#[test]
+fn a_cut_delay_stays_cut() {
+    let t = Instant::now();
+    let mut path = AudioPath::new(AudioSettings::default(), t);
+    let q = stereo_queue();
+    let c = Counters::default();
+    let picture = pic(25_000);
+    let mut out = vec![0f32; 2 * 160];
+    let mut after_cut = None;
+    for n in 0..60 * 25u64 {
+        let now = t + Duration::from_millis(40 * n);
+        q.play(&mut out, now, &c);
+        q.play(&mut out, now, &c);
+        if n == 25 * 10 {
+            // 200 ms arrive at once: the aligner cuts them back to the floor
+            q.push(&vec![0.1; 2 * 1_600], 2, 8_000, &c);
+        }
+        path.on_audio(sound(8_000, vec![0.1; 2 * 320]), now, &q, &c, &picture);
+        let hold = picture.hold_us.load(Ordering::Relaxed);
+        let hold = slew(hold, picture.hold_target_us.load(Ordering::Relaxed));
+        picture.hold_us.store(hold, Ordering::Relaxed);
+        // once the burst has aged out of the floor (12 s later) the last cut is made
+        if n == 800 {
+            assert_eq!(c.audio_underruns.load(Ordering::Relaxed), 0);
+            after_cut = Some((q.queued(), c.av_corrections.load(Ordering::Relaxed)));
+        }
+        if n >= 800 {
+            let mppm = c.sound_rate_mppm.load(Ordering::Relaxed);
+            assert!(mppm.abs() < 5_000, "{mppm} at frame {n}: steering back");
+        }
+    }
+    let (queued, moves) = after_cut.expect("32 s played");
+    assert_eq!(moves, 3, "one at the start, the burst's own, the cut");
+    assert_eq!(c.av_corrections.load(Ordering::Relaxed), moves);
+    let end = q.queued();
+    assert!(
+        end.abs_diff(queued) < Duration::from_millis(9),
+        "{queued:?} then {end:?}"
+    );
+}
+
+#[test]
+fn a_failure_is_new_once_until_it_is_over() {
+    let mut was = false;
+    let seen = [false, true, true, false, true].map(|is| newly(&mut was, is));
+    assert_eq!(seen, [false, true, false, false, true]);
+}
