@@ -256,8 +256,8 @@ impl Wall {
     }
 }
 
-/// A sender's timecode as ns; `None` for none (0, or the SDK's sentinel).
-fn stamp_ns(timecode: i64) -> Option<i64> {
+/// A sender's timecode or timestamp as ns; `None` for none (0, or the SDK's sentinel).
+pub(crate) fn stamp_ns(timecode: i64) -> Option<i64> {
     timecode.checked_mul(100).filter(|&t| t > 0)
 }
 

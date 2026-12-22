@@ -15,6 +15,7 @@ pub mod pipeline;
 pub mod present;
 pub mod rate_match;
 pub mod screens;
+pub mod sound_pause;
 pub mod usage;
 pub mod wall;
 

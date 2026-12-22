@@ -84,6 +84,10 @@ enum Call {
         timecode: i64,
         xml: String,
     },
+    RecvPerformance {
+        recv: usize,
+        total_null: bool,
+    },
 }
 
 /// What the stand-in `recv_capture_v3` hands back.
@@ -135,6 +139,8 @@ struct Fake {
     /// When set, `recv_capture_v3` returns this audio frame (it needs a non-null audio pointer).
     audio: Option<AudioScript>,
     audio_buffer: Vec<u8>,
+    /// The dropped video, audio and metadata frames `recv_get_performance` reports.
+    dropped: [i64; 3],
 }
 
 thread_local! {
@@ -367,6 +373,27 @@ unsafe extern "C" fn fake_recv_metadata(
     true
 }
 
+unsafe extern "C" fn fake_recv_performance(
+    recv: *mut c_void,
+    total: *mut NDIlib_recv_performance_t,
+    dropped: *mut NDIlib_recv_performance_t,
+) {
+    record(Call::RecvPerformance {
+        recv: recv as usize,
+        total_null: total.is_null(),
+    });
+    let [video_frames, audio_frames, metadata_frames] = with_fake(|fake| fake.dropped);
+    if !dropped.is_null() {
+        unsafe {
+            *dropped = NDIlib_recv_performance_t {
+                video_frames,
+                audio_frames,
+                metadata_frames,
+            }
+        };
+    }
+}
+
 /// An `NdiLib` over the stand-in table. Its `Library` is the test binary's own handle.
 fn fake_lib() -> NdiLib {
     NdiLib {
@@ -386,6 +413,7 @@ fn fake_lib() -> NdiLib {
         recv_free_video_v2: fake_recv_free,
         recv_free_audio_v3: fake_recv_free_audio,
         recv_send_metadata: fake_recv_metadata,
+        recv_get_performance: fake_recv_performance,
     }
 }
 
@@ -1533,6 +1561,35 @@ fn the_audio_frame_matches_the_sdk_layout() {
     assert_eq!(
         NDILIB_FOURCC_AUDIO_FLTP,
         b'F' as u32 | (b'L' as u32) << 8 | (b'T' as u32) << 16 | (b'p' as u32) << 24
+    );
+}
+
+#[test]
+fn the_receive_performance_matches_the_sdk_layout() {
+    use std::mem::{offset_of, size_of};
+    type P = NDIlib_recv_performance_t;
+    assert_eq!(
+        (
+            offset_of!(P, video_frames),
+            offset_of!(P, audio_frames),
+            offset_of!(P, metadata_frames),
+            size_of::<P>()
+        ),
+        (0, 8, 16, 24)
+    );
+}
+
+#[test]
+fn the_dropped_sound_frames_are_the_sdks_own_count() {
+    let r = fake_receiver(RECEIVER);
+    with_fake(|f| f.dropped = [5, 7, 9]);
+    assert_eq!(r.dropped_audio_frames(), 7);
+    assert_eq!(
+        take_calls(),
+        [Call::RecvPerformance {
+            recv: RECEIVER,
+            total_null: true,
+        }]
     );
 }
 

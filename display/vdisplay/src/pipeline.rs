@@ -13,6 +13,7 @@ use crate::kms::{KmsOutput, Picture};
 use crate::limiter::Processor;
 use crate::present::{pool_max, Canvas, Drawer, Drawn, Mailbox, Pool, Screen, WALL_ROOM};
 use crate::rate_match::RateMatch;
+use crate::sound_pause::{Arrivals, Cause, PauseLog};
 use crate::wall::Seat;
 use av_ndi::ndi::{
     Held, HeldVideo, NdiReceiver, ReceivedAudio, ReceivedFrame, RecvBandwidth, RecvColor,
@@ -1096,6 +1097,26 @@ fn deliver_audio<F>(id: u64, fed: &mut [Fed<F>], show: &Show<'_>, a: ReceivedAud
     }
 }
 
+/// Count a pause in the source's sound on each screen given to receiver `id` that plays it;
+/// whether there is one.
+fn count_pause<F>(id: u64, fed: &[Fed<F>], cause: Cause) -> bool {
+    let mut heard = false;
+    for f in fed {
+        if f.sink.owner.assigned() != id || f.current.audio.source != AudioSource::Ndi {
+            continue;
+        }
+        heard = true;
+        let c = &f.sink.counters;
+        if matches!(cause, Cause::Sender | Cause::Both) {
+            Counters::add(&c.audio_pauses_sender, 1);
+        }
+        if matches!(cause, Cause::Way | Cause::Both) {
+            Counters::add(&c.audio_pauses_way, 1);
+        }
+    }
+    heard
+}
+
 /// The source sends pictures but no sound: the screens given to receiver `id` wait for
 /// nothing; a screen given to another keeps its wait.
 fn quiet<F>(id: u64, fed: &[Fed<F>], show: &Show<'_>) {
@@ -1164,6 +1185,8 @@ pub fn run_feed(
     running: Arc<AtomicBool>,
 ) {
     let mut warned: Option<String> = None;
+    // across reconnects: a source that flaps must not log more than one line per period
+    let mut pauses = PauseLog::default();
     let source = video.ndi_source.clone();
     while running.load(Ordering::Relaxed) {
         let (_, first) = sinks.get();
@@ -1210,6 +1233,8 @@ pub fn run_feed(
             .collect();
         let mut last_frame = Instant::now();
         let mut last_audio = Instant::now();
+        // of this connection: the time without one is no pause in its sound
+        let mut arrivals = Arrivals::default();
         while running.load(Ordering::Relaxed) {
             if sinks.generation() != generation {
                 let (g, now_list) = sinks.get();
@@ -1261,6 +1286,9 @@ pub fn run_feed(
                 tracing::warn!("input: {name} silent for {SOURCE_SILENT:?}, reconnecting");
                 break;
             }
+            if let Some(line) = pauses.to_log(Instant::now()) {
+                tracing::warn!("{line}");
+            }
             // held: the picture is drawn from the SDK's buffer, no copy (vstack#51)
             let got = match rx.capture_held(40) {
                 Ok(g) => g,
@@ -1285,6 +1313,11 @@ pub fn run_feed(
                 Some(Held::Audio(a)) => {
                     last_frame = Instant::now();
                     last_audio = last_frame;
+                    if let Some(p) = arrivals.note(&a, last_frame, rx.dropped_audio_frames()) {
+                        if count_pause(id, &fed, p.cause()) {
+                            pauses.note(p);
+                        }
+                    }
                     deliver_audio(id, &mut fed, &show, a, last_frame);
                 }
                 None => {}

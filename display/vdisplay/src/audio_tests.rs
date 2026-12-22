@@ -447,14 +447,14 @@ fn an_underrun_notes_how_long_no_sound_was_pushed() {
 }
 
 #[test]
-fn the_underrun_line_names_the_gap_the_floor_and_the_device() {
+fn the_underrun_line_names_the_gap_what_the_queue_needs_and_the_device() {
     let u = Underrun {
         count: 2,
         since_push: Duration::from_millis(87),
     };
     assert_eq!(
         underrun_line(u, Duration::from_millis(63), Duration::from_micros(61_500)),
-        "audio: 2 underrun(s): the device took 87 ms since the last push (queue floor 63 ms, device delay 61 ms)"
+        "audio: 2 underrun(s) since the last such line; at the latest one the device had taken 87 ms since the last push (needed in the queue to play on: 63 ms, device delay 61 ms)"
     );
 }
 
