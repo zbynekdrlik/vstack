@@ -2,7 +2,7 @@
 //! atomics the threads bump; the status reports them and their rate over the last window.
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 pub use vdisplay_config::{Rates, Totals, VideoBandwidth};
 
 /// The most draw times kept per rate period (a second holds 60 at 60 fps): later ones in the
@@ -73,6 +73,50 @@ pub fn cpu_us() -> u64 {
     rusage(libc::RUSAGE_SELF).map_or(0, |u| timeval_us(u.ru_utime) + timeval_us(u.ru_stime))
 }
 
+/// Where a frame that never showed went (vstack#130): each has its own cause and its own cure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lost {
+    /// More came than may wait for the drawer.
+    Arrival,
+    /// No buffer to draw into.
+    Buffer,
+    /// More waited drawn than the delay line holds.
+    Full,
+    /// A newer one was due too when the screen could take one.
+    Overtaken,
+    /// It was due before a refresh that showed another one.
+    Missed,
+    /// Its flip failed.
+    Flip,
+    /// Its wall had no refresh free for it.
+    NoRefresh,
+}
+
+impl Lost {
+    /// How the log says each, in the enum's order.
+    pub(crate) const LINE: [&'static str; 7] = [
+        "waiting to be drawn",
+        "with no buffer",
+        "over the delay line's bound",
+        "overtaken by a newer due one",
+        "due before a refresh already used",
+        "in a failed flip",
+        "with no refresh free for it on the wall",
+    ];
+}
+
+/// How often lost frames are logged at most.
+pub const LOST_LOG_EVERY: Duration = Duration::from_secs(10);
+
+/// What [`Counters::lost_line`] told last, and when.
+#[derive(Debug, Default)]
+pub struct Told {
+    at: Option<Instant>,
+    lost: [u64; Lost::LINE.len()],
+    later: u64,
+    alone: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct Counters {
     pub video_received: AtomicU64,
@@ -80,6 +124,8 @@ pub struct Counters {
     pub video_presented: AtomicU64,
     /// Frames never shown: replaced by a newer one first, or lost with a failed flip.
     pub video_dropped: AtomicU64,
+    /// The same frames by where they went ([`Lost`]).
+    pub lost: [AtomicU64; Lost::LINE.len()],
     /// Frames that could not be drawn (shorter than their size claims): received = presented +
     /// dropped + unreadable (+ the one waiting).
     pub video_unreadable: AtomicU64,
@@ -89,12 +135,20 @@ pub struct Counters {
     pub audio_overruns: AtomicU64,
     /// Audio frames dropped because the device reopened while they were mapped for it.
     pub audio_reopen_drops: AtomicU64,
+    /// Pauses in the sound by the sender's own stamps, and those that arose after its submit
+    /// ([`crate::sound_pause`]); one of both counts in both.
+    pub audio_pauses_sender: AtomicU64,
+    pub audio_pauses_way: AtomicU64,
     /// Times the sound was moved (dropped or padded) to play with the picture.
     pub av_corrections: AtomicU64,
     /// Pictures of a wall shown in another refresh than on its first screen (vstack#130).
     pub wall_apart: AtomicU64,
     /// Pictures of a wall that were ready too late for their due time.
     pub wall_late: AtomicU64,
+    /// Pictures of a wall shown a refresh later, theirs being taken (the log's, vstack#130).
+    pub wall_later: AtomicU64,
+    /// Pictures of a wall with a timecode no other output had (the log's).
+    pub wall_alone: AtomicU64,
     /// The sound's delay (queued + the device's) minus the picture's measured arrival-to-flip
     /// delay (µs, + = the sound is late); 0 while no picture is shown or no device plays.
     pub av_offset_us: AtomicI64,
@@ -215,12 +269,58 @@ impl Counters {
             audio_underruns: r(&self.audio_underruns),
             audio_overruns: r(&self.audio_overruns),
             audio_reopen_drops: r(&self.audio_reopen_drops),
+            audio_pauses_sender: r(&self.audio_pauses_sender),
+            audio_pauses_way: r(&self.audio_pauses_way),
             av_corrections: r(&self.av_corrections),
             wall_apart: r(&self.wall_apart),
             wall_late: r(&self.wall_late),
             minor_faults: minor_faults(),
             cpu_us: cpu_us(),
         }
+    }
+
+    /// `n` frames never show: they went at `place`.
+    pub fn lose(&self, place: Lost, n: u64) {
+        Self::add(&self.video_dropped, n);
+        Self::add(&self.lost[place as usize], n);
+    }
+
+    /// The frames lost since the last line, by place, those a wall showed a refresh later, and
+    /// those with a timecode no other output had; `None` for none, or within [`LOST_LOG_EVERY`] of it (they add up meanwhile).
+    pub fn lost_line(&self, told: &mut Told, now: Instant) -> Option<String> {
+        let soon = |t| now.saturating_duration_since(t) < LOST_LOG_EVERY;
+        if told.at.is_some_and(soon) {
+            return None;
+        }
+        let lost = self.lost.each_ref().map(|a| a.load(Ordering::Relaxed));
+        let parts: Vec<String> = (lost.iter().zip(told.lost).zip(Lost::LINE))
+            .filter(|((now, before), _)| *now > before)
+            .map(|((now, before), what)| format!("{} {what}", now - before))
+            .collect();
+        let [later, alone] =
+            [&self.wall_later, &self.wall_alone].map(|a| a.load(Ordering::Relaxed));
+        let mut line = Vec::new();
+        if !parts.is_empty() {
+            line.push(format!("pictures not shown: {}", parts.join(", ")));
+        }
+        if later > told.later {
+            let n = later - told.later;
+            line.push(format!("{n} shown a refresh later, theirs was taken"));
+        }
+        if alone > told.alone {
+            let n = alone - told.alone;
+            line.push(format!("{n} with a timecode no other output had"));
+        }
+        if line.is_empty() {
+            return None;
+        }
+        *told = Told {
+            at: Some(now),
+            lost,
+            later,
+            alone,
+        };
+        Some(format!("video: {}", line.join("; ")))
     }
 
     pub fn add(counter: &AtomicU64, n: u64) {
@@ -243,6 +343,8 @@ mod tests {
         Counters::add(&c.audio_underruns, 5);
         Counters::add(&c.audio_overruns, 6);
         Counters::add(&c.audio_reopen_drops, 9);
+        Counters::add(&c.audio_pauses_sender, 10);
+        Counters::add(&c.audio_pauses_way, 11);
         Counters::add(&c.av_corrections, 7);
         let got = c.totals();
         // the process's own faults: some by now, never fewer on the next read
@@ -259,12 +361,82 @@ mod tests {
                 audio_underruns: 5,
                 audio_overruns: 6,
                 audio_reopen_drops: 9,
+                audio_pauses_sender: 10,
+                audio_pauses_way: 11,
                 av_corrections: 7,
                 wall_apart: 0,
                 wall_late: 0,
                 minor_faults: got.minor_faults,
                 cpu_us: got.cpu_us,
             }
+        );
+    }
+
+    #[test]
+    fn lost_frames_are_told_by_place_once_a_while() {
+        let c = Counters::default();
+        let (mut told, t) = (Told::default(), Instant::now());
+        assert_eq!(c.lost_line(&mut told, t), None);
+        c.lose(Lost::Missed, 2);
+        c.lose(Lost::Arrival, 1);
+        c.lose(Lost::Buffer, 0);
+        assert_eq!(c.video_dropped.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            c.lost_line(&mut told, t).as_deref(),
+            Some("video: pictures not shown: 1 waiting to be drawn, 2 due before a refresh already used")
+        );
+        c.lose(Lost::Missed, 1);
+        let soon = t + LOST_LOG_EVERY - Duration::from_nanos(1);
+        assert_eq!(c.lost_line(&mut told, soon), None);
+        c.lose(Lost::Missed, 3);
+        assert_eq!(
+            c.lost_line(&mut told, t + LOST_LOG_EVERY).as_deref(),
+            Some("video: pictures not shown: 4 due before a refresh already used")
+        );
+        assert_eq!(c.lost_line(&mut told, t + 3 * LOST_LOG_EVERY), None);
+    }
+
+    #[test]
+    fn pictures_a_wall_showed_later_are_told_too() {
+        let c = Counters::default();
+        let (mut told, t) = (Told::default(), Instant::now());
+        c.wall_alone.store(4, Ordering::Relaxed);
+        Counters::add(&c.wall_later, 3);
+        assert_eq!(
+            c.lost_line(&mut told, t).as_deref(),
+            Some("video: 3 shown a refresh later, theirs was taken; 4 with a timecode no other output had")
+        );
+        assert_eq!(c.lost_line(&mut told, t + LOST_LOG_EVERY), None);
+        Counters::add(&c.wall_later, 2);
+        c.wall_alone.store(5, Ordering::Relaxed);
+        c.lose(Lost::NoRefresh, 1);
+        assert_eq!(
+            c.lost_line(&mut told, t + LOST_LOG_EVERY).as_deref(),
+            Some(
+                "video: pictures not shown: 1 with no refresh free for it on the wall; 2 shown a \
+                 refresh later, theirs was taken; 1 with a timecode no other output had"
+            )
+        );
+    }
+
+    #[test]
+    fn timecodes_no_other_output_had_are_told_by_themselves_and_with_lost_pictures() {
+        let c = Counters::default();
+        let (mut told, t) = (Told::default(), Instant::now());
+        c.wall_alone.store(4, Ordering::Relaxed);
+        assert_eq!(
+            c.lost_line(&mut told, t).as_deref(),
+            Some("video: 4 with a timecode no other output had")
+        );
+        assert_eq!(c.lost_line(&mut told, t + LOST_LOG_EVERY), None);
+        c.wall_alone.store(6, Ordering::Relaxed);
+        c.lose(Lost::NoRefresh, 1);
+        assert_eq!(
+            c.lost_line(&mut told, t + LOST_LOG_EVERY).as_deref(),
+            Some(
+                "video: pictures not shown: 1 with no refresh free for it on the wall; 2 with a \
+                 timecode no other output had"
+            )
         );
     }
 

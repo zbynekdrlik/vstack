@@ -127,13 +127,14 @@ pub fn underrun_log_due(last: Option<std::time::Instant>, now: std::time::Instan
     last.is_none_or(|l| now.saturating_duration_since(l) >= UNDERRUN_LOG_EVERY)
 }
 
-/// The log line for `u`, with the queue's floor and the device's delay at that moment.
-pub fn underrun_line(u: Underrun, floor: Duration, device: Duration) -> String {
+/// The log line for `u`, with what the queue needs to play on ([`Queue::floor_duration`], not
+/// what it held) and the device's delay, both as the line is written.
+pub fn underrun_line(u: Underrun, needed: Duration, device: Duration) -> String {
     format!(
-        "audio: {} underrun(s): the device took {} ms since the last push (queue floor {} ms, device delay {} ms)",
+        "audio: {} underrun(s) since the last such line; at the latest one the device had taken {} ms since the last push (needed in the queue to play on: {} ms, device delay {} ms)",
         u.count,
         u.since_push.as_millis(),
-        floor.as_millis(),
+        needed.as_millis(),
         device.as_millis()
     )
 }
@@ -660,11 +661,11 @@ pub fn run_output(
                     let now = std::time::Instant::now();
                     if let Some(u) = queue.underrun_to_log(&mut last_underrun_log, now) {
                         let ch = queue.channels.load(Ordering::Relaxed) as usize;
-                        let floor = queue.floor_duration(rate, ch);
+                        let needed = queue.floor_duration(rate, ch);
                         let device = queue.device_delay_us.load(Ordering::Relaxed).max(0) as u64;
                         tracing::warn!(
                             "{}",
-                            underrun_line(u, floor, Duration::from_micros(device))
+                            underrun_line(u, needed, Duration::from_micros(device))
                         );
                     }
                     std::thread::sleep(Duration::from_millis(100));

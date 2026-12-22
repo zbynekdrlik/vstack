@@ -17,7 +17,7 @@
 //!
 //! This is the Rust REFERENCE of `vendor/av-sync-dock/src/camera-box-channel-pick.hpp`
 //! (`cb_consistency_cluster_size`, `cb_pick_marker_channel`, `ChannelMarkerPicker`). The dock C++ is
-//! compiled only on the Windows genlock build, so `tests/qpsk_channel_pick_parity_1367.rs` runs the
+//! compiled only on the Windows genlock build, so `tests/it/qpsk_channel_pick_parity_1367.rs` runs the
 //! C++ mirror through `vendor/av-sync-dock/test/channel-pick-parity.cpp` and compares it with this
 //! module, push by push, on the real stereo fixture and on synthetic tracks.
 //!

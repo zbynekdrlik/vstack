@@ -24,7 +24,7 @@
 //! PLACED packet lands on its stamp, so what was still owed is dropped. Mirror of the C
 //! `asrc_compensator_set_timecode` / `asrc_compensator_observe_placement` /
 //! `asrc_compensator_take_step_recover_ppm` in `media-io/asrc-compensator.c` — keep numerically
-//! identical (the parity gate `tests/asrc_compensator_parity_1367.rs`, scenario `tc`).
+//! identical (the parity gate `tests/it/asrc_compensator_parity_1367.rs`, scenario `tc`).
 
 use super::*;
 use crate::genlock_audio_pairing::AsrcBasis;

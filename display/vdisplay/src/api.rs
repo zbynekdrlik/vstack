@@ -628,6 +628,7 @@ pub async fn run_rates(
     // draws before the start reading belong to no period
     counters.take_draws();
     let mut ring = crate::config::WindowRing::default();
+    let mut told = crate::counters::Told::default();
     let av = || counters.av_offset_us.load(Ordering::Relaxed);
     ring.push(0.0, before.1, av(), counters.source().as_deref());
     while running.load(Ordering::Relaxed) {
@@ -655,6 +656,9 @@ pub async fn run_rates(
         *rates = r;
         *window.lock().unwrap_or_else(|e| e.into_inner()) = w;
         before = now;
+        if let Some(line) = counters.lost_line(&mut told, now.0.into()) {
+            tracing::info!("{line}");
+        }
     }
 }
 

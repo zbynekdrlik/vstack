@@ -293,6 +293,11 @@ pub struct CamboxVideoCounters {
     capture_lost: AtomicU64,
     capture_dropped: AtomicU64,
     capture_corrupted: AtomicU64,
+    /// vstack#134: what the device's own counts had reached at each off (they start anew with
+    /// each open): dropped, corrupted, gap pictures.
+    device_before: [AtomicU64; 3],
+    /// When the capture side last started, on the counters' clock (0 = with the counters).
+    capture_since_mono_ms: AtomicU64,
     emit_frames: AtomicU64,
     ndi_duplicated: AtomicU64,
     ndi_skipped: AtomicU64,
@@ -358,6 +363,8 @@ impl Default for CamboxVideoCounters {
             capture_lost: z(),
             capture_dropped: z(),
             capture_corrupted: z(),
+            device_before: [z(), z(), z()],
+            capture_since_mono_ms: z(),
             emit_frames: z(),
             ndi_duplicated: z(),
             ndi_skipped: z(),
@@ -659,18 +666,69 @@ impl CamboxVideoCounters {
             .store(self.mono_ms(), Ordering::Relaxed);
     }
 
+    /// vstack#134: the capture side starts: the status' grace counts from here.
+    pub fn note_capture_started(&self) {
+        let now = self.mono_ms();
+        self.capture_since_mono_ms.store(now, Ordering::Relaxed);
+        self.jxs_since_mono_ms.store(now, Ordering::Relaxed);
+    }
+
+    /// vstack#134: the capture side is gone. What described it (format, newest windows, link,
+    /// preview, frame tap) goes; the totals stay, so a reader's deltas never step back.
+    pub fn note_capture_stopped(&self) {
+        let device = [
+            &self.capture_dropped,
+            &self.capture_corrupted,
+            &self.capture_gap_pictures,
+        ];
+        for (before, now) in self.device_before.iter().zip(device) {
+            add(before, now.swap(0, Ordering::Relaxed));
+        }
+        for newest in [
+            &self.capture_width,
+            &self.capture_height,
+            &self.capture_fps_milli,
+            &self.window_fps_milli,
+            &self.window_luma_p99,
+            &self.window_at_ms,
+            &self.window_mono_ms,
+            &self.window_captured,
+            &self.window_sent,
+        ] {
+            newest.store(NONE, Ordering::Relaxed);
+        }
+        self.source_rate_ppm_milli
+            .store(PPM_NONE, Ordering::Relaxed);
+        if let Some(tap) = self
+            .frame_tap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            *tap = FrameTapWindow {
+                frames: tap.frames,
+                refused: tap.refused,
+                ..FrameTapWindow::default()
+            };
+        }
+        self.display.note_stopped();
+        self.note_jxs_link_changed();
+    }
+
     /// The current totals.
     pub fn snapshot(&self) -> CounterSnapshot {
         // in a `let`: as part of the literal below the lock would be held until its end, and the
         // capture thread takes it at each window
         let frame_tap = *self.frame_tap.lock().unwrap_or_else(|e| e.into_inner());
+        let [dropped_before, corrupted_before, gaps_before] = &self.device_before;
         CounterSnapshot {
             display: self.display.snapshot(std::time::Instant::now()),
             frame_tap,
             capture_frames: get(&self.capture_frames),
             capture_lost: get(&self.capture_lost),
-            capture_dropped: get(&self.capture_dropped),
-            capture_corrupted: get(&self.capture_corrupted),
+            capture_dropped: get(dropped_before) + get(&self.capture_dropped),
+            capture_corrupted: get(corrupted_before) + get(&self.capture_corrupted),
+            capture_since_mono_ms: get(&self.capture_since_mono_ms),
             emit_frames: get(&self.emit_frames),
             ndi_duplicated: get(&self.ndi_duplicated),
             ndi_skipped: get(&self.ndi_skipped),
@@ -713,7 +771,7 @@ impl CamboxVideoCounters {
             jxs_window_mono_ms: opt(&self.jxs_window_mono_ms),
             jxs_window_frames: opt(&self.jxs_window_frames),
             jxs_quality: *self.jxs_quality.lock().unwrap_or_else(|e| e.into_inner()),
-            capture_gap_pictures: get(&self.capture_gap_pictures),
+            capture_gap_pictures: get(gaps_before) + get(&self.capture_gap_pictures),
             source_rate_ppm_milli: Some(self.source_rate_ppm_milli.load(Ordering::Relaxed))
                 .filter(|m| *m != PPM_NONE),
         }
@@ -730,6 +788,8 @@ pub struct CounterSnapshot {
     pub capture_frames: u64,
     pub capture_lost: u64,
     pub capture_dropped: u64,
+    /// vstack#134: when the capture side last started, ms on the counters' clock.
+    pub capture_since_mono_ms: u64,
     pub capture_corrupted: u64,
     pub emit_frames: u64,
     pub ndi_duplicated: u64,

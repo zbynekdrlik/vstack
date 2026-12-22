@@ -1,7 +1,7 @@
 //! #1298 — the LOCKED / DEGRADED / UNLOCKED state decision: [`LockState`], [`LockReason`], the
 //! scalarised [`GenlockFacets`] the widget fills, and [`decide`]. The C port is
 //! `genlock_decide_lock_state` in `vendor/obs-studio/frontend/widgets/GenlockLockState.hpp`,
-//! parity-gated by `tests/genlock_lock_state_parity.rs`. Split out of `genlock_lock_state.rs`
+//! parity-gated by `tests/it/genlock_lock_state_parity.rs`. Split out of `genlock_lock_state.rs`
 //! (issue 1302); every item is re-exported at `crate::genlock_lock_state`.
 
 use super::media_clock::MediaClock;

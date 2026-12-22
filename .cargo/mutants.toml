@@ -15,6 +15,13 @@ exclude_globs = [
   "vcapture/src/bin/frame-probe.rs", "vcapture/src/bin/jxs-recv-probe.rs",
   # vstack#114: prints what a reader gets from the frame tap; a test runs it, its sums are for eyes.
   "av/tap/src/bin/frame-tap-read.rs",
+  # vstack#131: the same for a card share.
+  "av/share/src/bin/card-share-read.rs",
+  # vstack#131, device-bound, not equivalent: the Vulkan calls on a graphics card, which CI has not.
+  # `av/share/tests/card` runs them on a real one, by hand. What they decide is in vulkan/layout.rs,
+  # vulkan/error.rs and slots.rs, mutated and tested here.
+  "av/share/src/vulkan/device.rs", "av/share/src/vulkan/dmabuf.rs", "av/share/src/vulkan/image.rs", "av/share/src/vulkan/timeline.rs",
+  "av/share/src/vulkan/writer.rs", "av/share/src/vulkan/reader.rs", "av/share/tests/card/**", "av/share/examples/**",
 ]
 # cargo-mutants builds in copies of the tree with a cold target dir, so no CI cache step helps it.
 
@@ -22,6 +29,10 @@ exclude_globs = [
 # target; at corr == -MAX_SLEW_NS it returns stock - MAX_SLEW_NS, also target. Moving either
 # boundary by one changes no output, so no test can catch them.
 exclude_re = [
+  # vstack#134, not compiled with --all-features: JxsHandoff's stand-in for a build without the
+  # `jxs` feature (the real one is in jxs_send/handoff.rs). Each method is an empty match on
+  # `Infallible`, and no value of the type exists, so no test can call one.
+  '^jxs/link/src/jxs_send\.rs:[0-9]+:[0-9]+: replace JxsHandoff::',
   # vstack#97, equivalent: an elapsed Instant never equals the report period or the window
   # exactly, so `<` and `<=` behave the same on every run.
   '^jxs/link/src/jxs_recv/receiver\.rs:[0-9]+:[0-9]+: replace < with <= in RecvCore::(maybe_report|maybe_roll_window)$',
@@ -34,7 +45,7 @@ exclude_re = [
   # vstack#119, plumbing: the endless thread that applies `raise_workers` to the real /proc, which
   # needs root and changes the machine it runs on. What it decides and sets is tested apart.
   '^vcapture/src/usb_workers\.rs:[0-9]+:[0-9]+: .* in keep_raised$',
-  '^vcapture/src/usb_workers\.rs:[0-9]+:[0-9]+: replace keep_raised with \(\)$',
+  '^vcapture/src/usb_workers\.rs:[0-9]+:[0-9]+: replace keep_raised -> .*$',
   # vstack#119, device-bound plumbing (not equivalent: CI has no framebuffer, monitor, NDI
   # source or autofocus). These loops open receivers, start threads, sleep and write the device.
   # The decisions they take are pure and tested where they live:
@@ -79,7 +90,7 @@ exclude_re = [
   # accessors are tested there and the delay line and draw over the same trait with copied
   # frames; this two-line field mapping itself is verified only on a box (the picture shows).
   '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: replace <impl VideoFrame for HeldVideo>::(fourcc|picture|timecode) -> .*$',
-  '^display/vdisplay/src/console\.rs:[0-9]+:[0-9]+: (replace hide -> .*|.* in hide)$',
+  '^rig/core/src/console\.rs:[0-9]+:[0-9]+: (replace hide -> .*|.* in hide)$',
   '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: replace keep_console_hidden with \(\)$',
   '^display/vdisplay/src/main\.rs:[0-9]+:[0-9]+: .* in main$',
   # The device scans behind GET /api/sources (DRM cards, ALSA devices, the NDI finder's first
@@ -225,7 +236,7 @@ exclude_re = [
   # num_sources == 0 iterates 0..0, nothing, whether or not the array is read.
   '^av/ndi/src/ndi\.rs:1299:28: replace > with >= in NdiReceiver::connect_with_lib$',
   # nv12.len() == y_size gives &nv12[y_size..], the same empty chroma plane as `&[]`.
-  '^av/ndi/src/ndi\.rs:1539:34: replace > with >= in convert_nv12_to_uyvy$',
+  '^av/ndi/src/ndi\.rs:1904:34: replace > with >= in convert_nv12_to_uyvy$',
   # vstack#72, camera-box's `--exclude-re` set as it was (its ci.yml at 50571bddc2 gives each
   # reason), device-bound or I/O glue, not equivalent: the NDI send path and its pacing flag; the
   # wall/monotonic clock reads; the async capture loop; the DRM/KMS page-flip presenter and the
@@ -236,7 +247,11 @@ exclude_re = [
   # vstack#72 (v1.9.7), device-bound, not equivalent: the capture binary's entry (config, the V4L2
   # device, NDI and its threads; its pure parts, Args and resolve_display_config, are tested) and
   # the power button's device discovery (opens /dev/input/event*, none in CI; the loop it starts,
-  # run_power_button_loop, is driven by tests/power_button_1539.rs through pipes).
-  '^vcapture/src/main\.rs:[0-9]+:[0-9]+: replace main -> .*$',
+  # run_power_button_loop, is driven by tests/it/power_button_1539.rs through pipes).
+  # vstack#134: likewise the capture side's run, and the screen kept dark while off (the console's
+  # ioctls and /dev/fb0). When a run starts, stops and is given up is capture_power's, tested.
+  '^vcapture/src/main\.rs:[0-9]+:[0-9]+: (replace (main|CaptureSide::run) -> .*|.* in (main|CaptureSide::run))$',
+  '^vcapture/src/display\.rs:[0-9]+:[0-9]+: (replace (DarkScreen::keep with|FramebufferDisplay::clear -> ).*|.* in (DarkScreen::keep|FramebufferDisplay::clear))$',
+  '^av/ndi/src/ndi\.rs:[0-9]+:[0-9]+: replace NdiReceiver::connect_while -> .*$',
   '^vcapture/src/power_button\.rs:[0-9]+:[0-9]+: replace run_power_button_monitor with \(\)$',
 ]

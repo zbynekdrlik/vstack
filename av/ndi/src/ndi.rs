@@ -287,6 +287,22 @@ type NDIlib_recv_free_video_v2_fn =
 #[allow(non_camel_case_types)]
 type NDIlib_recv_free_audio_v3_fn =
     unsafe extern "C" fn(*mut c_void, *const NDIlib_audio_frame_v3_t);
+/// `NDIlib_recv_performance_t` (Processing.NDI.Recv.h): frame counts since the receiver was made.
+#[allow(non_camel_case_types)]
+#[repr(C)]
+#[derive(Default)]
+struct NDIlib_recv_performance_t {
+    video_frames: i64,
+    audio_frames: i64,
+    metadata_frames: i64,
+}
+/// The total and the dropped counts; either may be null.
+#[allow(non_camel_case_types)]
+type NDIlib_recv_get_performance_fn = unsafe extern "C" fn(
+    *mut c_void,
+    *mut NDIlib_recv_performance_t,
+    *mut NDIlib_recv_performance_t,
+);
 
 /// NDI library wrapper with dynamic loading
 struct NdiLib {
@@ -309,6 +325,7 @@ struct NdiLib {
     recv_free_video_v2: NDIlib_recv_free_video_v2_fn,
     recv_free_audio_v3: NDIlib_recv_free_audio_v3_fn,
     recv_send_metadata: NDIlib_recv_send_metadata_fn,
+    recv_get_performance: NDIlib_recv_get_performance_fn,
 }
 
 impl NdiLib {
@@ -424,6 +441,9 @@ impl NdiLib {
             let recv_send_metadata: NDIlib_recv_send_metadata_fn = *library
                 .get::<NDIlib_recv_send_metadata_fn>(b"NDIlib_recv_send_metadata")
                 .context("NDIlib_recv_send_metadata not found")?;
+            let recv_get_performance: NDIlib_recv_get_performance_fn = *library
+                .get::<NDIlib_recv_get_performance_fn>(b"NDIlib_recv_get_performance")
+                .context("NDIlib_recv_get_performance not found")?;
 
             // Initialize NDI
             if !initialize() {
@@ -449,6 +469,7 @@ impl NdiLib {
                 recv_free_video_v2,
                 recv_free_audio_v3,
                 recv_send_metadata,
+                recv_get_performance,
             })
         }
     }
@@ -1357,6 +1378,28 @@ impl NdiReceiver {
             timeout_secs,
             label,
             options,
+            || true,
+            pick,
+        )
+    }
+
+    /// [`Self::connect_with`] that gives up within a finder pass (1 s) once `keep` is false
+    /// (vstack#134: a service switched off holds no finder for the rest of the window).
+    pub fn connect_while<F>(
+        timeout_secs: u32,
+        label: &str,
+        keep: impl Fn() -> bool,
+        pick: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(&[crate::preview_source::DiscoveredSource], bool) -> Option<String>,
+    {
+        Self::connect_with_lib_options(
+            Arc::new(NdiLib::load()?),
+            timeout_secs,
+            label,
+            RecvOptions::default(),
+            keep,
             pick,
         )
     }
@@ -1373,7 +1416,14 @@ impl NdiReceiver {
     where
         F: FnMut(&[crate::preview_source::DiscoveredSource], bool) -> Option<String>,
     {
-        Self::connect_with_lib_options(lib, timeout_secs, label, RecvOptions::default(), pick)
+        Self::connect_with_lib_options(
+            lib,
+            timeout_secs,
+            label,
+            RecvOptions::default(),
+            || true,
+            pick,
+        )
     }
 
     fn connect_with_lib_options<F>(
@@ -1381,6 +1431,7 @@ impl NdiReceiver {
         timeout_secs: u32,
         label: &str,
         options: RecvOptions,
+        keep: impl Fn() -> bool,
         mut pick: F,
     ) -> Result<Self>
     where
@@ -1408,6 +1459,10 @@ impl NdiReceiver {
         loop {
             // Wait for sources (1 second intervals)
             unsafe { (lib.find_wait_for_sources)(finder, 1000) };
+            if !keep() {
+                unsafe { (lib.find_destroy)(finder) };
+                anyhow::bail!("the search for NDI source '{}' was stopped", label);
+            }
             let window_elapsed = start.elapsed() >= timeout;
 
             // Get current sources. The returned array (and its name pointers) is owned by the
@@ -1624,6 +1679,17 @@ impl NdiReceiver {
                 "NDI audio frame dropped: not readable planar float"
             );
         }
+    }
+
+    /// The sound frames the SDK has thrown away since this receiver connected "because they could
+    /// not be de-queued fast enough" (docs.ndi.video, recv): this side took them too late. A
+    /// frame lost on the network is not in it.
+    pub fn dropped_audio_frames(&self) -> i64 {
+        let mut dropped = NDIlib_recv_performance_t::default();
+        unsafe {
+            (self.recv.lib.recv_get_performance)(self.recv.ptr, ptr::null_mut(), &mut dropped)
+        };
+        dropped.audio_frames
     }
 
     /// The pixel format and stream this receiver was created with.

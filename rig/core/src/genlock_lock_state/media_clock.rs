@@ -1,7 +1,7 @@
 //! Issue 1372 part D — the MEDIA-clock (audio clock) term: the windowed wall-vs-media drift
 //! ([`media_clock_window`], [`media_clock_window_ready`]) and its verdict ([`media_clock_verdict`]).
 //! Mirrored in `GenlockLockState.hpp` (the `genlock_media_*` block), parity-gated by
-//! `tests/genlock_lock_state_parity.rs`. Split out of `genlock_lock_state.rs` (issue 1302); every
+//! `tests/it/genlock_lock_state_parity.rs`. Split out of `genlock_lock_state.rs` (issue 1302); every
 //! item is re-exported at `crate::genlock_lock_state`.
 
 // Issue 1372 part D — the MEDIA-clock (audio clock) term. `os_gettime_ns()` paces OBS's audio mixer,
@@ -131,7 +131,7 @@ pub fn media_clock_pair_rate_ppb(change_us: i64, dt_ms: i64) -> i64 {
 /// `window_s`, gives 0 drift (`counted_ms` is still reported).
 ///
 /// Byte-for-byte mirror of `genlock_media_clock_window_drift_us` in `GenlockLockState.hpp` — the
-/// parity gate `tests/genlock_lock_state_parity.rs` keeps the two (and the python mirror) identical.
+/// parity gate `tests/it/genlock_lock_state_parity.rs` keeps the two (and the python mirror) identical.
 pub fn media_clock_window(
     samples: &[(i64, i64)],
     window_s: i64,

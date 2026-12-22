@@ -42,7 +42,7 @@ rig-service = { path = "../rig/service" }
 libloading = "0.8"
 
 # Async runtime
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
 
 # CLI
 clap = { version = "4", features = ["derive"] }

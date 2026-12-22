@@ -64,7 +64,7 @@ impl QpskProbeVerdict {
 /// The ONE Rust source of the value (issue 1367). It is the `recording-verdict --qpsk-min-clusters`
 /// default, the channel pick's floor on the `--av-sync` path, and the live dock's
 /// `CB_MARKER_MIN_CLUSTERS`. The `[4b3/8]` shell default `marker_decodability_default_min_clusters`
-/// is pinned to it by `tests/qpsk_channel_pick_parity_1367.rs`.
+/// is pinned to it by `tests/it/qpsk_channel_pick_parity_1367.rs`.
 pub const DEFAULT_MIN_CLUSTERS: u64 = 4;
 
 /// The level bars + cluster floor the verdict keys on. `silent_db` / `loud_db` are READ from

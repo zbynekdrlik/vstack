@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::counters::Counters;
+use crate::counters::{Counters, Lost};
 use crate::draw::{drawable, ColumnMaps, OutFormat, Picture, FOURCC_UYVY};
 use crate::pipeline::{DelayItem, VideoFrame, MAX_HELD_BYTES, MAX_HELD_FRAMES};
 
@@ -66,7 +66,7 @@ impl<F> Mailbox<F> {
         let old = (over > 0).then(|| slot.frames.pop_front()).flatten();
         drop(slot);
         self.ready.notify_one();
-        Counters::add(&counters.video_dropped, over as u64);
+        counters.lose(Lost::Arrival, over as u64);
         // the replaced frames (SDK buffers) go back here, outside the lock
         drop((older, old));
     }
@@ -431,12 +431,12 @@ impl Drawer {
                         );
                         self.warned_grow = true;
                     }
-                    Counters::add(&counters.video_dropped, 1);
+                    counters.lose(Lost::Buffer, 1);
                     return None;
                 }
             },
             Acquire::Full => {
-                Counters::add(&counters.video_dropped, 1);
+                counters.lose(Lost::Buffer, 1);
                 return None;
             }
         };

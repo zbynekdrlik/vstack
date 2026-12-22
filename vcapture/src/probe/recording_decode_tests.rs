@@ -352,7 +352,7 @@ fn fast_then_robust_falls_back_to_robust_on_a_real_burn_unreadable_frame() {
     // and RECOVER the exact burn. This is the genuine gap that the synthetic perfect-QR
     // model can no longer reproduce after #363 strengthened the full-frame pass — so it is
     // locked here against the real pixels (the verdict's actual input). Cross-checked by
-    // tests/burn_fixture_decode.rs.
+    // tests/it/burn_fixture_decode.rs.
     const RID: u32 = 911_001; // BURN_RUN_ID_CAM1
     const FID: u32 = 1727;
     let luma = optical_fixture_luma("burn-unreadable/cam1-frame-1148.png");

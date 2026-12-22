@@ -1,6 +1,6 @@
 # issue 1367: the ONE measurement-audio channel rule (design 5856569255) -- ONE table, read by BOTH
 # the Rust qpsk_channel_select::pick_marker_channel and the dock's C++ cb_pick_marker_channel
-# (tests/qpsk_channel_pick_parity_1367.rs -> vendor/av-sync-dock/test/channel-pick-parity.cpp).
+# (tests/it/qpsk_channel_pick_parity_1367.rs -> vendor/av-sync-dock/test/channel-pick-parity.cpp).
 # Rule: the LOWEST channel whose cluster clears min_clusters; when none clears it, the largest
 # cluster, ties to the lowest; no channels -> none.
 # Columns: <clusters: a,b,... or <empty>><TAB><min_clusters><TAB><expected position or none>.

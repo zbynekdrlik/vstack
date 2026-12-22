@@ -13,7 +13,7 @@
 //! `vstack:rig/core/src/genlock_backlog.rs` / `src/colour_scale.rs` pattern. The C port lives verbatim in
 //! `vendor/obs-studio/frontend/widgets/GenlockLockState.hpp` (`genlock_decide_lock_state`)
 //! and MUST stay numerically identical; the committed C-vs-Rust parity gate
-//! `tests/genlock_lock_state_parity.rs` lifts the C function, compiles it with `cc`, and
+//! `tests/it/genlock_lock_state_parity.rs` lifts the C function, compiles it with `cc`, and
 //! requires byte-identical `(state, reason)` on a vector spread. A divergence on either
 //! side fails there in seconds instead of surviving to a live rig.
 //!

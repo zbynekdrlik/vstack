@@ -68,7 +68,7 @@
 //! `.claude/rules/vendored-libobs-change-safety.md` §"pure-std crate-root module"), and its C
 //! mirror (the contiguous `genlock_audio_*` / `genlock_video_delay_*` `static inline` block in
 //! `obs-source.c`) is held byte-identical by the committed parity gate
-//! `tests/genlock_audio_pairing_parity.rs` (the #1003 lift-and-compile recipe). The two-clock
+//! `tests/it/genlock_audio_pairing_parity.rs` (the #1003 lift-and-compile recipe). The two-clock
 //! bench proving |A/V| ≤ 5 ms is camera-box's test-only `genlock_audio_pairing_bench.rs`.
 
 /// Nanoseconds per millisecond (the audit line + OBS timestamps are in ns; the operator knob is

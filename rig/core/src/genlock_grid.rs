@@ -19,7 +19,7 @@
 //!
 //! This module is the Tier-0 authority for the ONE grid. The C port is
 //! `vendor/obs-studio/libobs/obs-genlock-grid.h` (included by both obs-source.c and
-//! obs-video.c); `tests/genlock_grid_parity_1355.rs` compiles that header and requires
+//! obs-video.c); `tests/it/genlock_grid_parity_1355.rs` compiles that header and requires
 //! byte-identical results from the functions here over vectors spanning a whole day.
 //!
 //! ## Units

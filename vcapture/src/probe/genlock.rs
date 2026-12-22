@@ -5,7 +5,7 @@
 //! (`vendor/obs-studio/libobs/obs-source.c`, the `genlock_fifo` branch of
 //! `ready_async_frame()` + `genlock_parse_preload()` + `genlock_decide()`). Keeping
 //! the contract here lets CI prove the parse/clamp + consume rules without an OBS
-//! build, and the `tests/genlock_preload.rs` vendored-source guard keeps the C side
+//! build, and the `tests/it/genlock_preload.rs` vendored-source guard keeps the C side
 //! in lock-step.
 //!
 //! ## The preload is a video-delay; the consume gate must not drop distinct frames
@@ -58,7 +58,7 @@ pub const GENLOCK_DROP_CAP_RESERVE: u32 = 4;
 /// libobs' fixed async FIFO drop-cap for NON-genlock sources (`MAX_ASYNC_FRAMES`).
 /// Mirrored here so the per-source drop-cap logic ([`genlock_drop_cap`]) can be
 /// unit-tested without an OBS build; the vendored-source guard
-/// (`tests/genlock_preload.rs`) keeps this in lock-step with the C `#define`.
+/// (`tests/it/genlock_preload.rs`) keeps this in lock-step with the C `#define`.
 pub const MAX_ASYNC_FRAMES: u32 = 30;
 
 /// (#184) Default sub-frame jitter reserve in milliseconds: `0` = DISABLED, so the
@@ -710,7 +710,7 @@ pub fn genlock_present_ts(tick_wall_ns: u64, delay_frames: u32, interval_ns: u64
 /// so multi-source in-sync (the #136 invariant) is preserved by construction.
 ///
 /// Mirror of the C `genlock_present_ts_reserve()` (guarded in
-/// `tests/genlock_preload.rs`).
+/// `tests/it/genlock_preload.rs`).
 pub fn genlock_present_ts_reserve(tick_wall_ns: u64, reserve_ms: u32) -> u64 {
     tick_wall_ns.saturating_sub((reserve_ms as u64) * 1_000_000)
 }
@@ -796,7 +796,7 @@ pub struct GenlockReleaseGuarded {
 /// FUTURE-stamped, so this guard never touches it.
 ///
 /// Mirror of the C `ready_async_frame` ts-align release block (#147) — guarded in
-/// `tests/genlock_preload.rs`.
+/// `tests/it/genlock_preload.rs`.
 pub fn genlock_release_guarded(
     wall_now_ns: u64,
     interval_ns: u64,
@@ -892,7 +892,7 @@ pub struct GenlockBackwardStepLatch {
 /// distinct event (after a normal/benign tick resets it) counts again.
 ///
 /// Mirror of the C `ready_async_frame` ts-align re-anchor counter latch (#147 / #269 [2]) —
-/// guarded in `tests/genlock_preload.rs`.
+/// guarded in `tests/it/genlock_preload.rs`.
 pub fn genlock_backward_step_latch(
     prev_in_step: bool,
     backward_step_this_tick: bool,
@@ -944,7 +944,7 @@ pub fn is_wallclock_ts(ts_ns: u64) -> bool {
 /// This is the camera-box-side REFERENCE for that "peak = max so far" rule — the same mirror
 /// pattern as [`genlock_decide`] / [`steady_state_depth`]: the C does the update INLINE at both
 /// sites (`if (depth > genlock_peak_depth) genlock_peak_depth = depth;` — the render path can't
-/// call into Rust), and the `tests/genlock_preload.rs` vendored-source guard asserts that inline
+/// call into Rust), and the `tests/it/genlock_preload.rs` vendored-source guard asserts that inline
 /// update exists on BOTH the producer and consumer paths so an upstream subtree merge can't drop
 /// it. This pure fn pins the rule itself (a monotone non-decreasing max) under unit test, so the
 /// reference the C is checked against is itself provably correct.
@@ -2111,7 +2111,7 @@ impl ReleaseCadence {
     /// [`crate::genlock_backlog::relock_select_nearest`] does the nearest-neighbour scan (ties
     /// toward the OLDER frame). The C `genlock_relock_select_nearest` (obs-source.c) mirrors the
     /// same authority in lock-step, and the two are held byte-identical by the executable parity
-    /// gate `tests/genlock_relock_selection_parity.rs` — so this harness joins NO new selection
+    /// gate `tests/it/genlock_relock_selection_parity.rs` — so this harness joins NO new selection
     /// surface, it just calls the one already covered.
     fn relock_select(
         &self,

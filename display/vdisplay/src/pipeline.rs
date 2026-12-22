@@ -8,11 +8,12 @@ use crate::audio::{self, Queue};
 use crate::config::{
     AudioSettings, AudioSource, AudioSync, ScreenConfig, VideoBandwidth, VideoSettings,
 };
-use crate::counters::Counters;
+use crate::counters::{Counters, Lost};
 use crate::kms::{KmsOutput, Picture};
 use crate::limiter::Processor;
 use crate::present::{pool_max, Canvas, Drawer, Drawn, Mailbox, Pool, Screen, WALL_ROOM};
 use crate::rate_match::RateMatch;
+use crate::sound_pause::{Arrivals, Cause, PauseLog};
 use crate::wall::Seat;
 use av_ndi::ndi::{
     Held, HeldVideo, NdiReceiver, ReceivedAudio, ReceivedFrame, RecvBandwidth, RecvColor,
@@ -433,6 +434,16 @@ pub struct Shared<F = Drawn> {
     left_out: Mutex<Option<Instant>>,
 }
 
+/// What the screen does now with the pictures that wait ([`Shared::next`]).
+enum Next<F> {
+    /// Show this one: it, its arrival, its due time.
+    Take(F, Instant, Instant),
+    /// The oldest is due then.
+    At(Instant),
+    /// None waits.
+    Empty,
+}
+
 /// `out_kind`'s value for an output that never opened and failed: [`OutputKind::Rgb`] to
 /// [`Shared::output`] (BGRX, no screen takes anything), out of a shared receiver's choice.
 const NEVER_OPENED: u8 = 3;
@@ -503,31 +514,31 @@ impl<F: DelayItem> Shared<F> {
     }
 
     /// Drop every held frame a newer due one replaces at `now`, and the oldest past
-    /// [`MAX_HELD_FRAMES`] or [`MAX_HELD_BYTES`] (the newest always stays). Returns how many went.
-    fn prune(held: &mut VecDeque<(F, Instant)>, hold: Duration, now: Instant) -> u64 {
+    /// [`MAX_HELD_FRAMES`] or [`MAX_HELD_BYTES`] (the newest always stays). They are counted ([`Lost`]).
+    fn prune(held: &mut VecDeque<(F, Instant)>, hold: Duration, now: Instant, counters: &Counters) {
         let mut bytes: usize = held.iter().map(|(f, _)| f.bytes()).sum();
-        let mut gone = 0;
-        while held.len() > 1
-            && (held.len() > MAX_HELD_FRAMES
-                || bytes > MAX_HELD_BYTES
-                || held[1].1 + hold + held[1].0.wait() <= now)
-        {
+        while held.len() > 1 {
+            let place = if held[1].1 + hold + held[1].0.wait() <= now {
+                Lost::Overtaken
+            } else if held.len() > MAX_HELD_FRAMES || bytes > MAX_HELD_BYTES {
+                Lost::Full
+            } else {
+                break;
+            };
             if let Some((f, _)) = held.pop_front() {
                 bytes -= f.bytes();
             }
-            gone += 1;
+            counters.lose(place, 1);
         }
-        gone
     }
 
     /// Offer a new frame that arrived `at`; frames it replaces count as dropped.
     pub fn offer(&self, frame: F, at: Instant, counters: &Counters) {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         held.push_back((frame, at));
-        let gone = Self::prune(&mut held, self.hold(), at);
+        Self::prune(&mut held, self.hold(), at, counters);
         drop(held);
         self.ready.notify_one();
-        Counters::add(&counters.video_dropped, gone);
     }
 
     /// Take the newest due frame, its arrival and its due time (arrival + hold), waiting up to
@@ -551,37 +562,10 @@ impl<F: DelayItem> Shared<F> {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let now = Instant::now();
-            let hold = self.hold();
-            Counters::add(&counters.video_dropped, Self::prune(&mut held, hold, now));
-            while let Some((f, at)) = held.front() {
-                if refreshed.is_none_or(|t| *at + hold + f.wait() >= t) {
-                    break;
-                }
-                if held.len() == 1 {
-                    let mut last = self.left_out.lock().unwrap_or_else(|e| e.into_inner());
-                    if last.is_some_and(|t| now.saturating_duration_since(t).as_secs() == 0) {
-                        break;
-                    }
-                    *last = Some(now);
-                }
-                held.pop_front();
-                Counters::add(&counters.video_dropped, 1);
-            }
-            let wake = match held.front().map(|(f, at)| *at + f.wait()) {
-                Some(at) if at + hold <= now => {
-                    // the oldest left after the prune is the newest due one (just read)
-                    let (frame, at) = held.pop_front()?;
-                    let next = slew(
-                        self.hold_us.load(Ordering::Relaxed),
-                        self.hold_target_us.load(Ordering::Relaxed),
-                    );
-                    self.hold_us.store(next, Ordering::Relaxed);
-                    counters.picture_hold_us.store(next, Ordering::Relaxed);
-                    let due = at + hold + frame.wait();
-                    return Some((frame, at, due));
-                }
-                Some(at) => (at + hold).min(deadline),
-                None => deadline,
+            let wake = match self.next(&mut held, refreshed, now, counters) {
+                Next::Take(frame, at, due) => return Some((frame, at, due)),
+                Next::At(due) => due.min(deadline),
+                Next::Empty => deadline,
             };
             if now >= deadline {
                 return None;
@@ -592,6 +576,49 @@ impl<F: DelayItem> Shared<F> {
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
+    }
+
+    /// What [`Self::take_after`] does with the held frames at `now`.
+    fn next(
+        &self,
+        held: &mut VecDeque<(F, Instant)>,
+        refreshed: Option<Instant>,
+        now: Instant,
+        counters: &Counters,
+    ) -> Next<F> {
+        let hold = self.hold();
+        Self::prune(held, hold, now, counters);
+        while let Some((f, at)) = held.front() {
+            if refreshed.is_none_or(|t| *at + hold + f.wait() >= t) {
+                break;
+            }
+            if held.len() == 1 {
+                let mut last = self.left_out.lock().unwrap_or_else(|e| e.into_inner());
+                if last.is_some_and(|t| now.saturating_duration_since(t).as_secs() == 0) {
+                    break;
+                }
+                *last = Some(now);
+            }
+            held.pop_front();
+            counters.lose(Lost::Missed, 1);
+        }
+        let Some(due) = held.front().map(|(f, at)| *at + hold + f.wait()) else {
+            return Next::Empty;
+        };
+        if due > now {
+            return Next::At(due);
+        }
+        // the oldest left after the prune is the newest due one
+        let Some((frame, at)) = held.pop_front() else {
+            return Next::Empty;
+        };
+        let next = slew(
+            self.hold_us.load(Ordering::Relaxed),
+            self.hold_target_us.load(Ordering::Relaxed),
+        );
+        self.hold_us.store(next, Ordering::Relaxed);
+        counters.picture_hold_us.store(next, Ordering::Relaxed);
+        Next::Take(frame, at, due)
     }
 
     /// Ask the picture to wait `hold` (clamped to [`MAX_PICTURE_HOLD`]); it slews there frame by
@@ -1096,6 +1123,26 @@ fn deliver_audio<F>(id: u64, fed: &mut [Fed<F>], show: &Show<'_>, a: ReceivedAud
     }
 }
 
+/// Count a pause in the source's sound on each screen given to receiver `id` that plays it;
+/// whether there is one.
+fn count_pause<F>(id: u64, fed: &[Fed<F>], cause: Cause) -> bool {
+    let mut heard = false;
+    for f in fed {
+        if f.sink.owner.assigned() != id || f.current.audio.source != AudioSource::Ndi {
+            continue;
+        }
+        heard = true;
+        let c = &f.sink.counters;
+        if matches!(cause, Cause::Sender | Cause::Both) {
+            Counters::add(&c.audio_pauses_sender, 1);
+        }
+        if matches!(cause, Cause::Way | Cause::Both) {
+            Counters::add(&c.audio_pauses_way, 1);
+        }
+    }
+    heard
+}
+
 /// The source sends pictures but no sound: the screens given to receiver `id` wait for
 /// nothing; a screen given to another keeps its wait.
 fn quiet<F>(id: u64, fed: &[Fed<F>], show: &Show<'_>) {
@@ -1164,6 +1211,8 @@ pub fn run_feed(
     running: Arc<AtomicBool>,
 ) {
     let mut warned: Option<String> = None;
+    // across reconnects: a source that flaps must not log more than one line per period
+    let mut pauses = PauseLog::default();
     let source = video.ndi_source.clone();
     while running.load(Ordering::Relaxed) {
         let (_, first) = sinks.get();
@@ -1210,6 +1259,8 @@ pub fn run_feed(
             .collect();
         let mut last_frame = Instant::now();
         let mut last_audio = Instant::now();
+        // of this connection: the time without one is no pause in its sound
+        let mut arrivals = Arrivals::default();
         while running.load(Ordering::Relaxed) {
             if sinks.generation() != generation {
                 let (g, now_list) = sinks.get();
@@ -1261,6 +1312,9 @@ pub fn run_feed(
                 tracing::warn!("input: {name} silent for {SOURCE_SILENT:?}, reconnecting");
                 break;
             }
+            if let Some(line) = pauses.to_log(Instant::now()) {
+                tracing::warn!("{line}");
+            }
             // held: the picture is drawn from the SDK's buffer, no copy (vstack#51)
             let got = match rx.capture_held(40) {
                 Ok(g) => g,
@@ -1285,6 +1339,11 @@ pub fn run_feed(
                 Some(Held::Audio(a)) => {
                     last_frame = Instant::now();
                     last_audio = last_frame;
+                    if let Some(p) = arrivals.note(&a, last_frame, rx.dropped_audio_frames()) {
+                        if count_pause(id, &fed, p.cause()) {
+                            pauses.note(p);
+                        }
+                    }
                     deliver_audio(id, &mut fed, &show, a, last_frame);
                 }
                 None => {}
@@ -1450,7 +1509,7 @@ pub fn flip_frames(
                 on_screen = Some(drawn);
             }
             Err(e) => {
-                Counters::add(&counters.video_dropped, 1);
+                counters.lose(Lost::Flip, 1);
                 tracing::warn!("video: {}: {e:#}; reopening in {RETRY:?}", out.label());
                 return (true, on_screen);
             }
@@ -1480,9 +1539,13 @@ pub fn draw_frames<F: VideoFrame>(
             // it played with sound before: a wall's picture waits for nothing else
             shared.reset_hold(counters);
         }
-        let due = shared
-            .wall()
-            .map(|(seat, reserve)| seat.wall.due(&seat.key, timecode, at, reserve));
+        let due = match shared.wall() {
+            Some((seat, reserve)) => match seat.due(timecode, at, reserve, counters) {
+                Some(due) => Some(due),
+                None => continue,
+            },
+            None => None,
+        };
         // what is left of its wait now: a frame that is late already is drawn at once
         let left = due.map_or_else(
             || shared.hold(),
@@ -1502,3 +1565,7 @@ pub fn draw_frames<F: VideoFrame>(
 #[cfg(test)]
 #[path = "pipeline_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "wall_sim_tests.rs"]
+mod wall_sim_tests;

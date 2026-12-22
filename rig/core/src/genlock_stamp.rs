@@ -105,7 +105,7 @@ pub const OBS_FRAME_STAMP_MAX_AGE_NS: u64 = 1_000_000_000;
 /// the floor of `wall_now` so a stamp is never future-dated (#1009). A frame timestamp that is
 /// 0, in the future or older than [`OBS_FRAME_STAMP_MAX_AGE_NS`] is stamped at the call, the
 /// pre-1367 rule. `fps <= 0` stamps `wall_now`. Mirrored by `genlock_frame_stamp_100ns` in
-/// camera-box `vendor/distroav/src/ndi-output.cpp` (parity gate camera-box `tests/obs_frame_stamp_parity_1367.rs`).
+/// camera-box `vendor/distroav/src/ndi-output.cpp` (parity gate vcapture `tests/it/obs_frame_stamp_parity_1367.rs`).
 pub fn obs_frame_stamp_100ns(
     wall_now_100ns: i64,
     mono_now_ns: u64,

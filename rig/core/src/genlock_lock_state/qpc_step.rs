@@ -1,8 +1,8 @@
 //! #1299 Part 4 + #1357 scope C + issue 1372 — the wall-clock STEP verdict against the monotonic
 //! (QPC) timebase ([`qpc_drift_beyond_bound`], with the report-only rate [`qpc_window_rate_ppm`])
 //! and the booking of a coordinated dantesync fleet date step ([`qpc_wall_step_rebase_ms`]).
-//! Mirrored in `GenlockLockState.hpp`, parity-gated by `tests/genlock_lock_state_parity.rs` and
-//! `tests/genlock_qpc_wall_step_parity_1372.rs`. Split out of `genlock_lock_state.rs` (issue 1302);
+//! Mirrored in `GenlockLockState.hpp`, parity-gated by `tests/it/genlock_lock_state_parity.rs` and
+//! `tests/it/genlock_qpc_wall_step_parity_1372.rs`. Split out of `genlock_lock_state.rs` (issue 1302);
 //! every item is re-exported at `crate::genlock_lock_state`.
 
 // #1299 Part 4 + #1357 scope C — the wall-vs-monotonic `qpc_drift` term. The CUMULATIVE offset must
@@ -55,7 +55,7 @@ pub fn qpc_window_rate_ppm(drift_delta_ms: i64, elapsed_ms: i64) -> f64 {
 /// QPC crystal), and it is no genlock hazard. One semantics on every box.
 ///
 /// Byte-for-byte mirror of `genlock_qpc_drift_beyond_bound` in `GenlockLockState.hpp` — the committed
-/// parity gate `tests/genlock_lock_state_parity.rs` keeps the two numerically identical over a spread
+/// parity gate `tests/it/genlock_lock_state_parity.rs` keeps the two numerically identical over a spread
 /// of int vectors (verdict + measured rate).
 pub fn qpc_drift_beyond_bound(
     rate_ready: bool,
@@ -102,7 +102,7 @@ pub const GENLOCK_QPC_WALL_STEPS_PER_WINDOW: i64 = 1;
 /// [`qpc_drift_beyond_bound`]; a jump within the bound never degrades, so it is not booked either.
 ///
 /// Byte-for-byte mirror of `genlock_qpc_wall_step_rebase_ms` in `GenlockLockState.hpp` — the parity
-/// gate `tests/genlock_qpc_wall_step_parity_1372.rs` lifts that function.
+/// gate `tests/it/genlock_qpc_wall_step_parity_1372.rs` lifts that function.
 pub fn qpc_wall_step_rebase_ms(
     jump_ms: i64,
     step_bound_ms: i64,

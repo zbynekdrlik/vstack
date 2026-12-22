@@ -27,7 +27,7 @@
 //!   (`probe::colour_sample::node_burn_exclusions`, the slots padded by 6 px) and the issue-1367
 //!   echo gate (`probe::burn_echo`, via [`node_burn_in_own_slot`]: a node burn counts only when
 //!   read inside its own recovery crop).
-//! - Pins, in camera-box: `tests/burn_regions_cpp_parity_1370.rs` compiles the shipped
+//! - Pins, in vcapture: `tests/it/burn_regions_cpp_parity_1370.rs` compiles the shipped
 //!   `burn-geom.hpp` and checks every corner on production, 720p, 4K and narrow canvases (default
 //!   features). The probe-gated tests in `src/probe/burn_region_decode.rs` check the camera slot
 //!   against the `probe::qr` writer and the run_id map against

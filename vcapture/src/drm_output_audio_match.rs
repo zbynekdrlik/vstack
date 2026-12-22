@@ -4,7 +4,7 @@
 //! no PipeWire, no monitoring device and no per-box setting; no match = no audio and one named log
 //! line).
 //!
-//! Every function mirrors its C twin line for line; `tests/drm_output_audio_1424.rs` compiles the C
+//! Every function mirrors its C twin line for line; `tests/it/drm_output_audio_1424.rs` compiles the C
 //! header and requires both to print the same answer for every vector (the strih-pp fixtures in
 //! `tests/fixtures/drm_output_audio_1424.tsv` plus the shapes that must fail).
 //!

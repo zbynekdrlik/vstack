@@ -2,7 +2,7 @@
 //! is CONFIRMED. A `#[path]` child of the timecode module (`asrc_bench_timecode.rs`), so neither
 //! file grows past its budget. The two-clock proof (stalls, a real loss, equal-stamp bursts) is the
 //! bench `src/asrc_stamp_bench_stall.rs`; the C mirror is gated by
-//! `tests/asrc_compensator_stamp_parity_1425.rs`.
+//! `tests/it/asrc_compensator_stamp_parity_1425.rs`.
 
 use super::*;
 

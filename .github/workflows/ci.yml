@@ -89,6 +89,8 @@ jobs:
         run: cargo nextest run --locked -p av-ndi
       - name: Run tests (frame-tap)
         run: cargo nextest run --locked -p frame-tap
+      - name: Run tests (card-share)
+        run: cargo nextest run --locked -p card-share
       - name: Run tests (preview-layout)
         run: cargo nextest run --locked -p preview-layout
       - name: Run tests (vdisplay)
@@ -191,7 +193,9 @@ jobs:
         working-directory: display/vdisplay-ui/e2e
         run: |
           npm ci
-          npx playwright install --with-deps chromium
+          # Without --with-deps: the runner image has every library Chromium needs; it only fetched
+          # fonts and upgrades from Ubuntu's mirror, which took over 16 min on 22.12.2026.
+          npx playwright install chromium
       - name: Run the page tests
         working-directory: display/vdisplay-ui/e2e
         run: npx playwright test
@@ -220,8 +224,13 @@ jobs:
           key: coverage
       # Lines measured 93.39% on the first run (41440116096); the gate holds that floor and moves
       # only by a commit. cambox keeps its own floor in `Code Coverage (cambox)` (vstack#72).
+      # Ignored (vstack#131): card-share's code that only runs on a graphics card, which CI has not;
+      # its tests run by hand on dev1 (.claude/rules/card-share.md). Its layouts and the core count.
       - name: Coverage (fails under the threshold)
-        run: cargo llvm-cov nextest --locked --workspace --exclude vcapture --all-features --fail-under-lines 93
+        run: >-
+          cargo llvm-cov nextest --locked --workspace --exclude vcapture --all-features
+          --ignore-filename-regex 'av/share/src/vulkan/(device|dmabuf|image|timeline|writer|reader)\.rs'
+          --fail-under-lines 93
 
   cambox-coverage:
     name: Code Coverage (cambox)

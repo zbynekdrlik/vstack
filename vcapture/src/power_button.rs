@@ -3,7 +3,7 @@
 //! intercom's microphone, and that intercom left this crate (camera-box issue 1566; every camera
 //! runs intercom-cambox.service since 17.12.2026). Device discovery opens every
 //! `/dev/input/eventN` that supports KEY_POWER; [`run_power_button_loop`] reads them, so a test can
-//! drive the real loop through pipe fds (`tests/power_button_1539.rs`).
+//! drive the real loop through pipe fds (`tests/it/power_button_1539.rs`).
 
 use evdev::{Device, Key};
 use std::sync::atomic::{AtomicBool, Ordering};
