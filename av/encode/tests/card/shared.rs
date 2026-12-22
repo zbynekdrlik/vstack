@@ -51,6 +51,7 @@ fn another_programs_pictures_become_a_stream() {
     let (gpu, device) = encoding();
     let card = gpu.card(Entry::Ash);
     for (profile, input) in [
+        (Profile::H264ConstrainedBaseline, PixelFormat::Yuv422),
         (Profile::H264High, PixelFormat::Yuv422),
         (Profile::H265Main, PixelFormat::Yuv422),
         (Profile::H264High, PixelFormat::Yuv420),

@@ -1,0 +1,16 @@
+# pixelforge in vstack (vstack#131)
+
+- **Origin:** the crate `pixelforge` 0.16.0 by Hans Gaiser, as published on crates.io
+  (https://static.crates.io/crates/pixelforge/pixelforge-0.16.0.crate, sha256
+  `c18b0b4f9aea0273b778e5d9d02242a979a4db469689b9313b33fd1f0992b96f`, as Cargo.lock had it), made from
+  commit `77a8dc0c69168e3da61175b557c1e592a9f8e6e8` of https://github.com/hgaiser/pixelforge.
+- **Licence:** `BSD-2-Clause AND MIT` as its `Cargo.toml` says; the text is `pixelforge/LICENSE`.
+- **`pixelforge/`** is every file of the package, with `pixelforge.patch` applied and nothing else.
+  Nothing is left out: `src/lib.rs` names a file in `tests/`, and `cargo fmt --all` reads all targets.
+- **`pixelforge.patch`** adds H.264 constrained baseline (`EncodeConfig::h264_constrained_baseline`):
+  `profile_idc` 66 with constraint flags 0 and 1, no CABAC, no 8x8 transform, the level by the
+  profile's own bit rates, and an error for 4:4:4 or B pictures. 0.16.0 writes High at the lowest.
+- **It stays here** (owner, 22.12.2026): no public fork and no word to the author before 22.1.2027.
+
+`scripts/pixelforge-copy.sh check` proves the second and third point against crates.io; CI's `Lint` runs
+it. How to change the copy or raise the version: `.claude/rules/card-encode.md`.

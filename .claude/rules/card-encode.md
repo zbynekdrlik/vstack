@@ -32,6 +32,15 @@ what the code does not show.
   library's own RGB conversion included, so it is not our copy. Measured for every even width from 256
   to 320 in both codecs. After a driver update take the check out, encode those widths, and see whether
   it is still needed.
+- **pixelforge is our own copy** (`vendor/PIXELFORGE.md`: published 0.16.0 plus `vendor/pixelforge.patch`),
+  because Cargo's `[patch]` does not reach the programs that take this crate by a git tag. CI fails when
+  the copy is anything else.
+  - To change it: edit `vendor/pixelforge`, run `cargo fmt --all`, then `scripts/pixelforge-copy.sh patch`.
+  - To raise its version: set the version and the sha256 (from crates.io's index) in
+    `scripts/pixelforge-copy.sh` and `vendor/PIXELFORGE.md`, run `scripts/pixelforge-copy.sh write`, mend
+    the patch if it no longer applies, set `pfash` in `av/encode/Cargo.toml` to the ash it asks for, look up
+    the next point again, and run the card's tests, plain and under validation. When a release has
+    constrained baseline itself, go back to crates.io and delete the copy.
 - **What is relied on in pixelforge 0.16.0 beyond its documentation:** its input image is in
   `VIDEO_ENCODE_SRC` between two pictures, and the rows below the picture are cleared only once (so our
   barrier starts from that layout, never from `UNDEFINED`); `input_slot` blocks until a picture is done;

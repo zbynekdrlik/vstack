@@ -23,7 +23,7 @@ use card_share::vulkan::ash::vk::{self, Handle};
 use decode::decode;
 use film::{encoding, encoding_gpu, Canvas, Film};
 use gpu::{Gpu, LIMIT};
-use stream::key_picture;
+use stream::{baseline_tools, key_picture, Pps};
 
 /// Small enough to look at every byte of many pictures, and no side is a multiple of 16.
 const SMALL: Settings = Settings {
@@ -139,6 +139,7 @@ fn every_profile_shows_the_pictures_that_went_in() {
     use PixelFormat::{Rgba, Yuv420, Yuv422, Yuv444};
     let (gpu, device) = encoding();
     for (profile, idc, inputs) in [
+        (Profile::H264ConstrainedBaseline, 66, [Yuv420, Yuv422, Rgba]),
         (Profile::H264High, 100, [Yuv420, Yuv422, Rgba]),
         (Profile::H265Main, 1, [Yuv420, Yuv422, Rgba]),
         (Profile::H264High444, 244, [Yuv444, Yuv444, Rgba]),
@@ -170,6 +171,83 @@ fn every_profile_shows_the_pictures_that_went_in() {
             );
             assert!(y > 40.0 && cb > 40.0 && cr > 40.0, "{s:?}");
         }
+    }
+}
+
+/// A phone's decoder takes the stream by what its header says, and gets nothing the profile forbids.
+#[test]
+fn constrained_baseline_says_so_and_uses_nothing_more() {
+    let (gpu, device) = encoding();
+    for purpose in [Use::Live, Use::Record] {
+        let s = Settings {
+            profile: Profile::H264ConstrainedBaseline,
+            input: PixelFormat::Yuv422,
+            rate: 6_000_000,
+            purpose,
+            ..SMALL
+        };
+        let (mut encoder, mut packets) = new(&device, s);
+        let mut studio = Studio::new(&gpu, &s);
+        let mut written = Vec::new();
+        for n in 0..100 {
+            if n == 60 {
+                encoder.set_rate(3_000_000).expect("a lower rate");
+            }
+            studio
+                .encode(&mut encoder, [30, 90].contains(&n))
+                .expect("encode");
+            written.push(take(&mut packets));
+        }
+        let keys: Vec<_> = written.iter().filter(|p| p.key).map(|p| p.number).collect();
+        assert_eq!(keys, [1, 31, 91]);
+        for p in &written {
+            let tools = baseline_tools(&p.data);
+            let sps = key_picture(s.profile.codec(), &p.data);
+            if !p.key {
+                assert_eq!((sps, tools.pictures.len()), (None, 0));
+                assert!(!tools.slices.is_empty() && tools.slices.iter().all(|s| *s == 0));
+                continue;
+            }
+            let sps = sps.expect("a parameter set");
+            // sets 0 and 1, no other: `42c0` in WebRTC's profile-level-id
+            assert_eq!((sps.profile, sps.constraints), (66, 0xc0));
+            let nothing_more = Pps {
+                cabac: false,
+                weighted: false,
+                redundant_pictures: false,
+                transform_8x8: None,
+            };
+            assert_eq!(tools.pictures, [nothing_more]);
+            assert!(tools.slices.iter().all(|s| *s == 2), "{:?}", tools.slices);
+            println!("{purpose:?}: {sps:x?}, references {:?}", tools.references);
+            if purpose == Use::Live {
+                assert_eq!(tools.references, [1]);
+            }
+        }
+        let which: Vec<_> = (90..100).collect();
+        let worst = compare(&s, &bytes(&written[90..]), &which);
+        assert!(worst.iter().all(|w| *w > 40.0), "{purpose:?}: {worst:?}");
+    }
+}
+
+/// Baseline allows less at the same level: 50 Mbit/s at 4.1, where High has 62.5.
+#[test]
+fn the_level_fits_the_rate_of_the_profile() {
+    let (gpu, device) = encoding();
+    for (profile, level) in [
+        (Profile::H264High, 41),
+        (Profile::H264ConstrainedBaseline, 50),
+    ] {
+        let s = Settings {
+            profile,
+            rate: 60_000_000,
+            highest_rate: 60_000_000,
+            ..SMALL
+        };
+        let (mut encoder, mut packets) = new(&device, s);
+        let written = Studio::new(&gpu, &s).encode_many(&mut encoder, &mut packets, 1);
+        let sps = key_picture(profile.codec(), &written[0].data);
+        assert_eq!(sps.map(|s| s.level), Some(level), "{profile:?}");
     }
 }
 
@@ -276,7 +354,11 @@ fn after_an_error_the_images_are_free() {
 #[test]
 fn a_key_picture_comes_when_it_is_asked_for_and_not_otherwise() {
     let (gpu, device) = encoding();
-    for profile in [Profile::H264High, Profile::H265Main] {
+    for profile in [
+        Profile::H264ConstrainedBaseline,
+        Profile::H264High,
+        Profile::H265Main,
+    ] {
         let s = Settings { profile, ..SMALL };
         let (mut encoder, mut packets) = new(&device, s);
         let mut studio = Studio::new(&gpu, &s);
@@ -321,8 +403,13 @@ fn a_recording_has_a_key_picture_every_two_seconds() {
 #[test]
 fn the_rate_follows_while_the_encoder_runs_and_no_key_picture_comes() {
     let (gpu, device) = encoding();
-    for purpose in [Use::Live, Use::Record] {
+    for (profile, purpose) in [
+        (Profile::H264High, Use::Live),
+        (Profile::H264ConstrainedBaseline, Use::Live),
+        (Profile::H264High, Use::Record),
+    ] {
         let s = Settings {
+            profile,
             width: 1280,
             height: 720,
             rate: 12_000_000,
@@ -345,7 +432,7 @@ fn the_rate_follows_while_the_encoder_runs_and_no_key_picture_comes() {
                 .map(|p| p.data.len() * 8)
                 .sum::<usize>()
                 / 2;
-            println!("{purpose:?}: asked {rate}, wrote {bits} a second");
+            println!("{profile:?} {purpose:?}: asked {rate}, wrote {bits} a second");
             let most = match purpose {
                 Use::Live => rate as usize * 6 / 5,
                 // more than it aims for when the picture is hard, and this one is

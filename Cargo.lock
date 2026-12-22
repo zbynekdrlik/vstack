@@ -1789,8 +1789,6 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 [[package]]
 name = "pixelforge"
 version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c18b0b4f9aea0273b778e5d9d02242a979a4db469689b9313b33fd1f0992b96f"
 dependencies = [
  "futures-channel",
  "futures-core",

@@ -6,7 +6,7 @@ use pixelforge::{
 };
 
 use crate::settings::Way;
-use crate::{Codec, Settings, SettingsError, Use};
+use crate::{Codec, Profile, Settings, SettingsError, Use};
 
 impl Codec {
     pub(super) fn library(self) -> pixelforge::Codec {
@@ -50,6 +50,7 @@ impl Settings {
             .with_gop_size(self.key_every().unwrap_or(u32::MAX))
             .with_virtual_buffer_size_ms(bucket.size_ms)
             .with_initial_virtual_buffer_size_ms(bucket.start_ms);
+        config.h264_constrained_baseline = self.profile == Profile::H264ConstrainedBaseline;
         config = match self.purpose {
             // not UltraLowLatency: NVIDIA's 580.196.07 refuses it
             Use::Live => config

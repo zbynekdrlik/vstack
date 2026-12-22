@@ -1,4 +1,4 @@
-//! `card_encode_latency [SECONDS] [h264|h265]`: how long a picture takes from the program that drew
+//! `card_encode_latency [SECONDS] [baseline|h264|h265]`: how long a picture takes from the program that drew
 //! it to its packet. A writer in a process of its own draws 1920x1080 4:2:2 pictures, 60 a second,
 //! and stamps each right before its commit. This process encodes each one, 4:2:0 at 12 Mbit/s, and
 //! another thread takes the packets.
@@ -34,8 +34,9 @@ fn main() {
         .map_or(30, |s| s.parse().expect("a number of seconds"));
     let profile = match args.get(1).map(String::as_str) {
         None | Some("h264") => Profile::H264High,
+        Some("baseline") => Profile::H264ConstrainedBaseline,
         Some("h265") => Profile::H265Main,
-        Some(other) => panic!("{other}: h264 or h265"),
+        Some(other) => panic!("{other}: baseline, h264 or h265"),
     };
     let settings = Settings {
         profile,

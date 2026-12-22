@@ -81,3 +81,17 @@ fn bad_settings_do_not_reach_the_library() {
     let want = SettingsError::NoSize { width: 0, height };
     assert_eq!(empty.err(), Some(want));
 }
+
+#[test]
+fn only_constrained_baseline_asks_the_library_for_it() {
+    for (profile, asked) in [
+        (Profile::H264ConstrainedBaseline, true),
+        (Profile::H264High, false),
+        (Profile::H265Main, false),
+    ] {
+        let s = settings(profile, PixelFormat::Yuv422, Use::Live);
+        let c = s.config(5).expect("good settings");
+        assert_eq!(c.h264_constrained_baseline, asked, "{profile:?}");
+        assert_eq!(c.chroma_format, ChromaFormat::Yuv420);
+    }
+}
