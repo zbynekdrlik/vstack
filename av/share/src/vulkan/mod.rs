@@ -64,6 +64,6 @@ pub use device::{CardDevice, REQUIRED_EXTENSIONS};
 pub use dmabuf::{DmaBuf, DmaBufImage, DMA_BUF_EXTENSIONS};
 pub use error::CardError;
 pub use image::Plane;
-pub use layout::CardIds;
+pub use layout::{shapes, CardIds, Shape};
 pub use reader::CardPictures;
 pub use writer::{CardWriter, Drawing};

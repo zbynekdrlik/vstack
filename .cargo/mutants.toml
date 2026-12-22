@@ -22,6 +22,11 @@ exclude_globs = [
   # vulkan/error.rs and slots.rs, mutated and tested here.
   "av/share/src/vulkan/device.rs", "av/share/src/vulkan/dmabuf.rs", "av/share/src/vulkan/image.rs", "av/share/src/vulkan/timeline.rs",
   "av/share/src/vulkan/writer.rs", "av/share/src/vulkan/reader.rs", "av/share/tests/card/**", "av/share/examples/**",
+  # Device-bound, not equivalent (vstack#131): card-encode's encoder and copies need a card that
+  # encodes, `av/encode/tests/card` runs them on a real one, by hand. What goes in, the rates, the
+  # library's settings and the packets' queue are mutated and tested.
+  "av/encode/src/vulkan/device.rs", "av/encode/src/vulkan/encoder.rs", "av/encode/src/vulkan/image.rs", "av/encode/src/vulkan/load.rs",
+  "av/encode/tests/card/**", "av/encode/examples/**",
 ]
 # cargo-mutants builds in copies of the tree with a cold target dir, so no CI cache step helps it.
 

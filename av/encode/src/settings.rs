@@ -1,0 +1,144 @@
+//! What an encoder is made with.
+
+use card_share::PixelFormat;
+
+use crate::{SettingsError, HIGHEST_RATE};
+
+/// The kind of stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Codec {
+    H264,
+    H265,
+}
+
+/// The codec's profile, which says also how much colour the stream has. All 8 bit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    /// H.264 High, 4:2:0.
+    H264High,
+    /// H.264 High 4:4:4 Predictive. Browsers and phones do not decode it.
+    H264High444,
+    /// H.265 Main, 4:2:0.
+    H265Main,
+    /// H.265 Main 4:4:4 (range extensions).
+    H265Main444,
+}
+
+impl Profile {
+    pub fn codec(self) -> Codec {
+        match self {
+            Profile::H264High | Profile::H264High444 => Codec::H264,
+            Profile::H265Main | Profile::H265Main444 => Codec::H265,
+        }
+    }
+
+    /// Whether the stream has colour for every pixel.
+    pub fn is_444(self) -> bool {
+        matches!(self, Profile::H264High444 | Profile::H265Main444)
+    }
+}
+
+/// What the stream is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    /// Watched while it is made (WebRTC): each packet as soon as it can be, a steady bit rate, and a
+    /// key picture only when it is asked for.
+    Live,
+    /// Kept as a file: better pictures, a bit rate that follows them up to the highest one, and a
+    /// key picture every 2 seconds to jump to.
+    Record,
+}
+
+/// Pictures a second as a fraction: 60/1, or 60000/1001.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameRate {
+    pub pictures: u32,
+    pub seconds: u32,
+}
+
+/// Fixed for the life of an encoder; only the rate changes while it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    pub profile: Profile,
+    /// The pictures that go in.
+    pub input: PixelFormat,
+    pub width: u32,
+    pub height: u32,
+    pub frame_rate: FrameRate,
+    /// Bits a second at the start. [`Use::Live`] keeps it. [`Use::Record`] aims for it over seconds:
+    /// a hard picture takes more, measured up to three times it, but not more than `highest_rate`.
+    pub rate: u32,
+    /// The highest rate this encoder can be set to later, at most [`HIGHEST_RATE`]. For
+    /// [`Use::Record`] also what its rate follows a hard picture up to.
+    pub highest_rate: u32,
+    pub purpose: Use,
+}
+
+/// What happens to a picture before it is encoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Way {
+    /// Nothing: its planes are the stream's.
+    AsItIs,
+    /// Each two rows of the colour become one.
+    HalveColour,
+    /// RGB to Y and CbCr.
+    Convert,
+}
+
+/// How long a [`Use::Record`] goes from one key picture to the next.
+const RECORD_KEY_SECONDS: u64 = 2;
+
+impl Settings {
+    /// Whether they can work together. What only a card knows, such as its largest picture, is
+    /// found when the encoder is made.
+    pub fn check(&self) -> Result<(), SettingsError> {
+        self.way()?;
+        let Settings { width, height, .. } = *self;
+        if width == 0 || height == 0 {
+            return Err(SettingsError::NoSize { width, height });
+        }
+        if !self.profile.is_444() && (width % 2 != 0 || height % 2 != 0) {
+            return Err(SettingsError::OddSize { width, height });
+        }
+        // measured: the driver takes the colour's rows for longer than they lie in memory there
+        if self.profile.is_444() && (1..=32).contains(&(width % 64)) {
+            return Err(SettingsError::Sheared444 { width });
+        }
+        if self.frame_rate.pictures == 0 || self.frame_rate.seconds == 0 {
+            return Err(SettingsError::NoFrameRate);
+        }
+        if self.highest_rate > HIGHEST_RATE {
+            let highest = self.highest_rate;
+            return Err(SettingsError::AboveCard { highest });
+        }
+        self.check_rate(self.rate)
+    }
+
+    pub(crate) fn way(&self) -> Result<Way, SettingsError> {
+        let Settings { input, profile, .. } = *self;
+        match (input, profile.is_444()) {
+            (PixelFormat::Yuv420, false) | (PixelFormat::Yuv444, true) => Ok(Way::AsItIs),
+            (PixelFormat::Yuv422, false) => Ok(Way::HalveColour),
+            (PixelFormat::Rgba, _) => Ok(Way::Convert),
+            (PixelFormat::Yuv420 | PixelFormat::Yuv422, true) | (PixelFormat::Yuv444, false) => {
+                Err(SettingsError::Refused { input, profile })
+            }
+        }
+    }
+
+    /// After how many pictures a key picture comes by itself; `None` = never.
+    pub(crate) fn key_every(&self) -> Option<u32> {
+        let FrameRate { pictures, seconds } = self.frame_rate;
+        match self.purpose {
+            Use::Live => None,
+            Use::Record => {
+                let every = (u64::from(pictures) * RECORD_KEY_SECONDS).div_ceil(seconds.into());
+                Some(u32::try_from(every).unwrap_or(u32::MAX))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "settings_tests.rs"]
+mod tests;

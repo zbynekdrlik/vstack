@@ -1,0 +1,76 @@
+//! Our settings in the library's words. Nothing here calls Vulkan.
+
+use pixelforge::{
+    ChromaFormat, ColorSpec, ConversionPreference, EncodeConfig, EncodeUsageHint,
+    EncoderTuningMode, RateControl, RgbFormat, RgbSource, Source,
+};
+
+use crate::settings::Way;
+use crate::{Codec, Settings, SettingsError, Use};
+
+impl Codec {
+    pub(super) fn library(self) -> pixelforge::Codec {
+        match self {
+            Codec::H264 => pixelforge::Codec::H264,
+            Codec::H265 => pixelforge::Codec::H265,
+        }
+    }
+}
+
+impl Settings {
+    pub(super) fn chroma(&self) -> ChromaFormat {
+        if self.profile.is_444() {
+            ChromaFormat::Yuv444
+        } else {
+            ChromaFormat::Yuv420
+        }
+    }
+
+    /// For `rate` bits a second. The library never goes above the highest rate of the first one it
+    /// is given.
+    pub(super) fn rate_control(&self, rate: u32) -> RateControl {
+        match self.purpose {
+            Use::Live => RateControl::Cbr { bitrate: rate },
+            Use::Record => RateControl::Vbr {
+                target: rate,
+                max: self.highest_rate,
+            },
+        }
+    }
+
+    /// An encoder at the highest rate. `levels` is how many levels of quality the card has.
+    pub(super) fn config(&self, levels: u32) -> Result<EncodeConfig, SettingsError> {
+        self.check()?;
+        let bucket = self.purpose.bucket();
+        let codec = self.profile.codec().library();
+        let mut config = EncodeConfig::new(codec, self.width, self.height)
+            .with_chroma_format(self.chroma())
+            .with_rate_control(self.rate_control(self.highest_rate))
+            .with_frame_rate(self.frame_rate.pictures, self.frame_rate.seconds)
+            .with_gop_size(self.key_every().unwrap_or(u32::MAX))
+            .with_virtual_buffer_size_ms(bucket.size_ms)
+            .with_initial_virtual_buffer_size_ms(bucket.start_ms);
+        config = match self.purpose {
+            // not UltraLowLatency: NVIDIA's 580.196.07 refuses it
+            Use::Live => config
+                .with_max_reference_frames(1)
+                .with_encode_usage_hint(EncodeUsageHint::Streaming)
+                .with_encoder_tuning_mode(EncoderTuningMode::LowLatency),
+            Use::Record => config
+                .with_encode_usage_hint(EncodeUsageHint::Recording)
+                .with_encoder_tuning_mode(EncoderTuningMode::HighQuality)
+                .with_quality_level(levels.saturating_sub(1)),
+        };
+        if self.way()? == Way::Convert {
+            let rgb = RgbSource::new(RgbFormat::RGBx, ColorSpec::Srgb);
+            config = config
+                .with_source(Source::Rgb(rgb))
+                .with_conversion(ConversionPreference::Shader);
+        }
+        Ok(config)
+    }
+}
+
+#[cfg(test)]
+#[path = "config_tests.rs"]
+mod tests;
