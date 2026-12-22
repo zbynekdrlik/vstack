@@ -40,8 +40,21 @@ pub struct Pause {
 }
 
 impl Pause {
+    /// Each side is judged by what a frame may be late: the sender by its stamps, the way by
+    /// what the arrivals lie further apart than those.
     pub fn cause(&self) -> Cause {
-        Cause::Unknown
+        let Some(sender) = self.sender else {
+            return Cause::Unknown;
+        };
+        let may_be_late = self.frame + JITTER;
+        let by_sender = sender > self.frame + may_be_late;
+        let by_way = self.arrivals.saturating_sub(sender) > may_be_late;
+        match (by_sender, by_way) {
+            (true, false) => Cause::Sender,
+            (false, true) => Cause::Way,
+            // neither alone makes a pause of it: the two together do
+            (true, true) | (false, false) => Cause::Both,
+        }
     }
 }
 
@@ -52,9 +65,23 @@ pub struct Arrivals {
 }
 
 impl Arrivals {
-    /// The frame `a` arrived `at`: the pause before it, if there was one.
-    pub fn note(&mut self, _a: &ReceivedAudio, _at: Instant) -> Option<Pause> {
-        None
+    /// The frame `a` arrived `at`: the pause before it, if there was one. NDI sound comes in
+    /// bursts of a frame or two, so a pause is more than two frames' length and [`JITTER`].
+    pub fn note(&mut self, a: &ReceivedAudio, at: Instant) -> Option<Pause> {
+        let us = u64::from(a.samples_per_channel) * 1_000_000 / u64::from(a.sample_rate.max(1));
+        let length = Duration::from_micros(us);
+        let stamp = stamp_ns(a.timestamp_100ns);
+        let (last_at, last_stamp, last_length) = self.last.replace((at, stamp, length))?;
+        let arrivals = at.saturating_duration_since(last_at);
+        let frame = length.max(last_length);
+        (arrivals > frame * 2 + JITTER).then(|| Pause {
+            arrivals,
+            sender: last_stamp
+                .zip(stamp)
+                .and_then(|(before, now)| u64::try_from(now - before).ok())
+                .map(Duration::from_nanos),
+            frame,
+        })
     }
 }
 
@@ -68,17 +95,42 @@ pub struct PauseLog {
 }
 
 impl PauseLog {
-    pub fn note(&mut self, _p: Pause) {}
+    pub fn note(&mut self, p: Pause) {
+        self.count += 1;
+        if self.longest.is_none_or(|l| p.arrivals > l.arrivals) {
+            self.longest = Some(p);
+        }
+    }
 
     /// The line to log at `now`, if there is something to log and a line is due.
-    pub fn to_log(&mut self, _now: Instant) -> Option<String> {
-        None
+    pub fn to_log(&mut self, now: Instant) -> Option<String> {
+        if !underrun_log_due(self.logged, now) {
+            return None;
+        }
+        let longest = self.longest.take()?;
+        self.logged = Some(now);
+        Some(pause_line(std::mem::take(&mut self.count), &longest))
     }
 }
 
 /// The log line for `count` pauses, `p` the longest of them.
-pub fn pause_line(_count: u64, _p: &Pause) -> String {
-    String::new()
+pub fn pause_line(count: u64, p: &Pause) -> String {
+    let sender = p
+        .sender
+        .map_or("unknown".to_string(), |s| format!("{} ms", s.as_millis()));
+    let follows = match p.cause() {
+        Cause::Sender => "the sender paused",
+        Cause::Way => "the sender did not pause, the sound came late on the way or in vdisplay",
+        Cause::Both => "a part is the sender's, the rest came on the way or in vdisplay",
+        Cause::Unknown => {
+            "whether the sender paused is unknown, a stamp is missing or they go backwards"
+        }
+    };
+    format!(
+        "audio: {count} pause(s) in the sound since the last such line, the longest: {} ms between two arrivals, {sender} between the sender's stamps (a frame is {} ms): {follows}",
+        p.arrivals.as_millis(),
+        p.frame.as_millis()
+    )
 }
 
 #[cfg(test)]
