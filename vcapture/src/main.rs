@@ -423,6 +423,9 @@ async fn main() -> Result<()> {
             let result = side.power.follow(
                 |running| side.run(running),
                 |first| {
+                    if first {
+                        side.first_open.forget();
+                    }
                     if let Some(screen) = &mut screen {
                         screen.keep(first);
                     }
@@ -1857,7 +1860,7 @@ fn run_capture_loop(
                     // return-based heartbeat cannot see. Shared #945 watchdog epoch so the poll can
                     // subtract it.
                     if frame_dispatched {
-                        first_open.good();
+                        first_open.forget();
                         emit_liveness_capture
                             .note_emit(wedge_watchdog_epoch.elapsed().as_nanos() as u64);
                     }

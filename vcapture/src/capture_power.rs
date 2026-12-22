@@ -34,7 +34,7 @@ struct Inner {
     run: Option<Arc<AtomicBool>>,
     /// Since when that run was told to stop.
     stopping: Option<Instant>,
-    /// That run ends to begin anew ([`PowerSwitch::reopen`]).
+    /// A run ends to begin anew ([`PowerSwitch::reopen`]); up to the next one's start.
     again: bool,
     closed: bool,
 }
@@ -46,6 +46,12 @@ impl Inner {
             (PowerState::Off, None) => true,
             _ => false,
         }
+    }
+
+    /// Whether a change can come now. Also while a run ends only to begin anew: an off then just
+    /// takes the new beginning away.
+    fn takes_change(&self) -> bool {
+        self.settled() || self.again
     }
 
     /// Tell the run in progress to stop; the first time counts.
@@ -104,6 +110,11 @@ impl PowerSwitch {
         self.lock().settled()
     }
 
+    /// Whether [`Self::set`] would take a change now.
+    pub fn takes_change(&self) -> bool {
+        self.lock().takes_change()
+    }
+
     pub fn closed(&self) -> bool {
         self.lock().closed
     }
@@ -111,11 +122,12 @@ impl PowerSwitch {
     /// Switch to `to`; the state before. Never waits for the capture side.
     pub fn set(&self, to: PowerState) -> Result<PowerState, Busy> {
         let mut i = self.lock();
-        if !i.settled() {
+        if !i.takes_change() {
             return Err(Busy);
         }
         let before = std::mem::replace(&mut i.state, to);
         if to == PowerState::Off {
+            i.again = false;
             i.stop();
         }
         self.changed.notify_all();
@@ -180,6 +192,7 @@ impl PowerSwitch {
             if i.state == PowerState::On {
                 let run = Arc::new(AtomicBool::new(true));
                 i.run = Some(run.clone());
+                i.again = false;
                 return Some(run);
             }
             drop(i);
@@ -207,9 +220,8 @@ impl PowerSwitch {
             let mut i = self.lock();
             i.run = None;
             i.stopping = None;
-            let again = std::mem::take(&mut i.again);
             self.changed.notify_all();
-            if i.state == PowerState::On && !i.closed && !again {
+            if i.state == PowerState::On && !i.closed && !i.again {
                 return Ok(Ended::ByItself);
             }
         }
@@ -348,7 +360,7 @@ impl PowerApi {
         let Ok(_one_at_a_time) = self.change.try_lock() else {
             return busy();
         };
-        if !self.switch.settled() {
+        if !self.switch.takes_change() {
             return busy();
         }
         let saved = crate::config_api::save(&self.file, &state_json(to))

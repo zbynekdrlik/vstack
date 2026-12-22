@@ -17,15 +17,15 @@ pub const PAUSES: [Duration; 3] = [
     Duration::from_secs(3),
 ];
 
-/// The tries since the last good picture, over all runs of the process.
+/// The tries since the last good picture or off, over all runs of the process.
 #[derive(Debug, Default)]
 pub struct FirstOpen {
     tries: AtomicU32,
 }
 
 impl FirstOpen {
-    /// A good picture went out.
-    pub fn good(&self) {
+    /// A good picture went out, or the camera was switched off: the count begins anew.
+    pub fn forget(&self) {
         self.tries.store(0, Ordering::Relaxed);
     }
 

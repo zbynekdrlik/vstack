@@ -47,7 +47,7 @@ fn each_try_waits_longer_and_after_the_third_the_watchdog_has_the_word() {
     let now = 16_000 * MS;
     assert!(bad_run().check(now, 0.0).is_some(), "the watchdog trips");
 
-    open.good();
+    open.forget();
     assert_eq!(open.pause(), Duration::ZERO);
     assert_eq!(open.again(&bad_run(), 2000 * MS), Some(1));
 }
