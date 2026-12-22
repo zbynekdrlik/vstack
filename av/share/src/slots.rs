@@ -34,7 +34,7 @@ pub struct Picture {
     pub timeline_value: u64,
     generation: u64,
     /// The connection it came over: another writer's pictures have the same numbers.
-    connection: u64,
+    pub(crate) connection: u64,
 }
 
 /// The writer's end.
@@ -98,9 +98,14 @@ impl Ring {
     }
 }
 
-/// The newest picture whose generation stands. `None` = there is none yet, or the writer went round
-/// all the slots while they were read.
-pub(crate) fn newest(header: &Header, slots: usize, connection: u64) -> Option<Picture> {
+/// The newest picture whose generation stands and whose timeline value is not above `reached`.
+/// `None` = there is none, or the writer went round all the slots while they were read.
+pub(crate) fn newest(
+    header: &Header,
+    slots: usize,
+    connection: u64,
+    reached: u64,
+) -> Option<Picture> {
     let in_use = header.slots.iter().take(slots).enumerate();
     in_use
         .filter_map(|(slot, s)| {
@@ -115,6 +120,7 @@ pub(crate) fn newest(header: &Header, slots: usize, connection: u64) -> Option<P
             };
             (generation != 0 && stands(s, generation)).then_some(picture)
         })
+        .filter(|p| p.timeline_value <= reached)
         .max_by_key(|p| p.number)
 }
 

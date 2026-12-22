@@ -61,7 +61,7 @@ pub struct ShareSpec {
 }
 
 impl ShareSpec {
-    fn check(&self) -> Result<(), ShareError> {
+    pub(crate) fn check(&self) -> Result<(), ShareError> {
         let side = |n: u32| (1..=MAX_SIDE).contains(&n);
         if !side(self.width) || !side(self.height) {
             return Err(ShareError::BadSpec("a side of the picture is out of range"));

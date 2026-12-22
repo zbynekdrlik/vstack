@@ -2,9 +2,13 @@
 name = "card-share"
 version.workspace = true
 edition.workspace = true
-description = "Pictures in graphics card memory for other programs on the same box (vstack#131): one writer, several readers, found by a fixed name. So far the part that needs no card: names, socket, header, slots"
+description = "Pictures in graphics card memory for other programs on the same box (vstack#131): one writer, several readers, found by a fixed name"
 license.workspace = true
 publish = false
+
+[features]
+# The pictures themselves, through Vulkan (loaded at run time).
+vulkan = ["dep:ash"]
 
 [lib]
 path = "src/lib.rs"
@@ -15,12 +19,34 @@ path = "src/lib.rs"
 name = "card-share-read"
 path = "src/bin/card-share-read.rs"
 
+# The writers and readers the card's tests start, kill and count.
+[[bin]]
+name = "card-share-test-program"
+path = "tests/card/program.rs"
+required-features = ["vulkan"]
+test = false
+
+# Needs a card and fails without one. CI has none and runs with --all-features, so `test = false`
+# keeps it out of every run that does not name it. How to run it: .claude/rules/card-share.md
+[[test]]
+name = "card"
+path = "tests/card/main.rs"
+required-features = ["vulkan"]
+test = false
+
+# From the writer's commit to the reader's finished copy, two processes at 1080p60.
+[[example]]
+name = "card_share_latency"
+path = "examples/card_share_latency.rs"
+required-features = ["vulkan"]
+
 # Linux only: memfd seals, eventfd, SCM_RIGHTS. On another system the crate is empty.
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1", features = ["event", "fs", "mm", "net"] }
 tracing = "0.1"
+ash = { version = "0.38", default-features = false, features = ["debug", "loaded"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { version = "1.1", features = ["event", "fs", "mm", "net", "process"] }
+rustix = { version = "1.1", features = ["event", "fs", "mm", "net", "process", "time"] }
 tempfile = "3.9"
 tracing-subscriber = "0.3"

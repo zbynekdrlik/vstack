@@ -17,6 +17,11 @@ exclude_globs = [
   "av/tap/src/bin/frame-tap-read.rs",
   # vstack#131: the same for a card share.
   "av/share/src/bin/card-share-read.rs",
+  # vstack#131, device-bound, not equivalent: the Vulkan calls on a graphics card, which CI has not.
+  # `av/share/tests/card` runs them on a real one, by hand. What they decide is in vulkan/layout.rs,
+  # vulkan/error.rs and slots.rs, mutated and tested here.
+  "av/share/src/vulkan/device.rs", "av/share/src/vulkan/image.rs", "av/share/src/vulkan/timeline.rs",
+  "av/share/src/vulkan/writer.rs", "av/share/src/vulkan/reader.rs", "av/share/tests/card/**", "av/share/examples/**",
 ]
 # cargo-mutants builds in copies of the tree with a cold target dir, so no CI cache step helps it.
 

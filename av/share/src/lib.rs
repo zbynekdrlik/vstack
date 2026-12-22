@@ -1,9 +1,10 @@
 //! Pictures in graphics card memory for other programs on the same box (vstack#131). One writer
 //! draws; several readers, running as other users, take the newest picture on the card.
 //!
-//! This is the part that needs no card: the name, the socket, the shared header and the rules of
-//! the slots. The card's memory and semaphores pass through here as descriptors and bytes this
-//! crate does not look into ([`Handout`]).
+//! Without a feature this is the part that needs no card: the name, the socket, the shared header
+//! and the rules of the slots. The card's memory and semaphores pass through it as descriptors and
+//! bytes it does not look into ([`Handout`]). The feature `vulkan` adds the module `vulkan`, which
+//! makes the pictures on the writer's card and opens them on the readers'.
 //!
 //! **Transport.** The [`ShareWriter`] listens on a unix socket under a fixed name ([`ShareName`]).
 //! A reader that connects gets one answer: a small sealed memfd (the header), the writer's
@@ -18,7 +19,7 @@
 //! before the card has finished it. So for each picture, in this order:
 //!
 //! 1. Take it with [`ShareReader::newest`].
-//! 2. See on the CPU, with a time limit, that the writer's timeline semaphore has reached
+//! 2. (`vulkan::CardPictures::newest_finished` does 1 and 2.) See on the CPU, with a time limit, that the writer's timeline semaphore has reached
 //!    [`Picture::timeline_value`]. Until then hand the card no work on this slot, also no work that
 //!    waits for that value there: a writer that dies between its submit and its signal never
 //!    reaches it, and the reader would hang with it. When the limit passes, drop the picture.
@@ -60,6 +61,8 @@ mod reader;
 mod reconnect;
 mod server;
 mod slots;
+#[cfg(feature = "vulkan")]
+pub mod vulkan;
 mod wire;
 mod writer;
 

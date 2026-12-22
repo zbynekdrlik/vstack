@@ -33,11 +33,15 @@ fn put(ring: &mut Ring, n: u64) -> usize {
 #[test]
 fn a_picture_comes_with_what_the_writer_said() {
     let (mut w, r) = ring(3);
-    assert_eq!(newest(r.header(), 3, 7), None, "nothing yet");
+    assert_eq!(newest(r.header(), 3, 7, u64::MAX), None, "nothing yet");
     let slot = w.begin();
-    assert_eq!(newest(r.header(), 3, 7), None, "it is being written");
+    assert_eq!(
+        newest(r.header(), 3, 7, u64::MAX),
+        None,
+        "it is being written"
+    );
     w.commit(slot, info(1)).expect("commit");
-    let p = newest(r.header(), 3, 7).expect("a picture");
+    let p = newest(r.header(), 3, 7, u64::MAX).expect("a picture");
     assert_eq!((p.slot, p.number), (slot, 1));
     assert_eq!((p.grid_ns, p.timeline_value), (-1000, 10));
     assert_eq!(r.header().offered.0.load(Ordering::Relaxed), 1);
@@ -49,19 +53,40 @@ fn the_writer_goes_round_all_slots_and_never_takes_the_last_one() {
         let (mut w, r) = ring(slots);
         let mut used = HashSet::new();
         for n in 1..=20 {
-            let last = newest(r.header(), slots, 0);
+            let last = newest(r.header(), slots, 0, u64::MAX);
             // a picture given up and begun again
             let slot = w.begin();
             assert_eq!(w.begin(), slot);
             assert_ne!(Some(slot), last.map(|p| p.slot), "{slots} slots");
-            let still = newest(r.header(), slots, 0);
+            let still = newest(r.header(), slots, 0, u64::MAX);
             assert_eq!(still, last, "the last one stands while the next is written");
             w.commit(slot, info(n)).expect("commit");
-            assert_eq!(newest(r.header(), slots, 0).map(|p| p.number), Some(n));
+            assert_eq!(
+                newest(r.header(), slots, 0, u64::MAX).map(|p| p.number),
+                Some(n)
+            );
             used.insert(slot);
         }
         assert_eq!(used, (0..slots).collect());
     }
+}
+
+/// What a reader takes while the card is still at work on the last one.
+#[test]
+fn the_newest_finished_picture_is_the_last_one_the_timeline_has_reached() {
+    let (mut w, r) = ring(4);
+    let finished = |reached| newest(r.header(), 4, 0, reached).map(|p| p.number);
+    put(&mut w, 1);
+    assert_eq!(finished(9), None);
+    for n in 2..=5 {
+        put(&mut w, n);
+    }
+    // picture n has the value 10 n; picture 5 took the slot of picture 1
+    let got = [10, 19, 20, 49, 50].map(finished);
+    assert_eq!(got, [None, None, Some(2), Some(4), Some(5)]);
+    w.begin();
+    assert_eq!(finished(29), None, "picture 2 is being replaced");
+    assert_eq!(finished(30), Some(3));
 }
 
 /// With three slots a picture outlives the two after it.
@@ -69,7 +94,7 @@ fn the_writer_goes_round_all_slots_and_never_takes_the_last_one() {
 fn a_picture_stands_until_its_slot_is_begun_again() {
     let (mut w, r) = ring(3);
     put(&mut w, 1);
-    let p = newest(r.header(), 3, 0).expect("a picture");
+    let p = newest(r.header(), 3, 0, u64::MAX).expect("a picture");
     put(&mut w, 2);
     put(&mut w, 3);
     assert!(still_valid(r.header(), &p, 0));
@@ -85,7 +110,7 @@ fn a_picture_stands_until_its_slot_is_begun_again() {
 fn a_picture_of_another_connection_is_never_valid() {
     let (mut w, r) = ring(3);
     put(&mut w, 1);
-    let p = newest(r.header(), 3, 1).expect("a picture");
+    let p = newest(r.header(), 3, 1, u64::MAX).expect("a picture");
     assert!(still_valid(r.header(), &p, 1));
     assert!(!still_valid(r.header(), &p, 2));
 }
@@ -105,7 +130,7 @@ fn a_wrong_commit_is_refused_and_the_slot_stays_begun() {
         ..info(1)
     };
     assert!(w.commit(slot, zero).is_err());
-    assert_eq!(newest(r.header(), 3, 0), None);
+    assert_eq!(newest(r.header(), 3, 0, u64::MAX), None);
     w.commit(slot, info(1)).expect("still begun");
     assert!(
         matches!(w.commit(slot, info(2)), Err(ShareError::NotBegun(_))),
@@ -160,7 +185,7 @@ fn a_racing_reader_never_accepts_a_torn_picture() {
         let end = Instant::now() + Duration::from_secs(10);
         while accepted < 2000 || refused < 200 {
             assert!(Instant::now() < end, "{accepted} taken, {refused} refused");
-            let Some(p) = newest(r.header(), SLOTS, 0) else {
+            let Some(p) = newest(r.header(), SLOTS, 0, u64::MAX) else {
                 continue;
             };
             assert_eq!(p.grid_ns, info(p.number).grid_ns, "another picture's time");

@@ -133,7 +133,20 @@ impl ShareReader {
     /// writer went round all its slots during the call: ask again. The card may still be at work on
     /// it, see [`Picture::timeline_value`].
     pub fn newest(&self) -> Option<Picture> {
-        slots::newest(self.map.header(), self.spec.slots, self.id)
+        self.newest_finished(u64::MAX)
+    }
+
+    /// The newest picture the card has finished, when the writer's timeline semaphore has the value
+    /// `reached` now, read on the CPU. It can be older than [`ShareReader::newest`], and needs no
+    /// wait. `None` = none of the slots holds one.
+    pub fn newest_finished(&self, reached: u64) -> Option<Picture> {
+        slots::newest(self.map.header(), self.spec.slots, self.id, reached)
+    }
+
+    /// Which of this process's connections it is.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     /// Whether `picture`'s slot has held that picture until now. Ask it AFTER this reader's own work
