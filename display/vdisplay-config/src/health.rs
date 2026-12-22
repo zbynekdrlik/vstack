@@ -374,6 +374,15 @@ mod tests {
             p[0].contains("1.0 pictures/s shown in another refresh"),
             "{p:?}"
         );
+        // a reserve too short: about one picture a second left out, which alone is no warning
+        let late = |s: &mut ScreenStatus| w(s).rates.video_dropped_ps = 0.9;
+        assert_eq!(verdict(|s, _| late(s)).0, Health::Ok);
+        let (h, p) = verdict(|s, c| {
+            late(s);
+            c.video.wall_reserve_ms = Some(15);
+        });
+        assert_eq!(h, Health::Warn);
+        assert!(p[0].contains("wall_reserve_ms"), "{p:?}");
         let (h, p) = verdict(|s, _| s.wall_problem = Some("two senders".into()));
         assert_eq!(h, Health::Warn);
         assert!(p[0].contains("two senders"), "{p:?}");
