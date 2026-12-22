@@ -1,6 +1,7 @@
 //! vstack#134: a card whose first open gives only bad buffers is opened again after a second.
 
-use camera_box::capture_power::{Ended, PowerSwitch};
+use camera_box::cambox_video_http::Request;
+use camera_box::capture_power::{read_state, Busy, Ended, PowerApi, PowerSwitch, FILE_NAME, PATH};
 use camera_box::emit_freeze::EmitLiveness;
 use camera_box::first_open::{FirstOpen, PAUSES};
 use rig_service::PowerState::{Off, On};
@@ -97,6 +98,49 @@ fn a_run_that_is_switched_off_is_not_opened_again() {
         switch.reopen();
     });
     assert_eq!(ended, (Ended::Closed, 1));
+}
+
+/// An off that comes while the device is opened again counts, and it was saved before.
+#[test]
+fn an_off_during_the_reopening_is_taken() {
+    let ended = runs(|switch, _| {
+        switch.reopen();
+        assert_eq!(switch.set(On), Ok(On));
+        assert_eq!(switch.set(Off), Ok(On));
+        assert_eq!(switch.set(On), Err(Busy), "that off is carried out first");
+    });
+    assert_eq!(ended, (Ended::Closed, 1));
+}
+
+#[test]
+fn the_api_takes_an_off_during_the_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(FILE_NAME);
+    let api = PowerApi::load(file.clone(), Arc::default());
+    let switch = api.switch().clone();
+    let mut status = 0;
+    let ended = switch.follow(
+        |_| {
+            if status != 0 {
+                switch.close(); // it was refused, and the next run began
+                return Ok::<(), std::io::Error>(());
+            }
+            switch.reopen();
+            let off = Request {
+                method: "PUT".into(),
+                path: PATH.into(),
+                if_match: None,
+                body: r#"{"state":"off"}"#.into(),
+                who: "a test".into(),
+            };
+            status = api.answer(&off, String::new).unwrap().status;
+            Ok(())
+        },
+        |_| switch.close(),
+    );
+    assert_eq!(ended.unwrap(), Ended::Closed);
+    assert_eq!(status, 202);
+    assert_eq!(read_state(&file).0, Off);
 }
 
 #[test]
