@@ -9,15 +9,21 @@
 //!   the first and the last of them would show on some a refresh earlier than on others, so it
 //!   is moved past the last one. As the sender's clock drifts through a whole period this
 //!   repeats or leaves out one picture, on every output at once.
+//! - Two pictures of one screen due in one refresh (a sender whose timecodes are uneven) are both
+//!   shown: the second takes the next refresh, one later than its own at most, while the sender
+//!   leaves some free. From one that fills them all it is left out, on every output.
 //! - Where no moment is clear of all outputs (two rates, or refreshes far apart), each output
 //!   keeps its pictures clear of its own refresh, and the status says why they are not in step.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 use vdisplay_config::ScreenConfig;
+
+use crate::counters::{Counters, Lost};
 
 /// Half of the time over which the least delayed arrival counts.
 const WINDOW_NS: i64 = 5_000_000_000;
@@ -47,6 +53,9 @@ const CLOSER_NS: i64 = 300_000;
 const NEW_PHASE_NS: i64 = 1_000_000;
 /// A stamp moves its output's phase by one part in so many of its distance from it.
 const SETTLE: i64 = 32;
+/// How long after a refresh its sender left free a screen may expect another one: 54 pictures a
+/// second leave one free every 170 ms.
+const FREE_NS: i64 = 1_000_000_000;
 /// The timecodes remembered: more than the pictures any screen holds.
 const REMEMBERED: usize = 64;
 /// An output that refreshed, or a screen that got a picture, longer ago is not there; a
@@ -83,7 +92,30 @@ struct Given {
     timecode: i64,
     at: i64,
     due: i64,
+    fate: Fate,
     by: Arc<str>,
+    /// Another screen got it too.
+    met: bool,
+}
+
+/// What became of a picture whose refresh has one already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    /// Nothing: its refresh is its own.
+    Own,
+    /// It shows in the next one.
+    Later,
+    /// It shows on no screen: the next one would be taken too.
+    LeftOut,
+}
+
+/// A screen's last picture: its timecode (ns), the refresh its due time gave it, and the last
+/// one a picture was given, both by [`Span::refresh`].
+#[derive(Clone, Copy)]
+struct Placed {
+    stamp: i64,
+    own: i64,
+    taken: i64,
 }
 
 /// What a screen receives.
@@ -93,8 +125,16 @@ struct Feed {
     at: i64,
     /// How many of its last pictures no other screen got.
     lonely: u32,
+    /// How many of all its pictures no other screen got.
+    alone: u64,
     /// Its last picture had no timecode.
     untimed: bool,
+    /// Its last picture with one, while the outputs have a common span.
+    placed: Option<Placed>,
+    /// When a picture last came that left a refresh free before it. From a sender a little
+    /// faster than the outputs whose timecodes wobble (61 a second), such gaps come and go, and
+    /// the delay moves by one refresh with them.
+    free: Option<i64>,
     /// Its own sender's step, once it has another one than the rest.
     least: Option<Least>,
 }
@@ -190,13 +230,31 @@ impl Wall {
     }
 
     /// When the picture stamped `timecode` (100 ns units) that arrived `at` on screen `key` is
-    /// due: the same for every screen, `reserve` after the least delayed arrival.
-    pub fn due(&self, key: &Arc<str>, timecode: i64, at: Instant, reserve: Duration) -> Instant {
+    /// due: the same for every screen, `reserve` after the least delayed arrival, or a refresh
+    /// later where that one is taken.
+    pub fn place(
+        &self,
+        key: &Arc<str>,
+        timecode: i64,
+        at: Instant,
+        reserve: Duration,
+    ) -> (Instant, Fate) {
         let at = self.ns(at);
-        let due = self
+        let (due, fate) = self
             .lock()
             .due(key, timecode, at, reserve.as_nanos() as i64);
-        self.base + Duration::from_nanos(due.max(0) as u64)
+        (self.base + Duration::from_nanos(due.max(0) as u64), fate)
+    }
+
+    /// How many of screen `key`'s pictures no other screen got: the screens keep step only by
+    /// the timecodes they share.
+    pub fn alone(&self, key: &str) -> u64 {
+        self.lock().feeds.get(key).map_or(0, |f| f.alone)
+    }
+
+    #[cfg(test)]
+    fn due(&self, key: &Arc<str>, timecode: i64, at: Instant, reserve: Duration) -> Instant {
+        self.place(key, timecode, at, reserve).0
     }
 
     /// Output `key` showed the picture stamped `timecode` in its refresh at `at`, which come
@@ -265,11 +323,12 @@ fn one_rate(a: i64, b: i64) -> bool {
     (a - b).abs() * 1_000_000 <= a * ONE_RATE_PPM
 }
 
-fn remember<T>(list: &mut VecDeque<T>, entry: T) {
-    if list.len() == REMEMBERED {
-        list.pop_front();
-    }
+/// Gives back the oldest entry when it had to go.
+fn remember<T>(list: &mut VecDeque<T>, entry: T) -> Option<T> {
+    let full = list.len() == REMEMBERED;
+    let old = full.then(|| list.pop_front()).flatten();
     list.push_back(entry);
+    old
 }
 
 /// The part of a period no flip may be due in: around the refreshes of one or more outputs.
@@ -284,6 +343,19 @@ struct Span {
 }
 
 impl Span {
+    /// The refresh after which a picture due at `due` waits for its own, by when it began on the
+    /// output the rest is told against. No picture is due near the last output's refresh, so a
+    /// due time given while the phases lay a little different still counts for the same one.
+    fn refresh(self, due: i64) -> i64 {
+        let after = self.from + self.last;
+        self.from + (due - after).div_euclid(self.period) * self.period
+    }
+
+    /// How many refreshes `b` is after `a`; both wobble with the card's stamps.
+    fn steps(self, a: i64, b: i64) -> i64 {
+        (b - a + self.period / 2).div_euclid(self.period)
+    }
+
     /// `due`, moved past the span when it falls into it. `moved` says whether the last one was,
     /// and then the span reaches [`HYSTERESIS_NS`] further.
     fn clear(self, due: i64, moved: &mut bool) -> i64 {
@@ -316,17 +388,62 @@ impl Output {
     }
 }
 
+impl Feed {
+    /// What becomes of the picture stamped `stamp` that is due for the refresh at `own` and
+    /// arrived `at`, by the one before it.
+    fn fate(&self, stamp: i64, span: Span, own: i64, at: i64) -> Fate {
+        let Some(last) = self.placed.filter(|l| l.stamp < stamp) else {
+            return Fate::Own;
+        };
+        match span.steps(last.taken, own) {
+            0 if self.free.is_some_and(|t| at - t < FREE_NS) => Fate::Later,
+            0 | -1 => Fate::LeftOut,
+            // the due times went back by more than one refresh: another step of the clocks
+            _ => Fate::Own,
+        }
+    }
+
+    /// The picture stamped `stamp` that arrived `at` is due at `due`.
+    fn place(&mut self, stamp: i64, span: Option<Span>, due: i64, fate: Fate, at: i64) {
+        let Some(span) = span else {
+            self.placed = None;
+            return;
+        };
+        let last = self
+            .placed
+            .filter(|l| (l.stamp - stamp).abs() < NEW_CLOCK_NS);
+        if last.is_some_and(|l| l.stamp >= stamp) {
+            // one that came out of turn
+            return;
+        }
+        let taken = span.refresh(due);
+        let own = match fate {
+            Fate::Later => taken - span.period,
+            _ => taken,
+        };
+        if last.is_some_and(|l| span.steps(l.own, own) > 1) {
+            self.free = Some(at);
+        }
+        let taken = match (fate, last) {
+            (Fate::LeftOut, Some(l)) => l.taken,
+            _ => taken,
+        };
+        self.placed = Some(Placed { stamp, own, taken });
+    }
+}
+
 impl State {
-    fn due(&mut self, key: &Arc<str>, timecode: i64, at: i64, reserve: i64) -> i64 {
+    fn due(&mut self, key: &Arc<str>, timecode: i64, at: i64, reserve: i64) -> (i64, Fate) {
         let stamp = stamp_ns(timecode);
         let mut feed = self.feeds.get(key).copied().unwrap_or_default();
         (feed.at, feed.untimed) = (at, stamp.is_none());
-        let given = self.due.iter().find(|g| g.timecode == timecode);
+        let given = self.due.iter_mut().find(|g| g.timecode == timecode);
         let first = given.is_none();
         // from another screen: the same picture
-        let given = given
-            .filter(|g| g.by != *key)
-            .map(|g| (g.at, g.due, g.by.clone()));
+        let given = given.filter(|g| g.by != *key).map(|g| {
+            g.met = true;
+            (g.at, (g.due, g.fate), g.by.clone())
+        });
         if let Some((.., by)) = &given {
             feed.lonely = 0;
             if let Some(f) = self.feeds.get_mut(by) {
@@ -336,7 +453,7 @@ impl State {
             feed.lonely = feed.lonely.saturating_add(1);
         }
         self.feeds.insert(key.clone(), feed);
-        let due = match given {
+        let (due, fate) = match given {
             Some((asked, due, _)) if at - asked < GIVEN_NS => due,
             _ => {
                 let mut due = at + reserve;
@@ -354,8 +471,15 @@ impl State {
                         due = stamp + least.lag() + reserve;
                     }
                 }
+                let mut fate = Fate::Own;
                 if let Some(span) = self.span() {
                     due = span.clear(due, &mut self.moved);
+                    if let Some(stamp) = stamp.filter(|_| first) {
+                        fate = feed.fate(stamp, span, span.refresh(due), at);
+                    }
+                    if fate == Fate::Later {
+                        due += span.period;
+                    }
                 }
                 if stamp.is_some() {
                     self.due.retain(|g| g.timecode != timecode);
@@ -364,21 +488,30 @@ impl State {
                         timecode,
                         at,
                         due,
+                        fate,
                         by,
+                        met: false,
                     };
-                    remember(&mut self.due, given);
+                    let old = remember(&mut self.due, given).filter(|g| !g.met);
+                    if let Some(f) = old.and_then(|g| self.feeds.get_mut(&g.by)) {
+                        f.alone += 1;
+                    }
                 }
-                due
+                (due, fate)
             }
         };
-        let split = self.span().is_none();
+        let span = self.span();
+        if let (Some(feed), Some(stamp)) = (self.feeds.get_mut(key), stamp) {
+            feed.place(stamp, span, due, fate, at);
+        }
+        let split = span.is_none();
         // before the first refresh nothing is known of the outputs
         self.split = split && !self.outputs.is_empty();
         if !split {
-            return due;
+            return (due, fate);
         }
         // no moment is clear of every output: this one at least misses none of its own
-        match self.outputs.get_mut(key) {
+        let due = match self.outputs.get_mut(key) {
             Some(o) if o.period > 0 => {
                 let own = Span {
                     from: o.at,
@@ -389,7 +522,8 @@ impl State {
                 own.clear(due, &mut o.moved)
             }
             _ => due,
-        }
+        };
+        (due, fate)
     }
 
     /// Another screen gets pictures too.
@@ -445,6 +579,29 @@ impl Seat {
     pub fn reserve(&self) -> Option<Duration> {
         let ms = self.config.borrow().video.wall_reserve_ms?;
         Some(Duration::from_millis(ms.into()))
+    }
+
+    /// When the wall shows the screen's picture stamped `timecode` that arrived `at`; `None` =
+    /// on no screen (counted lost).
+    pub fn due(
+        &self,
+        timecode: i64,
+        at: Instant,
+        reserve: Duration,
+        counters: &Counters,
+    ) -> Option<Instant> {
+        let (due, fate) = self.wall.place(&self.key, timecode, at, reserve);
+        let alone = self.wall.alone(&self.key);
+        counters.wall_alone.store(alone, Ordering::Relaxed);
+        match fate {
+            Fate::Own => {}
+            Fate::Later => Counters::add(&counters.wall_later, 1),
+            Fate::LeftOut => {
+                counters.lose(Lost::NoRefresh, 1);
+                return None;
+            }
+        }
+        Some(due)
     }
 
     /// Why the screen cannot keep step with its wall.
