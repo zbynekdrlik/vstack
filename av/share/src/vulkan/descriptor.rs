@@ -1,6 +1,6 @@
 //! Whether a descriptor's number is still ours after a driver had it. Nothing here calls Vulkan.
 
-use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 /// Close `fd` when it is still the open file `twin` was duplicated from.
 ///
@@ -13,11 +13,18 @@ pub(super) unsafe fn close_if_ours(fd: RawFd, twin: &OwnedFd) {
     }
 }
 
+/// Device and inode would not do: every opening of `/dev/nvidiactl` has the same ones.
+///
+/// `false` also when the kernel does not answer (built without `kcmp`, or a sandbox forbids it).
+/// Then a refused import leaves its descriptor behind, which shows as a rising count and at worst as
+/// an error on a later opening. Closing on a guess could take another thread's file or socket away,
+/// and that thread would go on with whatever gets the number next.
 fn is_same_open_file(fd: RawFd, twin: &OwnedFd) -> bool {
-    let file = |fd: BorrowedFd<'_>| rustix::fs::fstat(fd).ok().map(|f| (f.st_dev, f.st_ino));
-    // SAFETY: only looked at; a closed number is an answer too.
-    let now = file(unsafe { BorrowedFd::borrow_raw(fd) });
-    now.is_some() && now == file(twin.as_fd())
+    const KCMP_FILE: libc::c_long = 0; // linux/kcmp.h; libc has only the call's number
+    let me = libc::c_long::from(std::process::id());
+    let [ours, now] = [twin.as_raw_fd(), fd].map(libc::c_long::from);
+    // SAFETY: the call takes numbers only and changes nothing; a closed descriptor is an error.
+    unsafe { libc::syscall(libc::SYS_kcmp, me, me, KCMP_FILE, ours, now) == 0 }
 }
 
 #[cfg(test)]

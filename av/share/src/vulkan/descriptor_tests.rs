@@ -1,6 +1,6 @@
 use super::*;
 use std::fs::File;
-use std::os::fd::{AsRawFd, IntoRawFd};
+use std::os::fd::IntoRawFd;
 
 /// As the driver's `/dev/nvidiactl`, which CI has not: each opening is the same device and inode.
 fn open() -> OwnedFd {

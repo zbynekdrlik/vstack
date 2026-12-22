@@ -37,7 +37,8 @@ pub const DMA_BUF_EXTENSIONS: [&CStr; 3] = [
 /// A picture in a DMA-BUF, as its maker describes it.
 #[derive(Debug, Clone, Copy)]
 pub struct DmaBuf<'a> {
-    /// The whole buffer's size, Chromium's `coded_size`.
+    /// The whole buffer's size: CEF's `coded_size`. Only its `visible_rect` holds the picture, so
+    /// that is the part to copy; the rest is undefined.
     pub width: u32,
     pub height: u32,
     /// `B8G8R8A8_UNORM` for Chromium's BGRA, `R8G8B8A8_UNORM` for its RGBA.
@@ -109,7 +110,7 @@ impl DmaBufImage {
 
     /// The first command of the program's work on the picture: takes it over for reads in `stage`
     /// with `access` and leaves it in `GENERAL`. Nothing has to be given back: the maker draws the
-    /// next picture over it.
+    /// next picture over it. Once per picture: to show it again, keep a copy.
     ///
     /// # Safety
     /// - `commands` is being recorded on this device, outside a render pass, for a queue of

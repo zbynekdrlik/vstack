@@ -420,6 +420,7 @@ name = "card-share"
 version = "1.9.28"
 dependencies = [
  "ash",
+ "libc",
  "rustix 1.1.6",
  "tempfile",
  "tracing",
