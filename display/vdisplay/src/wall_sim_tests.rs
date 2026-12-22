@@ -123,7 +123,8 @@ fn run(sender: Sender, reserve_ms: u64, secs: i64) -> [Count; 3] {
             o.arrivals.push_back((last[i], code));
         }
     }
-    loop {
+    for turn in 0.. {
+        assert!(turn < secs * 3000, "it goes round at one moment");
         // the next thing that happens
         let mut now = i64::MAX;
         for o in &outs {

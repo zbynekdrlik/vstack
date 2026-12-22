@@ -110,7 +110,7 @@ pub enum Fate {
 }
 
 /// A screen's last picture: its timecode (ns), the refresh its due time gave it, and the last
-/// one a picture was given, both by when they begin (ns).
+/// one a picture was given, both by [`Span::refresh`].
 #[derive(Clone, Copy)]
 struct Placed {
     stamp: i64,
@@ -341,12 +341,12 @@ struct Span {
 }
 
 impl Span {
-    /// When the refresh a picture due at `due` shows in begins, on the output the rest is told
-    /// against. No picture is due near the last output's refresh, so a due time given while the
-    /// phases lay a little different still counts for the same one.
+    /// The refresh after which a picture due at `due` waits for its own, by when it began on the
+    /// output the rest is told against. No picture is due near the last output's refresh, so a
+    /// due time given while the phases lay a little different still counts for the same one.
     fn refresh(self, due: i64) -> i64 {
         let after = self.from + self.last;
-        self.from + ((due - after).div_euclid(self.period) + 1) * self.period
+        self.from + (due - after).div_euclid(self.period) * self.period
     }
 
     /// How many refreshes `b` is after `a`; both wobble with the card's stamps.

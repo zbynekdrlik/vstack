@@ -826,6 +826,8 @@ fn a_picture_shown_later_comes_back_to_its_time_when_no_refresh_was_free_for_a_s
     assert_eq!(out, 73 - 13);
     assert!(fates[..out].iter().all(|f| *f == Later));
     assert!(fates[out + 1..].iter().all(|f| *f == Own));
+    // coming back left none free
+    assert_eq!(o.put("A", 79, 9_000), (None, LeftOut));
 }
 
 #[test]
@@ -899,4 +901,79 @@ fn a_seat_counts_what_became_of_its_pictures() {
         due(n, 0);
     }
     assert!(c.wall_alone.load(Ordering::Relaxed) > 0);
+}
+
+/// The outputs refresh 6 ms apart, just near enough: the refresh a picture is due for is told
+/// by the last one, where no picture is due.
+#[test]
+fn outputs_far_apart_still_tell_whose_refresh_is_taken() {
+    let o = One::new();
+    o.w.shown(&key("B"), 0, o.t + us(6_000), PERIOD);
+    let put = |after: Duration| {
+        let at = o.t + PERIOD * 5 + after - RESERVE;
+        let stamp = code(0) + (at - o.t).as_nanos() as i64 / 100;
+        o.w.place(&key("A"), stamp, at, RESERVE).1
+    };
+    // the first and the last moment a picture for one refresh may be due at
+    assert_eq!(put(us(7_600)), Own);
+    assert_eq!(put(PERIOD - us(5_100)), LeftOut);
+    assert_eq!(put(PERIOD + us(7_600)), Own);
+}
+
+#[test]
+fn a_free_refresh_counts_for_exactly_a_second() {
+    for (early, fate) in [(1, Later), (0, LeftOut)] {
+        let o = One::new();
+        o.put("A", 10, 0);
+        for n in 12..=72 {
+            o.put("A", n, 0);
+        }
+        let freed = o.t + PERIOD * 11 + us(1_600) - RESERVE;
+        let at = freed + Duration::from_secs(1) - Duration::from_nanos(early);
+        let stamp = code(0) + (at - o.t).as_nanos() as i64 / 100;
+        assert_eq!(o.w.place(&key("A"), stamp, at, RESERVE).1, fate, "{early}");
+    }
+}
+
+#[test]
+fn a_timecode_long_forgotten_is_no_second_picture_of_its_refresh() {
+    let o = One::new();
+    o.put("A", 10, 0);
+    // another screen's pictures push it out
+    for n in 0..REMEMBERED as u64 {
+        o.put("B", 11, n * 10);
+    }
+    assert_eq!(o.put("A", 10, 0), (Some(10), Own));
+}
+
+#[test]
+fn the_free_refresh_that_brings_a_late_picture_back_counts_as_one() {
+    let o = One::new();
+    o.put("A", 10, 0);
+    o.put("A", 12, 0);
+    o.put("A", 12, 9_000);
+    for n in 13..=60 {
+        assert_eq!(o.put("A", n, 0).1, Later);
+    }
+    for n in 62..=100 {
+        assert_eq!(o.put("A", n, 0).1, Own);
+    }
+    assert_eq!(o.put("A", 100, 9_000), (Some(101), Later));
+}
+
+#[test]
+fn a_sender_clock_set_back_by_a_second_starts_the_refreshes_over() {
+    for (back, fate) in [(1_000_000, LeftOut), (999_999, Own)] {
+        let o = One::new();
+        let put = |at: Instant| {
+            let stamp = code(0) + (at - o.t).as_nanos() as i64 / 100;
+            o.w.place(&key("A"), stamp, at, RESERVE).1
+        };
+        let last = o.t + PERIOD * 80;
+        put(last);
+        // two pictures for one refresh, as if a second ago
+        let due = last - us(back);
+        assert_eq!(put(due), Own);
+        assert_eq!(put(due + us(500)), fate, "{back}");
+    }
 }
