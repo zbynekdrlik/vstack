@@ -232,7 +232,7 @@ exclude_re = [
   # num_sources == 0 iterates 0..0, nothing, whether or not the array is read.
   '^av/ndi/src/ndi\.rs:1299:28: replace > with >= in NdiReceiver::connect_with_lib$',
   # nv12.len() == y_size gives &nv12[y_size..], the same empty chroma plane as `&[]`.
-  '^av/ndi/src/ndi\.rs:1872:34: replace > with >= in convert_nv12_to_uyvy$',
+  '^av/ndi/src/ndi\.rs:1904:34: replace > with >= in convert_nv12_to_uyvy$',
   # vstack#72, camera-box's `--exclude-re` set as it was (its ci.yml at 50571bddc2 gives each
   # reason), device-bound or I/O glue, not equivalent: the NDI send path and its pacing flag; the
   # wall/monotonic clock reads; the async capture loop; the DRM/KMS page-flip presenter and the

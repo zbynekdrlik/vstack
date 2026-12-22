@@ -4,8 +4,10 @@
 //! An arrival is the moment the receive call gives the frame out, before vdisplay does anything
 //! with it. One thread takes a source's pictures and its sound, so a frame that waited in the SDK
 //! while that thread had no CPU counts as late on the way: the "way" is everything after the
-//! sender's submit, the receive thread included. A frame lost on the way leaves the same gap in
-//! the stamps as a pause of the sender does, and reads as one.
+//! sender's submit, the receive thread included. A missing frame leaves the same gap in the
+//! stamps as a pause of the sender does. The SDK counts those it threw away because they were
+//! taken too late, so they are told apart; it reports none lost on the network, and such a one
+//! still reads as the sender's pause.
 
 use crate::audio::underrun_log_due;
 use crate::wall::stamp_ns;
@@ -20,7 +22,7 @@ pub const JITTER: Duration = Duration::from_millis(10);
 pub enum Cause {
     /// The sender submitted the frame late.
     Sender,
-    /// The sender submitted it in time.
+    /// The sender submitted it in time, or frames before it were thrown away here.
     Way,
     /// A part of it each.
     Both,
@@ -46,6 +48,10 @@ impl Pause {
     /// Each side is judged by what a frame may be late: the sender by its stamps, the way by
     /// what the arrivals lie further apart than those.
     pub fn cause(&self) -> Cause {
+        if self.dropped > 0 {
+            // the stamps' gap is (also) the missing frames': it says nothing about the sender
+            return Cause::Way;
+        }
         let Some(sender) = self.sender else {
             return Cause::Unknown;
         };
@@ -65,6 +71,8 @@ impl Pause {
 #[derive(Debug, Default)]
 pub struct Arrivals {
     last: Option<(Instant, Option<i64>, Duration)>,
+    /// The SDK's count of thrown-away sound frames at the last look.
+    dropped: i64,
 }
 
 impl Arrivals {
@@ -76,22 +84,30 @@ impl Arrivals {
         &mut self,
         a: &ReceivedAudio,
         at: Instant,
-        _dropped: impl FnOnce() -> i64,
+        dropped: impl FnOnce() -> i64,
     ) -> Option<Pause> {
         let us = u64::from(a.samples_per_channel) * 1_000_000 / u64::from(a.sample_rate.max(1));
         let length = Duration::from_micros(us);
         let stamp = stamp_ns(a.timestamp_100ns);
-        let (last_at, last_stamp, last_length) = self.last.replace((at, stamp, length))?;
+        let Some((last_at, last_stamp, last_length)) = self.last.replace((at, stamp, length))
+        else {
+            self.dropped = dropped();
+            return None;
+        };
         let arrivals = at.saturating_duration_since(last_at);
         let frame = length.max(last_length);
-        (arrivals > frame * 2 + JITTER).then(|| Pause {
+        if arrivals <= frame * 2 + JITTER {
+            return None;
+        }
+        let dropped_before = std::mem::replace(&mut self.dropped, dropped());
+        Some(Pause {
             arrivals,
             sender: last_stamp
                 .zip(stamp)
                 .and_then(|(before, now)| u64::try_from(now - before).ok())
                 .map(Duration::from_nanos),
             frame,
-            dropped: 0,
+            dropped: u64::try_from(self.dropped - dropped_before).unwrap_or(0),
         })
     }
 }
@@ -129,7 +145,12 @@ pub fn pause_line(count: u64, p: &Pause) -> String {
     let sender = p
         .sender
         .map_or("unknown".to_string(), |s| format!("{} ms", s.as_millis()));
+    let thrown_away = format!(
+        "{} sound frame(s) were thrown away because vdisplay took them too late",
+        p.dropped
+    );
     let follows = match p.cause() {
+        _ if p.dropped > 0 => thrown_away.as_str(),
         Cause::Sender => "the sender paused",
         Cause::Way => "the sender did not pause, the sound came late on the way or in vdisplay",
         Cause::Both => "a part is the sender's, the rest came on the way or in vdisplay",
