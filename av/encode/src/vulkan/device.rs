@@ -30,7 +30,7 @@ pub struct Requirements {
 
 impl Requirements {
     /// Of the card `physical`. [`EncodeError::Unsupported`] when it does not write both H.264 and
-    /// H.265.
+    /// H.265, or lacks something above.
     ///
     /// # Safety
     /// `physical` is a card of `instance`, which was made for Vulkan 1.1 or later by the system's
@@ -41,8 +41,17 @@ impl Requirements {
     ) -> Result<Self, EncodeError> {
         // SAFETY: the caller's contract.
         let theirs = unsafe { Theirs::load(instance.handle(), physical)? };
-        let needs =
-            builder().device_requirements(&theirs.entry, &theirs.instance, theirs.physical)?;
+        let needs = builder()
+            .device_requirements(&theirs.entry, &theirs.instance, theirs.physical)
+            .map_err(EncodeError::library)?;
+        let mut full = vk::PhysicalDeviceYcbcr2Plane444FormatsFeaturesEXT::default();
+        let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut full);
+        // SAFETY: the caller's contract.
+        unsafe { instance.get_physical_device_features2(physical, &mut features) };
+        if full.ycbcr2plane444_formats == vk::FALSE {
+            let why = "it has no 4:4:4 pictures of two planes";
+            return Err(EncodeError::Unsupported(why.into()));
+        }
         let no_family = |what| EncodeError::Unsupported(format!("no queue family that {what}"));
         // the picture's colour is drawn at half its height, which only a graphics queue does
         let copies = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE;
@@ -81,8 +90,7 @@ impl Theirs {
         physical: vk::PhysicalDevice,
     ) -> Result<Self, EncodeError> {
         // SAFETY: the system's loader; the program has it loaded already.
-        let entry = unsafe { pfash::Entry::load() }
-            .map_err(|e| EncodeError::Unsupported(format!("no Vulkan loader: {e}")))?;
+        let entry = unsafe { pfash::Entry::load() }.map_err(|e| EncodeError::NoVulkan(e.into()))?;
         // SAFETY: the caller's contract.
         let instance = unsafe {
             let instance = pfash::vk::Instance::from_raw(instance.as_raw());
@@ -157,7 +165,7 @@ impl EncodeDevice {
             return Err(EncodeError::Unsupported("a raw handle is null".into()));
         }
         // SAFETY: the system's loader; the program has it loaded already.
-        let entry = unsafe { ash::Entry::load() }.map_err(EncodeError::NoVulkan)?;
+        let entry = unsafe { ash::Entry::load() }.map_err(|e| EncodeError::NoVulkan(e.into()))?;
         // SAFETY: valid handles of that loader, by the caller's contract.
         unsafe {
             let instance = vk::Instance::from_raw(instance);
@@ -211,7 +219,8 @@ impl EncodeDevice {
             .with_encode_queue(DeviceQueue::new(needs.encode_family, 0))
             .with_transfer_queue(copies)
             .with_compute_queue(copies)
-            .build_from_existing(theirs.entry, theirs.instance, theirs.physical, their_device)?;
+            .build_from_existing(theirs.entry, theirs.instance, theirs.physical, their_device)
+            .map_err(EncodeError::library)?;
         // SAFETY: the program made this queue, by the caller's contract.
         let queue = unsafe { device.get_device_queue(family, copy_queue) };
         Ok(Self(Arc::new(Inner {

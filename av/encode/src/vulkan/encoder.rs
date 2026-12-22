@@ -9,7 +9,7 @@ use pfash::vk as pfvk;
 use pfash::vk::Handle as _;
 use pixelforge::{BitDepth, EncodeFuture, Encoder, Frame, TimelinePoint};
 
-use super::load::{From, Loader, Target};
+use super::load::{Input, Loader, Target};
 use super::packets::{packets, Hand};
 use super::{EncodeDevice, EncodeError, Packets};
 use crate::settings::Way;
@@ -62,8 +62,11 @@ impl CardEncoder {
             return Err(EncodeError::Unsupported(why));
         }
         // Made at its highest rate, which it can never leave upwards, and then set to its own.
-        let mut library = Encoder::new(context.clone(), settings.config(levels)?)?;
-        library.set_rate_control(settings.rate_control(settings.rate))?;
+        let mut library = Encoder::new(context.clone(), settings.config(levels)?)
+            .map_err(EncodeError::library)?;
+        library
+            .set_rate_control(settings.rate_control(settings.rate))
+            .map_err(EncodeError::library)?;
         let (hand, packets) = packets();
         let encoder = Self {
             library,
@@ -84,7 +87,8 @@ impl CardEncoder {
     pub fn set_rate(&mut self, rate: u32) -> Result<(), EncodeError> {
         self.settings.check_rate(rate)?;
         self.library
-            .set_rate_control(self.settings.rate_control(rate))?;
+            .set_rate_control(self.settings.rate_control(rate))
+            .map_err(EncodeError::library)?;
         self.settings.rate = rate;
         Ok(())
     }
@@ -98,8 +102,10 @@ impl CardEncoder {
     /// older one.
     ///
     /// # Safety
-    /// `pictures` were opened on the Vulkan device of this encoder, and the program itself does not
-    /// record an acquire of `picture`, neither before nor after.
+    /// `pictures` were opened on the Vulkan device of this encoder, and this call is the only one
+    /// that acquires `picture` from them: the program records no acquire of its own, and hands the
+    /// picture over once, to one encoder. For a second stream it keeps a copy and uses
+    /// [`CardEncoder::encode`].
     pub unsafe fn encode_shared(
         &mut self,
         pictures: &CardPictures,
@@ -115,7 +121,7 @@ impl CardEncoder {
         let planes = pictures.planes(picture);
         self.load.check(&planes)?;
         let family = self.device.0.family;
-        let from = From {
+        let from = Input {
             planes: &planes,
             after: None,
         };
@@ -138,15 +144,18 @@ impl CardEncoder {
 
     /// Encode a picture of the program's own, with its time; as a key picture when `key` says so.
     ///
-    /// It waits on the CPU only when two pictures are still being encoded, for the older one.
+    /// It waits on the CPU when two pictures are still being encoded, for the older one, and with an
+    /// RGBA picture until the one before it is drawn and converted.
     ///
     /// # Safety
     /// - The images are of this encoder's Vulkan device, in `GENERAL`, with the usage
-    ///   `TRANSFER_SRC`, and stay as they are until [`Submitted::read`].
+    ///   `TRANSFER_SRC`, and stay as they are until [`Submitted::read`]. After an error they are
+    ///   free at once.
     /// - They are the copy queue's to read: made with `CONCURRENT` sharing that names its family, or
     ///   last used on a queue of that family.
-    /// - Work that signals [`OwnPicture::after`] is submitted already, or will be without waiting for
-    ///   this encoder.
+    /// - The work that signals [`OwnPicture::after`] is submitted already, or another thread does it
+    ///   whatever this one waits for: until then every encoder of the device may wait, also while it
+    ///   is made or dropped.
     pub unsafe fn encode(
         &mut self,
         picture: OwnPicture<'_>,
@@ -160,24 +169,31 @@ impl CardEncoder {
         let device = &self.device.0.device;
         // SAFETY: the caller's contract; the barrier is recorded outside a render pass.
         let read = unsafe {
-            self.load.load(From { planes, after }, target, |commands| {
-                // what the program wrote, on this queue or before the semaphore
-                let written = [vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
-                device.cmd_pipeline_barrier(
-                    commands,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &written,
-                    &[],
-                    &[],
-                );
-            })?
+            self.load
+                .load(Input { planes, after }, target, |commands| {
+                    // what the program wrote, on this queue or before the semaphore
+                    let written = [vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+                    device.cmd_pipeline_barrier(
+                        commands,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &written,
+                        &[],
+                        &[],
+                    );
+                })?
         };
-        let number = self.submit(read, grid_ns, key)?;
-        Ok(Submitted { number, read })
+        match self.submit(read, grid_ns, key) {
+            Ok(number) => Ok(Submitted { number, read }),
+            Err(e) => {
+                // the caller learns no `read` to wait for
+                self.load.wait(read, None)?;
+                Err(e)
+            }
+        }
     }
 
     /// Goes up with each picture handed over, see [`Submitted::read`]. It lives as long as this
@@ -197,7 +213,11 @@ impl CardEncoder {
         if self.settings.way()? == Way::Convert {
             return Ok(Target::Between);
         }
-        let image = self.library.input_slot()?.image();
+        let image = self
+            .library
+            .input_slot()
+            .map_err(EncodeError::library)?
+            .image();
         Ok(Target::Encoder(vk::Image::from_raw(image.as_raw())))
     }
 
@@ -210,9 +230,12 @@ impl CardEncoder {
         let after = [TimelinePoint::new(timeline, loaded)];
         let frame = match self.load.between() {
             Some(source) => Frame::image(source),
-            None => Frame::input(self.library.input_slot()?),
+            None => Frame::input(self.library.input_slot().map_err(EncodeError::library)?),
         };
-        let packet = self.library.submit(frame.wait(&after))?;
+        let packet = self
+            .library
+            .submit(frame.wait(&after))
+            .map_err(EncodeError::library)?;
         self.hand.hand(grid_ns, packet)
     }
 }

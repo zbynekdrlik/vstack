@@ -35,6 +35,7 @@ what the code does not show.
 - **What is relied on in pixelforge 0.16.0 beyond its documentation:** its input image is in
   `VIDEO_ENCODE_SRC` between two pictures, and the rows below the picture are cleared only once (so our
   barrier starts from that layout, never from `UNDEFINED`); `input_slot` blocks until a picture is done;
-  `set_rate_control` refuses more than the first peak. Look these up again before raising the version.
+  `set_rate_control` refuses more than the first peak. Its RGB converter waits on the CPU for the picture before;
+  the end of an encoder waits for the copy queue with its lock held. Look these up again before raising the version.
 - **`Use::Record` does not reach a low rate on a hard picture:** on noise at 720p the driver wrote 6.6
   Mbit/s for 3 asked. Only `highest_rate` holds there. `Use::Live` keeps its rate.

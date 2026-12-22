@@ -116,8 +116,19 @@ fn a_failed_picture_is_an_error_and_the_next_packet_comes() {
 #[test]
 fn the_encoder_learns_that_nobody_takes_its_packets() {
     let (mut hand, queue) = queue();
+    hand.check().expect("somebody is there");
     drop(queue);
+    assert!(matches!(hand.check(), Err(EncodeError::NobodyTakes)));
     let packet = std::future::ready(written(FrameType::P, b"x"));
     let handed = hand.hand(1, packet);
     assert!(matches!(handed, Err(EncodeError::NobodyTakes)));
+}
+
+#[test]
+fn the_packets_of_an_encoder_end_with_it() {
+    let (hand, mut packets) = packets();
+    assert_eq!(packets.next_packet(Duration::ZERO).expect("wait"), None);
+    drop(hand);
+    let end = packets.next_packet(SOON);
+    assert!(matches!(end, Err(EncodeError::Ended)), "{end:?}");
 }

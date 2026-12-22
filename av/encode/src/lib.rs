@@ -36,4 +36,4 @@ pub mod vulkan;
 pub use card_share::PixelFormat;
 pub use error::SettingsError;
 pub use rate::HIGHEST_RATE;
-pub use settings::{Codec, FrameRate, Profile, Settings, Use};
+pub use settings::{Codec, FrameRate, Profile, Settings, Use, LARGEST_SIDE};

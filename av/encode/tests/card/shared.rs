@@ -3,12 +3,13 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use card_encode::vulkan::{CardEncoder, EncodeError};
+use card_encode::vulkan::{CardEncoder, EncodeError, OwnPicture};
 use card_encode::{PixelFormat, Profile, Settings};
+use card_share::vulkan::ash::vk;
 use card_share::vulkan::CardPictures;
 use card_share::{Picture, ShareReader};
 
-use crate::film::encoding;
+use crate::film::{encoding, Canvas, Film};
 use crate::gpu::{Entry, LIMIT};
 use crate::writer::Writer;
 use crate::{bytes, compare, new, take, SMALL};
@@ -38,9 +39,10 @@ unsafe fn encode(
     pictures: &CardPictures,
     share: &ShareReader,
     p: &Picture,
+    key: bool,
 ) -> Option<u64> {
     // SAFETY: the caller's contract.
-    unsafe { encoder.encode_shared(pictures, share, p, false) }.expect("encode")
+    unsafe { encoder.encode_shared(pictures, share, p, key) }.expect("encode")
 }
 
 /// From another program's drawing to what a player shows, picture by picture.
@@ -69,7 +71,8 @@ fn another_programs_pictures_become_a_stream() {
             let p = next(&mut share, &pictures, last);
             last = p.number;
             // SAFETY: opened on this device; nobody else acquires the picture.
-            let Some(number) = (unsafe { encode(&mut encoder, &pictures, &share, &p) }) else {
+            let Some(number) = (unsafe { encode(&mut encoder, &pictures, &share, &p, false) })
+            else {
                 late += 1;
                 continue;
             };
@@ -105,21 +108,68 @@ fn a_picture_the_writer_came_round_to_never_gets_into_the_stream() {
             let old = next(&mut share, &pictures, last);
             std::thread::sleep(Duration::from_millis(200));
             // SAFETY: opened on this device; nobody else acquires the picture.
-            let none = unsafe { encode(&mut encoder, &pictures, &share, &old) };
+            let none = unsafe { encode(&mut encoder, &pictures, &share, &old, true) };
             assert_eq!(none, None, "picture {} was drawn over", old.number);
             refused += 1;
             let p = next(&mut share, &pictures, old.number);
             last = p.number;
             // SAFETY: as above.
-            if unsafe { encode(&mut encoder, &pictures, &share, &p) }.is_some() {
+            if unsafe { encode(&mut encoder, &pictures, &share, &p, true) }.is_some() {
                 which.push(last);
-                written.push(take(&mut packets));
+                let packet = take(&mut packets);
+                assert!(packet.key, "it was asked for");
+                written.push(packet);
             }
         }
         println!("{input:?}: {refused} refused, 10 written");
-        assert!(written[0].key && written[9].number == 10);
+        assert_eq!(written[9].number, 10);
         compare(&s, &bytes(&written), &which);
     }
+}
+
+/// The picture stands when the encoder takes it and is drawn over before the card has read it.
+#[test]
+fn a_picture_the_writer_came_round_to_during_the_copy_is_refused_too() {
+    let (gpu, device) = encoding();
+    let card = gpu.card(Entry::Ash);
+    let s = Settings {
+        input: PixelFormat::Yuv422,
+        ..SMALL
+    };
+    let writer = writer(&s, 3);
+    let mut share = ShareReader::connect(&writer.name).expect("connect");
+    let pictures = CardPictures::open(&card, &mut share).expect("open");
+    let (mut encoder, mut packets) = new(&device, s);
+    let mut own = Canvas::new(&gpu, s.input, s.width, s.height);
+    own.draw(&Film::new(&gpu, s.input, s.width, s.height), 0);
+    own.wait();
+    let gate = gpu.timeline();
+    let first = OwnPicture {
+        planes: &own.planes,
+        after: Some((gate, 1)),
+    };
+    // The copy of this one waits for the gate, and the next one's copy for this one.
+    // SAFETY: images of this device in GENERAL, drawn; the thread below opens the gate.
+    unsafe { encoder.encode(first, 0, false) }.expect("encode");
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            std::thread::sleep(Duration::from_millis(400));
+            let open = vk::SemaphoreSignalInfo::default().semaphore(gate).value(1);
+            // SAFETY: a live timeline semaphore of this device.
+            unsafe { gpu.device.signal_semaphore(&open) }.expect("open the gate");
+        });
+        let p = next(&mut share, &pictures, 0);
+        assert!(share.still_valid(&p));
+        // SAFETY: opened on this device; nobody else acquires the picture.
+        let none = unsafe { encode(&mut encoder, &pictures, &share, &p, false) };
+        assert_eq!(none, None, "picture {} was drawn over", p.number);
+    });
+    assert_eq!(take(&mut packets).number, 1);
+    drop(encoder);
+    let end = packets.next_packet(LIMIT);
+    assert!(matches!(end, Err(EncodeError::Ended)), "{end:?}");
+    // SAFETY: the encoder is gone, so nothing waits for it.
+    unsafe { gpu.device.destroy_semaphore(gate, None) };
 }
 
 #[test]

@@ -10,8 +10,8 @@
 //! [`card_share::vulkan::CardPictures::newest_finished`] and records no acquire of its own.
 //!
 //! **The program's own picture:** [`CardEncoder::encode`], for an image nobody else writes, or a copy
-//! of a shared one that the program keeps to draw with. Nothing waits on the CPU for the card there,
-//! except when two pictures are still being encoded.
+//! of a shared one that the program keeps to draw with. It hardly ever waits on the CPU for the
+//! card, see there.
 //!
 //! **How a picture goes in.** Each step is on the card:
 //!

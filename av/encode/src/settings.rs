@@ -88,6 +88,9 @@ pub(crate) enum Way {
 /// How long a [`Use::Record`] goes from one key picture to the next.
 const RECORD_KEY_SECONDS: u64 = 2;
 
+/// More than any card writes; a card's own limit is found when the encoder is made.
+pub const LARGEST_SIDE: u32 = 16384;
+
 impl Settings {
     /// Whether they can work together. What only a card knows, such as its largest picture, is
     /// found when the encoder is made.
@@ -96,6 +99,9 @@ impl Settings {
         let Settings { width, height, .. } = *self;
         if width == 0 || height == 0 {
             return Err(SettingsError::NoSize { width, height });
+        }
+        if width > LARGEST_SIDE || height > LARGEST_SIDE {
+            return Err(SettingsError::TooLarge { width, height });
         }
         if !self.profile.is_444() && (width % 2 != 0 || height % 2 != 0) {
             return Err(SettingsError::OddSize { width, height });

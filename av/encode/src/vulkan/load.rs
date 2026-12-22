@@ -18,7 +18,7 @@ use crate::Settings;
 const TURNS: usize = 3;
 
 /// The program's image: read only after the point of a timeline semaphore, when it names one.
-pub(super) struct From<'a> {
+pub(super) struct Input<'a> {
     pub planes: &'a [Plane],
     pub after: Option<(vk::Semaphore, u64)>,
 }
@@ -137,7 +137,7 @@ impl Loader {
     /// an image in `target` is in `VIDEO_ENCODE_SRC`.
     pub unsafe fn load(
         &mut self,
-        from: From<'_>,
+        from: Input<'_>,
         target: Target,
         first: impl FnOnce(vk::CommandBuffer),
     ) -> Result<u64, EncodeError> {
@@ -147,7 +147,10 @@ impl Loader {
         let between = match (target, &self.turns[turn].between) {
             (Target::Encoder(_), _) => None,
             (Target::Between, Some(between)) => {
-                between.source.wait_released()?;
+                between
+                    .source
+                    .wait_released()
+                    .map_err(EncodeError::library)?;
                 Some(between.image.image)
             }
             (Target::Between, None) => return Err(EncodeError::BadPlanes("not RGBA")),
@@ -398,7 +401,8 @@ impl Between {
         let image = OwnImage::new(device, shape.format, shape.extent, usage)?;
         let theirs = pfvk::Image::from_raw(image.image.as_raw());
         let layout = pfvk::ImageLayout::GENERAL;
-        let source = SourceImage::new(&device.0.context, theirs, Handoff::Device { layout })?;
+        let source = SourceImage::new(&device.0.context, theirs, Handoff::Device { layout })
+            .map_err(EncodeError::library)?;
         Ok(Self { source, image })
     }
 }

@@ -68,7 +68,7 @@ fn every_picture_has_its_way_into_a_stream_or_is_refused_by_name() {
 }
 
 #[test]
-fn a_size_is_refused_when_it_is_empty_or_half_a_pixel_of_colour_is_left() {
+fn a_size_is_refused_when_it_is_empty_or_absurd_or_leaves_half_a_pixel_of_colour() {
     let of = |profile, input, width, height| {
         let s = Settings {
             profile,
@@ -85,6 +85,12 @@ fn a_size_is_refused_when_it_is_empty_or_half_a_pixel_of_colour_is_left() {
         let empty = Err(SettingsError::NoSize { width, height });
         assert_eq!(small(width, height), empty);
         assert_eq!(full(width, height), empty);
+    }
+    let (most, over) = (LARGEST_SIDE, LARGEST_SIDE + 1);
+    assert_eq!(small(most, most), Ok(()));
+    for (width, height) in [(over, 2), (2, over), (u32::MAX, u32::MAX)] {
+        let large = Err(SettingsError::TooLarge { width, height });
+        assert_eq!(small(width, height), large);
     }
     for (width, height) in [(1919, 1080), (1920, 1079)] {
         let odd = Err(SettingsError::OddSize { width, height });
@@ -198,6 +204,10 @@ fn an_error_says_what_is_wrong() {
         (
             SettingsError::OddSize { width, height },
             "a side of 1919x1080 is odd, the colour has half of it",
+        ),
+        (
+            SettingsError::TooLarge { width, height },
+            "a side of 1919x1080 is above 16384",
         ),
         (
             SettingsError::Sheared444 { width },

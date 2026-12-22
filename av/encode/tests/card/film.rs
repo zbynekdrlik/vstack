@@ -72,6 +72,18 @@ impl Film {
         film
     }
 
+    /// 4:2:2 pictures whose rows of colour are 100 and 140 by turns.
+    pub fn striped(gpu: &Gpu, width: u32, height: u32) -> Self {
+        let mut film = Self::new(gpu, PixelFormat::Yuv422, width, height);
+        let (row, luma) = (width as usize, (width * height) as usize);
+        for buffer in &mut film.0 {
+            for (at, b) in buffer.bytes()[luma..].iter_mut().enumerate() {
+                *b = [100, 140][at / row % 2];
+            }
+        }
+        film
+    }
+
     /// Record the copy of picture `n` into images in `GENERAL`.
     pub fn record(&self, gpu: &Gpu, commands: vk::CommandBuffer, planes: &[Plane], n: u64) {
         let from = self.0[(n % scene::LENGTH) as usize].buffer;

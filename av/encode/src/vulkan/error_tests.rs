@@ -1,5 +1,6 @@
 use super::*;
 use crate::{FrameRate, Profile, Use};
+use card_share::vulkan::ash;
 use std::error::Error;
 
 const SETTINGS: Settings = Settings {
@@ -64,7 +65,7 @@ fn an_error_says_what_happened() {
 
 #[test]
 fn an_error_of_the_library_becomes_ours() {
-    let of = |e: PixelForgeError| EncodeError::from(e);
+    let of = EncodeError::library;
     assert!(matches!(
         of(PixelForgeError::DeviceLost),
         EncodeError::DeviceLost
@@ -77,9 +78,14 @@ fn an_error_of_the_library_becomes_ours() {
         }
         other => panic!("{other:?}"),
     }
-    match of(PixelForgeError::NoSuitableDevice("no profile".into())) {
-        EncodeError::Unsupported(why) => assert_eq!(why, "no profile"),
-        other => panic!("{other:?}"),
+    for e in [
+        PixelForgeError::NoSuitableDevice,
+        PixelForgeError::InvalidInput,
+    ] {
+        match of(e("too large".into())) {
+            EncodeError::Unsupported(why) => assert_eq!(why, "too large"),
+            other => panic!("{other:?}"),
+        }
     }
     let text = of(PixelForgeError::Driver("no bytes".into())).to_string();
     assert_eq!(text, "card encode: the library: Driver error: no bytes");
@@ -95,7 +101,7 @@ fn an_error_keeps_its_cause() {
     assert_eq!(cause, Some(&SettingsError::NoRate));
     // SAFETY: there is no such file, so no code of it runs.
     let none = unsafe { ash::Entry::load_from("/no/such/libvulkan.so") };
-    let none = EncodeError::NoVulkan(none.err().expect("no library"));
+    let none = EncodeError::NoVulkan(none.err().expect("no library").into());
     assert!(none.to_string().starts_with("card encode: no Vulkan: "));
     assert!(none.source().is_some());
     assert!(EncodeError::Ended.source().is_none());

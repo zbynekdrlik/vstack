@@ -2,7 +2,7 @@ use std::fmt;
 
 use card_share::PixelFormat;
 
-use crate::{Profile, HIGHEST_RATE};
+use crate::{Profile, HIGHEST_RATE, LARGEST_SIDE};
 
 /// What is wrong with [`crate::Settings`], or with a change of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,6 +11,8 @@ pub enum SettingsError {
     NoSize { width: u32, height: u32 },
     /// A side of the picture is odd, and the colour has half of it.
     OddSize { width: u32, height: u32 },
+    /// A side of the picture is above [`LARGEST_SIDE`].
+    TooLarge { width: u32, height: u32 },
     /// The card would write a 4:4:4 stream of this width with its colour sheared, and say nothing
     /// (driver 580.196.07, H.264 and H.265 alike). Widths 33 to 64 above a multiple of 64 are good,
     /// so 1280, 1920, 2560 and 3840 are.
@@ -42,6 +44,9 @@ impl fmt::Display for SettingsError {
                 f,
                 "a side of {width}x{height} is odd, the colour has half of it"
             ),
+            SettingsError::TooLarge { width, height } => {
+                write!(f, "a side of {width}x{height} is above {LARGEST_SIDE}")
+            }
             SettingsError::Sheared444 { width } => write!(
                 f,
                 "a card shears the colour of a 4:4:4 stream {width} wide, a multiple of 64 is good"

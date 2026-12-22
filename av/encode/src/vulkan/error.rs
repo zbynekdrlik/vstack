@@ -1,6 +1,6 @@
 use std::fmt;
 
-use card_share::vulkan::ash::{self, vk};
+use card_share::vulkan::ash::vk;
 use card_share::{PixelFormat, ShareSpec};
 use pixelforge::PixelForgeError;
 
@@ -21,7 +21,7 @@ pub enum EncodeError {
     /// again.
     DeviceLost,
     /// No Vulkan loader (`libvulkan.so.1`) on this machine.
-    NoVulkan(ash::LoadingError),
+    NoVulkan(Box<dyn std::error::Error + Send + Sync>),
     /// The program's device was made without this.
     NotEnabled(&'static str),
     /// The card or its driver cannot do what was asked.
@@ -55,6 +55,21 @@ impl EncodeError {
         }
     }
 
+    /// For `map_err`: an error of pixelforge, which is no part of this interface.
+    pub(super) fn library(e: PixelForgeError) -> Self {
+        match e {
+            PixelForgeError::DeviceLost => EncodeError::DeviceLost,
+            PixelForgeError::Vulkan { call, result } => {
+                EncodeError::of(call)(vk::Result::from_raw(result.as_raw()))
+            }
+            // the settings were checked before, so it is this card that has not so much
+            PixelForgeError::NoSuitableDevice(why) | PixelForgeError::InvalidInput(why) => {
+                EncodeError::Unsupported(why)
+            }
+            other => EncodeError::Library(other.to_string()),
+        }
+    }
+
     pub(crate) fn other_picture(spec: &ShareSpec, settings: &Settings) -> Self {
         EncodeError::OtherPicture {
             format: spec.format,
@@ -68,19 +83,6 @@ impl EncodeError {
 impl From<SettingsError> for EncodeError {
     fn from(e: SettingsError) -> Self {
         EncodeError::Settings(e)
-    }
-}
-
-impl From<PixelForgeError> for EncodeError {
-    fn from(e: PixelForgeError) -> Self {
-        match e {
-            PixelForgeError::DeviceLost => EncodeError::DeviceLost,
-            PixelForgeError::Vulkan { call, result } => {
-                EncodeError::of(call)(vk::Result::from_raw(result.as_raw()))
-            }
-            PixelForgeError::NoSuitableDevice(why) => EncodeError::Unsupported(why),
-            other => EncodeError::Library(other.to_string()),
-        }
     }
 }
 
@@ -121,7 +123,7 @@ impl std::error::Error for EncodeError {
         match self {
             EncodeError::Settings(e) => Some(e),
             EncodeError::Vulkan { result, .. } => Some(result),
-            EncodeError::NoVulkan(e) => Some(e),
+            EncodeError::NoVulkan(e) => Some(e.as_ref()),
             _ => None,
         }
     }

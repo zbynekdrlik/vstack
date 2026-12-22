@@ -13,11 +13,13 @@ mod shared;
 mod stream;
 mod writer;
 
+use std::time::Duration;
+
 use card_encode::vulkan::{
     CardEncoder, EncodeDevice, EncodeError, OwnPicture, Packet, Packets, MAX_WAITING,
 };
 use card_encode::{FrameRate, PixelFormat, Profile, Settings, SettingsError, Use};
-use card_share::vulkan::ash::vk::Handle;
+use card_share::vulkan::ash::vk::{self, Handle};
 use decode::decode;
 use film::{encoding, encoding_gpu, Canvas, Film};
 use gpu::{Gpu, LIMIT};
@@ -191,6 +193,83 @@ fn a_444_stream_has_its_colour_in_place_at_the_widths_that_are_let_through() {
             assert!(worst.iter().all(|w| *w > 40.0), "{s:?}: {worst:?}");
         }
     }
+}
+
+/// The scene is too smooth to tell a mean from every second row.
+#[test]
+fn two_rows_of_colour_become_their_mean() {
+    let (gpu, device) = encoding();
+    let s = Settings {
+        input: PixelFormat::Yuv422,
+        width: 640,
+        height: 360,
+        ..SMALL
+    };
+    let (mut encoder, mut packets) = new(&device, s);
+    let mut studio = Studio::new(&gpu, &s);
+    studio.film = Film::striped(&gpu, s.width, s.height);
+    let written = studio.encode_many(&mut encoder, &mut packets, 3);
+    let got = decode(s.profile.codec(), false, (640, 360), &bytes(&written));
+    for [_, cb, cr] in &got {
+        let far = cb.iter().chain(cr).map(|c| c.abs_diff(120)).max();
+        assert!(far <= Some(2), "{far:?} from the mean");
+    }
+}
+
+#[test]
+fn nobody_there_for_the_packets_is_an_error() {
+    let (gpu, device) = encoding();
+    let (mut encoder, packets) = new(&device, SMALL);
+    let mut studio = Studio::new(&gpu, &SMALL);
+    studio.encode(&mut encoder, false).expect("encode");
+    drop(packets);
+    let gone = studio.encode(&mut encoder, false);
+    assert!(matches!(gone, Err(EncodeError::NobodyTakes)), "{gone:?}");
+}
+
+/// The packets' receiver goes while a picture is on its way in. The caller learns no time at which
+/// its images are read, so they have to be when the error comes.
+#[test]
+fn after_an_error_the_images_are_free() {
+    let (gpu, device) = encoding();
+    let (mut encoder, packets) = new(&device, SMALL);
+    let mut canvas = Canvas::new(&gpu, SMALL.input, SMALL.width, SMALL.height);
+    let film = Film::new(&gpu, SMALL.input, SMALL.width, SMALL.height);
+    canvas.draw(&film, 0);
+    canvas.wait();
+    let gate = gpu.timeline();
+    let picture = |opened| OwnPicture {
+        planes: &canvas.planes,
+        after: Some((gate, opened)),
+    };
+    let open = |value| {
+        let info = vk::SemaphoreSignalInfo::default()
+            .semaphore(gate)
+            .value(value);
+        // SAFETY: a live timeline semaphore of this device.
+        unsafe { gpu.device.signal_semaphore(&info) }.expect("open the gate");
+    };
+    // SAFETY: images of this device in GENERAL, drawn once; the thread below opens the gate.
+    let mut encode = |opened| unsafe { encoder.encode(picture(opened), 0, false) };
+    encode(1).expect("encode");
+    let second = encode(1).expect("encode");
+    let gone = std::thread::scope(|threads| {
+        threads.spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            // the third one waits by now for the first to be encoded
+            drop(packets);
+            open(1);
+            std::thread::sleep(Duration::from_millis(400));
+            open(2);
+        });
+        encode(2)
+    });
+    assert!(matches!(gone, Err(EncodeError::NobodyTakes)), "{gone:?}");
+    let read = encoder.wait_read(second.read + 1, Duration::ZERO);
+    assert!(read.expect("wait"), "the third one's images are still read");
+    drop(encoder);
+    // SAFETY: the encoder is gone, so nothing waits for it.
+    unsafe { gpu.device.destroy_semaphore(gate, None) };
 }
 
 #[test]
@@ -473,7 +552,7 @@ fn a_picture_larger_than_the_card_encodes_is_refused() {
     };
     let refused = CardEncoder::new(&device, s);
     println!("{:?}", refused.as_ref().err().map(ToString::to_string));
-    assert!(refused.is_err());
+    assert!(matches!(refused, Err(EncodeError::Unsupported(_))));
     let bad = Settings { rate: 0, ..SMALL };
     let refused = CardEncoder::new(&device, bad).map(|_| ());
     let none = matches!(refused, Err(EncodeError::Settings(SettingsError::NoRate)));

@@ -95,6 +95,10 @@ impl<F> Hand<F> {
     /// Whether one more picture may go in. Asked before it does: a picture the encoder has seen
     /// cannot be left out of the stream.
     pub fn check(&self) -> Result<(), EncodeError> {
+        // the receiver's end has the other one
+        if Arc::strong_count(&self.waiting) == 1 {
+            return Err(EncodeError::NobodyTakes);
+        }
         if self.waiting.load(Ordering::Relaxed) < MAX_WAITING {
             Ok(())
         } else {
@@ -134,7 +138,7 @@ impl<F: Future<Output = pixelforge::error::Result<EncodedPacket>> + Unpin> Queue
             return Ok(None);
         };
         self.waiting.fetch_sub(1, Ordering::Relaxed);
-        let written = written?;
+        let written = written.map_err(EncodeError::library)?;
         Ok(Some(Packet {
             number: handed.number,
             grid_ns: handed.grid_ns,
