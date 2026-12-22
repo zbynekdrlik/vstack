@@ -41,7 +41,7 @@ pub struct Pause {
     pub frame: Duration,
     /// The source's sound frames the SDK threw away since the last look, because vdisplay took
     /// them too late.
-    pub dropped: u64,
+    pub dropped: u32,
 }
 
 impl Pause {
@@ -80,18 +80,13 @@ impl Arrivals {
     /// bursts of a frame or two, so a pause is more than two frames' length and [`JITTER`].
     /// `dropped` reads how many sound frames the SDK has thrown away so far: asked at the first
     /// frame and at a pause only.
-    pub fn note(
-        &mut self,
-        a: &ReceivedAudio,
-        at: Instant,
-        dropped: impl FnOnce() -> i64,
-    ) -> Option<Pause> {
+    pub fn note(&mut self, a: &ReceivedAudio, at: Instant, dropped: i64) -> Option<Pause> {
         let us = u64::from(a.samples_per_channel) * 1_000_000 / u64::from(a.sample_rate.max(1));
         let length = Duration::from_micros(us);
         let stamp = stamp_ns(a.timestamp_100ns);
         let Some((last_at, last_stamp, last_length)) = self.last.replace((at, stamp, length))
         else {
-            self.dropped = dropped();
+            self.dropped = dropped;
             return None;
         };
         let arrivals = at.saturating_duration_since(last_at);
@@ -99,7 +94,7 @@ impl Arrivals {
         if arrivals <= frame * 2 + JITTER {
             return None;
         }
-        let dropped_before = std::mem::replace(&mut self.dropped, dropped());
+        let dropped_before = std::mem::replace(&mut self.dropped, dropped);
         Some(Pause {
             arrivals,
             sender: last_stamp
@@ -107,7 +102,7 @@ impl Arrivals {
                 .and_then(|(before, now)| u64::try_from(now - before).ok())
                 .map(Duration::from_nanos),
             frame,
-            dropped: u64::try_from(self.dropped - dropped_before).unwrap_or(0),
+            dropped: u32::try_from(self.dropped - dropped_before).unwrap_or(0),
         })
     }
 }
