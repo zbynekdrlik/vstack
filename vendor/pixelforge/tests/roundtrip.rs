@@ -81,7 +81,7 @@ fn roundtrip_top_quality_level(
 ) -> Result<(), Box<dyn std::error::Error>> {
     common::init_logging();
     let context = VideoContextBuilder::new().require_encode(codec).build()?;
-    let levels = context.encode_quality_levels(codec, ChromaFormat::Yuv420, BitDepth::Eight);
+    let levels = context.encode_quality_levels(codec, ChromaFormat::Yuv420, BitDepth::Eight, false);
     let b_frames = context.supports_b_frames(codec, ChromaFormat::Yuv420, BitDepth::Eight);
     drop(context);
     assert!(

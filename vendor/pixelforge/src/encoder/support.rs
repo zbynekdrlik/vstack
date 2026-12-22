@@ -45,7 +45,8 @@ impl VideoContext {
         if !self.supports_encode(codec) {
             return false;
         }
-        let result = self.query_encode_profile(codec, chroma_format, bit_depth, None, |_, _| ());
+        let result =
+            self.query_encode_profile(codec, chroma_format, bit_depth, false, None, |_, _| ());
         report(
             &format!("{codec:?} encode {chroma_format:?} {bit_depth:?}"),
             result,
@@ -68,9 +69,10 @@ impl VideoContext {
         if !self.supports_encode(codec) {
             return BFrameSupport::None;
         }
-        let result = self.query_encode_profile(codec, chroma_format, bit_depth, None, |_, caps| {
-            caps.b_frames
-        });
+        let result =
+            self.query_encode_profile(codec, chroma_format, bit_depth, false, None, |_, caps| {
+                caps.b_frames
+            });
         report(
             &format!("{codec:?} B-frames {chroma_format:?} {bit_depth:?}"),
             result,
@@ -82,19 +84,27 @@ impl VideoContext {
     /// chroma format and bit depth: what
     /// [`EncodeConfig::with_quality_level`](crate::EncodeConfig::with_quality_level)
     /// accepts is less than this. 0 where the device cannot encode the
-    /// profile.
+    /// profile. `h264_constrained_baseline` is what
+    /// [`EncodeConfig::h264_constrained_baseline`](crate::EncodeConfig::h264_constrained_baseline)
+    /// will be.
     pub fn encode_quality_levels(
         &self,
         codec: Codec,
         chroma_format: ChromaFormat,
         bit_depth: BitDepth,
+        h264_constrained_baseline: bool,
     ) -> u32 {
         if !self.supports_encode(codec) {
             return 0;
         }
-        let result = self.query_encode_profile(codec, chroma_format, bit_depth, None, |_, caps| {
-            caps.max_quality_levels
-        });
+        let result = self.query_encode_profile(
+            codec,
+            chroma_format,
+            bit_depth,
+            h264_constrained_baseline,
+            None,
+            |_, caps| caps.max_quality_levels,
+        );
         report(
             &format!("{codec:?} quality levels {chroma_format:?} {bit_depth:?}"),
             result,
@@ -102,8 +112,8 @@ impl VideoContext {
         .unwrap_or(0)
     }
 
-    /// Build the profile an encoder would request for `codec`, `chroma_format`
-    /// and `bit_depth`, ask the driver for its capabilities, and on success
+    /// Build the profile an encoder would request for `codec`, `chroma_format`,
+    /// `bit_depth` and `h264_constrained_baseline`, ask the driver for its capabilities, and on success
     /// hand the profile to `then` for any further query about it.
     ///
     /// `then` also gets what else the query says about the profile.
@@ -120,6 +130,7 @@ impl VideoContext {
         codec: Codec,
         chroma_format: ChromaFormat,
         bit_depth: BitDepth,
+        h264_constrained_baseline: bool,
         mut rgb_caps: Option<&mut vk::VideoEncodeRgbConversionCapabilitiesVALVE<'static>>,
         then: impl FnOnce(&vk::VideoProfileInfoKHR<'_>, ProfileCaps) -> R,
     ) -> Result<R, ProfileQueryError> {
@@ -168,7 +179,7 @@ impl VideoContext {
             Codec::H264 => query!(
                 vk::VideoCodecOperationFlagsKHR::ENCODE_H264,
                 vk::VideoEncodeH264ProfileInfoKHR::default()
-                    .std_profile_idc(h264_profile_idc(chroma_format, false)),
+                    .std_profile_idc(h264_profile_idc(chroma_format, h264_constrained_baseline)),
                 vk::VideoEncodeH264CapabilitiesKHR::default(),
                 h264_support
             ),

@@ -16,7 +16,8 @@ pub enum Codec {
 pub enum Profile {
     /// H.264 constrained baseline, 4:2:0: what every phone and browser decodes, and what WebRTC
     /// falls back to. It needs more bits than [`Profile::H264High`] for the same picture. The
-    /// stream's `profile-level-id` starts with `42c0`.
+    /// stream's `profile-level-id` starts with `42c0`, and its level is 4.1 (`29`) or higher also for
+    /// a small picture.
     H264ConstrainedBaseline,
     /// H.264 High, 4:2:0.
     H264High,

@@ -1,6 +1,10 @@
 ---
 paths:
   - "av/encode/**"
+  - "vendor/pixelforge/**"
+  - "vendor/pixelforge.patch"
+  - "vendor/PIXELFORGE.md"
+  - "scripts/pixelforge-copy.sh"
 ---
 
 # Card encode (vstack#131): H.264 and H.265 written on the graphics card

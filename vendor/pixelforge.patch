@@ -1,3 +1,16 @@
+diff --git a/examples/query_capabilities.rs b/examples/query_capabilities.rs
+index 2bd490c..7763753 100644
+--- a/examples/query_capabilities.rs
++++ b/examples/query_capabilities.rs
+@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+                 println!(
+                     "  encode {chroma_format:?} {bit_depth:?}: B-frames {:?}, {} quality levels",
+                     context.supports_b_frames(codec, chroma_format, bit_depth),
+-                    context.encode_quality_levels(codec, chroma_format, bit_depth),
++                    context.encode_quality_levels(codec, chroma_format, bit_depth, false),
+                 );
+             }
+         }
 diff --git a/src/encoder/h264/init.rs b/src/encoder/h264/init.rs
 index e324be4..e23b314 100644
 --- a/src/encoder/h264/init.rs
@@ -127,14 +140,17 @@ index 90e0bf9..d88ee80 100644
      }
  
 diff --git a/src/encoder/profile.rs b/src/encoder/profile.rs
-index b15378c..578ad69 100644
+index b15378c..b752fba 100644
 --- a/src/encoder/profile.rs
 +++ b/src/encoder/profile.rs
-@@ -9,8 +9,11 @@ use crate::error::{PixelForgeError, Result};
+@@ -8,9 +8,13 @@ use super::{BitDepth, ChromaFormat, Codec, EncodeConfig};
+ use crate::error::{PixelForgeError, Result};
  use ash::vk;
  
- /// H.264 profile for a pixel format: High 4:4:4 Predictive for 4:4:4, High otherwise.
+-/// H.264 profile for a pixel format: High 4:4:4 Predictive for 4:4:4, High otherwise.
 -pub(crate) fn h264_profile_idc(chroma_format: ChromaFormat) -> u32 {
++/// H.264 profile for a pixel format: High 4:4:4 Predictive for 4:4:4, else High,
++/// or constrained baseline for 4:2:0 when `baseline` asks for it.
 +pub(crate) fn h264_profile_idc(chroma_format: ChromaFormat, baseline: bool) -> u32 {
      match chroma_format {
 +        ChromaFormat::Yuv420 if baseline => {
@@ -143,7 +159,7 @@ index b15378c..578ad69 100644
          ChromaFormat::Yuv444 => {
              ash::vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH_444_PREDICTIVE
          }
-@@ -93,8 +96,10 @@ impl EncodeProfile {
+@@ -93,8 +97,10 @@ impl EncodeProfile {
                  .chroma_subsampling(config.chroma_format.into())
                  .luma_bit_depth(bit_depth)
                  .chroma_bit_depth(bit_depth),
@@ -156,16 +172,130 @@ index b15378c..578ad69 100644
              h265: vk::VideoEncodeH265ProfileInfoKHR::default().std_profile_idc(h265_idc),
              av1: vk::VideoEncodeAV1ProfileInfoKHR::default()
                  .std_profile(av1_profile(config.chroma_format)),
+diff --git a/src/encoder/rgb.rs b/src/encoder/rgb.rs
+index 5c675da..14278c8 100644
+--- a/src/encoder/rgb.rs
++++ b/src/encoder/rgb.rs
+@@ -187,6 +187,7 @@ impl VideoContext {
+             codec,
+             ChromaFormat::Yuv420,
+             bit_depth,
++            false,
+             Some(&mut caps),
+             |profile, _| {
+                 query_supported_video_formats(
 diff --git a/src/encoder/support.rs b/src/encoder/support.rs
-index 18a9b81..0919167 100644
+index 18a9b81..d873164 100644
 --- a/src/encoder/support.rs
 +++ b/src/encoder/support.rs
-@@ -168,7 +168,7 @@ impl VideoContext {
+@@ -45,7 +45,8 @@ impl VideoContext {
+         if !self.supports_encode(codec) {
+             return false;
+         }
+-        let result = self.query_encode_profile(codec, chroma_format, bit_depth, None, |_, _| ());
++        let result =
++            self.query_encode_profile(codec, chroma_format, bit_depth, false, None, |_, _| ());
+         report(
+             &format!("{codec:?} encode {chroma_format:?} {bit_depth:?}"),
+             result,
+@@ -68,9 +69,10 @@ impl VideoContext {
+         if !self.supports_encode(codec) {
+             return BFrameSupport::None;
+         }
+-        let result = self.query_encode_profile(codec, chroma_format, bit_depth, None, |_, caps| {
+-            caps.b_frames
+-        });
++        let result =
++            self.query_encode_profile(codec, chroma_format, bit_depth, false, None, |_, caps| {
++                caps.b_frames
++            });
+         report(
+             &format!("{codec:?} B-frames {chroma_format:?} {bit_depth:?}"),
+             result,
+@@ -82,19 +84,27 @@ impl VideoContext {
+     /// chroma format and bit depth: what
+     /// [`EncodeConfig::with_quality_level`](crate::EncodeConfig::with_quality_level)
+     /// accepts is less than this. 0 where the device cannot encode the
+-    /// profile.
++    /// profile. `h264_constrained_baseline` is what
++    /// [`EncodeConfig::h264_constrained_baseline`](crate::EncodeConfig::h264_constrained_baseline)
++    /// will be.
+     pub fn encode_quality_levels(
+         &self,
+         codec: Codec,
+         chroma_format: ChromaFormat,
+         bit_depth: BitDepth,
++        h264_constrained_baseline: bool,
+     ) -> u32 {
+         if !self.supports_encode(codec) {
+             return 0;
+         }
+-        let result = self.query_encode_profile(codec, chroma_format, bit_depth, None, |_, caps| {
+-            caps.max_quality_levels
+-        });
++        let result = self.query_encode_profile(
++            codec,
++            chroma_format,
++            bit_depth,
++            h264_constrained_baseline,
++            None,
++            |_, caps| caps.max_quality_levels,
++        );
+         report(
+             &format!("{codec:?} quality levels {chroma_format:?} {bit_depth:?}"),
+             result,
+@@ -102,8 +112,8 @@ impl VideoContext {
+         .unwrap_or(0)
+     }
+ 
+-    /// Build the profile an encoder would request for `codec`, `chroma_format`
+-    /// and `bit_depth`, ask the driver for its capabilities, and on success
++    /// Build the profile an encoder would request for `codec`, `chroma_format`,
++    /// `bit_depth` and `h264_constrained_baseline`, ask the driver for its capabilities, and on success
+     /// hand the profile to `then` for any further query about it.
+     ///
+     /// `then` also gets what else the query says about the profile.
+@@ -120,6 +130,7 @@ impl VideoContext {
+         codec: Codec,
+         chroma_format: ChromaFormat,
+         bit_depth: BitDepth,
++        h264_constrained_baseline: bool,
+         mut rgb_caps: Option<&mut vk::VideoEncodeRgbConversionCapabilitiesVALVE<'static>>,
+         then: impl FnOnce(&vk::VideoProfileInfoKHR<'_>, ProfileCaps) -> R,
+     ) -> Result<R, ProfileQueryError> {
+@@ -168,7 +179,7 @@ impl VideoContext {
              Codec::H264 => query!(
                  vk::VideoCodecOperationFlagsKHR::ENCODE_H264,
                  vk::VideoEncodeH264ProfileInfoKHR::default()
 -                    .std_profile_idc(h264_profile_idc(chroma_format)),
-+                    .std_profile_idc(h264_profile_idc(chroma_format, false)),
++                    .std_profile_idc(h264_profile_idc(chroma_format, h264_constrained_baseline)),
                  vk::VideoEncodeH264CapabilitiesKHR::default(),
                  h264_support
              ),
+diff --git a/tests/encode_format_support.rs b/tests/encode_format_support.rs
+index a9b8ff1..f03e975 100644
+--- a/tests/encode_format_support.rs
++++ b/tests/encode_format_support.rs
+@@ -87,7 +87,8 @@ fn quality_levels_match_encoder_creation() {
+         .expect("no Vulkan video device");
+ 
+     for codec in [Codec::H264, Codec::H265, Codec::AV1] {
+-        let levels = context.encode_quality_levels(codec, ChromaFormat::Yuv420, BitDepth::Eight);
++        let levels =
++            context.encode_quality_levels(codec, ChromaFormat::Yuv420, BitDepth::Eight, false);
+         eprintln!("{codec:?}: {levels} quality levels");
+         if !context.supports_encode(codec) {
+             assert_eq!(levels, 0, "{codec:?}: no encode, but quality levels");
+diff --git a/tests/roundtrip.rs b/tests/roundtrip.rs
+index 16d4b65..f524fb7 100644
+--- a/tests/roundtrip.rs
++++ b/tests/roundtrip.rs
+@@ -81,7 +81,7 @@ fn roundtrip_top_quality_level(
+ ) -> Result<(), Box<dyn std::error::Error>> {
+     common::init_logging();
+     let context = VideoContextBuilder::new().require_encode(codec).build()?;
+-    let levels = context.encode_quality_levels(codec, ChromaFormat::Yuv420, BitDepth::Eight);
++    let levels = context.encode_quality_levels(codec, ChromaFormat::Yuv420, BitDepth::Eight, false);
+     let b_frames = context.supports_b_frames(codec, ChromaFormat::Yuv420, BitDepth::Eight);
+     drop(context);
+     assert!(

@@ -4,7 +4,8 @@
   (https://static.crates.io/crates/pixelforge/pixelforge-0.16.0.crate, sha256
   `c18b0b4f9aea0273b778e5d9d02242a979a4db469689b9313b33fd1f0992b96f`, as Cargo.lock had it), made from
   commit `77a8dc0c69168e3da61175b557c1e592a9f8e6e8` of https://github.com/hgaiser/pixelforge.
-- **Licence:** `BSD-2-Clause AND MIT` as its `Cargo.toml` says; the text is `pixelforge/LICENSE`.
+- **Licence:** `BSD-2-Clause AND MIT` as its `Cargo.toml` says; the texts are
+  `pixelforge/LICENSE` and, for the pyrowave shaders (MIT), `pixelforge/shader/pyrowave/LICENSE`.
 - **`pixelforge/`** is every file of the package, with `pixelforge.patch` applied and nothing else.
   Nothing is left out: `src/lib.rs` names a file in `tests/`, and `cargo fmt --all` reads all targets.
 - **`pixelforge.patch`** adds H.264 constrained baseline (`EncodeConfig::h264_constrained_baseline`):

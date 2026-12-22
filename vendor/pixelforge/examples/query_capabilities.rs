@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!(
                     "  encode {chroma_format:?} {bit_depth:?}: B-frames {:?}, {} quality levels",
                     context.supports_b_frames(codec, chroma_format, bit_depth),
-                    context.encode_quality_levels(codec, chroma_format, bit_depth),
+                    context.encode_quality_levels(codec, chroma_format, bit_depth, false),
                 );
             }
         }

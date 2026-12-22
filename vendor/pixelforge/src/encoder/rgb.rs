@@ -187,6 +187,7 @@ impl VideoContext {
             codec,
             ChromaFormat::Yuv420,
             bit_depth,
+            false,
             Some(&mut caps),
             |profile, _| {
                 query_supported_video_formats(

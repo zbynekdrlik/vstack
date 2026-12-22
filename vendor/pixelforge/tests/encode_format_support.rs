@@ -87,7 +87,8 @@ fn quality_levels_match_encoder_creation() {
         .expect("no Vulkan video device");
 
     for codec in [Codec::H264, Codec::H265, Codec::AV1] {
-        let levels = context.encode_quality_levels(codec, ChromaFormat::Yuv420, BitDepth::Eight);
+        let levels =
+            context.encode_quality_levels(codec, ChromaFormat::Yuv420, BitDepth::Eight, false);
         eprintln!("{codec:?}: {levels} quality levels");
         if !context.supports_encode(codec) {
             assert_eq!(levels, 0, "{codec:?}: no encode, but quality levels");

@@ -8,7 +8,8 @@ use super::{BitDepth, ChromaFormat, Codec, EncodeConfig};
 use crate::error::{PixelForgeError, Result};
 use ash::vk;
 
-/// H.264 profile for a pixel format: High 4:4:4 Predictive for 4:4:4, High otherwise.
+/// H.264 profile for a pixel format: High 4:4:4 Predictive for 4:4:4, else High,
+/// or constrained baseline for 4:2:0 when `baseline` asks for it.
 pub(crate) fn h264_profile_idc(chroma_format: ChromaFormat, baseline: bool) -> u32 {
     match chroma_format {
         ChromaFormat::Yuv420 if baseline => {
