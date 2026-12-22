@@ -131,7 +131,9 @@ struct Feed {
     untimed: bool,
     /// Its last picture with one, while the outputs have a common span.
     placed: Option<Placed>,
-    /// When a picture last came that left a refresh free before it.
+    /// When a picture last came that left a refresh free before it. From a sender a little
+    /// faster than the outputs whose timecodes wobble (61 a second), such gaps come and go, and
+    /// the delay moves by one refresh with them.
     free: Option<i64>,
     /// Its own sender's step, once it has another one than the rest.
     least: Option<Least>,

@@ -279,8 +279,8 @@ impl Counters {
         Self::add(&self.lost[place as usize], n);
     }
 
-    /// The frames lost since the last line, by place, and those a wall showed a refresh later;
-    /// `None` for none, or within [`LOST_LOG_EVERY`] of it (they add up meanwhile).
+    /// The frames lost since the last line, by place, those a wall showed a refresh later, and
+    /// those with a timecode no other output had; `None` for none, or within [`LOST_LOG_EVERY`] of it (they add up meanwhile).
     pub fn lost_line(&self, told: &mut Told, now: Instant) -> Option<String> {
         let soon = |t| now.saturating_duration_since(t) < LOST_LOG_EVERY;
         if told.at.is_some_and(soon) {
@@ -293,20 +293,19 @@ impl Counters {
             .collect();
         let [later, alone] =
             [&self.wall_later, &self.wall_alone].map(|a| a.load(Ordering::Relaxed));
-        let was = std::mem::take(told);
-        let mut line = format!("video: pictures not shown: {}", parts.join(", "));
-        if later > was.later {
-            let (later, alone) = (later - was.later, alone.saturating_sub(was.alone));
-            line = if parts.is_empty() {
-                "video:".into()
-            } else {
-                line + ";"
-            };
-            line += &format!(
-                " {later} shown a refresh later, theirs was taken; {alone} with a timecode no other output had"
-            );
-        } else if parts.is_empty() {
-            *told = was;
+        let mut line = Vec::new();
+        if !parts.is_empty() {
+            line.push(format!("pictures not shown: {}", parts.join(", ")));
+        }
+        if later > told.later {
+            let n = later - told.later;
+            line.push(format!("{n} shown a refresh later, theirs was taken"));
+        }
+        if alone > told.alone {
+            let n = alone - told.alone;
+            line.push(format!("{n} with a timecode no other output had"));
+        }
+        if line.is_empty() {
             return None;
         }
         *told = Told {
@@ -315,7 +314,7 @@ impl Counters {
             later,
             alone,
         };
-        Some(line)
+        Some(format!("video: {}", line.join("; ")))
     }
 
     pub fn add(counter: &AtomicU64, n: u64) {
