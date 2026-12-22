@@ -44,11 +44,11 @@ impl Requirements {
         let needs = builder()
             .device_requirements(&theirs.entry, &theirs.instance, theirs.physical)
             .map_err(EncodeError::library)?;
-        let mut full = vk::PhysicalDeviceYcbcr2Plane444FormatsFeaturesEXT::default();
-        let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut full);
-        // SAFETY: the caller's contract.
-        unsafe { instance.get_physical_device_features2(physical, &mut features) };
-        if full.ycbcr2plane444_formats == vk::FALSE {
+        // the library leaves it out when the card has not the feature
+        if !needs
+            .extensions
+            .contains(&ash::ext::ycbcr_2plane_444_formats::NAME)
+        {
             let why = "it has no 4:4:4 pictures of two planes";
             return Err(EncodeError::Unsupported(why.into()));
         }

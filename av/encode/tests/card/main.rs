@@ -210,6 +210,7 @@ fn two_rows_of_colour_become_their_mean() {
     studio.film = Film::striped(&gpu, s.width, s.height);
     let written = studio.encode_many(&mut encoder, &mut packets, 3);
     let got = decode(s.profile.codec(), false, (640, 360), &bytes(&written));
+    assert_eq!(got.len(), 3);
     for [_, cb, cr] in &got {
         let far = cb.iter().chain(cr).map(|c| c.abs_diff(120)).max();
         assert!(far <= Some(2), "{far:?} from the mean");
