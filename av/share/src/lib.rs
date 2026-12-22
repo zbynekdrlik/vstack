@@ -1,0 +1,74 @@
+//! Pictures in graphics card memory for other programs on the same box (vstack#131). One writer
+//! draws; several readers, running as other users, take the newest picture on the card.
+//!
+//! This is the part that needs no card: the name, the socket, the shared header and the rules of
+//! the slots. The card's memory and semaphores pass through here as descriptors and bytes this
+//! crate does not look into ([`Handout`]).
+//!
+//! **Transport.** The [`ShareWriter`] listens on a unix socket under a fixed name ([`ShareName`]).
+//! A reader that connects gets one answer: a small sealed memfd (the header), the writer's
+//! descriptors and its bytes. Then it gets a one-byte message for each new picture. The open
+//! connection is the attachment; [`ShareWriter::readers`] counts them. A thread of the writer's own
+//! does all of this, so a dead, stopped or misbehaving reader costs only its own connection.
+//!
+//! **The writer never waits.** It goes round its slots and never looks at a reader. Each slot has a
+//! generation, 0 while the slot is written; a reader sees by it that the writer came round.
+//!
+//! **The reader's rules.** A picture is committed when its work was handed to the card, which is
+//! before the card has finished it. So for each picture, in this order:
+//!
+//! 1. Take it with [`ShareReader::newest`].
+//! 2. See on the CPU, with a time limit, that the writer's timeline semaphore has reached
+//!    [`Picture::timeline_value`]. Until then hand the card no work on this slot, also no work that
+//!    waits for that value there: a writer that dies between its submit and its signal never
+//!    reaches it, and the reader would hang with it. When the limit passes, drop the picture.
+//! 3. Hand the card the work that reads the slot and wait until it has **finished** (its fence).
+//! 4. Only now ask [`ShareReader::still_valid`]. Asked after the submit alone, it can say yes and
+//!    the writer comes round while the copy still runs. When it says no, drop the result and take
+//!    the newest picture.
+//!
+//! A new writer has new memory. [`Reconnecting`] connects again by itself and says when it did.
+//!
+//! ```no_run
+//! # fn main() -> Result<(), card_share::ShareError> {
+//! use card_share::{Event, Reconnecting, ShareName};
+//! use std::time::Duration;
+//! let mut share = Reconnecting::new(ShareName::new("vswitcher/crew")?, Duration::from_millis(500));
+//! loop {
+//!     match share.wait(Duration::from_millis(100)) {
+//!         Event::Connected => { /* import share.reader_mut()'s descriptors; forget the old ones */ }
+//!         Event::Fresh => {
+//!             let Some(reader) = share.reader() else { continue };
+//!             let Some(picture) = reader.newest() else { continue };
+//!             // the timeline on the CPU, the copy, its fence (rules 2 and 3), then:
+//!             if reader.still_valid(&picture) { /* the copy is picture.number */ }
+//!         }
+//!         Event::Quiet => {}
+//!         Event::Down(why) => eprintln!("{why}"),
+//!     }
+//! }
+//! # }
+//! ```
+
+#![cfg(target_os = "linux")]
+
+mod error;
+mod header;
+mod log_budget;
+mod name;
+mod reader;
+mod reconnect;
+mod server;
+mod slots;
+mod wire;
+mod writer;
+
+pub use error::ShareError;
+pub use header::{PixelFormat, ShareSpec, MAX_SLOTS, MIN_SLOTS};
+pub use name::{ShareName, DEFAULT_BASE};
+pub use reader::ShareReader;
+pub use reconnect::{Event, Reconnecting};
+pub use server::MAX_READERS;
+pub use slots::{Picture, PictureInfo};
+pub use wire::{Handout, MAX_BLOB, MAX_DESCRIPTORS};
+pub use writer::ShareWriter;

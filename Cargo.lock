@@ -407,6 +407,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "card-share"
+version = "1.9.28"
+dependencies = [
+ "rustix 1.1.6",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "cast"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

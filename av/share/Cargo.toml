@@ -1,0 +1,26 @@
+[package]
+name = "card-share"
+version.workspace = true
+edition.workspace = true
+description = "Pictures in graphics card memory for other programs on the same box (vstack#131): one writer, several readers, found by a fixed name. So far the part that needs no card: names, socket, header, slots"
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+# Prints what a reader is told about a share (rate, missed pictures): the check on a box and the
+# process the tests kill and stop. It never touches the card.
+[[bin]]
+name = "card-share-read"
+path = "src/bin/card-share-read.rs"
+
+# Linux only: memfd seals, eventfd, SCM_RIGHTS. On another system the crate is empty.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["event", "fs", "mm", "net"] }
+tracing = "0.1"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1.1", features = ["event", "fs", "mm", "net", "process"] }
+tempfile = "3.9"
+tracing-subscriber = "0.3"

@@ -89,6 +89,8 @@ jobs:
         run: cargo nextest run --locked -p av-ndi
       - name: Run tests (frame-tap)
         run: cargo nextest run --locked -p frame-tap
+      - name: Run tests (card-share)
+        run: cargo nextest run --locked -p card-share
       - name: Run tests (preview-layout)
         run: cargo nextest run --locked -p preview-layout
       - name: Run tests (vdisplay)

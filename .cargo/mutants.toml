@@ -15,6 +15,8 @@ exclude_globs = [
   "vcapture/src/bin/frame-probe.rs", "vcapture/src/bin/jxs-recv-probe.rs",
   # vstack#114: prints what a reader gets from the frame tap; a test runs it, its sums are for eyes.
   "av/tap/src/bin/frame-tap-read.rs",
+  # vstack#131: the same for a card share.
+  "av/share/src/bin/card-share-read.rs",
 ]
 # cargo-mutants builds in copies of the tree with a cold target dir, so no CI cache step helps it.
 
