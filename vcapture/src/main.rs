@@ -398,6 +398,7 @@ async fn main() -> Result<()> {
         jxs_env,
         config_api,
         power: Arc::clone(power.switch()),
+        first_open: Arc::default(),
     };
     // the stop's own limit, for a run that hangs before it comes to its joins
     let stopping = Arc::clone(power.switch());
@@ -422,6 +423,9 @@ async fn main() -> Result<()> {
             let result = side.power.follow(
                 |running| side.run(running),
                 |first| {
+                    if first {
+                        side.first_open.forget();
+                    }
                     if let Some(screen) = &mut screen {
                         screen.keep(first);
                     }
@@ -477,6 +481,7 @@ struct CaptureSide {
     jxs_env: camera_box::jxs_send::EnvSettings,
     config_api: Arc<camera_box::config_api::ConfigApi>,
     power: Arc<camera_box::capture_power::PowerSwitch>,
+    first_open: Arc<camera_box::first_open::FirstOpen>,
 }
 
 /// What one run started and its end waits for.
@@ -494,6 +499,7 @@ impl CaptureSide {
         // as after a start: the strih picture, no press left over from the time off
         camera_box::preview_tap::take_preview_toggle_request();
         self.preview_switch.reset();
+        camera_box::capture_power::sleep_while(running, self.first_open.pause());
         let mut started = Started::default();
         if let Err(e) = run_capture_loop(self, running, &mut started) {
             if running.load(Ordering::Relaxed) {
@@ -896,6 +902,8 @@ fn run_capture_loop(
     // #944 — the capture loop stamps this on every actual emit; `wedge_watchdog_epoch` (Copy)
     // moves into the closure so both the stamp here and the watchdog poll share one epoch.
     let emit_liveness_capture = Arc::clone(&emit_liveness);
+    let first_open = Arc::clone(&side.first_open);
+    let power = Arc::clone(&side.power);
     let preview_tap_capture = Arc::clone(&preview_tap);
     let capture_thread = std::thread::Builder::new().name("capture".into());
     let capture_handle = capture_thread.spawn(move || {
@@ -1821,8 +1829,16 @@ fn run_capture_loop(
             // watchdog, so a stream corrupted from its first buffer (a re-plugged card) restarts
             // and re-opens the device instead of staying black.
             if capture.corrupted_frames() > corrupted_before {
-                emit_liveness_capture
-                    .note_corrupted(wedge_watchdog_epoch.elapsed().as_nanos() as u64);
+                let now_ns = wedge_watchdog_epoch.elapsed().as_nanos() as u64;
+                emit_liveness_capture.note_corrupted(now_ns);
+                // vstack#134 — after a boot that can be the card's first open: open it again.
+                if let Some(n) = first_open.again(&emit_liveness_capture, now_ns) {
+                    tracing::warn!(
+                        "the capture card gave only corrupted buffers since it was opened: opening \
+                         it again, try {n} (vstack#134)"
+                    );
+                    power.reopen();
+                }
             }
 
             match result {
@@ -1844,6 +1860,7 @@ fn run_capture_loop(
                     // return-based heartbeat cannot see. Shared #945 watchdog epoch so the poll can
                     // subtract it.
                     if frame_dispatched {
+                        first_open.forget();
                         emit_liveness_capture
                             .note_emit(wedge_watchdog_epoch.elapsed().as_nanos() as u64);
                     }

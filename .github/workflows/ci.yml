@@ -41,6 +41,9 @@ jobs:
           key: lint
       - name: Check formatting
         run: cargo fmt --all -- --check
+      # Another author's code with one change of ours: nobody edits it unseen (vstack#131).
+      - name: Check that vendor/pixelforge is the published crate and our patch
+        run: scripts/pixelforge-copy.sh check
       - name: Clippy (all crates, all features)
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       # camera-box-jxs without the codec: the build the OBS side and a non-Linux target see.
@@ -229,10 +232,11 @@ jobs:
       # Ignored (vstack#131): card-share's code that only runs on a graphics card, which CI has not;
       # its tests run by hand on dev1 (.claude/rules/card-share.md). Its layouts and the core count.
       # Likewise card-encode's (.claude/rules/card-encode.md). Its settings, packets and errors count.
+      # vendor/pixelforge is another author's code.
       - name: Coverage (fails under the threshold)
         run: >-
           cargo llvm-cov nextest --locked --workspace --exclude vcapture --all-features
-          --ignore-filename-regex 'av/share/src/vulkan/(device|dmabuf|image|timeline|writer|reader)\.rs|av/encode/src/vulkan/(device|encoder|image|load)\.rs'
+          --ignore-filename-regex 'av/share/src/vulkan/(device|dmabuf|image|timeline|writer|reader)\.rs|av/encode/src/vulkan/(device|encoder|image|load)\.rs|vendor/pixelforge/'
           --fail-under-lines 93
 
   cambox-coverage:

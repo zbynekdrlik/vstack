@@ -14,6 +14,11 @@ pub enum Codec {
 /// The codec's profile, which says also how much colour the stream has. All 8 bit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
+    /// H.264 constrained baseline, 4:2:0: what every phone and browser decodes, and what WebRTC
+    /// falls back to. It needs more bits than [`Profile::H264High`] for the same picture. The
+    /// stream's `profile-level-id` starts with `42c0`, and its level is 4.1 (`29`) or higher also for
+    /// a small picture.
+    H264ConstrainedBaseline,
     /// H.264 High, 4:2:0.
     H264High,
     /// H.264 High 4:4:4 Predictive. Browsers and phones do not decode it.
@@ -27,7 +32,9 @@ pub enum Profile {
 impl Profile {
     pub fn codec(self) -> Codec {
         match self {
-            Profile::H264High | Profile::H264High444 => Codec::H264,
+            Profile::H264ConstrainedBaseline | Profile::H264High | Profile::H264High444 => {
+                Codec::H264
+            }
             Profile::H265Main | Profile::H265Main444 => Codec::H265,
         }
     }

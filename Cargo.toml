@@ -8,10 +8,13 @@
 members = ["av/burn", "av/capture", "av/marker", "av/ndi", "av/tap", "av/share", "av/encode", "av/preview", "jxs/sys", "jxs/link", "jxs/recv-ffi", "jxs/send-ffi", "rig/core", "rig/service", "display/vdisplay", "display/vdisplay-config", "vcapture"]
 resolver = "2"
 # The vdisplay page: a WASM build of its own (Trunk), embedded in vdisplay's release binary.
-exclude = ["display/vdisplay-ui"]
+# pixelforge is another author's code (vendor/PIXELFORGE.md): as a member it would be under our lints,
+# tests and mutants. A worktree under `.claude` has its own copy, which must not take this workspace
+# for its own: `cargo fmt --all` stops there otherwise.
+exclude = ["display/vdisplay-ui", "vendor/pixelforge", ".claude"]
 
 [workspace.package]
-version = "1.9.30"
+version = "1.9.31"
 edition = "2021"
 license = "MIT"
 

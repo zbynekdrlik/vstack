@@ -182,6 +182,13 @@ impl EmitLiveness {
         }
     }
 
+    /// How long the device has given only corrupted buffers, from its first one on; `None` once a
+    /// good frame went out, or with no corrupted one yet.
+    pub fn only_corrupted_ns(&self, now_ns: u64) -> Option<u64> {
+        let armed = self.armed_ns.load(std::sync::atomic::Ordering::Relaxed);
+        (self.last_emit_ns().is_none() && armed != 0).then(|| now_ns.saturating_sub(armed))
+    }
+
     /// The watchdog's poll: `Some` when the output is frozen ([`evaluate_emit_freeze`] against
     /// the last good emit, or, before any, the first corrupted buffer); `None` while disarmed.
     pub fn check(

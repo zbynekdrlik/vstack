@@ -22,7 +22,8 @@
 //! | RGBA | copied into an image between, then converted by the library's shader | encode |
 //!
 //! **The library.** pixelforge writes the stream. None of its types is in this interface, so it can be
-//! replaced.
+//! replaced. It is a copy in this repository, with one change
+//! (`vendor/PIXELFORGE.md`).
 //!
 //! **Tests.** What needs a card is in the test target `card`, which fails without one. CI has no card
 //! and does not run it: run it by hand before a release that changes this module

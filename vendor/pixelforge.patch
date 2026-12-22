@@ -1,0 +1,301 @@
+diff --git a/examples/query_capabilities.rs b/examples/query_capabilities.rs
+index 2bd490c..7763753 100644
+--- a/examples/query_capabilities.rs
++++ b/examples/query_capabilities.rs
+@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+                 println!(
+                     "  encode {chroma_format:?} {bit_depth:?}: B-frames {:?}, {} quality levels",
+                     context.supports_b_frames(codec, chroma_format, bit_depth),
+-                    context.encode_quality_levels(codec, chroma_format, bit_depth),
++                    context.encode_quality_levels(codec, chroma_format, bit_depth, false),
+                 );
+             }
+         }
+diff --git a/src/encoder/h264/init.rs b/src/encoder/h264/init.rs
+index e324be4..e23b314 100644
+--- a/src/encoder/h264/init.rs
++++ b/src/encoder/h264/init.rs
+@@ -1,7 +1,6 @@
+ use super::{H264, MB_SIZE, ReferenceInfo, level};
+ 
+ use crate::converter::RgbFormat;
+-use crate::encoder::EncodeConfig;
+ use crate::encoder::codec::{
+     CodecEncoder, CommonInitRequest, build_encoder_common, check_quality_level, query_video_caps,
+ };
+@@ -10,7 +9,8 @@ use crate::encoder::profile::h264_profile_idc;
+ use crate::encoder::references::ReferenceSet;
+ use crate::encoder::resources::MIN_BITSTREAM_BUFFER_SIZE;
+ use crate::encoder::rgb::RgbConversionCaps;
+-use crate::error::Result;
++use crate::encoder::{ChromaFormat, EncodeConfig};
++use crate::error::{PixelForgeError, Result};
+ use crate::vulkan::VideoContext;
+ use ash::vk;
+ use ash::vk::TaggedStructure;
+@@ -28,8 +28,16 @@ impl H264 {
+             config.dimensions.width, config.dimensions.height, config.chroma_format
+         );
+ 
++        if config.h264_constrained_baseline
++            && (config.chroma_format != ChromaFormat::Yuv420 || config.b_frames > 0)
++        {
++            return Err(PixelForgeError::InvalidInput(
++                "H.264 constrained baseline is 4:2:0 without B-frames".to_string(),
++            ));
++        }
++
+         // Select the profile based on chroma subsampling.
+-        let profile_idc = h264_profile_idc(config.chroma_format);
++        let profile_idc = h264_profile_idc(config.chroma_format, config.h264_constrained_baseline);
+ 
+         let profile = EncodeProfile::new(&config, rgb_input.is_some())?;
+         let profile_info = profile.info();
+@@ -53,8 +61,9 @@ impl H264 {
+         // CAVLC for High 4:4:4 Predictive). Only after the capability query,
+         // which fails for an unsupported profile: a quality level query for one
+         // is invalid (VUID-VkPhysicalDeviceVideoEncodeQualityLevelInfoKHR-pVideoProfile-08259).
+-        let preferred_entropy_cabac =
+-            query_preferred_entropy_cabac(&context, profile_info, config.quality_level);
++        // Baseline has no CABAC.
++        let preferred_entropy_cabac = !config.h264_constrained_baseline
++            && query_preferred_entropy_cabac(&context, profile_info, config.quality_level);
+ 
+         // Scale the bitstream buffer by resolution so a single frame can't overflow (matches AV1).
+         let bitstream_buffer_size = MIN_BITSTREAM_BUFFER_SIZE
+diff --git a/src/encoder/h264/level.rs b/src/encoder/h264/level.rs
+index 642451a..a2d1c61 100644
+--- a/src/encoder/h264/level.rs
++++ b/src/encoder/h264/level.rs
+@@ -70,8 +70,8 @@ pub(super) struct Needs {
+     pub dpb_frames: u32,
+     /// The peak bitrate in bits per second, or 0 if not known (constant QP).
+     pub max_bitrate: u64,
+-    /// `cpbBrVclFactor` of the profile (Table A-2): 1250 for High, 4000 for
+-    /// High 4:4:4 Predictive.
++    /// `cpbBrVclFactor` of the profile (Table A-2): 1000 for Baseline, 1250 for
++    /// High, 4000 for High 4:4:4 Predictive.
+     pub bitrate_factor: u64,
+ }
+ 
+@@ -91,15 +91,18 @@ impl Needs {
+             RateControl::Cbr { bitrate } => u64::from(bitrate),
+             RateControl::Vbr { max, .. } => u64::from(max),
+         };
+-        let high_444 = profile_idc
+-            == ash::vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH_444_PREDICTIVE;
++        let bitrate_factor = match profile_idc {
++            ash::vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_BASELINE => 1000,
++            ash::vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH_444_PREDICTIVE => 4000,
++            _ => 1250,
++        };
+         Self {
+             width_in_mbs: width / 16,
+             height_in_mbs: height / 16,
+             frame_rate: rate.numerator.div_ceil(rate.denominator.max(1)),
+             dpb_frames,
+             max_bitrate,
+-            bitrate_factor: if high_444 { 4000 } else { 1250 },
++            bitrate_factor,
+         }
+     }
+ }
+diff --git a/src/encoder/h264/session_params.rs b/src/encoder/h264/session_params.rs
+index d01b95f..36a065d 100644
+--- a/src/encoder/h264/session_params.rs
++++ b/src/encoder/h264/session_params.rs
+@@ -53,6 +53,12 @@ impl H264 {
+ 
+         let mut sps_flags: ash::vk::native::StdVideoH264SpsFlags = unsafe { std::mem::zeroed() };
+         sps_flags.set_constraint_set3_flag(0);
++        if self.profile_idc()
++            == ash::vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_BASELINE
++        {
++            sps_flags.set_constraint_set0_flag(1);
++            sps_flags.set_constraint_set1_flag(1);
++        }
+         sps_flags.set_direct_8x8_inference_flag(1);
+         sps_flags.set_frame_mbs_only_flag(1);
+         if frame_crop_right > 0 || frame_crop_bottom > 0 {
+diff --git a/src/encoder/mod.rs b/src/encoder/mod.rs
+index 90e0bf9..d88ee80 100644
+--- a/src/encoder/mod.rs
++++ b/src/encoder/mod.rs
+@@ -506,6 +506,9 @@ pub struct EncodeConfig {
+     pub encoder_tuning_mode: EncoderTuningMode,
+     /// The driver's quality level; see [`Self::with_quality_level`].
+     pub quality_level: u32,
++    /// Write H.264 constrained baseline instead of High: no CABAC, no 8x8
++    /// transform. Only for [`Codec::H264`] in 4:2:0 without B-frames.
++    pub h264_constrained_baseline: bool,
+ }
+ 
+ impl EncodeConfig {
+@@ -539,6 +542,7 @@ impl EncodeConfig {
+             encode_content_hint: EncodeContentHint::Default,
+             encoder_tuning_mode: EncoderTuningMode::Default,
+             quality_level: 0,
++            h264_constrained_baseline: false,
+         }
+     }
+ 
+diff --git a/src/encoder/profile.rs b/src/encoder/profile.rs
+index b15378c..b752fba 100644
+--- a/src/encoder/profile.rs
++++ b/src/encoder/profile.rs
+@@ -8,9 +8,13 @@ use super::{BitDepth, ChromaFormat, Codec, EncodeConfig};
+ use crate::error::{PixelForgeError, Result};
+ use ash::vk;
+ 
+-/// H.264 profile for a pixel format: High 4:4:4 Predictive for 4:4:4, High otherwise.
+-pub(crate) fn h264_profile_idc(chroma_format: ChromaFormat) -> u32 {
++/// H.264 profile for a pixel format: High 4:4:4 Predictive for 4:4:4, else High,
++/// or constrained baseline for 4:2:0 when `baseline` asks for it.
++pub(crate) fn h264_profile_idc(chroma_format: ChromaFormat, baseline: bool) -> u32 {
+     match chroma_format {
++        ChromaFormat::Yuv420 if baseline => {
++            ash::vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_BASELINE
++        }
+         ChromaFormat::Yuv444 => {
+             ash::vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH_444_PREDICTIVE
+         }
+@@ -93,8 +97,10 @@ impl EncodeProfile {
+                 .chroma_subsampling(config.chroma_format.into())
+                 .luma_bit_depth(bit_depth)
+                 .chroma_bit_depth(bit_depth),
+-            h264: vk::VideoEncodeH264ProfileInfoKHR::default()
+-                .std_profile_idc(h264_profile_idc(config.chroma_format)),
++            h264: vk::VideoEncodeH264ProfileInfoKHR::default().std_profile_idc(h264_profile_idc(
++                config.chroma_format,
++                config.h264_constrained_baseline,
++            )),
+             h265: vk::VideoEncodeH265ProfileInfoKHR::default().std_profile_idc(h265_idc),
+             av1: vk::VideoEncodeAV1ProfileInfoKHR::default()
+                 .std_profile(av1_profile(config.chroma_format)),
+diff --git a/src/encoder/rgb.rs b/src/encoder/rgb.rs
+index 5c675da..14278c8 100644
+--- a/src/encoder/rgb.rs
++++ b/src/encoder/rgb.rs
+@@ -187,6 +187,7 @@ impl VideoContext {
+             codec,
+             ChromaFormat::Yuv420,
+             bit_depth,
++            false,
+             Some(&mut caps),
+             |profile, _| {
+                 query_supported_video_formats(
+diff --git a/src/encoder/support.rs b/src/encoder/support.rs
+index 18a9b81..d873164 100644
+--- a/src/encoder/support.rs
++++ b/src/encoder/support.rs
+@@ -45,7 +45,8 @@ impl VideoContext {
+         if !self.supports_encode(codec) {
+             return false;
+         }
+-        let result = self.query_encode_profile(codec, chroma_format, bit_depth, None, |_, _| ());
++        let result =
++            self.query_encode_profile(codec, chroma_format, bit_depth, false, None, |_, _| ());
+         report(
+             &format!("{codec:?} encode {chroma_format:?} {bit_depth:?}"),
+             result,
+@@ -68,9 +69,10 @@ impl VideoContext {
+         if !self.supports_encode(codec) {
+             return BFrameSupport::None;
+         }
+-        let result = self.query_encode_profile(codec, chroma_format, bit_depth, None, |_, caps| {
+-            caps.b_frames
+-        });
++        let result =
++            self.query_encode_profile(codec, chroma_format, bit_depth, false, None, |_, caps| {
++                caps.b_frames
++            });
+         report(
+             &format!("{codec:?} B-frames {chroma_format:?} {bit_depth:?}"),
+             result,
+@@ -82,19 +84,27 @@ impl VideoContext {
+     /// chroma format and bit depth: what
+     /// [`EncodeConfig::with_quality_level`](crate::EncodeConfig::with_quality_level)
+     /// accepts is less than this. 0 where the device cannot encode the
+-    /// profile.
++    /// profile. `h264_constrained_baseline` is what
++    /// [`EncodeConfig::h264_constrained_baseline`](crate::EncodeConfig::h264_constrained_baseline)
++    /// will be.
+     pub fn encode_quality_levels(
+         &self,
+         codec: Codec,
+         chroma_format: ChromaFormat,
+         bit_depth: BitDepth,
++        h264_constrained_baseline: bool,
+     ) -> u32 {
+         if !self.supports_encode(codec) {
+             return 0;
+         }
+-        let result = self.query_encode_profile(codec, chroma_format, bit_depth, None, |_, caps| {
+-            caps.max_quality_levels
+-        });
++        let result = self.query_encode_profile(
++            codec,
++            chroma_format,
++            bit_depth,
++            h264_constrained_baseline,
++            None,
++            |_, caps| caps.max_quality_levels,
++        );
+         report(
+             &format!("{codec:?} quality levels {chroma_format:?} {bit_depth:?}"),
+             result,
+@@ -102,8 +112,8 @@ impl VideoContext {
+         .unwrap_or(0)
+     }
+ 
+-    /// Build the profile an encoder would request for `codec`, `chroma_format`
+-    /// and `bit_depth`, ask the driver for its capabilities, and on success
++    /// Build the profile an encoder would request for `codec`, `chroma_format`,
++    /// `bit_depth` and `h264_constrained_baseline`, ask the driver for its capabilities, and on success
+     /// hand the profile to `then` for any further query about it.
+     ///
+     /// `then` also gets what else the query says about the profile.
+@@ -120,6 +130,7 @@ impl VideoContext {
+         codec: Codec,
+         chroma_format: ChromaFormat,
+         bit_depth: BitDepth,
++        h264_constrained_baseline: bool,
+         mut rgb_caps: Option<&mut vk::VideoEncodeRgbConversionCapabilitiesVALVE<'static>>,
+         then: impl FnOnce(&vk::VideoProfileInfoKHR<'_>, ProfileCaps) -> R,
+     ) -> Result<R, ProfileQueryError> {
+@@ -168,7 +179,7 @@ impl VideoContext {
+             Codec::H264 => query!(
+                 vk::VideoCodecOperationFlagsKHR::ENCODE_H264,
+                 vk::VideoEncodeH264ProfileInfoKHR::default()
+-                    .std_profile_idc(h264_profile_idc(chroma_format)),
++                    .std_profile_idc(h264_profile_idc(chroma_format, h264_constrained_baseline)),
+                 vk::VideoEncodeH264CapabilitiesKHR::default(),
+                 h264_support
+             ),
+diff --git a/tests/encode_format_support.rs b/tests/encode_format_support.rs
+index a9b8ff1..f03e975 100644
+--- a/tests/encode_format_support.rs
++++ b/tests/encode_format_support.rs
+@@ -87,7 +87,8 @@ fn quality_levels_match_encoder_creation() {
+         .expect("no Vulkan video device");
+ 
+     for codec in [Codec::H264, Codec::H265, Codec::AV1] {
+-        let levels = context.encode_quality_levels(codec, ChromaFormat::Yuv420, BitDepth::Eight);
++        let levels =
++            context.encode_quality_levels(codec, ChromaFormat::Yuv420, BitDepth::Eight, false);
+         eprintln!("{codec:?}: {levels} quality levels");
+         if !context.supports_encode(codec) {
+             assert_eq!(levels, 0, "{codec:?}: no encode, but quality levels");
+diff --git a/tests/roundtrip.rs b/tests/roundtrip.rs
+index 16d4b65..f524fb7 100644
+--- a/tests/roundtrip.rs
++++ b/tests/roundtrip.rs
+@@ -81,7 +81,7 @@ fn roundtrip_top_quality_level(
+ ) -> Result<(), Box<dyn std::error::Error>> {
+     common::init_logging();
+     let context = VideoContextBuilder::new().require_encode(codec).build()?;
+-    let levels = context.encode_quality_levels(codec, ChromaFormat::Yuv420, BitDepth::Eight);
++    let levels = context.encode_quality_levels(codec, ChromaFormat::Yuv420, BitDepth::Eight, false);
+     let b_frames = context.supports_b_frames(codec, ChromaFormat::Yuv420, BitDepth::Eight);
+     drop(context);
+     assert!(

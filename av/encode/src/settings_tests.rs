@@ -14,7 +14,8 @@ const HD: Settings = Settings {
     purpose: Use::Live,
 };
 
-const ALL: [Profile; 4] = [
+const ALL: [Profile; 5] = [
+    Profile::H264ConstrainedBaseline,
     Profile::H264High,
     Profile::H264High444,
     Profile::H265Main,
@@ -25,6 +26,7 @@ const ALL: [Profile; 4] = [
 fn a_profile_says_its_codec_and_its_colour() {
     let got = ALL.map(|p| (p.codec(), p.is_444()));
     let want = [
+        (Codec::H264, false),
         (Codec::H264, false),
         (Codec::H264, true),
         (Codec::H265, false),

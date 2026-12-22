@@ -13,7 +13,7 @@ use super::load::{Input, Loader, Target};
 use super::packets::{packets, Hand};
 use super::{EncodeDevice, EncodeError, Packets};
 use crate::settings::Way;
-use crate::Settings;
+use crate::{Profile, Settings};
 
 /// A picture in images of the program's own.
 #[derive(Debug, Clone, Copy)]
@@ -56,7 +56,9 @@ impl CardEncoder {
         settings.check()?;
         let codec = settings.profile.codec().library();
         let context = &device.0.context;
-        let levels = context.encode_quality_levels(codec, settings.chroma(), BitDepth::Eight);
+        let baseline = settings.profile == Profile::H264ConstrainedBaseline;
+        let chroma = settings.chroma();
+        let levels = context.encode_quality_levels(codec, chroma, BitDepth::Eight, baseline);
         if levels == 0 {
             let why = format!("it does not write {:?}", settings.profile);
             return Err(EncodeError::Unsupported(why));
