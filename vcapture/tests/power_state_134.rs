@@ -8,7 +8,8 @@ use camera_box::cambox_video_stats::{
 };
 use camera_box::camera_config::{CameraConfig, JxsTarget};
 use camera_box::capture_power::{
-    join_all, read_state, sleep_while, Busy, Ended, PowerApi, PowerSwitch, FILE_NAME, PATH,
+    join_all, read_state, sleep_while, Busy, Ended, PowerApi, PowerSwitch, FILE_NAME, IDLE_EVERY,
+    PATH,
 };
 use camera_box::capture_watchdog::{judge, watch, Trip};
 use camera_box::config_api::{ConfigApi, Running};
@@ -27,6 +28,12 @@ fn within(what: &str, done: impl Fn() -> bool) {
         assert!(Instant::now() < end, "{what}");
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// The thread's result, which must come soon: a thread that hangs is a failure, never a hung test.
+fn ended<T>(what: &str, thread: std::thread::JoinHandle<T>) -> T {
+    within(what, || thread.is_finished());
+    thread.join().unwrap()
 }
 
 fn request(method: &str, body: &str) -> Request {
@@ -102,6 +109,7 @@ fn off_stops_the_capture_side_and_on_starts_it_again_any_number_of_times() {
     let supervisor = follow(api.switch(), &side);
     let up = || side.up.load(Ordering::SeqCst);
     within("the first run", || up() == 1 && api.switch().settled());
+    let mut late = 0;
     for n in 1..=50 {
         let r = put(&api, "off");
         assert_eq!((r.status, r.reason), (202, "Accepted"));
@@ -113,8 +121,12 @@ fn off_stops_the_capture_side_and_on_starts_it_again_any_number_of_times() {
         assert_eq!(up(), 0, "settled only once the side has ended");
         assert_eq!(side.starts.load(Ordering::SeqCst), n);
         assert_eq!(put(&api, "off").status, 202, "off again changes nothing");
+        let on = Instant::now();
         assert_eq!(put(&api, "on").status, 202);
         within("the side is back", || up() == 1 && api.switch().settled());
+        // it waits for the change, not for the next idle look (once is a busy machine)
+        late += usize::from(on.elapsed() >= IDLE_EVERY / 2);
+        assert!(late < 3, "each on waits {:?}", on.elapsed());
         assert_eq!(put(&api, "on").status, 202);
     }
     assert_eq!(
@@ -122,8 +134,10 @@ fn off_stops_the_capture_side_and_on_starts_it_again_any_number_of_times() {
         51,
         "on again starts nothing"
     );
+    assert!(!api.switch().closed());
     api.switch().close();
-    assert_eq!(supervisor.join().unwrap(), Ok(Ended::Closed));
+    assert!(api.switch().closed());
+    assert_eq!(ended("the supervisor", supervisor), Ok(Ended::Closed));
     assert_eq!(up(), 0);
     let idles = side.idles.lock().unwrap();
     assert!(
@@ -142,7 +156,7 @@ fn a_box_saved_as_off_never_starts_the_capture_side() {
     within("it runs", || before.switch().settled());
     assert_eq!(put(&before, "off").status, 202);
     before.switch().close();
-    supervisor.join().unwrap().unwrap();
+    ended("the supervisor", supervisor).unwrap();
 
     // the next process
     let api = PowerApi::load(file.clone(), Arc::default());
@@ -158,7 +172,7 @@ fn a_box_saved_as_off_never_starts_the_capture_side() {
     within("on starts it", || side.up.load(Ordering::SeqCst) == 1);
     assert_eq!(read_state(&file), (On, None));
     api.switch().close();
-    supervisor.join().unwrap().unwrap();
+    ended("the supervisor", supervisor).unwrap();
 }
 
 #[test]
@@ -209,7 +223,7 @@ fn a_change_while_the_last_one_still_runs_is_refused_and_nothing_queues() {
     within("it runs again", || api.switch().settled());
     go.send(()).unwrap();
     api.switch().close();
-    assert_eq!(supervisor.join().unwrap(), Ok(Ended::Closed));
+    assert_eq!(ended("the supervisor", supervisor), Ok(Ended::Closed));
 }
 
 #[test]
@@ -236,7 +250,7 @@ fn a_state_that_cannot_be_saved_is_not_applied_and_the_status_says_so() {
     assert_eq!(put(&api, "on").status, 202);
     assert_eq!(api.now(), (On, None));
     api.switch().close();
-    supervisor.join().unwrap().unwrap();
+    ended("the supervisor", supervisor).unwrap();
 }
 
 #[test]
@@ -382,6 +396,7 @@ fn off_clears_what_described_the_capture_and_keeps_the_totals() {
             listening: true,
             attached: true,
             frames: 10,
+            refused: 3,
             copy_us_max: 9,
             ..Default::default()
         });
@@ -410,6 +425,7 @@ fn off_clears_what_described_the_capture_and_keeps_the_totals() {
         (tap.listening, tap.attached, tap.frames, tap.copy_us_max),
         (false, false, 10, 0)
     );
+    assert_eq!(tap.refused, 3);
     let totals = |s: &CounterSnapshot| {
         [
             s.capture_frames,
@@ -596,7 +612,7 @@ fn the_answer_to_on_says_starting() {
     assert_eq!(put(&api, "on").status, 202);
     assert_eq!(since(), seen, "on again is no start");
     api.switch().close();
-    supervisor.join().unwrap().unwrap();
+    ended("the supervisor", supervisor).unwrap();
 }
 
 /// The limit runs from the off, also while the run hangs before its joins.
@@ -619,7 +635,7 @@ fn a_stop_that_takes_too_long_is_found_from_the_off() {
     assert!(!guard.is_finished(), "a run is no stop");
     let off = Instant::now();
     switch.set(Off).unwrap();
-    let (overdue, at) = guard.join().unwrap();
+    let (overdue, at) = ended("the guard", guard);
     assert!(overdue && at - off >= limit, "{:?}", at - off);
     assert_eq!(switch.stop_left(limit), Duration::ZERO);
     let left = switch.stop_left(long);
@@ -635,8 +651,20 @@ fn a_stop_that_takes_too_long_is_found_from_the_off() {
     within("it runs again", || switch.settled());
     switch.close();
     go.send(()).unwrap();
-    assert_eq!(supervisor.join().unwrap(), Ok(Ended::Closed));
-    assert!(!guard.join().unwrap());
+    assert_eq!(ended("the supervisor", supervisor), Ok(Ended::Closed));
+    assert!(!ended("the guard", guard));
+}
+
+/// An off camera has no run, and the guard still waits for the next stop; only a close ends it.
+#[test]
+fn the_guard_of_an_off_camera_stays() {
+    let switch = Arc::new(PowerSwitch::new(Off));
+    let s = switch.clone();
+    let guard = std::thread::spawn(move || s.wait_overdue(Duration::ZERO));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!guard.is_finished(), "nothing was closed");
+    switch.close();
+    assert!(!ended("the guard", guard), "nothing ran");
 }
 
 /// A link's thread that hangs (here a name lookup) counts as a part that still runs, also when a
@@ -678,9 +706,11 @@ fn a_jpeg_xs_thread_that_hangs_is_a_part_that_still_runs() {
             }),
         )
         .unwrap();
-        looks.recv().unwrap();
+        looks.recv_timeout(Duration::from_secs(10)).unwrap();
         if changed {
             switch.change(&target(""), || ());
+            // the next change closes no link, and the one that hangs is not forgotten over it
+            switch.change(&target("none"), || ());
         }
         drop(feed);
         let link = switch.close();

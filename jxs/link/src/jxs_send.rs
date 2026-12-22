@@ -1825,6 +1825,40 @@ mod tests {
         assert!(JxsSender::start(Some("127.0.0.1:9"), "CAM5").is_none());
     }
 
+    /// Every thread ends, within 20 s: one that does not is a failure, never a test that hangs.
+    #[cfg(feature = "jxs")]
+    fn all_end(threads: Vec<std::thread::JoinHandle<()>>) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        for thread in threads {
+            while !thread.is_finished() {
+                assert!(std::time::Instant::now() < end, "a thread still runs");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            thread.join().unwrap();
+        }
+    }
+
+    /// A link dropped without a close waits for its threads too: here a session that takes 1 s to
+    /// open.
+    #[cfg(feature = "jxs")]
+    #[test]
+    fn a_dropped_hand_off_waits_for_its_threads() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = rx.local_addr().unwrap().port();
+        let (mut h, ready_rx) = JxsHandoff::unstarted();
+        let socket = JxsSocket::connect(&format!("127.0.0.1:{port}")).unwrap();
+        let opts = SenderOptions {
+            session_stall: std::time::Duration::from_secs(1),
+            ..SenderOptions::new(BppMode::Fixed(4), None)
+        };
+        assert!(h.start_threads(ready_rx, socket, 5, vec![], opts));
+        let start = std::time::Instant::now();
+        h.offer(&jf(&vec![1u8; 256 * 64 * 2], 256, 64, tc(0), true));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(h);
+        assert!(start.elapsed() >= std::time::Duration::from_secs(1));
+    }
+
     /// vstack#134: an encoder thread that hangs is handed over, not forgotten: the caller sees
     /// that the link is not gone yet.
     #[cfg(feature = "jxs")]
@@ -1849,9 +1883,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(200));
         let left = link.close();
         assert!(!left.is_empty());
-        for thread in left {
-            thread.join().unwrap();
-        }
+        all_end(left);
     }
 
     /// vstack#134: the camera went off while the name was looked up: the socket that comes of it
@@ -1910,9 +1942,7 @@ mod tests {
         let start = std::time::Instant::now();
         let left = link.close();
         assert_eq!(left.len(), 1);
-        for thread in left {
-            thread.join().unwrap();
-        }
+        all_end(left);
         assert!(start.elapsed() < std::time::Duration::from_secs(60));
     }
 
@@ -1946,8 +1976,6 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         let left = link.close();
         assert_eq!(left.len(), 1);
-        for thread in left {
-            thread.join().unwrap();
-        }
+        all_end(left);
     }
 }

@@ -633,7 +633,9 @@ fn one_link_runs_at_a_time_and_none_outlives_the_capture() {
     within("the capture's link closes", &|| links() == 0);
     // vstack#134: nothing opens after the capture's end, not even for a moment
     switch.change(&config("b", 2).jxs, || ());
-    switch.close().join().unwrap();
+    let closed = switch.close();
+    within("the link's thread ends", &|| closed.is_finished());
+    closed.join().unwrap();
     assert_eq!(asked.lock().unwrap().len(), 3);
     assert_eq!(
         Arc::strong_count(&held),

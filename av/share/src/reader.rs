@@ -79,7 +79,8 @@ pub struct ShareReader {
     spec: ShareSpec,
     descriptors: Vec<OwnedFd>,
     blob: Vec<u8>,
-    id: u64,
+    /// Which of this process's connections it is.
+    pub(crate) id: u64,
 }
 
 impl ShareReader {
@@ -141,12 +142,6 @@ impl ShareReader {
     /// wait. `None` = none of the slots holds one.
     pub fn newest_finished(&self, reached: u64) -> Option<Picture> {
         slots::newest(self.map.header(), self.spec.slots, self.id, reached)
-    }
-
-    /// Which of this process's connections it is.
-    #[cfg(feature = "vulkan")]
-    pub(crate) fn id(&self) -> u64 {
-        self.id
     }
 
     /// Whether `picture`'s slot has held that picture until now. Ask it AFTER this reader's own work

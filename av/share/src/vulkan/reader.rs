@@ -42,7 +42,7 @@ impl CardPictures {
             slots: (0..slots).map(|_| slot()).collect::<Result<_, _>>()?,
             timeline,
             card: card.clone(),
-            connection: share.id(),
+            connection: share.id,
         })
     }
 
@@ -55,7 +55,7 @@ impl CardPictures {
         share: &ShareReader,
         within: Duration,
     ) -> Result<Option<Picture>, CardError> {
-        if share.id() != self.connection {
+        if share.id != self.connection {
             return Err(CardError::OtherConnection);
         }
         let Some(newest) = share.newest() else {

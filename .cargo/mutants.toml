@@ -29,6 +29,10 @@ exclude_globs = [
 # target; at corr == -MAX_SLEW_NS it returns stock - MAX_SLEW_NS, also target. Moving either
 # boundary by one changes no output, so no test can catch them.
 exclude_re = [
+  # vstack#134, not compiled with --all-features: JxsHandoff's stand-in for a build without the
+  # `jxs` feature (the real one is in jxs_send/handoff.rs). Each method is an empty match on
+  # `Infallible`, and no value of the type exists, so no test can call one.
+  '^jxs/link/src/jxs_send\.rs:[0-9]+:[0-9]+: replace JxsHandoff::',
   # vstack#97, equivalent: an elapsed Instant never equals the report period or the window
   # exactly, so `<` and `<=` behave the same on every run.
   '^jxs/link/src/jxs_recv/receiver\.rs:[0-9]+:[0-9]+: replace < with <= in RecvCore::(maybe_report|maybe_roll_window)$',

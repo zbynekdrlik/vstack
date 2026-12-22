@@ -140,5 +140,6 @@ fn many_rounds_leave_no_thread_and_no_descriptor() {
         count("/proc/self/fd") <= files
     });
     switch.close();
+    within("the supervisor", || supervisor.is_finished());
     assert_eq!(supervisor.join().unwrap().unwrap(), Ended::Closed);
 }
