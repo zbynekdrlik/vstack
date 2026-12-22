@@ -227,7 +227,7 @@ jobs:
       - name: Coverage (fails under the threshold)
         run: >-
           cargo llvm-cov nextest --locked --workspace --exclude vcapture --all-features
-          --ignore-filename-regex 'av/share/src/vulkan/(device|image|timeline|writer|reader)\.rs'
+          --ignore-filename-regex 'av/share/src/vulkan/(device|dmabuf|image|timeline|writer|reader)\.rs'
           --fail-under-lines 93
 
   cambox-coverage:

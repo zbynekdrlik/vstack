@@ -116,7 +116,7 @@ fn another_programs_picture_arrives_in_every_modifier_of_the_card() {
 
 /// CEF closes its descriptor itself, and a page brings 60 pictures a second.
 #[test]
-fn many_pictures_take_no_memory_and_no_descriptors() {
+fn many_pictures_take_no_descriptors() {
     let gpu = open_gpu();
     let base = Base::new();
     let tiled = modifiers(&gpu, BGRA).into_iter().find(|m| *m != LINEAR);

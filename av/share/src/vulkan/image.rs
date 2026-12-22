@@ -1,6 +1,6 @@
 //! One plane's image with its memory, made here or opened from another program's descriptor.
 
-use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 
 use ash::vk;
 
@@ -88,19 +88,43 @@ impl SharedImage {
         {
             return Err(CardError::BadHandout("it does not fit the image"));
         }
-        // a successful import owns the descriptor, a failed one leaves it with us
+        image.import_memory(memory, HANDLE, fd)?;
+        Ok(image)
+    }
+
+    /// An image made elsewhere, still without memory. It is destroyed with this.
+    pub(super) fn without_memory(card: &CardDevice, plane: Plane) -> Self {
+        Self {
+            card: card.clone(),
+            plane,
+            memory: vk::DeviceMemory::null(),
+        }
+    }
+
+    /// Put the image over the memory behind `fd`.
+    pub(super) fn import_memory(
+        &mut self,
+        memory: Memory,
+        handle: vk::ExternalMemoryHandleTypeFlags,
+        fd: OwnedFd,
+    ) -> Result<(), CardError> {
+        // A successful import owns the descriptor. A failed one leaves it with us, says Vulkan, but
+        // NVIDIA's 580.178.04 has closed it after some failures; another thread may have the number.
+        let ours = file_of(fd.as_fd());
         let fd = fd.into_raw_fd();
         let mut import = vk::ImportMemoryFdInfoKHR::default()
-            .handle_type(HANDLE)
+            .handle_type(handle)
             .fd(fd);
-        if let Err(e) = image.allocate(memory, |info| info.push_next(&mut import)) {
-            if image.memory == vk::DeviceMemory::null() {
-                // SAFETY: the import failed, so the descriptor is still ours alone.
+        let done = self.allocate(memory, |info| info.push_next(&mut import));
+        if done.is_err() && self.memory == vk::DeviceMemory::null() {
+            // SAFETY: only looked at; a closed number is an answer too.
+            let now = file_of(unsafe { BorrowedFd::borrow_raw(fd) });
+            if ours.is_some() && now == ours {
+                // SAFETY: the import failed and the descriptor is still open, so it is ours alone.
                 drop(unsafe { OwnedFd::from_raw_fd(fd) });
             }
-            return Err(e);
         }
-        Ok(image)
+        done
     }
 
     /// The image without memory. Both programs come through here: it must be the same for both.
@@ -157,18 +181,19 @@ impl SharedImage {
         // SAFETY: a supported combination, asked for above.
         let image = unsafe { card.0.device.create_image(&info, None) }
             .map_err(CardError::of("vkCreateImage"))?;
-        Ok(Self {
-            card: card.clone(),
-            plane: Plane {
-                image,
-                format: shape.format,
-                extent: shape.extent,
-            },
-            memory: vk::DeviceMemory::null(),
-        })
+        let plane = Plane {
+            image,
+            format: shape.format,
+            extent: shape.extent,
+        };
+        Ok(Self::without_memory(card, plane))
     }
 
-    fn needs(&self) -> vk::MemoryRequirements {
+    pub(super) fn card(&self) -> &CardDevice {
+        &self.card
+    }
+
+    pub(super) fn needs(&self) -> vk::MemoryRequirements {
         // SAFETY: a live image of this device.
         unsafe {
             self.card
@@ -199,6 +224,12 @@ impl SharedImage {
         unsafe { device.bind_image_memory(self.plane.image, self.memory, 0) }
             .map_err(CardError::of("vkBindImageMemory"))
     }
+}
+
+/// Which file a descriptor is, if it is open.
+fn file_of(fd: BorrowedFd<'_>) -> Option<(u64, u64)> {
+    let file = rustix::fs::fstat(fd).ok()?;
+    Some((file.st_dev, file.st_ino))
 }
 
 impl Drop for SharedImage {
