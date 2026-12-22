@@ -164,9 +164,11 @@ impl ConfigApi {
         Ok(feed)
     }
 
-    /// The capture side ended: a config is only saved until the next [`Self::attach`].
-    pub fn detach(&self) {
-        *self.switch() = None;
+    /// The capture side ended and its [`JxsFeed`] with it: a config is only saved until the next
+    /// [`Self::attach`]. The thread that ends once the link is all gone.
+    pub fn detach(&self) -> Option<std::thread::JoinHandle<()>> {
+        let switch = self.switch().take();
+        switch.map(JxsSwitch::close)
     }
 
     /// The answer to a request this API serves, `None` = not its path or method.

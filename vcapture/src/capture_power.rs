@@ -9,6 +9,7 @@
 //! [`PowerApi`] is `PUT /api/state`: the state is saved beside the saved settings, then applied.
 
 use crate::cambox_video_http::{Request, Response};
+use crate::cambox_video_stats::CamboxVideoCounters;
 use crate::ndi_send_thread::{join_within, Joined};
 use rig_service::{state_from_json, state_json, PowerState};
 use std::path::{Path, PathBuf};
@@ -31,6 +32,8 @@ struct Inner {
     state: PowerState,
     /// The run in progress, also while it stops.
     run: Option<Arc<AtomicBool>>,
+    /// Since when that run was told to stop.
+    stopping: Option<Instant>,
     closed: bool,
 }
 
@@ -40,6 +43,14 @@ impl Inner {
             (PowerState::On, Some(run)) => run.load(Ordering::Relaxed),
             (PowerState::Off, None) => true,
             _ => false,
+        }
+    }
+
+    /// Tell the run in progress to stop; the first time counts.
+    fn stop(&mut self) {
+        if let Some(run) = &self.run {
+            run.store(false, Ordering::Relaxed);
+            self.stopping.get_or_insert_with(Instant::now);
         }
     }
 }
@@ -70,6 +81,7 @@ impl PowerSwitch {
             inner: Mutex::new(Inner {
                 state,
                 run: None,
+                stopping: None,
                 closed: false,
             }),
             changed: Condvar::new(),
@@ -101,9 +113,7 @@ impl PowerSwitch {
         }
         let before = std::mem::replace(&mut i.state, to);
         if to == PowerState::Off {
-            if let Some(run) = &i.run {
-                run.store(false, Ordering::Relaxed);
-            }
+            i.stop();
         }
         self.changed.notify_all();
         Ok(before)
@@ -113,10 +123,36 @@ impl PowerSwitch {
     pub fn close(&self) {
         let mut i = self.lock();
         i.closed = true;
-        if let Some(run) = &i.run {
-            run.store(false, Ordering::Relaxed);
-        }
+        i.stop();
         self.changed.notify_all();
+    }
+
+    /// What is left of `limit` for the stop in progress, counted from the off (all of it for a run
+    /// that stops by itself).
+    pub fn stop_left(&self, limit: Duration) -> Duration {
+        let since = self.lock().stopping;
+        since.map_or(limit, |s| limit.saturating_sub(s.elapsed()))
+    }
+
+    /// Wait until a stop has taken `limit`, wherever the run hangs (it may not have come to its
+    /// joins yet: a device that does not open, a name lookup). `false` = closed, nothing runs.
+    pub fn wait_overdue(&self, limit: Duration) -> bool {
+        let mut i = self.lock();
+        loop {
+            i = match i.stopping {
+                Some(since) => {
+                    let left = limit.saturating_sub(since.elapsed());
+                    if left.is_zero() {
+                        return true;
+                    }
+                    self.changed
+                        .wait_timeout(i, left)
+                        .map_or_else(|e| e.into_inner().0, |(i, _)| i)
+                }
+                None if i.closed && i.run.is_none() => return false,
+                None => self.changed.wait(i).unwrap_or_else(|e| e.into_inner()),
+            };
+        }
     }
 
     /// The next run's flag once the state is on, `None` once closed.
@@ -155,6 +191,8 @@ impl PowerSwitch {
             side(&run)?;
             let mut i = self.lock();
             i.run = None;
+            i.stopping = None;
+            self.changed.notify_all();
             if i.state == PowerState::On && !i.closed {
                 return Ok(Ended::ByItself);
             }
@@ -227,11 +265,13 @@ pub struct PowerApi {
     error: Mutex<Option<String>>,
     /// Held for a whole change.
     change: Mutex<()>,
+    /// Told of each on, for the status' start grace.
+    counters: Arc<CamboxVideoCounters>,
 }
 
 impl PowerApi {
     /// The switch in the state saved at `file` ([`read_state`]).
-    pub fn load(file: PathBuf) -> Self {
+    pub fn load(file: PathBuf, counters: Arc<CamboxVideoCounters>) -> Self {
         let (state, error) = read_state(&file);
         if let Some(e) = &error {
             tracing::warn!("the camera's on/off: {e} (vstack#134)");
@@ -246,6 +286,7 @@ impl PowerApi {
             file,
             error: Mutex::new(error),
             change: Mutex::new(()),
+            counters,
         }
     }
 
@@ -292,6 +333,10 @@ impl PowerApi {
         };
         if let Err(e) = saved {
             return refuse(500, "Internal Server Error", &e);
+        }
+        if (self.switch.state(), to) == (PowerState::Off, PowerState::On) {
+            // before the status below: it would count the grace from the last run's start
+            self.counters.note_capture_started();
         }
         let Ok(before) = self.switch.set(to) else {
             return busy();

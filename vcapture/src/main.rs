@@ -370,6 +370,7 @@ async fn main() -> Result<()> {
     // vstack#134: the API lives as long as the process; the capture side below comes and goes.
     let power = Arc::new(camera_box::capture_power::PowerApi::load(
         config_file.with_file_name(camera_box::capture_power::FILE_NAME),
+        Arc::clone(&video_counters),
     ));
     let config_api = Arc::new(camera_box::config_api::ConfigApi::new(
         camera_config,
@@ -398,6 +399,18 @@ async fn main() -> Result<()> {
         config_api,
         power: Arc::clone(power.switch()),
     };
+    // the stop's own limit, for a run that hangs before it comes to its joins
+    let stopping = Arc::clone(power.switch());
+    std::thread::Builder::new()
+        .name("stop-limit".into())
+        .spawn(move || {
+            if stopping.wait_overdue(STOP_LIMIT + std::time::Duration::from_secs(1)) {
+                tracing::error!(
+                    "the capture side did not stop, it hangs in its start or its end (vstack#134)"
+                );
+                stop_stuck(&stopping);
+            }
+        })?;
     let (ended, mut side_ended) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("capture-side".into())
@@ -434,9 +447,19 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// How long the capture side's threads get to end, together: an NDI send, a finder pass and a
-/// name lookup in progress all fit.
+/// How long the capture side gets to end, from the off: an NDI send, a finder pass and a name
+/// lookup in progress all fit.
 const STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// End the process of a capture side that did not stop: systemd starts it anew in the saved state.
+/// On the way out anyway, that is a normal end.
+fn stop_stuck(power: &camera_box::capture_power::PowerSwitch) -> ! {
+    std::process::exit(if power.closed() {
+        0
+    } else {
+        camera_box::capture_power::STOP_STUCK_EXIT_CODE
+    })
+}
 
 /// The capture side: what runs while the camera is on (vstack#134), with what outlives one run.
 struct CaptureSide {
@@ -470,7 +493,6 @@ impl CaptureSide {
         // as after a start: the strih picture, no press left over from the time off
         camera_box::preview_tap::take_preview_toggle_request();
         self.preview_switch.reset();
-        self.video_counters.note_capture_started();
         let mut started = Started::default();
         if let Err(e) = run_capture_loop(self, running, &mut started) {
             if running.load(Ordering::Relaxed) {
@@ -478,16 +500,20 @@ impl CaptureSide {
             }
             tracing::warn!("the camera was switched off while it started: {e:#}");
         }
-        self.config_api.detach();
-        let mut left = camera_box::capture_power::join_all(started.threads, STOP_LIMIT);
+        let join = |threads| {
+            camera_box::capture_power::join_all(threads, self.power.stop_left(STOP_LIMIT))
+        };
+        let mut left = join(started.threads);
+        // after the capture thread, which held the link
+        if let Some(link) = self.config_api.detach() {
+            left.extend(join(vec![("jpeg-xs link", link)]));
+        }
         if started.ndi_left.load(Ordering::Relaxed) {
             left.push("ndi-send");
         }
         if !left.is_empty() {
             tracing::error!("the capture side did not stop, still running: {left:?} (vstack#134)");
-            if !self.power.closed() {
-                std::process::exit(camera_box::capture_power::STOP_STUCK_EXIT_CODE);
-            }
+            stop_stuck(&self.power);
         }
         self.video_counters.note_capture_stopped();
         tracing::info!("the capture side stopped (vstack#134)");
@@ -630,6 +656,9 @@ fn run_capture_loop(
         );
     }
     let mut capture = VideoCapture::open_with_controls(device_path, &capture_controls)?;
+    if !running.load(Ordering::Relaxed) {
+        return Ok(()); // switched off while the device opened
+    }
     let (width, height) = capture.dimensions();
     let frame_rate = capture.frame_rate();
     tracing::info!("Capturing at {}x{}", width, height);
@@ -706,10 +735,12 @@ fn run_capture_loop(
     // `jxs-feed` + `jxs-send` threads on the off-capture cores encode the SAME emitted frame +
     // genlock timecode (two frames in flight) and send it slice by slice to that one receiver.
     let (jxs_hostname, jxs_env) = (resolved_hostname.clone(), side.jxs_env.clone());
+    let jxs_on = Arc::clone(running);
     let jxs_feed = side.config_api.attach(|first| {
         camera_box::jxs_switch::start(
             first,
             Box::new(move |to| {
+                let on = Arc::clone(&jxs_on);
                 camera_box::jxs_send::JxsSender::start_camera_link(
                     to.target().as_deref(),
                     &jxs_hostname,
@@ -717,6 +748,7 @@ fn run_capture_loop(
                     to.bpp_max,
                     to.resend_hold_ms,
                     (width, height),
+                    move || on.load(Ordering::Relaxed),
                 )
             }),
         )
@@ -757,6 +789,10 @@ fn run_capture_loop(
                 "#275b cam1 burn is ACTIVE without genlock (GENLOCK_FPS unset) — emitted-frame timecodes will NOT be boundary-aligned; enable genlock for a well-defined measurement"
             );
         }
+    }
+
+    if !running.load(Ordering::Relaxed) {
+        return Ok(()); // switched off while the link's name was looked up
     }
 
     // Create NDI sender with configured name and the (genlock or capture) rate

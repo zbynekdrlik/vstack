@@ -7,11 +7,15 @@
 //! resolves a name, and allocates its pictures) run on the `jxs-switch` thread, the old one first:
 //! two encoders never share the cores. Changes run one after another, so one that corrects a
 //! mistyped host waits for that host's name lookup to end.
+//!
+//! vstack#134: a link's thread that outlasts its close (an encoder call that hangs, a name lookup)
+//! is kept, and the `jxs-switch` thread ends only after it: [`JxsSwitch::close`].
 
 use crate::camera_config::JxsTarget;
 use crate::jxs_link::SendWindow;
 use crate::jxs_send::{JxsFrame, JxsLink};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 
 /// Starts the link of one config (`None` = off or refused, logged there).
 pub type StartLink = Box<dyn Fn(&JxsTarget) -> Option<JxsLink> + Send>;
@@ -23,12 +27,22 @@ struct Slot {
     change: u64,
     /// The capture ended: nothing is put in any more.
     closed: bool,
+    /// Threads of closed links that still ran.
+    left: Vec<JoinHandle<()>>,
 }
 
 type Shared = Arc<Mutex<Slot>>;
 
 fn lock(slot: &Shared) -> MutexGuard<'_, Slot> {
     slot.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Close `link` outside the slot's lock (it may take 2 s) and keep what still runs of it.
+fn close(slot: &Shared, link: Option<JxsLink>) {
+    let still = link.map_or_else(Vec::new, JxsLink::close);
+    let mut slot = lock(slot);
+    slot.left.retain(|t| !t.is_finished());
+    slot.left.extend(still);
 }
 
 struct Change {
@@ -41,6 +55,7 @@ struct Change {
 pub struct JxsSwitch {
     slot: Shared,
     changes: mpsc::Sender<Change>,
+    thread: JoinHandle<()>,
 }
 
 /// The side that offers the frames. Dropping it closes the link.
@@ -56,16 +71,19 @@ pub fn start(first: &JxsTarget, start: StartLink) -> std::io::Result<(JxsSwitch,
     }));
     let (changes, rx) = mpsc::channel::<Change>();
     let of_thread = slot.clone();
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("jxs-switch".into())
         .spawn(move || {
             // the unit starts the process on the capture core: neither this thread nor the
             // encoder threads it starts belong there
             crate::affinity::pin_off_capture_core("jxs-switch");
             for c in rx {
-                drop(c.old);
-                if lock(&of_thread).change != c.change {
-                    continue; // a newer change waits behind this one
+                close(&of_thread, c.old);
+                {
+                    let slot = lock(&of_thread);
+                    if slot.change != c.change || slot.closed {
+                        continue; // a newer change waits behind this one, or the capture ended
+                    }
                 }
                 let link = start(&c.to);
                 let mut slot = lock(&of_thread);
@@ -73,15 +91,32 @@ pub fn start(first: &JxsTarget, start: StartLink) -> std::io::Result<(JxsSwitch,
                     slot.link = link;
                 } else {
                     drop(slot);
-                    drop(link);
+                    close(&of_thread, link);
                 }
+            }
+            let left = std::mem::take(&mut lock(&of_thread).left);
+            for thread in left {
+                let _ = thread.join();
             }
         })?;
     let feed = JxsFeed { slot: slot.clone() };
-    Ok((JxsSwitch { slot, changes }, feed))
+    Ok((
+        JxsSwitch {
+            slot,
+            changes,
+            thread,
+        },
+        feed,
+    ))
 }
 
 impl JxsSwitch {
+    /// No change follows: the thread that ends once every link of this switch is all gone. Drop
+    /// the [`JxsFeed`] first.
+    pub fn close(self) -> JoinHandle<()> {
+        self.thread
+    }
+
     /// Take the running link away and have the one of `to` started. `detached` runs once no frame
     /// or window of the old link can follow (the counters start anew there): keep it short, the
     /// slot is held.
@@ -129,6 +164,6 @@ impl Drop for JxsFeed {
         slot.closed = true;
         let link = slot.link.take();
         drop(slot);
-        drop(link);
+        close(&self.slot, link);
     }
 }
