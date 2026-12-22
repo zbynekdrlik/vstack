@@ -7,6 +7,7 @@ Shared video libraries. Start with `docs/HANDOVER.md`.
 - CI, mutation testing, profiles → `.claude/rules/ci-mutants.md` (auto-loads on its `paths:`)
 - JPEG XS send pacing, congestion, its bench → `.claude/rules/jxs-pace.md` (auto-loads on its `paths:`)
 - frame tap: the camera's frames for another process (av/tap, vstack#114) → `.claude/rules/frame-tap.md` (auto-loads on its `paths:`)
+- card share: pictures on the graphics card for other programs (av/share, vstack#131), its tests on a real card → `.claude/rules/card-share.md` (auto-loads on its `paths:`)
 - NDI SDK FFI (av-ndi) → `.claude/rules/av-ndi.md` (auto-loads on its `paths:`)
 - vdisplay service (NDI → HDMI + ALSA) → `.claude/rules/vdisplay.md` (auto-loads on its `paths:`)
 - vcapture: the camera capture program and its probe tools (vstack#72, was camera-box's cambox) → `.claude/rules/vcapture.md` (auto-loads on its `paths:`)
