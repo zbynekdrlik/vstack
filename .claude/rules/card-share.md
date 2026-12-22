@@ -29,8 +29,8 @@ The rules for writers and readers are in the crate's documentation (`av/share/sr
   Add to the environment above `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
   VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT`; run nextest
   with `--success-output immediate` and search its output for `VUID|UNASSIGNED|SYNC-`: a report in a
-  program a test starts fails the test, but one in the test itself is only printed and the test passes. What the layers cannot see: the hand-over
-  between two programs; for that read the table in `src/vulkan/mod.rs`.
+  program a test starts fails the test, but one in the test itself is only printed and the test
+  passes. What the layers cannot see: the hand-over between two programs; for that read the table in `src/vulkan/mod.rs`.
 - **What the driver does with work that never ends** (580.178.04): a killed writer's socket closes
   within milliseconds, but its process stays some 5 s while its work is blocked. A program that ends
   by itself with blocked work of its own never leaves (its exit waits for the card).

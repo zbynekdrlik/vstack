@@ -158,11 +158,14 @@ pub(crate) fn check_modifier(
     known: &[vk::DrmFormatModifierPropertiesEXT],
     modifier: u64,
 ) -> Result<(), CardError> {
-    let reads = vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::SAMPLED_IMAGE;
+    use vk::FormatFeatureFlags as Feature;
+    let reads = [Feature::TRANSFER_SRC, Feature::SAMPLED_IMAGE];
     let fits = |k: &vk::DrmFormatModifierPropertiesEXT| {
         k.drm_format_modifier == modifier
             && k.drm_format_modifier_plane_count == 1
-            && k.drm_format_modifier_tiling_features.contains(reads)
+            && reads
+                .iter()
+                .all(|r| k.drm_format_modifier_tiling_features.contains(*r))
     };
     if known.iter().any(fits) {
         Ok(())
