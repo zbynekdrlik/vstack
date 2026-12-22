@@ -189,6 +189,7 @@ impl PowerSwitch {
     ) -> Result<Ended, E> {
         while let Some(run) = self.next_run(&mut idle) {
             side(&run)?;
+            give_memory_back();
             let mut i = self.lock();
             i.run = None;
             i.stopping = None;
@@ -198,6 +199,16 @@ impl PowerSwitch {
             }
         }
         Ok(Ended::Closed)
+    }
+}
+
+/// Give the kernel what the capture side freed. The allocator keeps it otherwise, a little more
+/// with every run (cam4, 22.12.2026: 57 MB after the 2nd off, 303 MB after the 34th).
+fn give_memory_back() {
+    // SAFETY: takes no pointer; it locks each of the allocator's areas in turn.
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
