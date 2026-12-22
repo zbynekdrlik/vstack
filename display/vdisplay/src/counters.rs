@@ -93,6 +93,8 @@ pub struct Counters {
     pub av_corrections: AtomicU64,
     /// Pictures of a wall shown in another refresh than on its first screen (vstack#130).
     pub wall_apart: AtomicU64,
+    /// Pictures left out because they came too late for their refresh on a wall.
+    pub wall_late: AtomicU64,
     /// The sound's delay (queued + the device's) minus the picture's measured arrival-to-flip
     /// delay (µs, + = the sound is late); 0 while no picture is shown or no device plays.
     pub av_offset_us: AtomicI64,
@@ -215,6 +217,7 @@ impl Counters {
             audio_reopen_drops: r(&self.audio_reopen_drops),
             av_corrections: r(&self.av_corrections),
             wall_apart: r(&self.wall_apart),
+            wall_late: r(&self.wall_late),
             minor_faults: minor_faults(),
             cpu_us: cpu_us(),
         }
@@ -258,6 +261,7 @@ mod tests {
                 audio_reopen_drops: 9,
                 av_corrections: 7,
                 wall_apart: 0,
+                wall_late: 0,
                 minor_faults: got.minor_faults,
                 cpu_us: got.cpu_us,
             }

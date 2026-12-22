@@ -566,6 +566,7 @@ impl<F: DelayItem> Shared<F> {
                 }
                 held.pop_front();
                 Counters::add(&counters.video_dropped, 1);
+                Counters::add(&counters.wall_late, 1);
             }
             let wake = match held.front().map(|(f, at)| *at + f.wait()) {
                 Some(at) if at + hold <= now => {
@@ -1482,7 +1483,7 @@ pub fn draw_frames<F: VideoFrame>(
         }
         let due = shared
             .wall()
-            .map(|(seat, reserve)| seat.wall.due(timecode, at, reserve));
+            .map(|(seat, reserve)| seat.wall.due(&seat.key, timecode, at, reserve));
         // what is left of its wait now: a frame that is late already is drawn at once
         let left = due.map_or_else(
             || shared.hold(),

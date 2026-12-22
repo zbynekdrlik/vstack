@@ -9,6 +9,8 @@
 //!   the first and the last of them would show on some a refresh earlier than on others, so it
 //!   is moved past the last one. As the sender's clock drifts through a whole period this
 //!   repeats or leaves out one picture, on every output at once.
+//! - Where no moment is clear of all outputs (two rates, or refreshes far apart), each output
+//!   keeps its pictures clear of its own refresh, and the status says why they are not in step.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -21,6 +23,10 @@ use vdisplay_config::ScreenConfig;
 const WINDOW_NS: i64 = 5_000_000_000;
 /// A step of the sender's timecode against this box's clock past this is another clock.
 const NEW_CLOCK_NS: i64 = 1_000_000_000;
+/// Every arrival later than the step allows by this much, for this long, is a new step: the
+/// sender's clock was set back, or one picture was stamped ahead.
+const STEP_NS: i64 = 20_000_000;
+const STEP_RUN_NS: i64 = 500_000_000;
 /// How long before a refresh its flip must be queued.
 const BEFORE_NS: i64 = 2_000_000;
 /// How long after the last output's refresh a flip surely goes to the next one.
@@ -29,12 +35,12 @@ const AFTER_NS: i64 = 500_000;
 const HYSTERESIS_NS: i64 = 1_000_000;
 /// The timecodes remembered: more than the pictures any screen holds.
 const REMEMBERED: usize = 64;
-/// An output that refreshed longer ago is not part of the span; a timecode that comes again
-/// after this long is no timecode.
+/// An output that refreshed, or a screen that got a picture, longer ago is not there; a
+/// timecode that comes again after this long is another picture.
 const LIVE_NS: i64 = 1_000_000_000;
 /// Refresh periods this close are one rate (60 and 59.94 Hz are 1000 ppm apart).
 const ONE_RATE_PPM: i64 = 200;
-/// An output whose last pictures, this many, matched no other output's has another sender.
+/// A screen whose last pictures, this many, no other screen got has another sender.
 const LONELY: u32 = 120;
 
 /// One box's wall, shared by its screens.
@@ -45,15 +51,29 @@ pub struct Wall {
 
 #[derive(Default)]
 struct State {
-    /// The least arrival minus timecode of this window and the one before (ns).
+    /// The step of the sender's clock, for all screens with a sender in common.
     least: Option<Least>,
-    /// The due time given to each recent timecode.
-    due: VecDeque<(i64, i64)>,
+    /// The due time given to each recent timecode, and the screen that asked first.
+    due: VecDeque<(i64, i64, Arc<str>)>,
     /// The first refresh each recent timecode was shown in, on any output.
     shown: VecDeque<(i64, i64, Arc<str>)>,
+    feeds: BTreeMap<Arc<str>, Feed>,
     outputs: BTreeMap<Arc<str>, Output>,
-    /// The last due time was moved out of the span.
+    /// The last due time was moved out of the outputs' common span.
     moved: bool,
+}
+
+/// What a screen receives.
+#[derive(Clone, Copy, Default)]
+struct Feed {
+    /// Its last picture's arrival (ns).
+    at: i64,
+    /// How many of its last pictures no other screen got.
+    lonely: u32,
+    /// Its last picture had no timecode.
+    untimed: bool,
+    /// Its own sender's step, once it has another one than the rest.
+    least: Option<Least>,
 }
 
 /// An output as its last refresh left it.
@@ -62,10 +82,11 @@ struct Output {
     /// When it refreshed, and its period (ns).
     at: i64,
     period: i64,
-    /// How many of its last pictures no other output showed.
-    lonely: u32,
+    /// Its last due time was moved out of its own span.
+    moved: bool,
 }
 
+/// The least arrival minus timecode of this window and the one before (ns).
 #[derive(Clone, Copy)]
 struct Least {
     since: i64,
@@ -73,11 +94,55 @@ struct Least {
     last: i64,
     now: i64,
     before: i64,
+    /// Since when every arrival was [`STEP_NS`] late, and the least of them.
+    late: Option<(i64, i64)>,
 }
 
 impl Least {
+    fn new(lag: i64, at: i64) -> Self {
+        Self {
+            since: at,
+            last: at,
+            now: lag,
+            before: lag,
+            late: None,
+        }
+    }
+
     fn lag(&self) -> i64 {
         self.now.min(self.before)
+    }
+
+    /// With the arrival at `at` of the picture stamped `stamp` counted.
+    fn follow(old: Option<Self>, stamp: i64, at: i64) -> Self {
+        let lag = at - stamp;
+        let Some(l) = old else {
+            return Self::new(lag, at);
+        };
+        if (lag - l.lag()).abs() > NEW_CLOCK_NS || at - l.last > WINDOW_NS {
+            return Self::new(lag, at);
+        }
+        let late = (lag - l.lag() > STEP_NS).then(|| match l.late {
+            Some((since, least)) => (since, least.min(lag)),
+            None => (at, lag),
+        });
+        if let Some((since, least)) = late {
+            if at - since >= STEP_RUN_NS {
+                return Self::new(least, at);
+            }
+        }
+        let (since, now, before) = if at - l.since > WINDOW_NS {
+            (at, lag, l.now)
+        } else {
+            (l.since, l.now.min(lag), l.before)
+        };
+        Self {
+            since,
+            last: at,
+            now,
+            before,
+            late,
+        }
     }
 }
 
@@ -99,24 +164,13 @@ impl Wall {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// When the picture stamped `timecode` (100 ns units) that arrived `at` is due: the same
-    /// for every screen, `reserve` after the least delayed arrival.
-    pub fn due(&self, timecode: i64, at: Instant, reserve: Duration) -> Instant {
+    /// When the picture stamped `timecode` (100 ns units) that arrived `at` on screen `key` is
+    /// due: the same for every screen, `reserve` after the least delayed arrival.
+    pub fn due(&self, key: &Arc<str>, timecode: i64, at: Instant, reserve: Duration) -> Instant {
         let at = self.ns(at);
-        let mut s = self.lock();
-        let reserve = reserve.as_nanos() as i64;
-        let given = s.due.iter().find(|(t, _)| *t == timecode).map(|d| d.1);
-        let due = match (given, stamp_ns(timecode)) {
-            (Some(due), _) if due + LIVE_NS > at => due,
-            (None, Some(stamp)) => {
-                let due = stamp + s.follow(stamp, at) + reserve;
-                let due = s.clear_of_refreshes(due);
-                remember(&mut s.due, (timecode, due));
-                due
-            }
-            // no timecode, or one that stands still: the picture has only its arrival
-            _ => at + reserve,
-        };
+        let due = self
+            .lock()
+            .due(key, timecode, at, reserve.as_nanos() as i64);
         self.base + Duration::from_nanos(due.max(0) as u64)
     }
 
@@ -125,44 +179,48 @@ impl Wall {
     pub fn shown(&self, key: &Arc<str>, timecode: i64, at: Instant, period: Duration) -> bool {
         let (at, period) = (self.ns(at), period.as_nanos() as i64);
         let mut s = self.lock();
-        let lonely = s.outputs.get(key).map_or(0, |o| o.lonely);
-        let mut output = Output { at, period, lonely };
-        let first = s.shown.iter().find(|(t, ..)| *t == timecode);
-        let first = first.map(|(_, at, by)| (*at, by.clone()));
-        let apart = match first {
-            Some((first, by)) if by != *key && (at - first).abs() < LIVE_NS => {
-                output.lonely = 0;
-                if let Some(o) = s.outputs.get_mut(&by) {
-                    o.lonely = 0;
-                }
-                (at - first).abs() * 2 > period
+        let moved = s.outputs.get(key).is_some_and(|o| o.moved);
+        s.outputs.insert(key.clone(), Output { at, period, moved });
+        if stamp_ns(timecode).is_none() {
+            return false;
+        }
+        match s.shown.iter_mut().find(|(t, ..)| *t == timecode) {
+            Some((_, first, by)) if (at - *first).abs() >= LIVE_NS => {
+                (*first, *by) = (at, key.clone());
+                false
             }
-            Some(_) => false,
+            Some((_, first, by)) => by != key && (at - *first).abs() * 2 > period,
             None => {
-                output.lonely = lonely.saturating_add(1);
                 remember(&mut s.shown, (timecode, at, key.clone()));
                 false
             }
-        };
-        s.outputs.insert(key.clone(), output);
-        apart
+        }
     }
 
-    /// Why output `key` cannot keep step with the others; `None` while it can.
+    /// Why screen `key` cannot keep step with the others; `None` while it can.
     pub fn problem(&self, key: &str) -> Option<String> {
         let s = self.lock();
+        if s.accompanied(key) {
+            if s.feeds.get(key).is_some_and(|f| f.untimed) {
+                return Some("its pictures carry no timecode".to_string());
+            }
+            if s.strays(key) {
+                return Some("its pictures match no other screen's (another sender?)".to_string());
+            }
+        }
         let own = s.outputs.get(key)?;
-        let others = || {
-            let live = |o: &Output| (own.at - o.at).abs() < LIVE_NS;
-            s.outputs
-                .iter()
-                .filter(move |(k, o)| &***k != key && live(o))
-        };
-        if let Some((k, _)) = others().find(|(_, o)| !one_rate(own.period, o.period)) {
+        let mut others = s
+            .outputs
+            .iter()
+            .filter(|(k, o)| &***k != key && (own.at - o.at).abs() < LIVE_NS);
+        if let Some((k, _)) = others
+            .clone()
+            .find(|(_, o)| !one_rate(own.period, o.period))
+        {
             return Some(format!("it refreshes at another rate than {k}"));
         }
-        (own.lonely >= LONELY && others().next().is_some())
-            .then(|| "its pictures match no other screen's (another sender?)".to_string())
+        (others.next().is_some() && s.span().is_none())
+            .then(|| "the outputs refresh too far apart to change together".to_string())
     }
 }
 
@@ -182,69 +240,124 @@ fn remember<T>(list: &mut VecDeque<T>, entry: T) {
     list.push_back(entry);
 }
 
-impl State {
-    /// The step from the sender's clock to this box's (ns), with this arrival counted.
-    fn follow(&mut self, stamp: i64, at: i64) -> i64 {
-        let lag = at - stamp;
-        let fresh = Least {
-            since: at,
-            last: at,
-            now: lag,
-            before: lag,
-        };
-        let least = match self.least {
-            Some(l) if (lag - l.lag()).abs() > NEW_CLOCK_NS || at - l.last > WINDOW_NS => fresh,
-            Some(l) if at - l.since > WINDOW_NS => Least {
-                before: l.now,
-                ..fresh
-            },
-            Some(l) => Least {
-                now: l.now.min(lag),
-                last: at,
-                ..l
-            },
-            None => fresh,
-        };
-        self.least = Some(least);
-        least.lag()
-    }
+/// The part of a period no flip may be due in: around the refreshes of one or more outputs.
+#[derive(Clone, Copy)]
+struct Span {
+    /// The refresh the rest is told against (ns).
+    from: i64,
+    period: i64,
+    /// The first and the last output's refresh after `from`, negative before it.
+    first: i64,
+    last: i64,
+}
 
-    /// `due`, moved past the span between the outputs' refreshes when it falls into it.
-    fn clear_of_refreshes(&mut self, due: i64) -> i64 {
-        let Some(newest) = self.outputs.values().map(|o| o.at).max() else {
-            return due;
-        };
-        self.outputs.retain(|_, o| newest - o.at < LIVE_NS);
-        let Some(&Output {
-            at: from, period, ..
-        }) = self.outputs.values().next()
-        else {
-            return due;
-        };
-        // outputs of different rates have no common refresh
-        if period <= 0 || self.outputs.values().any(|o| !one_rate(period, o.period)) {
-            self.moved = false;
-            return due;
-        }
-        let half = period / 2;
-        let phase = |t: i64| (t - from + half).rem_euclid(period) - half;
-        let first = self.outputs.values().map(|o| phase(o.at)).min();
-        let last = self.outputs.values().map(|o| phase(o.at)).max();
-        let hold = if self.moved { HYSTERESIS_NS } else { 0 };
-        let start = first.unwrap_or(0) - BEFORE_NS - hold;
-        let len = last.unwrap_or(0) + AFTER_NS - start;
-        if len > half {
-            // spread over the period: no moment is clear of all of them
-            self.moved = false;
-            return due;
-        }
-        let into = (due - from - start).rem_euclid(period);
-        self.moved = into < len;
-        if self.moved {
+impl Span {
+    /// `due`, moved past the span when it falls into it. `moved` says whether the last one was,
+    /// and then the span reaches [`HYSTERESIS_NS`] further.
+    fn clear(self, due: i64, moved: &mut bool) -> i64 {
+        let hold = if *moved { HYSTERESIS_NS } else { 0 };
+        let start = self.first - BEFORE_NS - hold;
+        let len = self.last + AFTER_NS - start;
+        let into = (due - self.from - start).rem_euclid(self.period);
+        *moved = into < len;
+        if *moved {
             due - into + len
         } else {
             due
         }
+    }
+}
+
+impl State {
+    fn due(&mut self, key: &Arc<str>, timecode: i64, at: i64, reserve: i64) -> i64 {
+        let stamp = stamp_ns(timecode);
+        self.feeds.retain(|_, f| at - f.at < LIVE_NS);
+        let mut feed = self.feeds.get(key).copied().unwrap_or_default();
+        (feed.at, feed.untimed) = (at, stamp.is_none());
+        let given = self.due.iter().find(|(t, ..)| *t == timecode).cloned();
+        match &given {
+            Some((.., by)) if by != key => {
+                feed.lonely = 0;
+                if let Some(f) = self.feeds.get_mut(by) {
+                    f.lonely = 0;
+                }
+            }
+            None if stamp.is_some() => feed.lonely = feed.lonely.saturating_add(1),
+            _ => {}
+        }
+        self.feeds.insert(key.clone(), feed);
+        let due = match (given, stamp) {
+            // a screen that gets a timecode again has a sender whose clock was set back
+            (Some((_, due, by)), Some(_)) if by != *key && due + LIVE_NS > at => due,
+            (_, Some(stamp)) => {
+                let least = if self.strays(key) {
+                    let least = Least::follow(feed.least, stamp, at);
+                    feed.least = Some(least);
+                    self.feeds.insert(key.clone(), feed);
+                    least
+                } else {
+                    *self.least.insert(Least::follow(self.least, stamp, at))
+                };
+                let mut due = stamp + least.lag() + reserve;
+                if let Some(span) = self.span() {
+                    due = span.clear(due, &mut self.moved);
+                }
+                self.due.retain(|(t, ..)| *t != timecode);
+                remember(&mut self.due, (timecode, due, key.clone()));
+                due
+            }
+            // without a timecode the picture has only its arrival
+            (_, None) => at + reserve,
+        };
+        if self.span().is_some() {
+            return due;
+        }
+        // no moment is clear of every output: this one at least misses none of its own
+        match self.outputs.get_mut(key) {
+            Some(o) if o.period > 0 => {
+                let own = Span {
+                    from: o.at,
+                    period: o.period,
+                    first: 0,
+                    last: 0,
+                };
+                own.clear(due, &mut o.moved)
+            }
+            _ => due,
+        }
+    }
+
+    /// Another screen gets pictures too.
+    fn accompanied(&self, key: &str) -> bool {
+        self.feeds.keys().any(|k| &**k != key)
+    }
+
+    /// Screen `key` has another sender than the rest.
+    fn strays(&self, key: &str) -> bool {
+        self.accompanied(key) && self.feeds.get(key).is_some_and(|f| f.lonely >= LONELY)
+    }
+
+    /// The span around the refreshes of every output that shows pictures now; `None` when their
+    /// rates differ or they lie over more than half a period, so no moment is clear of all.
+    fn span(&self) -> Option<Span> {
+        let newest = self.outputs.values().map(|o| o.at).max()?;
+        let live = || self.outputs.values().filter(|o| newest - o.at < LIVE_NS);
+        let Output {
+            at: from, period, ..
+        } = *live().next()?;
+        if period <= 0 || live().any(|o| !one_rate(period, o.period)) {
+            return None;
+        }
+        let half = period / 2;
+        let phase = |o: &Output| (o.at - from + half).rem_euclid(period) - half;
+        let (first, last) = (live().map(phase).min()?, live().map(phase).max()?);
+        let clear = last - first + BEFORE_NS + AFTER_NS + HYSTERESIS_NS <= half;
+        clear.then_some(Span {
+            from,
+            period,
+            first,
+            last,
+        })
     }
 }
 

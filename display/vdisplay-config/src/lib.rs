@@ -566,6 +566,9 @@ pub struct Totals {
     /// Pictures of a wall this screen showed in another refresh than the wall's first screen.
     #[serde(default)]
     pub wall_apart: u64,
+    /// Of [`Self::video_dropped`]: come too late for their refresh on a wall (vstack#130).
+    #[serde(default)]
+    pub wall_late: u64,
     /// The process's minor page faults since it started (getrusage `ru_minflt`, vstack#51): the
     /// kernel work behind mapping memory, which a cambox's USB capture shares the CPUs with.
     #[serde(default)]
@@ -585,6 +588,9 @@ pub struct Rates {
     /// Pictures of a wall shown in another refresh than on its first screen (vstack#130).
     #[serde(default)]
     pub wall_apart_ps: f64,
+    /// Of `video_dropped_ps`: come too late for their refresh on a wall.
+    #[serde(default)]
+    pub wall_late_ps: f64,
     pub audio_frames_ps: f64,
     pub audio_underruns_ps: f64,
     /// The process's minor page faults per second (vstack#51).
@@ -614,6 +620,7 @@ impl Rates {
             video_presented_fps: r(before.video_presented, now.video_presented),
             video_dropped_ps: r(before.video_dropped, now.video_dropped),
             wall_apart_ps: r(before.wall_apart, now.wall_apart),
+            wall_late_ps: r(before.wall_late, now.wall_late),
             audio_frames_ps: r(before.audio_frames, now.audio_frames),
             audio_underruns_ps: r(before.audio_underruns, now.audio_underruns),
             minor_faults_ps: r(before.minor_faults, now.minor_faults),

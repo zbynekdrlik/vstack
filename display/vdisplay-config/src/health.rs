@@ -21,9 +21,9 @@ pub enum Health {
 /// Frames dropped per second from which the picture is judged uneven (a source faster than the
 /// output, or flips missed).
 pub const DROPS_WARN_PS: f64 = 1.0;
-/// The same on a wall: with a reserve too short each screen leaves out up to one picture a
-/// second (vstack#130), which would stay just under [`DROPS_WARN_PS`].
-pub const WALL_DROPS_WARN_PS: f64 = 0.5;
+/// Pictures come too late for a wall per second from which its reserve is judged too short: a
+/// stream late for good leaves out one a second (vstack#130).
+pub const WALL_LATE_WARN_PS: f64 = 0.5;
 /// Sound against picture (ms, either side) from which lips are seen out of sync: the ±20 ms
 /// the alignment keeps, with room for a frame's swing.
 pub const AV_OFFSET_WARN_MS: f64 = 45.0;
@@ -181,7 +181,7 @@ fn judge_window(c: &ScreenConfig, w: &HealthWindow, out: &mut Vec<(Health, Strin
             "pictures arrive but none reaches the screen (HDMI output)".to_string(),
         ));
     } else {
-        if r.video_dropped_ps >= DROPS_WARN_PS {
+        if r.video_dropped_ps - r.wall_late_ps >= DROPS_WARN_PS {
             out.push((
                 Health::Warn,
                 format!(
@@ -190,16 +190,14 @@ fn judge_window(c: &ScreenConfig, w: &HealthWindow, out: &mut Vec<(Health, Strin
                 ),
             ));
         }
-        if let Some(ms) = c.video.wall_reserve_ms {
-            if (WALL_DROPS_WARN_PS..DROPS_WARN_PS).contains(&r.video_dropped_ps) {
-                out.push((
-                    Health::Warn,
-                    format!(
-                        "{:.1} pictures/s come too late for the wall: raise wall_reserve_ms ({ms})",
-                        r.video_dropped_ps
-                    ),
-                ));
-            }
+        if let (Some(ms), true) = (c.video.wall_reserve_ms, r.wall_late_ps >= WALL_LATE_WARN_PS) {
+            out.push((
+                Health::Warn,
+                format!(
+                    "{:.1} pictures/s come too late for the wall: raise wall_reserve_ms ({ms})",
+                    r.wall_late_ps
+                ),
+            ));
         }
         if r.wall_apart_ps >= DROPS_WARN_PS {
             out.push((
@@ -261,6 +259,7 @@ mod tests {
                 video_presented_fps: 50.0,
                 video_dropped_ps: 0.0,
                 wall_apart_ps: 0.0,
+                wall_late_ps: 0.0,
                 audio_frames_ps: 50.0,
                 audio_underruns_ps: 0.0,
                 ..Default::default()
@@ -279,6 +278,7 @@ mod tests {
                     video_presented_fps: 50.0,
                     video_dropped_ps: 0.0,
                     wall_apart_ps: 0.0,
+                    wall_late_ps: 0.0,
                     audio_frames_ps: 50.0,
                     audio_underruns_ps: 0.0,
                     ..Default::default()
@@ -388,15 +388,25 @@ mod tests {
             p[0].contains("1.0 pictures/s shown in another refresh"),
             "{p:?}"
         );
-        // a reserve too short: about one picture a second left out, which alone is no warning
-        let late = |s: &mut ScreenStatus| w(s).rates.video_dropped_ps = 0.9;
-        assert_eq!(verdict(|s, _| late(s)).0, Health::Ok);
+        // a reserve too short leaves out about one picture a second: one reason, on either side
+        // of one a second
+        for late in [0.5, 0.98, 1.02] {
+            let (h, p) = verdict(|s, c| {
+                w(s).rates.video_dropped_ps = late;
+                w(s).rates.wall_late_ps = late;
+                c.video.wall_reserve_ms = Some(15);
+            });
+            assert_eq!((h, p.len()), (Health::Warn, 1), "{p:?}");
+            assert!(p[0].contains("wall_reserve_ms"), "{p:?}");
+        }
+        // drops of another kind are not the reserve's
         let (h, p) = verdict(|s, c| {
-            late(s);
+            w(s).rates.video_dropped_ps = 1.5;
+            w(s).rates.wall_late_ps = 0.4;
             c.video.wall_reserve_ms = Some(15);
         });
-        assert_eq!(h, Health::Warn);
-        assert!(p[0].contains("wall_reserve_ms"), "{p:?}");
+        assert_eq!((h, p.len()), (Health::Warn, 1), "{p:?}");
+        assert!(p[0].contains("frames/s dropped"), "{p:?}");
         let (h, p) = verdict(|s, _| s.wall_problem = Some("two senders".into()));
         assert_eq!(h, Health::Warn);
         assert!(p[0].contains("two senders"), "{p:?}");
