@@ -102,7 +102,9 @@ struct Feed {
 /// An output as its last refresh left it.
 #[derive(Clone, Copy)]
 struct Output {
-    /// When it refreshed, and its period (ns).
+    /// The stamp of its last refresh, for whether it still refreshes (ns).
+    seen: i64,
+    /// When it refreshed by its [`Output::settled`] phase, and its period (ns).
     at: i64,
     period: i64,
     /// Its last due time was moved out of its own span.
@@ -204,6 +206,7 @@ impl Wall {
         let mut s = self.lock();
         let old = s.outputs.get(key).copied();
         let output = Output {
+            seen: at,
             at: old.map_or(at, |o| o.settled(at, period)),
             period,
             moved: old.is_some_and(|o| o.moved),
@@ -240,7 +243,7 @@ impl Wall {
         let mut others = s
             .outputs
             .iter()
-            .filter(|(k, o)| &***k != key && (own.at - o.at).abs() < LIVE_NS);
+            .filter(|(k, o)| &***k != key && (own.seen - o.seen).abs() < LIVE_NS);
         if let Some((k, _)) = others
             .clone()
             .find(|(_, o)| !one_rate(own.period, o.period))
@@ -301,7 +304,7 @@ impl Output {
     /// Where the refresh stamped `at` lies by the ones before it: the stamps wobble by up to
     /// 0.67 ms, the refreshes do not.
     fn settled(&self, at: i64, period: i64) -> i64 {
-        if period <= 0 || period != self.period || at - self.at >= LIVE_NS {
+        if period <= 0 || period != self.period || at - self.seen >= LIVE_NS {
             return at;
         }
         let half = period / 2;
@@ -406,8 +409,8 @@ impl State {
     /// The span around the refreshes of every output that shows pictures now; `None` when their
     /// rates differ or they lie too far over the period, so no moment is clear of all.
     fn span(&self) -> Option<Span> {
-        let newest = self.outputs.values().map(|o| o.at).max()?;
-        let live = || self.outputs.values().filter(|o| newest - o.at < LIVE_NS);
+        let newest = self.outputs.values().map(|o| o.seen).max()?;
+        let live = || self.outputs.values().filter(|o| newest - o.seen < LIVE_NS);
         let Output {
             at: from, period, ..
         } = *live().next()?;
