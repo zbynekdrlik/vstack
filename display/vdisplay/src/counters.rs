@@ -88,17 +88,20 @@ pub enum Lost {
     Missed,
     /// Its flip failed.
     Flip,
+    /// Its wall had no refresh free for it.
+    NoRefresh,
 }
 
 impl Lost {
     /// How the log says each, in the enum's order.
-    pub(crate) const LINE: [&'static str; 6] = [
+    pub(crate) const LINE: [&'static str; 7] = [
         "waiting to be drawn",
         "with no buffer",
         "over the delay line's bound",
         "overtaken by a newer due one",
         "due before a refresh already used",
         "in a failed flip",
+        "with no refresh free for it on the wall",
     ];
 }
 
@@ -110,6 +113,8 @@ pub const LOST_LOG_EVERY: Duration = Duration::from_secs(10);
 pub struct Told {
     at: Option<Instant>,
     lost: [u64; Lost::LINE.len()],
+    later: u64,
+    alone: u64,
 }
 
 #[derive(Debug, Default)]
@@ -136,6 +141,10 @@ pub struct Counters {
     pub wall_apart: AtomicU64,
     /// Pictures of a wall that were ready too late for their due time.
     pub wall_late: AtomicU64,
+    /// Pictures of a wall shown a refresh later, theirs being taken (the log's, vstack#130).
+    pub wall_later: AtomicU64,
+    /// Pictures of a wall with a timecode no other output had (the log's).
+    pub wall_alone: AtomicU64,
     /// The sound's delay (queued + the device's) minus the picture's measured arrival-to-flip
     /// delay (µs, + = the sound is late); 0 while no picture is shown or no device plays.
     pub av_offset_us: AtomicI64,
@@ -270,8 +279,8 @@ impl Counters {
         Self::add(&self.lost[place as usize], n);
     }
 
-    /// The frames lost since the last line, by place; `None` for none, or within
-    /// [`LOST_LOG_EVERY`] of it (they add up meanwhile).
+    /// The frames lost since the last line, by place, and those a wall showed a refresh later;
+    /// `None` for none, or within [`LOST_LOG_EVERY`] of it (they add up meanwhile).
     pub fn lost_line(&self, told: &mut Told, now: Instant) -> Option<String> {
         let soon = |t| now.saturating_duration_since(t) < LOST_LOG_EVERY;
         if told.at.is_some_and(soon) {
@@ -282,14 +291,31 @@ impl Counters {
             .filter(|((now, before), _)| *now > before)
             .map(|((now, before), what)| format!("{} {what}", now - before))
             .collect();
-        if parts.is_empty() {
+        let [later, alone] =
+            [&self.wall_later, &self.wall_alone].map(|a| a.load(Ordering::Relaxed));
+        let was = std::mem::take(told);
+        let mut line = format!("video: pictures not shown: {}", parts.join(", "));
+        if later > was.later {
+            let (later, alone) = (later - was.later, alone.saturating_sub(was.alone));
+            line = if parts.is_empty() {
+                "video:".into()
+            } else {
+                line + ";"
+            };
+            line += &format!(
+                " {later} shown a refresh later, theirs was taken; {alone} with a timecode no other output had"
+            );
+        } else if parts.is_empty() {
+            *told = was;
             return None;
         }
         *told = Told {
             at: Some(now),
             lost,
+            later,
+            alone,
         };
-        Some(format!("video: pictures not shown: {}", parts.join(", ")))
+        Some(line)
     }
 
     pub fn add(counter: &AtomicU64, n: u64) {
@@ -359,6 +385,30 @@ mod tests {
             Some("video: pictures not shown: 4 due before a refresh already used")
         );
         assert_eq!(c.lost_line(&mut told, t + 3 * LOST_LOG_EVERY), None);
+    }
+
+    #[test]
+    fn pictures_a_wall_showed_later_are_told_too() {
+        let c = Counters::default();
+        let (mut told, t) = (Told::default(), Instant::now());
+        c.wall_alone.store(4, Ordering::Relaxed);
+        assert_eq!(c.lost_line(&mut told, t), None, "nothing happened to them");
+        Counters::add(&c.wall_later, 3);
+        assert_eq!(
+            c.lost_line(&mut told, t).as_deref(),
+            Some("video: 3 shown a refresh later, theirs was taken; 4 with a timecode no other output had")
+        );
+        assert_eq!(c.lost_line(&mut told, t + LOST_LOG_EVERY), None);
+        Counters::add(&c.wall_later, 2);
+        c.wall_alone.store(5, Ordering::Relaxed);
+        c.lose(Lost::NoRefresh, 1);
+        assert_eq!(
+            c.lost_line(&mut told, t + LOST_LOG_EVERY).as_deref(),
+            Some(
+                "video: pictures not shown: 1 with no refresh free for it on the wall; 2 shown a \
+                 refresh later, theirs was taken; 1 with a timecode no other output had"
+            )
+        );
     }
 
     /// Touching fresh pages counts their faults, in the process's and in the thread's counter.

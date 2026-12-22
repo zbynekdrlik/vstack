@@ -747,3 +747,156 @@ fn a_stamp_moves_the_phase_by_a_part_of_its_distance() {
     let (got, refresh) = end(61, us(0), us(640));
     assert_eq!(got, refresh + us(640));
 }
+
+/// One output that refreshed at `t`, and pictures that each arrive [`RESERVE`] before they are due.
+struct One {
+    w: Wall,
+    t: Instant,
+}
+
+impl One {
+    fn new() -> Self {
+        let (w, t) = (Wall::default(), Instant::now() + Duration::from_secs(5));
+        w.shown(&key("A"), 0, t, PERIOD);
+        // the step of the clocks
+        w.place(&key("Z"), code(0), t, RESERVE);
+        Self { w, t }
+    }
+
+    /// The picture for refresh `n` (after the one at `t`), `off` us after the earliest moment of
+    /// it: the refresh screen `k` shows it in, `None` when it is left out.
+    fn put(&self, k: &str, n: u64, off: u64) -> (Option<u64>, Fate) {
+        // refresh n is for due times from 1.5 ms after the one before to 4 ms before it
+        let due = PERIOD * (n as u32 - 1) + us(1_600 + off);
+        let at = self.t + due - RESERVE;
+        let stamp = code(0) + (at - self.t).as_nanos() as i64 / 100;
+        // the outputs go on refreshing
+        self.w
+            .shown(&key("A"), 0, self.t + PERIOD * (n as u32 - 3), PERIOD);
+        let (due, fate) = self.w.place(&key(k), stamp, at, RESERVE);
+        let since = (due - self.t).as_nanos() - 1_500_000;
+        let shown = (since / PERIOD.as_nanos() + 1) as u64;
+        ((fate != Fate::LeftOut).then_some(shown), fate)
+    }
+}
+
+use Fate::{Later, LeftOut, Own};
+
+#[test]
+fn the_second_picture_of_a_refresh_takes_the_next_while_the_sender_leaves_some_free() {
+    let o = One::new();
+    assert_eq!(o.put("A", 10, 0), (Some(10), Own));
+    // no refresh was free so far: the sender may fill them all
+    assert_eq!(o.put("A", 10, 9_000), (None, LeftOut));
+    assert_eq!(o.put("A", 11, 0), (Some(11), Own));
+    // 12 stays free
+    assert_eq!(o.put("A", 13, 0), (Some(13), Own));
+    assert_eq!(o.put("A", 13, 9_000), (Some(14), Later));
+    // the ones after it each find theirs taken, until one is free
+    assert_eq!(o.put("A", 14, 0), (Some(15), Later));
+    assert_eq!(o.put("A", 15, 0), (Some(16), Later));
+    // never two refreshes later
+    assert_eq!(o.put("A", 15, 9_000), (None, LeftOut));
+    assert_eq!(o.put("A", 16, 0), (Some(17), Later));
+    assert_eq!(o.put("A", 18, 0), (Some(18), Own));
+    assert_eq!(o.put("A", 19, 0), (Some(19), Own));
+}
+
+#[test]
+fn a_sender_that_left_no_refresh_free_for_a_second_loses_the_second_picture() {
+    // 60 pictures after the free refresh are due just within a second of it
+    for (n, shown) in [(71, Some(72)), (72, None)] {
+        let o = One::new();
+        o.put("A", 10, 0);
+        for n in 12..=n {
+            assert_eq!(o.put("A", n, 0), (Some(n), Own));
+        }
+        assert_eq!(o.put("A", n, 9_000).0, shown, "{n}");
+    }
+}
+
+#[test]
+fn a_picture_shown_later_comes_back_to_its_time_when_no_refresh_was_free_for_a_second() {
+    let o = One::new();
+    o.put("A", 10, 0);
+    o.put("A", 12, 0);
+    o.put("A", 12, 9_000);
+    let fates: Vec<Fate> = (13..80).map(|n| o.put("A", n, 0).1).collect();
+    let out = fates.iter().position(|f| *f == LeftOut).unwrap();
+    assert_eq!(out, 73 - 13);
+    assert!(fates[..out].iter().all(|f| *f == Later));
+    assert!(fates[out + 1..].iter().all(|f| *f == Own));
+}
+
+#[test]
+fn every_screen_shows_a_moved_picture_in_the_same_refresh_and_has_its_own_line() {
+    let o = One::new();
+    for k in ["A", "B"] {
+        o.put(k, 10, 0);
+        o.put(k, 12, 0);
+    }
+    // B asks first
+    assert_eq!(o.put("B", 12, 9_000), (Some(13), Later));
+    assert_eq!(o.put("A", 12, 9_000), (Some(13), Later));
+    assert_eq!(o.put("B", 13, 0), (Some(14), Later));
+    assert_eq!(o.put("A", 13, 0), (Some(14), Later));
+    // another screen's picture takes no refresh of this one
+    assert_eq!(o.put("B", 20, 0), (Some(20), Own));
+    assert_eq!(o.put("A", 20, 5_000), (Some(20), Own));
+    // what the first screen was told to leave out, the others leave out
+    assert_eq!(o.put("A", 20, 6_000), (Some(21), Later));
+    assert_eq!(o.put("A", 20, 7_000), (None, LeftOut));
+    assert_eq!(o.put("B", 20, 7_000), (None, LeftOut));
+}
+
+#[test]
+fn a_picture_out_of_turn_moves_nothing() {
+    let o = One::new();
+    o.put("A", 10, 0);
+    o.put("A", 12, 1_000);
+    assert_eq!(o.put("A", 12, 0), (Some(12), Own));
+    // the next one still finds 12 taken
+    assert_eq!(o.put("A", 12, 9_000), (Some(13), Later));
+}
+
+#[test]
+fn the_pictures_no_other_screen_got_are_counted() {
+    let o = One::new();
+    for n in 10..100 {
+        o.put("A", n, 0);
+        if n % 10 != 0 {
+            o.put("B", n, 0);
+        }
+    }
+    // the first of Z and 26 of these 90 are forgotten, 10 and 20 and 30 of A alone
+    assert_eq!(o.w.alone("Z"), 1);
+    assert_eq!(o.w.alone("A"), 3);
+    assert_eq!(o.w.alone("B"), 0);
+    assert_eq!(o.w.alone("C"), 0);
+}
+
+#[test]
+fn a_seat_counts_what_became_of_its_pictures() {
+    let o = One::new();
+    let (_tx, config) = watch::channel(ScreenConfig::default());
+    let t = o.t;
+    let seat = Seat {
+        wall: Arc::new(o.w),
+        key: key("A"),
+        config,
+    };
+    let c = Counters::default();
+    let due = |n: u32, off: u64| {
+        let at = t + PERIOD * (n - 1) + us(1_600 + off) - RESERVE;
+        let stamp = code(0) + (at - t).as_nanos() as i64 / 100;
+        seat.due(stamp, at, RESERVE, &c).is_some()
+    };
+    let shown = [(10, 0), (12, 0), (12, 5_000), (12, 9_000)].map(|(n, off)| due(n, off));
+    assert_eq!(shown, [true, true, true, false]);
+    assert_eq!(c.wall_later.load(Ordering::Relaxed), 1);
+    assert_eq!(c.video_dropped.load(Ordering::Relaxed), 1);
+    for n in 13..90 {
+        due(n, 0);
+    }
+    assert!(c.wall_alone.load(Ordering::Relaxed) > 0);
+}
