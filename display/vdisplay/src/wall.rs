@@ -29,7 +29,6 @@ const STEP_NS: i64 = 20_000_000;
 const STEP_RUN_NS: i64 = 500_000_000;
 /// How long before a refresh its flip must be queued.
 const BEFORE_NS: i64 = 2_000_000;
-pub const LEAD: Duration = Duration::from_nanos(BEFORE_NS as u64);
 /// The other screens get a picture this soon after the first: later the same timecode is another
 /// picture's, of a sender whose clock was set back.
 const GIVEN_NS: i64 = 100_000_000;
@@ -336,8 +335,10 @@ impl State {
                 due
             }
         };
-        self.split = self.span().is_none();
-        if !self.split {
+        let split = self.span().is_none();
+        // before the first refresh nothing is known of the outputs
+        self.split = split && !self.outputs.is_empty();
+        if !split {
             return due;
         }
         // no moment is clear of every output: this one at least misses none of its own
