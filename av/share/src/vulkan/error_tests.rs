@@ -53,4 +53,9 @@ fn an_error_keeps_its_cause() {
     let full = CardError::from(ShareError::Full);
     let cause = full.source().and_then(|e| e.downcast_ref());
     assert!(matches!(cause, Some(ShareError::Full)));
+    // SAFETY: there is no such file, so no code of it runs.
+    let none = unsafe { ash::Entry::load_from("/no/such/libvulkan.so") };
+    let none = CardError::NoVulkan(none.err().expect("no library"));
+    assert!(none.to_string().starts_with("card share: no Vulkan: "));
+    assert!(none.source().is_some());
 }
