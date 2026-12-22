@@ -392,7 +392,6 @@ mod tests {
         let c = Counters::default();
         let (mut told, t) = (Told::default(), Instant::now());
         c.wall_alone.store(4, Ordering::Relaxed);
-        assert_eq!(c.lost_line(&mut told, t), None, "nothing happened to them");
         Counters::add(&c.wall_later, 3);
         assert_eq!(
             c.lost_line(&mut told, t).as_deref(),
@@ -407,6 +406,27 @@ mod tests {
             Some(
                 "video: pictures not shown: 1 with no refresh free for it on the wall; 2 shown a \
                  refresh later, theirs was taken; 1 with a timecode no other output had"
+            )
+        );
+    }
+
+    #[test]
+    fn timecodes_no_other_output_had_are_told_by_themselves_and_with_lost_pictures() {
+        let c = Counters::default();
+        let (mut told, t) = (Told::default(), Instant::now());
+        c.wall_alone.store(4, Ordering::Relaxed);
+        assert_eq!(
+            c.lost_line(&mut told, t).as_deref(),
+            Some("video: 4 with a timecode no other output had")
+        );
+        assert_eq!(c.lost_line(&mut told, t + LOST_LOG_EVERY), None);
+        c.wall_alone.store(6, Ordering::Relaxed);
+        c.lose(Lost::NoRefresh, 1);
+        assert_eq!(
+            c.lost_line(&mut told, t + LOST_LOG_EVERY).as_deref(),
+            Some(
+                "video: pictures not shown: 1 with no refresh free for it on the wall; 2 with a \
+                 timecode no other output had"
             )
         );
     }
