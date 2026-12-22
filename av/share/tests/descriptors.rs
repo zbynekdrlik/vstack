@@ -54,6 +54,16 @@ fn a_connection_that_cannot_be_taken_does_not_slow_the_others() {
     assert!(took < Duration::from_secs(2), "{took:?} for 50 pictures");
     assert_eq!(w.readers(), 1);
 
+    // nor does the thread turn on it all the time
+    let used = || {
+        let t = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
+        Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    };
+    let before = used();
+    std::thread::sleep(Duration::from_millis(500));
+    let took = used() - before;
+    assert!(took < Duration::from_millis(100), "{took:?} of the CPU");
+
     drop(all);
     let end = Instant::now() + Duration::from_secs(5);
     while w.readers() < 2 {
