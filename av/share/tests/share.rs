@@ -368,6 +368,35 @@ fn a_reader_finds_the_next_writer_by_itself() {
     assert!(!r.still_valid(&old), "the same number of another writer");
 }
 
+/// The descriptors are given once: a reader that lost them to a failed import needs new ones.
+#[test]
+fn a_reader_can_ask_for_a_new_connection() {
+    let base = Base::new();
+    let handout = Handout {
+        descriptors: vec![std::fs::File::open("/dev/null").expect("open").into()],
+        ..Handout::default()
+    };
+    let w = ShareWriter::bind(&base.name(), &SPEC, handout, None).expect("bind");
+    let mut share = Reconnecting::new(base.name(), Duration::from_millis(40));
+    let mut given = || {
+        assert!(matches!(share.wait(SOON), Event::Connected));
+        let reader = share.reader_mut().expect("connected");
+        let given = [
+            reader.take_descriptors().len(),
+            reader.take_descriptors().len(),
+        ];
+        share.connect_again();
+        assert!(share.reader().is_none());
+        assert!(
+            matches!(share.wait(Duration::ZERO), Event::Quiet),
+            "a pause"
+        );
+        given
+    };
+    assert_eq!([given(), given()], [[1, 0], [1, 0]]);
+    wait_until("the old ones are gone", || w.readers() == 0);
+}
+
 /// A writer that was killed runs no Drop: its socket is still there.
 #[test]
 fn a_dead_writers_socket_is_replaced_and_nothing_else_is() {

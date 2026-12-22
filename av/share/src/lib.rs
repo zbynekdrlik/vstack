@@ -10,7 +10,13 @@
 //! A reader that connects gets one answer: a small sealed memfd (the header), the writer's
 //! descriptors and its bytes. Then it gets a one-byte message for each new picture. The open
 //! connection is the attachment; [`ShareWriter::readers`] counts them. A thread of the writer's own
-//! does all of this, so a dead, stopped or misbehaving reader costs only its own connection.
+//! does all of this, so a reader that is slow, stopped, killed or silent, or that sends something,
+//! costs only its own connection.
+//!
+//! **Trust.** Every member of the socket's group is trusted with the pictures. The header is sealed
+//! against readers, but the card's memory and semaphore cannot be: a program that got them can write
+//! into the pictures and signal the semaphore, and so spoil the share for the writer and for every
+//! other reader. Give the group to programs that may do that, and to no others.
 //!
 //! **The writer never waits.** It goes round its slots and never looks at a reader. Each slot has a
 //! generation, 0 while the slot is written; a reader sees by it that the writer came round.
@@ -19,10 +25,11 @@
 //! before the card has finished it. So for each picture, in this order:
 //!
 //! 1. Take it with [`ShareReader::newest`].
-//! 2. (`vulkan::CardPictures::newest_finished` does 1 and 2.) See on the CPU, with a time limit, that the writer's timeline semaphore has reached
+//! 2. See on the CPU, with a time limit, that the writer's timeline semaphore has reached
 //!    [`Picture::timeline_value`]. Until then hand the card no work on this slot, also no work that
 //!    waits for that value there: a writer that dies between its submit and its signal never
 //!    reaches it, and the reader would hang with it. When the limit passes, drop the picture.
+//!    (`vulkan::CardPictures::newest_finished` does 1 and 2.)
 //! 3. Hand the card the work that reads the slot and wait until it has **finished** (its fence).
 //! 4. Only now ask [`ShareReader::still_valid`]. Asked after the submit alone, it can say yes and
 //!    the writer comes round while the copy still runs. When it says no, drop the result and take

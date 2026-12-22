@@ -12,8 +12,9 @@ const MAX_PAUSE: Duration = Duration::from_secs(3600);
 #[derive(Debug)]
 pub enum Event {
     /// There is a new connection. The writer's memory is new too: import
-    /// [`ShareReader::take_descriptors`] and use nothing of the connection before. A picture may be
-    /// there already.
+    /// [`ShareReader::take_descriptors`] and use nothing of the connection before. When that fails,
+    /// ask for another connection with [`Reconnecting::connect_again`]. A picture may be there
+    /// already.
     Connected,
     /// The writer offered a new picture.
     Fresh,
@@ -68,6 +69,14 @@ impl Reconnecting {
             State::Up(reader) => Some(reader),
             _ => None,
         }
+    }
+
+    /// Give this connection up and make a new one after the pause; [`Event::Connected`] says when it
+    /// is there. For a program that could not open the pictures, for example because the card had no
+    /// memory left for a moment: the descriptors are given once per connection, so without this it
+    /// would stay connected to a writer it cannot read.
+    pub fn connect_again(&mut self) {
+        self.state = State::Down(Instant::now() + self.pause);
     }
 
     /// Wait up to `timeout` for the next event, connecting on the way when it is time. It never

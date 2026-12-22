@@ -26,6 +26,8 @@ pub enum CardError {
     OtherCard { writer: CardIds, reader: CardIds },
     /// The writer's description of its memory is not one this version reads.
     BadHandout(&'static str),
+    /// The drawing was begun anew since; only the last one begun can be committed.
+    OutdatedDrawing,
     /// The connection's descriptors were taken before.
     AlreadyOpened,
     /// The connection is not the one these pictures came over.
@@ -63,6 +65,7 @@ impl fmt::Display for CardError {
                 )
             }
             CardError::BadHandout(why) => write!(f, "the writer's memory: {why}"),
+            CardError::OutdatedDrawing => f.write_str("the drawing was begun anew since"),
             CardError::AlreadyOpened => f.write_str("this connection's pictures are open already"),
             CardError::OtherConnection => f.write_str("the pictures of another connection"),
         }

@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rustix::event::{poll, PollFd, PollFlags};
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::fs::{flock, open, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
 use rustix::net::{accept_with, bind, connect, listen, SocketAddrUnix, SocketFlags};
 
@@ -19,10 +20,40 @@ use crate::{wire, Handout, ShareError};
 /// How many readers a writer serves; the next one gets [`ShareError::Full`].
 pub const MAX_READERS: usize = 16;
 
+/// How long the server leaves a connection it could not take.
+const TAKE_AGAIN: Duration = Duration::from_millis(100);
+
+/// A name that is this writer's alone.
+#[derive(Debug)]
+pub(crate) struct Listening {
+    pub listener: OwnedFd,
+    /// To be held until the socket's file is removed.
+    pub lock: OwnedFd,
+}
+
 /// The listening socket at `path`, open to its owner and, with a `gid`, to that group.
-pub(crate) fn listen_on(path: &Path, gid: Option<u32>) -> Result<OwnedFd, ShareError> {
+///
+/// The name belongs to whoever holds the lock on the file beside it (`crew.lock`). The socket alone
+/// cannot say it: between its bind and its listen a living writer looks like a dead one, and one
+/// that ends could remove the file of the next. The lock file stays, because removing it would
+/// let two writers lock two files of one name.
+pub(crate) fn listen_on(path: &Path, gid: Option<u32>) -> Result<Listening, ShareError> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
+    }
+    // for the owner only: whoever can open it can hold it
+    let flags = OFlags::CREATE
+        .union(OFlags::RDWR)
+        .union(OFlags::CLOEXEC)
+        .union(OFlags::NOFOLLOW);
+    let lock = open(
+        path.with_extension("lock"),
+        flags,
+        Mode::RUSR.union(Mode::WUSR),
+    )?;
+    match flock(&lock, FlockOperation::NonBlockingLockExclusive) {
+        Err(Errno::WOULDBLOCK) => return Err(ShareError::NameTaken),
+        locked => locked?,
     }
     // Only a socket: whatever else lies there is not ours, and bind says so.
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
@@ -36,11 +67,11 @@ pub(crate) fn listen_on(path: &Path, gid: Option<u32>) -> Result<OwnedFd, ShareE
     let mode = if gid.is_some() { 0o660 } else { 0o600 };
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
     listen(&listener, MAX_READERS as i32)?;
-    Ok(listener)
+    Ok(Listening { listener, lock })
 }
 
-/// Remove the socket a dead writer left. Two living writers under one name would take each other's
-/// readers, and the first to end would remove the other's socket.
+/// Remove the socket a dead writer left, but not that of a program that listens there without the
+/// lock.
 fn remove_dead(path: &Path) -> Result<(), ShareError> {
     match connect(socket()?, &SocketAddrUnix::new(path)?) {
         Err(Errno::CONNREFUSED) => Ok(std::fs::remove_file(path)?),
@@ -60,6 +91,8 @@ pub(crate) struct Server {
     /// `conns.len()` for the drawing thread.
     readers: Arc<AtomicUsize>,
     conns: Vec<OwnedFd>,
+    /// Until then no connection is taken.
+    busy_until: Option<Instant>,
     log: LogBudget,
 }
 
@@ -90,6 +123,7 @@ impl Server {
             fresh,
             readers,
             conns: Vec::new(),
+            busy_until: None,
             log: LogBudget::new(Instant::now()),
         }
     }
@@ -130,13 +164,24 @@ impl Server {
         self.readers.store(self.conns.len(), Ordering::Release);
     }
 
-    fn wait(&self) -> std::io::Result<Woken> {
+    fn wait(&mut self) -> std::io::Result<Woken> {
+        let left = self
+            .busy_until
+            .map(|t| t.saturating_duration_since(Instant::now()))
+            .filter(|left| !left.is_zero());
+        if left.is_none() {
+            self.busy_until = None;
+        }
+        let left = left.and_then(|left| Timespec::try_from(left).ok());
         let mut fds: Vec<PollFd<'_>> = [&*self.stop, &self.listener, &*self.fresh]
             .into_iter()
             .chain(&self.conns)
             .map(|fd| PollFd::new(fd, PollFlags::IN))
             .collect();
-        rustix::io::retry_on_intr(|| poll(&mut fds, None))?;
+        if left.is_some() {
+            fds[1] = PollFd::new(&self.listener, PollFlags::empty());
+        }
+        rustix::io::retry_on_intr(|| poll(&mut fds, left.as_ref()))?;
         let mut happened = fds.iter().map(|f| !f.revents().is_empty());
         let mut next = || happened.next() == Some(true);
         Ok(Woken {
@@ -154,8 +199,9 @@ impl Server {
             Err(Errno::AGAIN) => return, // it left before we came
             Err(e) => {
                 self.note(format_args!("accept: {e}"));
-                // the connection still waits, so poll returns at once: do not spin on it
-                std::thread::sleep(Duration::from_millis(100));
+                // the connection still waits, so poll would return at once: leave it for a while,
+                // the readers' wake-ups go on
+                self.busy_until = Some(Instant::now() + TAKE_AGAIN);
                 return;
             }
         };

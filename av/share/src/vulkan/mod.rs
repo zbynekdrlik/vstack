@@ -26,15 +26,19 @@
 //! | each reader, before it reads | [`CardPictures::record_acquire`] | `GENERAL` stays; `EXTERNAL` to its queue family |
 //! | each reader, after it read | nothing | the writer drops the contents anyway |
 //!
-//! Vulkan gives an exclusive image to one queue family at a time and has no word for several readers
-//! at once. As no layout changes and readers only read, their acquires are cache work alone; the
-//! tests run several readers together.
+//! Vulkan gives an exclusive image to one queue family at a time and pairs each acquire with one
+//! release. It has no word for several readers at once, nor for one reader that acquires the same
+//! picture twice. As no layout changes and readers only read, the acquires are cache work alone; the
+//! tests run several readers together. The second case a reader avoids: it acquires each picture
+//! once, copies it into an image of its own and draws from there, also when it redraws a picture that
+//! stands still. The copy also cannot be drawn over by the writer.
 //!
 //! **Writer:** [`CardWriter::begin`], record [`CardWriter::record_begin`], the drawing and
 //! [`CardWriter::record_end`], submit it so that it signals [`CardWriter::timeline`] with
 //! [`Drawing::signal`], then [`CardWriter::commit`].
 //!
-//! **Reader:** [`CardPictures::open`] for each new connection; then [`CardPictures::newest_finished`],
+//! **Reader:** [`CardPictures::open`] for each new connection (when it fails,
+//! [`crate::Reconnecting::connect_again`] brings new descriptors); then [`CardPictures::newest_finished`],
 //! record [`CardPictures::record_acquire`] and the reading, submit, wait for the own fence, and only
 //! then [`crate::ShareReader::still_valid`]. No work of a reader waits for the writer's semaphore.
 //!

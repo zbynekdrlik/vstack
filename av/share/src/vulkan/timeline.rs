@@ -45,10 +45,35 @@ impl Timeline {
         Ok(timeline)
     }
 
+    /// Whether the driver can hand such a semaphore to another program and take one.
+    fn check(card: &CardDevice) -> Result<(), CardError> {
+        let mut kind =
+            vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        let info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+            .handle_type(HANDLE)
+            .push_next(&mut kind);
+        let mut can = vk::ExternalSemaphoreProperties::default();
+        // SAFETY: the card belongs to the instance, the structures live through the call.
+        unsafe {
+            card.0
+                .instance
+                .get_physical_device_external_semaphore_properties(card.0.physical, &info, &mut can)
+        };
+        let both = vk::ExternalSemaphoreFeatureFlags::EXPORTABLE
+            | vk::ExternalSemaphoreFeatureFlags::IMPORTABLE;
+        if can.external_semaphore_features.contains(both) {
+            Ok(())
+        } else {
+            let why = "the driver cannot share a timeline semaphore";
+            Err(CardError::Unsupported(why))
+        }
+    }
+
     fn make<'a>(
         card: &CardDevice,
         how: impl FnOnce(vk::SemaphoreCreateInfo<'a>) -> vk::SemaphoreCreateInfo<'a>,
     ) -> Result<Self, CardError> {
+        Self::check(card)?;
         let mut kind = vk::SemaphoreTypeCreateInfo::default()
             .semaphore_type(vk::SemaphoreType::TIMELINE)
             .initial_value(0);
@@ -62,6 +87,12 @@ impl Timeline {
             card: card.clone(),
             semaphore,
         })
+    }
+
+    /// Never destroy it: the card may still have work that signals it.
+    pub fn keep(&mut self) {
+        // destroying the null handle does nothing
+        self.semaphore = vk::Semaphore::null();
     }
 
     /// The value it has now.

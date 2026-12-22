@@ -430,7 +430,7 @@ fn a_drawing_begun_anew_cannot_be_committed_by_its_old_self() {
     let (old, new) = (w.begin(), w.begin());
     assert_eq!(old.slot(), new.slot());
     let refused = w.commit(old, 0);
-    assert!(refused.is_err(), "{refused:?}");
+    assert!(matches!(refused, Err(CardError::OutdatedDrawing)));
     let share = ShareReader::connect(&base.name(NAME)).expect("connect");
     assert_eq!(share.newest(), None);
     let signal = new.signal();

@@ -30,6 +30,9 @@ The rules for writers and readers are in the crate's documentation (`av/share/sr
 - **What the driver does with work that never ends** (580.178.04): a killed writer's socket closes
   within milliseconds, but its process stays some 5 s while its work is blocked. A program that ends
   by itself with blocked work of its own never leaves (its exit waits for the card).
+- **Every member of the socket's group is trusted** (decided 22.12.2026, vstack#131): a reader holds
+  the card's memory and semaphore and can write and signal both; no seal exists for them. What holds
+  nevertheless: a reader that is slow, stopped, killed or silent costs only its own connection.
 - **OPAQUE_FD only.** `/dev/dri/renderD128` refuses the account on dev1, so DMA-BUF (Chromium's
   pictures) could not be tried there.
 - **A reader has at least `slots - 1` steps of the writer**, 33 ms with 3 slots at 60 a second. A reader

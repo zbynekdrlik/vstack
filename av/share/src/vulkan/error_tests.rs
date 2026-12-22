@@ -23,6 +23,10 @@ fn an_error_names_the_call_or_what_is_missing() {
             "card share: the writer's memory: cut",
         ),
         (
+            CardError::OutdatedDrawing,
+            "card share: the drawing was begun anew since",
+        ),
+        (
             CardError::AlreadyOpened,
             "card share: this connection's pictures are open already",
         ),

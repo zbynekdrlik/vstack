@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 
 use rustix::event::{eventfd, EventfdFlags};
 
-use crate::server::{listen_on, Server};
+use crate::server::{listen_on, Listening, Server};
 use crate::slots::{PictureInfo, Ring};
 use crate::{header, Handout, ShareError, ShareName, ShareSpec};
 
@@ -24,12 +24,14 @@ pub struct ShareWriter {
     stop: Arc<OwnedFd>,
     server: Option<JoinHandle<()>>,
     name: ShareName,
+    /// The name is this writer's until here, after [`Drop`] removed the socket.
+    _lock: OwnedFd,
 }
 
 impl ShareWriter {
     /// Make the header for `spec` and listen under `name` (the socket's directory is made if
     /// missing, a socket a dead writer left there is replaced, a living writer's is not:
-    /// [`ShareError::NameTaken`]). Each reader gets `handout`. `gid`: the group that may connect
+    /// [`ShareError::NameTaken`]; a lock file beside the socket tells them apart and stays there). Each reader gets `handout`. `gid`: the group that may connect
     /// beside the owner; `None` = the owner only.
     pub fn bind(
         name: &ShareName,
@@ -43,8 +45,9 @@ impl ShareWriter {
         let fresh = Arc::new(eventfd(0, flags)?);
         let stop = Arc::new(eventfd(0, flags)?);
         let readers = Arc::new(AtomicUsize::new(0));
+        let Listening { listener, lock } = listen_on(name.socket(), gid)?;
         let server = Server::new(
-            listen_on(name.socket(), gid)?,
+            listener,
             header,
             handout,
             Arc::clone(&stop),
@@ -61,6 +64,7 @@ impl ShareWriter {
             stop,
             server: Some(server),
             name: name.clone(),
+            _lock: lock,
         })
     }
 

@@ -165,8 +165,12 @@ impl CardWriter {
     }
 
     /// Offer the drawing, once its work is submitted; gives the picture's number. See
-    /// [`ShareWriter::commit`].
+    /// [`ShareWriter::commit`]. Only the last one begun: [`CardError::OutdatedDrawing`] for one that
+    /// [`CardWriter::begin`] has replaced, and the last one can still be committed.
     pub fn commit(&mut self, drawing: Drawing, grid_ns: i64) -> Result<u64, CardError> {
+        if drawing.signal != self.signal {
+            return Err(CardError::OutdatedDrawing);
+        }
         let info = PictureInfo {
             grid_ns,
             timeline_value: drawing.signal,
@@ -185,11 +189,13 @@ impl CardWriter {
 
 impl Drop for CardWriter {
     fn drop(&mut self) {
-        // The images must not go while the card draws. When it does not finish, or the device is
-        // lost, they stay until the program ends: a leak is better than a crash of the driver.
+        // The images and the semaphore must not go while the card draws. When it does not finish, or
+        // the device is lost, they stay until the program ends: a leak is better than a crash of the
+        // driver.
         if !matches!(self.timeline.wait(self.committed, LAST_PICTURE), Ok(true)) {
             tracing::error!("card share: the card did not finish the last picture, memory kept");
             self.slots.drain(..).for_each(std::mem::forget);
+            self.timeline.keep();
         }
     }
 }

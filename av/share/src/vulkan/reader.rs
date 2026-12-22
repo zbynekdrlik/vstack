@@ -79,7 +79,7 @@ impl CardPictures {
 
     /// The first command of the program's work on `picture`: takes its images over from the writer's
     /// program for reads in `stage` with `access`. They are in `GENERAL` and must stay there, for the
-    /// other readers.
+    /// other readers. Once per picture: to show it again, keep a copy.
     ///
     /// # Safety
     /// `commands` is being recorded on this device, outside a render pass, for a queue of
