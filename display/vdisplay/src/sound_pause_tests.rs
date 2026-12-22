@@ -230,3 +230,18 @@ fn frames_thrown_away_explain_only_their_own_length_of_the_senders_gap() {
         format!("{start}3 sound frame(s) were thrown away because vdisplay took them too late, and the sender's stamps pause for longer than those: the sender paused too, or a frame was lost on the way")
     );
 }
+
+/// Just over the limit no side reaches it alone: the one with the clearly larger share made it.
+#[test]
+fn a_short_pause_is_the_larger_shares() {
+    let cause = |stamps_ms: i64| {
+        second((33, 33), 62, (T0, T0 + stamps_ms * MS))
+            .unwrap()
+            .cause()
+    };
+    // 29 ms over the frame's length, at the sender: 3, 14, 15, 26
+    assert_eq!(cause(36), Cause::Way);
+    assert_eq!(cause(47), Cause::Way);
+    assert_eq!(cause(48), Cause::Sender);
+    assert_eq!(cause(59), Cause::Sender);
+}
