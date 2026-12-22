@@ -109,10 +109,45 @@ fn the_tiles_are_ableset_camera_info_pvw_pgm_from_the_interkom_quadrants() {
     assert_eq!(quadrant(1920, 1080, (1, 1)), rect(960, 540, 960, 540));
 }
 
+/// The capture card's limited range fills the monitor's: black is black, white is white.
 #[test]
-/// The values vcapture's full-screen `display::convert_uyvy_to_bgra` gives for the same bytes.
-fn yuv_pixels_convert_like_the_full_screen_path_in_either_byte_order() {
-    // U=90 Y0=60 V=200 Y1=180, the display's BT.601 integer formula
+fn black_and_white_reach_the_ends_of_the_monitor_s_range() {
+    assert_eq!(bt709(16, 128, 128), [0, 0, 0, 255]);
+    assert_eq!(bt709(235, 128, 128), [255, 255, 255, 255]);
+    // below black and above white stay at the ends
+    assert_eq!(bt709(0, 128, 128), [0, 0, 0, 255]);
+    assert_eq!(bt709(255, 128, 128), [255, 255, 255, 255]);
+    assert_eq!(bt709(126, 128, 128), [128, 128, 128, 255]);
+}
+
+#[test]
+fn every_yuv_pixel_is_bt_709_to_the_nearest_code() {
+    for y in 0..=255u8 {
+        for u in 0..=255u8 {
+            for v in 0..=255u8 {
+                let l = (f64::from(y) - 16.0) / 219.0;
+                let (cb, cr) = (
+                    (f64::from(u) - 128.0) / 224.0,
+                    (f64::from(v) - 128.0) / 224.0,
+                );
+                let r = l + 1.5748 * cr;
+                let b = l + 1.8556 * cb;
+                let g = (l - 0.2126 * r - 0.0722 * b) / 0.7152;
+                let want = [b, g, r].map(|c| (c * 255.0).clamp(0.0, 255.0));
+                let got = bt709(y, u, v);
+                for (c, w) in got.iter().zip(want) {
+                    assert!(
+                        (f64::from(*c) - w).abs() < 0.51,
+                        "y {y} u {u} v {v}: {got:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_yuv_pair_reads_alike_in_either_byte_order() {
     let uyvy = [90u8, 60, 200, 180];
     let yuyv = [60u8, 90, 180, 200];
     for (data, fourcc) in [(&uyvy[..], UYVY), (&yuyv[..], YUYV)] {
@@ -124,14 +159,9 @@ fn yuv_pixels_convert_like_the_full_screen_path_in_either_byte_order() {
             fourcc,
         };
         let f = Format::of(fourcc);
-        assert_eq!(sample(&p, f, 0, 0), [0, 22, 160, 255]);
-        assert_eq!(sample(&p, f, 1, 0), [113, 142, 255, 255]);
+        assert_eq!(sample(&p, f, 0, 0), bt709(60, 90, 200));
+        assert_eq!(sample(&p, f, 1, 0), bt709(180, 90, 200));
     }
-    assert_eq!(bt601(100, 0, 0), [100, 100, 100, 255]);
-    assert_eq!(bt601(0, 0, 200), [0, 0, 255, 255]);
-    assert_eq!(bt601(0, 0, -200), [0, 142, 0, 255]);
-    assert_eq!(bt601(0, 200, 0), [255, 0, 0, 255]);
-    assert_eq!(bt601(255, -200, -200), [0, 255, 0, 255]);
 }
 
 #[test]
@@ -151,7 +181,7 @@ fn a_yuv_pixel_is_read_from_its_own_row_and_macropixel() {
     for (i, luma) in [10u8, 20, 30, 40, 50, 60, 70, 80].into_iter().enumerate() {
         let (x, y) = (i as u32 % 4, i as u32 / 4);
         let got = sample(&p, Format::Uyvy, x, y);
-        assert_eq!(got, [luma, luma, luma, 255], "({x}, {y})");
+        assert_eq!(got, bt709(luma, 128, 128), "({x}, {y})");
     }
 }
 
@@ -252,21 +282,6 @@ fn a_scaled_draw_stops_where_the_destination_ends_and_skips_an_empty_target() {
     draw_scaled(&p, rect(0, 0, 4, 4), &mut untouched, 16, rect(0, 0, 0, 4));
     draw_scaled(&p, rect(0, 0, 4, 4), &mut untouched, 16, rect(0, 0, 4, 0));
     assert!(untouched.iter().all(|&b| b == 0));
-}
-
-#[test]
-fn the_table_conversion_gives_the_formula_s_pixel_for_every_byte() {
-    for y in 0..=255u8 {
-        for u in 0..=255u8 {
-            for v in 0..=255u8 {
-                assert_eq!(
-                    bt601_bytes(y, u, v),
-                    bt601(y as i32, u as i32 - 128, v as i32 - 128),
-                    "y {y} u {u} v {v}"
-                );
-            }
-        }
-    }
 }
 
 /// Bytes that differ everywhere, so a pixel read from the wrong place shows.

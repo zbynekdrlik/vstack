@@ -178,7 +178,16 @@ pub struct VideoSettings {
     /// Which of the source's streams to take (vstack#51).
     #[serde(default)]
     pub bandwidth: VideoBandwidth,
+    /// The screen is part of a wall (vstack#130): the wall's screens change their pictures in
+    /// the same refresh, matched by the sender's timecodes, this long (ms) after the earliest
+    /// one could be shown. It is the reserve against uneven arrival. `None` = it plays alone.
+    #[serde(default)]
+    pub wall_reserve_ms: Option<u32>,
 }
+
+/// The reserve a wall may have (ms): under it a picture is not drawn in time; over it a 4K
+/// XRGB output's delay line has no room (8 buffers, 133 ms at 60 pictures a second).
+pub const WALL_RESERVE_MS: std::ops::RangeInclusive<u32> = 5..=100;
 
 /// Which of an NDI source's streams the picture comes from (vstack#51).
 #[derive(
@@ -508,6 +517,36 @@ impl Config {
             seen.push(folded);
             screen.validate(&format!("screens.{key}."))?;
         }
+        self.validate_wall()
+    }
+
+    /// The screens of a wall wait equally long, and none waits for its sound besides.
+    fn validate_wall(&self) -> Result<(), String> {
+        let mut wall: Option<(&String, u32)> = None;
+        for (key, screen) in self.enabled() {
+            let Some(ms) = screen.video.wall_reserve_ms else {
+                continue;
+            };
+            let field = format!("screens.{key}.video.wall_reserve_ms");
+            if !WALL_RESERVE_MS.contains(&ms) {
+                let (min, max) = (WALL_RESERVE_MS.start(), WALL_RESERVE_MS.end());
+                return Err(format!("{field}: {ms} ms, allowed {min} to {max}"));
+            }
+            if screen.audio.source != AudioSource::Off {
+                return Err(format!(
+                    "{field}: a wall's screen plays no sound (set screens.{key}.audio.source to off)"
+                ));
+            }
+            match wall {
+                Some((first, other)) if other != ms => {
+                    return Err(format!(
+                        "{field}: {ms} ms, but {other} ms on {first}: a wall has one reserve"
+                    ));
+                }
+                Some(_) => {}
+                None => wall = Some((key, ms)),
+            }
+        }
         Ok(())
     }
 }
@@ -524,6 +563,12 @@ pub struct Totals {
     pub audio_overruns: u64,
     pub audio_reopen_drops: u64,
     pub av_corrections: u64,
+    /// Pictures of a wall this screen showed in another refresh than the wall's first screen.
+    #[serde(default)]
+    pub wall_apart: u64,
+    /// Pictures of a wall that were ready too late for their due time (vstack#130).
+    #[serde(default)]
+    pub wall_late: u64,
     /// The process's minor page faults since it started (getrusage `ru_minflt`, vstack#51): the
     /// kernel work behind mapping memory, which a cambox's USB capture shares the CPUs with.
     #[serde(default)]
@@ -540,6 +585,12 @@ pub struct Rates {
     pub video_received_fps: f64,
     pub video_presented_fps: f64,
     pub video_dropped_ps: f64,
+    /// Pictures of a wall shown in another refresh than on its first screen (vstack#130).
+    #[serde(default)]
+    pub wall_apart_ps: f64,
+    /// Pictures of a wall that were ready too late for their due time.
+    #[serde(default)]
+    pub wall_late_ps: f64,
     pub audio_frames_ps: f64,
     pub audio_underruns_ps: f64,
     /// The process's minor page faults per second (vstack#51).
@@ -568,6 +619,8 @@ impl Rates {
             video_received_fps: r(before.video_received, now.video_received),
             video_presented_fps: r(before.video_presented, now.video_presented),
             video_dropped_ps: r(before.video_dropped, now.video_dropped),
+            wall_apart_ps: r(before.wall_apart, now.wall_apart),
+            wall_late_ps: r(before.wall_late, now.wall_late),
             audio_frames_ps: r(before.audio_frames, now.audio_frames),
             audio_underruns_ps: r(before.audio_underruns, now.audio_underruns),
             minor_faults_ps: r(before.minor_faults, now.minor_faults),
@@ -696,6 +749,10 @@ pub struct ScreenStatus {
     #[serde(default)]
     pub picture_hold_ms: f64,
     pub limiter_reduction_db: f64,
+    /// Why the screen cannot keep step with its wall (vstack#130); `None` = it can, or it
+    /// plays alone.
+    #[serde(default)]
+    pub wall_problem: Option<String>,
     /// What `health` is judged on: the last seconds' rates and the A/V offset that held through
     /// them; `None` until the screen has run that long.
     pub window: Option<HealthWindow>,

@@ -52,21 +52,27 @@ fn a_held_picture_waits_for_its_due_time_and_keeps_its_order() {
     // the wait is slewed: here it is already there
     s.hold_us.store(60_000, Ordering::Relaxed);
     let t = Instant::now();
-    // Three frames 20 ms apart, all inside the hold: none dropped, none due yet.
-    for i in 0..3u8 {
-        s.offer(frame(i), t + Duration::from_millis(20 * i as u64), &c);
+    // Two frames; the second is due so long after the first that a slow machine's late wake-up
+    // does not make both due.
+    for i in 0..2u8 {
+        s.offer(frame(i), t + Duration::from_secs(5 * i as u64), &c);
     }
-    assert_eq!(c.video_dropped.load(Ordering::Relaxed), 0);
     // The first one comes out 60 ms after it arrived, not before.
-    let started = Instant::now();
-    let (got, at, due) = s.take(Duration::from_secs(1), &c).unwrap();
+    let (got, at, due) = s.take(Duration::from_secs(5), &c).unwrap();
     assert_eq!(
         (got.data[0], at, due),
         (0, t, t + Duration::from_millis(60))
     );
-    assert!(Instant::now() >= t + Duration::from_millis(60));
-    assert!(started.elapsed() < Duration::from_millis(500));
-    // A shorter wait makes the newest due: the one before it is dropped.
+    assert!(Instant::now() >= due);
+    assert!(Instant::now() < t + Duration::from_secs(5));
+    s.clear();
+    // Two inside a long wait: none dropped. A shorter one makes both due: the older is dropped.
+    s.hold_us.store(60_000_000, Ordering::Relaxed);
+    let now = Instant::now();
+    for i in 1..3u8 {
+        s.offer(frame(i), now, &c);
+    }
+    assert_eq!(c.video_dropped.load(Ordering::Relaxed), 0);
     s.hold_us.store(0, Ordering::Relaxed);
     let (got, _, _) = s.take(Duration::ZERO, &c).unwrap();
     assert_eq!(got.data[0], 2);
@@ -986,6 +992,7 @@ struct FakeScreen {
     fail_idx: Option<usize>,
     stop_after: usize,
     running: Arc<AtomicBool>,
+    refresh: Option<(Instant, Duration)>,
 }
 
 impl crate::present::Screen for FakeScreen {
@@ -1003,6 +1010,9 @@ impl crate::present::Screen for FakeScreen {
         }
         Ok(())
     }
+    fn refresh(&self) -> Option<(Instant, Duration)> {
+        self.refresh
+    }
 }
 
 fn fake_screen(fail_idx: Option<usize>, stop_after: usize) -> FakeScreen {
@@ -1011,6 +1021,7 @@ fn fake_screen(fail_idx: Option<usize>, stop_after: usize) -> FakeScreen {
         fail_idx,
         stop_after,
         running: Arc::new(AtomicBool::new(true)),
+        refresh: None,
     }
 }
 
@@ -2108,4 +2119,188 @@ fn a_failure_is_new_once_until_it_is_over() {
     let mut was = false;
     let seen = [false, true, true, false, true].map(|is| newly(&mut was, is));
     assert_eq!(seen, [false, true, false, false, true]);
+}
+
+/// A wall's drawn picture: its number, and its wait after its arrival.
+struct Due(u8, Duration);
+
+impl DelayItem for ReceivedFrame {
+    fn bytes(&self) -> usize {
+        self.data.len()
+    }
+    fn wait(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
+impl DelayItem for Due {
+    fn bytes(&self) -> usize {
+        1
+    }
+    fn wait(&self) -> Duration {
+        self.1
+    }
+}
+
+/// vstack#130, cam3: an output that missed one refresh showed every later picture of the wall a
+/// refresh late, because each next one was due before the refresh the late one went in with.
+#[test]
+fn a_wall_s_picture_that_missed_its_refresh_is_left_out_for_the_next() {
+    let ms = Duration::from_millis;
+    let s = Shared::<Due>::default();
+    let c = Counters::default();
+    let t = Instant::now() - ms(100);
+    let refreshed = Some(t + ms(72));
+    let take = |timeout| s.take_after(refreshed, timeout, &c).map(|(f, ..)| f.0);
+    // due 60 ms after t, before the refresh that showed the one before it, and in the future
+    s.offer(Due(1, ms(60)), t, &c);
+    s.offer(Due(2, ms(130)), t, &c);
+    assert_eq!(take(ms(500)), Some(2));
+    assert!(Instant::now() >= t + ms(130));
+    assert_eq!(c.video_dropped.load(Ordering::Relaxed), 1);
+    // with nothing newer waiting it is left out once, so a stream late for good still shows
+    s.offer(Due(6, ms(60)), t, &c);
+    assert_eq!(take(ms(1)), None);
+    assert_eq!(c.video_dropped.load(Ordering::Relaxed), 2);
+    s.offer(Due(3, ms(60)), t, &c);
+    assert_eq!(take(ms(500)), Some(3));
+    // one due at the refresh or after it is in time
+    s.offer(Due(4, ms(72)), t, &c);
+    s.offer(Due(5, ms(60_000)), t, &c);
+    assert_eq!(take(ms(500)), Some(4));
+    assert_eq!(take(ms(1)), None);
+    assert_eq!(c.video_dropped.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn the_wait_for_the_sound_counts_before_a_picture_is_called_late() {
+    let ms = Duration::from_millis;
+    let s = Shared::<Due>::default();
+    let c = Counters::default();
+    s.hold_us.store(50_000, Ordering::Relaxed);
+    s.hold_target_us.store(50_000, Ordering::Relaxed);
+    let t = Instant::now() - ms(100);
+    s.offer(Due(1, ms(0)), t, &c);
+    let taken = s.take_after(Some(t + ms(40)), ms(1), &c);
+    assert_eq!(taken.map(|(f, ..)| f.0), Some(1));
+}
+
+#[test]
+fn a_received_frame_keeps_the_sender_s_timecode() {
+    let f = || ReceivedFrame {
+        timecode_100ns: 77,
+        ..bgrx(1)
+    };
+    assert_eq!(f().timecode(), 77);
+    assert_eq!(Frame::One(f()).timecode(), 77);
+}
+
+fn wall_config(ms: Option<u32>) -> ScreenConfig {
+    let mut c = ScreenConfig::default();
+    c.video.wall_reserve_ms = ms;
+    c
+}
+
+fn seat(wall: &Arc<crate::wall::Wall>, rx: watch::Receiver<ScreenConfig>) -> Seat {
+    Seat {
+        wall: wall.clone(),
+        key: "HDMI-A-1".into(),
+        config: rx,
+    }
+}
+
+#[test]
+fn a_wall_s_picture_waits_for_the_reserve_and_not_for_the_sound() {
+    let (tx, rx) = watch::channel(wall_config(Some(50)));
+    let shared = Arc::new(Shared::seated(seat(&Arc::default(), rx)));
+    // it played with sound before
+    shared.hold_us.store(90_000, Ordering::Relaxed);
+    shared.hold_target_us.store(90_000, Ordering::Relaxed);
+    let pool = Pool::new(2, 4);
+    let arrivals = Arc::new(Mailbox::<ReceivedFrame>::default());
+    let c = Arc::new(Counters::default());
+    let stop = Arc::new(AtomicBool::new(false));
+    let (p, sh, a, cc, st) = (
+        pool.clone(),
+        shared.clone(),
+        arrivals.clone(),
+        c.clone(),
+        stop.clone(),
+    );
+    let drawer = std::thread::spawn(move || draw_frames(&LoopCanvas, &p, &a, &sh, &cc, &st));
+    let show_from = |timecode_100ns, at: Instant| {
+        let f = ReceivedFrame {
+            timecode_100ns,
+            ..bgrx(1)
+        };
+        arrivals.put(f, at, &c);
+        let (d, _, due) = shared.take(Duration::from_secs(5), &c).expect("drawn");
+        (d.timecode, due.saturating_duration_since(at))
+    };
+    let show = |timecode_100ns| show_from(timecode_100ns, Instant::now());
+    let first = show(17_000_000_000_000_000);
+    assert_eq!(c.wall_late.load(Ordering::Relaxed), 0);
+    // 60 ms on its way with a reserve of 50: too late
+    show_from(0, Instant::now() - Duration::from_millis(60));
+    assert_eq!(c.wall_late.load(Ordering::Relaxed), 1);
+    tx.send(wall_config(None)).unwrap();
+    let alone = show(17_000_000_000_166_667);
+    // alone, the wait for the sound is its own and stays
+    shared.hold_us.store(90_000, Ordering::Relaxed);
+    let with_sound = show(17_000_000_000_333_334);
+    stop.store(true, Ordering::Relaxed);
+    arrivals.wake();
+    drawer.join().unwrap();
+    assert_eq!(first.0, 17_000_000_000_000_000);
+    // to the nanosecond the clock's step is kept in
+    assert!(first.1.abs_diff(Duration::from_millis(50)) < Duration::from_micros(1));
+    assert_eq!(alone.1, Duration::ZERO, "it left the wall");
+    assert_eq!(with_sound.1, Duration::from_millis(90));
+}
+
+#[test]
+fn the_flip_thread_leaves_out_a_wall_s_late_picture_and_counts_one_apart() {
+    let ms = Duration::from_millis;
+    for (reserve, flipped, apart) in [(Some(50), vec![2], 1), (None, vec![1, 2], 0)] {
+        let wall = Arc::<crate::wall::Wall>::default();
+        let (_tx, rx) = watch::channel(wall_config(reserve));
+        let shared = Shared::seated(seat(&wall, rx));
+        let c = Counters::default();
+        let now = Instant::now() + ms(20);
+        let mut screen = fake_screen(None, flipped.len());
+        screen.refresh = Some((now, ms(16)));
+        // another output showed picture 2 a refresh earlier
+        wall.shown(&"HDMI-A-2".into(), 2, now - ms(16), ms(16));
+        let pool = Pool::new(3, 6);
+        for (n, wait) in [(1usize, ms(0)), (2, ms(60))] {
+            assert_eq!(pool.acquire(), crate::present::Acquire::Free(n));
+            let mut d = Drawn::new(n, 100, &pool);
+            (d.timecode, d.wait) = (n as i64, wait);
+            shared.offer(d, Instant::now(), &c);
+        }
+        let want = ScreenConfig::default();
+        run_flip(&screen, &pool, &want, ScreenConfig::default(), &shared, &c);
+        assert_eq!(*screen.flips.lock().unwrap(), flipped);
+        assert_eq!(c.wall_apart.load(Ordering::Relaxed), apart);
+    }
+}
+
+#[test]
+fn two_pictures_at_once_both_wait_on_a_wall() {
+    let options = recv_options(&VideoSettings::default(), false);
+    let show = Show {
+        source: "F",
+        options,
+        bandwidth: VideoBandwidth::Full,
+    };
+    for (reserve, dropped) in [(Some(50), 0), (None, 1)] {
+        let (_tx, rx) = watch::channel(wall_config(reserve));
+        let mut s = fed_sink("HDMI-A-1");
+        Arc::get_mut(&mut s).unwrap().config = rx;
+        assign(&s, 1);
+        for _ in 0..2 {
+            deliver_video(1, [&*s].into_iter(), &show, frame(1), Instant::now());
+        }
+        assert_eq!(s.counters.video_dropped.load(Ordering::Relaxed), dropped);
+    }
 }

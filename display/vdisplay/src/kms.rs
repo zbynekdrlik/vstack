@@ -18,7 +18,7 @@ use drm::Device as _;
 use std::ops::Range;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::sync::{Arc, Mutex, RwLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long a page flip may take before the output counts as stuck (a vblank is at most ~42 ms).
 pub const FLIP_TIMEOUT: Duration = Duration::from_millis(250);
@@ -234,6 +234,33 @@ impl AsFd for Card {
 impl drm::Device for Card {}
 impl ControlDevice for Card {}
 
+/// How long one refresh of `mode` takes, from its own timing: its rate in Hz is rounded.
+fn period(mode: &drm::control::Mode) -> Duration {
+    refresh_period(mode.clock(), mode.hsync().2, mode.vsync().2)
+}
+
+/// `htotal` x `vtotal` pixels at `khz`; zero without a clock.
+pub fn refresh_period(khz: u32, htotal: u16, vtotal: u16) -> Duration {
+    let pixels = u64::from(htotal) * u64::from(vtotal);
+    Duration::from_nanos((pixels * 1_000_000).checked_div(khz.into()).unwrap_or(0))
+}
+
+/// The moment `stamp` of the clock that shows `clock` at `now` (the kernel stamps a flip with
+/// its refresh on CLOCK_MONOTONIC).
+pub fn instant_of(stamp: Duration, clock: Duration, now: Instant) -> Instant {
+    now.checked_sub(clock.saturating_sub(stamp)).unwrap_or(now)
+}
+
+fn monotonic() -> Duration {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: a plain out-parameter of the right type.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
 /// The HDMI output: a card, its CRTC driving the picked connector in the picked mode, and two
 /// dumb buffers flipped in turn, each mapped once for its life.
 pub struct KmsOutput {
@@ -249,6 +276,9 @@ pub struct KmsOutput {
     pub label: String,
     /// The buffers' pixel format (vstack#51).
     format: OutFormat,
+    /// The mode's refresh period, and when the last flip's refresh began (vstack#130).
+    period: Duration,
+    refreshed: Mutex<Option<Instant>>,
     /// This process set the CRTC's mode (only then does Drop turn it off).
     mode_set: bool,
     /// The connector and CRTC this output leased from its card's master (vstack#67). Declared
@@ -747,6 +777,8 @@ impl KmsOutput {
             height: h.into(),
             format: chosen,
             label,
+            period: period(&mode),
+            refreshed: Mutex::default(),
             mode_set: false,
             _lease: lease,
         };
@@ -900,7 +932,10 @@ impl KmsOutput {
                 bail!("the card reported poll events {:#x}", pfd.revents);
             }
             for ev in self.card.receive_events().context("reading card events")? {
-                if matches!(ev, Event::PageFlip(f) if f.crtc == self.crtc) {
+                let Event::PageFlip(f) = ev else { continue };
+                if f.crtc == self.crtc {
+                    let at = instant_of(f.duration, monotonic(), std::time::Instant::now());
+                    *self.refreshed.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
                     return Ok(());
                 }
             }
@@ -1015,6 +1050,11 @@ impl Screen for KmsOutput {
             .page_flip(self.crtc, fb, PageFlipFlags::EVENT, None)
             .context("queueing a page flip")?;
         self.wait_flip()
+    }
+
+    fn refresh(&self) -> Option<(Instant, Duration)> {
+        let at = *self.refreshed.lock().unwrap_or_else(|e| e.into_inner());
+        Some((at?, self.period))
     }
 }
 

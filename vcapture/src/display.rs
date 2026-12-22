@@ -154,7 +154,7 @@ impl FramebufferDisplay {
         fourcc: u32,
     ) -> Result<()> {
         // Convert to BGRA for framebuffer
-        let bgra_data = self.convert_to_bgra(data, width, height, fourcc)?;
+        let bgra_data = to_bgra(data, width, height, fourcc);
 
         // #135: NEVER software-upscale beyond the source. Render at min(fb, source)
         // per axis — a 1080p source on a (possibly latched 4K phantom) fb renders 1:1
@@ -211,87 +211,6 @@ impl FramebufferDisplay {
         }
 
         Ok(())
-    }
-
-    /// Convert various formats to BGRA
-    fn convert_to_bgra(
-        &mut self,
-        data: &[u8],
-        width: u32,
-        height: u32,
-        fourcc: u32,
-    ) -> Result<Vec<u8>> {
-        let fourcc_bytes = fourcc.to_le_bytes();
-        let fourcc_str = std::str::from_utf8(&fourcc_bytes).unwrap_or("????");
-
-        match fourcc_str {
-            "UYVY" => Ok(self.uyvy_to_bgra(data, width, height)),
-            // issue 1501: the local camera preview hands the capture's YUYV frames.
-            "YUYV" => Ok(self.uyvy_to_bgra(&crate::preview_tap::yuyv_to_uyvy(data), width, height)),
-            "BGRA" | "BGRX" => Ok(data.to_vec()),
-            "RGBA" => Ok(self.rgba_to_bgra(data)),
-            _ => {
-                tracing::warn!(
-                    "Unknown fourcc: {} (0x{:08x}), treating as UYVY",
-                    fourcc_str,
-                    fourcc
-                );
-                Ok(self.uyvy_to_bgra(data, width, height))
-            }
-        }
-    }
-
-    /// Convert UYVY to BGRA
-    fn uyvy_to_bgra(&self, uyvy: &[u8], width: u32, height: u32) -> Vec<u8> {
-        let mut bgra = Vec::with_capacity((width * height * 4) as usize);
-
-        for y in 0..height as usize {
-            for x in (0..width as usize).step_by(2) {
-                let idx = (y * width as usize + x) * 2;
-                if idx + 3 >= uyvy.len() {
-                    break;
-                }
-
-                let u = uyvy[idx] as i32 - 128;
-                let y0 = uyvy[idx + 1] as i32;
-                let v = uyvy[idx + 2] as i32 - 128;
-                let y1 = uyvy[idx + 3] as i32;
-
-                // YUV to RGB (BT.601)
-                let r0 = (y0 + (359 * v) / 256).clamp(0, 255) as u8;
-                let g0 = (y0 - (88 * u) / 256 - (183 * v) / 256).clamp(0, 255) as u8;
-                let b0 = (y0 + (454 * u) / 256).clamp(0, 255) as u8;
-
-                let r1 = (y1 + (359 * v) / 256).clamp(0, 255) as u8;
-                let g1 = (y1 - (88 * u) / 256 - (183 * v) / 256).clamp(0, 255) as u8;
-                let b1 = (y1 + (454 * u) / 256).clamp(0, 255) as u8;
-
-                // BGRA format
-                bgra.push(b0);
-                bgra.push(g0);
-                bgra.push(r0);
-                bgra.push(255);
-
-                bgra.push(b1);
-                bgra.push(g1);
-                bgra.push(r1);
-                bgra.push(255);
-            }
-        }
-
-        bgra
-    }
-
-    /// Convert RGBA to BGRA (swap R and B)
-    fn rgba_to_bgra(&self, rgba: &[u8]) -> Vec<u8> {
-        let mut bgra = Vec::with_capacity(rgba.len());
-        for chunk in rgba.as_chunks::<4>().0 {
-            bgra.push(chunk[2]); // B
-            bgra.push(chunk[1]); // G
-            bgra.push(chunk[0]); // R
-            bgra.push(chunk[3]); // A
-        }
-        bgra
     }
 
     /// Simple nearest-neighbor scaling
@@ -356,7 +275,26 @@ impl FramebufferDisplay {
 // Standalone conversion functions for testing and potential reuse
 // These mirror the FramebufferDisplay methods but don't require a framebuffer
 
-/// Convert UYVY to BGRA (standalone version for testing)
+/// A picture in the FourCC the preview got it in, as BGRA for the framebuffer.
+fn to_bgra(data: &[u8], width: u32, height: u32, fourcc: u32) -> Vec<u8> {
+    match &fourcc.to_le_bytes() {
+        b"UYVY" => convert_uyvy_to_bgra(data, width, height),
+        // issue 1501: the local camera preview hands the capture's YUYV frames.
+        b"YUYV" => convert_uyvy_to_bgra(&crate::preview_tap::yuyv_to_uyvy(data), width, height),
+        b"BGRA" | b"BGRX" => data.to_vec(),
+        b"RGBA" => convert_rgba_to_bgra(data),
+        name => {
+            tracing::warn!(
+                "Unknown fourcc: {} (0x{:08x}), treating as UYVY",
+                String::from_utf8_lossy(name),
+                fourcc
+            );
+            convert_uyvy_to_bgra(data, width, height)
+        }
+    }
+}
+
+/// Convert UYVY to BGRA for the monitor, with layout 3's conversion ([`preview_layout::bt709`])
 pub fn convert_uyvy_to_bgra(uyvy: &[u8], width: u32, height: u32) -> Vec<u8> {
     let mut bgra = Vec::with_capacity((width * height * 4) as usize);
 
@@ -367,30 +305,9 @@ pub fn convert_uyvy_to_bgra(uyvy: &[u8], width: u32, height: u32) -> Vec<u8> {
                 break;
             }
 
-            let u = uyvy[idx] as i32 - 128;
-            let y0 = uyvy[idx + 1] as i32;
-            let v = uyvy[idx + 2] as i32 - 128;
-            let y1 = uyvy[idx + 3] as i32;
-
-            // YUV to RGB (BT.601)
-            let r0 = (y0 + (359 * v) / 256).clamp(0, 255) as u8;
-            let g0 = (y0 - (88 * u) / 256 - (183 * v) / 256).clamp(0, 255) as u8;
-            let b0 = (y0 + (454 * u) / 256).clamp(0, 255) as u8;
-
-            let r1 = (y1 + (359 * v) / 256).clamp(0, 255) as u8;
-            let g1 = (y1 - (88 * u) / 256 - (183 * v) / 256).clamp(0, 255) as u8;
-            let b1 = (y1 + (454 * u) / 256).clamp(0, 255) as u8;
-
-            // BGRA format
-            bgra.push(b0);
-            bgra.push(g0);
-            bgra.push(r0);
-            bgra.push(255);
-
-            bgra.push(b1);
-            bgra.push(g1);
-            bgra.push(r1);
-            bgra.push(255);
+            let (u, y0, v, y1) = (uyvy[idx], uyvy[idx + 1], uyvy[idx + 2], uyvy[idx + 3]);
+            bgra.extend_from_slice(&preview_layout::bt709(y0, u, v));
+            bgra.extend_from_slice(&preview_layout::bt709(y1, u, v));
         }
     }
 
@@ -778,6 +695,29 @@ mod tests {
         assert_eq!(clamp_render_dims(1920, 1080, 1920, 1080), (1920, 1080));
     }
 
+    /// Each format a preview brings, a black and a white pixel; an unknown one is taken as UYVY.
+    #[test]
+    fn a_frame_of_any_format_reaches_the_monitor_as_bgra() {
+        let want = [0, 0, 0, 255, 255, 255, 255, 255];
+        let uyvy = [128, 16, 128, 235];
+        let rgb = [0, 0, 0, 255, 255, 255, 255, 255];
+        for (fourcc, data) in [
+            (b"UYVY", &uyvy[..]),
+            (b"YUYV", &[16, 128, 235, 128]),
+            (b"BGRA", &rgb),
+            (b"BGRX", &rgb),
+            (b"RGBA", &rgb),
+            (b"NV12", &uyvy),
+        ] {
+            let got = to_bgra(data, 2, 1, u32::from_le_bytes(*fourcc));
+            assert_eq!(got, want, "{}", String::from_utf8_lossy(fourcc));
+        }
+        // red and blue change places in RGBA only
+        let to = |f: &[u8; 4]| to_bgra(&[1, 2, 3, 4], 1, 1, u32::from_le_bytes(*f));
+        assert_eq!(to(b"RGBA"), [3, 2, 1, 4]);
+        assert_eq!(to(b"BGRA"), [1, 2, 3, 4]);
+    }
+
     #[test]
     fn test_uyvy_to_bgra_black() {
         // Black in UYVY: Y=16 (video black), U=128, V=128
@@ -785,12 +725,12 @@ mod tests {
         let uyvy = vec![128, 16, 128, 16]; // 2 black pixels
         let bgra = convert_uyvy_to_bgra(&uyvy, 2, 1);
 
-        // Should produce near-black pixels
+        // limited-range black is the monitor's black
         assert_eq!(bgra.len(), 8); // 2 pixels * 4 bytes
                                    // First pixel BGRA
-        assert!(bgra[0] < 30, "Blue should be dark: {}", bgra[0]);
-        assert!(bgra[1] < 30, "Green should be dark: {}", bgra[1]);
-        assert!(bgra[2] < 30, "Red should be dark: {}", bgra[2]);
+        assert!(bgra[0] == 0, "Blue should be dark: {}", bgra[0]);
+        assert!(bgra[1] == 0, "Green should be dark: {}", bgra[1]);
+        assert!(bgra[2] == 0, "Red should be dark: {}", bgra[2]);
         assert_eq!(bgra[3], 255, "Alpha should be 255");
     }
 
@@ -801,10 +741,10 @@ mod tests {
         let bgra = convert_uyvy_to_bgra(&uyvy, 2, 1);
 
         assert_eq!(bgra.len(), 8);
-        // First pixel should be near-white
-        assert!(bgra[0] > 220, "Blue should be bright: {}", bgra[0]);
-        assert!(bgra[1] > 220, "Green should be bright: {}", bgra[1]);
-        assert!(bgra[2] > 220, "Red should be bright: {}", bgra[2]);
+        // limited-range white is the monitor's white
+        assert!(bgra[0] == 255, "Blue should be bright: {}", bgra[0]);
+        assert!(bgra[1] == 255, "Green should be bright: {}", bgra[1]);
+        assert!(bgra[2] == 255, "Red should be bright: {}", bgra[2]);
         assert_eq!(bgra[3], 255);
     }
 

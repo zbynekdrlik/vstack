@@ -90,6 +90,15 @@ pub fn screen_schema() -> Value {
                         "type": "string",
                         "enum": ["full", "preview"],
                         "default": d.video.bandwidth
+                    },
+                    "wall_reserve_ms": {
+                        "title": "Wall reserve",
+                        "description": "The outputs of one wall change their pictures in the same refresh: set the same reserve on each of its screens, and their sound to off. It is how long a picture waits after the earliest moment it could be shown, against uneven arrival: more = fewer lost pictures, a later wall. The sources must come from one sender (the pictures are matched by its timecodes). null = the screen plays alone.",
+                        "type": ["integer", "null"],
+                        "unit": "ms",
+                        "minimum": WALL_RESERVE_MS.start(),
+                        "maximum": WALL_RESERVE_MS.end(),
+                        "default": d.video.wall_reserve_ms
                     }
                 }
             },

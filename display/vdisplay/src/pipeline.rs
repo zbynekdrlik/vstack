@@ -11,8 +11,9 @@ use crate::config::{
 use crate::counters::Counters;
 use crate::kms::{KmsOutput, Picture};
 use crate::limiter::Processor;
-use crate::present::{pool_max, Canvas, Drawer, Drawn, Mailbox, Pool, Screen};
+use crate::present::{pool_max, Canvas, Drawer, Drawn, Mailbox, Pool, Screen, WALL_ROOM};
 use crate::rate_match::RateMatch;
+use crate::wall::Seat;
 use av_ndi::ndi::{
     Held, HeldVideo, NdiReceiver, ReceivedAudio, ReceivedFrame, RecvBandwidth, RecvColor,
     RecvOptions,
@@ -355,12 +356,8 @@ pub const HOLD_STEP_US: i64 = 4_000;
 /// on arrival these are drawn output buffers ([`Drawn`]); a copied frame works too (tests).
 pub trait DelayItem {
     fn bytes(&self) -> usize;
-}
-
-impl DelayItem for ReceivedFrame {
-    fn bytes(&self) -> usize {
-        self.data.len()
-    }
+    /// How long after its arrival it is due, besides the wait for the sound (a wall's).
+    fn wait(&self) -> Duration;
 }
 
 /// A picture the screen can draw: the SDK's own buffer ([`HeldVideo`], drawn without a copy and
@@ -368,9 +365,14 @@ impl DelayItem for ReceivedFrame {
 pub trait VideoFrame {
     fn fourcc(&self) -> u32;
     fn picture(&self) -> Picture<'_>;
+    /// The sender's timecode (100 ns units).
+    fn timecode(&self) -> i64;
 }
 
 impl VideoFrame for HeldVideo {
+    fn timecode(&self) -> i64 {
+        self.timecode_100ns()
+    }
     fn fourcc(&self) -> u32 {
         HeldVideo::fourcc(self)
     }
@@ -385,6 +387,9 @@ impl VideoFrame for HeldVideo {
 }
 
 impl VideoFrame for ReceivedFrame {
+    fn timecode(&self) -> i64 {
+        self.timecode_100ns
+    }
     fn fourcc(&self) -> u32 {
         self.fourcc
     }
@@ -422,6 +427,10 @@ pub struct Shared<F = Drawn> {
     /// failed (vstack#67), so a receiver shared with other screens leaves it out of its format
     /// choice. One atomic, so a reader never sees the two half set (vstack#67 review).
     out_kind: AtomicU8,
+    /// The screen's place in the box's wall (vstack#130); `None` = there is none to be in.
+    seat: Option<Seat>,
+    /// When a late picture was last left out with no newer one waiting.
+    left_out: Mutex<Option<Instant>>,
 }
 
 /// `out_kind`'s value for an output that never opened and failed: [`OutputKind::Rgb`] to
@@ -453,6 +462,8 @@ impl<F> Default for Shared<F> {
             hold_us: AtomicI64::new(0),
             hold_target_us: AtomicI64::new(0),
             out_kind: AtomicU8::new(OutputKind::Unknown as u8),
+            seat: None,
+            left_out: Mutex::default(),
         }
     }
 }
@@ -472,6 +483,20 @@ pub fn slew(now: i64, target: i64) -> i64 {
 }
 
 impl<F: DelayItem> Shared<F> {
+    /// With a place in the box's wall.
+    pub fn seated(seat: Seat) -> Self {
+        Self {
+            seat: Some(seat),
+            ..Self::default()
+        }
+    }
+
+    /// The wall the screen is in now, and its reserve.
+    pub fn wall(&self) -> Option<(&Seat, Duration)> {
+        let seat = self.seat.as_ref()?;
+        Some((seat, seat.reserve()?))
+    }
+
     /// How long a frame waits for the sound now.
     pub fn hold(&self) -> Duration {
         Duration::from_micros(self.hold_us.load(Ordering::Relaxed).max(0) as u64)
@@ -483,7 +508,9 @@ impl<F: DelayItem> Shared<F> {
         let mut bytes: usize = held.iter().map(|(f, _)| f.bytes()).sum();
         let mut gone = 0;
         while held.len() > 1
-            && (held.len() > MAX_HELD_FRAMES || bytes > MAX_HELD_BYTES || held[1].1 + hold <= now)
+            && (held.len() > MAX_HELD_FRAMES
+                || bytes > MAX_HELD_BYTES
+                || held[1].1 + hold + held[1].0.wait() <= now)
         {
             if let Some((f, _)) = held.pop_front() {
                 bytes -= f.bytes();
@@ -507,13 +534,40 @@ impl<F: DelayItem> Shared<F> {
     /// `timeout` for one; older due frames count as dropped. Each frame taken moves the hold one
     /// step toward its target.
     pub fn take(&self, timeout: Duration, counters: &Counters) -> Option<(F, Instant, Instant)> {
+        self.take_after(None, timeout, counters)
+    }
+
+    /// [`Self::take`] on a wall, whose output last refreshed at `refreshed`: a frame due before
+    /// that has missed its refresh, and shown now it would make every later one miss its own
+    /// too. It is left out (dropped) when a newer one waits; with none waiting, as a short
+    /// reserve leaves it, once a second, so a stream late for good still shows.
+    pub fn take_after(
+        &self,
+        refreshed: Option<Instant>,
+        timeout: Duration,
+        counters: &Counters,
+    ) -> Option<(F, Instant, Instant)> {
         let deadline = Instant::now() + timeout;
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let now = Instant::now();
             let hold = self.hold();
             Counters::add(&counters.video_dropped, Self::prune(&mut held, hold, now));
-            let wake = match held.front().map(|(_, at)| *at) {
+            while let Some((f, at)) = held.front() {
+                if refreshed.is_none_or(|t| *at + hold + f.wait() >= t) {
+                    break;
+                }
+                if held.len() == 1 {
+                    let mut last = self.left_out.lock().unwrap_or_else(|e| e.into_inner());
+                    if last.is_some_and(|t| now.saturating_duration_since(t).as_secs() == 0) {
+                        break;
+                    }
+                    *last = Some(now);
+                }
+                held.pop_front();
+                Counters::add(&counters.video_dropped, 1);
+            }
+            let wake = match held.front().map(|(f, at)| *at + f.wait()) {
                 Some(at) if at + hold <= now => {
                     // the oldest left after the prune is the newest due one (just read)
                     let (frame, at) = held.pop_front()?;
@@ -523,7 +577,8 @@ impl<F: DelayItem> Shared<F> {
                     );
                     self.hold_us.store(next, Ordering::Relaxed);
                     counters.picture_hold_us.store(next, Ordering::Relaxed);
-                    return Some((frame, at, at + hold));
+                    let due = at + hold + frame.wait();
+                    return Some((frame, at, due));
                 }
                 Some(at) => (at + hold).min(deadline),
                 None => deadline,
@@ -750,6 +805,9 @@ impl<T> Frame<T> {
 }
 
 impl<T: VideoFrame> VideoFrame for Frame<T> {
+    fn timecode(&self) -> i64 {
+        self.get().timecode()
+    }
     fn fourcc(&self) -> u32 {
         self.get().fourcc()
     }
@@ -998,7 +1056,9 @@ pub fn deliver_video<'a, T: VideoFrame + 'a>(
             // draw): noted under the owner lock, so a reset never leaves a stale one
             let p = one.picture();
             s.counters.set_ndi_frame(Some((p.width, p.height)));
-            s.arrivals.put(one, at, &s.counters);
+            let wall = s.config.borrow().video.wall_reserve_ms.is_some();
+            let room = if wall { WALL_ROOM } else { 1 };
+            s.arrivals.put_within(room, one, at, &s.counters);
         });
     });
 }
@@ -1370,7 +1430,9 @@ pub fn flip_frames(
             keep_console_hidden(console, counters);
             last_console = Instant::now();
         }
-        let Some((drawn, at, due)) = shared.take(Duration::from_millis(200), counters) else {
+        let refreshed = shared.wall().and(out.refresh()).map(|r| r.0);
+        let wait = Duration::from_millis(200);
+        let Some((drawn, at, due)) = shared.take_after(refreshed, wait, counters) else {
             continue;
         };
         if !drawn.is_of(pool) {
@@ -1380,6 +1442,10 @@ pub fn flip_frames(
             Ok(()) => {
                 counters.note_draw(drawn.draw);
                 shared.presented(at, due, Instant::now(), counters);
+                if let (Some((seat, _)), Some((t, period))) = (shared.wall(), out.refresh()) {
+                    let apart = seat.wall.shown(&seat.key, drawn.timecode, t, period);
+                    Counters::add(&counters.wall_apart, apart.into());
+                }
                 // the one it replaced is no longer scanned out: back to the pool
                 on_screen = Some(drawn);
             }
@@ -1409,7 +1475,25 @@ pub fn draw_frames<F: VideoFrame>(
         let Some((frame, at)) = arrivals.take(Duration::from_millis(200)) else {
             continue;
         };
-        if let Some(drawn) = drawer.draw(out, pool, frame, shared.hold(), counters) {
+        let timecode = frame.timecode();
+        if shared.wall().is_some() && shared.hold_us.load(Ordering::Relaxed) != 0 {
+            // it played with sound before: a wall's picture waits for nothing else
+            shared.reset_hold(counters);
+        }
+        let due = shared
+            .wall()
+            .map(|(seat, reserve)| seat.wall.due(&seat.key, timecode, at, reserve));
+        // what is left of its wait now: a frame that is late already is drawn at once
+        let left = due.map_or_else(
+            || shared.hold(),
+            |due| due.saturating_duration_since(Instant::now()),
+        );
+        if let Some(mut drawn) = drawer.draw(out, pool, frame, left, counters) {
+            drawn.timecode = timecode;
+            drawn.wait = due.map_or(Duration::ZERO, |due| due.saturating_duration_since(at));
+            // ready only after its due time: the wall's reserve did not cover its way here
+            let late = due.is_some_and(|due| due.checked_duration_since(Instant::now()).is_none());
+            Counters::add(&counters.wall_late, late.into());
             shared.offer(drawn, at, counters);
         }
     }

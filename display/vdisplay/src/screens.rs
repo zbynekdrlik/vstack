@@ -13,6 +13,7 @@ use crate::config::{
 use crate::counters::Counters;
 use crate::pipeline::{Shared, Sink, Sinks};
 use crate::present::Mailbox;
+use crate::wall::{Seat, Wall};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,9 +32,17 @@ pub struct Screen {
     pub running: Arc<AtomicBool>,
 }
 
+/// The box's wall: every screen has its seat, its config says whether it takes it.
+static WALL: std::sync::LazyLock<Arc<Wall>> = std::sync::LazyLock::new(Arc::default);
+
 impl Screen {
     pub fn new(key: &str, cfg: ScreenConfig) -> Arc<Self> {
         let (tx, rx) = watch::channel(cfg);
+        let seat = Seat {
+            wall: WALL.clone(),
+            key: key.into(),
+            config: rx.clone(),
+        };
         Arc::new(Self {
             key: key.to_string(),
             config: tx,
@@ -41,7 +50,7 @@ impl Screen {
                 key: key.to_string(),
                 owner: Default::default(),
                 config: rx,
-                shared: Arc::new(Shared::default()),
+                shared: Arc::new(Shared::seated(seat)),
                 arrivals: Arc::new(Mailbox::default()),
                 queue: Arc::default(),
                 counters: Arc::new(Counters::default()),
@@ -87,6 +96,7 @@ impl Screen {
             picture_delay_ms: measured_ms(&c.picture_delay_us),
             picture_hold_ms: c.picture_hold_us.load(Ordering::Relaxed) as f64 / 1000.0,
             limiter_reduction_db: c.limiter_reduction_mdb.load(Ordering::Relaxed) as f64 / 1000.0,
+            wall_problem: self.sink.shared.wall().and_then(|(seat, _)| seat.problem()),
             window,
         }
     }
@@ -111,6 +121,8 @@ impl Feed {
         VideoSettings {
             ndi_source: self.source.clone(),
             bandwidth: self.bandwidth,
+            // the wall is the screen's own matter
+            wall_reserve_ms: None,
         }
     }
 }

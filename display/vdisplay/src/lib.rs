@@ -17,3 +17,4 @@ pub mod present;
 pub mod rate_match;
 pub mod screens;
 pub mod usage;
+pub mod wall;

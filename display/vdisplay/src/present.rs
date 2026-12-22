@@ -10,6 +10,7 @@
 //! The pure parts live here: the arrival [`Mailbox`], the buffer [`Pool`] and its [`Drawn`]
 //! token, [`pool_max`], [`pace`], [`strips`] and [`draw_paced`]. The ioctls stay in `kms.rs`.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -19,15 +20,19 @@ use crate::counters::Counters;
 use crate::draw::{drawable, ColumnMaps, OutFormat, Picture, FOURCC_UYVY};
 use crate::pipeline::{DelayItem, VideoFrame, MAX_HELD_BYTES, MAX_HELD_FRAMES};
 
-/// The newest frame that arrived and is not drawn yet: one slot, a newer frame replaces it (the
-/// replaced one counts as dropped, the newest wins as in the delay line).
+/// The frames that arrived and are not drawn yet: a newer one replaces the oldest when there is
+/// no room (it counts as dropped). There is room for one, the newest, or for [`WALL_ROOM`] on a
+/// wall, where each has its own time to be shown (vstack#130).
 pub struct Mailbox<F> {
     slot: Mutex<Slot<F>>,
     ready: Condvar,
 }
 
+/// The frames of a wall that may wait for the drawer: two that arrive at once are both shown.
+pub const WALL_ROOM: usize = 3;
+
 struct Slot<F> {
-    frame: Option<(F, Instant)>,
+    frames: VecDeque<(F, Instant)>,
     /// A [`Mailbox::wake`] not yet seen by a take.
     woken: bool,
 }
@@ -36,7 +41,7 @@ impl<F> Default for Mailbox<F> {
     fn default() -> Self {
         Self {
             slot: Mutex::new(Slot {
-                frame: None,
+                frames: VecDeque::with_capacity(WALL_ROOM + 1),
                 woken: false,
             }),
             ready: Condvar::new(),
@@ -47,27 +52,32 @@ impl<F> Default for Mailbox<F> {
 impl<F> Mailbox<F> {
     /// A frame arrived `at`: it replaces one still waiting (counted `video_dropped`).
     pub fn put(&self, frame: F, at: Instant, counters: &Counters) {
-        let old = self
-            .slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .frame
-            .replace((frame, at));
-        self.ready.notify_one();
-        if old.is_some() {
-            Counters::add(&counters.video_dropped, 1);
-        }
-        // the replaced frame (an SDK buffer) goes back here, outside the lock
-        drop(old);
+        self.put_within(1, frame, at, counters);
     }
 
-    /// The waiting frame and its arrival, waiting up to `timeout` for one; `None` at once after
+    /// A frame arrived `at`, and `room` may wait: the oldest over it go (counted
+    /// `video_dropped`).
+    pub fn put_within(&self, room: usize, frame: F, at: Instant, counters: &Counters) {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        slot.frames.push_back((frame, at));
+        let over = slot.frames.len().saturating_sub(room);
+        // more than one only when the screen left a wall
+        let older: Vec<_> = slot.frames.drain(..over.saturating_sub(1)).collect();
+        let old = (over > 0).then(|| slot.frames.pop_front()).flatten();
+        drop(slot);
+        self.ready.notify_one();
+        Counters::add(&counters.video_dropped, over as u64);
+        // the replaced frames (SDK buffers) go back here, outside the lock
+        drop((older, old));
+    }
+
+    /// The oldest waiting frame and its arrival, waiting up to `timeout` for one; `None` at once after
     /// a [`Self::wake`].
     pub fn take(&self, timeout: Duration) -> Option<(F, Instant)> {
         let deadline = Instant::now() + timeout;
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(f) = slot.frame.take() {
+            if let Some(f) = slot.frames.pop_front() {
                 return Some(f);
             }
             if std::mem::take(&mut slot.woken) {
@@ -92,14 +102,11 @@ impl<F> Mailbox<F> {
         self.ready.notify_all();
     }
 
-    /// Let the waiting frame go (the source is gone).
+    /// Let the waiting frames go (the source is gone).
     pub fn clear(&self) {
-        let old = self
-            .slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .frame
-            .take();
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let old: Vec<_> = slot.frames.drain(..).collect();
+        drop(slot);
         drop(old);
     }
 }
@@ -197,6 +204,9 @@ pub struct Drawn {
     pub bytes: usize,
     /// The copy's own time (the strips, not the pauses between them).
     pub draw: Duration,
+    /// Its sender's timecode, and how long after its arrival a wall shows it (0 = no wall).
+    pub timecode: i64,
+    pub wait: Duration,
     pool: Arc<Pool>,
 }
 
@@ -207,6 +217,8 @@ impl Drawn {
             idx,
             bytes,
             draw: Duration::ZERO,
+            timecode: 0,
+            wait: Duration::ZERO,
             pool: pool.clone(),
         }
     }
@@ -231,6 +243,9 @@ impl Drop for Drawn {
 impl DelayItem for Drawn {
     fn bytes(&self) -> usize {
         self.bytes
+    }
+    fn wait(&self) -> Duration {
+        self.wait
     }
 }
 
@@ -334,6 +349,10 @@ pub trait Screen {
     fn label(&self) -> &str;
     /// Flip buffer `idx` in on the next vblank and wait for it (presented).
     fn flip_to(&self, idx: usize) -> anyhow::Result<()>;
+    /// The refresh the last flip went in with, and the output's refresh period.
+    fn refresh(&self) -> Option<(Instant, Duration)> {
+        None
+    }
 }
 
 /// The drawer of one output open: what it keeps across frames (the scaling's maps, what it has
