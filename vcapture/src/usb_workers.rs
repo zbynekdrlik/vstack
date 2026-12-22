@@ -74,10 +74,10 @@ pub fn set_fifo(pid: i32) -> io::Result<()> {
         sched_priority: WORKER_FIFO_PRIORITY,
     };
     // SAFETY: a plain syscall on a pid, `param` lives through it
-    match unsafe { libc::sched_setscheduler(pid, libc::SCHED_FIFO, &param) } {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
+    if unsafe { libc::sched_setscheduler(pid, libc::SCHED_FIFO, &param) } == 0 {
+        return Ok(());
     }
+    Err(io::Error::last_os_error())
 }
 
 /// Keep the workers at FIFO 1 for as long as the capture runs, on a thread of its own. They stay so
