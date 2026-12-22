@@ -2019,6 +2019,7 @@ fn connect_with_options_creates_the_receiver_with_them() {
             5,
             "cam1",
             options,
+            || true,
             |_, _| Some("CAM1 (usb)".to_string()),
         )
         .unwrap();
@@ -2063,6 +2064,36 @@ fn connect_gives_up_once_the_window_has_elapsed() {
         "NDI source 'strih' not found within timeout"
     );
     assert_eq!(passes, [(1, true)]);
+    let calls = take_calls();
+    assert_eq!(
+        &calls[calls.len() - 2..],
+        [Call::FindDestroy(FINDER), Call::LibDestroy]
+    );
+    assert!(!calls.iter().any(|c| matches!(c, Call::RecvCreate { .. })));
+}
+
+/// vstack#134: stopped during a pass, it asks no pick, connects to nothing and lets the finder go.
+#[test]
+fn connect_gives_up_after_the_pass_in_which_it_was_stopped() {
+    with_fake(|f| {
+        f.find_result = FINDER;
+        f.recv_result = RECEIVER;
+        f.sources = vec![source(Some("STRIH (program)"), None)];
+    });
+    let err = NdiReceiver::connect_with_lib_options(
+        Arc::new(fake_lib()),
+        30,
+        "strih",
+        RecvOptions::default(),
+        || false,
+        |_, _| panic!("no pick once stopped"),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(
+        err.to_string(),
+        "the search for NDI source 'strih' was stopped"
+    );
     let calls = take_calls();
     assert_eq!(
         &calls[calls.len() - 2..],

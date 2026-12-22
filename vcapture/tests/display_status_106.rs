@@ -54,3 +54,18 @@ fn counters_without_a_display_thread_serve_it_off() {
     assert_eq!(doc["display"]["state"], "off");
     assert_eq!(doc["display"]["drawing"], false);
 }
+
+/// vstack#134: the camera is switched off: the monitor is not the preview's any more.
+#[test]
+fn a_stopped_display_reads_as_off_and_keeps_its_count() {
+    let status = Arc::new(DisplayStatus::default());
+    let counters = CamboxVideoCounters::with_display(Arc::clone(&status));
+    status.note_connectors(Some(vec!["card1-HDMI-A-1".into()]));
+    status.note_receiving("STRIH-PP (interkom)");
+    status.note_presented(Instant::now());
+    counters.note_capture_stopped();
+    let d = &render_json(&meta(), &counters.snapshot(), 0)["display"];
+    assert_eq!((&d["state"], &d["drawing"]), (&"off".into(), &false.into()));
+    assert_eq!(d["source"], serde_json::Value::Null);
+    assert_eq!(d["frames_presented"], 1);
+}
