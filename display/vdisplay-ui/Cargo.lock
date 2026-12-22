@@ -1606,7 +1606,7 @@ dependencies = [
 
 [[package]]
 name = "vdisplay-ui"
-version = "1.9.31"
+version = "1.9.32"
 dependencies = [
  "console_error_panic_hook",
  "futures",
