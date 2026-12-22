@@ -24,17 +24,20 @@ The rules for writers and readers are in the crate's documentation (`av/share/sr
 - **Raise `LAYOUT` (`src/vulkan/layout.rs`)** when anything of the image changes (usage, tiling,
   planes), not only the bytes: both programs create the image themselves, and an import over a
   different one is undefined, not an error. Raise `VERSION` (`header.rs`) for the header and the answer.
-- **No validation layer has seen this code** (none on dev1, 22.12.2026), and this driver forgives:
-  with every barrier removed all tests still pass. A green run says nothing of layouts and queue
-  families; read them against the table in `src/vulkan/mod.rs`, and run the layers where they are.
+- **Run the card's tests under Vulkan's validation layers after a change of `src/vulkan/`** (on dev1
+  since 22.12.2026), because this driver forgives: with every barrier removed all tests still pass.
+  Add to the environment above `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+  VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT`; a report breaks the
+  test programs' protocol on stdout, so the test fails. What the layers cannot see: the hand-over
+  between two programs; for that read the table in `src/vulkan/mod.rs`.
 - **What the driver does with work that never ends** (580.178.04): a killed writer's socket closes
   within milliseconds, but its process stays some 5 s while its work is blocked. A program that ends
   by itself with blocked work of its own never leaves (its exit waits for the card).
 - **Every member of the socket's group is trusted** (decided 22.12.2026, vstack#131): a reader holds
   the card's memory and semaphore and can write and signal both; no seal exists for them. What holds
   nevertheless: a reader that is slow, stopped, killed or silent costs only its own connection.
-- **OPAQUE_FD only.** `/dev/dri/renderD128` refuses the account on dev1, so DMA-BUF (Chromium's
-  pictures) could not be tried there.
+- **OPAQUE_FD only so far.** `/dev/dri/renderD128` opens for the account on dev1 since 22.12.2026;
+  DMA-BUF (Chromium's pictures) is not written yet.
 - **A reader has at least `slots - 1` steps of the writer**, 33 ms with 3 slots at 60 a second. A reader
   that is refused often needs more slots, not another check.
 - **A program that writes must not fork without `exec`:** the child inherits the lock on the name
