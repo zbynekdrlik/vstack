@@ -2037,7 +2037,7 @@ fn play_on_a_drifting_device(ppm: f64, secs: u64) -> (Counters, u64) {
 /// queue drained and ran dry about once an hour, whatever `latency_ms` was.
 #[test]
 fn a_faster_device_never_drains_the_queue() {
-    let (c, moves) = play_on_a_drifting_device(100.0, 900);
+    let (c, moves) = play_on_a_drifting_device(200.0, 450);
     assert_eq!(c.audio_underruns.load(Ordering::Relaxed), 0);
     assert_eq!(moves, 0, "the sound keeps its delay, the picture its wait");
 }
@@ -2045,7 +2045,17 @@ fn a_faster_device_never_drains_the_queue() {
 /// The other side: a slower device filled the queue until the aligner cut the sound.
 #[test]
 fn a_slower_device_never_fills_the_queue() {
-    let (c, moves) = play_on_a_drifting_device(-100.0, 900);
+    let (c, moves) = play_on_a_drifting_device(-200.0, 450);
     assert_eq!(c.audio_underruns.load(Ordering::Relaxed), 0);
     assert_eq!(moves, 0, "no sound is cut");
+}
+
+/// The rate found is in the status, and gone with the sound.
+#[test]
+fn the_sounds_rate_is_reported_while_it_plays() {
+    let (c, _) = play_on_a_drifting_device(200.0, 150);
+    let mppm = c.sound_rate_mppm.load(Ordering::Relaxed);
+    assert!((180_000..=250_000).contains(&mppm), "{mppm}");
+    no_sound(&pic(25_000), &c);
+    assert_eq!(c.sound_rate_mppm.load(Ordering::Relaxed), 0);
 }

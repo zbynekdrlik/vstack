@@ -23,6 +23,14 @@ lto = true
 codegen-units = 1
 strip = true
 
+# The resampler's hot path (vdisplay's sound, vstack#51) is optimized in every profile: the tests
+# play 15 minutes of sound through it.
+[profile.dev.package.dstack-resample]
+opt-level = 3
+
+[profile.dev.package.rubato]
+opt-level = 3
+
 # cargo-mutants builds every mutant with this profile: no debug info, so each rebuild is short.
 [profile.mutants]
 inherits = "test"

@@ -83,6 +83,7 @@ impl Screen {
             rates,
             av_offset_ms: c.av_offset_us.load(Ordering::Relaxed) as f64 / 1000.0,
             sound_delay_ms: measured_ms(&c.sound_delay_us),
+            sound_rate_ppm: c.sound_rate_mppm.load(Ordering::Relaxed) as f64 / 1000.0,
             picture_delay_ms: measured_ms(&c.picture_delay_us),
             picture_hold_ms: c.picture_hold_us.load(Ordering::Relaxed) as f64 / 1000.0,
             limiter_reduction_db: c.limiter_reduction_mdb.load(Ordering::Relaxed) as f64 / 1000.0,

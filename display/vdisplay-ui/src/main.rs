@@ -298,6 +298,7 @@ fn App() -> impl IntoView {
                     {num("Underruns / s", rate(s.rates.audio_underruns_ps))}
                     {num("A/V offset ms", rate(s.av_offset_ms))}
                     {num("Sound delay ms", opt(s.sound_delay_ms))}
+                    {num("Sound rate ppm", format!("{:+.1}", s.sound_rate_ppm))}
                     {num("Picture delay ms", opt(s.picture_delay_ms))}
                     {num("Picture waits ms", rate(s.picture_hold_ms))}
                     {num("Limiter dB", rate(s.limiter_reduction_db))}
