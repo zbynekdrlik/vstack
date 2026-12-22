@@ -26,7 +26,10 @@ fn the_cambox_entry_retries_with_the_real_socket_every_second() {
         .map_or(body.len(), |i| i + 1)];
     assert!(body.contains("Self::start_retrying("), "{body}");
     assert!(body.contains("JxsSocket::connect,"), "{body}");
-    assert!(body.contains("CONNECT_RETRY,"), "{body}");
+    assert!(
+        body.contains("JxsSocket::connect, CONNECT_RETRY)"),
+        "{body}"
+    );
     assert!(s.contains(
         "pub const CONNECT_RETRY: std::time::Duration = std::time::Duration::from_secs(1);"
     ));

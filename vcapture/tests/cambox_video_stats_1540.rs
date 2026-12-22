@@ -425,7 +425,7 @@ fn every_connection_kind_has_the_same_keys_for_its_identity() {
 fn a_malformed_request_line_is_a_bad_request() {
     for head in ["", "GET", "\r\n\r\n"] {
         let (r, head_only) = cambox_video_http::respond(Some(head), || "x".into());
-        assert_eq!(r.status, 400, "{head:?}");
+        assert_eq!((r.status, r.reason), (400, "Bad Request"), "{head:?}");
         assert!(r.body.is_empty());
         assert!(!head_only);
     }

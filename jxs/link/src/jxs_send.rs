@@ -385,6 +385,26 @@ pub struct EnvSettings {
     pub resend_cap: u32,
 }
 
+impl EnvSettings {
+    /// The options of a link with the config's `bpp_max` and `resend_hold_ms` for frames of size
+    /// `picture`. `Err`: a refused datagram size, which the receiver may not run, so every frame
+    /// would be lost; the link stays off rather than guess one (vstack#58).
+    pub fn options_for(
+        &self,
+        bpp_max: u32,
+        resend_hold_ms: u32,
+        picture: (u32, u32),
+    ) -> Result<SenderOptions, String> {
+        let own = self.options.clone()?;
+        Ok(SenderOptions {
+            bpp: own.bpp.with_max(bpp_max),
+            ..own
+        }
+        .with_resend(resend_hold_ms, self.resend_cap)
+        .with_picture(picture.0, picture.1))
+    }
+}
+
 /// Entry point for the capture loop.
 pub struct JxsSender;
 
@@ -446,27 +466,14 @@ impl JxsSender {
         if jxs_link::parse_target(target) == Ok(None) {
             return None;
         }
-        // vstack#58: a size the receiver does not run would lose every frame, so a refused one
-        // keeps the link off rather than guessing a size
-        let opts = match &env.options {
-            Ok(o) => *o,
+        let opts = match env.options_for(bpp_max, resend_hold_ms, picture) {
+            Ok(o) => o,
             Err(e) => {
                 tracing::error!("{e} -- the JPEG XS link stays off (vstack#58)");
                 return None;
             }
         };
-        Self::start_retrying(
-            target,
-            hostname,
-            SenderOptions {
-                bpp: opts.bpp.with_max(bpp_max),
-                ..opts
-            }
-            .with_resend(resend_hold_ms, env.resend_cap)
-            .with_picture(picture.0, picture.1),
-            JxsSocket::connect,
-            CONNECT_RETRY,
-        )
+        Self::start_retrying(target, hostname, opts, JxsSocket::connect, CONNECT_RETRY)
     }
 
     /// The target passed in and the default bpp (tests).
@@ -538,7 +545,7 @@ impl JxsSender {
 #[cfg(not(feature = "jxs"))]
 fn start_worker(target: String, _camera_id: u8, _opts: SenderOptions) -> Option<JxsHandoff> {
     tracing::error!(
-        "a JPEG XS target ({target}) is set, but this camera-box was built without the `jxs` feature -- \
+        "{TARGET_ENV}={target} is set, but this camera-box was built without the `jxs` feature -- \
          the JPEG XS link stays off (issue 1387)"
     );
     None
@@ -607,16 +614,14 @@ where
             // let the encoder threads this thread spawns start off it too
             crate::affinity::pin_off_capture_core("jxs-connect");
             let mut log = RetryLog::seeded(&first.to_string());
-            let mut tries: u64 = 1;
-            loop {
+            for tries in 2u64.. {
                 std::thread::sleep(retry);
                 if wanted.strong_count() == 0 {
                     tracing::info!(
-                        "jxs send: {target} is no longer wanted, {tries} tries (vstack#126)"
+                        "jxs send: {target} is no longer wanted (vstack#126)"
                     );
                     return;
                 }
-                tries += 1;
                 let tried = connect(&target);
                 // a name lookup can outlast the link that wanted it
                 if wanted.strong_count() == 0 {
@@ -1583,6 +1588,31 @@ mod tests {
         assert!(link.handoff().is_some(), "the permitted link comes up");
         std::env::remove_var(TARGET_ENV);
         std::env::remove_var(jxs_link::DATAGRAM_ENV);
+    }
+
+    /// vstack#126: the config sets the bpp ceiling and the resends, everything else stays the
+    /// box's own.
+    #[test]
+    fn a_config_changes_only_its_own_options() {
+        let own = SenderOptions::new(BppMode::Auto { min: 4, max: 8 }, Some(7)).with_pace(400);
+        let env = EnvSettings {
+            target: Ok(None),
+            options: Ok(own),
+            resend_hold_ms: 0,
+            resend_cap: 9,
+        };
+        let want = SenderOptions {
+            bpp: BppMode::Auto { min: 4, max: 6 },
+            ..own
+        }
+        .with_resend(150, 9)
+        .with_picture(1280, 720);
+        assert_eq!(env.options_for(6, 150, (1280, 720)), Ok(want));
+        let refused = EnvSettings {
+            options: Err("1500".into()),
+            ..env
+        };
+        assert_eq!(refused.options_for(6, 0, (1, 1)), Err("1500".into()));
     }
 
     /// vstack#126: a link started in a running show finds its pictures ready: the capture thread

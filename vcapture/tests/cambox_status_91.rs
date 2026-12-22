@@ -270,7 +270,13 @@ fn start_from_env_is_off_at_port_zero_and_serves_the_status_otherwise() {
     let config = || {
         use camera_box::{camera_config::CameraConfig, config_api, jxs_switch};
         let file = dir.path().join("config.json");
-        let own = CameraConfig::from_box(Ok(Some("strih.lan:7002".into())), None, 0, 8, 2);
+        let own = CameraConfig::from_box(
+            Ok(Some("strih.lan:7002".into())),
+            Some("strih-snv"),
+            0,
+            8,
+            2,
+        );
         let running = config_api::Running::load(&file, own);
         let (switch, _feed) = jxs_switch::start(&running.config.jxs, Box::new(|_| None)).unwrap();
         config_api::ConfigApi::new(running, file, switch, counters.clone())
@@ -300,7 +306,7 @@ fn start_from_env_is_off_at_port_zero_and_serves_the_status_otherwise() {
     );
     // vstack#126: the link and its source come from the config
     assert!(out.contains("\"config_source\":\"drop-in\""), "{out}");
-    assert!(out.contains("\"to\":\"strih.lan\""), "{out}");
+    assert!(out.contains("\"to\":\"strih-snv\""), "{out}");
 }
 
 #[test]

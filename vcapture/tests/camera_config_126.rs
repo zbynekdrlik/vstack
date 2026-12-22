@@ -560,18 +560,27 @@ fn a_put_moves_the_running_picture_to_the_new_receiver() {
 /// The capture ended: the link it had is closed, and one started for a late change too.
 #[cfg(feature = "jxs")]
 #[test]
-fn no_link_outlives_the_capture() {
+fn one_link_runs_at_a_time_and_none_outlives_the_capture() {
     use camera_box::jxs_send::{BppMode, JxsSender, SenderOptions};
     // each running link holds one clone, in its connector that never connects
     let held = Arc::new(());
     let of_links = held.clone();
-    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // how many links ran when each start was asked for
+    let asked: Arc<Mutex<Vec<usize>>> = Arc::default();
     let starts = asked.clone();
+    // a start of "slow" waits here, as one with a slow name lookup does
+    let (go, slow) = std::sync::mpsc::channel::<()>();
     let (switch, feed) = jxs_switch::start(
         &config("a", 1).jxs,
         Box::new(move |to| {
+            starts
+                .lock()
+                .unwrap()
+                .push(Arc::strong_count(&of_links) - 2);
             let holds = of_links.clone();
-            starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if to.host == "slow" {
+                slow.recv().unwrap();
+            }
             JxsSender::start_retrying(
                 to.target().as_deref(),
                 "CAM3",
@@ -594,11 +603,20 @@ fn no_link_outlives_the_capture() {
     };
     let links = || Arc::strong_count(&held) - 2;
     assert_eq!(links(), 1);
+    // a change that comes while an earlier one still starts: the earlier link is never put in, so
+    // each start finds none running
+    switch.change(&config("slow", 1).jxs, || ());
+    within("the slow start", &|| asked.lock().unwrap().len() == 2);
+    switch.change(&config("c", 1).jxs, || ());
+    go.send(()).unwrap();
+    within("the newest start", &|| asked.lock().unwrap().len() == 3);
+    within("one link runs", &|| links() == 1);
+    assert_eq!(*asked.lock().unwrap(), [0, 0, 0]);
     drop(feed);
     within("the capture's link closes", &|| links() == 0);
     switch.change(&config("b", 2).jxs, || ());
     within("the late change is taken", &|| {
-        asked.load(std::sync::atomic::Ordering::SeqCst) == 2
+        asked.lock().unwrap().len() == 4
     });
     within("its link closes too", &|| links() == 0);
 }
