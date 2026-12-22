@@ -785,12 +785,12 @@ mod tests {
         let uyvy = vec![128, 16, 128, 16]; // 2 black pixels
         let bgra = convert_uyvy_to_bgra(&uyvy, 2, 1);
 
-        // Should produce near-black pixels
+        // limited-range black is the monitor's black
         assert_eq!(bgra.len(), 8); // 2 pixels * 4 bytes
                                    // First pixel BGRA
-        assert!(bgra[0] < 30, "Blue should be dark: {}", bgra[0]);
-        assert!(bgra[1] < 30, "Green should be dark: {}", bgra[1]);
-        assert!(bgra[2] < 30, "Red should be dark: {}", bgra[2]);
+        assert!(bgra[0] == 0, "Blue should be dark: {}", bgra[0]);
+        assert!(bgra[1] == 0, "Green should be dark: {}", bgra[1]);
+        assert!(bgra[2] == 0, "Red should be dark: {}", bgra[2]);
         assert_eq!(bgra[3], 255, "Alpha should be 255");
     }
 
@@ -801,10 +801,10 @@ mod tests {
         let bgra = convert_uyvy_to_bgra(&uyvy, 2, 1);
 
         assert_eq!(bgra.len(), 8);
-        // First pixel should be near-white
-        assert!(bgra[0] > 220, "Blue should be bright: {}", bgra[0]);
-        assert!(bgra[1] > 220, "Green should be bright: {}", bgra[1]);
-        assert!(bgra[2] > 220, "Red should be bright: {}", bgra[2]);
+        // limited-range white is the monitor's white
+        assert!(bgra[0] == 255, "Blue should be bright: {}", bgra[0]);
+        assert!(bgra[1] == 255, "Green should be bright: {}", bgra[1]);
+        assert!(bgra[2] == 255, "Red should be bright: {}", bgra[2]);
         assert_eq!(bgra[3], 255);
     }
 
