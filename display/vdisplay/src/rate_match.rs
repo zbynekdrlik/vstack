@@ -21,11 +21,12 @@ pub const BLOCK: usize = 64;
 /// The frames of passed sound the converter is run over before it takes the sound over.
 pub const HISTORY: usize = 2 * BLOCK;
 /// How long the delay to keep is measured (s).
-pub const SETTLE_S: f64 = 1.0;
+pub const SETTLE_S: u64 = 1;
 
 const _: () = assert!(HISTORY >= 2 * TAPS && HISTORY.is_multiple_of(BLOCK));
 
 /// One screen's sound between the source's clock and its device's.
+#[derive(Default)]
 pub struct RateMatch {
     rate: u32,
     channels: usize,
@@ -44,15 +45,16 @@ struct Running {
     /// Channel-major buffers of one call.
     input: Vec<f64>,
     output: Vec<f64>,
-    /// Frames taken from the source and made for the device since the converter took over.
+    /// Frames taken from the source and made for the device since the converter took over (the
+    /// ones left out too: only the difference's change counts).
     taken: u64,
     made: u64,
     steer: Steer,
 }
 
 enum Steer {
-    /// Measuring the delay to keep: from when (s of the source), the sum (s) and the count.
-    Settling { from_s: f64, sum_s: f64, n: u32 },
+    /// Measuring the delay to keep: from which frame of the source, the sum (s) and the count.
+    Settling { from: u64, sum_s: f64, n: u32 },
     Holding {
         controller: Box<Controller>,
         locked: bool,
@@ -60,21 +62,6 @@ enum Steer {
 }
 
 impl RateMatch {
-    pub fn new(rate: u32, channels: usize) -> Self {
-        Self {
-            rate,
-            channels,
-            waiting: Vec::new(),
-            running: None,
-            ppm: 0.0,
-        }
-    }
-
-    /// Made for this sound's `rate` and channel count.
-    pub fn fits(&self, rate: u32, channels: usize) -> bool {
-        self.rate == rate && self.channels == channels
-    }
-
     /// How far the sound's rate is moved now (ppm, + = the device is the faster one); 0 while it
     /// passes untouched.
     pub fn applied_ppm(&self) -> f64 {
@@ -89,12 +76,22 @@ impl RateMatch {
     }
 
     /// One NDI frame's interleaved samples at the device's rate; `None` = they pass untouched,
-    /// because the device takes no sound yet (`playing`).
+    /// because the device takes no sound yet (`playing`). Sound of another `rate` or channel
+    /// count starts over.
     pub fn convert(
         &mut self,
         samples: &[f32],
+        rate: u32,
+        channels: usize,
         playing: bool,
     ) -> Result<Option<Vec<f32>>, ConvertError> {
+        if (self.rate, self.channels) != (rate, channels) {
+            *self = Self {
+                rate,
+                channels,
+                ..Self::default()
+            };
+        }
         if !playing || self.channels == 0 || self.rate == 0 {
             self.running = None;
             self.waiting.extend_from_slice(samples);
@@ -121,10 +118,10 @@ impl RateMatch {
         let source_s = r.taken as f64 / rate;
         let device_s = r.made as f64 / rate - delay_s;
         match &mut r.steer {
-            Steer::Settling { from_s, sum_s, n } => {
+            Steer::Settling { from, sum_s, n } => {
                 *sum_s += delay_s;
                 *n += 1;
-                if source_s - *from_s >= SETTLE_S {
+                if r.taken - *from >= u64::from(self.rate) * SETTLE_S {
                     let target_s = *sum_s / f64::from(*n);
                     // No re-centre of its own: the aligner cuts an excess, an underrun refills.
                     let mut controller =
@@ -160,7 +157,7 @@ impl RateMatch {
     /// The sound was moved: measure the delay to keep again.
     pub fn restart(&mut self) {
         if let Some(r) = &mut self.running {
-            r.steer = settling(r.taken, self.rate);
+            r.steer = settling(r.taken);
         }
     }
 
@@ -186,7 +183,7 @@ impl RateMatch {
             converter,
             taken: 0,
             made: 0,
-            steer: settling(0, self.rate),
+            steer: settling(0),
         };
         self.running = Some(running);
         Ok(())
@@ -213,16 +210,16 @@ impl RateMatch {
                 out.extend((0..ch).map(|c| r.output[c * room + f] as f32));
             }
             r.taken += BLOCK as u64;
-            r.made += (frames - left_out) as u64;
+            r.made += frames as u64;
         }
         self.waiting.drain(..blocks * BLOCK * ch);
         Ok(())
     }
 }
 
-fn settling(taken: u64, rate: u32) -> Steer {
+fn settling(from: u64) -> Steer {
     Steer::Settling {
-        from_s: taken as f64 / f64::from(rate),
+        from,
         sum_s: 0.0,
         n: 0,
     }

@@ -60,8 +60,8 @@ pub struct AudioPath {
     last_reduction: Instant,
     /// The side of the move the last frames needed ([`Move::side`]), and how many in a row.
     streak: Option<(i64, u32)>,
-    /// Keeps the sound at the device's clock (vstack#51); made for the source's sample rate.
-    rate_match: Option<RateMatch>,
+    /// Keeps the sound at the device's clock (vstack#51).
+    rate_match: RateMatch,
 }
 
 impl AudioPath {
@@ -71,7 +71,7 @@ impl AudioPath {
             processor: None,
             last_reduction: now,
             streak: None,
-            rate_match: None,
+            rate_match: RateMatch::default(),
         }
     }
 
@@ -134,13 +134,11 @@ impl AudioPath {
         }
         let audio_us = audio::audio_delay_us(queue, now);
         counters.sound_delay_us.store(audio_us, Ordering::Relaxed);
-        if let Some(m) = &mut self.rate_match {
-            if let Err(e) = m.observe(audio_us as f64 / 1e6) {
-                tracing::warn!("audio: the sound's rate was not moved: {e}");
-            }
-            let mppm = (m.applied_ppm() * 1000.0).round() as i64;
-            counters.sound_rate_mppm.store(mppm, Ordering::Relaxed);
+        if let Err(e) = self.rate_match.observe(audio_us as f64 / 1e6) {
+            tracing::warn!("audio: the sound's rate was not moved: {e}");
         }
+        let mppm = (self.rate_match.applied_ppm() * 1000.0).round() as i64;
+        counters.sound_rate_mppm.store(mppm, Ordering::Relaxed);
         let path_us = picture.video_delay_us.load(Ordering::Relaxed);
         if path_us == NO_DELAY {
             // No picture on screen: nothing to compare, the sound plays as it comes.
@@ -180,8 +178,8 @@ impl AudioPath {
             if !m.pad.is_zero() {
                 moved |= queue.apply(audio::Align::Pad(m.pad));
             }
-            if let (true, Some(r)) = (moved, &mut self.rate_match) {
-                r.restart();
+            if moved {
+                self.rate_match.restart();
             }
             if picture.set_hold(Duration::from_micros(m.hold_us as u64)) {
                 moved = true;
@@ -214,12 +212,10 @@ impl AudioPath {
         channels: u32,
         playing: bool,
     ) -> Vec<f32> {
-        let ch = channels as usize;
-        let m = match &mut self.rate_match {
-            Some(m) if m.fits(rate, ch) => m,
-            slot => slot.insert(RateMatch::new(rate, ch)),
-        };
-        match m.convert(&samples, playing) {
+        let converted = self
+            .rate_match
+            .convert(&samples, rate, channels as usize, playing);
+        match converted {
             Ok(Some(converted)) => converted,
             Ok(None) => samples,
             Err(e) => {
