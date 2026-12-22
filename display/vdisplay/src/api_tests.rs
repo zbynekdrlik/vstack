@@ -819,6 +819,7 @@ async fn the_status_carries_the_run_and_the_services_own_verdict() {
         video_received_fps: 50.0,
         video_presented_fps: 50.0,
         video_dropped_ps: 0.0,
+        wall_apart_ps: 0.0,
         audio_frames_ps: 50.0,
         audio_underruns_ps: 0.0,
         ..Default::default()

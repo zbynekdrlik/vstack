@@ -155,8 +155,13 @@ pub fn judge_screen(s: &ScreenStatus, c: &ScreenConfig) -> (Health, Vec<String>)
             None => "no NDI source connected (fleet default)".to_string(),
         };
         out.push((Health::Bad, format!("{what}: nothing on the screen")));
-    } else if let Some(w) = &s.window {
-        judge_window(c, w, &mut out);
+    } else {
+        if let Some(w) = &s.window {
+            judge_window(c, w, &mut out);
+        }
+        if let Some(p) = &s.wall_problem {
+            out.push((Health::Warn, format!("wall out of step: {p}")));
+        }
     }
     let health = out.iter().map(|p| p.0).max().unwrap_or_default();
     (health, out.into_iter().map(|p| p.1).collect())
@@ -179,6 +184,15 @@ fn judge_window(c: &ScreenConfig, w: &HealthWindow, out: &mut Vec<(Health, Strin
                 format!(
                     "{:.1} frames/s dropped ({:.1} received, {:.1} shown)",
                     r.video_dropped_ps, r.video_received_fps, r.video_presented_fps
+                ),
+            ));
+        }
+        if r.wall_apart_ps >= DROPS_WARN_PS {
+            out.push((
+                Health::Warn,
+                format!(
+                    "{:.1} pictures/s shown in another refresh than on the wall's first screen",
+                    r.wall_apart_ps
                 ),
             ));
         }
@@ -232,6 +246,7 @@ mod tests {
                 video_received_fps: 50.0,
                 video_presented_fps: 50.0,
                 video_dropped_ps: 0.0,
+                wall_apart_ps: 0.0,
                 audio_frames_ps: 50.0,
                 audio_underruns_ps: 0.0,
                 ..Default::default()
@@ -242,12 +257,14 @@ mod tests {
             picture_delay_ms: Some(77.0),
             picture_hold_ms: 50.0,
             limiter_reduction_db: 0.0,
+            wall_problem: None,
             window: Some(HealthWindow {
                 secs: 5.0,
                 rates: Rates {
                     video_received_fps: 50.0,
                     video_presented_fps: 50.0,
                     video_dropped_ps: 0.0,
+                    wall_apart_ps: 0.0,
                     audio_frames_ps: 50.0,
                     audio_underruns_ps: 0.0,
                     ..Default::default()
@@ -345,6 +362,21 @@ mod tests {
         let (h, p) = verdict(|s, _| w(s).rates.video_presented_fps = 0.0);
         assert_eq!((h, p.len()), (Health::Bad, 1));
         assert!(p[0].contains("HDMI output"), "{p:?}");
+    }
+
+    /// vstack#130: a wall out of step is said, with its reason.
+    #[test]
+    fn a_wall_out_of_step_warns() {
+        assert_eq!(verdict(|s, _| w(s).rates.wall_apart_ps = 0.9).0, Health::Ok);
+        let (h, p) = verdict(|s, _| w(s).rates.wall_apart_ps = 1.0);
+        assert_eq!(h, Health::Warn);
+        assert!(
+            p[0].contains("1.0 pictures/s shown in another refresh"),
+            "{p:?}"
+        );
+        let (h, p) = verdict(|s, _| s.wall_problem = Some("two senders".into()));
+        assert_eq!(h, Health::Warn);
+        assert!(p[0].contains("two senders"), "{p:?}");
     }
 
     #[test]

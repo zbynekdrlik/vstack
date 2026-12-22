@@ -342,6 +342,7 @@ fn rates_are_per_second_over_the_window() {
             video_received_fps: 50.0,
             video_presented_fps: 50.0,
             video_dropped_ps: 1.0,
+            wall_apart_ps: 0.0,
             audio_frames_ps: 47.0,
             audio_underruns_ps: 1.0,
             minor_faults_ps: 2_000.0,
@@ -599,10 +600,10 @@ fn a_wall_has_one_reserve_and_no_sound() {
         ("DP-1", None),
     ];
     assert_eq!(wall(&ok).validate(), Ok(()));
-    for ms in [5, 200] {
+    for ms in [5, 100] {
         assert_eq!(wall(&[("DP-1", Some(ms))]).validate(), Ok(()));
     }
-    for ms in [4, 201] {
+    for ms in [4, 101] {
         let e = wall(&[("DP-1", Some(ms))]).validate().unwrap_err();
         assert!(e.contains("screens.DP-1.video.wall_reserve_ms"), "{e}");
     }

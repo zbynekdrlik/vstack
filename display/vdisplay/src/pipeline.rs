@@ -397,6 +397,9 @@ impl VideoFrame for HeldVideo {
 }
 
 impl VideoFrame for ReceivedFrame {
+    fn timecode(&self) -> i64 {
+        self.timecode_100ns
+    }
     fn fourcc(&self) -> u32 {
         self.fourcc
     }
@@ -436,7 +439,12 @@ pub struct Shared<F = Drawn> {
     out_kind: AtomicU8,
     /// The screen's place in the box's wall (vstack#130); `None` = there is none to be in.
     seat: Option<Seat>,
+    /// When a late picture was last left out with no newer one waiting.
+    left_out: Mutex<Option<Instant>>,
 }
+
+/// How often a late picture is left out with no newer one waiting ([`Shared::take_after`]).
+pub const LEAVE_OUT_EVERY: Duration = Duration::from_secs(1);
 
 /// `out_kind`'s value for an output that never opened and failed: [`OutputKind::Rgb`] to
 /// [`Shared::output`] (BGRX, no screen takes anything), out of a shared receiver's choice.
@@ -468,6 +476,7 @@ impl<F> Default for Shared<F> {
             hold_target_us: AtomicI64::new(0),
             out_kind: AtomicU8::new(OutputKind::Unknown as u8),
             seat: None,
+            left_out: Mutex::default(),
         }
     }
 }
@@ -543,7 +552,8 @@ impl<F: DelayItem> Shared<F> {
 
     /// [`Self::take`] on a wall, whose output last refreshed at `refreshed`: a frame due before
     /// that has missed its refresh, and shown now it would make every later one miss its own
-    /// too. It is left out (dropped) when a newer one waits.
+    /// too. It is left out (dropped) when a newer one waits; with none waiting, as a short
+    /// reserve leaves it, once in [`LEAVE_OUT_EVERY`], so a stream late for good still shows.
     pub fn take_after(
         &self,
         refreshed: Option<Instant>,
@@ -556,9 +566,17 @@ impl<F: DelayItem> Shared<F> {
             let now = Instant::now();
             let hold = self.hold();
             Counters::add(&counters.video_dropped, Self::prune(&mut held, hold, now));
-            while held.len() > 1
-                && refreshed.is_some_and(|t| held[0].1 + hold + held[0].0.wait() < t)
-            {
+            while let Some((f, at)) = held.front() {
+                if refreshed.is_none_or(|t| *at + hold + f.wait() >= t) {
+                    break;
+                }
+                if held.len() == 1 {
+                    let mut last = self.left_out.lock().unwrap_or_else(|e| e.into_inner());
+                    if last.is_some_and(|t| now.saturating_duration_since(t) < LEAVE_OUT_EVERY) {
+                        break;
+                    }
+                    *last = Some(now);
+                }
                 held.pop_front();
                 Counters::add(&counters.video_dropped, 1);
             }
@@ -1471,6 +1489,10 @@ pub fn draw_frames<F: VideoFrame>(
             continue;
         };
         let timecode = frame.timecode();
+        if shared.wall().is_some() && shared.hold_us.load(Ordering::Relaxed) != 0 {
+            // it played with sound before: a wall's picture waits for nothing else
+            shared.reset_hold(counters);
+        }
         let due = shared
             .wall()
             .map(|(seat, reserve)| seat.wall.due(timecode, at, reserve));

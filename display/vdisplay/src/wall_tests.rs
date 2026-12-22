@@ -3,6 +3,10 @@ use super::*;
 const PERIOD: Duration = Duration::from_nanos(16_666_340);
 const RESERVE: Duration = Duration::from_millis(30);
 
+fn key(k: &str) -> Arc<str> {
+    k.into()
+}
+
 fn us(n: u64) -> Duration {
     Duration::from_micros(n)
 }
@@ -63,7 +67,7 @@ fn play(ppm: f64, secs: u64) -> Vec<(u64, u64)> {
     let w = Wall::default();
     let t = Instant::now() + Duration::from_secs(1);
     let phases = [us(0), us(1_829), us(2_742)];
-    let keys = ["A", "B", "C"];
+    let keys = ["A", "B", "C"].map(key);
     for (k, p) in keys.iter().zip(phases) {
         w.shown(k, 0, t + p, PERIOD);
     }
@@ -107,12 +111,12 @@ fn a_picture_shows_in_the_same_refresh_on_every_output() {
 fn an_output_that_shows_a_picture_a_refresh_later_is_told() {
     let w = Wall::default();
     let t = Instant::now();
-    assert!(!w.shown("A", 7, t, PERIOD));
-    assert!(!w.shown("B", 7, t + us(2_742), PERIOD));
-    assert!(w.shown("C", 7, t + us(2_742) + PERIOD, PERIOD));
+    assert!(!w.shown(&key("A"), 7, t, PERIOD));
+    assert!(!w.shown(&key("B"), 7, t + us(2_742), PERIOD));
+    assert!(w.shown(&key("C"), 7, t + us(2_742) + PERIOD, PERIOD));
     // the first one shown is what the others are held against, also when it came later
-    assert!(!w.shown("C", 8, t + us(40_000), PERIOD));
-    assert!(w.shown("A", 8, t + us(40_000) - PERIOD, PERIOD));
+    assert!(!w.shown(&key("C"), 8, t + us(40_000), PERIOD));
+    assert!(w.shown(&key("A"), 8, t + us(40_000) - PERIOD, PERIOD));
 }
 
 /// Outputs half a period apart leave no moment clear of all: the due time stays.
@@ -120,8 +124,8 @@ fn an_output_that_shows_a_picture_a_refresh_later_is_told() {
 fn outputs_spread_over_the_period_move_nothing() {
     let w = Wall::default();
     let t = Instant::now();
-    w.shown("A", 1, t, PERIOD);
-    w.shown("B", 1, t + PERIOD / 2, PERIOD);
+    w.shown(&key("A"), 1, t, PERIOD);
+    w.shown(&key("B"), 1, t + PERIOD / 2, PERIOD);
     for n in 0..16 {
         let at = t + us(1_000 * n);
         assert_eq!(w.due(n as i64 * 10_000, at, RESERVE), at + RESERVE);
@@ -129,16 +133,98 @@ fn outputs_spread_over_the_period_move_nothing() {
 }
 
 /// One output alone still keeps its flips clear of its own refresh; one that stopped no longer
-/// counts.
+/// counts, whatever its phase.
 #[test]
 fn an_output_that_stopped_is_left_out() {
     let w = Wall::default();
     let t = Instant::now();
-    w.shown("A", 1, t, PERIOD);
-    w.shown("B", 1, t + PERIOD / 2, PERIOD);
-    w.shown("B", 2, t + PERIOD * 90, PERIOD);
-    // 1 ms before B's refresh: past it
-    let refresh = t + PERIOD * 93;
-    let at = refresh - us(1_000);
-    assert_eq!(w.due(5, at - RESERVE, RESERVE), refresh + us(500));
+    // 2.7 ms before B's phase: with A in the span a due time 3 ms before B's refresh moves
+    w.shown(&key("A"), 1, t, PERIOD);
+    w.shown(&key("B"), 1, t + us(2_742), PERIOD);
+    // the reserve fits before it
+    let refresh = t + us(2_742) + PERIOD * 3;
+    // sent and received on one clock, `before` its refresh less the reserve
+    let due = |before: u64, refresh: Instant| {
+        let at = refresh - us(before) - RESERVE;
+        let sent = Duration::from_secs(1) + at.duration_since(t);
+        w.due((sent.as_nanos() / 100) as i64, at, RESERVE)
+    };
+    let near = |a: Instant, b: Instant| {
+        let off = a.max(b) - a.min(b);
+        assert!(off < us(1), "{off:?} apart");
+    };
+    near(due(3_000, refresh), refresh + us(500));
+    // 1.5 s later only B refreshes
+    let last = t + us(2_742) + PERIOD * 90;
+    w.shown(&key("B"), 2, last, PERIOD);
+    let refresh = last + PERIOD * 3;
+    // past the hysteresis' reach first, so the last move no longer counts
+    near(due(8_000, refresh), refresh - us(8_000));
+    near(due(3_000, refresh), refresh - us(3_000));
+    near(due(1_900, refresh), refresh + us(500));
+}
+
+#[test]
+fn a_silence_starts_the_step_over() {
+    let w = Wall::default();
+    let t = Instant::now() + Duration::from_secs(1);
+    w.due(code(0), t, RESERVE);
+    // back after 6 s, 144 ms later against the sender's clock than before
+    let at = t + Duration::from_secs(6) + us(144_000);
+    assert_eq!(w.due(code(360), at, RESERVE), at + RESERVE);
+}
+
+#[test]
+fn a_picture_without_a_timecode_has_only_its_arrival() {
+    let w = Wall::default();
+    let t = Instant::now() + Duration::from_secs(1);
+    for (n, none) in [0, -1, i64::MAX, i64::MIN, 0, i64::MAX].iter().enumerate() {
+        let at = t + PERIOD * n as u32;
+        assert_eq!(w.due(*none, at, RESERVE), at + RESERVE);
+    }
+    // one that stands still is none either
+    w.due(code(1), t, RESERVE);
+    let at = t + Duration::from_secs(3);
+    assert_eq!(w.due(code(1), at, RESERVE), at + RESERVE);
+}
+
+#[test]
+fn outputs_of_two_rates_move_nothing_and_say_so() {
+    let w = Wall::default();
+    let (a, b) = (key("A"), key("B"));
+    let t = Instant::now();
+    w.shown(&a, 1, t, PERIOD);
+    w.shown(&b, 1, t, Duration::from_nanos(16_683_293));
+    for n in 0..16 {
+        let at = t + us(1_000 * n);
+        assert_eq!(w.due(1 + n as i64 * 10_000, at, RESERVE), at + RESERVE);
+    }
+    assert!(w.problem("A").unwrap().contains("another rate than B"));
+    // 20 ppm apart is one rate
+    w.shown(&b, 2, t, PERIOD + Duration::from_nanos(333));
+    assert_eq!(w.problem("A"), None);
+}
+
+#[test]
+fn a_screen_of_another_sender_is_told_after_two_seconds() {
+    let w = Wall::default();
+    let (a, b) = (key("A"), key("B"));
+    let t = Instant::now();
+    for n in 1..=120 {
+        assert_eq!(w.problem("A"), None, "picture {n}");
+        let at = t + PERIOD * n as u32;
+        w.shown(&a, n, at, PERIOD);
+        w.shown(&b, 500_000 + n, at, PERIOD);
+    }
+    assert!(w.problem("A").unwrap().contains("another sender"));
+    // one common picture and both are in step
+    w.shown(&a, 121, t + PERIOD * 121, PERIOD);
+    w.shown(&b, 121, t + PERIOD * 121, PERIOD);
+    assert_eq!((w.problem("A"), w.problem("B")), (None, None));
+    // alone there is nobody to match
+    let alone = Wall::default();
+    for n in 1..=200 {
+        alone.shown(&a, n, t + PERIOD * n as u32, PERIOD);
+    }
+    assert_eq!(alone.problem("A"), None);
 }

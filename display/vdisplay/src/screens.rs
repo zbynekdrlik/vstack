@@ -40,7 +40,7 @@ impl Screen {
         let (tx, rx) = watch::channel(cfg);
         let seat = Seat {
             wall: WALL.clone(),
-            key: key.to_string(),
+            key: key.into(),
             config: rx.clone(),
         };
         Arc::new(Self {
@@ -96,6 +96,7 @@ impl Screen {
             picture_delay_ms: measured_ms(&c.picture_delay_us),
             picture_hold_ms: c.picture_hold_us.load(Ordering::Relaxed) as f64 / 1000.0,
             limiter_reduction_db: c.limiter_reduction_mdb.load(Ordering::Relaxed) as f64 / 1000.0,
+            wall_problem: self.sink.shared.wall().and_then(|(seat, _)| seat.problem()),
             window,
         }
     }

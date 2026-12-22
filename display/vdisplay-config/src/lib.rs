@@ -185,9 +185,9 @@ pub struct VideoSettings {
     pub wall_reserve_ms: Option<u32>,
 }
 
-/// The reserve a wall may have (ms): under it a picture is not drawn in time, over it the
-/// delay line has no room.
-pub const WALL_RESERVE_MS: std::ops::RangeInclusive<u32> = 5..=200;
+/// The reserve a wall may have (ms): under it a picture is not drawn in time; over it a 4K
+/// XRGB output's delay line has no room (8 buffers, 133 ms at 60 pictures a second).
+pub const WALL_RESERVE_MS: std::ops::RangeInclusive<u32> = 5..=100;
 
 /// Which of an NDI source's streams the picture comes from (vstack#51).
 #[derive(
@@ -582,6 +582,9 @@ pub struct Rates {
     pub video_received_fps: f64,
     pub video_presented_fps: f64,
     pub video_dropped_ps: f64,
+    /// Pictures of a wall shown in another refresh than on its first screen (vstack#130).
+    #[serde(default)]
+    pub wall_apart_ps: f64,
     pub audio_frames_ps: f64,
     pub audio_underruns_ps: f64,
     /// The process's minor page faults per second (vstack#51).
@@ -610,6 +613,7 @@ impl Rates {
             video_received_fps: r(before.video_received, now.video_received),
             video_presented_fps: r(before.video_presented, now.video_presented),
             video_dropped_ps: r(before.video_dropped, now.video_dropped),
+            wall_apart_ps: r(before.wall_apart, now.wall_apart),
             audio_frames_ps: r(before.audio_frames, now.audio_frames),
             audio_underruns_ps: r(before.audio_underruns, now.audio_underruns),
             minor_faults_ps: r(before.minor_faults, now.minor_faults),
@@ -738,6 +742,10 @@ pub struct ScreenStatus {
     #[serde(default)]
     pub picture_hold_ms: f64,
     pub limiter_reduction_db: f64,
+    /// Why the screen cannot keep step with its wall (vstack#130); `None` = it can, or it
+    /// plays alone.
+    #[serde(default)]
+    pub wall_problem: Option<String>,
     /// What `health` is judged on: the last seconds' rates and the A/V offset that held through
     /// them; `None` until the screen has run that long.
     pub window: Option<HealthWindow>,
