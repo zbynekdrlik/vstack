@@ -5,12 +5,16 @@
 //! back to the card after the copy. A request that comes back a millisecond late makes the card
 //! re-time (`#1482 capture phase step`). Nice -20 does not stop that: a running task keeps the CPU
 //! for up to 2 ms, and `process_srcu` (the kernel's clean-up after systemd starts or stops a unit)
-//! uses all of it. At SCHED_FIFO 1 the workers never waited over 250 us (cam5, 22.12.2026); the
+//! uses all of it. At SCHED_FIFO 1 the workers never waited over 250 us
+//! in two 60 s runs (cam5, 22.12.2026); the
 //! scheduler's `NO_RUN_TO_PARITY` changed nothing.
 //!
 //! The kernel starts and ends these workers as it needs them, and has no setting for their policy,
-//! so a thread looks for new ones. FIFO 1 is below every realtime thread of the capture, the
-//! painter and dsync.
+//! so a thread looks for new ones. FIFO 1 is below the realtime threads of the capture, the
+//! painter and dsync (`CAMERA_BOX_JXS_FIFO_PRIO=1`, off by default, would make the encoder equal).
+//!
+//! The pool is the kernel's for all its unbound high-priority work (display flips too), not only
+//! uvcvideo's; that work already ran ahead of ordinary tasks at nice -20.
 
 use std::io;
 use std::path::Path;
@@ -28,13 +32,19 @@ pub fn ordinary_copy_worker(stat: &str) -> Option<i32> {
     let (pid, rest) = stat.split_once(" (")?;
     // the name may hold spaces and brackets itself
     let (name, after) = rest.rsplit_once(") ")?;
-    let mut fields = after.split(' ');
-    // proc(5) counts from 1 and `after` starts at field 3: nice is 19, the policy 41
-    let nice = fields.nth(16)?;
-    let policy = fields.nth(21)?;
-    (name.starts_with("kworker/u") && nice == "-20" && policy == "0")
+    let (nice, policy) = nice_and_policy(after)?;
+    (name.starts_with("kworker/u") && nice == -20 && policy == libc::SCHED_OTHER)
         .then(|| pid.parse().ok())
         .flatten()
+}
+
+/// The nice value and the policy in what follows the name in a `stat` line.
+pub fn nice_and_policy(after_name: &str) -> Option<(i32, i32)> {
+    // proc(5) counts from 1 and this starts at field 3: nice is 19, the policy 41
+    let mut fields = after_name.split(' ');
+    let nice = fields.nth(16)?.parse().ok()?;
+    let policy = fields.nth(21)?.parse().ok()?;
+    Some((nice, policy))
 }
 
 /// Give every ordinary copy worker under `proc` to `set`; how many took it. A worker that ended
@@ -58,7 +68,8 @@ pub fn raise_workers(proc: &Path, mut set: impl FnMut(i32) -> io::Result<()>) ->
     Ok(raised)
 }
 
-fn set_fifo(pid: i32) -> io::Result<()> {
+/// Set `pid` to SCHED_FIFO [`WORKER_FIFO_PRIORITY`].
+pub fn set_fifo(pid: i32) -> io::Result<()> {
     let param = libc::sched_param {
         sched_priority: WORKER_FIFO_PRIORITY,
     };
@@ -70,23 +81,29 @@ fn set_fifo(pid: i32) -> io::Result<()> {
 }
 
 /// Keep the workers at FIFO 1 for as long as the capture runs, on a thread of its own. They stay so
-/// after it ends: without a capture they have nothing to copy.
+/// after it ends, until the kernel ends them.
 pub fn keep_raised() {
     let spawned = std::thread::Builder::new()
         .name("usb-workers".into())
         .spawn(|| {
             crate::affinity::pin_off_capture_core("usb-workers");
+            let mut failed = false;
             loop {
                 match raise_workers(Path::new("/proc"), set_fifo) {
                     Ok(0) => {}
                     Ok(n) => tracing::info!(
                         "usb workers: {n} kernel copy worker(s) set to SCHED_FIFO {WORKER_FIFO_PRIORITY} (vstack#119)"
                     ),
-                    Err(e) => {
+                    Err(e) if e.raw_os_error() == Some(libc::EPERM) => {
                         tracing::warn!(
                             "usb workers: SCHED_FIFO refused ({e}), the card may re-time more often (vstack#119)"
                         );
                         return;
+                    }
+                    Err(e) => {
+                        if !std::mem::replace(&mut failed, true) {
+                            tracing::warn!("usb workers: {e}, trying again (vstack#119)");
+                        }
                     }
                 }
                 std::thread::sleep(LOOK_EVERY);

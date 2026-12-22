@@ -31,6 +31,10 @@ exclude_re = [
   # vstack#101, equivalent the same way: SA_SIGINFO | SA_RESETHAND share no bit; the fork tests
   # pin both (the handler runs, and the signal still kills).
   '^vcapture/src/abort_trace\.rs:[0-9]+:[0-9]+: replace \| with \^ in install$',
+  # vstack#119, plumbing: the endless thread that applies `raise_workers` to the real /proc, which
+  # needs root and changes the machine it runs on. What it decides and sets is tested apart.
+  '^vcapture/src/usb_workers\.rs:[0-9]+:[0-9]+: .* in keep_raised$',
+  '^vcapture/src/usb_workers\.rs:[0-9]+:[0-9]+: replace keep_raised with \(\)$',
   # vstack#119, device-bound plumbing (not equivalent: CI has no framebuffer, monitor, NDI
   # source or autofocus). These loops open receivers, start threads, sleep and write the device.
   # The decisions they take are pure and tested where they live:

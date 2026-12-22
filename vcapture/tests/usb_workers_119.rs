@@ -1,7 +1,7 @@
 //! vstack#119: which kernel tasks get the realtime policy, and what a refusal does.
 #![cfg(target_os = "linux")]
 
-use camera_box::usb_workers::{ordinary_copy_worker, raise_workers};
+use camera_box::usb_workers::{nice_and_policy, ordinary_copy_worker, raise_workers, set_fifo};
 use std::io;
 use std::path::Path;
 
@@ -43,13 +43,35 @@ fn only_an_unbound_nice_20_worker_with_the_ordinary_policy_counts() {
 
 #[test]
 fn a_real_stat_line_reads_as_what_the_scheduler_says() {
-    // the field positions, against this very process
-    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
-    let after = stat.rsplit_once(") ").unwrap().1;
-    let field = |n: usize| after.split(' ').nth(n).unwrap().parse::<i32>().unwrap();
-    let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
-    let policy = unsafe { libc::sched_getscheduler(0) };
-    assert_eq!((field(16), field(38)), (nice, policy));
+    // the field positions, on a thread whose nice and policy differ from every neighbour's 0
+    let read = std::thread::spawn(|| {
+        let param = libc::sched_param { sched_priority: 0 };
+        // SAFETY: plain syscalls on this thread, `param` lives through them
+        unsafe {
+            assert_eq!(libc::sched_setscheduler(0, libc::SCHED_BATCH, &param), 0);
+            assert_eq!(libc::setpriority(libc::PRIO_PROCESS, 0, 19), 0);
+        }
+        let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+        nice_and_policy(stat.rsplit_once(") ").unwrap().1)
+    });
+    assert_eq!(read.join().unwrap(), Some((19, libc::SCHED_BATCH)));
+    assert_eq!(nice_and_policy("I 2 0"), None);
+}
+
+#[test]
+fn setting_a_task_that_is_not_there_says_so() {
+    let e = set_fifo(i32::MAX).unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(libc::ESRCH));
+}
+
+#[test]
+fn the_capture_keeps_them_raised() {
+    let main = include_str!("../src/main.rs");
+    assert_eq!(
+        main.matches("camera_box::usb_workers::keep_raised();")
+            .count(),
+        1
+    );
 }
 
 #[test]
