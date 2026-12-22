@@ -538,12 +538,30 @@ impl<F: DelayItem> Shared<F> {
     /// `timeout` for one; older due frames count as dropped. Each frame taken moves the hold one
     /// step toward its target.
     pub fn take(&self, timeout: Duration, counters: &Counters) -> Option<(F, Instant, Instant)> {
+        self.take_after(None, timeout, counters)
+    }
+
+    /// [`Self::take`] on a wall, whose output last refreshed at `refreshed`: a frame due before
+    /// that has missed its refresh, and shown now it would make every later one miss its own
+    /// too. It is left out (dropped) when a newer one waits.
+    pub fn take_after(
+        &self,
+        refreshed: Option<Instant>,
+        timeout: Duration,
+        counters: &Counters,
+    ) -> Option<(F, Instant, Instant)> {
         let deadline = Instant::now() + timeout;
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let now = Instant::now();
             let hold = self.hold();
             Counters::add(&counters.video_dropped, Self::prune(&mut held, hold, now));
+            while held.len() > 1
+                && refreshed.is_some_and(|t| held[0].1 + hold + held[0].0.wait() < t)
+            {
+                held.pop_front();
+                Counters::add(&counters.video_dropped, 1);
+            }
             let wake = match held.front().map(|(f, at)| *at + f.wait()) {
                 Some(at) if at + hold <= now => {
                     // the oldest left after the prune is the newest due one (just read)
@@ -1407,7 +1425,9 @@ pub fn flip_frames(
             keep_console_hidden(console, counters);
             last_console = Instant::now();
         }
-        let Some((drawn, at, due)) = shared.take(Duration::from_millis(200), counters) else {
+        let refreshed = shared.wall().and(out.refresh()).map(|r| r.0);
+        let wait = Duration::from_millis(200);
+        let Some((drawn, at, due)) = shared.take_after(refreshed, wait, counters) else {
             continue;
         };
         if !drawn.is_of(pool) {

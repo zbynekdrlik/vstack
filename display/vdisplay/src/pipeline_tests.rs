@@ -2109,3 +2109,42 @@ fn a_failure_is_new_once_until_it_is_over() {
     let seen = [false, true, true, false, true].map(|is| newly(&mut was, is));
     assert_eq!(seen, [false, true, false, false, true]);
 }
+
+/// A wall's drawn picture: its number, and its wait after its arrival.
+struct Due(u8, Duration);
+
+impl DelayItem for Due {
+    fn bytes(&self) -> usize {
+        1
+    }
+    fn wait(&self) -> Duration {
+        self.1
+    }
+}
+
+/// vstack#130, cam3: an output that missed one refresh showed every later picture of the wall a
+/// refresh late, because each next one was due before the refresh the late one went in with.
+#[test]
+fn a_wall_s_picture_that_missed_its_refresh_is_left_out_for_the_next() {
+    let ms = Duration::from_millis;
+    let s = Shared::<Due>::default();
+    let c = Counters::default();
+    let t = Instant::now() - ms(100);
+    let refreshed = Some(t + ms(72));
+    let take = |timeout| s.take_after(refreshed, timeout, &c).map(|(f, ..)| f.0);
+    // due 60 ms after t, before the refresh that showed the one before it, and in the future
+    s.offer(Due(1, ms(60)), t, &c);
+    s.offer(Due(2, ms(130)), t, &c);
+    assert_eq!(take(ms(500)), Some(2));
+    assert!(Instant::now() >= t + ms(130));
+    assert_eq!(c.video_dropped.load(Ordering::Relaxed), 1);
+    // with nothing newer waiting the late one is still better than none
+    s.offer(Due(3, ms(60)), t, &c);
+    assert_eq!(take(ms(500)), Some(3));
+    // one due at the refresh or after it is in time
+    s.offer(Due(4, ms(72)), t, &c);
+    s.offer(Due(5, ms(60_000)), t, &c);
+    assert_eq!(take(ms(500)), Some(4));
+    assert_eq!(take(ms(1)), None);
+    assert_eq!(c.video_dropped.load(Ordering::Relaxed), 1);
+}
