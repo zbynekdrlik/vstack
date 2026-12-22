@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use vdisplay_config::ScreenConfig;
 
+use crate::counters::Counters;
+
 /// Half of the time over which the least delayed arrival counts.
 const WINDOW_NS: i64 = 5_000_000_000;
 /// A step of the sender's timecode against this box's clock past this is another clock.
@@ -449,7 +451,13 @@ impl Seat {
 
     /// When the wall shows the screen's picture stamped `timecode` that arrived `at`; `None` =
     /// on no screen.
-    pub fn due(&self, timecode: i64, at: Instant, reserve: Duration) -> Option<Instant> {
+    pub fn due(
+        &self,
+        timecode: i64,
+        at: Instant,
+        reserve: Duration,
+        _counters: &Counters,
+    ) -> Option<Instant> {
         Some(self.wall.due(&self.key, timecode, at, reserve))
     }
 

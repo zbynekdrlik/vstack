@@ -1507,7 +1507,7 @@ pub fn draw_frames<F: VideoFrame>(
             shared.reset_hold(counters);
         }
         let due = match shared.wall() {
-            Some((seat, reserve)) => match seat.due(timecode, at, reserve) {
+            Some((seat, reserve)) => match seat.due(timecode, at, reserve, counters) {
                 Some(due) => Some(due),
                 None => continue,
             },
@@ -1532,3 +1532,7 @@ pub fn draw_frames<F: VideoFrame>(
 #[cfg(test)]
 #[path = "pipeline_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "wall_sim_tests.rs"]
+mod wall_sim_tests;
