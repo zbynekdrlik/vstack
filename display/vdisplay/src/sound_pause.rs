@@ -14,8 +14,9 @@ use crate::wall::stamp_ns;
 use av_ndi::ndi::ReceivedAudio;
 use std::time::{Duration, Instant};
 
-/// What a frame may be late beyond half its own length before that is a pause: normal streams of
-/// 960, 1024 and 1600 samples stayed 10 ms or more under it on a busy machine.
+/// What a frame may be late beyond half its own length before that is a pause. Local streams of
+/// 960, 1024 and 1600 samples stay within 1 ms of their length when they get the CPU; on an
+/// overloaded machine they go past the limit, a real pause.
 pub const JITTER: Duration = Duration::from_millis(10);
 
 /// How much later than its length after the one before a frame may come.
