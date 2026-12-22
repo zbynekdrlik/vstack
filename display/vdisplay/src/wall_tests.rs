@@ -632,8 +632,10 @@ fn a_timecode_that_stands_still_makes_no_other_sender() {
 fn an_output_without_a_period_moves_nothing() {
     let w = Wall::default();
     let t = Instant::now() + Duration::from_secs(1);
-    w.shown(&key("A"), 1, t, Duration::ZERO);
-    assert_eq!(w.due(&key("A"), 0, t, RESERVE), t + RESERVE);
+    for n in 0..2 {
+        w.shown(&key("A"), 1, t + PERIOD * n, Duration::ZERO);
+        assert_eq!(w.due(&key("A"), 0, t, RESERVE), t + RESERVE);
+    }
 }
 
 #[test]
@@ -706,4 +708,18 @@ fn outputs_too_fast_for_a_common_moment_say_so() {
         w.shown(&key(k), 1, t, Duration::from_nanos(4_166_667));
     }
     assert!(w.problem("A").unwrap().contains("too fast"));
+}
+
+/// Another mode: its first refresh is the phase, though it comes where the old one's would.
+#[test]
+fn a_new_period_starts_the_phase_over() {
+    let w = Wall::default();
+    let t = Instant::now() + Duration::from_secs(1);
+    w.shown(&key("A"), 1, t, PERIOD);
+    let period = Duration::from_millis(20);
+    let at = t + period + us(500);
+    w.shown(&key("A"), 1, at, period);
+    let refresh = at + period * 2;
+    let due = w.due(&key("A"), 0, refresh - RESERVE, RESERVE);
+    assert_eq!(due, refresh + us(1_500));
 }

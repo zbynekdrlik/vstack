@@ -51,7 +51,7 @@ exclude_re = [
   # vstack#119 touched it; its own branches (the source routing, the 2 s reconnect wait) are
   # tested nowhere and were not before.
   '^vcapture/src/ndi_display\.rs:[0-9]+:[0-9]+: (.* in |replace )(render_camera_info|render_local_preview|run_tile_feed|run_autofocus_poll|connect_preview_receiver|run_display_loop|TileFeed::start|AutofocusFeed::start|<impl Drop for AutofocusFeed>::drop)( |$)',
-  '^vcapture/src/display\.rs:[0-9]+:[0-9]+: replace FramebufferDisplay::(line_length|write_rect|write_block) ',
+  '^vcapture/src/display\.rs:[0-9]+:[0-9]+: replace FramebufferDisplay::(line_length|write_rect|write_block|display_frame) ',
   # vstack#51 vdisplay, device-bound plumbing (not equivalent: CI has no DRM card, ALSA device or
   # NDI source). Each function's decisions live in pure, tested code (pick_connector, pick_mode,
   # draw, draw_frame, draw_frame_rows, present::Drawer, choose_format, format_attempts, cea_timing, Mapping, Queue, buffer_frames, AudioPath, plan, silent, Shared, config::load, sources_from, card_nodes); what is left
