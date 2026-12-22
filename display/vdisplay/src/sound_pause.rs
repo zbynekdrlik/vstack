@@ -12,6 +12,7 @@
 use crate::audio::underrun_log_due;
 use crate::wall::stamp_ns;
 use av_ndi::ndi::ReceivedAudio;
+use std::cmp::Ordering;
 use std::time::{Duration, Instant};
 
 /// What a frame may be late beyond half its own length before that is a pause. Local streams of
@@ -69,10 +70,18 @@ impl Pause {
         let by_sender = sender > self.frame + may_be_late;
         let by_way = thrown_away || self.arrivals.saturating_sub(sender) > may_be_late;
         match (by_sender, by_way) {
+            (true, true) => Cause::Both,
             (true, false) => Cause::Sender,
             (false, true) => Cause::Way,
-            // neither alone makes a pause of it: the two together do
-            (true, true) | (false, false) => Cause::Both,
+            // neither alone makes a pause of it: the larger share does
+            (false, false) => {
+                let at_sender = sender.saturating_sub(self.frame);
+                match at_sender.cmp(&self.arrivals.saturating_sub(sender)) {
+                    Ordering::Greater => Cause::Sender,
+                    Ordering::Less => Cause::Way,
+                    Ordering::Equal => Cause::Both,
+                }
+            }
         }
     }
 }
