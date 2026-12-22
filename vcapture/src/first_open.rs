@@ -44,6 +44,9 @@ impl FirstOpen {
     /// How long a run waits before it opens the device.
     pub fn pause(&self) -> Duration {
         let tries = self.tries.load(Ordering::Relaxed) as usize;
-        PAUSES[tries.saturating_sub(1).min(PAUSES.len() - 1)]
+        PAUSES
+            .get(tries.saturating_sub(1))
+            .copied()
+            .unwrap_or_default()
     }
 }

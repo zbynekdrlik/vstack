@@ -138,7 +138,7 @@ impl PowerSwitch {
     /// has to be opened again; nothing happens when it stops already.
     pub fn reopen(&self) {
         let mut i = self.lock();
-        if i.settled() && i.run.is_some() {
+        if (i.state, i.settled()) == (PowerState::On, true) {
             i.again = true;
             i.stop();
             self.changed.notify_all();

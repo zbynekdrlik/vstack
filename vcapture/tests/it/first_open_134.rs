@@ -52,6 +52,16 @@ fn each_try_waits_longer_and_after_the_third_the_watchdog_has_the_word() {
     assert_eq!(open.again(&bad_run(), 2000 * MS), Some(1));
 }
 
+fn put(state: &str) -> Request {
+    Request {
+        method: "PUT".into(),
+        path: PATH.into(),
+        if_match: None,
+        body: format!(r#"{{"state":"{state}"}}"#),
+        who: "a test".into(),
+    }
+}
+
 /// Two runs, the first asks for the next one. Gives the switch's end and how many runs there were.
 fn runs(first: impl Fn(&PowerSwitch, &AtomicBool) + Send + 'static) -> (Ended, usize) {
     let switch = Arc::new(PowerSwitch::new(On));
@@ -96,6 +106,7 @@ fn a_run_that_is_switched_off_is_not_opened_again() {
     let ended = runs(|switch, _| {
         switch.set(Off).unwrap();
         switch.reopen();
+        assert_eq!(switch.set(On), Err(Busy), "it still stops");
     });
     assert_eq!(ended, (Ended::Closed, 1));
 }
@@ -126,14 +137,7 @@ fn the_api_takes_an_off_during_the_reopening() {
                 return Ok::<(), std::io::Error>(());
             }
             switch.reopen();
-            let off = Request {
-                method: "PUT".into(),
-                path: PATH.into(),
-                if_match: None,
-                body: r#"{"state":"off"}"#.into(),
-                who: "a test".into(),
-            };
-            status = api.answer(&off, String::new).unwrap().status;
+            status = api.answer(&put("off"), String::new).unwrap().status;
             Ok(())
         },
         |_| switch.close(),
@@ -141,6 +145,28 @@ fn the_api_takes_an_off_during_the_reopening() {
     assert_eq!(ended.unwrap(), Ended::Closed);
     assert_eq!(status, 202);
     assert_eq!(read_state(&file).0, Off);
+}
+
+/// A refused change must not be the one the next start reads.
+#[test]
+fn a_change_refused_while_the_side_stops_is_not_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(FILE_NAME);
+    let api = PowerApi::load(file.clone(), Arc::default());
+    let switch = api.switch().clone();
+    let mut answers = Vec::new();
+    let ended = switch.follow(
+        |_| {
+            for state in ["off", "on"] {
+                let answer = api.answer(&put(state), String::new).unwrap();
+                answers.push((answer.status, read_state(&file).0));
+            }
+            Ok::<(), std::io::Error>(())
+        },
+        |_| switch.close(),
+    );
+    assert_eq!(ended.unwrap(), Ended::Closed);
+    assert_eq!(answers, [(202, Off), (409, Off)]);
 }
 
 #[test]
