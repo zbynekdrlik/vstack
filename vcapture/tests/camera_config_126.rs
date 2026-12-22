@@ -573,6 +573,11 @@ fn one_link_runs_at_a_time_and_none_outlives_the_capture() {
     let (switch, feed) = jxs_switch::start(
         &config("a", 1).jxs,
         Box::new(move |to| {
+            // a closed link's connector goes at its next 5 ms try
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while Arc::strong_count(&of_links) > 2 && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
             starts
                 .lock()
                 .unwrap()
