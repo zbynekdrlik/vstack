@@ -1,0 +1,40 @@
+---
+paths:
+  - "av/encode/**"
+---
+
+# Card encode (vstack#131): H.264 and H.265 written on the graphics card
+
+How to use it is in the crate's documentation (`av/encode/src/lib.rs`, `src/vulkan/mod.rs`). Here is
+what the code does not show.
+
+- **The card's tests run by hand, CI has no card.** On dev1 (RTX 2070 SUPER, 580.196.07), with the
+  environment of `.claude/rules/card-share.md`:
+
+  ```bash
+  cargo nextest run -j 2 -p card-encode --features vulkan --test card
+  cargo build --release -p card-encode --features vulkan --bins   # the writer the next line starts
+  cargo run --release -p card-encode --features vulkan --example card_encode_latency -- 30 h264   # or h265
+  ```
+
+  They need ffmpeg and fail without it or a card. As in card-share nothing builds them unless they are
+  named: `cargo clippy -p card-encode --features vulkan --test card -- -D warnings`.
+- **Look for hazards with a validation layer of 1.4.357, not with dev1's 1.3.275.** The old one does not
+  follow timeline semaphores: it reports thousands of `SYNC-HAZARD-*-RACING-*` between the copy and the
+  encode queue, and a layout for the pictures of another program. The new one reports nothing on the same
+  tests, and does report a wait or a barrier that is taken out (tried 22.12.2026). It needs no
+  installation: unpack Ubuntu's `vulkan-validationlayers_1.4.357.0-1_amd64.deb` with `dpkg-deb -x`, set
+  `VK_LAYER_PATH` to its `usr/share/vulkan/explicit_layer.d`, add its `usr/lib/x86_64-linux-gnu` to
+  `LD_LIBRARY_PATH`, and set `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_VALIDATE_SYNC=1`.
+  Search the output for `MessageID`. Not `VK_LAYER_ENABLES`: the layer prints a warning about it to the
+  standard output, where the tests wait for the writer's `up`.
+- **The driver shears the colour of 4:4:4 streams of some widths** (`SettingsError::Sheared444`), the
+  library's own RGB conversion included, so it is not our copy. Measured for every even width from 256
+  to 320 in both codecs. After a driver update take the check out, encode those widths, and see whether
+  it is still needed.
+- **What is relied on in pixelforge 0.16.0 beyond its documentation:** its input image is in
+  `VIDEO_ENCODE_SRC` between two pictures, and the rows below the picture are cleared only once (so our
+  barrier starts from that layout, never from `UNDEFINED`); `input_slot` blocks until a picture is done;
+  `set_rate_control` refuses more than the first peak. Look these up again before raising the version.
+- **`Use::Record` does not reach a low rate on a hard picture:** on noise at 720p the driver wrote 6.6
+  Mbit/s for 3 asked. Only `highest_rate` holds there. `Use::Live` keeps its rate.
