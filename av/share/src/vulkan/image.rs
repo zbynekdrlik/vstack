@@ -1,9 +1,10 @@
 //! One plane's image with its memory, made here or opened from another program's descriptor.
 
-use std::os::fd::{AsFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 
 use ash::vk;
 
+use super::descriptor::close_if_ours;
 use super::layout::{Memory, Shape};
 use super::{CardDevice, CardError};
 
@@ -110,19 +111,15 @@ impl SharedImage {
     ) -> Result<(), CardError> {
         // A successful import owns the descriptor. A failed one leaves it with us, says Vulkan, but
         // NVIDIA's 580.178.04 has closed it after some failures; another thread may have the number.
-        let ours = file_of(fd.as_fd());
+        let twin = fd.try_clone().map_err(|e| CardError::Share(e.into()))?;
         let fd = fd.into_raw_fd();
         let mut import = vk::ImportMemoryFdInfoKHR::default()
             .handle_type(handle)
             .fd(fd);
         let done = self.allocate(memory, |info| info.push_next(&mut import));
         if done.is_err() && self.memory == vk::DeviceMemory::null() {
-            // SAFETY: only looked at; a closed number is an answer too.
-            let now = file_of(unsafe { BorrowedFd::borrow_raw(fd) });
-            if ours.is_some() && now == ours {
-                // SAFETY: the import failed and the descriptor is still open, so it is ours alone.
-                drop(unsafe { OwnedFd::from_raw_fd(fd) });
-            }
+            // SAFETY: the import failed, so if the descriptor is still open it is ours alone.
+            unsafe { close_if_ours(fd, &twin) };
         }
         done
     }
@@ -224,12 +221,6 @@ impl SharedImage {
         unsafe { device.bind_image_memory(self.plane.image, self.memory, 0) }
             .map_err(CardError::of("vkBindImageMemory"))
     }
-}
-
-/// Which file a descriptor is, if it is open.
-fn file_of(fd: BorrowedFd<'_>) -> Option<(u64, u64)> {
-    let file = rustix::fs::fstat(fd).ok()?;
-    Some((file.st_dev, file.st_ino))
 }
 
 impl Drop for SharedImage {

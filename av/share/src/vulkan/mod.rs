@@ -49,6 +49,7 @@
 //! card and does not run it: run it by hand before a release that changes this module
 //! (`.claude/rules/card-share.md`).
 
+mod descriptor;
 mod device;
 mod dmabuf;
 mod error;
