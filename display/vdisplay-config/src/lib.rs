@@ -562,8 +562,8 @@ pub struct Totals {
     pub audio_underruns: u64,
     pub audio_overruns: u64,
     pub audio_reopen_drops: u64,
-    /// Pauses in the sound the sender made, by its own stamps (vstack#51). One the sender and the
-    /// way made together counts in both.
+    /// Pauses in the sound that the sender's own stamps show too (vstack#51): the sender paused,
+    /// or a frame was lost on the network. One the sender and the way made together counts in both.
     #[serde(default)]
     pub audio_pauses_sender: u64,
     /// Pauses in the sound that arose after the sender's submit: on the way or in vdisplay.

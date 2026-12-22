@@ -6,21 +6,27 @@
 //! while that thread had no CPU counts as late on the way: the "way" is everything after the
 //! sender's submit, the receive thread included. A missing frame leaves the same gap in the
 //! stamps as a pause of the sender does. The SDK counts those it threw away because they were
-//! taken too late, so they are told apart; it reports none lost on the network, and such a one
-//! still reads as the sender's pause.
+//! taken too late, so their length is taken off the stamps' gap; it reports none lost on the
+//! network, so the line names that possibility beside the sender's pause.
 
 use crate::audio::underrun_log_due;
 use crate::wall::stamp_ns;
 use av_ndi::ndi::ReceivedAudio;
 use std::time::{Duration, Instant};
 
-/// What a frame may be late beyond its own length before that is a pause.
+/// What a frame may be late beyond half its own length before that is a pause: normal streams of
+/// 960, 1024 and 1600 samples stayed 10 ms or more under it on a busy machine.
 pub const JITTER: Duration = Duration::from_millis(10);
+
+/// How much later than its length after the one before a frame may come.
+fn may_be_late(frame: Duration) -> Duration {
+    frame / 2 + JITTER
+}
 
 /// Where a pause came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cause {
-    /// The sender submitted the frame late.
+    /// The sender submitted the frame late, or a frame before it was lost on the network.
     Sender,
     /// The sender submitted it in time, or frames before it were thrown away here.
     Way,
@@ -39,8 +45,8 @@ pub struct Pause {
     pub sender: Option<Duration>,
     /// The longer of the two frames: what lies between two arrivals without a pause.
     pub frame: Duration,
-    /// The source's sound frames the SDK threw away since the last look, because vdisplay took
-    /// them too late.
+    /// The source's sound frames the SDK threw away between the two, because vdisplay took them
+    /// too late.
     pub dropped: u32,
 }
 
@@ -48,16 +54,19 @@ impl Pause {
     /// Each side is judged by what a frame may be late: the sender by its stamps, the way by
     /// what the arrivals lie further apart than those.
     pub fn cause(&self) -> Cause {
-        if self.dropped > 0 {
-            // the stamps' gap is (also) the missing frames': it says nothing about the sender
-            return Cause::Way;
-        }
+        let thrown_away = self.dropped > 0;
         let Some(sender) = self.sender else {
-            return Cause::Unknown;
+            return if thrown_away {
+                Cause::Way
+            } else {
+                Cause::Unknown
+            };
         };
-        let may_be_late = self.frame + JITTER;
+        // each thrown-away frame is one frame's length of the stamps' gap
+        let sender = sender.saturating_sub(self.frame.saturating_mul(self.dropped));
+        let may_be_late = may_be_late(self.frame);
         let by_sender = sender > self.frame + may_be_late;
-        let by_way = self.arrivals.saturating_sub(sender) > may_be_late;
+        let by_way = thrown_away || self.arrivals.saturating_sub(sender) > may_be_late;
         match (by_sender, by_way) {
             (true, false) => Cause::Sender,
             (false, true) => Cause::Way,
@@ -71,30 +80,25 @@ impl Pause {
 #[derive(Debug, Default)]
 pub struct Arrivals {
     last: Option<(Instant, Option<i64>, Duration)>,
-    /// The SDK's count of thrown-away sound frames at the last look.
+    /// The SDK's count of thrown-away sound frames at the last frame.
     dropped: i64,
 }
 
 impl Arrivals {
-    /// The frame `a` arrived `at`: the pause before it, if there was one. NDI sound comes in
-    /// bursts of a frame or two, so a pause is more than two frames' length and [`JITTER`].
-    /// `dropped` reads how many sound frames the SDK has thrown away so far: asked at the first
-    /// frame and at a pause only.
+    /// The frame `a` arrived `at`: the pause before it, if there was one. `dropped` is how many
+    /// sound frames the SDK has thrown away so far (0.3 µs to read, so with every frame: the
+    /// difference is this gap's own).
     pub fn note(&mut self, a: &ReceivedAudio, at: Instant, dropped: i64) -> Option<Pause> {
         let us = u64::from(a.samples_per_channel) * 1_000_000 / u64::from(a.sample_rate.max(1));
         let length = Duration::from_micros(us);
         let stamp = stamp_ns(a.timestamp_100ns);
-        let Some((last_at, last_stamp, last_length)) = self.last.replace((at, stamp, length))
-        else {
-            self.dropped = dropped;
-            return None;
-        };
+        let dropped_before = std::mem::replace(&mut self.dropped, dropped);
+        let (last_at, last_stamp, last_length) = self.last.replace((at, stamp, length))?;
         let arrivals = at.saturating_duration_since(last_at);
         let frame = length.max(last_length);
-        if arrivals <= frame * 2 + JITTER {
+        if arrivals <= frame + may_be_late(frame) {
             return None;
         }
-        let dropped_before = std::mem::replace(&mut self.dropped, dropped);
         Some(Pause {
             arrivals,
             sender: last_stamp
@@ -140,15 +144,24 @@ pub fn pause_line(count: u64, p: &Pause) -> String {
     let sender = p
         .sender
         .map_or("unknown".to_string(), |s| format!("{} ms", s.as_millis()));
-    let thrown_away = format!(
+    let mut thrown_away = format!(
         "{} sound frame(s) were thrown away because vdisplay took them too late",
         p.dropped
     );
+    if p.cause() == Cause::Both {
+        thrown_away += ", and the sender's stamps pause for longer than those: the sender paused too, or a frame was lost on the way";
+    }
     let follows = match p.cause() {
         _ if p.dropped > 0 => thrown_away.as_str(),
-        Cause::Sender => "the sender paused",
-        Cause::Way => "the sender did not pause, the sound came late on the way or in vdisplay",
-        Cause::Both => "a part is the sender's, the rest came on the way or in vdisplay",
+        Cause::Sender => {
+            "the sender's stamps pause too: the sender paused, or a frame was lost on the way"
+        }
+        Cause::Way => {
+            "the sender's stamps do not pause: the sound came late after the sender handed it to NDI (its machine, the way, or vdisplay)"
+        }
+        Cause::Both => {
+            "the sender's stamps pause for a part of it: the sender paused or a frame was lost on the way, and the rest came late after the sender handed it to NDI (its machine, the way, or vdisplay)"
+        }
         Cause::Unknown => {
             "whether the sender paused is unknown, a stamp is missing or they go backwards"
         }
