@@ -580,3 +580,19 @@ fn drawing_into_a_held_mapping_takes_no_faults() {
         "held map: {held_faults} faults in 10 frames"
     );
 }
+
+#[test]
+fn a_mode_s_refresh_period_is_its_own_timing() {
+    // CEA 1080p60 and 1080p59.94
+    assert_eq!(refresh_period(148_500, 2200, 1125).as_nanos(), 16_666_666);
+    assert_eq!(refresh_period(148_352, 2200, 1125).as_nanos(), 16_683_293);
+    assert_eq!(refresh_period(0, 2200, 1125), Duration::ZERO);
+}
+
+#[test]
+fn a_flip_s_stamp_is_that_long_ago() {
+    let now = Instant::now();
+    let ms = Duration::from_millis;
+    assert_eq!(instant_of(ms(995), ms(1_000), now), now - ms(5));
+    assert_eq!(instant_of(ms(1_001), ms(1_000), now), now);
+}

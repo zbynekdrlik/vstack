@@ -316,6 +316,7 @@ fn rates_are_per_second_over_the_window() {
         audio_overruns: 0,
         audio_reopen_drops: 0,
         av_corrections: 0,
+        wall_apart: 0,
         minor_faults: 1_000,
         cpu_us: 3_000_000,
     };
@@ -329,6 +330,7 @@ fn rates_are_per_second_over_the_window() {
         audio_overruns: 0,
         audio_reopen_drops: 0,
         av_corrections: 0,
+        wall_apart: 0,
         minor_faults: 5_000,
         // 0.7 s of CPU over the 2 s: 35 % of one core
         cpu_us: 3_700_000,
@@ -378,7 +380,8 @@ fn the_default_configs_etag_is_pinned() {
     // v0.1.41 config version 2, screens keyed by connector (vstack#67): from "fb29d5ad2e0e6e78".
     // v0.1.43 added cpus (vstack#51, the box's CPU set): from "08b9d1c2c8cf6bc8".
     // v0.1.46 stopped writing the retired audio.dante_channel (vstack#76): from "e3cc0d846433dfd8".
-    assert_eq!(Config::default().etag(), "\"f3dea17bc031fa21\"");
+    // v1.9.28 added video.wall_reserve_ms (vstack#130): from "f3dea17bc031fa21".
+    assert_eq!(Config::default().etag(), "\"3b353131a642faa4\"");
 }
 
 #[test]
@@ -574,4 +577,42 @@ fn a_dante_source_or_channel_is_refused_and_named() {
         let err = Config::from_json(&text).unwrap_err();
         assert!(err.contains(names), "{audio}: {err}");
     }
+}
+
+fn wall(of: &[(&str, Option<u32>)]) -> Config {
+    let mut cfg = Config::default();
+    cfg.screens.clear();
+    for (key, ms) in of {
+        let mut s = ScreenConfig::default();
+        s.video.wall_reserve_ms = *ms;
+        s.audio.source = AudioSource::Off;
+        cfg.screens.insert(key.to_string(), s);
+    }
+    cfg
+}
+
+#[test]
+fn a_wall_has_one_reserve_and_no_sound() {
+    let ok = [
+        ("HDMI-A-1", Some(30)),
+        ("HDMI-A-2", Some(30)),
+        ("DP-1", None),
+    ];
+    assert_eq!(wall(&ok).validate(), Ok(()));
+    for ms in [5, 200] {
+        assert_eq!(wall(&[("DP-1", Some(ms))]).validate(), Ok(()));
+    }
+    for ms in [4, 201] {
+        let e = wall(&[("DP-1", Some(ms))]).validate().unwrap_err();
+        assert!(e.contains("screens.DP-1.video.wall_reserve_ms"), "{e}");
+    }
+    let mut two = wall(&[("DP-1", Some(30)), ("DP-2", Some(40))]);
+    let e = two.validate().unwrap_err();
+    assert!(e.contains("DP-2") && e.contains("30 ms on DP-1"), "{e}");
+    // a dark port is no part of it
+    two.screens.get_mut("DP-2").unwrap().enabled = false;
+    assert_eq!(two.validate(), Ok(()));
+    two.screens.get_mut("DP-1").unwrap().audio.source = AudioSource::Ndi;
+    let e = two.validate().unwrap_err();
+    assert!(e.contains("audio.source"), "{e}");
 }

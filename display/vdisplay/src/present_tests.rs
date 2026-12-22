@@ -682,3 +682,19 @@ fn the_drawer_says_each_problem_once() {
         "{text}"
     );
 }
+
+/// A wall's frames each have their own time: two that arrive at once both wait, a fourth
+/// replaces the oldest; a screen that left the wall keeps only the newest again.
+#[test]
+fn a_wall_s_frames_wait_in_order_up_to_the_room() {
+    let (mb, c, t) = (Mailbox::default(), Counters::default(), Instant::now());
+    for n in 1..=4u32 {
+        mb.put_within(WALL_ROOM, n, t, &c);
+    }
+    assert_eq!(c.video_dropped.load(Ordering::Relaxed), 1);
+    assert_eq!(mb.take(Duration::ZERO), Some((2, t)));
+    mb.put(5, t, &c);
+    assert_eq!(c.video_dropped.load(Ordering::Relaxed), 3);
+    assert_eq!(mb.take(Duration::ZERO), Some((5, t)));
+    assert_eq!(mb.take(Duration::ZERO), None);
+}

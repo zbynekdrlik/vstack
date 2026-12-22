@@ -11,8 +11,9 @@ use crate::config::{
 use crate::counters::Counters;
 use crate::kms::{KmsOutput, Picture};
 use crate::limiter::Processor;
-use crate::present::{pool_max, Canvas, Drawer, Drawn, Mailbox, Pool, Screen};
+use crate::present::{pool_max, Canvas, Drawer, Drawn, Mailbox, Pool, Screen, WALL_ROOM};
 use crate::rate_match::RateMatch;
+use crate::wall::Seat;
 use av_ndi::ndi::{
     Held, HeldVideo, NdiReceiver, ReceivedAudio, ReceivedFrame, RecvBandwidth, RecvColor,
     RecvOptions,
@@ -355,6 +356,10 @@ pub const HOLD_STEP_US: i64 = 4_000;
 /// on arrival these are drawn output buffers ([`Drawn`]); a copied frame works too (tests).
 pub trait DelayItem {
     fn bytes(&self) -> usize;
+    /// How long after its arrival it is due, besides the wait for the sound (a wall's).
+    fn wait(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 impl DelayItem for ReceivedFrame {
@@ -368,9 +373,16 @@ impl DelayItem for ReceivedFrame {
 pub trait VideoFrame {
     fn fourcc(&self) -> u32;
     fn picture(&self) -> Picture<'_>;
+    /// The sender's timecode (100 ns units).
+    fn timecode(&self) -> i64 {
+        0
+    }
 }
 
 impl VideoFrame for HeldVideo {
+    fn timecode(&self) -> i64 {
+        self.timecode_100ns()
+    }
     fn fourcc(&self) -> u32 {
         HeldVideo::fourcc(self)
     }
@@ -422,6 +434,8 @@ pub struct Shared<F = Drawn> {
     /// failed (vstack#67), so a receiver shared with other screens leaves it out of its format
     /// choice. One atomic, so a reader never sees the two half set (vstack#67 review).
     out_kind: AtomicU8,
+    /// The screen's place in the box's wall (vstack#130); `None` = there is none to be in.
+    seat: Option<Seat>,
 }
 
 /// `out_kind`'s value for an output that never opened and failed: [`OutputKind::Rgb`] to
@@ -453,6 +467,7 @@ impl<F> Default for Shared<F> {
             hold_us: AtomicI64::new(0),
             hold_target_us: AtomicI64::new(0),
             out_kind: AtomicU8::new(OutputKind::Unknown as u8),
+            seat: None,
         }
     }
 }
@@ -472,6 +487,20 @@ pub fn slew(now: i64, target: i64) -> i64 {
 }
 
 impl<F: DelayItem> Shared<F> {
+    /// With a place in the box's wall.
+    pub fn seated(seat: Seat) -> Self {
+        Self {
+            seat: Some(seat),
+            ..Self::default()
+        }
+    }
+
+    /// The wall the screen is in now, and its reserve.
+    pub fn wall(&self) -> Option<(&Seat, Duration)> {
+        let seat = self.seat.as_ref()?;
+        Some((seat, seat.reserve()?))
+    }
+
     /// How long a frame waits for the sound now.
     pub fn hold(&self) -> Duration {
         Duration::from_micros(self.hold_us.load(Ordering::Relaxed).max(0) as u64)
@@ -483,7 +512,9 @@ impl<F: DelayItem> Shared<F> {
         let mut bytes: usize = held.iter().map(|(f, _)| f.bytes()).sum();
         let mut gone = 0;
         while held.len() > 1
-            && (held.len() > MAX_HELD_FRAMES || bytes > MAX_HELD_BYTES || held[1].1 + hold <= now)
+            && (held.len() > MAX_HELD_FRAMES
+                || bytes > MAX_HELD_BYTES
+                || held[1].1 + hold + held[1].0.wait() <= now)
         {
             if let Some((f, _)) = held.pop_front() {
                 bytes -= f.bytes();
@@ -513,7 +544,7 @@ impl<F: DelayItem> Shared<F> {
             let now = Instant::now();
             let hold = self.hold();
             Counters::add(&counters.video_dropped, Self::prune(&mut held, hold, now));
-            let wake = match held.front().map(|(_, at)| *at) {
+            let wake = match held.front().map(|(f, at)| *at + f.wait()) {
                 Some(at) if at + hold <= now => {
                     // the oldest left after the prune is the newest due one (just read)
                     let (frame, at) = held.pop_front()?;
@@ -523,7 +554,8 @@ impl<F: DelayItem> Shared<F> {
                     );
                     self.hold_us.store(next, Ordering::Relaxed);
                     counters.picture_hold_us.store(next, Ordering::Relaxed);
-                    return Some((frame, at, at + hold));
+                    let due = at + hold + frame.wait();
+                    return Some((frame, at, due));
                 }
                 Some(at) => (at + hold).min(deadline),
                 None => deadline,
@@ -750,6 +782,9 @@ impl<T> Frame<T> {
 }
 
 impl<T: VideoFrame> VideoFrame for Frame<T> {
+    fn timecode(&self) -> i64 {
+        self.get().timecode()
+    }
     fn fourcc(&self) -> u32 {
         self.get().fourcc()
     }
@@ -998,7 +1033,9 @@ pub fn deliver_video<'a, T: VideoFrame + 'a>(
             // draw): noted under the owner lock, so a reset never leaves a stale one
             let p = one.picture();
             s.counters.set_ndi_frame(Some((p.width, p.height)));
-            s.arrivals.put(one, at, &s.counters);
+            let wall = s.config.borrow().video.wall_reserve_ms.is_some();
+            let room = if wall { WALL_ROOM } else { 1 };
+            s.arrivals.put_within(room, one, at, &s.counters);
         });
     });
 }
@@ -1380,6 +1417,10 @@ pub fn flip_frames(
             Ok(()) => {
                 counters.note_draw(drawn.draw);
                 shared.presented(at, due, Instant::now(), counters);
+                if let (Some((seat, _)), Some((t, period))) = (shared.wall(), out.refresh()) {
+                    let apart = seat.wall.shown(&seat.key, drawn.timecode, t, period);
+                    Counters::add(&counters.wall_apart, apart.into());
+                }
                 // the one it replaced is no longer scanned out: back to the pool
                 on_screen = Some(drawn);
             }
@@ -1409,7 +1450,18 @@ pub fn draw_frames<F: VideoFrame>(
         let Some((frame, at)) = arrivals.take(Duration::from_millis(200)) else {
             continue;
         };
-        if let Some(drawn) = drawer.draw(out, pool, frame, shared.hold(), counters) {
+        let timecode = frame.timecode();
+        let due = shared
+            .wall()
+            .map(|(seat, reserve)| seat.wall.due(timecode, at, reserve));
+        // what is left of its wait now: a frame that is late already is drawn at once
+        let left = due.map_or_else(
+            || shared.hold(),
+            |due| due.saturating_duration_since(Instant::now()),
+        );
+        if let Some(mut drawn) = drawer.draw(out, pool, frame, left, counters) {
+            drawn.timecode = timecode;
+            drawn.wait = due.map_or(Duration::ZERO, |due| due.saturating_duration_since(at));
             shared.offer(drawn, at, counters);
         }
     }

@@ -178,7 +178,16 @@ pub struct VideoSettings {
     /// Which of the source's streams to take (vstack#51).
     #[serde(default)]
     pub bandwidth: VideoBandwidth,
+    /// The screen is part of a wall (vstack#130): the wall's screens change their pictures in
+    /// the same refresh, matched by the sender's timecodes, this long (ms) after the earliest
+    /// one could be shown. It is the reserve against uneven arrival. `None` = it plays alone.
+    #[serde(default)]
+    pub wall_reserve_ms: Option<u32>,
 }
+
+/// The reserve a wall may have (ms): under it a picture is not drawn in time, over it the
+/// delay line has no room.
+pub const WALL_RESERVE_MS: std::ops::RangeInclusive<u32> = 5..=200;
 
 /// Which of an NDI source's streams the picture comes from (vstack#51).
 #[derive(
@@ -508,6 +517,36 @@ impl Config {
             seen.push(folded);
             screen.validate(&format!("screens.{key}."))?;
         }
+        self.validate_wall()
+    }
+
+    /// The screens of a wall wait equally long, and none waits for its sound besides.
+    fn validate_wall(&self) -> Result<(), String> {
+        let mut wall: Option<(&String, u32)> = None;
+        for (key, screen) in self.enabled() {
+            let Some(ms) = screen.video.wall_reserve_ms else {
+                continue;
+            };
+            let field = format!("screens.{key}.video.wall_reserve_ms");
+            if !WALL_RESERVE_MS.contains(&ms) {
+                let (min, max) = (WALL_RESERVE_MS.start(), WALL_RESERVE_MS.end());
+                return Err(format!("{field}: {ms} ms, allowed {min} to {max}"));
+            }
+            if screen.audio.source != AudioSource::Off {
+                return Err(format!(
+                    "{field}: a wall's screen plays no sound (set screens.{key}.audio.source to off)"
+                ));
+            }
+            match wall {
+                Some((first, other)) if other != ms => {
+                    return Err(format!(
+                        "{field}: {ms} ms, but {other} ms on {first}: a wall has one reserve"
+                    ));
+                }
+                Some(_) => {}
+                None => wall = Some((key, ms)),
+            }
+        }
         Ok(())
     }
 }
@@ -524,6 +563,9 @@ pub struct Totals {
     pub audio_overruns: u64,
     pub audio_reopen_drops: u64,
     pub av_corrections: u64,
+    /// Pictures of a wall this screen showed in another refresh than the wall's first screen.
+    #[serde(default)]
+    pub wall_apart: u64,
     /// The process's minor page faults since it started (getrusage `ru_minflt`, vstack#51): the
     /// kernel work behind mapping memory, which a cambox's USB capture shares the CPUs with.
     #[serde(default)]
