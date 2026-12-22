@@ -4,7 +4,7 @@
 //! output: when a dormant output retries its start, when a live one whose present loop died is
 //! released, and how the present loop backs off rebuilding a presentation whose monitor went away.
 //!
-//! Every function mirrors its C twin line for line; `tests/drm_output_retry_1424.rs` compiles the C
+//! Every function mirrors its C twin line for line; `tests/it/drm_output_retry_1424.rs` compiles the C
 //! header and requires both to print the same answers over scripted supervisor scenarios.
 
 /// The dormant retry: 2 s for the first [`FAST_TRIES`] failures, 5 s up to [`SLOW_TRIES`], then 30 s.

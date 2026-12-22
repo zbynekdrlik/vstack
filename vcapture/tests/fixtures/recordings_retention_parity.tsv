@@ -1,6 +1,6 @@
 # issue 1317 part 5 -- the ONE shared parity table for the recordings-retention decision.
 #
-# Read by BOTH tests/recordings_retention.rs (against the canonical pure Rust plan()) and
+# Read by BOTH tests/it/recordings_retention.rs (against the canonical pure Rust plan()) and
 # tests/python/test_strih_lx_recordings_retention_1317.py (against the bash --local-sweep
 # decision in scripts/strih-recordings-retention.sh, run over a real fixture dir). Both assert
 # the SAME expected keep/delete sets below, so the Linux executor is pinned to the Rust authority

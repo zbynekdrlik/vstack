@@ -9,7 +9,7 @@
 //! them: the Windows bundle) = OFF, never an error.
 //!
 //! This is the authority. The C port is `vendor/obs-studio/frontend/widgets/GenlockJxsState.hpp`,
-//! parity-gated by `tests/genlock_jxs_state_parity_1387.rs`. Std-only, crate root, no feature.
+//! parity-gated by `tests/it/genlock_jxs_state_parity_1387.rs`. Std-only, crate root, no feature.
 
 /// A row's last frame older than this (ms) = the link is DOWN (the source's own "not connected"
 /// bound, `CB_JXS_CONNECTED_TIMEOUT_NS` in `jxs-source-decide.h`).

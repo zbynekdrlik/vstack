@@ -36,7 +36,7 @@
 //! never reach this module.
 //!
 //! The C port is the contiguous `genlock_n2_*` block in `vendor/obs-studio/libobs/obs-source.c`;
-//! `tests/genlock_n2_grid_parity_1367.rs` lifts it verbatim and requires byte-identical
+//! `tests/it/genlock_n2_grid_parity_1367.rs` lifts it verbatim and requires byte-identical
 //! results from the functions here. The probe `ReleaseCadence` (src/probe/genlock.rs) delegates its
 //! N>=2 ticks here. Pure: only [`crate::genlock_grid`], so it is standalone-rustc Tier-0 testable.
 //!

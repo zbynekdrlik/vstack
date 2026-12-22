@@ -36,7 +36,7 @@
 //!   2 ms clamp otherwise.
 //!
 //! The C twin is `vendor/obs-studio/libobs/obs-genlock-wall-step.h` (stdint only);
-//! `tests/genlock_wall_step_parity_1372.rs` compiles it and requires byte-identical results.
+//! `tests/it/genlock_wall_step_parity_1372.rs` compiles it and requires byte-identical results.
 //! The two-clock bench that replays the logged step is the test-only child
 //! `crate::genlock_wall_step_bench`.
 //!

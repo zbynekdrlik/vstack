@@ -1,7 +1,7 @@
 //! Issue 1381 (design 5882391108, piece 2) — the per-source audio SKEW HOLD of a genlock timecode
 //! source across a wall step: the pure decision the C `genlock_audio_step_*` helpers in the
 //! contiguous audio-pairing block of `obs-source.c` mirror (parity:
-//! `tests/genlock_audio_step_hold_parity_1381.rs`). A `#[path]` child of `genlock_audio_pairing`,
+//! `tests/it/genlock_audio_step_hold_parity_1381.rs`). A `#[path]` child of `genlock_audio_pairing`,
 //! which re-exports every item.
 
 /// Issue 1381 (design 5882391108) — the longest a source holds its pre-step offset across a wall

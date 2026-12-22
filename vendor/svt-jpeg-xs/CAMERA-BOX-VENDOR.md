@@ -15,7 +15,7 @@
   process runs as root. camera-box runs as root, so upstream's block put the encoder workers ABOVE
   the capture thread (SCHED_FIFO 90) on the encoder cores; a worker now keeps its creator's
   scheduling (SCHED_OTHER, or the opt-in `CAMERA_BOX_JXS_FIFO_PRIO`). Pinned by
-  `tests/jxs_wiring_1387.rs` `the_vendored_codec_never_raises_its_workers_to_a_realtime_policy`.
+  `tests/it/jxs_wiring_1387.rs` `the_vendored_codec_never_raises_its_workers_to_a_realtime_policy`.
   Re-apply it after every update (step 1 below copies upstream verbatim).
 - **Thread names** (vstack#30, 21.11.2026): `SvtThreads.c` / `SvtThreads.h`. On Linux,
   `SVT_CREATE_THREAD` passes its stage function's name to `svt_jxs_create_named_thread`, and every
@@ -47,7 +47,8 @@
 1. Copy the same five paths from the new upstream commit over these, verbatim, then re-apply the
    local patch above (the pinned test fails until it is back).
 2. Update the commit here and in `vendor/README.md`.
-3. Run `cargo test -p svt-jpegxs-sys` and `cargo test --features jxs --test jxs_loopback_1387`.
+3. Run `cargo nextest run -p svt-jpegxs-sys` and
+   `cargo nextest run -p vcapture --features jxs --test it jxs_loopback_1387::`.
    An API change shows up in `jxs/sys/csrc/jxs_shim.c`, which includes the real headers; the
    Rust side declares no SVT struct.
 4. Re-measure on a cambox (`.claude/rules/jxs-link.md`, live acceptance) before the fleet runs it.

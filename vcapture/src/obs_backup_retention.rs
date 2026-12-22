@@ -24,7 +24,7 @@
 //! `SECONDS_PER_DAY`) so the retention vocabulary stays shared; the allowlist + per-kind grouping
 //! are backup-specific. PARITY: `scripts/obs-backup-retention.ps1` (strih/stream) and the imag leg
 //! of `scripts/obs-backup-retention.sh` are faithful ports of THIS decision — this module +
-//! `tests/obs_backup_retention.rs` are the canonical spec; keep the mirrors in sync.
+//! `tests/it/obs_backup_retention.rs` are the canonical spec; keep the mirrors in sync.
 
 use crate::recordings_retention::{KeepReason, RetentionPolicy, SECONDS_PER_DAY};
 

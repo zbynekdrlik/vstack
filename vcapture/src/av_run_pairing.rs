@@ -23,7 +23,7 @@ use crate::av_window::window_ticks;
 
 /// The runs that carry their OWN QPSK marker next to their dual-QR tick, so one recording pairs
 /// picture against sound: only the measurement clip. Mirrors
-/// `probe::recording_latency::MEASUREMENT_CLIP_RUN_ID` (pinned by `tests/av_run_pairing_clip_1404.rs`)
+/// `probe::recording_latency::MEASUREMENT_CLIP_RUN_ID` (pinned by `tests/it/av_run_pairing_clip_1404.rs`)
 /// and `youtube_leg_ticks.CLIP_RUNS` (pinned by `tests/python/test_reserved_origin_runs_1404.py`).
 pub const SELF_MARKED_RUN_IDS: [u32; 1] = [911_016];
 

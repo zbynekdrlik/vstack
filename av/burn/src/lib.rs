@@ -13,7 +13,7 @@ pub mod burn_tick_cache;
 
 // issue 1370 — the node-burn SLOT table (the camera capture burn and the four `burn-geom.hpp`
 // corners) on a W×H frame. camera-box pins the corners to the C++ in
-// `tests/burn_regions_cpp_parity_1370.rs`.
+// `tests/it/burn_regions_cpp_parity_1370.rs`.
 pub mod burn_regions;
 
 // issue 1367 — find a node burn's white quiet-zone box inside its slot crop.

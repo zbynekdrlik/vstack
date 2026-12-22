@@ -2,14 +2,14 @@
 //! counters the recent-event feed reads ([`InputEventCounts`], [`input_phase_events`]), the
 //! per-input baseline ([`PhaseEventSample`], [`input_new_phase_events`]) and the fast first idle
 //! classification ([`InputIdleClass`], [`input_idle_class`] and the `GENLOCK_IDLE_*` constants).
-//! Mirrored in `GenlockLockState.hpp`, parity-gated by `tests/genlock_lock_state_parity.rs`,
-//! `tests/genlock_phase_baseline_1302.rs` and `tests/genlock_idle_class_1302.rs`. Split out of
+//! Mirrored in `GenlockLockState.hpp`, parity-gated by `tests/it/genlock_lock_state_parity.rs`,
+//! `tests/it/genlock_phase_baseline_1302.rs` and `tests/it/genlock_idle_class_1302.rs`. Split out of
 //! `genlock_lock_state.rs` (issue 1302); every item is re-exported at `crate::genlock_lock_state`.
 
 /// #1299 Part 3 — one genlock input's cumulative event counters as the recent-event driver reads
 /// them (issue 1302: through [`PhaseEventSample::of`], one input at a time). Plain scalars so the C
 /// mirror (`GenlockLockState.hpp`, `genlock_input_phase_events`) ports byte-for-byte; the committed
-/// parity gate `tests/genlock_lock_state_parity.rs` keeps the two numerically identical.
+/// parity gate `tests/it/genlock_lock_state_parity.rs` keeps the two numerically identical.
 #[derive(Debug, Clone, Copy)]
 pub struct InputEventCounts {
     /// The DistroAV receiver has a live NDI connection (sender running). A disconnected input
@@ -84,7 +84,7 @@ impl PhaseEventSample {
 /// - it does not contribute now: 0.
 ///
 /// Mirrored byte-for-byte by `genlock_input_new_phase_events` in `GenlockLockState.hpp`,
-/// parity-gated by `tests/genlock_phase_baseline_1302.rs`.
+/// parity-gated by `tests/it/genlock_phase_baseline_1302.rs`.
 pub fn input_new_phase_events(prev: Option<PhaseEventSample>, cur: PhaseEventSample) -> u64 {
     match prev {
         Some(p) if p.contributing && cur.contributing && cur.total >= p.total => {
@@ -148,7 +148,7 @@ impl InputIdleClass {
 /// re-baselines on a not-contributing to contributing step).
 ///
 /// Mirrored byte-for-byte by `genlock_input_idle_class` in `GenlockLockState.hpp`, parity-gated by
-/// `tests/genlock_idle_class_1302.rs`.
+/// `tests/it/genlock_idle_class_1302.rs`.
 pub fn input_idle_class(span_ms: i64, delta_frames: u64, prev: InputIdleClass) -> InputIdleClass {
     if span_ms >= GENLOCK_IDLE_FULL_SPAN_MS {
         return if delta_frames < GENLOCK_IDLE_INPUT_MIN_FRAMES {
