@@ -157,3 +157,26 @@ fn a_modifier_needs_one_plane_and_both_ways_to_read_it() {
         [true, false, false, false, true, false]
     );
 }
+
+/// NVIDIA's driver takes a stride of one byte and an offset behind the end without a word.
+#[test]
+fn a_dma_buf_holds_the_whole_picture() {
+    let (bgra, rgba) = (vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM);
+    let ok = |format, width, height, offset, stride, len| {
+        let extent = vk::Extent2D { width, height };
+        check_lies(format, extent, offset, stride, len).is_ok()
+    };
+    for format in [bgra, rgba] {
+        assert!(ok(format, 100, 10, 0, 400, 4000));
+        assert!(ok(format, 100, 10, 64, 512, 64 + 5120));
+        assert!(!ok(format, 100, 10, 0, 400, 3999), "a byte short");
+        assert!(!ok(format, 100, 10, 1, 400, 4000), "moved behind the end");
+        assert!(!ok(format, 100, 10, 0, 399, 4000), "rows overlap");
+    }
+    assert!(!ok(bgra, 100, 10, u64::MAX, 400, 4000), "no overflow");
+    assert!(!ok(bgra, u32::MAX, 1, 0, u32::MAX, u64::MAX), "no overflow");
+    assert!(
+        !ok(vk::Format::R8_UNORM, 100, 10, 0, 400, 4000),
+        "another format"
+    );
+}

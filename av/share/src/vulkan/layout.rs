@@ -161,6 +161,17 @@ pub(crate) fn check_modifier(
     Ok(())
 }
 
+/// Whether a buffer of `len` bytes holds a picture that lies in it like this.
+pub(crate) fn check_lies(
+    _format: vk::Format,
+    _extent: vk::Extent2D,
+    _offset: u64,
+    _stride: u32,
+    _len: u64,
+) -> Result<(), CardError> {
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "layout_tests.rs"]
 mod tests;

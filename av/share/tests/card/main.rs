@@ -380,6 +380,35 @@ fn another_cards_memory_and_a_second_opening_are_refused() {
     }
 }
 
+/// Memory too small for its image. The driver refuses it and has closed the descriptor by then,
+/// which Vulkan does not allow it: closing it again could hit a file another thread just opened.
+#[test]
+fn a_refused_descriptor_is_not_closed_twice() {
+    let base = Base::new();
+    let gpu = Gpu::drawing();
+    let card = gpu.card(Entry::Ash);
+    let small = spec(PixelFormat::Yuv420, 1280, 720, 3);
+    let _w = CardWriter::bind(&card, &base.name(NAME), &small, None).expect("bind");
+    let mut share = ShareReader::connect(&base.name(NAME)).expect("connect");
+    let blob = share.blob().to_vec();
+    let mut descriptors = share.take_descriptors();
+    descriptors.swap(1, 2); // the first slot's Y and CbCr
+    let name = base.name("other/planes");
+    let handout = Handout { descriptors, blob };
+    let _other = ShareWriter::bind(&name, &small, handout, None).expect("bind");
+    let before = self::descriptors();
+    for _ in 0..20 {
+        let mut share = ShareReader::connect(&name).expect("connect");
+        match CardPictures::open(&card, &mut share) {
+            Err(CardError::Vulkan { call, .. }) => assert_eq!(call, "vkAllocateMemory"),
+            other => panic!("{other:?}"),
+        }
+    }
+    // each opening has 7: were they left behind, it would be 140
+    let after = self::descriptors();
+    assert!(after < before + 10, "{after} {before}");
+}
+
 #[test]
 fn a_device_that_cannot_share_is_refused_and_not_used() {
     let (all, none) = (vk::QueueFlags::GRAPHICS, vk::QueueFlags::empty());

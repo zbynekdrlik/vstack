@@ -1,5 +1,6 @@
 //! The part of a program that is not ours: draws one picture into an image with a DRM format
 //! modifier and gives its memory away as a DMA-BUF, as Chromium does through GBM.
+#![allow(dead_code)] // the program and the tests use a part each
 
 use std::os::fd::{FromRawFd, OwnedFd};
 
