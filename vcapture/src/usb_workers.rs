@@ -24,12 +24,75 @@ pub const WORKER_FIFO_PRIORITY: i32 = 1;
 
 /// The worker's pid when `stat` (`/proc/<pid>/stat`) is an unbound nice -20 kernel worker that
 /// still has the ordinary policy.
-pub fn ordinary_copy_worker(_stat: &str) -> Option<i32> {
-    None
+pub fn ordinary_copy_worker(stat: &str) -> Option<i32> {
+    let (pid, rest) = stat.split_once(" (")?;
+    // the name may hold spaces and brackets itself
+    let (name, after) = rest.rsplit_once(") ")?;
+    let mut fields = after.split(' ');
+    // proc(5) counts from 1 and `after` starts at field 3: nice is 19, the policy 41
+    let nice = fields.nth(16)?;
+    let policy = fields.nth(21)?;
+    (name.starts_with("kworker/u") && nice == "-20" && policy == "0")
+        .then(|| pid.parse().ok())
+        .flatten()
 }
 
 /// Give every ordinary copy worker under `proc` to `set`; how many took it. A worker that ended
 /// meanwhile is no error, any other refusal is.
-pub fn raise_workers(_proc: &Path, _set: impl FnMut(i32) -> io::Result<()>) -> io::Result<usize> {
-    Ok(0)
+pub fn raise_workers(proc: &Path, mut set: impl FnMut(i32) -> io::Result<()>) -> io::Result<usize> {
+    let mut raised = 0;
+    for task in std::fs::read_dir(proc)? {
+        // not a task, or one that ended
+        let Ok(stat) = std::fs::read_to_string(task?.path().join("stat")) else {
+            continue;
+        };
+        let Some(pid) = ordinary_copy_worker(&stat) else {
+            continue;
+        };
+        match set(pid) {
+            Ok(()) => raised += 1,
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(raised)
+}
+
+fn set_fifo(pid: i32) -> io::Result<()> {
+    let param = libc::sched_param {
+        sched_priority: WORKER_FIFO_PRIORITY,
+    };
+    // SAFETY: a plain syscall on a pid, `param` lives through it
+    match unsafe { libc::sched_setscheduler(pid, libc::SCHED_FIFO, &param) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Keep the workers at FIFO 1 for as long as the capture runs, on a thread of its own. They stay so
+/// after it ends: without a capture they have nothing to copy.
+pub fn keep_raised() {
+    let spawned = std::thread::Builder::new()
+        .name("usb-workers".into())
+        .spawn(|| {
+            crate::affinity::pin_off_capture_core("usb-workers");
+            loop {
+                match raise_workers(Path::new("/proc"), set_fifo) {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(
+                        "usb workers: {n} kernel copy worker(s) set to SCHED_FIFO {WORKER_FIFO_PRIORITY} (vstack#119)"
+                    ),
+                    Err(e) => {
+                        tracing::warn!(
+                            "usb workers: SCHED_FIFO refused ({e}), the card may re-time more often (vstack#119)"
+                        );
+                        return;
+                    }
+                }
+                std::thread::sleep(LOOK_EVERY);
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("usb workers: cannot start the thread: {e} (vstack#119)");
+    }
 }

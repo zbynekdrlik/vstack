@@ -230,6 +230,8 @@ paths:
   - `uvcvideo` copies the card's data in unbound kernel workers (`kworker/u*`, nice -20), and a USB request goes back to the card only after its copy. All vcapture's normal threads, dsync (FIFO 50) and the test painter (FIFO 40) run on CPUs 0-1, where these workers may run too.
   - A hold of 1.4-1.7 ms was followed 0.5 s later by a `#1482 capture phase step` line (cam5, 22.12.2026).
   - With the workers on CPU 2 only (`/sys/devices/virtual/workqueue/cpumask` 7 -> 4), layout 3 went from 35 steps an hour to 12. The setting is the box's: camera-box#1639.
+  - What was left there is `process_srcu`, 1-2 ms on the same CPU 2: systemd (PID 1) drops its inotify watches at every unit start or stop, so also at an ssh login. `systemd-run --wait /bin/true` every 2 s reproduces it. Nice -20 and the scheduler feature `NO_RUN_TO_PARITY` do not help, SCHED_FIFO 1 does (12 waits a minute to 0): `usb_workers.rs` keeps the workers there. The cpumask is still needed: dsync and the painter are FIFO 40-50 on CPUs 0-1.
+  - Do not read a worker's time from `workqueue_execute_start`/`_end`: it holds the sleeps too. Take `sched_switch` on the CPU.
   - To see it: bpftrace, `kprobe:uvc_video_complete` against `kprobe:usb_submit_urb` keyed by `arg0`, print turnarounds over 700 us. On the strih picture there were 2 in 7 min, with layout 3 82 in 2 min. Not on a camera on the program (see above).
   - A comparison camera needs a monitor too: cam3 has none (`waiting_for_framebuffer`), so it draws nothing.
 - **video.json `display` (vstack#106) is the cameraman HDMI preview, for dcontroller#294:**

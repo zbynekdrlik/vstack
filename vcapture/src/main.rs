@@ -464,6 +464,8 @@ async fn run_capture_loop(
     let (width, height) = capture.dimensions();
     let frame_rate = capture.frame_rate();
     tracing::info!("Capturing at {}x{}", width, height);
+    #[cfg(target_os = "linux")]
+    camera_box::usb_workers::keep_raised();
 
     // #663 — owned copy of the resolved device path for the self-heal USB reset (the capture
     // loop below runs on a `'static` spawn_blocking closure, so the borrowed `device_path: &str`
