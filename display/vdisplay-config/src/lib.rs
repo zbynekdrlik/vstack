@@ -566,7 +566,7 @@ pub struct Totals {
     /// Pictures of a wall this screen showed in another refresh than the wall's first screen.
     #[serde(default)]
     pub wall_apart: u64,
-    /// Of [`Self::video_dropped`]: come too late for their refresh on a wall (vstack#130).
+    /// Pictures of a wall that were ready too late for their due time (vstack#130).
     #[serde(default)]
     pub wall_late: u64,
     /// The process's minor page faults since it started (getrusage `ru_minflt`, vstack#51): the
@@ -588,7 +588,7 @@ pub struct Rates {
     /// Pictures of a wall shown in another refresh than on its first screen (vstack#130).
     #[serde(default)]
     pub wall_apart_ps: f64,
-    /// Of `video_dropped_ps`: come too late for their refresh on a wall.
+    /// Pictures of a wall that were ready too late for their due time.
     #[serde(default)]
     pub wall_late_ps: f64,
     pub audio_frames_ps: f64,

@@ -566,7 +566,6 @@ impl<F: DelayItem> Shared<F> {
                 }
                 held.pop_front();
                 Counters::add(&counters.video_dropped, 1);
-                Counters::add(&counters.wall_late, 1);
             }
             let wake = match held.front().map(|(f, at)| *at + f.wait()) {
                 Some(at) if at + hold <= now => {
@@ -1492,6 +1491,9 @@ pub fn draw_frames<F: VideoFrame>(
         if let Some(mut drawn) = drawer.draw(out, pool, frame, left, counters) {
             drawn.timecode = timecode;
             drawn.wait = due.map_or(Duration::ZERO, |due| due.saturating_duration_since(at));
+            // drawn with no time left for its flip: the wall's reserve did not cover its way here
+            let late = due.is_some_and(|due| Instant::now() + crate::wall::LEAD > due);
+            Counters::add(&counters.wall_late, late.into());
             shared.offer(drawn, at, counters);
         }
     }

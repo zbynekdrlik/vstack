@@ -93,7 +93,7 @@ pub struct Counters {
     pub av_corrections: AtomicU64,
     /// Pictures of a wall shown in another refresh than on its first screen (vstack#130).
     pub wall_apart: AtomicU64,
-    /// Pictures left out because they came too late for their refresh on a wall.
+    /// Pictures of a wall that were ready too late for their due time.
     pub wall_late: AtomicU64,
     /// The sound's delay (queued + the device's) minus the picture's measured arrival-to-flip
     /// delay (µs, + = the sound is late); 0 while no picture is shown or no device plays.

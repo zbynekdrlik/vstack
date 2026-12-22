@@ -21,8 +21,8 @@ pub enum Health {
 /// Frames dropped per second from which the picture is judged uneven (a source faster than the
 /// output, or flips missed).
 pub const DROPS_WARN_PS: f64 = 1.0;
-/// Pictures come too late for a wall per second from which its reserve is judged too short: a
-/// stream late for good leaves out one a second (vstack#130).
+/// Pictures ready too late for a wall per second from which its reserve is judged too short
+/// (vstack#130).
 pub const WALL_LATE_WARN_PS: f64 = 0.5;
 /// Sound against picture (ms, either side) from which lips are seen out of sync: the ±20 ms
 /// the alignment keeps, with room for a frame's swing.
@@ -181,21 +181,22 @@ fn judge_window(c: &ScreenConfig, w: &HealthWindow, out: &mut Vec<(Health, Strin
             "pictures arrive but none reaches the screen (HDMI output)".to_string(),
         ));
     } else {
-        if r.video_dropped_ps - r.wall_late_ps >= DROPS_WARN_PS {
-            out.push((
-                Health::Warn,
-                format!(
-                    "{:.1} frames/s dropped ({:.1} received, {:.1} shown)",
-                    r.video_dropped_ps, r.video_received_fps, r.video_presented_fps
-                ),
-            ));
-        }
-        if let (Some(ms), true) = (c.video.wall_reserve_ms, r.wall_late_ps >= WALL_LATE_WARN_PS) {
+        let late = c.video.wall_reserve_ms;
+        if let Some(ms) = late.filter(|_| r.wall_late_ps >= WALL_LATE_WARN_PS) {
+            // the drops it causes are not told as a second reason
             out.push((
                 Health::Warn,
                 format!(
                     "{:.1} pictures/s come too late for the wall: raise wall_reserve_ms ({ms})",
                     r.wall_late_ps
+                ),
+            ));
+        } else if r.video_dropped_ps >= DROPS_WARN_PS {
+            out.push((
+                Health::Warn,
+                format!(
+                    "{:.1} frames/s dropped ({:.1} received, {:.1} shown)",
+                    r.video_dropped_ps, r.video_received_fps, r.video_presented_fps
                 ),
             ));
         }
@@ -401,7 +402,7 @@ mod tests {
         }
         // drops of another kind are not the reserve's
         let (h, p) = verdict(|s, c| {
-            w(s).rates.video_dropped_ps = 1.5;
+            w(s).rates.video_dropped_ps = 1.0;
             w(s).rates.wall_late_ps = 0.4;
             c.video.wall_reserve_ms = Some(15);
         });
