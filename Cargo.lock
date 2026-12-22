@@ -417,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "card-encode"
-version = "1.9.29"
+version = "1.9.30"
 dependencies = [
  "card-share",
  "pixelforge",
