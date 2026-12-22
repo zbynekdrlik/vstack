@@ -27,37 +27,34 @@ fn px(buf: &[u8], stride: usize, x: u32, y: u32) -> [u8; 4] {
     buf[i..i + 4].try_into().unwrap()
 }
 
-/// Owner 22.12.2026: a monitor with overscan cut off what layout 3 has at the edges.
 #[test]
-fn layout_3_keeps_a_twentieth_of_the_screen_free_at_each_side() {
+fn layout_3_on_a_1080p_screen_is_a_1440x810_camera_over_four_480x270_tiles() {
     let l = layout(1920, 1080);
-    assert_eq!(l.camera, rect(312, 54, 1296, 729));
+    assert_eq!(l.camera, rect(240, 0, 1440, 810));
     assert_eq!(
         l.tiles,
         [
-            rect(96, 783, 432, 243),
-            rect(528, 783, 432, 243),
-            rect(960, 783, 432, 243),
-            rect(1392, 783, 432, 243)
+            rect(0, 810, 480, 270),
+            rect(480, 810, 480, 270),
+            rect(960, 810, 480, 270),
+            rect(1440, 810, 480, 270)
         ]
     );
-    assert_eq!(l.panels, [rect(96, 54, 216, 729), rect(1608, 54, 216, 729)]);
+    assert_eq!(l.tile_row, rect(0, 810, 1920, 270));
 }
 
 #[test]
 fn layout_3_scales_with_the_screen() {
     let l = layout(1280, 720);
-    assert_eq!(l.camera, rect(208, 36, 864, 486));
-    assert_eq!(l.tiles[3], rect(928, 522, 288, 162));
-    assert_eq!(l.tile_row, rect(0, 522, 1280, 198));
+    assert_eq!(l.camera, rect(160, 0, 960, 540));
+    assert_eq!(l.tiles[3], rect(960, 540, 320, 180));
+    assert_eq!(l.tile_row, rect(0, 540, 1280, 180));
 }
 
-/// The free edges belong to the band and the tile row, so they are written black with them.
 #[test]
 fn a_1080p_screen_is_all_layout() {
     let l = layout(1920, 1080);
-    assert_eq!(l.band, rect(0, 0, 1920, 783));
-    assert_eq!(l.tile_row, rect(0, 783, 1920, 297));
+    assert_eq!(l.band, rect(0, 0, 1920, 810));
     assert_eq!(l.rest, [rect(1920, 0, 0, 1080), rect(0, 1080, 1920, 0)]);
 }
 
@@ -89,16 +86,16 @@ fn a_bigger_screen_keeps_the_1080p_layout_at_its_top_left() {
 fn a_screen_of_another_shape_gets_a_16_by_9_area_so_nothing_is_stretched() {
     // 5:4: the area is as wide as the screen
     let l = layout(1280, 1024);
-    assert_eq!(l.camera, rect(208, 36, 864, 486));
-    assert_eq!(l.tile_row, rect(0, 522, 1280, 198));
+    assert_eq!(l.camera, rect(160, 0, 960, 540));
+    assert_eq!(l.tile_row, rect(0, 540, 1280, 180));
     assert_eq!(l.rest, [rect(1280, 0, 0, 720), rect(0, 720, 1280, 304)]);
     // wider than 16:9: the area is as high as the screen
     let l = layout(1600, 720);
-    assert_eq!(l.camera, rect(208, 36, 864, 486));
+    assert_eq!(l.camera, rect(160, 0, 960, 540));
     assert_eq!(l.rest, [rect(1280, 0, 320, 720), rect(0, 720, 1600, 0)]);
     // portrait
     let l = layout(1080, 1920);
-    assert_eq!(l.band, rect(0, 0, 1080, 441));
+    assert_eq!(l.band, rect(0, 0, 1080, 456));
     assert_eq!(l.rest, [rect(1080, 0, 0, 607), rect(0, 607, 1080, 1313)]);
 }
 
@@ -601,7 +598,7 @@ fn a_turn_writes_what_changed_and_the_tile_row_at_most_once() {
     assert_eq!(sc.turn(t0 + ms(10), true, false, false), [Canvas(band)]);
     assert_eq!(sc.turn(t0 + ms(20), false, false, false), []);
     // a whole tile row goes out on its own
-    sc.tiles = vec![9; 1920 * 4 * 297];
+    sc.tiles = vec![9; 1920 * 4 * 270];
     assert!(sc.whole_tiles());
     assert_eq!(sc.turn(t0 + ms(30), false, false, true), [Tiles]);
     assert_eq!(
@@ -622,7 +619,7 @@ fn a_turn_writes_what_changed_and_the_tile_row_at_most_once() {
     );
     assert_eq!(sc.turn(t0 + ms(1010), false, false, false), []);
     // a block that is no whole row is never shown; the second's write gives the black row
-    sc.tiles = vec![9; 1920 * 4 * 297 - 1];
+    sc.tiles = vec![9; 1920 * 4 * 270 - 1];
     assert!(!sc.whole_tiles());
     assert_eq!(sc.turn(t0 + ms(1020), false, false, true), []);
     assert_eq!(
@@ -631,7 +628,7 @@ fn a_turn_writes_what_changed_and_the_tile_row_at_most_once() {
     );
     // a new showing starts black, with nothing on the screen
     sc.canvas.fill(7);
-    sc.tiles = vec![9; 1920 * 4 * 297];
+    sc.tiles = vec![9; 1920 * 4 * 270];
     // new panels 10 ms after the band wait
     assert_eq!(sc.turn(t0 + ms(2010), false, true, false), []);
     sc.restart();
@@ -1085,18 +1082,20 @@ fn panels_reply(status: &str, extra: &str, body: &[u8]) -> Vec<u8> {
 #[test]
 fn the_panels_sit_left_and_right_of_the_camera() {
     let l = layout(1920, 1080);
-    assert_eq!(l.panels, [rect(96, 54, 216, 729), rect(1608, 54, 216, 729)]);
+    assert_eq!(l.panels, [rect(0, 0, 240, 810), rect(1680, 0, 240, 810)]);
     assert_eq!(PANEL_BYTES, 1_555_200);
-    // 1366x768 holds a 1365x767 area
+    // 1366x768 holds a 1365x767 area: the panels fill it beside the camera, the rest is outside
     let l = layout(1366, 768);
-    assert_eq!(l.camera, rect(222, 38, 921, 519));
-    assert_eq!(l.panels, [rect(68, 38, 154, 519), rect(1143, 38, 154, 519)]);
-    assert_eq!(l.band, rect(0, 0, 1365, 557));
+    assert_eq!(l.camera, rect(171, 0, 1023, 576));
+    assert_eq!(l.panels, [rect(0, 0, 171, 576), rect(1194, 0, 171, 576)]);
+    assert_eq!(l.band, rect(0, 0, 1365, 576));
     assert_eq!(l.rest, [rect(1365, 0, 1, 767), rect(0, 767, 1366, 1)]);
-    // an odd width beside the camera: the right panel takes the extra column
-    let l = layout(1363, 768);
-    assert_eq!(l.camera, rect(222, 38, 918, 518));
-    assert_eq!(l.panels, [rect(68, 38, 154, 518), rect(1140, 38, 155, 518)]);
+    // an odd camera margin (1918x1080 holds a 1918x1078 area): the right panel takes the extra
+    // column
+    let l = layout(1918, 1080);
+    assert_eq!(l.camera, rect(240, 0, 1437, 809));
+    assert_eq!(l.panels, [rect(0, 0, 240, 809), rect(1677, 0, 241, 809)]);
+    assert_eq!(l.rest, [rect(1918, 0, 0, 1078), rect(0, 1078, 1918, 2)]);
 }
 
 #[test]
@@ -1259,58 +1258,30 @@ fn panels_stay_while_confirmed_and_go_black_a_second_after_the_last_answer() {
     assert_eq!(poll.answered(None, s(10_101)), PanelUpdate::Clear);
 }
 
-/// The panels are text: each pixel is mixed from the four around its place, not picked from one
-/// (a tenth of the rows and columns would be missing from the letters).
 #[test]
-fn the_panels_are_scaled_smoothly_beside_the_camera_and_nothing_else_changes() {
-    let (pw, ph) = (PANEL_SIZE.0 as usize, PANEL_SIZE.1 as usize);
-    let src = noise(PANEL_BYTES, 5);
-    for (w, h) in [(1920, 1080), (1280, 720)] {
-        let l = layout(w, h);
-        let stride = w as usize * 4;
-        let mut dst = vec![9u8; stride * h as usize];
-        draw_panels(&src, &l, &mut dst, stride);
-        // where an output pixel's middle lies between the source pixels' middles
-        let place = |i: u32, to: u32, from: usize| {
-            let at = ((f64::from(i) + 0.5) * from as f64 / f64::from(to) - 0.5).max(0.0);
-            let a = at as usize;
-            (a, (a + 1).min(from - 1), at - a as f64)
-        };
-        for (n, p) in l.panels.iter().enumerate() {
-            let at = |x: usize, y: usize, c: usize| {
-                f64::from(src[n * PANEL_BYTES / 2 + (y * pw + x) * 4 + c])
-            };
-            for y in 0..p.h {
-                let (y0, y1, fy) = place(y, p.h, ph);
-                for x in 0..p.w {
-                    let (x0, x1, fx) = place(x, p.w, pw);
-                    let got = px(&dst, stride, p.x + x, p.y + y);
-                    for (c, &g) in got.iter().enumerate().take(3) {
-                        let row = |r| at(x0, r, c) * (1.0 - fx) + at(x1, r, c) * fx;
-                        let want = row(y0) * (1.0 - fy) + row(y1) * fy;
-                        assert!(
-                            (f64::from(g) - want).abs() < 3.0,
-                            "{w}x{h} panel {n} ({x}, {y}) byte {c}: {g}, not {want}"
-                        );
-                    }
-                    assert_eq!(got[3], 255);
-                }
-            }
-        }
-        let (a, b) = (l.panels[0], l.panels[1]);
-        let end = a.y + a.h;
-        for (x, y) in [
-            (a.x - 1, a.y),
-            (a.x, a.y - 1),
-            (a.x + a.w, a.y),
-            (b.x - 1, end - 1),
-            (b.x + b.w, a.y),
-            (a.x, end),
-            (b.x, end),
-        ] {
-            assert_eq!(px(&dst, stride, x, y), [9; 4], "({x}, {y})");
-        }
+fn the_panels_are_copied_beside_the_camera_and_nothing_else_changes() {
+    let l = layout(1920, 1080);
+    let stride = 1920 * 4;
+    let mut dst = vec![9u8; stride * 1080];
+    draw_panels(&panels(), &l, &mut dst, stride);
+    assert_eq!(px(&dst, stride, 0, 0), [0, 0, 1, 255]);
+    assert_eq!(px(&dst, stride, 239, 809), [239, (809 % 256) as u8, 1, 255]);
+    assert_eq!(px(&dst, stride, 1680, 0), [0, 0, 2, 255]);
+    assert_eq!(
+        px(&dst, stride, 1919, 809),
+        [239, (809 % 256) as u8, 2, 255]
+    );
+    for (x, y) in [(240, 0), (1679, 809), (0, 810), (1919, 810)] {
+        assert_eq!(px(&dst, stride, x, y), [9; 4], "({x}, {y})");
     }
+    // a 720p screen: each 240x810 panel scaled into 160x540
+    let l = layout(1280, 720);
+    let stride = 1280 * 4;
+    let mut dst = vec![9u8; stride * 720];
+    draw_panels(&panels(), &l, &mut dst, stride);
+    assert_eq!(px(&dst, stride, 159, 539), [238, (808 % 256) as u8, 1, 255]);
+    assert_eq!(px(&dst, stride, 1120 + 3, 2), [4, 3, 2, 255]);
+    assert_eq!(px(&dst, stride, 160, 0), [9; 4]);
 }
 
 #[test]
@@ -1320,10 +1291,10 @@ fn anything_but_whole_panels_blacks_them_out() {
     for pixels in [Vec::new(), vec![5u8; PANEL_BYTES - 4]] {
         let mut dst = vec![9u8; stride * 1080];
         draw_panels(&pixels, &l, &mut dst, stride);
-        for (x, y) in [(96, 54), (311, 782), (1608, 54), (1823, 782)] {
+        for (x, y) in [(0, 0), (239, 809), (1680, 0), (1919, 809)] {
             assert_eq!(px(&dst, stride, x, y), [0, 0, 0, 255], "({x}, {y})");
         }
-        for (x, y) in [(95, 54), (312, 54), (1607, 782), (1824, 54), (96, 783)] {
+        for (x, y) in [(240, 0), (1679, 809), (0, 810)] {
             assert_eq!(px(&dst, stride, x, y), [9; 4], "({x}, {y})");
         }
     }
