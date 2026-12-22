@@ -5,7 +5,6 @@
 pub mod api;
 pub mod audio;
 pub mod config;
-pub mod console;
 pub mod counters;
 pub mod cpus;
 pub mod draw;
@@ -18,3 +17,5 @@ pub mod rate_match;
 pub mod screens;
 pub mod usage;
 pub mod wall;
+
+pub use rig_core::console;

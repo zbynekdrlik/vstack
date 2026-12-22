@@ -8,6 +8,9 @@
 #[cfg(target_os = "linux")]
 pub mod affinity;
 pub mod camera_number;
+// The text console kept off the HDMI output: vdisplay (vstack#51), vcapture while off (vstack#134).
+#[cfg(target_os = "linux")]
+pub mod console;
 // A file mapping held for life (a DRM dumb buffer): vdisplay (vstack#51), the test painter (#95).
 #[cfg(target_os = "linux")]
 pub mod mapping;
