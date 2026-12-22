@@ -27,13 +27,18 @@ const NEW_CLOCK_NS: i64 = 1_000_000_000;
 /// sender's clock was set back, or one picture was stamped ahead.
 const STEP_NS: i64 = 20_000_000;
 const STEP_RUN_NS: i64 = 500_000_000;
-/// How long before a refresh its flip must be queued.
-const BEFORE_NS: i64 = 2_000_000;
+/// How long before a refresh its picture is due at the latest: waking up and queueing the flip
+/// took up to 2.5 ms on cam3 (22.12.2026).
+const BEFORE_NS: i64 = 4_000_000;
 /// The other screens get a picture this soon after the first: later the same timecode is another
 /// picture's, of a sender whose clock was set back.
 const GIVEN_NS: i64 = 100_000_000;
-/// How long after the last output's refresh a flip surely goes to the next one.
-const AFTER_NS: i64 = 500_000;
+/// How long after the last output's refresh a flip surely goes to the next one: the card's stamps
+/// of one output's refreshes lie up to 0.67 ms (its blank lines) off a constant period.
+const AFTER_NS: i64 = 1_500_000;
+/// How much less than half a period the outputs' refreshes may lie apart: past the half, the
+/// refresh of one would belong to the next of another.
+const HALF_LESS_NS: i64 = 2_000_000;
 /// What a due time must move back out of the span for before it counts as out.
 const HYSTERESIS_NS: i64 = 1_000_000;
 /// The timecodes remembered: more than the pictures any screen holds.
@@ -371,7 +376,7 @@ impl State {
     }
 
     /// The span around the refreshes of every output that shows pictures now; `None` when their
-    /// rates differ or they lie over more than half a period, so no moment is clear of all.
+    /// rates differ or they lie too far over the period, so no moment is clear of all.
     fn span(&self) -> Option<Span> {
         let newest = self.outputs.values().map(|o| o.at).max()?;
         let live = || self.outputs.values().filter(|o| newest - o.at < LIVE_NS);
@@ -385,8 +390,9 @@ impl State {
         let phase = |o: &Output| (o.at - from + half).rem_euclid(period) - half;
         let (first, last) = (live().map(phase).min()?, live().map(phase).max()?);
         // once they have none, they must come clearly closer to have one again
-        let limit = half - if self.split { HYSTERESIS_NS } else { 0 };
-        let clear = last - first + BEFORE_NS + AFTER_NS + HYSTERESIS_NS <= limit;
+        let together = (half - HALF_LESS_NS).min(period - BEFORE_NS - AFTER_NS - HYSTERESIS_NS);
+        let limit = together - if self.split { HYSTERESIS_NS } else { 0 };
+        let clear = last - first <= limit;
         clear.then_some(Span {
             from,
             period,
