@@ -2470,7 +2470,7 @@ fn a_lost_source_comes_back_through_a_fade() {
         };
         assert_eq!(show(200, 0), Some(200));
         arrivals.put(bgrx(0), t + Duration::from_millis(2_100), &c);
-        until("it waits", || c.returning());
+        until("it waits", || c.returning(Instant::now()));
         assert_eq!(
             show(100, 2_200),
             Some(200),
@@ -2532,7 +2532,7 @@ fn a_wall_s_screens_come_back_together() {
             // both are seen to be lost
             std::thread::sleep(Duration::from_millis(400));
             to_a.put(bgrx(100), Instant::now(), &ca);
-            until("A waits for B", || ca.returning());
+            until("A waits for B", || ca.returning(Instant::now()));
             assert_eq!(next_pixel(&on_a, &a, &ca, 300), None);
             to_b.put(bgrx(0), Instant::now(), &cb);
             assert_eq!(next_pixel(&on_b, &b, &cb, 1_000), Some(200));

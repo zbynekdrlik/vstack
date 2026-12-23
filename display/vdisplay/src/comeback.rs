@@ -124,41 +124,51 @@ struct Came {
 }
 
 /// One open output's view of its source.
+#[derive(Default)]
 pub struct Comeback {
-    returns: Arc<Returns>,
-    key: Arc<str>,
+    /// The screens it was lost with, and its key among them.
+    with: (Arc<Returns>, Arc<str>),
     /// The last picture's arrival, once there was one.
     last: Option<Instant>,
     away: bool,
     /// Since the loss.
     came: Option<Came>,
+    /// Its last pictures were left out.
+    waits: bool,
 }
 
 impl Comeback {
-    pub fn new(returns: Arc<Returns>, key: Arc<str>) -> Self {
-        Self {
-            returns,
-            key,
-            last: None,
-            away: false,
-            came: None,
-        }
-    }
-
     /// `true` once per loss: no picture came for [`LOST`] until `now`. The one on the screen is
     /// to be kept. A good picture that still waits for the others of its wall is not given up.
-    pub fn lost(&mut self, now: Instant) -> bool {
+    /// `with` names the screens it comes back with.
+    pub fn lost(&mut self, now: Instant, with: impl FnOnce() -> (Arc<Returns>, Arc<str>)) -> bool {
         let quiet = self
             .last
             .is_some_and(|t| now.saturating_duration_since(t) >= LOST);
-        if !quiet || self.away && self.returns.good(&self.key) {
+        if !quiet || self.away && self.with.0.good(&self.with.1) {
             return false;
         }
         self.last = None;
         self.came = None;
         self.away = true;
-        self.returns.lost(&self.key);
+        self.waits = false;
+        self.with.0.done(&self.with.1);
+        self.with = with();
+        self.with.0.lost(&self.with.1);
         true
+    }
+
+    /// What the log says after `step`: when the screen begins to wait, and when that is over.
+    pub fn news(&mut self, step: Step) -> Option<&'static str> {
+        let waits = step == Step::LeaveOut;
+        if std::mem::replace(&mut self.waits, waits) == waits {
+            return None;
+        }
+        Some(if waits {
+            "waiting for a picture that is not black"
+        } else {
+            "its picture is shown"
+        })
     }
 
     /// How soon [`Self::still`] is to be asked when no picture comes.
@@ -202,7 +212,7 @@ impl Comeback {
     }
 
     fn at(&mut self, due: Instant, good: bool, wait: Duration) -> Step {
-        let Some(began) = self.returns.picture(&self.key, due, good, wait) else {
+        let Some(began) = self.with.0.picture(&self.with.1, due, good, wait) else {
             return Step::LeaveOut;
         };
         let since = due.saturating_duration_since(began);
@@ -215,14 +225,14 @@ impl Comeback {
     fn play(&mut self) -> Step {
         self.away = false;
         self.came = None;
-        self.returns.done(&self.key);
+        self.with.0.done(&self.with.1);
         Step::Show
     }
 }
 
 impl Drop for Comeback {
     fn drop(&mut self) {
-        self.returns.done(&self.key);
+        self.with.0.done(&self.with.1);
     }
 }
 

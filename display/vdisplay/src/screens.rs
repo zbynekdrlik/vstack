@@ -17,6 +17,7 @@ use crate::wall::{Seat, Wall};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::sync::watch;
 use vdisplay_config::rig::PowerState;
 
@@ -97,7 +98,7 @@ impl Screen {
             picture_hold_ms: c.picture_hold_us.load(Ordering::Relaxed) as f64 / 1000.0,
             limiter_reduction_db: c.limiter_reduction_mdb.load(Ordering::Relaxed) as f64 / 1000.0,
             wall_problem: self.sink.shared.wall().and_then(|(seat, _)| seat.problem()),
-            returning: c.returning(),
+            returning: c.returning(Instant::now()),
             window,
         }
     }

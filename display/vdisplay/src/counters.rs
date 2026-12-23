@@ -206,9 +206,9 @@ impl Counters {
 
     /// The last picture stays though the source is back, or did until just now: the rates `health`
     /// is judged on follow a second later.
-    pub fn returning(&self) -> bool {
+    pub fn returning(&self, now: Instant) -> bool {
         let last = *self.left_out.lock().unwrap_or_else(|e| e.into_inner());
-        last.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+        last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2))
     }
 
     /// Note the open output's buffer format (`None` = no output).
@@ -341,6 +341,16 @@ impl Counters {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_screen_counts_as_returning_for_two_seconds_after_a_picture_left_out() {
+        let c = Counters::default();
+        let t = Instant::now();
+        assert!(!c.returning(t));
+        *c.left_out.lock().unwrap() = Some(t);
+        assert!(c.returning(t + Duration::from_millis(1_999)));
+        assert!(!c.returning(t + Duration::from_secs(2)));
+    }
 
     #[test]
     fn totals_read_every_counter() {

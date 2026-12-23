@@ -1563,28 +1563,19 @@ pub fn draw_frames<F: VideoFrame>(
     stop: &AtomicBool,
 ) {
     let mut drawer = Drawer::default();
-    let mut walled = shared.wall().is_some();
-    let (returns, key) = shared.returns();
-    let mut comeback = Comeback::new(returns, key);
+    let mut comeback = Comeback::default();
     let mut fade = Fade::default();
-    let mut waited = false;
     while !stop.load(Ordering::Relaxed) {
         let got = arrivals.take(comeback.pause());
-        if walled != shared.wall().is_some() {
-            walled = !walled;
-            let (returns, key) = shared.returns();
-            comeback = Comeback::new(returns, key);
-        }
-        if comeback.lost(got.as_ref().map_or_else(Instant::now, |g| g.1)) {
+        let now = got.as_ref().map_or_else(Instant::now, |g| g.1);
+        if comeback.lost(now, || shared.returns()) {
             // nothing plays: the slow read costs no picture
             if !out.read(shared.on_screen.load(Ordering::Acquire), &mut fade.kept) {
                 fade.kept.clear();
             }
-            waited = false;
             tracing::info!("video: no picture for {LOST:?}, the last one stays");
         }
         let Some((frame, at)) = got else {
-            let now = Instant::now();
             if let Some((Step::Mix(share), lead)) = comeback.still(now) {
                 fade.share = share;
                 if let Some(mut drawn) = drawer.mix(out, pool, &fade, lead, counters) {
@@ -1609,24 +1600,14 @@ pub fn draw_frames<F: VideoFrame>(
             },
             None => None,
         };
-        let step = comeback.step(
-            at,
-            due.unwrap_or_else(|| at + shared.hold()),
-            shared.return_wait(),
-            || !is_black(frame.fourcc(), frame.picture()),
-        );
-        let waits = step == Step::LeaveOut;
-        if waits {
+        let step = comeback.step(at, due.unwrap_or(at), shared.return_wait(), || {
+            !is_black(frame.fourcc(), frame.picture())
+        });
+        if step == Step::LeaveOut {
             *counters.left_out.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         }
-        if waits != waited {
-            waited = waits;
-            let now = if waits {
-                "waiting for a picture that is not black"
-            } else {
-                "its picture is shown"
-            };
-            tracing::info!("video: the source is back, {now}");
+        if let Some(news) = comeback.news(step) {
+            tracing::info!("video: the source is back, {news}");
         }
         // what is left of its wait now: a frame that is late already is drawn at once
         let left = due.map_or_else(

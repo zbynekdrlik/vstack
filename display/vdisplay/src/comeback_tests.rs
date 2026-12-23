@@ -7,24 +7,30 @@ fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
+/// Alone.
+fn own() -> (Arc<Returns>, Arc<str>) {
+    Default::default()
+}
+
 /// A screen that played until `t` and was then lost.
 fn away(returns: &Arc<Returns>, key: &str, t: Instant) -> Comeback {
-    let mut c = Comeback::new(returns.clone(), key.into());
+    let mut c = Comeback::default();
+    let with = || (returns.clone(), key.into());
     assert_eq!(c.step(t, t, WAIT, || false), Step::Show, "a first start");
-    assert!(!c.lost(t + LOST - ms(1)));
-    assert!(c.lost(t + LOST));
-    assert!(!c.lost(t + LOST * 2), "said once");
+    assert!(!c.lost(t + LOST - ms(1), with));
+    assert!(c.lost(t + LOST, with));
+    assert!(!c.lost(t + LOST * 2, with), "said once");
     c
 }
 
 #[test]
 fn a_short_gap_is_no_loss() {
     let t = Instant::now();
-    let mut c = Comeback::new(Arc::default(), "A".into());
-    assert!(!c.lost(t), "nothing came yet");
+    let mut c = Comeback::default();
+    assert!(!c.lost(t, own), "nothing came yet");
     for n in 0..5 {
         let at = t + (LOST - ms(1)) * n;
-        assert!(!c.lost(at));
+        assert!(!c.lost(at, own));
         assert_eq!(c.step(at, at, WAIT, || panic!("not looked at")), Step::Show);
     }
 }
@@ -71,7 +77,7 @@ fn a_second_loss_begins_anew() {
         Step::Mix(0)
     );
     assert_eq!(c.still(t + ms(6_000)), Some((Step::Mix(WHOLE), ms(0))));
-    assert!(c.lost(t + ms(7_000)));
+    assert!(c.lost(t + ms(7_000), own));
     let t2 = t + ms(30_000);
     assert_eq!(c.step(t2, t2, WAIT, || false), Step::LeaveOut);
     assert_eq!(
@@ -218,7 +224,7 @@ fn a_good_picture_that_waits_for_its_wall_is_not_given_up() {
         a.step(t + ms(3_000), t + ms(3_000), WAIT, || true),
         Step::LeaveOut
     );
-    assert!(!a.lost(t + ms(9_000)));
+    assert!(!a.lost(t + ms(9_000), own));
     assert_eq!(a.still(t + ms(22_999)), None);
     assert_eq!(a.still(t + ms(23_000)), Some((Step::Mix(0), ms(0))));
     // a black one is: the source went away again
@@ -226,7 +232,7 @@ fn a_good_picture_that_waits_for_its_wall_is_not_given_up() {
         b.step(t + ms(30_000), t + ms(30_000), WAIT, || false),
         Step::LeaveOut
     );
-    assert!(b.lost(t + ms(32_000)));
+    assert!(b.lost(t + ms(32_000), own));
 }
 
 #[test]
@@ -248,4 +254,56 @@ fn a_screen_seen_to_be_lost_a_little_later_goes_with_the_others() {
         b.step(t + ms(4_000), t + ms(4_000), WAIT, || false),
         Step::LeaveOut
     );
+}
+
+#[test]
+fn the_log_hears_of_the_wait_and_of_its_end_once() {
+    let mut c = Comeback::default();
+    assert_eq!(c.news(Step::Show), None);
+    let wait = Some("waiting for a picture that is not black");
+    assert_eq!(c.news(Step::LeaveOut), wait);
+    assert_eq!(c.news(Step::LeaveOut), None);
+    assert_eq!(c.news(Step::Mix(0)), Some("its picture is shown"));
+    assert_eq!(c.news(Step::Show), None);
+}
+
+/// Which pixels are looked at, and how many bright ones make a picture.
+#[test]
+fn one_bright_pixel_in_five_hundred_is_a_picture() {
+    let bright = |width: usize, height: usize, bpp: usize, at: &dyn Fn(usize, usize) -> bool| {
+        let mut data = vec![0; width * bpp * height];
+        for (n, p) in data.chunks_mut(4).enumerate() {
+            let row = width * bpp / 4;
+            let on = at(n / row, n % row);
+            match (bpp, on) {
+                (2, _) => p.copy_from_slice(&[128, if on { 200 } else { 16 }, 128, 16]),
+                (_, true) => p.fill(200),
+                _ => {}
+            }
+        }
+        let (fourcc, stride) = (
+            if bpp == 2 { FOURCC_UYVY } else { FOURCC_BGRX },
+            width * bpp,
+        );
+        !is_black(
+            fourcc,
+            Picture {
+                data: &data,
+                width,
+                height,
+                stride,
+            },
+        )
+    };
+    // 16 pixels a row, every 8th row: one looked at in each
+    for bpp in [2, 4] {
+        assert!(bright(16, 8 * 500, bpp, &|y, x| (y, x) == (8, 0)));
+        assert!(!bright(16, 8 * 501, bpp, &|y, x| (y, x) == (8, 0)));
+        // every 16th pixel: 8 pairs of UYVY
+        let step = 4 * bpp;
+        assert!(!bright(256, 8, bpp, &|_, x| x % step != 0));
+        assert!(bright(256, 8, bpp, &|_, x| x % (4 * step) == step));
+        // to the row's end
+        assert!(bright(256, 8, bpp, &|_, x| x == 256 * bpp / 4 - step));
+    }
 }
