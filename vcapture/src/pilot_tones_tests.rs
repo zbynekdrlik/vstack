@@ -209,6 +209,17 @@ fn both_sides_carry_each_tone_at_its_level() {
     }
 }
 
+/// The painter runs for months: whole numbers, so not even the last bit drifts.
+#[test]
+fn after_a_year_the_tones_are_the_same() {
+    let set = tones("60");
+    let year = u64::from(RATE) * 3600 * 24 * 365;
+    for frame in 0..1000 {
+        let (now, then) = (sample(&set, RATE, frame), sample(&set, RATE, year + frame));
+        assert_eq!(now.to_bits(), then.to_bits(), "{frame}");
+    }
+}
+
 /// The phase goes on over blocks of any length, over a marker, and is that of the count of all
 /// frames, also those from before the tones.
 #[test]

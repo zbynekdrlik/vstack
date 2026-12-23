@@ -285,7 +285,8 @@ impl Pilot {
         while self.tones.sounding() {
             self.mix_and_write(card, &SILENCE, None)?;
         }
-        if Instant::now() < self.quiet_from {
+        let still_to_play = self.quiet_from.saturating_duration_since(Instant::now());
+        if !still_to_play.is_zero() {
             card.play_out();
         }
         Ok(())
