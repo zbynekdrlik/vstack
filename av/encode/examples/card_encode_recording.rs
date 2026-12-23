@@ -3,7 +3,8 @@
 //! Mbit/s), both 1920x1080 with 30 pictures a second. First each alone, then both, each picture of
 //! one at the same moment as one of the other. The pictures are noisy, so they fill the rate.
 //!
-//! The time is from the call with a finished picture to its packet. It needs a card that encodes, see
+//! The time is from the moment a picture is due to its packet, so a picture that waits for the one
+//! before it counts as late. It needs a card that encodes, see
 //! `.claude/rules/card-encode.md`.
 
 #[cfg(target_os = "linux")]
@@ -81,15 +82,20 @@ fn run(
     seconds: u64,
 ) {
     use card_encode::vulkan::{CardEncoder, OwnPicture};
+    use std::sync::{Barrier, OnceLock};
     use std::time::{Duration, Instant};
 
     println!("{what}:");
-    let start = Instant::now() + Duration::from_secs(1);
+    // the clock starts when every encoder is made: that takes a while
+    let (made, clock) = (Barrier::new(streams.len()), OnceLock::new());
+    let (made, clock) = (&made, &clock);
     std::thread::scope(|threads| {
         for &(settings, planes) in streams {
             threads.spawn(move || {
                 let (mut encoder, mut packets) =
                     CardEncoder::new(device, settings).expect("an encoder");
+                made.wait();
+                let start = *clock.get_or_init(|| Instant::now() + Duration::from_millis(200));
                 let due = move |n: u64| start + Duration::from_nanos(n * 1_000_000_000 / 30);
                 let count = seconds * 30;
                 let taker = std::thread::spawn(move || {
