@@ -5,6 +5,11 @@
 use super::*;
 use image::imageops::{resize, FilterType};
 
+/// One bare rqrr pass, the baseline the wider reads are compared with.
+fn rqrr_decode_all(img: GrayImage) -> Vec<Payload> {
+    burn_geom::code_read::payloads(rqrr_decode_all_catch(img))
+}
+
 fn sample() -> Payload {
     Payload {
         run_id: 7,
@@ -63,24 +68,6 @@ fn decode_capture_none_on_blank() {
     let blank = vec![255u8; (640 * 480 * 4) as usize];
     let fourcc = u32::from_le_bytes(*b"BGRA");
     assert_eq!(decode_capture(fourcc, &blank, 640, 480, 640 * 4, 400), None);
-}
-
-#[test]
-fn otsu_splits_a_bimodal_histogram_between_the_two_peaks() {
-    // A clean black/white image: mass at 0 and 255. Otsu must cut between them.
-    let mut hist = [0u64; 256];
-    hist[20] = 1000; // dark cluster
-    hist[230] = 1000; // light cluster
-    let t = super::otsu_threshold(&hist);
-    assert!(
-        t > 20 && t < 230,
-        "threshold between the two peaks, got {t}"
-    );
-}
-
-#[test]
-fn otsu_empty_histogram_is_neutral_midgray() {
-    assert_eq!(super::otsu_threshold(&[0u64; 256]), 128);
 }
 
 #[test]
@@ -289,40 +276,6 @@ fn full_frame_otsu_union_recovers_a_softened_burn_bare_rqrr_misses() {
 }
 
 #[test]
-fn merge_payloads_keeps_each_distinct_identity_once() {
-    // Pure de-dup contract: same (run_id, frame_id) collapses; a different frame_id (or
-    // run_id) is a distinct mark and is kept.
-    let a = Payload {
-        run_id: 1,
-        frame_id: 10,
-        gen_ts_ns: 1,
-    };
-    let a_dup = Payload {
-        run_id: 1,
-        frame_id: 10,
-        gen_ts_ns: 999, // same identity, different ts — still a duplicate
-    };
-    let b = Payload {
-        run_id: 1,
-        frame_id: 11,
-        gen_ts_ns: 1,
-    };
-    let c = Payload {
-        run_id: 2,
-        frame_id: 10,
-        gen_ts_ns: 1,
-    };
-    let mut into = vec![a];
-    merge_payloads(&mut into, vec![a_dup, b, c]);
-    assert_eq!(
-        into.len(),
-        3,
-        "a_dup collapses onto a; b and c are new: {into:?}"
-    );
-    assert!(into.contains(&a) && into.contains(&b) && into.contains(&c));
-}
-
-#[test]
 fn render_centers_qr_and_writes_gray_bgra() {
     // Asymmetric canvas so x- and y-centering are exercised distinctly.
     let p = Payload {
@@ -507,15 +460,8 @@ fn cam1_burn_lands_bottom_center_clear_of_top_dualqr_and_bottom_corner_burns() {
         run_id: 911_001,
         frame_id: 1,
         gen_ts_ns: 1,
-    }
-    .encode();
-    let code = QrCode::with_error_correction_level(s.as_bytes(), EcLevel::H).unwrap();
-    let qr: GrayImage = code
-        .render::<Luma<u8>>()
-        .min_dimensions(qpx, qpx)
-        .max_dimensions(qpx, qpx)
-        .quiet_zone(true)
-        .build();
+    };
+    let qr = render_payload_qr(&s, qpx);
     let (qw, qh) = (qr.width(), qr.height());
     let (ox, oy) = cam1_burn_origin(w, h, qw, qh);
     let (cam1_l, cam1_r, cam1_t, cam1_b) = (ox, ox + qw, oy, oy + qh);
@@ -559,13 +505,7 @@ fn cam1_burn_only_touches_its_own_rectangle_leaving_the_rest_clean() {
     let mut frame = original.clone();
     burn_qr_yuyv(&mut frame, w, h, w * 2, &p, CAM1_BURN_QR_PX);
 
-    let qr: GrayImage = QrCode::with_error_correction_level(p.encode().as_bytes(), EcLevel::H)
-        .unwrap()
-        .render::<Luma<u8>>()
-        .min_dimensions(CAM1_BURN_QR_PX, CAM1_BURN_QR_PX)
-        .max_dimensions(CAM1_BURN_QR_PX, CAM1_BURN_QR_PX)
-        .quiet_zone(true)
-        .build();
+    let qr = render_payload_qr(&p, CAM1_BURN_QR_PX);
     let (qw, qh) = (qr.width(), qr.height());
     let (ox, oy) = cam1_burn_origin(w, h, qw, qh);
 

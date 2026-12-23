@@ -371,6 +371,14 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 [[package]]
 name = "burn-geom"
 version = "1.9.37"
+dependencies = [
+ "crc",
+ "image",
+ "qrcode",
+ "rqrr",
+ "serde",
+ "tracing",
+]
 
 [[package]]
 name = "bytemuck"
@@ -2822,7 +2830,6 @@ dependencies = [
  "burn-geom",
  "camera-box-jxs",
  "clap",
- "crc",
  "criterion",
  "drm",
  "drm-ffi",
@@ -2836,7 +2843,6 @@ dependencies = [
  "preview-layout",
  "proptest",
  "qpsk-marker",
- "qrcode",
  "rig-core",
  "rig-service",
  "rqrr",

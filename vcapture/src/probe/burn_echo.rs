@@ -31,6 +31,7 @@
 use crate::burn_regions::node_burn_in_own_slot;
 use crate::probe::payload::Payload;
 use crate::probe::qr::{merge_payloads, DecodePath};
+pub use burn_geom::code_read::{payloads, LocatedPayload};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// One recording frame's decode (`qr::decode_qr_luma_all_fast_then_robust_gated`): the payloads
@@ -52,27 +53,6 @@ pub enum NodeBurnGate {
     Off,
 }
 
-/// One decoded payload plus the centre of its rqrr grid (the mean of the four corners), in pixels
-/// of the image it was read from. [`LocatedPayload::in_frame`] maps a crop's read back to the frame.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LocatedPayload {
-    pub payload: Payload,
-    pub cx: f64,
-    pub cy: f64,
-}
-
-impl LocatedPayload {
-    /// The same read in frame pixels, for an image cropped at `(x0, y0)` and then resized so that
-    /// one decoded pixel spans `scale_x` x `scale_y` crop pixels (1.0 when not resized).
-    pub fn in_frame(self, x0: u32, y0: u32, scale_x: f64, scale_y: f64) -> Self {
-        LocatedPayload {
-            payload: self.payload,
-            cx: f64::from(x0) + self.cx * scale_x,
-            cy: f64::from(y0) + self.cy * scale_y,
-        }
-    }
-}
-
 /// Map every read of one crop back to frame pixels (see [`LocatedPayload::in_frame`]).
 pub fn reads_in_frame(
     reads: Vec<LocatedPayload>,
@@ -85,11 +65,6 @@ pub fn reads_in_frame(
         .into_iter()
         .map(|r| r.in_frame(x0, y0, scale_x, scale_y))
         .collect()
-}
-
-/// The payloads of `reads`, in order, positions dropped.
-pub fn payloads(reads: Vec<LocatedPayload>) -> Vec<Payload> {
-    reads.into_iter().map(|r| r.payload).collect()
 }
 
 /// Split the reads of one pass (frame pixels, on a `frame_w`x`frame_h` frame) into the payloads
