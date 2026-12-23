@@ -137,7 +137,10 @@ fn run_emit(
     log: &Mutex<QpskMarkerLog>,
     mut log_file: Option<File>,
 ) -> Result<()> {
-    let io = pcm.io_i16()?;
+    let card = Card {
+        pcm: &pcm,
+        io: pcm.io_i16()?,
+    };
     let sr = params.sample_rate as i64;
     // Pre-render all 256 marker signals once (stereo i16). The emit loop just picks one — no
     // per-marker float work on the audio thread.
@@ -188,10 +191,10 @@ fn run_emit(
                     eprintln!("[qpsk-marker] incremental marker log flush failed: {e:#}");
                 }
             }
-            write_all(&pcm, &io, &markers[index as usize])?;
+            write_all(&card, &markers[index as usize])?;
         } else {
             // Keep the stream alive & self-paced (blocking write) — never let the ring drain.
-            write_all(&pcm, &io, &silence)?;
+            write_all(&card, &silence)?;
         }
     }
     Ok(())
@@ -201,15 +204,38 @@ fn run_emit(
 /// the refresh tick while keeping the ring fed.
 const SILENCE_FRAMES: usize = 1024;
 
+/// The sound card, as the emit loop needs it.
+trait Output {
+    /// Blocks until there is room; how many frames of the interleaved stereo it took.
+    fn write(&self, stereo: &[i16]) -> alsa::Result<usize>;
+    /// Make it ready again after a failed write.
+    fn recover(&self, e: alsa::Error);
+}
+
+struct Card<'a> {
+    pcm: &'a PCM,
+    io: alsa::pcm::IO<'a, i16>,
+}
+
+impl Output for Card<'_> {
+    fn write(&self, stereo: &[i16]) -> alsa::Result<usize> {
+        self.io.writei(stereo)
+    }
+
+    fn recover(&self, e: alsa::Error) {
+        self.pcm.recover(e.errno(), true).ok();
+        self.pcm.prepare().ok();
+    }
+}
+
 /// Blocking interleaved write of the whole stereo buffer, recovering once from an underrun so a
 /// transient hiccup never kills the stream.
-fn write_all(pcm: &PCM, io: &alsa::pcm::IO<'_, i16>, stereo: &[i16]) -> Result<()> {
-    match io.writei(stereo) {
+fn write_all(out: &impl Output, stereo: &[i16]) -> Result<()> {
+    match out.write(stereo) {
         Ok(_) => Ok(()),
         Err(e) => {
-            pcm.recover(e.errno(), true).ok();
-            pcm.prepare().ok();
-            io.writei(stereo)
+            out.recover(e);
+            out.write(stereo)
                 .map(|_| ())
                 .context("ALSA writei after recover")
         }
@@ -241,3 +267,7 @@ fn open_playback(device: &str, sample_rate: u32) -> Result<PCM> {
     }
     Ok(pcm)
 }
+
+#[cfg(test)]
+#[path = "qpsk_emit_tests.rs"]
+mod tests;
