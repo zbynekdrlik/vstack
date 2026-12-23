@@ -690,8 +690,10 @@ pub struct NdiSender {
 impl NdiSender {
     /// Create a new NDI sender with the specified source name and frame rate
     pub fn new(name: &str, frame_rate: FrameRate) -> Result<Self> {
-        let lib = NdiLib::load()?;
+        Self::with_lib(NdiLib::load()?, name, frame_rate)
+    }
 
+    fn with_lib(lib: NdiLib, name: &str, frame_rate: FrameRate) -> Result<Self> {
         let ndi_name = CString::new(name).unwrap();
 
         let create_settings = NDIlib_send_create_t {

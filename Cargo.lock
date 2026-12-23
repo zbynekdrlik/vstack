@@ -180,6 +180,7 @@ dependencies = [
  "libc",
  "libloading",
  "rig-core",
+ "rustix 1.1.6",
  "tracing",
  "v4l",
 ]

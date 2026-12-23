@@ -1,0 +1,102 @@
+//! vstack#155: the port of a sender, with real sockets behind the stand-in SDK.
+
+use super::*;
+use rustix::net::{bind, listen, socket, AddressFamily, SocketType};
+use std::io::{ErrorKind, Read};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
+
+/// The sockets of one sender, as the SDK has them: it binds without `SO_REUSEADDR`, and ends its
+/// connections in the orderly way.
+pub(super) struct SdkSocket {
+    first: u16,
+    listener: Option<TcpListener>,
+    accepted: Vec<TcpStream>,
+}
+
+/// As the SDK binds: what a connection of before still holds is not to be had.
+fn plain(port: u16) -> std::io::Result<TcpListener> {
+    let fd = socket(AddressFamily::INET, SocketType::STREAM, None)?;
+    bind(&fd, &SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))?;
+    listen(&fd, 8)?;
+    Ok(fd.into())
+}
+
+impl SdkSocket {
+    /// Each test process begins at another port.
+    fn new() -> Self {
+        Self {
+            first: 5961 + (std::process::id() % 900) as u16,
+            listener: None,
+            accepted: Vec::new(),
+        }
+    }
+
+    pub(super) fn create(&mut self) {
+        self.listener = (self.first..).find_map(|port| plain(port).ok());
+    }
+
+    pub(super) fn destroy(&mut self) {
+        for c in self.accepted.drain(..) {
+            let _ = c.shutdown(std::net::Shutdown::Both);
+            // the other side ends too before it is closed
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.listener = None;
+    }
+
+    fn port(&self) -> u16 {
+        let address = self.listener.as_ref().unwrap().local_addr();
+        address.unwrap().port()
+    }
+}
+
+fn sender() -> NdiSender {
+    with_fake(|f| {
+        f.create_result = SENDER;
+        f.socket = Some(SdkSocket::new());
+    });
+    let rate = FrameRate {
+        numerator: 60,
+        denominator: 1,
+    };
+    NdiSender::with_lib(fake_lib(), "CAM-T (usb)", rate).unwrap()
+}
+
+/// The port that the stand-in SDK took.
+fn taken() -> u16 {
+    with_fake(|f| f.socket.as_ref().unwrap().port())
+}
+
+/// A receiver that is connected to the sender. It ends its side when the sender does.
+fn receiver() -> std::thread::JoinHandle<std::io::Result<usize>> {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, taken())).unwrap();
+    with_fake(|f| {
+        let socket = f.socket.as_mut().unwrap();
+        let accepted = socket.listener.as_ref().unwrap().accept().unwrap();
+        socket.accepted.push(accepted.0);
+    });
+    std::thread::spawn(move || stream.read(&mut [0; 1]))
+}
+
+#[test]
+fn a_sender_that_ends_with_receivers_connected_leaves_its_port_free() {
+    let s = sender();
+    let port = taken();
+    let receivers = [receiver(), receiver()];
+    drop(s);
+    for r in receivers {
+        let end = r.join().unwrap().map_err(|e| e.kind());
+        assert_eq!(end, Err(ErrorKind::ConnectionReset));
+    }
+    plain(port).expect("the port is free at once");
+}
+
+#[test]
+fn a_re_announced_sender_can_have_its_port_again() {
+    let mut s = sender();
+    let port = taken();
+    let receiver = receiver();
+    s.reannounce_now(sig(&["10.77.9.70"])).unwrap();
+    receiver.join().unwrap().expect_err("a reset");
+    assert_eq!(taken(), port);
+}
