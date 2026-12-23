@@ -977,3 +977,45 @@ fn a_sender_clock_set_back_by_a_second_starts_the_refreshes_over() {
         assert_eq!(put(due + us(500)), fate, "{back}");
     }
 }
+
+/// The picture `ms` after the first, as the sender stamped it on one output.
+fn handed(ms: f64) -> i64 {
+    code(0) + (ms * 10_000.0) as i64
+}
+
+/// What each output's picture is due by: the stamp of the screen that asked first.
+#[test]
+fn a_picture_stamped_a_little_later_on_another_output_is_the_same_one() {
+    let w = Wall::default();
+    let t = Instant::now() + Duration::from_secs(1);
+    let put = |k: &str, ms: f64, came: u64| w.place(&key(k), handed(ms), t + us(came), RESERVE);
+    let first = put("A", 0.0, 0);
+    assert_eq!(first.2, handed(0.0));
+    assert_eq!(put("B", 1.8, 2_000), first);
+    assert_eq!(put("C", 7.9, 8_000), first);
+    // the next one: screen C has it first
+    let next = put("C", 21.0, 21_000);
+    assert_eq!(next.2, handed(21.0));
+    assert_eq!(put("A", 16.7, 21_500), next);
+    assert_eq!(put("B", 17.5, 22_000), next);
+    // 8 ms and more after it is another picture
+    assert_eq!(put("A", 33.0, 33_000).2, handed(33.0));
+    assert_eq!(put("B", 41.0, 41_000).2, handed(41.0));
+    assert!(!w.shown(&key("A"), first.2, t, PERIOD));
+    assert!(w.shown(&key("B"), first.2, t + PERIOD, PERIOD));
+}
+
+#[test]
+fn the_nearest_picture_the_screen_has_not_had_is_the_same_one() {
+    let w = Wall::default();
+    let t = Instant::now() + Duration::from_secs(1);
+    let put = |k: &str, ms: f64| w.place(&key(k), handed(ms), t + us(20_000), RESERVE).2;
+    // two pictures sent close after each other on every output
+    assert_eq!(put("A", 0.0), handed(0.0));
+    assert_eq!(put("A", 5.0), handed(5.0));
+    assert_eq!(put("B", 4.0), handed(5.0));
+    // B's own is behind it, and it has had that one: a picture of its own
+    assert_eq!(put("B", 6.0), handed(6.0));
+    assert_eq!(put("C", 1.0), handed(0.0));
+    assert_eq!(put("C", 2.0), handed(5.0));
+}

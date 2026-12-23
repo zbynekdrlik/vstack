@@ -112,6 +112,12 @@ impl HeldVideo {
         self.frame.timestamp
     }
 
+    /// When the sending machine handed the picture to NDI, by its own clock (100 ns units); the
+    /// timecode when the SDK has no such moment.
+    pub fn handed_over_100ns(&self) -> i64 {
+        self.timecode_100ns()
+    }
+
     /// How long one picture lasts at the source's frame rate; zero when it names none.
     pub fn duration(&self) -> Duration {
         let (n, d) = (self.frame.frame_rate_n, self.frame.frame_rate_d);

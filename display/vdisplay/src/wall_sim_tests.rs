@@ -2,6 +2,8 @@
 //! clock of its own: the real [`Wall`], [`Mailbox`], [`Pool`] and [`Shared`], three outputs and a
 //! sender as uneven as Resolume Arena. It says where each lost picture went.
 
+use std::collections::HashMap;
+
 use super::*;
 use crate::present::Acquire;
 use crate::wall::Wall;
@@ -34,6 +36,8 @@ struct Sender {
     wobble: f64,
     /// Each output's timecodes wobble by themselves.
     apart: bool,
+    /// The pictures are stamped as they are handed to NDI, one output after the other.
+    handed: bool,
     /// How late the pictures arrive (ms, up to): each output's own part, and all three's.
     own: f64,
     common: f64,
@@ -48,6 +52,8 @@ struct Count {
     shown: u64,
     late: u64,
     apart: u64,
+    /// Pictures no other output got, by the wall's count.
+    alone: u64,
     lost: [u64; Lost::LINE.len()],
     /// The longest from its arrival to its refresh (ns).
     delay: i64,
@@ -67,6 +73,10 @@ struct Output {
     refreshed: Option<Instant>,
     wake: i64,
     n: Count,
+    /// The sender's number of each stamp and of each drawn buffer, and the refresh it showed in.
+    numbers: HashMap<i64, i64>,
+    drawn: HashMap<usize, i64>,
+    showed: HashMap<i64, i64>,
 }
 
 fn run(sender: Sender, reserve_ms: u64, secs: i64) -> [Count; 3] {
@@ -99,6 +109,9 @@ fn run(sender: Sender, reserve_ms: u64, secs: i64) -> [Count; 3] {
                 refreshed: None,
                 wake: i64::MAX,
                 n: Count::default(),
+                numbers: HashMap::new(),
+                drawn: HashMap::new(),
+                showed: HashMap::new(),
             }
         })
         .collect();
@@ -116,9 +129,16 @@ fn run(sender: Sender, reserve_ms: u64, secs: i64) -> [Count; 3] {
             } else {
                 wobble
             };
-            let code = 17_000_000_000_000_000 + (place + own) / 100;
+            // out2 0.7 to 3.6 ms and out3 1.4 to 5 ms after out1, most of them near the lower end
+            let handed = match (sender.handed, i) {
+                (true, 1) => 700_000 + dice.upto(1.0) * dice.upto(2.9) / MS,
+                (true, 2) => 1_400_000 + dice.upto(1.0) * dice.upto(3.6) / MS,
+                _ => 0,
+            };
+            let code = 17_000_000_000_000_000 + (place + own + handed) / 100;
+            o.numbers.insert(code, n);
             let third = if i == 2 { sender.third } else { 0.0 };
-            let come = place + common + dice.upto(sender.own) + (third * MS as f64) as i64;
+            let come = place + common + handed + dice.upto(sender.own) + (third * MS as f64) as i64;
             last[i] = come.max(last[i] + MS / 2);
             o.arrivals.push_back((last[i], code));
         }
@@ -166,6 +186,7 @@ fn run(sender: Sender, reserve_ms: u64, secs: i64) -> [Count; 3] {
                         continue;
                     }
                 };
+                o.drawn.insert(idx, o.numbers[&code]);
                 let mut drawn = Drawn::new(idx, 1920 * 1080 * 2, &o.pool);
                 (drawn.stamp, drawn.wait) = (stamp, due.saturating_duration_since(arrived));
                 let took = crate::present::pace(left).as_nanos() as i64;
@@ -179,6 +200,7 @@ fn run(sender: Sender, reserve_ms: u64, secs: i64) -> [Count; 3] {
                 let delay = at(now).duration_since(arrived).as_nanos() as i64;
                 o.n.delay = o.n.delay.max(delay);
                 o.n.apart += u64::from(apart);
+                o.showed.insert(o.drawn[&drawn.idx], stamp);
                 o.n.shown += 1;
                 o.refreshed = Some(at(stamp));
                 o.on_screen = Some(drawn);
@@ -201,12 +223,21 @@ fn run(sender: Sender, reserve_ms: u64, secs: i64) -> [Count; 3] {
             }
         }
     }
+    // the wall's own count against the sender's numbers
+    let split = |n: &i64, t: &i64| {
+        let others = outs.iter().filter_map(|o| o.showed.get(n));
+        others.into_iter().any(|o| (o - t).abs() * 2 > PERIOD)
+    };
+    let split = (outs[0].showed.iter()).filter(|(n, t)| split(n, t)).count() as u64;
+    let counted: u64 = outs.iter().map(|o| o.n.apart).sum();
+    assert!(split <= counted, "{split} apart, {counted} counted");
     [0, 1, 2].map(|i| tally(&outs[i]))
 }
 
 fn tally(o: &Output) -> Count {
     let lost = o.c.lost.each_ref().map(|a| a.load(Ordering::Relaxed));
-    Count { lost, ..o.n }
+    let alone = o.c.wall_alone.load(Ordering::Relaxed);
+    Count { lost, alone, ..o.n }
 }
 
 /// Resolume Arena on 22.12.2026 at the box: 54 of 60 a second, up to 27 ms late, its timecodes
@@ -216,6 +247,7 @@ const ARENA: Sender = Sender {
     skips: 0.1,
     wobble: 3.0,
     apart: false,
+    handed: false,
     own: 4.0,
     common: 20.0,
     third: 8.0,
@@ -264,6 +296,24 @@ fn an_uneven_sender_that_leaves_refreshes_free_loses_no_picture_that_came_in_tim
                 // one refresh later at most
                 assert!(n.delay < longest(reserve) + PERIOD, "{what}");
             }
+        }
+    }
+}
+
+/// Arena on 23.12.2026: no two outputs had a stamp in common, and every picture was one no other
+/// output got.
+#[test]
+fn outputs_whose_stamps_lie_some_ms_apart_show_a_picture_in_one_refresh() {
+    let sender = Sender {
+        handed: true,
+        ..ARENA
+    };
+    for reserve in [40, 55] {
+        for n in run(sender, reserve, SECS) {
+            let what = format!("{reserve} ms: {n:?}");
+            assert!(n.alone <= 1, "{what}");
+            assert!(n.apart <= 1, "{what}");
+            assert!(n.lost.iter().sum::<u64>() <= 1, "{what}");
         }
     }
 }
