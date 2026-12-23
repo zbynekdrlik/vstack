@@ -1040,3 +1040,34 @@ fn another_sender_s_picture_that_comes_after_the_reserve_is_not_the_same_one() {
         assert_eq!(told, behind > 30, "{behind} ms behind");
     }
 }
+
+/// The way back out of the span to the nanosecond: 4.8 ms where the outputs' refreshes leave it,
+/// less where they lie further apart, so that a part of the period stays clear, and never under
+/// 1 ms.
+#[test]
+fn the_way_back_out_of_the_span_leaves_a_part_of_the_period() {
+    let period = 16_666_667;
+    for (first, last, reach) in [
+        (0, 0, 4_800_000),
+        // 16.666667 less the span of 12.5 ms and the 1 ms that stays
+        (-1_000_000, 6_000_000, 3_166_667),
+        (-1_000_000, 9_000_000, 1_000_000),
+    ] {
+        let from = 5 * period;
+        let span = Span {
+            from,
+            period,
+            first,
+            last,
+        };
+        let start = from + first - BEFORE_NS;
+        let out = |due: i64| {
+            let mut moved = true;
+            let to = span.clear(due, &mut moved);
+            assert_eq!(moved, to != due);
+            to
+        };
+        assert_eq!(out(start - reach), from + last + AFTER_NS, "{reach}");
+        assert_eq!(out(start - reach - 1), start - reach - 1, "{reach}");
+    }
+}
