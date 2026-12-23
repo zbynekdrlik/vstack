@@ -151,7 +151,7 @@ fn run(sender: Sender, reserve_ms: u64, secs: i64) -> [Count; 3] {
                 let Some((code, arrived)) = o.mailbox.take(Duration::ZERO) else {
                     break;
                 };
-                let Some(due) = o.seat.due(code, arrived, reserve, &o.c) else {
+                let Some((due, stamp)) = o.seat.due(code, arrived, reserve, &o.c) else {
                     continue;
                 };
                 let left = due.saturating_duration_since(at(now));
@@ -167,7 +167,7 @@ fn run(sender: Sender, reserve_ms: u64, secs: i64) -> [Count; 3] {
                     }
                 };
                 let mut drawn = Drawn::new(idx, 1920 * 1080 * 2, &o.pool);
-                (drawn.timecode, drawn.wait) = (code, due.saturating_duration_since(arrived));
+                (drawn.stamp, drawn.wait) = (stamp, due.saturating_duration_since(arrived));
                 let took = crate::present::pace(left).as_nanos() as i64;
                 let due = due.duration_since(base).as_nanos() as i64;
                 o.drawing = Some((now + took, drawn, due, arrived));
@@ -175,7 +175,7 @@ fn run(sender: Sender, reserve_ms: u64, secs: i64) -> [Count; 3] {
             if o.flipping.as_ref().is_some_and(|f| f.0 <= now) {
                 let (_, stamp, drawn, arrived) = o.flipping.take().unwrap();
                 let period = Duration::from_nanos(PERIOD as u64);
-                let apart = wall.shown(&o.seat.key, drawn.timecode, at(stamp), period);
+                let apart = wall.shown(&o.seat.key, drawn.stamp, at(stamp), period);
                 let delay = at(now).duration_since(arrived).as_nanos() as i64;
                 o.n.delay = o.n.delay.max(delay);
                 o.n.apart += u64::from(apart);

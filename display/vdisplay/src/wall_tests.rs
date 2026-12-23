@@ -773,7 +773,7 @@ impl One {
         // the outputs go on refreshing
         self.w
             .shown(&key("A"), 0, self.t + PERIOD * (n as u32 - 3), PERIOD);
-        let (due, fate) = self.w.place(&key(k), stamp, at, RESERVE);
+        let (due, fate, _) = self.w.place(&key(k), stamp, at, RESERVE);
         let since = (due - self.t).as_nanos() - 1_500_000;
         let shown = (since / PERIOD.as_nanos() + 1) as u64;
         ((fate != Fate::LeftOut).then_some(shown), fate)

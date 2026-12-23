@@ -231,19 +231,20 @@ impl Wall {
 
     /// When the picture stamped `timecode` (100 ns units) that arrived `at` on screen `key` is
     /// due: the same for every screen, `reserve` after the least delayed arrival, or a refresh
-    /// later where that one is taken.
+    /// later where that one is taken. The last is the stamp every screen knows it by.
     pub fn place(
         &self,
         key: &Arc<str>,
         timecode: i64,
         at: Instant,
         reserve: Duration,
-    ) -> (Instant, Fate) {
+    ) -> (Instant, Fate, i64) {
         let at = self.ns(at);
         let (due, fate) = self
             .lock()
             .due(key, timecode, at, reserve.as_nanos() as i64);
-        (self.base + Duration::from_nanos(due.max(0) as u64), fate)
+        let due = self.base + Duration::from_nanos(due.max(0) as u64);
+        (due, fate, timecode)
     }
 
     /// How many of screen `key`'s pictures no other screen got: the screens keep step only by
@@ -581,16 +582,16 @@ impl Seat {
         Some(Duration::from_millis(ms.into()))
     }
 
-    /// When the wall shows the screen's picture stamped `timecode` that arrived `at`; `None` =
-    /// on no screen (counted lost).
+    /// When the wall shows the screen's picture stamped `timecode` that arrived `at`, and the stamp
+    /// it goes by on every screen; `None` = on no screen (counted lost).
     pub fn due(
         &self,
         timecode: i64,
         at: Instant,
         reserve: Duration,
         counters: &Counters,
-    ) -> Option<Instant> {
-        let (due, fate) = self.wall.place(&self.key, timecode, at, reserve);
+    ) -> Option<(Instant, i64)> {
+        let (due, fate, stamp) = self.wall.place(&self.key, timecode, at, reserve);
         let alone = self.wall.alone(&self.key);
         counters.wall_alone.store(alone, Ordering::Relaxed);
         match fate {
@@ -601,7 +602,7 @@ impl Seat {
                 return None;
             }
         }
-        Some(due)
+        Some((due, stamp))
     }
 
     /// Why the screen cannot keep step with its wall.
