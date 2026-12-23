@@ -165,3 +165,15 @@ fn a_receiver_that_comes_back_at_once_finds_nobody() {
     assert!(!back.join().unwrap(), "it was let in again");
     plain(port).expect("the port is free at once");
 }
+
+#[test]
+fn it_is_told_how_many_connections_were_ended() {
+    let s = sender();
+    let receivers = [receiver(), receiver()];
+    let port = s.port().unwrap();
+    assert_eq!(send_port::reset(port).unwrap(), 2);
+    assert_eq!(send_port::reset(port).unwrap(), 0, "none is left");
+    for r in receivers {
+        r.join().unwrap().expect_err("a reset");
+    }
+}
