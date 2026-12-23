@@ -95,9 +95,16 @@ fn main() -> anyhow::Result<()> {
     let mut receiver = NdiReceiver::connect(NAME, 10)?;
     let (mut seen, mut blocks, mut wrong, mut next) = (0u64, 0u64, 0u64, None);
     let mut counted = 0;
-    let end = Instant::now() + Duration::from_secs(secs);
+    // the connection takes up to 2 s: the time runs from the first frame
+    let mut end = Instant::now() + Duration::from_secs(10);
+    let mut connected = false;
     while Instant::now() < end {
-        match receiver.capture(100)? {
+        let frame = receiver.capture(100)?;
+        if frame.is_some() && !connected {
+            connected = true;
+            end = Instant::now() + Duration::from_secs(secs);
+        }
+        match frame {
             Some(Received::Video(_)) => seen += 1,
             Some(Received::Audio(a)) => {
                 blocks += 1;
