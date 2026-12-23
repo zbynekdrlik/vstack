@@ -37,6 +37,7 @@
 //! Exit code: 0 on PASS for every verdict, non-zero on ANY fail.
 
 use anyhow::{Context, Result};
+use camera_box::av_flip_time;
 use camera_box::av_window::{self, AvSyncVerdict};
 use camera_box::frozen_leg::SegmentLeg;
 use camera_box::offline_ack;
@@ -68,7 +69,9 @@ use camera_box::probe::recording_segments::{
 use camera_box::probe::recording_verdict::{
     cam_strih_assessment, verdict, FrameTick, RecordingVerdict, VerdictConfig,
 };
-use camera_box::qpsk_marker::{av_offset_candidates_deduped, DEDUPE_SAME_FID_WINDOW_S};
+use camera_box::qpsk_marker::{
+    av_offset_candidates_deduped, dedupe_same_fid_candidates, DEDUPE_SAME_FID_WINDOW_S,
+};
 use camera_box::self_heal_attribution::{
     attribute_self_heal, SelfHealAttributionReport, SelfHealResetEvent,
 };
@@ -2592,6 +2595,40 @@ fn parse_painter_flip_str(text: &str) -> Result<(HashMap<u32, i64>, HashMap<u32,
         flip_by_tick.insert(tick, flip);
     }
     Ok((gen_by_tick, flip_by_tick))
+}
+
+/// vstack#145 — the run's A/V without the walk of cam2's free-running display, for the report only:
+/// the median residual of the `cameras` with a measured value (today's `residual_median_ms` also
+/// counts derived ones), and the wait taken off the first and the last shown number. The wait rises
+/// with the fast display, so a fall between them = the recording holds the step. `null` without a
+/// flip time for the shown numbers.
+fn flip_corrected_summary(
+    delays: Option<&av_flip_time::PictureDelays>,
+    residuals_ms: &[f64],
+) -> serde_json::Value {
+    let Some(d) = delays else {
+        println!(
+            "  A/V without the display's walk: --painter holds no flip time of a shown number"
+        );
+        return serde_json::Value::Null;
+    };
+    let summary = av_window::residual_summary(residuals_ms);
+    println!(
+        "  A/V without the display's walk (vstack#145, report-only): residual median {}, wait \
+         {:.1} -> {:.1} ms",
+        summary
+            .median_ms
+            .map_or("unknown".to_string(), |ms| format!("{ms:.1} ms")),
+        d.first_wait_ms,
+        d.last_wait_ms
+    );
+    serde_json::json!({
+        "cameras": summary.count,
+        "residual_median_ms": summary.median_ms,
+        "residual_spread_ms": summary.spread_ms,
+        "first_wait_ms": d.first_wait_ms,
+        "last_wait_ms": d.last_wait_ms,
+    })
 }
 
 /// Read + parse the painter flip-time maps from a file (see [`parse_painter_flip_str`]).
@@ -7143,6 +7180,8 @@ fn build_and_print_verdict_with_stream_diffs(
                     // #1178: per-camera residuals (measured/effective − expected calibrated
                     // video-leg) collected for the report-only cross-camera residual summary.
                     let mut av_residuals: Vec<f64> = Vec::new();
+                    // vstack#145: the residuals without the display's walk, measured cameras only.
+                    let mut flip_residuals: Vec<f64> = Vec::new();
                     // #855/#861 fail-closed floor: how many cameras were actually JUDGED (not
                     // ack-excluded). An ack list covering EVERY camera would otherwise leave the
                     // AND-fold vacuously true — the one lever that could silently disable the
@@ -7154,7 +7193,31 @@ fn build_and_print_verdict_with_stream_diffs(
                     // (CAMERA_UNDER_TEST_NODES lists cam2 second, not first).
                     let mut cam_syncs: std::collections::HashMap<&str, av_window::CameraAvSync> =
                         std::collections::HashMap::new();
+                    // vstack#145: the same pools with the walking wait of cam2's display taken out
+                    // (`av_flip_time`), reported beside today's values and never judged.
+                    let whole_ticks = av_window::window_ticks(
+                        &stream_frames
+                            .iter()
+                            .map(|f| (f.frame_index, f.tick))
+                            .collect::<Vec<_>>(),
+                        av.fps,
+                        av.video_start_s,
+                    );
+                    let picture_delays =
+                        av_flip_time::PictureDelays::new(&whole_ticks, &painter_flip_by_tick);
+                    let flip_candidates = |ticks: &[(u32, f64)]| -> Vec<f64> {
+                        let found = picture_delays
+                            .as_ref()
+                            .map(|d| d.candidates(&av.emit_log, &av.audio_markers, ticks));
+                        dedupe_same_fid_candidates(
+                            &found.unwrap_or_default(),
+                            DEDUPE_SAME_FID_WINDOW_S,
+                        )
+                    };
+                    let mut flip_syncs: std::collections::HashMap<&str, av_window::CameraAvSync> =
+                        std::collections::HashMap::new();
                     for &camera in CAMERA_UNDER_TEST_NODES.iter() {
+                        let mut per_window_flip: Vec<Vec<f64>> = Vec::new();
                         // cam2 is the emitter/painter itself: it has NO own schedule window where
                         // the optical dual-QR is visible (cam2's OWN camera does not film its own
                         // monitor — only cam1/cam3/cam4/cam5/cam6 do, each during THEIR window,
@@ -7169,23 +7232,16 @@ fn build_and_print_verdict_with_stream_diffs(
                         let whole_recording = camera == "cam2";
                         let (windows_matched, per_window_candidates): (usize, Vec<Vec<f64>>) =
                             if whole_recording {
-                                let ticks = av_window::window_ticks(
-                                    &stream_frames
-                                        .iter()
-                                        .map(|f| (f.frame_index, f.tick))
-                                        .collect::<Vec<_>>(),
-                                    av.fps,
-                                    av.video_start_s,
-                                );
                                 // #733 — deduped: collapse near-simultaneous duplicate decodes of
                                 // the SAME marker (a real-data audit found 37-84ms-apart same-fid
                                 // pairs) before clustering.
                                 let cands = av_offset_candidates_deduped(
                                     &av.emit_log,
                                     &av.audio_markers,
-                                    &ticks,
+                                    &whole_ticks,
                                     DEDUPE_SAME_FID_WINDOW_S,
                                 );
+                                per_window_flip.push(flip_candidates(&whole_ticks));
                                 (1, vec![cands])
                             } else {
                                 let mut matched = 0usize;
@@ -7203,6 +7259,7 @@ fn build_and_print_verdict_with_stream_diffs(
                                         av.fps,
                                         av.video_start_s,
                                     );
+                                    per_window_flip.push(flip_candidates(&ticks));
                                     per_window.push(av_offset_candidates_deduped(
                                         &av.emit_log,
                                         &av.audio_markers,
@@ -7219,6 +7276,15 @@ fn build_and_print_verdict_with_stream_diffs(
                             args.av_cluster_tol_ms,
                         );
                         cam_syncs.insert(camera, cam_sync);
+                        flip_syncs.insert(
+                            camera,
+                            av_window::pool_camera_av_sync(
+                                windows_matched,
+                                &per_window_flip,
+                                av_window::MIN_AV_SAMPLES,
+                                args.av_cluster_tol_ms,
+                            ),
+                        );
                     }
                     // #714: cam2's own measured offset — the anchor every Unknown non-cam2
                     // camera's derived estimate re-centers against below. `None` when cam2 itself
@@ -7375,6 +7441,19 @@ fn build_and_print_verdict_with_stream_diffs(
                             cam_json["residual_offset_ms"] = serde_json::json!(residual);
                             av_residuals.push(residual);
                         }
+                        if picture_delays.is_some() {
+                            let flip = &flip_syncs[camera];
+                            let residual = flip
+                                .av_offset_ms
+                                .map(|ms| av_window::residual_offset_ms(ms, args.av_expected_ms));
+                            flip_residuals.extend(residual);
+                            cam_json["flip_corrected"] = serde_json::json!({
+                                "av_offset_ms": flip.av_offset_ms,
+                                "mad_ms": flip.mad_ms,
+                                "cluster_samples": flip.cluster_samples,
+                                "residual_offset_ms": residual,
+                            });
+                        }
                         if let Some(d) = &derived {
                             // #714: a DERIVED estimate is reported under its OWN fields, never
                             // written into `av_offset_ms`/`mad_ms` (which stay null — those are
@@ -7476,6 +7555,10 @@ fn build_and_print_verdict_with_stream_diffs(
                     av_json.insert(
                         "residual_spread_ms".to_string(),
                         serde_json::json!(av_residual_summary.spread_ms),
+                    );
+                    av_json.insert(
+                        "flip_corrected".to_string(),
+                        flip_corrected_summary(picture_delays.as_ref(), &flip_residuals),
                     );
                     av_json.insert("gate_pass".to_string(), serde_json::json!(av_all_pass));
                     // #861: unambiguous machine-readable flag alongside `gate_pass` — whether this
@@ -13227,14 +13310,117 @@ mod tests {
         build_all_cambox_av_sync_fixture_with_ack(tag, cameras, av, av_expected_ms, "", None)
     }
 
-    /// #855 — same as [`build_all_cambox_av_sync_fixture`], plus a `--offline-ack-cams` value
-    /// (the raw `CAMBOX_OFFLINE_ACK`-format string) threaded through to the CLI args, so a test
-    /// can prove an acked-offline camera is reported EXCLUDED rather than judged. `#861` adds an
-    /// optional `--cam1-capture-stats` sidecar path — a real, TOP-LEVEL, unconditional zero-loss
-    /// signal (`cam2_present -> capture-drop`, `all_pass &= capture_zero`), completely independent
-    /// of the switch-schedule/AV plumbing this fixture otherwise builds — so a test can inject a
-    /// genuine zero-loss defect that must still fail `overall_pass` regardless of the (now
-    /// report-only) A/V-offset term.
+    /// vstack#145 — the fused verdict reports the value without the display's walk beside today's.
+    /// cam2's display runs 17 ppm fast here and each picture waits for its slot of the 60 Hz grid, so
+    /// today's value holds that wait; the corrected one is the picture's 1050 ms less the sound's
+    /// 1100 ms, and neither the gate nor today's numbers change.
+    #[test]
+    fn all_cambox_av_sync_reports_the_value_without_the_displays_walk_145() {
+        const GRID_NS: f64 = 1e9 / 60.0;
+        const START_NS: i64 = 1_798_000_200_000_000_000;
+        // the shown numbers are 1000, 1001, .. one a frame at 30 fps (the fixture's), so the display
+        // flips once in two slots; the phase of the first flip is 7 ms
+        let flip = |k: i64| {
+            let period = 2.0 * GRID_NS / (1.0 + 17e-6);
+            START_NS + 7_000_000 + (k as f64 * period) as i64
+        };
+        let wait_ms =
+            |k: i64| (15.2 - (flip(k) as f64).rem_euclid(GRID_NS) / 1e6).rem_euclid(16.667);
+        let mut painter = String::from("tick,gen_ts_ns,flip_ts_ns\n");
+        for k in 0..40i64 {
+            painter.push_str(&format!(
+                "{},{},{}\n",
+                1000 + k,
+                flip(k) - 16_000_000,
+                flip(k)
+            ));
+        }
+        let emit_log: Vec<(u8, u32, i64)> = (0..40i64)
+            .map(|k| (k as u8, 1000 + k as u32, flip(k) + (k % 16) * 1_000_000))
+            .collect();
+        let audio_markers: Vec<(f64, u8)> = emit_log
+            .iter()
+            // frame 0 lies at 0 s: 1050 ms and its wait after its flip
+            .map(|&(index, _, emit)| {
+                let since_flip_ms = (emit - flip(0)) as f64 / 1e6;
+                (
+                    (since_flip_ms + 1100.0 - 1050.0 - wait_ms(0)) / 1000.0,
+                    index,
+                )
+            })
+            .collect();
+        let av = |markers: &[(f64, u8)]| AvMarkerInputs {
+            fps: 30.0,
+            video_start_s: 0.0,
+            emit_log: emit_log.clone(),
+            audio_preamble_screens_passed: 40,
+            audio_channels: Default::default(),
+            audio_markers: markers.to_vec(),
+        };
+        let cameras: &[(&str, u32, i64)] =
+            &[("CAM1", CAM1B, 800_000_000), ("CAM3", CAM3B, 810_000_000)];
+        let path = std::env::temp_dir().join(format!("vs-145-painter-{}.csv", std::process::id()));
+        std::fs::write(&path, painter).unwrap();
+        let with = build_all_cambox_av_sync_fixture_full(
+            "flip-145",
+            cameras,
+            Some(av(&audio_markers)),
+            -46.0,
+            "",
+            None,
+            Some(&path),
+        );
+        let _ = std::fs::remove_file(&path);
+        let without = build_all_cambox_av_sync_fixture(
+            "no-flip-145",
+            cameras,
+            Some(av(&audio_markers)),
+            -46.0,
+        );
+        let (with, without) = (&with["all_cambox_av_sync"], &without["all_cambox_av_sync"]);
+
+        for camera in ["cam1", "cam2", "cam3"] {
+            let c = &with[camera]["flip_corrected"];
+            let near = |field: &str, want: f64| {
+                let got = c[field].as_f64().unwrap_or(f64::NAN);
+                assert!((got - want).abs() < 0.1, "{camera} {field}: {got}, {with}");
+            };
+            near("av_offset_ms", -50.0);
+            near("residual_offset_ms", -4.0);
+            near("mad_ms", 0.0);
+            let samples = if camera == "cam2" { 40 } else { 20 };
+            assert_eq!(c["cluster_samples"], serde_json::json!(samples), "{with}");
+            for today in ["av_offset_ms", "mad_ms", "residual_offset_ms", "gate_pass"] {
+                assert_eq!(with[camera][today], without[camera][today], "{camera}");
+            }
+            assert!(without[camera].get("flip_corrected").is_none(), "{without}");
+        }
+        assert!(
+            with["cam4"].get("flip_corrected").is_none(),
+            "not scheduled: {with}"
+        );
+        let all = &with["flip_corrected"];
+        assert_eq!(all["cameras"], serde_json::json!(3), "{with}");
+        assert!(
+            (all["residual_median_ms"].as_f64().unwrap() + 4.0).abs() < 0.1,
+            "{with}"
+        );
+        assert!(all["residual_spread_ms"].as_f64().unwrap() < 0.1, "{with}");
+        assert!(
+            (all["first_wait_ms"].as_f64().unwrap() - wait_ms(0)).abs() < 0.01,
+            "{with}"
+        );
+        assert!(
+            (all["last_wait_ms"].as_f64().unwrap() - wait_ms(39)).abs() < 0.01,
+            "{with}"
+        );
+        assert!(
+            without["flip_corrected"].is_null(),
+            "no painter log: {without}"
+        );
+        assert_eq!(with["residual_median_ms"], without["residual_median_ms"]);
+    }
+
     fn build_all_cambox_av_sync_fixture_with_ack(
         tag: &str,
         cameras: &[(&str, u32, i64)],
@@ -13242,6 +13428,34 @@ mod tests {
         av_expected_ms: f64,
         offline_ack_cams: &str,
         cam1_capture_stats: Option<&std::path::Path>,
+    ) -> serde_json::Value {
+        build_all_cambox_av_sync_fixture_full(
+            tag,
+            cameras,
+            av,
+            av_expected_ms,
+            offline_ack_cams,
+            cam1_capture_stats,
+            None,
+        )
+    }
+
+    /// #855 — same as [`build_all_cambox_av_sync_fixture`], plus a `--offline-ack-cams` value
+    /// (the raw `CAMBOX_OFFLINE_ACK`-format string) threaded through to the CLI args, so a test
+    /// can prove an acked-offline camera is reported EXCLUDED rather than judged. `#861` adds an
+    /// optional `--cam1-capture-stats` sidecar path — a real, TOP-LEVEL, unconditional zero-loss
+    /// signal (`cam2_present -> capture-drop`, `all_pass &= capture_zero`), completely independent
+    /// of the switch-schedule/AV plumbing this fixture otherwise builds — so a test can inject a
+    /// genuine zero-loss defect that must still fail `overall_pass` regardless of the (now
+    /// report-only) A/V-offset term. vstack#145 adds the painter's CSV (`--painter`).
+    fn build_all_cambox_av_sync_fixture_full(
+        tag: &str,
+        cameras: &[(&str, u32, i64)],
+        av: Option<AvMarkerInputs>,
+        av_expected_ms: f64,
+        offline_ack_cams: &str,
+        cam1_capture_stats: Option<&std::path::Path>,
+        painter: Option<&std::path::Path>,
     ) -> serde_json::Value {
         use super::{build_and_print_verdict, Cam1Source, DecodedRec};
         use clap::Parser;
@@ -13319,6 +13533,10 @@ mod tests {
         if let Some(stats_path) = cam1_capture_stats {
             argv.push("--cam1-capture-stats".to_string());
             argv.push(stats_path.to_str().unwrap().to_string());
+        }
+        if let Some(path) = painter {
+            argv.push("--painter".to_string());
+            argv.push(path.to_str().unwrap().to_string());
         }
         let args = super::Args::parse_from(argv);
 

@@ -11,6 +11,7 @@ use super::{
 };
 use std::ffi::c_void;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// One SDK receiver instance: `recv_destroy`ed when the receiver and every frame it lent out are
 /// gone.
@@ -104,6 +105,20 @@ impl HeldVideo {
     /// The NDI frame `timecode` (see [`ReceivedFrame::timecode_100ns`]).
     pub fn timecode_100ns(&self) -> i64 {
         self.frame.timecode
+    }
+
+    /// The SDK's `timestamp` (see [`super::ReceivedAudio::timestamp_100ns`]).
+    pub fn timestamp_100ns(&self) -> i64 {
+        self.frame.timestamp
+    }
+
+    /// How long one picture lasts at the source's frame rate; zero when it names none.
+    pub fn duration(&self) -> Duration {
+        let (n, d) = (self.frame.frame_rate_n, self.frame.frame_rate_d);
+        match (u64::try_from(n), u64::try_from(d)) {
+            (Ok(n), Ok(d)) if n > 0 => Duration::from_nanos(d * 1_000_000_000 / n),
+            _ => Duration::ZERO,
+        }
     }
 
     /// The picture's bytes: stride x height, in the SDK's buffer.

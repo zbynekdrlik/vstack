@@ -1701,11 +1701,20 @@ impl NdiReceiver {
     /// not be de-queued fast enough" (docs.ndi.video, recv): this side took them too late. A
     /// frame lost on the network is not in it.
     pub fn dropped_audio_frames(&self) -> i64 {
+        self.dropped().audio_frames
+    }
+
+    /// The pictures the SDK has thrown away, as [`Self::dropped_audio_frames`].
+    pub fn dropped_video_frames(&self) -> i64 {
+        self.dropped().video_frames
+    }
+
+    fn dropped(&self) -> NDIlib_recv_performance_t {
         let mut dropped = NDIlib_recv_performance_t::default();
         unsafe {
             (self.recv.lib.recv_get_performance)(self.recv.ptr, ptr::null_mut(), &mut dropped)
         };
-        dropped.audio_frames
+        dropped
     }
 
     /// The pixel format and stream this receiver was created with.

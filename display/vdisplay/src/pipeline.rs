@@ -13,7 +13,7 @@ use crate::kms::{KmsOutput, Picture};
 use crate::limiter::Processor;
 use crate::present::{pool_max, Canvas, Drawer, Drawn, Mailbox, Pool, Screen, WALL_ROOM};
 use crate::rate_match::RateMatch;
-use crate::sound_pause::{Arrivals, Cause, PauseLog};
+use crate::sound_pause::{sound_length, Arrivals, Cause, Kind, PauseLog, PictureLength};
 use crate::wall::Seat;
 use av_ndi::ndi::{
     Held, HeldVideo, NdiReceiver, ReceivedAudio, ReceivedFrame, RecvBandwidth, RecvColor,
@@ -1212,7 +1212,8 @@ pub fn run_feed(
 ) {
     let mut warned: Option<String> = None;
     // across reconnects: a source that flaps must not log more than one line per period
-    let mut pauses = PauseLog::default();
+    let mut pauses = PauseLog::new(Kind::Sound);
+    let mut picture_pauses = PauseLog::new(Kind::Pictures);
     let source = video.ndi_source.clone();
     while running.load(Ordering::Relaxed) {
         let (_, first) = sinks.get();
@@ -1259,8 +1260,10 @@ pub fn run_feed(
             .collect();
         let mut last_frame = Instant::now();
         let mut last_audio = Instant::now();
-        // of this connection: the time without one is no pause in its sound
+        // of this connection: the time without one is no pause
         let mut arrivals = Arrivals::default();
+        let mut picture_arrivals = Arrivals::default();
+        let mut picture_length = PictureLength::default();
         while running.load(Ordering::Relaxed) {
             if sinks.generation() != generation {
                 let (g, now_list) = sinks.get();
@@ -1312,8 +1315,10 @@ pub fn run_feed(
                 tracing::warn!("input: {name} silent for {SOURCE_SILENT:?}, reconnecting");
                 break;
             }
-            if let Some(line) = pauses.to_log(Instant::now()) {
-                tracing::warn!("{line}");
+            for log in [&mut pauses, &mut picture_pauses] {
+                if let Some(line) = log.to_log(Instant::now()) {
+                    tracing::warn!("{line}");
+                }
             }
             // held: the picture is drawn from the SDK's buffer, no copy (vstack#51)
             let got = match rx.capture_held(40) {
@@ -1331,6 +1336,13 @@ pub fn run_feed(
             match got {
                 Some(Held::Video(frame)) => {
                     last_frame = Instant::now();
+                    let stamp = frame.timestamp_100ns();
+                    if let Some(length) = picture_length.of(frame.duration(), stamp) {
+                        let dropped = rx.dropped_video_frames();
+                        if let Some(p) = picture_arrivals.note(length, stamp, last_frame, dropped) {
+                            picture_pauses.note(p);
+                        }
+                    }
                     // one buffer for every screen (vstack#67): each drawer gives its share
                     // back at once, the SDK gets it after the last; only to the screens this
                     // receiver still feeds (a moved one is another's)
@@ -1339,7 +1351,9 @@ pub fn run_feed(
                 Some(Held::Audio(a)) => {
                     last_frame = Instant::now();
                     last_audio = last_frame;
-                    if let Some(p) = arrivals.note(&a, last_frame, rx.dropped_audio_frames()) {
+                    let length = sound_length(a.samples_per_channel, a.sample_rate);
+                    let dropped = rx.dropped_audio_frames();
+                    if let Some(p) = arrivals.note(length, a.timestamp_100ns, last_frame, dropped) {
                         if count_pause(id, &fed, p.cause()) {
                             pauses.note(p);
                         }
