@@ -159,7 +159,7 @@ fn an_output_that_stopped_is_left_out() {
     w.shown(&key("B"), 2, last, PERIOD);
     let refresh = last + PERIOD * 3;
     // past the hysteresis' reach first, so the last move no longer counts
-    near(due(8_000, refresh), refresh - us(8_000));
+    near(due(9_000, refresh), refresh - us(9_000));
     near(due(5_000, refresh), refresh - us(5_000));
     near(due(3_900, refresh), refresh + us(1_500));
 }
@@ -550,7 +550,7 @@ fn without_a_common_moment_each_output_keeps_clear_of_its_own_refresh() {
             let at = |before: Duration| refresh - before - RESERVE;
             // no timecode: due by its arrival alone
             assert_eq!(w.due(k, 0, at(us(500)), RESERVE), refresh + us(1_500));
-            assert_eq!(w.due(k, 0, at(us(6_000)), RESERVE), refresh - us(6_000));
+            assert_eq!(w.due(k, 0, at(us(9_000)), RESERVE), refresh - us(9_000));
         }
     }
 }
@@ -1032,7 +1032,7 @@ fn another_sender_s_picture_that_comes_after_the_reserve_is_not_the_same_one() {
         for n in 0..600u64 {
             let at = t + Duration::from_nanos((code(n) - code(0)) as u64 * 100);
             w.due(&key("A"), code(n), at, RESERVE);
-            let due = w.due(&key("B"), code(n) - behind as i64 * 10_000, at, RESERVE);
+            let due = w.due(&key("B"), code(n) + 7 - behind as i64 * 10_000, at, RESERVE);
             early += u32::from(n >= 300 && due < at);
         }
         assert_eq!(early, 0, "{behind} ms behind");
