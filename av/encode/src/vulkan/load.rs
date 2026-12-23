@@ -33,9 +33,10 @@ pub(super) enum Target {
 }
 
 /// An RGBA picture's stop on its way to the library's converter, which reads it after we have
-/// already gone on. `source` goes first: its drop waits for the library's last read.
+/// already gone on.
 struct Between {
-    source: SourceImage,
+    /// Its drop waits for the library's last read. `None` = [`Loader::forget_encoder`].
+    source: Option<SourceImage>,
     image: OwnImage,
 }
 
@@ -156,10 +157,9 @@ impl Loader {
         let between = match (target, &self.turns[turn].between) {
             (Target::Encoder(_), _) => None,
             (Target::Between, Some(between)) => {
-                between
-                    .source
-                    .wait_released()
-                    .map_err(EncodeError::library)?;
+                if let Some(source) = &between.source {
+                    source.wait_released().map_err(EncodeError::library)?;
+                }
                 Some(between.image.image)
             }
             (Target::Between, None) => return Err(EncodeError::BadPlanes("not RGBA")),
@@ -207,7 +207,16 @@ impl Loader {
     /// Where the last picture is that has to be converted.
     pub fn between(&self) -> Option<&SourceImage> {
         let turn = &self.turns[self.value as usize % TURNS];
-        turn.between.as_ref().map(|b| &b.source)
+        turn.between.as_ref()?.source.as_ref()
+    }
+
+    /// Before the library's encoder goes: its images know when it was done with them by semaphores
+    /// that go with it, and look there when they are dropped. The memory stays, the library can
+    /// still be reading it.
+    pub fn forget_encoder(&mut self) {
+        for between in self.turns.iter_mut().filter_map(|t| t.between.as_mut()) {
+            between.source = None;
+        }
     }
 
     unsafe fn copy_to_between(&self, commands: vk::CommandBuffer, from: &[Plane], to: vk::Image) {
@@ -424,6 +433,7 @@ impl Between {
         let layout = pfvk::ImageLayout::GENERAL;
         let source = SourceImage::new(&device.0.context, theirs, Handoff::Device { layout })
             .map_err(EncodeError::library)?;
+        let source = Some(source);
         Ok(Self { source, image })
     }
 }

@@ -13,6 +13,7 @@ mod shared;
 mod stream;
 mod writer;
 
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 use card_encode::vulkan::{
@@ -668,6 +669,63 @@ fn encoders_that_are_gone_leave_no_open_file() {
         println!("{input:?}: {open:?}");
         assert_eq!(open[1], open[7], "{input:?}: {open:?}");
     }
+}
+
+/// One goes while the other has pictures on the way: nothing the other still needs goes with it.
+#[test]
+fn an_encoder_writes_on_while_others_come_and_go() {
+    let (gpu, device) = encoding();
+    let s = Settings {
+        input: PixelFormat::Rgba,
+        ..SMALL
+    };
+    // drawn before: the canvases of two threads cannot share a queue
+    let film = Film::new(&gpu, s.input, s.width, s.height);
+    let canvas = |n| {
+        let mut canvas = Canvas::new(&gpu, s.input, s.width, s.height);
+        canvas.draw(&film, n);
+        canvas.wait();
+        canvas
+    };
+    let drawn: Vec<_> = (0..scene::LENGTH).map(canvas).collect();
+    let planes: Vec<_> = drawn.iter().map(|c| c.planes.clone()).collect();
+    let write = |encoder: &mut CardEncoder, packets: &mut Packets, n: u64| {
+        let picture = OwnPicture {
+            planes: &planes[(n % scene::LENGTH) as usize],
+            after: None,
+        };
+        // SAFETY: images of this device in GENERAL, of the copy queue's family, drawn before and
+        // never again.
+        unsafe { encoder.encode(picture, 0, false) }.expect("encode");
+        if n == 0 {
+            return Vec::new();
+        }
+        take(packets).data
+    };
+    let gone = AtomicBool::new(false);
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            for _ in 0..8 {
+                let (mut encoder, mut packets) = new(&device, s);
+                for n in 0..3 {
+                    write(&mut encoder, &mut packets, n);
+                }
+                // with its last picture on the way
+            }
+            gone.store(true, Relaxed);
+        });
+        let (mut encoder, mut packets) = new(&device, s);
+        let (mut stream, mut count) = (Vec::new(), 0);
+        while !gone.load(Relaxed) {
+            stream.extend(write(&mut encoder, &mut packets, count));
+            count += 1;
+        }
+        stream.extend(take(&mut packets).data);
+        println!("{count} pictures beside 8 encoders");
+        let which: Vec<_> = (0..count).collect();
+        let worst = compare(&s, &stream, &which);
+        assert!(worst.iter().all(|w| *w > 40.0), "{worst:?}");
+    });
 }
 
 fn open_files() -> usize {

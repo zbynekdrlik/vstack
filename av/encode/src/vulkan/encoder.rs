@@ -38,10 +38,30 @@ pub struct Submitted {
 pub struct CardEncoder {
     /// Before `load`: its drop waits for the encodes, which read what `load` copied.
     library: Encoder,
+    /// After `library`, whose semaphores it destroys.
+    _leftovers: Leftovers,
     load: Loader,
     hand: Hand<EncodeFuture>,
     device: EncodeDevice,
     settings: Settings,
+}
+
+/// The library keeps the semaphores of an encoder that is gone until its context goes, and with
+/// NVIDIA's driver each is an open file. Dropped after the encoder, this lets go of them.
+struct Leftovers(EncodeDevice);
+
+impl Drop for Leftovers {
+    fn drop(&mut self) {
+        // SAFETY: this crate hands out no point of the library's, and each encoder of the device
+        // took its own images' points back before its library went.
+        unsafe { self.0 .0.context.destroy_retired_semaphores() };
+    }
+}
+
+impl Drop for CardEncoder {
+    fn drop(&mut self) {
+        self.load.forget_encoder();
+    }
 }
 
 impl std::fmt::Debug for CardEncoder {
@@ -63,16 +83,19 @@ impl CardEncoder {
             let why = format!("it does not write {:?}", settings.profile);
             return Err(EncodeError::Unsupported(why));
         }
+        let leftovers = Leftovers(device.clone());
         // Made at its highest rate, which it can never leave upwards, and then set to its own.
         let mut library = Encoder::new(context.clone(), settings.config(levels)?)
             .map_err(EncodeError::library)?;
         library
             .set_rate_control(settings.rate_control(settings.rate))
             .map_err(EncodeError::library)?;
+        let load = Loader::new(device, &settings)?;
         let (hand, packets) = packets();
         let encoder = Self {
             library,
-            load: Loader::new(device, &settings)?,
+            _leftovers: leftovers,
+            load,
             hand,
             device: device.clone(),
             settings,
