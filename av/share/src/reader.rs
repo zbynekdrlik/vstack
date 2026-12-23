@@ -110,7 +110,8 @@ impl ShareReader {
     /// Wait up to `timeout` for a wake-up; `false` = none came. A wake-up says that there was a new
     /// picture since the last call, which can be one [`ShareReader::newest`] has already given.
     ///
-    /// [`ShareError::Closed`] = the writer is gone, said at once. Only this call sees that: a reader
+    /// [`ShareError::Closed`] = the writer is gone, said at once, or by the next call when a wake-up
+    /// came before the end: its last pictures can still be read then. Only this call sees that: a reader
     /// that runs on a clock of its own calls it with a timeout of zero.
     pub fn wait(&mut self, timeout: Duration) -> Result<bool, ShareError> {
         self.wait_until(Instant::now().checked_add(timeout))
@@ -142,6 +143,19 @@ impl ShareReader {
     /// wait. `None` = none of the slots holds one.
     pub fn newest_finished(&self, reached: u64) -> Option<Picture> {
         slots::newest(self.map.header(), self.spec.slots, self.id, reached)
+    }
+
+    /// For a reader that needs every picture, such as a recorder: the oldest one above `number` that
+    /// still stands. `None` = nothing new, or the writer went round all its slots during the call (a
+    /// wake-up comes then). The caller gives the number of the last picture it has done with, and asks
+    /// until `None` before it waits: one wake-up can stand for several pictures. The card may still be
+    /// at work on the picture, see [`Picture::timeline_value`].
+    ///
+    /// A new connection starts from 0, or from [`ShareReader::offered`] to leave out what was there
+    /// before. Its first step says nothing about losses, because the writer may have run for long; from
+    /// then on a step of more than 1 says how many the caller was too late for.
+    pub fn after(&self, number: u64) -> Option<Picture> {
+        slots::after(self.map.header(), self.spec.slots, self.id, number)
     }
 
     /// Whether `picture`'s slot has held that picture until now. Ask it AFTER this reader's own work

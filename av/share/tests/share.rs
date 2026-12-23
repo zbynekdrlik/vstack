@@ -136,6 +136,10 @@ fn a_reader_gets_the_description_the_handout_and_the_pictures() {
         put(&mut w, n);
     }
     assert!(!r.still_valid(&p), "the writer came round");
+    // three slots: picture 1 is gone
+    let in_order = [0, 1, 2, 3, 4].map(|n| r.after(n).map(|p| p.number));
+    assert_eq!(in_order, [Some(2), Some(2), Some(3), Some(4), None]);
+    assert!(r.after(3).is_some_and(|p| r.still_valid(&p)));
     let late = ShareReader::connect(&base.name()).expect("a second reader");
     let q = late.newest().expect("the picture from before it came");
     assert_eq!(q.number, 4);
@@ -366,6 +370,33 @@ fn a_reader_finds_the_next_writer_by_itself() {
     assert_eq!((new.slot, new.number), (old.slot, old.number));
     assert!(r.still_valid(&new));
     assert!(!r.still_valid(&old), "the same number of another writer");
+}
+
+/// A recorder's end: what the writer offered last still counts.
+#[test]
+fn the_last_pictures_come_before_the_end() {
+    let base = Base::new();
+    let mut share = Reconnecting::new(base.name(), Duration::from_millis(40));
+    let mut w = base.writer();
+    assert!(matches!(share.wait(SOON), Event::Connected));
+    put(&mut w, 1);
+    put(&mut w, 2);
+    drop(w);
+    let mut taken = Vec::new();
+    let end = loop {
+        match share.wait(SOON) {
+            Event::Fresh => {
+                let r = share.reader().expect("still connected");
+                while let Some(p) = r.after(taken.last().copied().unwrap_or(0)) {
+                    assert!(r.still_valid(&p));
+                    taken.push(p.number);
+                }
+            }
+            other => break other,
+        }
+    };
+    assert_eq!(taken, [1, 2]);
+    assert!(matches!(end, Event::Down(ShareError::Closed)), "{end:?}");
 }
 
 /// The descriptors are given once: a reader that lost them to a failed import needs new ones.

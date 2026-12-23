@@ -39,6 +39,7 @@
 //!
 //! **Reader:** [`CardPictures::open`] for each new connection (when it fails,
 //! [`crate::Reconnecting::connect_again`] brings new descriptors); then [`CardPictures::newest_finished`],
+//! or [`CardPictures::after_finished`] for every picture in its order,
 //! record [`CardPictures::record_acquire`] and the reading, submit, wait for the own fence, and only
 //! then [`crate::ShareReader::still_valid`]. No work of a reader waits for the writer's semaphore.
 //!

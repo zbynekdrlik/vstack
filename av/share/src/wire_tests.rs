@@ -150,10 +150,10 @@ fn a_gone_writer_is_closed_at_once() {
     );
     send_wake(&a);
     drop(a);
-    assert!(
-        matches!(take_wakes(&b), Err(ShareError::Closed)),
-        "the wake-up before the end does not hide it"
-    );
+    take_wakes(&b).expect("the wake-up before the end comes first");
+    for _ in 0..2 {
+        assert!(matches!(take_wakes(&b), Err(ShareError::Closed)));
+    }
 
     // with a reader's words unread the connection is reset
     for answered in [false, true] {

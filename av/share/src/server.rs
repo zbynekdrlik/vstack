@@ -137,9 +137,6 @@ impl Server {
                     break;
                 }
             };
-            if woken.stop {
-                break;
-            }
             // A reader sends nothing, so any event on its socket is its end.
             if woken.conns.contains(&true) {
                 let mut gone = woken.conns.into_iter();
@@ -152,6 +149,10 @@ impl Server {
                 for conn in &self.conns {
                     wire::send_wake(conn);
                 }
+            }
+            // only now: the readers still learn of the last picture
+            if woken.stop {
+                break;
             }
             if woken.knock {
                 self.answer();

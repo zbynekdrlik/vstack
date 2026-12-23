@@ -124,12 +124,15 @@ pub(crate) fn send_wake(conn: impl AsFd) {
 }
 
 /// Take all the wake-ups that wait, so a reader that was slow does not run through old ones.
-/// [`ShareError::Closed`] = the writer is gone, also when wake-ups lay before its end.
+/// [`ShareError::Closed`] = the writer is gone. When wake-ups lay before its end, they count first
+/// and the next call says it: the last pictures still stand.
 pub(crate) fn take_wakes(conn: impl AsFd) -> Result<(), ShareError> {
+    let mut woken = false;
     loop {
         match recv(conn.as_fd(), &mut [0u8; 1], RecvFlags::DONTWAIT) {
+            Ok((_, 0)) if woken => return Ok(()),
             Ok((_, 0)) | Err(rustix::io::Errno::CONNRESET) => return Err(ShareError::Closed),
-            Ok(_) => {}
+            Ok(_) => woken = true,
             Err(rustix::io::Errno::AGAIN) => return Ok(()),
             Err(e) => return Err(e.into()),
         }
