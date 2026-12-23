@@ -366,13 +366,13 @@ pub trait DelayItem {
 pub trait VideoFrame {
     fn fourcc(&self) -> u32;
     fn picture(&self) -> Picture<'_>;
-    /// The sender's timecode (100 ns units).
-    fn timecode(&self) -> i64;
+    /// The sender's stamp a wall pairs its pictures by (100 ns units).
+    fn stamp(&self) -> i64;
 }
 
 impl VideoFrame for HeldVideo {
-    fn timecode(&self) -> i64 {
-        self.timecode_100ns()
+    fn stamp(&self) -> i64 {
+        self.handed_over_100ns()
     }
     fn fourcc(&self) -> u32 {
         HeldVideo::fourcc(self)
@@ -388,7 +388,7 @@ impl VideoFrame for HeldVideo {
 }
 
 impl VideoFrame for ReceivedFrame {
-    fn timecode(&self) -> i64 {
+    fn stamp(&self) -> i64 {
         self.timecode_100ns
     }
     fn fourcc(&self) -> u32 {
@@ -832,8 +832,8 @@ impl<T> Frame<T> {
 }
 
 impl<T: VideoFrame> VideoFrame for Frame<T> {
-    fn timecode(&self) -> i64 {
-        self.get().timecode()
+    fn stamp(&self) -> i64 {
+        self.get().stamp()
     }
     fn fourcc(&self) -> u32 {
         self.get().fourcc()
@@ -1516,7 +1516,7 @@ pub fn flip_frames(
                 counters.note_draw(drawn.draw);
                 shared.presented(at, due, Instant::now(), counters);
                 if let (Some((seat, _)), Some((t, period))) = (shared.wall(), out.refresh()) {
-                    let apart = seat.wall.shown(&seat.key, drawn.timecode, t, period);
+                    let apart = seat.wall.shown(&seat.key, drawn.stamp, t, period);
                     Counters::add(&counters.wall_apart, apart.into());
                 }
                 // the one it replaced is no longer scanned out: back to the pool
@@ -1548,14 +1548,17 @@ pub fn draw_frames<F: VideoFrame>(
         let Some((frame, at)) = arrivals.take(Duration::from_millis(200)) else {
             continue;
         };
-        let timecode = frame.timecode();
+        let mut stamp = frame.stamp();
         if shared.wall().is_some() && shared.hold_us.load(Ordering::Relaxed) != 0 {
             // it played with sound before: a wall's picture waits for nothing else
             shared.reset_hold(counters);
         }
         let due = match shared.wall() {
-            Some((seat, reserve)) => match seat.due(timecode, at, reserve, counters) {
-                Some(due) => Some(due),
+            Some((seat, reserve)) => match seat.due(stamp, at, reserve, counters) {
+                Some((due, shared)) => {
+                    stamp = shared;
+                    Some(due)
+                }
                 None => continue,
             },
             None => None,
@@ -1566,7 +1569,7 @@ pub fn draw_frames<F: VideoFrame>(
             |due| due.saturating_duration_since(Instant::now()),
         );
         if let Some(mut drawn) = drawer.draw(out, pool, frame, left, counters) {
-            drawn.timecode = timecode;
+            drawn.stamp = stamp;
             drawn.wait = due.map_or(Duration::ZERO, |due| due.saturating_duration_since(at));
             // ready only after its due time: the wall's reserve did not cover its way here
             let late = due.is_some_and(|due| due.checked_duration_since(Instant::now()).is_none());

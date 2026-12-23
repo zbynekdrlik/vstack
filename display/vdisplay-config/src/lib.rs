@@ -179,7 +179,7 @@ pub struct VideoSettings {
     #[serde(default)]
     pub bandwidth: VideoBandwidth,
     /// The screen is part of a wall (vstack#130): the wall's screens change their pictures in
-    /// the same refresh, matched by the sender's timecodes, this long (ms) after the earliest
+    /// the same refresh, matched by the moment the sender sent them, this long (ms) after the earliest
     /// one could be shown. It is the reserve against uneven arrival. `None` = it plays alone.
     #[serde(default)]
     pub wall_reserve_ms: Option<u32>,

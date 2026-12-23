@@ -1,10 +1,13 @@
 //! The screens of one wall in step (vstack#130): one sender's pictures, cut for several outputs
 //! of this box, change on all of them in the same refresh.
 //!
-//! - A picture is due at its sender's timecode on this box's clock, plus the reserve. The step
-//!   between the two clocks is the least delayed arrival of the last seconds, one for all
-//!   screens, and the first screen that asks sets a timecode's due time for the others: the
-//!   same timecode is due at the same moment everywhere. No clock is touched.
+//! - A picture's timecode is here the moment its sender handed it to NDI: Resolume counts the
+//!   timecodes themselves from another start on each output (23.12.2026). It hands the outputs'
+//!   cuts of one picture over within a few ms, so one that near is the same picture
+//!   ([`State::same`]), and the first screen's timecode goes for all.
+//! - It is due at that moment on this box's clock, plus the reserve. The step between the two
+//!   clocks is the least delayed arrival of the last seconds, one for all screens, and the first
+//!   screen that asks sets a picture's due time for the others. No clock is touched.
 //! - The outputs refresh at one rate, a constant part of a period apart. A due time between
 //!   the first and the last of them would show on some a refresh earlier than on others, so it
 //!   is moved past the last one. As the sender's clock drifts through a whole period this
@@ -36,6 +39,9 @@ const STEP_RUN_NS: i64 = 500_000_000;
 /// How long before a refresh its picture is due at the latest: waking up and queueing the flip
 /// took up to 2.5 ms on cam3 (22.12.2026).
 const BEFORE_NS: i64 = 4_000_000;
+/// Two outputs' pictures handed to NDI closer together than this are one picture of the sender
+/// (100 ns units): Arena hands its three over within 5 ms, and draws the next after 16.7.
+const SAME_100NS: u64 = 80_000;
 /// The other screens get a picture this soon after the first: later the same timecode is another
 /// picture's, of a sender whose clock was set back.
 const GIVEN_NS: i64 = 100_000_000;
@@ -45,8 +51,12 @@ const AFTER_NS: i64 = 1_500_000;
 /// How much less than half a period the outputs' refreshes may lie apart: past the half, the
 /// refresh of one would belong to the next of another.
 const HALF_LESS_NS: i64 = 2_000_000;
-/// What a due time must move back out of the span for before it counts as out.
-const HYSTERESIS_NS: i64 = 1_000_000;
+/// What a due time must move back out of the span for before it counts as out: it goes by the
+/// screen that asks first, and Arena hands a picture to its outputs up to 5 ms apart. With 1 ms an
+/// even sender lost a picture each time the due time went to and fro (wall_sim_tests.rs).
+const HYSTERESIS_NS: i64 = 4_800_000;
+/// The least of it, where the outputs' refreshes leave less, and the part of a period it leaves.
+const HYSTERESIS_LEAST_NS: i64 = 1_000_000;
 /// How much closer than the limit outputs without a common moment must come to have one again.
 const CLOSER_NS: i64 = 300_000;
 /// A refresh this far from where the last ones put it is a new phase, not a wobbling stamp.
@@ -127,6 +137,8 @@ struct Feed {
     lonely: u32,
     /// How many of all its pictures no other screen got.
     alone: u64,
+    /// The stamp its last picture went by.
+    had: i64,
     /// Its last picture had no timecode.
     untimed: bool,
     /// Its last picture with one, while the outputs have a common span.
@@ -231,19 +243,21 @@ impl Wall {
 
     /// When the picture stamped `timecode` (100 ns units) that arrived `at` on screen `key` is
     /// due: the same for every screen, `reserve` after the least delayed arrival, or a refresh
-    /// later where that one is taken.
+    /// later where that one is taken. The last is the stamp every screen knows it by.
     pub fn place(
         &self,
         key: &Arc<str>,
         timecode: i64,
         at: Instant,
         reserve: Duration,
-    ) -> (Instant, Fate) {
+    ) -> (Instant, Fate, i64) {
         let at = self.ns(at);
-        let (due, fate) = self
-            .lock()
-            .due(key, timecode, at, reserve.as_nanos() as i64);
-        (self.base + Duration::from_nanos(due.max(0) as u64), fate)
+        let reserve = reserve.as_nanos() as i64;
+        let mut state = self.lock();
+        let timecode = state.same(key, timecode, at, reserve);
+        let (due, fate) = state.due(key, timecode, at, reserve);
+        let due = self.base + Duration::from_nanos(due.max(0) as u64);
+        (due, fate, timecode)
     }
 
     /// How many of screen `key`'s pictures no other screen got: the screens keep step only by
@@ -357,9 +371,11 @@ impl Span {
     }
 
     /// `due`, moved past the span when it falls into it. `moved` says whether the last one was,
-    /// and then the span reaches [`HYSTERESIS_NS`] further.
+    /// and then the span reaches up to [`HYSTERESIS_NS`] further.
     fn clear(self, due: i64, moved: &mut bool) -> i64 {
-        let hold = if *moved { HYSTERESIS_NS } else { 0 };
+        let clear = self.period - (self.last + AFTER_NS - self.first + BEFORE_NS);
+        let most = (clear - HYSTERESIS_LEAST_NS).max(HYSTERESIS_LEAST_NS);
+        let hold = if *moved { HYSTERESIS_NS.min(most) } else { 0 };
         let start = self.first - BEFORE_NS - hold;
         let len = self.last + AFTER_NS - start;
         let into = (due - self.from - start).rem_euclid(self.period);
@@ -433,10 +449,26 @@ impl Feed {
 }
 
 impl State {
+    /// The stamp another screen gave the picture that arrived `at` on `key` stamped `timecode`:
+    /// the same one, or the first within [`SAME_100NS`] this screen has not had. One that came
+    /// longer than `reserve` ago is another sender's, whose due time would be past. Else its own.
+    fn same(&self, key: &Arc<str>, timecode: i64, at: i64, reserve: i64) -> i64 {
+        let had = self.feeds.get(key).map_or(0, |f| f.had);
+        let near = |g: &&Given| {
+            let off = g.timecode.abs_diff(timecode);
+            g.by != *key && g.timecode > had && at - g.at <= reserve && off < SAME_100NS
+        };
+        let given = || self.due.iter().filter(near);
+        if given().any(|g| g.timecode == timecode) {
+            return timecode;
+        }
+        given().map(|g| g.timecode).min().unwrap_or(timecode)
+    }
+
     fn due(&mut self, key: &Arc<str>, timecode: i64, at: i64, reserve: i64) -> (i64, Fate) {
         let stamp = stamp_ns(timecode);
         let mut feed = self.feeds.get(key).copied().unwrap_or_default();
-        (feed.at, feed.untimed) = (at, stamp.is_none());
+        (feed.at, feed.untimed, feed.had) = (at, stamp.is_none(), timecode);
         let given = self.due.iter_mut().find(|g| g.timecode == timecode);
         let first = given.is_none();
         // from another screen: the same picture
@@ -555,7 +587,8 @@ impl State {
         let phase = |o: &Output| (o.at - from + half).rem_euclid(period) - half;
         let (first, last) = (live().map(phase).min()?, live().map(phase).max()?);
         // once they have none, they must come clearly closer to have one again
-        let together = (half - HALF_LESS_NS).min(period - BEFORE_NS - AFTER_NS - HYSTERESIS_NS);
+        let together =
+            (half - HALF_LESS_NS).min(period - BEFORE_NS - AFTER_NS - HYSTERESIS_LEAST_NS);
         let limit = together - if self.split { CLOSER_NS } else { 0 };
         let clear = last - first <= limit;
         clear.then_some(Span {
@@ -581,16 +614,16 @@ impl Seat {
         Some(Duration::from_millis(ms.into()))
     }
 
-    /// When the wall shows the screen's picture stamped `timecode` that arrived `at`; `None` =
-    /// on no screen (counted lost).
+    /// When the wall shows the screen's picture stamped `timecode` that arrived `at`, and the stamp
+    /// it goes by on every screen; `None` = on no screen (counted lost).
     pub fn due(
         &self,
         timecode: i64,
         at: Instant,
         reserve: Duration,
         counters: &Counters,
-    ) -> Option<Instant> {
-        let (due, fate) = self.wall.place(&self.key, timecode, at, reserve);
+    ) -> Option<(Instant, i64)> {
+        let (due, fate, stamp) = self.wall.place(&self.key, timecode, at, reserve);
         let alone = self.wall.alone(&self.key);
         counters.wall_alone.store(alone, Ordering::Relaxed);
         match fate {
@@ -601,7 +634,7 @@ impl Seat {
                 return None;
             }
         }
-        Some(due)
+        Some((due, stamp))
     }
 
     /// Why the screen cannot keep step with its wall.

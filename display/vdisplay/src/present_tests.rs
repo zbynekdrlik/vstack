@@ -387,7 +387,7 @@ struct Lent {
 }
 
 impl VideoFrame for Lent {
-    fn timecode(&self) -> i64 {
+    fn stamp(&self) -> i64 {
         0
     }
     fn fourcc(&self) -> u32 {

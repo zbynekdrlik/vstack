@@ -147,7 +147,7 @@ pub struct Counters {
     pub wall_late: AtomicU64,
     /// Pictures of a wall shown a refresh later, theirs being taken (the log's, vstack#130).
     pub wall_later: AtomicU64,
-    /// Pictures of a wall with a timecode no other output had (the log's).
+    /// Pictures of a wall that no other output got (the log's).
     pub wall_alone: AtomicU64,
     /// The sound's delay (queued + the device's) minus the picture's measured arrival-to-flip
     /// delay (µs, + = the sound is late); 0 while no picture is shown or no device plays.
@@ -286,7 +286,7 @@ impl Counters {
     }
 
     /// The frames lost since the last line, by place, those a wall showed a refresh later, and
-    /// those with a timecode no other output had; `None` for none, or within [`LOST_LOG_EVERY`] of it (they add up meanwhile).
+    /// those no other output got; `None` for none, or within [`LOST_LOG_EVERY`] of it (they add up meanwhile).
     pub fn lost_line(&self, told: &mut Told, now: Instant) -> Option<String> {
         let soon = |t| now.saturating_duration_since(t) < LOST_LOG_EVERY;
         if told.at.is_some_and(soon) {
@@ -309,7 +309,7 @@ impl Counters {
         }
         if alone > told.alone {
             let n = alone - told.alone;
-            line.push(format!("{n} with a timecode no other output had"));
+            line.push(format!("{n} that no other output got"));
         }
         if line.is_empty() {
             return None;
@@ -404,7 +404,7 @@ mod tests {
         Counters::add(&c.wall_later, 3);
         assert_eq!(
             c.lost_line(&mut told, t).as_deref(),
-            Some("video: 3 shown a refresh later, theirs was taken; 4 with a timecode no other output had")
+            Some("video: 3 shown a refresh later, theirs was taken; 4 that no other output got")
         );
         assert_eq!(c.lost_line(&mut told, t + LOST_LOG_EVERY), None);
         Counters::add(&c.wall_later, 2);
@@ -414,19 +414,19 @@ mod tests {
             c.lost_line(&mut told, t + LOST_LOG_EVERY).as_deref(),
             Some(
                 "video: pictures not shown: 1 with no refresh free for it on the wall; 2 shown a \
-                 refresh later, theirs was taken; 1 with a timecode no other output had"
+                 refresh later, theirs was taken; 1 that no other output got"
             )
         );
     }
 
     #[test]
-    fn timecodes_no_other_output_had_are_told_by_themselves_and_with_lost_pictures() {
+    fn pictures_no_other_output_got_are_told_by_themselves_and_with_lost_pictures() {
         let c = Counters::default();
         let (mut told, t) = (Told::default(), Instant::now());
         c.wall_alone.store(4, Ordering::Relaxed);
         assert_eq!(
             c.lost_line(&mut told, t).as_deref(),
-            Some("video: 4 with a timecode no other output had")
+            Some("video: 4 that no other output got")
         );
         assert_eq!(c.lost_line(&mut told, t + LOST_LOG_EVERY), None);
         c.wall_alone.store(6, Ordering::Relaxed);
@@ -434,8 +434,8 @@ mod tests {
         assert_eq!(
             c.lost_line(&mut told, t + LOST_LOG_EVERY).as_deref(),
             Some(
-                "video: pictures not shown: 1 with no refresh free for it on the wall; 2 with a \
-                 timecode no other output had"
+                "video: pictures not shown: 1 with no refresh free for it on the wall; 2 that no \
+                 other output got"
             )
         );
     }

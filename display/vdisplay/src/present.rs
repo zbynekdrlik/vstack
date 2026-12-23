@@ -204,8 +204,8 @@ pub struct Drawn {
     pub bytes: usize,
     /// The copy's own time (the strips, not the pauses between them).
     pub draw: Duration,
-    /// Its sender's timecode, and how long after its arrival a wall shows it (0 = no wall).
-    pub timecode: i64,
+    /// The stamp its wall knows it by, and how long after its arrival a wall shows it (0 = no wall).
+    pub stamp: i64,
     pub wait: Duration,
     pool: Arc<Pool>,
 }
@@ -217,7 +217,7 @@ impl Drawn {
             idx,
             bytes,
             draw: Duration::ZERO,
-            timecode: 0,
+            stamp: 0,
             wait: Duration::ZERO,
             pool: pool.clone(),
         }

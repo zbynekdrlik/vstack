@@ -159,7 +159,7 @@ fn an_output_that_stopped_is_left_out() {
     w.shown(&key("B"), 2, last, PERIOD);
     let refresh = last + PERIOD * 3;
     // past the hysteresis' reach first, so the last move no longer counts
-    near(due(8_000, refresh), refresh - us(8_000));
+    near(due(9_000, refresh), refresh - us(9_000));
     near(due(5_000, refresh), refresh - us(5_000));
     near(due(3_900, refresh), refresh + us(1_500));
 }
@@ -550,7 +550,7 @@ fn without_a_common_moment_each_output_keeps_clear_of_its_own_refresh() {
             let at = |before: Duration| refresh - before - RESERVE;
             // no timecode: due by its arrival alone
             assert_eq!(w.due(k, 0, at(us(500)), RESERVE), refresh + us(1_500));
-            assert_eq!(w.due(k, 0, at(us(6_000)), RESERVE), refresh - us(6_000));
+            assert_eq!(w.due(k, 0, at(us(9_000)), RESERVE), refresh - us(9_000));
         }
     }
 }
@@ -773,7 +773,7 @@ impl One {
         // the outputs go on refreshing
         self.w
             .shown(&key("A"), 0, self.t + PERIOD * (n as u32 - 3), PERIOD);
-        let (due, fate) = self.w.place(&key(k), stamp, at, RESERVE);
+        let (due, fate, _) = self.w.place(&key(k), stamp, at, RESERVE);
         let since = (due - self.t).as_nanos() - 1_500_000;
         let shown = (since / PERIOD.as_nanos() + 1) as u64;
         ((fate != Fate::LeftOut).then_some(shown), fate)
@@ -975,5 +975,99 @@ fn a_sender_clock_set_back_by_a_second_starts_the_refreshes_over() {
         let due = last - us(back);
         assert_eq!(put(due), Own);
         assert_eq!(put(due + us(500)), fate, "{back}");
+    }
+}
+
+/// The picture `ms` after the first, as the sender stamped it on one output.
+fn handed(ms: f64) -> i64 {
+    code(0) + (ms * 10_000.0) as i64
+}
+
+/// What each output's picture is due by: the stamp of the screen that asked first.
+#[test]
+fn a_picture_stamped_a_little_later_on_another_output_is_the_same_one() {
+    let w = Wall::default();
+    let t = Instant::now() + Duration::from_secs(1);
+    let put = |k: &str, ms: f64, came: u64| w.place(&key(k), handed(ms), t + us(came), RESERVE);
+    let first = put("A", 0.0, 0);
+    assert_eq!(first.2, handed(0.0));
+    assert_eq!(put("B", 1.8, 2_000), first);
+    assert_eq!(put("C", 7.9, 8_000), first);
+    // the next one: screen C has it first
+    let next = put("C", 21.0, 21_000);
+    assert_eq!(next.2, handed(21.0));
+    assert_eq!(put("A", 16.7, 21_500), next);
+    assert_eq!(put("B", 17.5, 22_000), next);
+    // 8 ms and more after it is another picture
+    assert_eq!(put("A", 33.0, 33_000).2, handed(33.0));
+    assert_eq!(put("B", 41.0, 41_000).2, handed(41.0));
+    assert!(!w.shown(&key("A"), first.2, t, PERIOD));
+    assert!(w.shown(&key("B"), first.2, t + PERIOD, PERIOD));
+}
+
+/// Two pictures sent close after each other: every output has them in the same order.
+#[test]
+fn the_first_picture_the_screen_has_not_had_is_the_same_one() {
+    let w = Wall::default();
+    let t = Instant::now() + Duration::from_secs(1);
+    let put = |k: &str, ms: f64| w.place(&key(k), handed(ms), t + us(20_000), RESERVE).2;
+    assert_eq!(put("A", 0.0), handed(0.0));
+    assert_eq!(put("A", 6.0), handed(6.0));
+    assert_eq!(put("B", 3.6), handed(0.0));
+    assert_eq!(put("B", 9.6), handed(6.0));
+    // B has had both: a picture of its own
+    assert_eq!(put("B", 10.0), handed(10.0));
+    // the same stamp is the same picture, also when an older one waits
+    assert_eq!(put("C", 6.0), handed(6.0));
+}
+
+/// Two machines whose clocks lie so far apart that the one's pictures would be due before they
+/// came if they went by the other's.
+#[test]
+fn another_sender_s_picture_that_comes_after_the_reserve_is_not_the_same_one() {
+    for behind in [3u64, 31, 50, 80, 95] {
+        let w = Wall::default();
+        let t = Instant::now() + Duration::from_secs(1);
+        let mut early = 0;
+        for n in 0..600u64 {
+            let at = t + Duration::from_nanos((code(n) - code(0)) as u64 * 100);
+            w.due(&key("A"), code(n), at, RESERVE);
+            let due = w.due(&key("B"), code(n) + 7 - behind as i64 * 10_000, at, RESERVE);
+            early += u32::from(n >= 300 && due < at);
+        }
+        assert_eq!(early, 0, "{behind} ms behind");
+        let told = w.problem("B").is_some_and(|p| p.contains("another sender"));
+        assert_eq!(told, behind > 30, "{behind} ms behind");
+    }
+}
+
+/// The way back out of the span to the nanosecond: 4.8 ms where the outputs' refreshes leave it,
+/// less where they lie further apart, so that a part of the period stays clear, and never under
+/// 1 ms.
+#[test]
+fn the_way_back_out_of_the_span_leaves_a_part_of_the_period() {
+    let period = 16_666_667;
+    for (first, last, reach) in [
+        (0, 0, 4_800_000),
+        // 16.666667 less the span of 12.5 ms and the 1 ms that stays
+        (-1_000_000, 6_000_000, 3_166_667),
+        (-1_000_000, 9_000_000, 1_000_000),
+    ] {
+        let from = 5 * period;
+        let span = Span {
+            from,
+            period,
+            first,
+            last,
+        };
+        let start = from + first - BEFORE_NS;
+        let out = |due: i64| {
+            let mut moved = true;
+            let to = span.clear(due, &mut moved);
+            assert_eq!(moved, to != due);
+            to
+        };
+        assert_eq!(out(start - reach), from + last + AFTER_NS, "{reach}");
+        assert_eq!(out(start - reach - 1), start - reach - 1, "{reach}");
     }
 }

@@ -2186,13 +2186,13 @@ fn the_wait_for_the_sound_counts_before_a_picture_is_called_late() {
 }
 
 #[test]
-fn a_received_frame_keeps_the_sender_s_timecode() {
+fn a_copied_frame_is_stamped_with_its_timecode() {
     let f = || ReceivedFrame {
         timecode_100ns: 77,
         ..bgrx(1)
     };
-    assert_eq!(f().timecode(), 77);
-    assert_eq!(Frame::One(f()).timecode(), 77);
+    assert_eq!(f().stamp(), 77);
+    assert_eq!(Frame::One(f()).stamp(), 77);
 }
 
 fn wall_config(ms: Option<u32>) -> ScreenConfig {
@@ -2235,7 +2235,7 @@ fn a_wall_s_picture_waits_for_the_reserve_and_not_for_the_sound() {
         };
         arrivals.put(f, at, &c);
         let (d, _, due) = shared.take(Duration::from_secs(5), &c).expect("drawn");
-        (d.timecode, due.saturating_duration_since(at))
+        (d.stamp, due.saturating_duration_since(at))
     };
     let show = |timecode_100ns| show_from(timecode_100ns, Instant::now());
     let first = show(17_000_000_000_000_000);
@@ -2275,7 +2275,7 @@ fn the_flip_thread_leaves_out_a_wall_s_late_picture_and_counts_one_apart() {
         for (n, wait) in [(1usize, ms(0)), (2, ms(60))] {
             assert_eq!(pool.acquire(), crate::present::Acquire::Free(n));
             let mut d = Drawn::new(n, 100, &pool);
-            (d.timecode, d.wait) = (n as i64, wait);
+            (d.stamp, d.wait) = (n as i64, wait);
             shared.offer(d, Instant::now(), &c);
         }
         let want = ScreenConfig::default();

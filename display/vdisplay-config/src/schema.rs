@@ -93,7 +93,7 @@ pub fn screen_schema() -> Value {
                     },
                     "wall_reserve_ms": {
                         "title": "Wall reserve",
-                        "description": "The outputs of one wall change their pictures in the same refresh: set the same reserve on each of its screens, and their sound to off. It is how long a picture waits after the earliest moment it could be shown, against uneven arrival: more = fewer lost pictures, a later wall. The sources must come from one sender (the pictures are matched by its timecodes). null = the screen plays alone.",
+                        "description": "The outputs of one wall change their pictures in the same refresh: set the same reserve on each of its screens, and their sound to off. It is how long a picture waits after the earliest moment it could be shown, against uneven arrival: more = fewer lost pictures, a later wall. The sources must come from one sender (the pictures are matched by the moment it sent them). null = the screen plays alone.",
                         "type": ["integer", "null"],
                         "unit": "ms",
                         "minimum": WALL_RESERVE_MS.start(),

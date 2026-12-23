@@ -2331,6 +2331,27 @@ fn a_held_frame_names_when_it_was_sent_and_how_long_it_lasts() {
     }
 }
 
+/// vstack#130: Resolume counts each output's timecode from its own start, so only the moment the
+/// picture was handed to NDI is the same on all of them. A sender without one has its timecode.
+#[test]
+fn a_held_frame_is_stamped_when_it_was_handed_over_else_with_its_timecode() {
+    let mut r = fake_receiver(RECEIVER);
+    for (timestamp, want) in [
+        (16_000_000_000_789, 16_000_000_000_789),
+        (i64::MAX, 16_000_000_000_321),
+        (0, 16_000_000_000_321),
+    ] {
+        with_fake(|f| {
+            f.capture = Some(bgra_script(pattern(32, 7, 3)));
+            f.video_time = (timestamp, 60, 1);
+        });
+        let Some(Held::Video(v)) = r.capture_held(40).unwrap() else {
+            panic!("a held video frame");
+        };
+        assert_eq!(v.handed_over_100ns(), want);
+    }
+}
+
 /// vstack#51: `capture_held` lends the SDK's own buffer (no copy) and frees it only when the
 /// frame drops, exactly once, with the pointer the SDK handed out.
 #[test]
