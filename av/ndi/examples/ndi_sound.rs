@@ -74,7 +74,7 @@ fn main() -> anyhow::Result<()> {
     let (sound_handle, sound_stop) = (handle.clone(), Arc::clone(&stop));
     let sound = std::thread::spawn(move || send_sound(&sound_handle, &sound_stop));
     let picture_stop = Arc::clone(&stop);
-    let pictures = std::thread::spawn(move || -> anyhow::Result<(u64, Duration)> {
+    let pictures = std::thread::spawn(move || -> anyhow::Result<(u64, Duration, NdiSender)> {
         let picture = [128, 80].repeat((W * H) as usize);
         let (start, mut worst) = (Instant::now(), Duration::ZERO);
         let mut n = 0;
@@ -88,7 +88,8 @@ fn main() -> anyhow::Result<()> {
             worst = worst.max(begun.elapsed());
             n += 1;
         }
-        Ok((n, worst))
+        // the sender goes back: dropped here, it would leave out the last sound
+        Ok((n, worst, sender))
     });
 
     let mut receiver = NdiReceiver::connect(NAME, 10)?;
@@ -115,8 +116,8 @@ fn main() -> anyhow::Result<()> {
         }
     }
     stop.store(true, Ordering::Relaxed);
+    let (sent, worst_picture, _sender) = pictures.join().expect("picture thread")?;
     let worst_sound = sound.join().expect("sound thread")?;
-    let (sent, worst_picture) = pictures.join().expect("picture thread")?;
     println!("receivers while connected: {counted}");
     println!("sound: {blocks} blocks received, {wrong} wrong or out of order");
     println!("pictures: {sent} sent, {seen} received");
