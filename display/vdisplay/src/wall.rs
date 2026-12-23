@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use vdisplay_config::ScreenConfig;
 
+use crate::comeback::Returns;
 use crate::counters::{Counters, Lost};
 
 /// Half of the time over which the least delayed arrival counts.
@@ -80,6 +81,8 @@ const LONELY: u32 = 120;
 pub struct Wall {
     base: Instant,
     state: Mutex<State>,
+    /// The way back of its screens' source: they fade in together.
+    pub returns: Arc<Returns>,
 }
 
 #[derive(Default)]
@@ -228,6 +231,7 @@ impl Default for Wall {
         Self {
             base: Instant::now(),
             state: Mutex::default(),
+            returns: Arc::default(),
         }
     }
 }
@@ -612,6 +616,12 @@ impl Seat {
     pub fn reserve(&self) -> Option<Duration> {
         let ms = self.config.borrow().video.wall_reserve_ms?;
         Some(Duration::from_millis(ms.into()))
+    }
+
+    /// The longest wait for a picture that is not black after a loss; `None` = none.
+    pub fn return_wait(&self) -> Option<Duration> {
+        let s = self.config.borrow().video.return_wait_s?;
+        Some(Duration::from_secs(s.into()))
     }
 
     /// When the wall shows the screen's picture stamped `timecode` that arrived `at`, and the stamp

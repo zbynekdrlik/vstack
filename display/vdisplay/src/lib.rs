@@ -4,6 +4,7 @@
 
 pub mod api;
 pub mod audio;
+pub mod comeback;
 pub mod config;
 pub mod counters;
 pub mod cpus;

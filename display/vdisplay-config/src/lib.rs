@@ -168,7 +168,7 @@ impl From<ConfigV1> for Config {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VideoSettings {
     /// An NDI source's exact name (a pin: never a substring, never another), or `None` = the
@@ -183,7 +183,31 @@ pub struct VideoSettings {
     /// one could be shown. It is the reserve against uneven arrival. `None` = it plays alone.
     #[serde(default)]
     pub wall_reserve_ms: Option<u32>,
+    /// After a loss of the source its last picture stays until the source sends one that is not
+    /// black, at the longest this long (s); then the live picture is faded in (vstack#148).
+    /// `None` = the first picture that comes is shown at once.
+    #[serde(default = "return_wait_s")]
+    pub return_wait_s: Option<u32>,
 }
+
+/// The owner's, 23.12.2026.
+fn return_wait_s() -> Option<u32> {
+    Some(20)
+}
+
+impl Default for VideoSettings {
+    fn default() -> Self {
+        Self {
+            ndi_source: None,
+            bandwidth: VideoBandwidth::default(),
+            wall_reserve_ms: None,
+            return_wait_s: return_wait_s(),
+        }
+    }
+}
+
+/// The wait for a good picture after a loss (s).
+pub const RETURN_WAIT_S: std::ops::RangeInclusive<u32> = 1..=60;
 
 /// The reserve a wall may have (ms): under it a picture is not drawn in time; over it a 4K
 /// XRGB output's delay line has no room (8 buffers, 133 ms at 60 pictures a second).
@@ -401,6 +425,16 @@ impl ScreenConfig {
         if matches!(self.video.ndi_source.as_deref(), Some(s) if blank(s)) {
             return Err(format!(
                 "{at}video.ndi_source: empty (use null for the fleet default source)"
+            ));
+        }
+        if let Some(s) = self
+            .video
+            .return_wait_s
+            .filter(|s| !RETURN_WAIT_S.contains(s))
+        {
+            let (min, max) = (RETURN_WAIT_S.start(), RETURN_WAIT_S.end());
+            return Err(format!(
+                "{at}video.return_wait_s: {s} s, allowed {min} to {max}"
             ));
         }
         let a = &self.audio;
@@ -760,6 +794,10 @@ pub struct ScreenStatus {
     /// plays alone.
     #[serde(default)]
     pub wall_problem: Option<String>,
+    /// The source is back after a loss, and its last picture stays until it sends one that is not
+    /// black (vstack#148).
+    #[serde(default)]
+    pub returning: bool,
     /// What `health` is judged on: the last seconds' rates and the A/V offset that held through
     /// them; `None` until the screen has run that long.
     pub window: Option<HealthWindow>,

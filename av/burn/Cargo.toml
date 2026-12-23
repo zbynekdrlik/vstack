@@ -2,9 +2,24 @@
 name = "burn-geom"
 version.workspace = true
 edition.workspace = true
-description = "The test-burn geometry shared with the OBS/DistroAV C++ (camera-box #367, #1260, #1367, #1370): the node-burn slot table, the quiet-zone box finder, the within-tick burn cache and the colour-reference scale. Pure std, no I/O"
+description = "The test-burn geometry shared with the OBS/DistroAV C++ (camera-box #367, #1260, #1367, #1370): the node-burn slot table, the quiet-zone box finder, the within-tick burn cache and the colour-reference scale. Pure std, no I/O. With a feature also the code itself: `code` writes it, `code-read` reads it (vstack#150)"
 license.workspace = true
 publish = false
 
 [lib]
 path = "src/lib.rs"
+
+[features]
+# What a burned code says and its square (vstack#150).
+code = ["dep:crc", "dep:image", "dep:qrcode", "dep:serde"]
+# And the decoder that finds the codes in a grey picture. `image/png`: the dump of a picture that
+# made rqrr panic.
+code-read = ["code", "dep:rqrr", "dep:tracing", "image/png"]
+
+[dependencies]
+crc = { version = "3", optional = true }
+image = { version = "0.25", optional = true, default-features = false }
+qrcode = { version = "0.14", optional = true, features = ["image"] }
+rqrr = { version = "0.9", optional = true }
+serde = { version = "1", optional = true, features = ["derive"] }
+tracing = { version = "0.1", optional = true }

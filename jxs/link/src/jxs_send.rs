@@ -1296,16 +1296,12 @@ mod tests {
         // vstack#38: resends on, and no request comes: the frame goes out exactly as without
         opts.resend_frames = 3;
         assert!(h.start_threads(ready_rx, socket, 5, vec![0, 1], opts));
-        // the first frame's picture comes back (its frame leaves `in_flight` with it)
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while h.stats.in_flight_max.load(Ordering::Relaxed) < 2
-            || h.stats.in_flight.load(Ordering::Relaxed) > 1
-        {
-            assert!(std::time::Instant::now() < deadline, "no picture came back");
-            std::thread::sleep(std::time::Duration::from_micros(200));
-        }
-        // the pool gets it right after the count drops
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        // the first frame's picture comes back. Not told by `in_flight`: on a busy runner the
+        // first frame was coded before the second was counted in, and it never read 2
+        let back = h.free_rx.recv_timeout(std::time::Duration::from_secs(10));
+        h.free_tx
+            .try_send(back.expect("no picture came back"))
+            .unwrap();
         // the first frame was still pacing then: its last slice has not arrived
         rx.set_nonblocking(true).unwrap();
         let mut b = [0u8; 2048];

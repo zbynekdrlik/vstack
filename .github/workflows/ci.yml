@@ -85,7 +85,7 @@ jobs:
       - name: Run tests (qpsk-marker)
         run: cargo nextest run --locked -p qpsk-marker
       - name: Run tests (burn-geom)
-        run: cargo nextest run --locked -p burn-geom
+        run: cargo nextest run --locked -p burn-geom --all-features
       - name: Run tests (av-capture)
         run: cargo nextest run --locked -p av-capture
       - name: Run tests (av-ndi)

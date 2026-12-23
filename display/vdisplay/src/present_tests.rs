@@ -377,6 +377,34 @@ impl Canvas for FakeCanvas {
         self.strips.borrow_mut().push((idx, rows));
         !pic.data.is_empty()
     }
+    fn read(&self, _idx: usize, _kept: &mut Vec<u8>) -> bool {
+        false
+    }
+    fn draw_aside(
+        &self,
+        fourcc: u32,
+        pic: Picture<'_>,
+        maps: &mut ColumnMaps,
+        _live: &mut Vec<u8>,
+    ) -> bool {
+        self.draw_rows(0, fourcc, pic, 0..0, maps)
+    }
+    fn mix_rows(&self, _idx: usize, _rows: Range<usize>, _fade: &Fade) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_frame_that_cannot_be_drawn_aside_counts_as_unreadable() {
+    let (out, c) = (FakeCanvas::new(OutFormat::Uyvy), Counters::default());
+    let aside = |fourcc, data| {
+        let frame = lent(fourcc, data).0;
+        let ok = Drawer::default().aside(&out, frame, &mut vec![], &c);
+        (ok, c.video_unreadable.load(Ordering::Relaxed))
+    };
+    assert_eq!(aside(FOURCC_UYVY, vec![1]), (Some(()), 0));
+    assert_eq!(aside(FOURCC_UYVY, vec![]), (None, 1));
+    assert_eq!(aside(0, vec![1]), (None, 2));
 }
 
 /// A source frame that says when it was given back (an SDK buffer).

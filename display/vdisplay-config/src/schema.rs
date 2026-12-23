@@ -99,6 +99,15 @@ pub fn screen_schema() -> Value {
                         "minimum": WALL_RESERVE_MS.start(),
                         "maximum": WALL_RESERVE_MS.end(),
                         "default": d.video.wall_reserve_ms
+                    },
+                    "return_wait_s": {
+                        "title": "Wait after a loss",
+                        "description": "When the source is lost, its last picture stays on the screen. When it is back, the screen waits for a picture that is not black, at the longest this long, and fades it in. The sound returns at once. null = the first picture is shown as it comes.",
+                        "type": ["integer", "null"],
+                        "unit": "s",
+                        "minimum": RETURN_WAIT_S.start(),
+                        "maximum": RETURN_WAIT_S.end(),
+                        "default": d.video.return_wait_s
                     }
                 }
             },

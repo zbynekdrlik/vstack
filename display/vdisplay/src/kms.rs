@@ -5,9 +5,10 @@
 //! frame counts as presented when its flip completed. Never fbdev: a mapped fbdev ran at ~10 fps on a
 //! cambox (camera-box #1574), and it cannot set a mode without a kernel cmdline and a reboot.
 
+use crate::comeback::mix_rows;
 use crate::config::{parse_output_mode, OutputMode, OutputSettings};
 pub use crate::draw::*;
-use crate::present::{Canvas, Screen};
+use crate::present::{Canvas, Fade, Screen};
 use anyhow::{anyhow, bail, Context, Result};
 use drm::buffer::{Buffer as _, DrmFourcc};
 use drm::control::{
@@ -1035,6 +1036,39 @@ impl Canvas for KmsOutput {
             maps,
             rows,
         )
+    }
+
+    fn read(&self, idx: usize, kept: &mut Vec<u8>) -> bool {
+        let buffers = self.buffers.read().unwrap_or_else(|e| e.into_inner());
+        let Some(b) = buffers.get(idx) else {
+            return false;
+        };
+        let mut map = b.map.lock().unwrap_or_else(|e| e.into_inner());
+        kept.clear();
+        kept.extend_from_slice(map.bytes());
+        true
+    }
+
+    fn draw_aside(
+        &self,
+        fourcc: u32,
+        pic: Picture<'_>,
+        maps: &mut ColumnMaps,
+        live: &mut Vec<u8>,
+    ) -> bool {
+        let bytes = self.buffer_bytes();
+        live.resize(bytes, 0);
+        let (w, h) = (self.width, self.height);
+        draw_frame(fourcc, pic, self.format, live, w, h, bytes / h, maps)
+    }
+
+    fn mix_rows(&self, idx: usize, rows: Range<usize>, fade: &Fade) -> bool {
+        let buffers = self.buffers.read().unwrap_or_else(|e| e.into_inner());
+        let Some(b) = buffers.get(idx) else {
+            return false;
+        };
+        let mut map = b.map.lock().unwrap_or_else(|e| e.into_inner());
+        mix_rows(fade, map.bytes(), b.db.pitch() as usize, rows)
     }
 }
 

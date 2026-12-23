@@ -1218,6 +1218,27 @@ impl crate::present::Canvas for LoopCanvas {
     ) -> bool {
         true
     }
+
+    fn read(&self, _idx: usize, _kept: &mut Vec<u8>) -> bool {
+        false
+    }
+    fn draw_aside(
+        &self,
+        fourcc: u32,
+        pic: Picture<'_>,
+        maps: &mut crate::kms::ColumnMaps,
+        _live: &mut Vec<u8>,
+    ) -> bool {
+        self.draw_rows(0, fourcc, pic, 0..0, maps)
+    }
+    fn mix_rows(
+        &self,
+        _idx: usize,
+        _rows: std::ops::Range<usize>,
+        _fade: &crate::present::Fade,
+    ) -> bool {
+        true
+    }
 }
 
 fn bgrx(tag: u8) -> ReceivedFrame {
@@ -2331,4 +2352,192 @@ fn a_pause_in_the_sound_counts_on_the_screens_that_play_it() {
     }
     assert_eq!((counted(1), counted(2)), ((0, 0), (0, 0)));
     assert!(!count_pause(1, &fed[1..], Cause::Way), "none plays it");
+}
+
+/// A canvas of 4 x 2 pixels in normal memory.
+struct Memory(std::sync::Mutex<Vec<Vec<u8>>>);
+
+impl Memory {
+    fn pixel(&self, idx: usize) -> u8 {
+        self.0.lock().unwrap()[idx][0]
+    }
+}
+
+impl crate::present::Canvas for Memory {
+    fn format(&self) -> crate::kms::OutFormat {
+        crate::kms::OutFormat::Xrgb8888
+    }
+    fn height(&self) -> usize {
+        2
+    }
+    fn buffer_bytes(&self) -> usize {
+        32
+    }
+    fn add_buffer(&self) -> anyhow::Result<usize> {
+        let mut all = self.0.lock().unwrap();
+        all.push(vec![0; 32]);
+        Ok(all.len() - 1)
+    }
+    fn draw_rows(
+        &self,
+        idx: usize,
+        fourcc: u32,
+        pic: Picture<'_>,
+        rows: std::ops::Range<usize>,
+        maps: &mut crate::kms::ColumnMaps,
+    ) -> bool {
+        let dst = &mut self.0.lock().unwrap()[idx];
+        crate::draw::draw_frame_rows(fourcc, pic, self.format(), dst, 4, 2, 16, maps, rows)
+    }
+    fn read(&self, idx: usize, kept: &mut Vec<u8>) -> bool {
+        kept.clone_from(&self.0.lock().unwrap()[idx]);
+        true
+    }
+    fn draw_aside(
+        &self,
+        fourcc: u32,
+        pic: Picture<'_>,
+        maps: &mut crate::kms::ColumnMaps,
+        live: &mut Vec<u8>,
+    ) -> bool {
+        live.resize(32, 0);
+        crate::draw::draw_frame(fourcc, pic, self.format(), live, 4, 2, 16, maps)
+    }
+    fn mix_rows(
+        &self,
+        idx: usize,
+        rows: std::ops::Range<usize>,
+        fade: &crate::present::Fade,
+    ) -> bool {
+        crate::comeback::mix_rows(fade, &mut self.0.lock().unwrap()[idx], 16, rows)
+    }
+}
+
+/// Runs `test` beside a drawer on `canvas` for `shared`.
+fn drawing(
+    canvas: &Memory,
+    shared: &Shared,
+    c: &Counters,
+    test: impl FnOnce(&Mailbox<ReceivedFrame>),
+) {
+    let pool = Pool::new(2, 6);
+    let arrivals = Mailbox::<ReceivedFrame>::default();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| draw_frames(canvas, &pool, &arrivals, shared, c, &stop));
+        // a failed test stops the drawer too
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&arrivals)));
+        stop.store(true, Ordering::Relaxed);
+        arrivals.wake();
+        if let Err(e) = done {
+            std::panic::resume_unwind(e);
+        }
+    });
+}
+
+/// The next picture `shared` shows, as the flip thread takes it.
+fn next_pixel(canvas: &Memory, shared: &Shared, c: &Counters, wait: u64) -> Option<u8> {
+    let (d, ..) = shared.take(Duration::from_millis(wait), c)?;
+    shared.on_screen.store(d.idx, Ordering::Release);
+    Some(canvas.pixel(d.idx))
+}
+
+fn memory() -> Memory {
+    Memory(std::sync::Mutex::new(vec![vec![0; 32]; 2]))
+}
+
+fn until(what: &str, is: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while !is() {
+        assert!(Instant::now() < end, "{what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// vstack#148: after a loss the black pictures are left out, the first good one begins the fade
+/// over the last picture, and after it the live one is shown as it is.
+#[test]
+fn a_lost_source_comes_back_through_a_fade() {
+    let (_tx, rx) = watch::channel(wall_config(None));
+    let shared = Shared::seated(seat(&Arc::default(), rx));
+    let (canvas, c) = (memory(), Counters::default());
+    drawing(&canvas, &shared, &c, |arrivals| {
+        // the pictures' arrivals run ahead of the clock: the test waits for no loss
+        let t = Instant::now();
+        let show = |tag: u8, ms: u64| {
+            arrivals.put(bgrx(tag), t + Duration::from_millis(ms), &c);
+            next_pixel(&canvas, &shared, &c, ms + 2_000)
+        };
+        assert_eq!(show(200, 0), Some(200));
+        assert!(!c.returning(Instant::now()), "it plays");
+        arrivals.put(bgrx(0), t + Duration::from_millis(2_100), &c);
+        until("it waits", || c.returning(Instant::now()));
+        assert_eq!(
+            show(100, 2_200),
+            Some(200),
+            "the fade begins at the kept one"
+        );
+        assert_eq!(show(100, 2_700), Some(150));
+        assert_eq!(show(100, 3_200), Some(100));
+        assert_eq!(show(0, 3_300), Some(0), "a black one in play is shown");
+    });
+    assert_eq!(c.video_dropped.load(Ordering::Relaxed), 0);
+}
+
+/// A sender that gives a still once, and then nothing: its fade ends all the same.
+#[test]
+fn a_still_that_comes_once_after_a_loss_is_shown() {
+    let (_tx, rx) = watch::channel(wall_config(None));
+    let shared = Shared::seated(seat(&Arc::default(), rx));
+    let (canvas, c) = (memory(), Counters::default());
+    drawing(&canvas, &shared, &c, |arrivals| {
+        let now = Instant::now();
+        arrivals.put(bgrx(200), now - Duration::from_millis(2_100), &c);
+        assert_eq!(next_pixel(&canvas, &shared, &c, 2_000), Some(200));
+        arrivals.put(bgrx(100), now, &c);
+        // until it is left alone: a share of 254 of 256 reads 100 too, so that is not the end
+        let (mut seen, mut last) = (vec![], now);
+        while let Some(px) = next_pixel(&canvas, &shared, &c, 300) {
+            seen.push(px);
+            last = Instant::now();
+            assert!(last - now < Duration::from_secs(5), "no end: {seen:?}");
+        }
+        assert_eq!((seen.first(), seen.last()), (Some(&200), Some(&100)));
+        assert!(seen.is_sorted_by(|a, b| a >= b), "{seen:?}");
+        assert!(seen.len() > 5, "{seen:?}");
+        assert!(last - now >= Duration::from_secs(1), "{seen:?}");
+    });
+}
+
+/// The screens of one wall share their way back: one waits until the other has pictures too.
+#[test]
+fn a_wall_s_screens_come_back_together() {
+    let wall = Arc::default();
+    let (_tx, rx) = watch::channel(wall_config(Some(50)));
+    let shared = |key: &str| {
+        let mut s = seat(&wall, rx.clone());
+        s.key = key.into();
+        Shared::seated(s)
+    };
+    let (a, b) = (shared("A"), shared("B"));
+    let (on_a, on_b) = (memory(), memory());
+    let (ca, cb) = (Counters::default(), Counters::default());
+    drawing(&on_a, &a, &ca, |to_a| {
+        drawing(&on_b, &b, &cb, |to_b| {
+            let now = Instant::now();
+            for (to, c) in [(to_a, &ca), (to_b, &cb)] {
+                to.put(bgrx(200), now - Duration::from_millis(1_900), c);
+            }
+            assert_eq!(next_pixel(&on_a, &a, &ca, 2_000), Some(200));
+            assert_eq!(next_pixel(&on_b, &b, &cb, 2_000), Some(200));
+            // both are seen to be lost
+            std::thread::sleep(Duration::from_millis(400));
+            to_a.put(bgrx(100), Instant::now(), &ca);
+            until("A waits for B", || ca.returning(Instant::now()));
+            assert_eq!(next_pixel(&on_a, &a, &ca, 300), None);
+            to_b.put(bgrx(0), Instant::now(), &cb);
+            assert_eq!(next_pixel(&on_b, &b, &cb, 1_000), Some(200));
+            assert!(next_pixel(&on_a, &a, &ca, 1_000).is_some());
+        });
+    });
 }

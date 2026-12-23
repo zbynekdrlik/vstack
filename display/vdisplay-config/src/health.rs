@@ -157,9 +157,20 @@ pub fn judge_screen(s: &ScreenStatus, c: &ScreenConfig) -> (Health, Vec<String>)
             Some(name) => format!("NDI source {name} not connected"),
             None => "no NDI source connected (fleet default)".to_string(),
         };
-        out.push((Health::Bad, format!("{what}: nothing on the screen")));
+        let screen = if s.totals.video_presented > 0 {
+            "no new picture, the screen keeps the last one"
+        } else {
+            "nothing on the screen"
+        };
+        out.push((Health::Bad, format!("{what}: {screen}")));
     } else {
-        if let Some(w) = &s.window {
+        if s.returning {
+            let wait = c.video.return_wait_s.unwrap_or_default();
+            out.push((
+                Health::Warn,
+                format!("the source is back: the last picture stays until a good one comes, {wait} s at the longest"),
+            ));
+        } else if let Some(w) = &s.window {
             judge_window(c, w, &mut out);
         }
         if let Some(p) = &s.wall_problem {
@@ -276,6 +287,7 @@ mod tests {
             picture_hold_ms: 50.0,
             limiter_reduction_db: 0.0,
             wall_problem: None,
+            returning: false,
             window: Some(HealthWindow {
                 secs: 5.0,
                 rates: Rates {
@@ -367,6 +379,17 @@ mod tests {
             p,
             vec!["no NDI source connected (fleet default): nothing on the screen"]
         );
+        // it played: the last picture stays (vstack#148), so there is something on the screen
+        let (h, p) = verdict(|s, c| {
+            s.ndi_connected = false;
+            s.totals.video_presented = 1;
+            c.video.ndi_source = Some("CAM2".into());
+        });
+        assert_eq!(h, Health::Bad);
+        assert_eq!(
+            p,
+            vec!["NDI source CAM2 not connected: no new picture, the screen keeps the last one"]
+        );
     }
 
     #[test]
@@ -422,6 +445,19 @@ mod tests {
         let (h, p) = verdict(|s, _| s.wall_problem = Some("two senders".into()));
         assert_eq!(h, Health::Warn);
         assert!(p[0].contains("two senders"), "{p:?}");
+        // none is shown while the screen waits for a good one: that is no failed output
+        let (h, p) = verdict(|s, _| {
+            s.returning = true;
+            w(s).rates.video_presented_fps = 0.0;
+        });
+        assert_eq!((h, p.len()), (Health::Warn, 1), "{p:?}");
+        assert!(p[0].contains("20 s at the longest"), "{p:?}");
+        // also in the first seconds of the new connection, which has no window yet
+        let (h, p) = verdict(|s, _| {
+            s.returning = true;
+            s.window = None;
+        });
+        assert_eq!((h, p.len()), (Health::Warn, 1), "{p:?}");
     }
 
     #[test]

@@ -149,6 +149,9 @@ pub struct Counters {
     pub wall_later: AtomicU64,
     /// Pictures of a wall that no other output got (the log's).
     pub wall_alone: AtomicU64,
+    /// When a picture was last left out because the source is back but shows nothing good yet
+    /// (vstack#148).
+    pub left_out: std::sync::Mutex<Option<Instant>>,
     /// The sound's delay (queued + the device's) minus the picture's measured arrival-to-flip
     /// delay (µs, + = the sound is late); 0 while no picture is shown or no device plays.
     pub av_offset_us: AtomicI64,
@@ -199,6 +202,13 @@ impl Counters {
 
     pub fn receive(&self) -> Option<(&'static str, VideoBandwidth)> {
         *self.receive.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The last picture stays though the source is back, or did until just now: the rates `health`
+    /// is judged on follow a second later.
+    pub fn returning(&self, now: Instant) -> bool {
+        let last = *self.left_out.lock().unwrap_or_else(|e| e.into_inner());
+        last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2))
     }
 
     /// Note the open output's buffer format (`None` = no output).
@@ -331,6 +341,16 @@ impl Counters {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_screen_counts_as_returning_for_two_seconds_after_a_picture_left_out() {
+        let c = Counters::default();
+        let t = Instant::now();
+        assert!(!c.returning(t));
+        *c.left_out.lock().unwrap() = Some(t);
+        assert!(c.returning(t + Duration::from_millis(1_999)));
+        assert!(!c.returning(t + Duration::from_secs(2)));
+    }
 
     #[test]
     fn totals_read_every_counter() {
