@@ -504,11 +504,10 @@ impl Drop for NdiLib {
 /// unit test without loading a real NDI `.so`. This trait abstracts the ONLY two FFI calls the
 /// re-announce dance makes — `NDIlib_send_create` and `NDIlib_send_destroy` — so
 /// [`reannounce_dance`] can be driven in a test with a FAKE function table that records call
-/// ORDER. The production impl ([`NdiLib`]) is a thin, inlined pass-through to the loaded raw
-/// function pointers, so the live path stays byte-identical to the hand-written calls it
-/// replaces.
+/// ORDER. The production impl ([`SendInstance`]) is the only place that makes these two calls: it
+/// also learns the sender's port and lets go of it (vstack#155).
 ///
-/// The methods are safe to CALL: the single caller ([`reannounce_dance`]) upholds the FFI
+/// The methods are safe to CALL: the callers uphold the FFI
 /// preconditions (a non-null, not-yet-destroyed handle for `send_destroy`; a `settings` whose
 /// `p_ndi_name` outlives the call for `send_create`), and each impl encapsulates the `unsafe`
 /// it needs.
@@ -516,23 +515,8 @@ trait NdiSendOps {
     /// Create a same-name NDI sender; returns the new handle, or null on failure — notably the
     /// SDK refusing a SECOND sender whose name is already live (the create-first trap of #297).
     fn send_create(&self, settings: &NDIlib_send_create_t) -> *mut c_void;
-    /// Destroy an NDI sender handle. Never called with null by [`reannounce_dance`].
+    /// Destroy an NDI sender handle, never null.
     fn send_destroy(&self, sender: *mut c_void);
-}
-
-impl NdiSendOps for NdiLib {
-    #[inline]
-    fn send_create(&self, settings: &NDIlib_send_create_t) -> *mut c_void {
-        // SAFETY: thin wrapper over the loaded NDIlib_send_create fn pointer; `settings` (and the
-        // `p_ndi_name` it borrows) is owned by the caller and valid for this call's duration.
-        unsafe { (self.send_create)(settings) }
-    }
-    #[inline]
-    fn send_destroy(&self, sender: *mut c_void) {
-        // SAFETY: thin wrapper over the loaded NDIlib_send_destroy fn pointer; the caller passes
-        // only a non-null handle previously returned by `send_create`.
-        unsafe { (self.send_destroy)(sender) }
-    }
 }
 
 /// #297/#317 — the re-announce dance, parameterized over [`NdiSendOps`] so the load-bearing
@@ -659,6 +643,9 @@ fn uyvy_stride(width: u32) -> u32 {
     width * 2
 }
 
+#[path = "ndi_send_port.rs"]
+mod send_port;
+
 #[path = "ndi_send_handle.rs"]
 mod send_handle;
 use send_handle::SendInstance;
@@ -690,8 +677,10 @@ pub struct NdiSender {
 impl NdiSender {
     /// Create a new NDI sender with the specified source name and frame rate
     pub fn new(name: &str, frame_rate: FrameRate) -> Result<Self> {
-        let lib = NdiLib::load()?;
+        Self::with_lib(NdiLib::load()?, name, frame_rate)
+    }
 
+    fn with_lib(lib: NdiLib, name: &str, frame_rate: FrameRate) -> Result<Self> {
         let ndi_name = CString::new(name).unwrap();
 
         let create_settings = NDIlib_send_create_t {
@@ -701,10 +690,12 @@ impl NdiSender {
             clock_audio: false,
         };
 
-        let sender = unsafe { (lib.send_create)(&create_settings) };
+        let instance = SendInstance::new(lib, ptr::null_mut());
+        let sender = instance.send_create(&create_settings);
         if sender.is_null() {
             anyhow::bail!("Failed to create NDI sender");
         }
+        *instance.exclusive() = sender;
 
         // Detect AVX2 support for SIMD optimization
         let has_avx2 = Self::detect_avx2();
@@ -720,7 +711,7 @@ impl NdiSender {
         );
 
         Ok(Self {
-            instance: SendInstance::new(lib, sender),
+            instance,
             ndi_name,
             frame_rate,
             frame_count: 0,
@@ -741,6 +732,13 @@ impl NdiSender {
     /// pictures (vstack#139). It ends with the sender: one that outlives it sends nothing.
     pub fn handle(&self) -> NdiSendHandle {
         NdiSendHandle::new(Arc::clone(&self.instance))
+    }
+
+    /// The TCP port on which the source is, from 5961 on. The SDK chooses it, the first that is free;
+    /// receivers come back by it and never look at the name. `None` when it could not be told, and
+    /// while there is no sender after a re-announce that failed.
+    pub fn port(&self) -> Option<u16> {
+        self.instance.port()
     }
 
     /// Genlock #11: enable external pacing — the caller decimates the capture to
@@ -835,7 +833,7 @@ impl NdiSender {
         // success the dance has already swapped the sender to the new handle and advanced the
         // trigger; on failure it left the sender NULL and the trigger unchanged (retry next).
         let created_ok = reannounce_dance(
-            &self.instance.lib,
+            &*self.instance,
             &mut self.instance.exclusive(),
             &create_settings,
             &mut self.reannounce,

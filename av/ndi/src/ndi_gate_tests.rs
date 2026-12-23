@@ -146,6 +146,8 @@ struct Fake {
     video_time: (i64, c_int, c_int),
     /// The handle `send_create` returns (0 = null).
     create_result: usize,
+    /// A sender with a real socket, as the SDK has one (`ndi_send_port_tests.rs`).
+    socket: Option<sockets::SdkSocket>,
     /// How long `send_send_video_v2` blocks.
     send_block: Duration,
     /// How many receivers `send_get_no_connections` reports.
@@ -211,11 +213,15 @@ unsafe extern "C" fn fake_send_create(settings: *const NDIlib_send_create_t) -> 
         clock_video: s.clock_video,
         clock_audio: s.clock_audio,
     });
-    with_fake(|fake| fake.create_result) as *mut c_void
+    with_fake(|fake| {
+        fake.socket.iter_mut().for_each(|s| s.create());
+        fake.create_result
+    }) as *mut c_void
 }
 
 unsafe extern "C" fn fake_send_destroy(sender: *mut c_void) {
     record(Call::SendDestroy(sender as usize));
+    with_fake(|fake| fake.socket.iter_mut().for_each(|s| s.destroy()));
 }
 
 unsafe extern "C" fn fake_send_video(sender: *mut c_void, frame: *const NDIlib_video_frame_v2_t) {
@@ -2510,6 +2516,9 @@ fn capture_held_frees_an_unreadable_frame_at_once_and_passes_audio() {
     };
     assert_eq!(a.interleaved_f32, [0.0, 1.0]);
 }
+
+#[path = "ndi_send_port_tests.rs"]
+mod sockets;
 
 #[path = "ndi_send_tests.rs"]
 mod send_tests;

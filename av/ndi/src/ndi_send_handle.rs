@@ -8,12 +8,14 @@
 //! take it for writing.
 
 use super::{
-    NDIlib_audio_frame_v3_t, NDIlib_video_frame_v2_t, NdiLib, MAX_AUDIO_CHANNELS,
-    MAX_AUDIO_FRAME_SAMPLES, MAX_AUDIO_SAMPLES, NDILIB_FOURCC_AUDIO_FLTP,
+    send_port, NDIlib_audio_frame_v3_t, NDIlib_send_create_t, NDIlib_video_frame_v2_t, NdiLib,
+    NdiSendOps, MAX_AUDIO_CHANNELS, MAX_AUDIO_FRAME_SAMPLES, MAX_AUDIO_SAMPLES,
+    NDILIB_FOURCC_AUDIO_FLTP,
 };
 use anyhow::Result;
 use std::ffi::{c_int, c_void};
 use std::ptr;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{
     Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError, TryLockResult,
 };
@@ -23,6 +25,8 @@ use std::sync::{
 pub(super) struct SendInstance {
     pub(super) lib: NdiLib,
     sender: RwLock<*mut c_void>,
+    /// 0 when it is not known.
+    port: AtomicU16,
 }
 
 // SAFETY: the SDK takes the sends and the count from any thread (module doc); the destroy runs
@@ -35,7 +39,12 @@ impl SendInstance {
         Arc::new(Self {
             lib,
             sender: RwLock::new(sender),
+            port: AtomicU16::new(0),
         })
+    }
+
+    pub(super) fn port(&self) -> Option<u16> {
+        Some(self.port.load(Ordering::Relaxed)).filter(|p| *p != 0)
     }
 
     /// The handle for a call into the SDK. It stays valid while the guard lives.
@@ -71,9 +80,36 @@ impl SendInstance {
     pub(super) fn close(&self) {
         let mut sender = self.exclusive();
         if !sender.is_null() {
-            unsafe { (self.lib.send_destroy)(*sender) };
+            self.send_destroy(*sender);
             *sender = ptr::null_mut();
         }
+    }
+}
+
+impl NdiSendOps for SendInstance {
+    fn send_create(&self, settings: &NDIlib_send_create_t) -> *mut c_void {
+        // SAFETY: `settings` and the name it points to are the caller's and live through the call.
+        let (sender, port) = send_port::created(|| unsafe { (self.lib.send_create)(settings) });
+        let port = port.filter(|_| !sender.is_null());
+        self.port.store(port.unwrap_or(0), Ordering::Relaxed);
+        match port {
+            Some(port) => tracing::info!("NDI sender: TCP port {port} (#155)"),
+            None => tracing::warn!("NDI sender: its TCP port could not be told (#155)"),
+        }
+        sender
+    }
+
+    fn send_destroy(&self, sender: *mut c_void) {
+        let _turn = send_port::turn();
+        let port = self.port.swap(0, Ordering::Relaxed);
+        if port != 0 {
+            match send_port::reset(port) {
+                Ok(n) => tracing::info!("NDI sender: {n} connections on port {port} ended (#155)"),
+                Err(e) => tracing::warn!("NDI sender: port {port} may stay taken: {e} (#155)"),
+            }
+        }
+        // SAFETY: a handle that `send_create` gave and nobody destroyed yet.
+        unsafe { (self.lib.send_destroy)(sender) }
     }
 }
 
