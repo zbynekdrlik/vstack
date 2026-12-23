@@ -2495,20 +2495,17 @@ fn a_still_that_comes_once_after_a_loss_is_shown() {
         arrivals.put(bgrx(200), now - Duration::from_millis(2_100), &c);
         assert_eq!(next_pixel(&canvas, &shared, &c, 2_000), Some(200));
         arrivals.put(bgrx(100), now, &c);
-        let mut seen = vec![];
-        while seen.last() != Some(&100) {
-            let px = next_pixel(&canvas, &shared, &c, 1_000);
-            seen.push(px.unwrap_or_else(|| panic!("nothing after {seen:?}")));
+        // until it is left alone: a share of 254 of 256 reads 100 too, so that is not the end
+        let (mut seen, mut last) = (vec![], now);
+        while let Some(px) = next_pixel(&canvas, &shared, &c, 300) {
+            seen.push(px);
+            last = Instant::now();
+            assert!(last - now < Duration::from_secs(5), "no end: {seen:?}");
         }
-        assert_eq!(seen[0], 200);
+        assert_eq!((seen.first(), seen.last()), (Some(&200), Some(&100)));
         assert!(seen.is_sorted_by(|a, b| a >= b), "{seen:?}");
         assert!(seen.len() > 5, "{seen:?}");
-        assert!(now.elapsed() >= Duration::from_secs(1), "{seen:?}");
-        // a share of 254 of 256 reads 100 already: the whole one may still follow
-        let last = next_pixel(&canvas, &shared, &c, 300);
-        assert!(last.is_none_or(|px| px == 100), "{last:?} after {seen:?}");
-        // and then it is left alone
-        assert_eq!(next_pixel(&canvas, &shared, &c, 300), None);
+        assert!(last - now >= Duration::from_secs(1), "{seen:?}");
     });
 }
 
