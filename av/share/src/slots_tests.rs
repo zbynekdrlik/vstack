@@ -93,6 +93,7 @@ fn the_newest_finished_picture_is_the_last_one_the_timeline_has_reached() {
 fn record(r: &HeaderMap, slots: usize, last: &mut u64) -> Vec<u64> {
     let mut taken = Vec::new();
     while let Some(p) = after(r.header(), slots, 0, *last) {
+        assert!(p.number > *last, "{} after {last}", p.number);
         assert!(still_valid(r.header(), &p, 0));
         assert_eq!(p.grid_ns, info(p.number).grid_ns);
         *last = p.number;
