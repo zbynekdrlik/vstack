@@ -344,16 +344,16 @@ pub trait Canvas {
     /// Buffer `idx` as it was drawn, copied into `kept`. Slow (a card's buffer is not made to be
     /// read): once per loss of the source, not per frame.
     fn read(&self, idx: usize, kept: &mut Vec<u8>) -> bool;
-    /// [`Self::draw_rows`] mixed over the kept picture.
-    fn mix_rows(
+    /// A frame drawn into `live` as [`Self::draw_rows`] draws it into a buffer.
+    fn draw_aside(
         &self,
-        idx: usize,
         fourcc: u32,
         pic: Picture<'_>,
-        rows: Range<usize>,
         maps: &mut ColumnMaps,
-        fade: &mut Fade,
+        live: &mut Vec<u8>,
     ) -> bool;
+    /// Rows `rows` of the mix of `fade` into buffer `idx`.
+    fn mix_rows(&self, idx: usize, rows: Range<usize>, fade: &Fade) -> bool;
 }
 
 /// A picture faded in over the last one ([`crate::comeback`]).
@@ -361,7 +361,7 @@ pub trait Canvas {
 pub struct Fade {
     /// The last picture, as [`Canvas::read`] gave it; empty = there is none to mix with.
     pub kept: Vec<u8>,
-    /// The live one is drawn here first, to be read from normal memory.
+    /// The live one, drawn in normal memory; it stays for a sender that gives it only once.
     pub live: Vec<u8>,
     /// The live one's share of [`crate::comeback::WHOLE`].
     pub share: u16,
@@ -418,19 +418,74 @@ impl Drawer {
         hold: Duration,
         counters: &Counters,
     ) -> Option<Drawn> {
-        self.draw_over(out, pool, frame, hold, counters, None)
+        self.readable(out, &frame, counters)?;
+        let mut drawn = self.buffer(out, pool, counters)?;
+        let (idx, fourcc) = (drawn.idx, frame.fourcc());
+        let maps = &mut self.maps;
+        let copy = draw_paced_by(
+            out.height(),
+            pace(hold),
+            |rows| out.draw_rows(idx, fourcc, frame.picture(), rows, maps),
+            self.sleep,
+            self.now,
+        );
+        // the SDK's buffer goes back the moment it is drawn
+        drop(frame);
+        match copy {
+            Some(t) => {
+                drawn.draw = t;
+                Some(drawn)
+            }
+            None => {
+                Counters::add(&counters.video_unreadable, 1);
+                None
+            }
+        }
     }
 
-    /// [`Self::draw`], mixed over the kept picture of `fade`.
-    pub fn draw_over<F: VideoFrame>(
+    /// Draw `frame` into `live` in normal memory, for [`Self::mix`]; `None` = not drawable.
+    pub fn aside<F: VideoFrame>(
+        &mut self,
+        out: &impl Canvas,
+        frame: F,
+        live: &mut Vec<u8>,
+        counters: &Counters,
+    ) -> Option<()> {
+        self.readable(out, &frame, counters)?;
+        let ok = out.draw_aside(frame.fourcc(), frame.picture(), &mut self.maps, live);
+        if !ok {
+            Counters::add(&counters.video_unreadable, 1);
+        }
+        ok.then_some(())
+    }
+
+    /// The mix of `fade` in a buffer for the delay line, paced as [`Self::draw`] is.
+    pub fn mix(
         &mut self,
         out: &impl Canvas,
         pool: &Arc<Pool>,
-        frame: F,
+        fade: &Fade,
         hold: Duration,
         counters: &Counters,
-        mut fade: Option<&mut Fade>,
     ) -> Option<Drawn> {
+        let mut drawn = self.buffer(out, pool, counters)?;
+        drawn.draw = draw_paced_by(
+            out.height(),
+            pace(hold),
+            |rows| out.mix_rows(drawn.idx, rows, fade),
+            self.sleep,
+            self.now,
+        )?;
+        Some(drawn)
+    }
+
+    /// `None` = `frame` cannot be drawn on `out` (counted, and said once).
+    fn readable<F: VideoFrame>(
+        &mut self,
+        out: &impl Canvas,
+        frame: &F,
+        counters: &Counters,
+    ) -> Option<()> {
         let format = out.format();
         let fourcc = frame.fourcc();
         if !drawable(fourcc, format) {
@@ -453,6 +508,16 @@ impl Drawer {
             );
             self.noted_conversion = true;
         }
+        Some(())
+    }
+
+    /// A free buffer of `out`, or a new one; `None` = there is none (counted).
+    fn buffer(
+        &mut self,
+        out: &impl Canvas,
+        pool: &Arc<Pool>,
+        counters: &Counters,
+    ) -> Option<Drawn> {
         let idx = match pool.acquire() {
             Acquire::Free(i) => i,
             Acquire::Make(n) => match out.add_buffer() {
@@ -478,30 +543,7 @@ impl Drawer {
             }
         };
         // taken before the draw: a failed one gives the buffer back when it drops
-        let mut drawn = Drawn::new(idx, out.buffer_bytes(), pool);
-        let maps = &mut self.maps;
-        let copy = draw_paced_by(
-            out.height(),
-            pace(hold),
-            |rows| match fade.as_deref_mut() {
-                Some(fade) => out.mix_rows(idx, fourcc, frame.picture(), rows, maps, fade),
-                None => out.draw_rows(idx, fourcc, frame.picture(), rows, maps),
-            },
-            self.sleep,
-            self.now,
-        );
-        // the SDK's buffer goes back the moment it is drawn
-        drop(frame);
-        match copy {
-            Some(t) => {
-                drawn.draw = t;
-                Some(drawn)
-            }
-            None => {
-                Counters::add(&counters.video_unreadable, 1);
-                None
-            }
-        }
+        Some(Drawn::new(idx, out.buffer_bytes(), pool))
     }
 }
 

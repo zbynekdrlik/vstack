@@ -26,7 +26,7 @@ use av_ndi::preview_source::{
 };
 use std::collections::VecDeque;
 use std::net::{IpAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -433,6 +433,8 @@ pub struct Shared<F = Drawn> {
     seat: Option<Seat>,
     /// When a late picture was last left out with no newer one waiting.
     left_out: Mutex<Option<Instant>>,
+    /// The buffer the output scans out, `usize::MAX` = none of the pictures yet.
+    pub on_screen: AtomicUsize,
 }
 
 /// What the screen does now with the pictures that wait ([`Shared::next`]).
@@ -476,6 +478,7 @@ impl<F> Default for Shared<F> {
             out_kind: AtomicU8::new(OutputKind::Unknown as u8),
             seat: None,
             left_out: Mutex::default(),
+            on_screen: AtomicUsize::new(usize::MAX),
         }
     }
 }
@@ -1446,6 +1449,7 @@ pub fn run_video(
         );
         // a drawn buffer left from the last output is not this one's
         shared.clear();
+        shared.on_screen.store(usize::MAX, Ordering::Release);
         let stop = AtomicBool::new(false);
         // the screen's log span (vstack#67) goes with the drawer
         let span = tracing::Span::current();
@@ -1534,6 +1538,7 @@ pub fn flip_frames(
                     Counters::add(&counters.wall_apart, apart.into());
                 }
                 // the one it replaced is no longer scanned out: back to the pool
+                shared.on_screen.store(drawn.idx, Ordering::Release);
                 on_screen = Some(drawn);
             }
             Err(e) => {
@@ -1562,11 +1567,9 @@ pub fn draw_frames<F: VideoFrame>(
     let (returns, key) = shared.returns();
     let mut comeback = Comeback::new(returns, key);
     let mut fade = Fade::default();
-    // the buffer drawn last: after a loss it is the one on the screen
-    let mut last = None;
-    counters.returning.store(false, Ordering::Relaxed);
+    let mut waited = false;
     while !stop.load(Ordering::Relaxed) {
-        let got = arrivals.take(Duration::from_millis(200));
+        let got = arrivals.take(comeback.pause());
         if walled != shared.wall().is_some() {
             walled = !walled;
             let (returns, key) = shared.returns();
@@ -1574,13 +1577,21 @@ pub fn draw_frames<F: VideoFrame>(
         }
         if comeback.lost(got.as_ref().map_or_else(Instant::now, |g| g.1)) {
             // nothing plays: the slow read costs no picture
-            if !last.is_some_and(|i| out.read(i, &mut fade.kept)) {
+            if !out.read(shared.on_screen.load(Ordering::Acquire), &mut fade.kept) {
                 fade.kept.clear();
             }
-            counters.returning.store(false, Ordering::Relaxed);
+            waited = false;
             tracing::info!("video: no picture for {LOST:?}, the last one stays");
         }
         let Some((frame, at)) = got else {
+            let now = Instant::now();
+            if let Some((Step::Mix(share), lead)) = comeback.still(now) {
+                fade.share = share;
+                if let Some(mut drawn) = drawer.mix(out, pool, &fade, lead, counters) {
+                    drawn.wait = shared.wall().map_or(Duration::ZERO, |_| lead);
+                    shared.offer(drawn, now, counters);
+                }
+            }
             continue;
         };
         let mut stamp = frame.stamp();
@@ -1605,31 +1616,34 @@ pub fn draw_frames<F: VideoFrame>(
             || !is_black(frame.fourcc(), frame.picture()),
         );
         let waits = step == Step::LeaveOut;
-        if counters.returning.swap(waits, Ordering::Relaxed) != waits {
-            tracing::info!(
-                "video: the source is back, {}",
-                if waits {
-                    "waiting for a picture that is not black"
-                } else {
-                    "its picture is shown"
-                }
-            );
+        if waits {
+            *counters.left_out.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         }
-        let over = match step {
-            Step::LeaveOut => continue,
-            Step::Mix(share) => {
-                fade.share = share;
-                Some(&mut fade)
-            }
-            Step::Show => None,
-        };
+        if waits != waited {
+            waited = waits;
+            let now = if waits {
+                "waiting for a picture that is not black"
+            } else {
+                "its picture is shown"
+            };
+            tracing::info!("video: the source is back, {now}");
+        }
         // what is left of its wait now: a frame that is late already is drawn at once
         let left = due.map_or_else(
             || shared.hold(),
             |due| due.saturating_duration_since(Instant::now()),
         );
-        if let Some(mut drawn) = drawer.draw_over(out, pool, frame, left, counters, over) {
-            last = Some(drawn.idx);
+        let drawn = if step == Step::Show {
+            drawer.draw(out, pool, frame, left, counters)
+        } else if drawer.aside(out, frame, &mut fade.live, counters).is_none() {
+            None
+        } else if let Step::Mix(share) = step {
+            fade.share = share;
+            drawer.mix(out, pool, &fade, left, counters)
+        } else {
+            None
+        };
+        if let Some(mut drawn) = drawn {
             drawn.stamp = stamp;
             drawn.wait = due.map_or(Duration::ZERO, |due| due.saturating_duration_since(at));
             // ready only after its due time: the wall's reserve did not cover its way here

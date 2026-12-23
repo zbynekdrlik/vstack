@@ -1,7 +1,7 @@
 //! The health counters (vstack#51): what a verify check reads to grade "seka-neseka". Totals are
 //! atomics the threads bump; the status reports them and their rate over the last window.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 pub use vdisplay_config::{Rates, Totals, VideoBandwidth};
 
@@ -149,8 +149,9 @@ pub struct Counters {
     pub wall_later: AtomicU64,
     /// Pictures of a wall that no other output got (the log's).
     pub wall_alone: AtomicU64,
-    /// The source is back, and the last picture stays until a good one comes (vstack#148).
-    pub returning: AtomicBool,
+    /// When a picture was last left out because the source is back but shows nothing good yet
+    /// (vstack#148).
+    pub left_out: std::sync::Mutex<Option<Instant>>,
     /// The sound's delay (queued + the device's) minus the picture's measured arrival-to-flip
     /// delay (µs, + = the sound is late); 0 while no picture is shown or no device plays.
     pub av_offset_us: AtomicI64,
@@ -201,6 +202,13 @@ impl Counters {
 
     pub fn receive(&self) -> Option<(&'static str, VideoBandwidth)> {
         *self.receive.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The last picture stays though the source is back, or did until just now: the rates `health`
+    /// is judged on follow a second later.
+    pub fn returning(&self) -> bool {
+        let last = *self.left_out.lock().unwrap_or_else(|e| e.into_inner());
+        last.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
     }
 
     /// Note the open output's buffer format (`None` = no output).

@@ -17,7 +17,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::draw::{draw_frame_rows, ColumnMaps, OutFormat, Picture, FOURCC_UYVY};
+use crate::draw::{Picture, FOURCC_UYVY};
 use crate::present::Fade;
 
 /// A source without a picture this long is lost. Over the gaps in play (0.43 s, vstack#51) and
@@ -25,12 +25,23 @@ use crate::present::Fade;
 pub const LOST: Duration = Duration::from_secs(2);
 /// How long the fade takes.
 pub const FADE: Duration = Duration::from_secs(1);
+/// With no new picture for [`STILL`] the fade goes on with the last one, a step each
+/// [`STILL_STEP`]: a sender may give a still only once.
+const STILL: Duration = Duration::from_millis(100);
+const STILL_STEP: Duration = Duration::from_millis(40);
 /// The live picture's whole share in a mix.
 pub const WHOLE: u16 = 256;
 
 /// The lost screens that show one picture together, by key.
 #[derive(Default)]
-pub struct Returns(Mutex<BTreeMap<Arc<str>, Away>>);
+pub struct Returns(Mutex<Lost>);
+
+#[derive(Default)]
+struct Lost {
+    away: BTreeMap<Arc<str>, Away>,
+    /// When the last fade began.
+    began: Option<Instant>,
+}
 
 #[derive(Default)]
 struct Away {
@@ -42,38 +53,53 @@ struct Away {
 }
 
 impl Returns {
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<Arc<str>, Away>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Lost> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Screen `key` gets no pictures.
     fn lost(&self, key: &Arc<str>) {
-        self.lock().insert(key.clone(), Away::default());
+        self.lock().away.insert(key.clone(), Away::default());
     }
 
     /// Screen `key` plays again, or is gone.
     fn done(&self, key: &str) {
-        self.lock().remove(key);
+        self.lock().away.remove(key);
+    }
+
+    /// The lost screen `key` got a picture worth showing.
+    fn good(&self, key: &str) -> bool {
+        self.lock().away.get(key).is_some_and(|a| a.good)
     }
 
     /// The lost screen `key` has a picture due at `due`: when its fade began, `None` = it waits.
     fn picture(&self, key: &Arc<str>, due: Instant, good: bool, wait: Duration) -> Option<Instant> {
-        let mut all = self.lock();
-        let own = all.entry(key.clone()).or_default();
+        let mut lost = self.lock();
+        let last = lost.began;
+        let own = lost.away.entry(key.clone()).or_default();
         if own.began.is_some() {
             return own.began;
         }
-        own.back.get_or_insert(due);
+        if own.back.is_none() {
+            own.back = Some(due);
+            // the others began just before this one was seen to be lost: it goes with them
+            let near = |t: &Instant| due.max(*t) - due.min(*t) < FADE;
+            own.began = last.filter(near);
+            if own.began.is_some() {
+                return own.began;
+            }
+        }
         own.good |= good;
-        let waiting = || all.values().filter(|a| a.began.is_none());
+        let waiting = || lost.away.values().filter(|a| a.began.is_none());
         let first = waiting().filter_map(|a| a.back).min().unwrap_or(due);
         let ready = waiting().all(|a| a.back.is_some()) && waiting().any(|a| a.good);
         if !ready && due.saturating_duration_since(first) < wait {
             return None;
         }
-        for a in all.values_mut().filter(|a| a.began.is_none()) {
+        for a in lost.away.values_mut().filter(|a| a.began.is_none()) {
             a.began = a.back.and(Some(due));
         }
+        lost.began = Some(due);
         Some(due)
     }
 }
@@ -88,6 +114,15 @@ pub enum Step {
     Mix(u16),
 }
 
+/// The last picture of a screen that is on its way back.
+#[derive(Clone, Copy)]
+struct Came {
+    at: Instant,
+    /// How long after its arrival it was due.
+    lead: Duration,
+    wait: Duration,
+}
+
 /// One open output's view of its source.
 pub struct Comeback {
     returns: Arc<Returns>,
@@ -95,6 +130,8 @@ pub struct Comeback {
     /// The last picture's arrival, once there was one.
     last: Option<Instant>,
     away: bool,
+    /// Since the loss.
+    came: Option<Came>,
 }
 
 impl Comeback {
@@ -104,21 +141,29 @@ impl Comeback {
             key,
             last: None,
             away: false,
+            came: None,
         }
     }
 
     /// `true` once per loss: no picture came for [`LOST`] until `now`. The one on the screen is
-    /// to be kept.
+    /// to be kept. A good picture that still waits for the others of its wall is not given up.
     pub fn lost(&mut self, now: Instant) -> bool {
         let quiet = self
             .last
             .is_some_and(|t| now.saturating_duration_since(t) >= LOST);
-        if quiet {
-            self.last = None;
-            self.away = true;
-            self.returns.lost(&self.key);
+        if !quiet || self.away && self.returns.good(&self.key) {
+            return false;
         }
-        quiet
+        self.last = None;
+        self.came = None;
+        self.away = true;
+        self.returns.lost(&self.key);
+        true
+    }
+
+    /// How soon [`Self::still`] is to be asked when no picture comes.
+    pub fn pause(&self) -> Duration {
+        self.came.map_or(Duration::from_millis(200), |_| STILL_STEP)
     }
 
     /// The picture that arrived `at` is due at `due`; `good` says whether it is worth showing.
@@ -137,7 +182,27 @@ impl Comeback {
         let Some(wait) = wait else {
             return self.play();
         };
-        let Some(began) = self.returns.picture(&self.key, due, good(), wait) else {
+        let lead = due.saturating_duration_since(at);
+        self.came = Some(Came { at, lead, wait });
+        self.at(due, good(), wait)
+    }
+
+    /// No new picture came until `now`, as from a sender that sends a still once: what to do with
+    /// the last one, and how long after `now` it is due. `Mix(WHOLE)` ends the fade.
+    pub fn still(&mut self, now: Instant) -> Option<(Step, Duration)> {
+        let came = self.came?;
+        if now.saturating_duration_since(came.at) < STILL {
+            return None;
+        }
+        match self.at(now + came.lead, false, came.wait) {
+            Step::LeaveOut => None,
+            Step::Show => Some((Step::Mix(WHOLE), came.lead)),
+            step => Some((step, came.lead)),
+        }
+    }
+
+    fn at(&mut self, due: Instant, good: bool, wait: Duration) -> Step {
+        let Some(began) = self.returns.picture(&self.key, due, good, wait) else {
             return Step::LeaveOut;
         };
         let since = due.saturating_duration_since(began);
@@ -149,6 +214,7 @@ impl Comeback {
 
     fn play(&mut self) -> Step {
         self.away = false;
+        self.came = None;
         self.returns.done(&self.key);
         Step::Show
     }
@@ -182,7 +248,9 @@ pub fn is_black(fourcc: u32, pic: Picture<'_>) -> bool {
         let row = &row[..row.len().min(pic.width * bpp)];
         for px in row.as_chunks::<4>().0.iter().step_by(PAIRS * bpp / 2) {
             let light = if bpp == 2 {
-                px[1]
+                // a full blue is as dark as black, but has a colour
+                let colour = px[0].abs_diff(128).max(px[2].abs_diff(128));
+                px[1].max(colour)
             } else {
                 px[0].max(px[1]).max(px[2])
             };
@@ -202,36 +270,19 @@ pub fn mix(kept: &[u8], live: &[u8], share: u16, out: &mut [u8]) {
     }
 }
 
-/// The rows `rows` of a frame in `fourcc`, drawn as [`draw_frame_rows`] does and mixed over the
-/// kept picture of `fade` into `dst`, whose size is `(width, height, pitch)`. With a kept picture
-/// of another size the live one is drawn as it is.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_mixed_rows(
-    fourcc: u32,
-    src: Picture<'_>,
-    out: OutFormat,
-    dst: &mut [u8],
-    (width, height, pitch): (usize, usize, usize),
-    maps: &mut ColumnMaps,
-    rows: Range<usize>,
-    fade: &mut Fade,
-) -> bool {
-    if fade.kept.len() != dst.len() {
-        return draw_frame_rows(fourcc, src, out, dst, width, height, pitch, maps, rows);
-    }
-    fade.live.resize(dst.len(), 0);
-    let bytes = rows.start * pitch..(rows.end * pitch).min(dst.len());
-    let live = &mut fade.live;
-    if !draw_frame_rows(fourcc, src, out, live, width, height, pitch, maps, rows) {
+/// The output rows `rows` of `pitch` bytes of `fade`'s mix into `dst`. With a kept picture of
+/// another size the live one is copied as it is; `false` = there is no live one.
+pub fn mix_rows(fade: &Fade, dst: &mut [u8], pitch: usize, rows: Range<usize>) -> bool {
+    if fade.live.len() != dst.len() {
         return false;
     }
-    let part = bytes.clone();
-    mix(
-        &fade.kept[part.clone()],
-        &live[part],
-        fade.share,
-        &mut dst[bytes],
-    );
+    let bytes = rows.start * pitch..(rows.end * pitch).min(dst.len());
+    let (live, dst) = (&fade.live[bytes.clone()], &mut dst[bytes.clone()]);
+    if fade.kept.len() == fade.live.len() {
+        mix(&fade.kept[bytes], live, fade.share, dst);
+    } else {
+        dst.copy_from_slice(live);
+    }
     true
 }
 

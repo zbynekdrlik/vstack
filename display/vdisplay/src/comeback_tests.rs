@@ -70,6 +70,7 @@ fn a_second_loss_begins_anew() {
         c.step(t + ms(5_000), t + ms(5_000), WAIT, || true),
         Step::Mix(0)
     );
+    assert_eq!(c.still(t + ms(6_000)), Some((Step::Mix(WHOLE), ms(0))));
     assert!(c.lost(t + ms(7_000)));
     let t2 = t + ms(30_000);
     assert_eq!(c.step(t2, t2, WAIT, || false), Step::LeaveOut);
@@ -138,9 +139,11 @@ fn black(fourcc: u32, px: [u8; 4], other: [u8; 4], spots: usize) -> bool {
 
 #[test]
 fn black_is_told_from_a_picture() {
-    // limited range black, with noise, and its colour bytes do not count
+    // limited range black, with noise; a full blue is as dark, but no black
     assert!(black(FOURCC_UYVY, [128, 16, 128, 16], [0; 4], 0));
-    assert!(black(FOURCC_UYVY, [255, 32, 255, 32], [0; 4], 0));
+    assert!(black(FOURCC_UYVY, [160, 32, 96, 32], [0; 4], 0));
+    assert!(!black(FOURCC_UYVY, [161, 16, 128, 16], [0; 4], 0));
+    assert!(!black(FOURCC_UYVY, [128, 16, 95, 16], [0; 4], 0));
     assert!(!black(FOURCC_UYVY, [128, 33, 128, 33], [0; 4], 0));
     for f in [FOURCC_BGRX, FOURCC_BGRA] {
         // its alpha does not count
@@ -169,35 +172,80 @@ fn a_mix_goes_from_the_kept_picture_to_the_live_one() {
 
 #[test]
 fn only_the_asked_rows_are_mixed() {
-    let live = [200u8; 32];
-    let src = Picture {
-        data: &live,
-        width: 4,
-        height: 2,
-        stride: 16,
-    };
-    let of = |kept: Vec<u8>, rows| {
+    let of = |kept: usize, live: usize, rows| {
         let mut dst = [7u8; 32];
-        let mut fade = Fade {
-            kept,
-            live: vec![],
+        let fade = Fade {
+            kept: vec![100; kept],
+            live: vec![200; live],
             share: 128,
         };
-        let (out, maps) = (OutFormat::Xrgb8888, &mut ColumnMaps::default());
-        let ok = draw_mixed_rows(
-            FOURCC_BGRX,
-            src,
-            out,
-            &mut dst,
-            (4, 2, 16),
-            maps,
-            rows,
-            &mut fade,
-        );
-        (ok, dst[0], dst[16])
+        let ok = mix_rows(&fade, &mut dst, 16, rows);
+        (ok, dst[0], dst[15], dst[16], dst[31])
     };
-    assert_eq!(of(vec![100; 32], 0..2), (true, 150, 150));
-    assert_eq!(of(vec![100; 32], 1..2), (true, 7, 150));
+    assert_eq!(of(32, 32, 0..2), (true, 150, 150, 150, 150));
+    assert_eq!(of(32, 32, 0..1), (true, 150, 150, 7, 7));
+    assert_eq!(of(32, 32, 1..2), (true, 7, 7, 150, 150));
     // none kept, or one of another size: the live one as it is
-    assert_eq!(of(vec![], 0..2), (true, 200, 200));
+    assert_eq!(of(0, 32, 0..2), (true, 200, 200, 200, 200));
+    assert_eq!(of(32, 0, 0..2), (false, 7, 7, 7, 7));
+}
+
+#[test]
+fn a_still_goes_on_by_the_clock() {
+    let t = Instant::now();
+    let mut c = away(&Arc::default(), "A", t);
+    assert_eq!(c.pause(), ms(200));
+    assert_eq!(c.still(t + ms(4_000)), None, "nothing came yet");
+    assert_eq!(
+        c.step(t + ms(5_000), t + ms(5_050), WAIT, || true),
+        Step::Mix(0)
+    );
+    assert_eq!(c.pause(), STILL_STEP);
+    assert_eq!(c.still(t + ms(5_099)), None, "the next one may still come");
+    assert_eq!(c.still(t + ms(5_100)), Some((Step::Mix(25), ms(50))));
+    assert_eq!(c.still(t + ms(5_500)), Some((Step::Mix(128), ms(50))));
+    assert_eq!(c.still(t + ms(6_000)), Some((Step::Mix(WHOLE), ms(50))));
+    assert_eq!(c.still(t + ms(6_040)), None, "it is done");
+    assert_eq!(c.pause(), ms(200));
+}
+
+#[test]
+fn a_good_picture_that_waits_for_its_wall_is_not_given_up() {
+    let t = Instant::now();
+    let wall = Arc::default();
+    let (mut a, mut b) = (away(&wall, "A", t), away(&wall, "B", t));
+    assert_eq!(
+        a.step(t + ms(3_000), t + ms(3_000), WAIT, || true),
+        Step::LeaveOut
+    );
+    assert!(!a.lost(t + ms(9_000)));
+    assert_eq!(a.still(t + ms(22_999)), None);
+    assert_eq!(a.still(t + ms(23_000)), Some((Step::Mix(0), ms(0))));
+    // a black one is: the source went away again
+    assert_eq!(
+        b.step(t + ms(30_000), t + ms(30_000), WAIT, || false),
+        Step::LeaveOut
+    );
+    assert!(b.lost(t + ms(32_000)));
+}
+
+#[test]
+fn a_screen_seen_to_be_lost_a_little_later_goes_with_the_others() {
+    let t = Instant::now();
+    let wall = Arc::default();
+    let mut a = away(&wall, "A", t);
+    assert_eq!(
+        a.step(t + ms(3_000), t + ms(3_000), WAIT, || true),
+        Step::Mix(0)
+    );
+    let mut b = away(&wall, "B", t);
+    let mut step = |at: u64| b.step(t + ms(at), t + ms(at), WAIT, || false);
+    assert_eq!(step(3_250), Step::Mix(64));
+    assert_eq!(step(4_000), Step::Show);
+    // one that comes back a second later has its own way
+    let mut b = away(&wall, "B", t);
+    assert_eq!(
+        b.step(t + ms(4_000), t + ms(4_000), WAIT, || false),
+        Step::LeaveOut
+    );
 }

@@ -380,16 +380,17 @@ impl Canvas for FakeCanvas {
     fn read(&self, _idx: usize, _kept: &mut Vec<u8>) -> bool {
         false
     }
-    fn mix_rows(
+    fn draw_aside(
         &self,
-        idx: usize,
         fourcc: u32,
         pic: Picture<'_>,
-        rows: Range<usize>,
         maps: &mut ColumnMaps,
-        _fade: &mut Fade,
+        _live: &mut Vec<u8>,
     ) -> bool {
-        self.draw_rows(idx, fourcc, pic, rows, maps)
+        self.draw_rows(0, fourcc, pic, 0..0, maps)
+    }
+    fn mix_rows(&self, _idx: usize, _rows: Range<usize>, _fade: &Fade) -> bool {
+        true
     }
 }
 

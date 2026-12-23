@@ -5,7 +5,7 @@
 //! frame counts as presented when its flip completed. Never fbdev: a mapped fbdev ran at ~10 fps on a
 //! cambox (camera-box #1574), and it cannot set a mode without a kernel cmdline and a reboot.
 
-use crate::comeback::draw_mixed_rows;
+use crate::comeback::mix_rows;
 use crate::config::{parse_output_mode, OutputMode, OutputSettings};
 pub use crate::draw::*;
 use crate::present::{Canvas, Fade, Screen};
@@ -1049,31 +1049,26 @@ impl Canvas for KmsOutput {
         true
     }
 
-    fn mix_rows(
+    fn draw_aside(
         &self,
-        idx: usize,
         fourcc: u32,
         pic: Picture<'_>,
-        rows: Range<usize>,
         maps: &mut ColumnMaps,
-        fade: &mut Fade,
+        live: &mut Vec<u8>,
     ) -> bool {
+        let bytes = self.buffer_bytes();
+        live.resize(bytes, 0);
+        let (w, h) = (self.width, self.height);
+        draw_frame(fourcc, pic, self.format, live, w, h, bytes / h, maps)
+    }
+
+    fn mix_rows(&self, idx: usize, rows: Range<usize>, fade: &Fade) -> bool {
         let buffers = self.buffers.read().unwrap_or_else(|e| e.into_inner());
         let Some(b) = buffers.get(idx) else {
             return false;
         };
-        let pitch = b.db.pitch() as usize;
         let mut map = b.map.lock().unwrap_or_else(|e| e.into_inner());
-        draw_mixed_rows(
-            fourcc,
-            pic,
-            self.format,
-            map.bytes(),
-            (self.width, self.height, pitch),
-            maps,
-            rows,
-            fade,
-        )
+        mix_rows(fade, map.bytes(), b.db.pitch() as usize, rows)
     }
 }
 

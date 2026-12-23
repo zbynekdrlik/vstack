@@ -97,7 +97,7 @@ impl Screen {
             picture_hold_ms: c.picture_hold_us.load(Ordering::Relaxed) as f64 / 1000.0,
             limiter_reduction_db: c.limiter_reduction_mdb.load(Ordering::Relaxed) as f64 / 1000.0,
             wall_problem: self.sink.shared.wall().and_then(|(seat, _)| seat.problem()),
-            returning: c.returning.load(Ordering::Relaxed),
+            returning: c.returning(),
             window,
         }
     }
