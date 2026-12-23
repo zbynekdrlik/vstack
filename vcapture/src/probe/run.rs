@@ -525,7 +525,8 @@ pub fn run_paint_only(cfg: &RunConfig) -> Result<u64> {
         std::thread::sleep(Duration::from_millis(100));
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let painted = painter_handle.join().expect("painter panicked")?;
+    // Its error waits until the emitter has ended: tones fade out before the card closes (vstack#151).
+    let painted = painter_handle.join().expect("painter panicked");
 
     // Join the audio emitter and write its log before returning. #1172: union the markers
     // accumulated across any re-spawns (dropped dead emitters) with the last live emitter's log, so
@@ -534,6 +535,7 @@ pub fn run_paint_only(cfg: &RunConfig) -> Result<u64> {
     if let Some(emitter) = audio_emitter {
         accumulated_markers.extend(emitter.join());
     }
+    let painted = painted?;
     if let Some(path) = &cfg.marker_log {
         // Write the marker log when a live emitter is still running at the end (initially opened,
         // or recovered) OR markers were accumulated from one that died -- matching the original

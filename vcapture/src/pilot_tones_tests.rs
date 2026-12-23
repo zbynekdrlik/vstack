@@ -128,8 +128,22 @@ fn a_painter_that_starts_again_goes_on_for_what_is_left() {
     assert!(c.wanted(s(10)).is_some());
     assert_eq!(c.wanted(s(11)), None);
     let mut c = ToneControl::default();
-    c.look(file("60", 1000, 61), s(1), RATE, MARKER).unwrap();
+    let over = c.look(file("60", 1000, 60), s(1), RATE, MARKER);
+    let e = over.expect_err("nothing is left");
+    assert!(e.contains("60 s: its time is over"), "{e}");
     assert_eq!(c.wanted(s(1)), None);
+}
+
+#[test]
+fn a_request_that_is_taken_is_answered_once() {
+    let mut c = ToneControl::default();
+    let mut look = |f| c.look(f, s(0), RATE, MARKER).unwrap();
+    let asked = Some("17527+18428 Hz at -30 dBFS for 60 s".to_string());
+    assert_eq!(look(file("60", 1000, 0)), asked);
+    assert_eq!(look(file("60", 1000, 0)), None);
+    assert_eq!(look(file("0", 1001, 0)), None);
+    assert_eq!(look(None), None);
+    assert_eq!(look(file("60", 1000, 0)), asked);
 }
 
 #[test]
@@ -165,7 +179,7 @@ fn a_wrong_file_ends_what_ran_and_is_told_once() {
     c.look(file("60", 1000, 0), s(0), RATE, MARKER).unwrap();
     assert!(c.look(file("abc", 1010, 0), s(10), RATE, MARKER).is_err());
     assert_eq!(c.wanted(s(10)), None);
-    assert_eq!(c.look(file("abc", 1010, 1), s(11), RATE, MARKER), Ok(()));
+    assert_eq!(c.look(file("abc", 1010, 1), s(11), RATE, MARKER), Ok(None));
     assert!(c.look(file("abc", 1020, 0), s(20), RATE, MARKER).is_err());
 }
 

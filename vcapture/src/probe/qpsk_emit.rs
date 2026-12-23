@@ -212,7 +212,7 @@ fn run_emit(
 /// block, and each thing that happened written into the events file beside it.
 struct Pilot {
     request: PathBuf,
-    events: Option<File>,
+    events: PathBuf,
     control: ToneControl,
     tones: Tones,
     block: Vec<i16>,
@@ -220,9 +220,13 @@ struct Pilot {
     marker: f64,
     start: Instant,
     wall_clock: bool,
+    /// The end of the last write that the card took whole.
+    fed: Instant,
     /// Since when the card stands still after an underrun.
     still: Option<Instant>,
     underruns: u64,
+    /// When the last sample of tones that ended plays: until then the card must not be closed.
+    quiet_from: Instant,
     /// Why the request file could not be read, so that it is told once.
     unread: Option<String>,
 }
@@ -231,9 +235,9 @@ impl Pilot {
     fn new(request: PathBuf, params: &AudioParams, start: Instant, wall_clock: bool) -> Self {
         let mut events = request.clone().into_os_string();
         events.push(".csv");
-        let mut pilot = Self {
+        let pilot = Self {
             request,
-            events: open_events(Path::new(&events)),
+            events: events.into(),
             control: ToneControl::default(),
             tones: Tones::new(params.sample_rate),
             block: Vec::new(),
@@ -241,8 +245,10 @@ impl Pilot {
             marker: params.amplitude,
             start,
             wall_clock,
+            fed: Instant::now(),
             still: None,
             underruns: 0,
+            quiet_from: Instant::now(),
             unread: None,
         };
         pilot.tell("start", pilot.now_ns(), 0, "");
@@ -263,8 +269,12 @@ impl Pilot {
         let looked = self.control.look(file, now, self.rate, self.marker);
         let new_unread = unread.clone().filter(|_| unread != self.unread);
         self.unread = unread;
-        if let Some(reason) = new_unread.or(looked.err()) {
-            self.tell("refused", self.now_ns(), 0, &reason);
+        match (new_unread, looked) {
+            (Some(reason), _) | (None, Err(reason)) => {
+                self.tell("refused", self.now_ns(), 0, &reason);
+            }
+            (None, Ok(Some(asked))) => self.tell("asked", self.now_ns(), 0, &asked),
+            (None, Ok(None)) => {}
         }
         let wanted = self.control.wanted(now).cloned();
         self.mix_and_write(card, block, wanted.as_ref())
@@ -272,10 +282,10 @@ impl Pilot {
 
     /// Let tones that still sound fade out before the painter closes the card.
     fn finish(&mut self, card: &impl Output) -> Result<()> {
-        if self.tones.sounding() {
-            while self.tones.sounding() {
-                self.mix_and_write(card, &SILENCE, None)?;
-            }
+        while self.tones.sounding() {
+            self.mix_and_write(card, &SILENCE, None)?;
+        }
+        if Instant::now() < self.quiet_from {
             card.play_out();
         }
         Ok(())
@@ -288,20 +298,31 @@ impl Pilot {
         wanted: Option<&Request>,
     ) -> Result<()> {
         let rate = i64::from(self.rate);
-        let plays_ns = self.now_ns() + card.queued() * 1_000_000_000 / rate;
+        let queued_ns = card.queued() * 1_000_000_000 / rate;
+        let plays_ns = self.now_ns() + queued_ns;
         self.block.clear();
         self.block.extend_from_slice(block);
         let edges = self.tones.add(&mut self.block, wanted.map(|r| &r.tones));
-        if let Some(since) = write_all(card, &self.block)? {
-            self.still.get_or_insert(since);
+        match write_all(card, &self.block, &mut self.fed) {
+            Ok(None) => {}
+            Ok(Some(since)) => {
+                self.still.get_or_insert(since);
+            }
+            Err(e) => {
+                let ts_ns = self.now_ns() - self.fed.elapsed().as_nanos() as i64;
+                self.tell("lost", ts_ns, 0, &format!("{e:#}"));
+                return Err(e);
+            }
         }
         for edge in edges {
-            let (event, frame, detail) = match edge {
-                Edge::On(frame) => ("on", frame, wanted.map(Request::describe)),
-                Edge::Off(frame) => ("off", frame, None),
+            let (event, frame) = match edge {
+                Edge::On(frame) => ("on", frame),
+                Edge::Off(frame) => ("off", frame),
             };
             let ts_ns = plays_ns + frame as i64 * 1_000_000_000 / rate;
-            self.tell(event, ts_ns, 0, &detail.unwrap_or_default());
+            let from_now = u64::try_from(ts_ns - self.now_ns()).unwrap_or(0);
+            self.quiet_from = Instant::now() + Duration::from_nanos(from_now);
+            self.tell(event, ts_ns, 0, "");
         }
         if let Some(since) = self.still.filter(|_| card.running()) {
             self.still = None;
@@ -315,27 +336,23 @@ impl Pilot {
     }
 
     /// Best effort, like the marker's log: a full disk must not stop the sound.
-    fn tell(&mut self, event: &str, ts_ns: i64, samples: u64, detail: &str) {
+    fn tell(&self, event: &str, ts_ns: i64, samples: u64, detail: &str) {
         let row = event_row(event, ts_ns, samples, detail);
         eprintln!("[pilot-tones] {}", row.trim_end());
-        if let Some(Err(e)) = self.events.as_mut().map(|f| f.write_all(row.as_bytes())) {
-            eprintln!("[pilot-tones] events file: {e}");
+        if let Err(e) = append_event(&self.events, &row) {
+            eprintln!("[pilot-tones] {}: {e}", self.events.display());
         }
     }
 }
 
-/// The events file, kept over a restart of the painter: the restart itself is a hole.
-fn open_events(path: &Path) -> Option<File> {
-    let open = || {
-        let mut file = File::options().create(true).append(true).open(path)?;
-        if file.metadata()?.len() == 0 {
-            file.write_all(EVENTS_HEADER.as_bytes())?;
-        }
-        Ok::<_, std::io::Error>(file)
-    };
-    open()
-        .inspect_err(|e| eprintln!("[pilot-tones] no events file {}: {e}", path.display()))
-        .ok()
+/// Opened for each row, there are few: a file that somebody cleaned away is made again. It is kept
+/// over a restart of the painter, for the restart itself is a hole.
+fn append_event(path: &Path, row: &str) -> std::io::Result<()> {
+    let mut file = File::options().create(true).append(true).open(path)?;
+    if file.metadata()?.len() == 0 {
+        file.write_all(EVENTS_HEADER.as_bytes())?;
+    }
+    file.write_all(row.as_bytes())
 }
 
 fn read_request(path: &Path) -> std::result::Result<Option<RequestFile>, String> {
@@ -368,7 +385,9 @@ static SILENCE: [i16; SILENCE_FRAMES * 2] = [0; SILENCE_FRAMES * 2];
 trait Output {
     /// Blocks until there is room; how many frames of the interleaved stereo it took.
     fn write(&self, stereo: &[i16]) -> alsa::Result<usize>;
-    /// Make it ready again after a failed write; how long it had stood still until now.
+    /// Make it ready again after a failed write; how long it had stood still until now, by its own
+    /// stamp. That stamp can be the start of the stream instead: when the card hung without an
+    /// underrun, and on HDA cards before Linux 6.12.
     fn recover(&self, e: alsa::Error) -> Duration;
     fn running(&self) -> bool;
     /// Frames that play before the next one written.
@@ -416,18 +435,24 @@ fn between(from: libc::timespec, to: libc::timespec) -> Duration {
 
 /// Blocking interleaved write of the whole stereo buffer, recovering once from an underrun so a
 /// transient hiccup never kills the stream. A write that an underrun cut goes on where it stopped.
-/// After an underrun: since when the card stood still.
-fn write_all(out: &impl Output, stereo: &[i16]) -> Result<Option<Instant>> {
+/// After a failed write: since when the card stood still, never before `fed`, the end of the last
+/// write it took whole.
+fn write_all(out: &impl Output, stereo: &[i16], fed: &mut Instant) -> Result<Option<Instant>> {
     let mut rest = stereo.as_chunks::<2>().0;
     let mut still = None;
     while !rest.is_empty() {
         match out.write(rest.as_flattened()) {
-            Ok(frames) => rest = &rest[frames..],
+            Ok(frames) => {
+                rest = &rest[frames..];
+                if rest.is_empty() {
+                    *fed = Instant::now();
+                }
+            }
             Err(e) if still.is_some() => return Err(e).context("ALSA writei after recover"),
             Err(e) => {
                 let stood = out.recover(e);
-                let now = Instant::now();
-                still = Some(now.checked_sub(stood).unwrap_or(now));
+                let since = Instant::now().checked_sub(stood);
+                still = Some(since.map_or(*fed, |since| since.max(*fed)));
             }
         }
     }

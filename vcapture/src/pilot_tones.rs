@@ -127,7 +127,8 @@ pub struct RequestFile {
 }
 
 /// Which tones shall sound now. `now` is a clock that never jumps; the time of a request counts from
-/// the writing of its file, so a painter that starts again goes on only for what is left.
+/// the writing of its file, so a painter that starts again goes on only for what is left (or for the
+/// whole time, when the clock of the box was set back behind the writing meanwhile).
 #[derive(Default)]
 pub struct ToneControl {
     seen: Option<(SystemTime, String)>,
@@ -136,34 +137,42 @@ pub struct ToneControl {
 }
 
 impl ToneControl {
-    /// Take in the file as it is now, `None` = there is none. An error is told once for each file.
+    /// Take in the file as it is now, `None` = there is none. A new request answers with what it asks
+    /// for, or with why nothing comes of it: once for each file.
     pub fn look(
         &mut self,
         file: Option<RequestFile>,
         now: Duration,
         rate: u32,
         marker: f64,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         let Some(file) = file else {
             *self = Self::default();
-            return Ok(());
+            return Ok(None);
         };
         // `echo` empties the file before it writes: what ran goes on until the words are there.
         if file.text.trim().is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let this = Some((file.written, file.text));
         if self.seen == this {
-            return Ok(());
+            return Ok(None);
         }
         self.running = None;
         self.seen = this;
         let text = self.seen.as_ref().map_or("", |(_, text)| text);
-        if let Some(request) = parse_request(text, rate, marker)? {
-            let end = now + request.time.saturating_sub(file.age);
-            self.running = Some((request, end));
+        let Some(request) = parse_request(text, rate, marker)? else {
+            return Ok(None);
+        };
+        let asked = request.describe();
+        let left = request.time.saturating_sub(file.age);
+        if left.is_zero() {
+            return Err(format!(
+                "{asked}: its time is over since the file was written"
+            ));
         }
-        Ok(())
+        self.running = Some((request, now + left));
+        Ok(Some(asked))
     }
 
     pub fn wanted(&self, now: Duration) -> Option<&Request> {
@@ -259,10 +268,13 @@ fn sample(set: &ToneSet, rate: u32, frame: u64) -> f64 {
 /// The first line of the events file. `event` is one of:
 ///
 /// - `start`: the painter opened its sound card (again)
+/// - `asked`: a request was taken, also a new one while tones sound
 /// - `on`: the first sample of the tones plays at `ts_ns`
 /// - `off`: their last one has played
-/// - `underrun`: cam2's own card stood still from `ts_ns` for about `samples` samples
-/// - `refused`: the request is wrong, nothing sounds
+/// - `underrun`: cam2's own card stood still from `ts_ns` for about `samples` samples. A USB card
+///   can lose a few milliseconds more, which it had taken and not played yet
+/// - `lost`: the card failed at `ts_ns`; there is no sound at all until the next `start`
+/// - `refused`: nothing comes of the request, `detail` says why
 pub const EVENTS_HEADER: &str = "event,ts_ns,samples,detail\n";
 
 pub fn event_row(event: &str, ts_ns: i64, samples: u64, detail: &str) -> String {
