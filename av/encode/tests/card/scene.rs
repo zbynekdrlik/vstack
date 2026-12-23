@@ -77,7 +77,10 @@ pub fn shown(
     };
     let mut planes = picture(as_is, width, height, n);
     let mut chroma = planes.pop().expect("the colour");
-    if format == PixelFormat::Yuv422 {
+    if format == PixelFormat::Yuv422 && is_444 {
+        let samples = chroma.as_chunks::<2>().0.iter();
+        chroma = samples.flat_map(|&[cb, cr]| [cb, cr, cb, cr]).collect();
+    } else if format == PixelFormat::Yuv422 {
         let mean = |(a, b): (&u8, &u8)| (u16::from(*a) + u16::from(*b)).div_ceil(2) as u8;
         let pairs = chroma.chunks_exact(2 * width).map(|p| p.split_at(width));
         chroma = pairs.flat_map(|(a, b)| a.iter().zip(b).map(mean)).collect();

@@ -39,6 +39,13 @@ struct Between {
     image: OwnImage,
 }
 
+/// Where the colour of a 4:2:2 picture gets the size that the stream has.
+struct Resized {
+    image: OwnImage,
+    shape: Shape,
+    filter: vk::Filter,
+}
+
 struct Turn {
     commands: vk::CommandBuffer,
     /// What its last work signals.
@@ -48,8 +55,7 @@ struct Turn {
 
 pub(super) struct Loader {
     turns: Vec<Turn>,
-    /// Where the colour of a 4:2:2 picture gets its half height.
-    half: Option<OwnImage>,
+    resized: Option<Resized>,
     /// The planes of a picture with the settings.
     shapes: Vec<Shape>,
     pool: vk::CommandPool,
@@ -78,7 +84,7 @@ impl Loader {
             .map_err(EncodeError::of("vkCreateSemaphore"))?;
         let mut loader = Self {
             turns: Vec::new(),
-            half: None,
+            resized: None,
             shapes,
             pool: vk::CommandPool::null(),
             timeline,
@@ -108,11 +114,14 @@ impl Loader {
                 between,
             });
         }
-        if way == Way::HalveColour {
+        if let Some(filter) = filter(way) {
             let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
-            let colour = halved(loader.shapes[1]);
-            let half = OwnImage::new(device, colour.format, colour.extent, usage)?;
-            loader.half = Some(half);
+            let shape = resized(way, loader.shapes[1]);
+            loader.resized = Some(Resized {
+                image: OwnImage::new(device, shape.format, shape.extent, usage)?,
+                shape,
+                filter,
+            });
         }
         Ok(loader)
     }
@@ -216,18 +225,18 @@ impl Loader {
         let mut colour = from[1];
         // not from UNDEFINED: the library cleared the rows below the picture once
         let mut images = vec![(to, ENCODER, WRITTEN)];
-        // SAFETY: `load`'s contract, and `half` is ours: its last use is before this on the queue.
+        // SAFETY: `load`'s contract, and `resized` is ours: its last use is before this on the queue.
         unsafe {
-            if let Some(half) = &self.half {
-                images.push((half.image, vk::ImageLayout::UNDEFINED, WRITTEN));
+            if let Some(resized) = &self.resized {
+                let image = resized.image.image;
+                images.push((image, vk::ImageLayout::UNDEFINED, WRITTEN));
                 self.turn_over(commands, &images);
-                let small = halved(self.shapes[1]);
-                self.blit(commands, &colour, half.image, small.extent);
-                self.turn_over(commands, &[(half.image, WRITTEN, READ)]);
+                self.blit(commands, &colour, resized);
+                self.turn_over(commands, &[(image, WRITTEN, READ)]);
                 colour = Plane {
-                    image: half.image,
-                    format: small.format,
-                    extent: small.extent,
+                    image,
+                    format: resized.shape.format,
+                    extent: resized.shape.extent,
                 };
             } else {
                 self.turn_over(commands, &images);
@@ -240,8 +249,10 @@ impl Loader {
 
     /// The layout a plane is read in.
     fn read_layout(&self, plane: &Plane) -> vk::ImageLayout {
-        match &self.half {
-            Some(half) if half.image == plane.image => vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        match &self.resized {
+            Some(resized) if resized.image.image == plane.image => {
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+            }
             _ => vk::ImageLayout::GENERAL,
         }
     }
@@ -265,15 +276,8 @@ impl Loader {
         }
     }
 
-    /// Draw the plane into an image of another height. At exactly half of it the filter's middle is
-    /// between two rows, so each new row is the mean of two.
-    unsafe fn blit(
-        &self,
-        commands: vk::CommandBuffer,
-        from: &Plane,
-        to: vk::Image,
-        extent: vk::Extent2D,
-    ) {
+    /// Draw the plane into the image of another size.
+    unsafe fn blit(&self, commands: vk::CommandBuffer, from: &Plane, to: &Resized) {
         let whole = |e: vk::Extent2D| {
             let end = vk::Offset3D {
                 x: e.width as i32,
@@ -286,19 +290,18 @@ impl Loader {
             .src_subresource(layers(vk::ImageAspectFlags::COLOR))
             .src_offsets(whole(from.extent))
             .dst_subresource(layers(vk::ImageAspectFlags::COLOR))
-            .dst_offsets(whole(extent));
-        let (general, linear) = (vk::ImageLayout::GENERAL, vk::Filter::LINEAR);
+            .dst_offsets(whole(to.shape.extent));
         // SAFETY: `load`'s contract; every card filters this format.
         unsafe {
             let on = &self.device.0.device;
             on.cmd_blit_image(
                 commands,
                 from.image,
-                general,
-                to,
+                vk::ImageLayout::GENERAL,
+                to.image.image,
                 WRITTEN,
                 &[region],
-                linear,
+                to.filter,
             );
         }
     }
@@ -380,14 +383,32 @@ impl Drop for Loader {
 
 const WRITTEN: vk::ImageLayout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
 
-fn halved(colour: Shape) -> Shape {
-    let vk::Extent2D { width, height } = colour.extent;
-    let height = height / 2;
-    Shape {
-        extent: vk::Extent2D { width, height },
-        ..colour
+/// How the colour is drawn at the stream's size; `None` = it has it.
+fn filter(way: Way) -> Option<vk::Filter> {
+    match way {
+        // at exactly half the height the filter's middle is between two rows: each new one is the
+        // mean of two
+        Way::HalveColour => Some(vk::Filter::LINEAR),
+        // at exactly twice the width each sample is taken twice
+        Way::DoubleColour => Some(vk::Filter::NEAREST),
+        Way::AsItIs | Way::Convert => None,
     }
 }
+
+/// The colour's plane at the size the stream has.
+fn resized(way: Way, colour: Shape) -> Shape {
+    let mut extent = colour.extent;
+    match way {
+        Way::HalveColour => extent.height /= 2,
+        Way::DoubleColour => extent.width *= 2,
+        Way::AsItIs | Way::Convert => {}
+    }
+    Shape { extent, ..colour }
+}
+
+#[cfg(test)]
+#[path = "load_tests.rs"]
+mod tests;
 
 fn layers(aspect: vk::ImageAspectFlags) -> vk::ImageSubresourceLayers {
     vk::ImageSubresourceLayers::default()

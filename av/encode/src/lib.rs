@@ -11,11 +11,14 @@
 //! | picture | [`Profile::H264ConstrainedBaseline`], [`Profile::H264High`], [`Profile::H265Main`] | [`Profile::H264High444`], [`Profile::H265Main444`] |
 //! |---|---|---|
 //! | [`PixelFormat::Yuv420`] | as it is | refused |
-//! | [`PixelFormat::Yuv422`] | two rows of the colour become one | refused |
+//! | [`PixelFormat::Yuv422`] | two rows of the colour become one | each column of the colour becomes two |
 //! | [`PixelFormat::Yuv444`] | refused | as it is |
 //! | [`PixelFormat::Rgba`] | converted to BT.709, limited range | converted to BT.709, limited range |
 //!
 //! What is refused would lose colour without a word, or claim more than the picture has.
+//!
+//! **A 4:2:2 picture in a 4:4:4 stream keeps all of its colour.** Each sample is there twice, side by
+//! side: whoever takes the even columns of the decoded colour has the picture's own again.
 //!
 //! A 4:4:4 stream has to have a good width, see [`SettingsError::Sheared444`].
 //!

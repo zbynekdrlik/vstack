@@ -53,7 +53,7 @@ fn every_picture_has_its_way_into_a_stream_or_is_refused_by_name() {
         let want = if profile.is_444() {
             [
                 refused(Yuv420),
-                refused(Yuv422),
+                Ok(Way::DoubleColour),
                 Ok(Way::AsItIs),
                 Ok(Way::Convert),
             ]
@@ -99,6 +99,12 @@ fn a_size_is_refused_when_it_is_empty_or_absurd_or_leaves_half_a_pixel_of_colour
         assert_eq!(small(width, height), odd);
         assert_eq!(full(width, height), Ok(()));
     }
+    // 4:2:2 has half of the width and all of the height, also in a 4:4:4 stream
+    let camera = |width, height| of(Profile::H265Main444, PixelFormat::Yuv422, width, height);
+    let (width, height) = (1919, 1080);
+    let odd = Err(SettingsError::OddSize { width, height });
+    assert_eq!(camera(width, height), odd);
+    assert_eq!(camera(1920, 1079), Ok(()));
 }
 
 #[test]
@@ -194,7 +200,7 @@ fn a_recording_has_a_key_picture_every_two_seconds_and_a_live_stream_none() {
 #[test]
 fn an_error_says_what_is_wrong() {
     let (width, height) = (1919, 1080);
-    let input = PixelFormat::Yuv422;
+    let input = PixelFormat::Yuv420;
     let profile = Profile::H265Main444;
     let refused = SettingsError::Refused { input, profile };
     let (rate, highest) = (13, 12);
@@ -225,7 +231,7 @@ fn an_error_says_what_is_wrong() {
             SettingsError::AboveCard { highest: 130 },
             "a highest bit rate of 130 is above the 120000000 a card writes",
         ),
-        (refused, "a picture in Yuv422 does not go into H265Main444"),
+        (refused, "a picture in Yuv420 does not go into H265Main444"),
     ] {
         assert_eq!(e.to_string(), format!("card encode: {text}"));
     }

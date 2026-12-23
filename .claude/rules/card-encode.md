@@ -19,6 +19,7 @@ what the code does not show.
   cargo nextest run -j 2 -p card-encode --features vulkan --test card
   cargo build --release -p card-encode --features vulkan --bins   # the writer the next line starts
   cargo run --release -p card-encode --features vulkan --example card_encode_latency -- 30 h264   # or h265
+  cargo run --release -p card-encode --features vulkan --example card_encode_recording  # a 4:4:4 recording beside a 4:2:0 one
   ```
 
   They need ffmpeg and fail without it or a card. As in card-share nothing builds them unless they are

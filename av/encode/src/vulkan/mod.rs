@@ -19,6 +19,7 @@
 //! |---|---|---|
 //! | Y and CbCr as the stream has them | each plane is copied into the encoder's image | encode |
 //! | 4:2:2 for a 4:2:0 stream | CbCr is drawn at half the height into an image between, then as above | encode |
+//! | 4:2:2 for a 4:4:4 stream | CbCr is drawn at twice the width into an image between, then as above | encode |
 //! | RGBA | copied into an image between, then converted by the library's shader | encode |
 //!
 //! **The library.** pixelforge writes the stream. None of its types is in this interface, so it can be
