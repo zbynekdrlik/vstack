@@ -16,3 +16,4 @@
 - vstack#130 (v1.9.36, still open): a wall pairs its pictures by the moment the sender handed them over, and loses none of an even sender (`wall.rs`, HYSTERESIS_NS). On cam3 with Arena: 15 min, 51,800 pictures per output, 3 lost in the first second, none after.
 - vstack#148 (v1.9.37): a lost source keeps its last picture, waits up to 20 s for one that is not black and is faded in, a wall's screens together (`comeback.rs`, `video.return_wait_s`). On cam2 with two monitors: 95 s after the way back 0 dropped, 0 apart, 0 late.
 - vstack#150 (v1.9.37): what a burned code says, its square and its reader are `burn-geom`'s, features `code` and `code-read`, for vswitcher.
+- vstack#151 (v1.9.38): cam2's painter plays two quiet high tones under its marker while `/run/rig-pilot-tones` asks for them (`pilot_tones.rs`), so that camera-box's E2E sees each lost sample up to the recorded program. Not heard on the rig yet: allowed only while the E2E records.
