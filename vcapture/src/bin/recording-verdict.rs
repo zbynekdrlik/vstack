@@ -2598,15 +2598,18 @@ fn parse_painter_flip_str(text: &str) -> Result<(HashMap<u32, i64>, HashMap<u32,
 }
 
 /// vstack#145 — the run's A/V without the walk of cam2's free-running display, for the report only:
-/// the median residual next to today's `residual_median_ms`, and the wait taken off the first and the
-/// last shown number (a rise between them = the recording holds the step). `null` without the
-/// painter's flip times.
+/// the median residual of the `cameras` with a measured value (today's `residual_median_ms` also
+/// counts derived ones), and the wait taken off the first and the last shown number. The wait rises
+/// with the fast display, so a fall between them = the recording holds the step. `null` without a
+/// flip time for the shown numbers.
 fn flip_corrected_summary(
     delays: Option<&av_flip_time::PictureDelays>,
     residuals_ms: &[f64],
 ) -> serde_json::Value {
     let Some(d) = delays else {
-        println!("  A/V without the display's walk: no flip times (--painter)");
+        println!(
+            "  A/V without the display's walk: --painter holds no flip time of a shown number"
+        );
         return serde_json::Value::Null;
     };
     let summary = av_window::residual_summary(residuals_ms);
@@ -2620,6 +2623,7 @@ fn flip_corrected_summary(
         d.last_wait_ms
     );
     serde_json::json!({
+        "cameras": summary.count,
         "residual_median_ms": summary.median_ms,
         "residual_spread_ms": summary.spread_ms,
         "first_wait_ms": d.first_wait_ms,
@@ -7176,7 +7180,7 @@ fn build_and_print_verdict_with_stream_diffs(
                     // #1178: per-camera residuals (measured/effective − expected calibrated
                     // video-leg) collected for the report-only cross-camera residual summary.
                     let mut av_residuals: Vec<f64> = Vec::new();
-                    // vstack#145: the same residuals of the values without the display's walk.
+                    // vstack#145: the residuals without the display's walk, measured cameras only.
                     let mut flip_residuals: Vec<f64> = Vec::new();
                     // #855/#861 fail-closed floor: how many cameras were actually JUDGED (not
                     // ack-excluded). An ack list covering EVERY camera would otherwise leave the
@@ -13396,6 +13400,7 @@ mod tests {
             "not scheduled: {with}"
         );
         let all = &with["flip_corrected"];
+        assert_eq!(all["cameras"], serde_json::json!(3), "{with}");
         assert!(
             (all["residual_median_ms"].as_f64().unwrap() + 4.0).abs() < 0.1,
             "{with}"

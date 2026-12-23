@@ -86,22 +86,15 @@ fn a_display_17_ppm_off_no_longer_moves_the_value() {
     assert!(hi - lo > 8.0, "today's value walks: {walked:?}");
 }
 
+/// The wait rises with the fast display and falls once, at the step: every delay stays level.
 #[test]
-fn a_step_near_its_usual_phase_is_still_one_level() {
-    for wrap in [WRAP_PHASE_MS - 1.5, WRAP_PHASE_MS + 1.2] {
-        let mut stepped = 0;
-        for from in MINUTES {
-            let r = rig(17.0, from, 300.0, wrap);
-            let c = corrected(&r);
-            assert!(c.mad_ms < 0.1, "wrap {wrap}, from {from} s: {c:?}");
-            let delays = PictureDelays::new(&r.ticks, &r.flips).unwrap();
-            let first = delays.delay_ms[&r.ticks[0].0];
-            for (t, d) in &delays.delay_ms {
-                assert!((d - first).abs() < 0.1, "wrap {wrap}, number {t}: {d}");
-            }
-            stepped += usize::from(delays.last_wait_ms > delays.first_wait_ms);
-        }
-        assert!(stepped > 0, "one of the recordings has the step in it");
+fn the_step_inside_a_recording_leaves_one_level() {
+    let r = rig(17.0, 900.0, 300.0, WRAP_PHASE_MS);
+    let delays = PictureDelays::new(&r.ticks, &r.flips).unwrap();
+    assert!(delays.last_wait_ms < delays.first_wait_ms, "holds the step");
+    let first = delays.delays[&r.ticks[0].0].1;
+    for (t, (_, d)) in &delays.delays {
+        assert!((d - first).abs() < 0.1, "number {t}: {d}, not {first}");
     }
 }
 
@@ -113,32 +106,37 @@ fn the_wait_is_a_refresh_after_the_step_and_nothing_before_it() {
     assert!((wait(WRAP_PHASE_MS + 1.0) - (GRID_MS - 1.0)).abs() < 0.001);
 }
 
-/// A picture path that really gets one refresh longer must show, away from the step.
+/// A camera that really is one refresh late must show, also with every picture near the step.
 #[test]
 fn a_real_jump_of_one_refresh_stays_visible() {
-    let mut r = rig(0.0, 0.0, 60.0, WRAP_PHASE_MS);
-    for t in r.ticks.iter_mut().filter(|t| t.0 >= 2000) {
-        t.1 += GRID_MS / 1000.0;
+    for phase_ns in [5_000_000, 14_500_000, 15_900_000] {
+        let mut r = rig(0.0, 0.0, 60.0, WRAP_PHASE_MS);
+        for t in r.ticks.iter_mut().filter(|t| t.0 >= 2000) {
+            t.1 += GRID_MS / 1000.0;
+        }
+        for f in r.flips.values_mut() {
+            *f += phase_ns;
+        }
+        let delays = PictureDelays::new(&r.ticks, &r.flips).unwrap();
+        let at = |i: usize| delays.delays[&r.ticks[i].0].1;
+        let step = at(r.ticks.len() - 1) - at(0);
+        assert!((step - GRID_MS).abs() < 0.01, "at {phase_ns} ns: {step}");
     }
-    // the display stands still at phase 5 ms, far from the step
-    for f in r.flips.values_mut() {
-        *f += 5_000_000;
-    }
-    let delays = PictureDelays::new(&r.ticks, &r.flips).unwrap();
-    let step = delays.delay_ms[&r.ticks.last().unwrap().0] - delays.delay_ms[&r.ticks[0].0];
-    assert!((step - GRID_MS).abs() < 0.01, "{step}");
 }
 
-/// A recording that lies wholly beside the step has nothing to decide by: the usual phase counts.
+/// The painter counts from 0 in every session, so another session's log holds the same numbers.
 #[test]
-fn a_short_recording_beside_the_step_keeps_the_usual_phase() {
-    let mut r = rig(0.0, 0.0, 20.0, WRAP_PHASE_MS);
-    for f in r.flips.values_mut() {
-        *f += 15_000_000;
-    }
-    let delays = PictureDelays::new(&r.ticks, &r.flips).unwrap();
-    assert!((delays.first_wait_ms - 0.2).abs() < 0.001, "{delays:?}");
-    assert!((delays.last_wait_ms - 0.2).abs() < 0.001, "{delays:?}");
+fn another_sessions_painter_log_gives_nothing() {
+    let r = rig(17.0, 0.0, 60.0, WRAP_PHASE_MS);
+    let earlier = |ns: i64| {
+        let flips = r.flips.iter().map(|(&n, &f)| (n, f - ns)).collect();
+        PictureDelays::new(&r.ticks, &flips)
+            .unwrap()
+            .candidates(&r.emit_log, &r.audio, &r.ticks)
+            .len()
+    };
+    assert_eq!(earlier(3_600_000_000_000), 0);
+    assert!(earlier(0) > 100);
 }
 
 #[test]
@@ -165,12 +163,12 @@ fn only_markers_inside_the_window_count() {
 fn a_marker_pairs_with_the_nearest_shown_number_only() {
     let delays = PictureDelays {
         base_ns: 0,
-        delay_ms: HashMap::from([(10, 1.0), (14, 2.0), (30, 3.0)]),
+        delays: HashMap::from([(10, (1, 1.0)), (14, (2, 2.0)), (30, (3, 3.0))]),
         first_wait_ms: 0.0,
         last_wait_ms: 0.0,
     };
     let ticks = [(10, 0.0), (14, 0.1), (20, 0.2), (30, 0.3)];
-    let near = |n| delays.near(&ticks, n);
+    let near = |n| delays.near(&ticks, n).map(|(_, delay)| delay);
     assert_eq!(near(9), None, "before the first shown number");
     assert_eq!(near(10), Some(1.0));
     assert_eq!(near(11), Some(1.0));

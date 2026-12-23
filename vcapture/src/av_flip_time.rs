@@ -25,13 +25,15 @@ const GRID_NS: f64 = 1e9 / 60.0;
 
 /// The flip's phase on the wall-clock 60 Hz grid at which the wait is 0: a flip just after it misses
 /// the slot and waits a whole refresh. Read from the one step in the release test of 22.12.2026 (at
-/// 15.21 ms, 16.66 ms within one frame); it follows the capture path's fixed 17.0 ms.
+/// 15.21 ms, 16.66 ms within one frame); it follows the capture path's fixed 17.0 ms. Fixed on
+/// purpose: were the side of a picture near the step taken from the rest of the recording, a camera
+/// that really is one refresh late would be reported as aligned. Off by a little, it shows as
+/// 16.7 ms between pictures that lie near the step.
 const WRAP_PHASE_MS: f64 = 15.2;
 
-/// This close to [`WRAP_PHASE_MS`] a picture may be on either side of the step (the capture's slot
-/// tracker has a margin of its own), so the rest of the recording decides. Further away a jump of a
-/// whole refresh is real and stays visible.
-const WRAP_MARGIN_MS: f64 = 2.0;
+/// A marker sounds within a refresh or two of its number's flip. Further apart, the painter's log is
+/// another session's, or the number has come round again.
+const MAX_EMIT_FROM_FLIP_NS: u64 = 1_000_000_000;
 
 /// A marker's number is paired with the shown number nearest to it, at most this far away. A 30 fps
 /// recording shows every second number.
@@ -43,17 +45,13 @@ fn slot_wait_ms(flip_ts_ns: i64) -> f64 {
     (WRAP_PHASE_MS - phase_ms).rem_euclid(GRID_MS)
 }
 
-fn median(mut v: Vec<f64>) -> Option<f64> {
-    v.sort_by(f64::total_cmp);
-    v.get(v.len() / 2).copied()
-}
-
 /// Each shown number's delay from its flip to its place in the recording, without the wait.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PictureDelays {
     /// Delays count from this instant of cam2's clock, so they stay small numbers.
     base_ns: i64,
-    delay_ms: HashMap<u32, f64>,
+    /// number -> (flip time, delay in ms)
+    delays: HashMap<u32, (i64, f64)>,
     /// The wait taken off the first and the last shown number (ms).
     pub first_wait_ms: f64,
     pub last_wait_ms: f64,
@@ -69,31 +67,17 @@ impl PictureDelays {
             .filter_map(|&(t, v)| flips.get(&t).map(|&f| (t, v, f)))
             .collect();
         let base_ns = shown.first()?.2;
-        // (number, wait, delay without it, too close to the step to trust the side)
-        let raw: Vec<(u32, f64, f64, bool)> = shown
-            .iter()
-            .map(|&(t, v, flip)| {
-                let wait = slot_wait_ms(flip);
-                let delay = v * 1000.0 - (flip - base_ns) as f64 / 1e6 - wait;
-                (t, wait, delay, wait.min(GRID_MS - wait) < WRAP_MARGIN_MS)
-            })
-            .collect();
-        let sure = median(raw.iter().filter(|r| !r.3).map(|r| r.2).collect());
-        let settled: Vec<(u32, f64, f64)> = raw
-            .into_iter()
-            .map(|(t, wait, delay, near_step)| match sure {
-                Some(level) if near_step => {
-                    let whole = ((delay - level) / GRID_MS).round().clamp(-1.0, 1.0) * GRID_MS;
-                    (t, wait + whole, delay - whole)
-                }
-                _ => (t, wait, delay),
-            })
-            .collect();
         Some(PictureDelays {
             base_ns,
-            first_wait_ms: settled.first()?.1,
-            last_wait_ms: settled.last()?.1,
-            delay_ms: settled.into_iter().map(|(t, _, d)| (t, d)).collect(),
+            first_wait_ms: slot_wait_ms(base_ns),
+            last_wait_ms: slot_wait_ms(shown.last()?.2),
+            delays: shown
+                .into_iter()
+                .map(|(t, v, flip)| {
+                    let since_flip = v * 1000.0 - (flip - base_ns) as f64 / 1e6;
+                    (t, (flip, since_flip - slot_wait_ms(flip)))
+                })
+                .collect(),
         })
     }
 
@@ -109,9 +93,11 @@ impl PictureDelays {
     ) -> Vec<(f64, u32, f64)> {
         let mut by_index: HashMap<u8, Vec<(f64, u32, i64)>> = HashMap::new();
         for &(index, number, emit_ns) in emit_log {
-            if let Some(picture) = self.near(ticks, number) {
-                let row = (picture, number, emit_ns);
-                by_index.entry(index).or_default().push(row);
+            if let Some((flip, picture)) = self.near(ticks, number) {
+                if flip.abs_diff(emit_ns) < MAX_EMIT_FROM_FLIP_NS {
+                    let row = (picture, number, emit_ns);
+                    by_index.entry(index).or_default().push(row);
+                }
             }
         }
         let mut out = Vec::new();
@@ -124,8 +110,8 @@ impl PictureDelays {
         out
     }
 
-    /// The delay of the shown number nearest to `number`, never past the ends of `ticks`.
-    fn near(&self, ticks: &[(u32, f64)], number: u32) -> Option<f64> {
+    /// Flip time and delay of the shown number nearest to `number`, never past the ends of `ticks`.
+    fn near(&self, ticks: &[(u32, f64)], number: u32) -> Option<(i64, f64)> {
         let after = ticks.partition_point(|&(t, _)| t < number);
         let above = ticks.get(after)?.0;
         let shown = match after.checked_sub(1).map(|i| ticks[i].0) {
@@ -136,7 +122,7 @@ impl PictureDelays {
         if shown.abs_diff(number) > MAX_TICK_DISTANCE {
             return None;
         }
-        self.delay_ms.get(&shown).copied()
+        self.delays.get(&shown).copied()
     }
 }
 

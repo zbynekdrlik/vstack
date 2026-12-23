@@ -245,7 +245,7 @@ paths:
 - **`all_cambox_av_sync.flip_corrected` (vstack#145, `av_flip_time`):** cam2's display is ~17 ppm fast and
   drives every camera's HDMI, so each picture waits 0 to 16.7 ms for its slot of the 60 Hz grid and
   today's A/V walks. `WRAP_PHASE_MS` (15.2) was read from ONE step (release test 2094533799); a camera
-  path of another length moves it: a corrected `mad_ms` of several ms instead of under 1 is the sign.
+  path of another length moves it: corrected values 16.7 ms apart near the step are the sign (then read the step anew).
   Two recordings can still differ by ~11 ms: most likely the file's own audio start (libobs rounds it to
   one AAC packet when the recording joins the running stream encoder), which the tool cannot see.
 - **vcapture's memory after many off/on rounds is no leak (vstack#134):** `malloc_trim` leaves the free
