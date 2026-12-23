@@ -1218,6 +1218,21 @@ impl crate::present::Canvas for LoopCanvas {
     ) -> bool {
         true
     }
+
+    fn read(&self, _idx: usize, _kept: &mut Vec<u8>) -> bool {
+        false
+    }
+    fn mix_rows(
+        &self,
+        idx: usize,
+        fourcc: u32,
+        pic: Picture<'_>,
+        rows: std::ops::Range<usize>,
+        maps: &mut crate::kms::ColumnMaps,
+        _fade: &mut crate::present::Fade,
+    ) -> bool {
+        self.draw_rows(idx, fourcc, pic, rows, maps)
+    }
 }
 
 fn bgrx(tag: u8) -> ReceivedFrame {
@@ -2331,4 +2346,98 @@ fn a_pause_in_the_sound_counts_on_the_screens_that_play_it() {
     }
     assert_eq!((counted(1), counted(2)), ((0, 0), (0, 0)));
     assert!(!count_pause(1, &fed[1..], Cause::Way), "none plays it");
+}
+
+/// A canvas of 4 x 2 pixels in normal memory.
+struct Memory(std::sync::Mutex<Vec<Vec<u8>>>);
+
+impl Memory {
+    fn pixel(&self, idx: usize) -> u8 {
+        self.0.lock().unwrap()[idx][0]
+    }
+}
+
+impl crate::present::Canvas for Memory {
+    fn format(&self) -> crate::kms::OutFormat {
+        crate::kms::OutFormat::Xrgb8888
+    }
+    fn height(&self) -> usize {
+        2
+    }
+    fn buffer_bytes(&self) -> usize {
+        32
+    }
+    fn add_buffer(&self) -> anyhow::Result<usize> {
+        let mut all = self.0.lock().unwrap();
+        all.push(vec![0; 32]);
+        Ok(all.len() - 1)
+    }
+    fn draw_rows(
+        &self,
+        idx: usize,
+        fourcc: u32,
+        pic: Picture<'_>,
+        rows: std::ops::Range<usize>,
+        maps: &mut crate::kms::ColumnMaps,
+    ) -> bool {
+        let dst = &mut self.0.lock().unwrap()[idx];
+        crate::draw::draw_frame_rows(fourcc, pic, self.format(), dst, 4, 2, 16, maps, rows)
+    }
+    fn read(&self, idx: usize, kept: &mut Vec<u8>) -> bool {
+        kept.clone_from(&self.0.lock().unwrap()[idx]);
+        true
+    }
+    fn mix_rows(
+        &self,
+        idx: usize,
+        fourcc: u32,
+        pic: Picture<'_>,
+        rows: std::ops::Range<usize>,
+        maps: &mut crate::kms::ColumnMaps,
+        fade: &mut crate::present::Fade,
+    ) -> bool {
+        let dst = &mut self.0.lock().unwrap()[idx];
+        let format = self.format();
+        crate::comeback::draw_mixed_rows(fourcc, pic, format, dst, (4, 2, 16), maps, rows, fade)
+    }
+}
+
+/// vstack#148: after a loss the black pictures are left out, the first good one begins the fade
+/// over the last picture, and after it the live one is shown as it is.
+#[test]
+fn a_lost_source_comes_back_through_a_fade() {
+    let (_tx, rx) = watch::channel(wall_config(None));
+    let shared = Shared::seated(seat(&Arc::default(), rx));
+    let canvas = Memory(std::sync::Mutex::new(vec![vec![0; 32]; 2]));
+    let pool = Pool::new(2, 4);
+    let arrivals = Mailbox::<ReceivedFrame>::default();
+    let c = Counters::default();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| draw_frames(&canvas, &pool, &arrivals, &shared, &c, &stop));
+        // the pictures' arrivals run ahead of the clock: the test waits for no loss
+        let t = Instant::now();
+        let show = |tag: u8, ms: u64| {
+            arrivals.put(bgrx(tag), t + Duration::from_millis(ms), &c);
+            let got = shared.take(Duration::from_millis(ms + 2_000), &c);
+            got.map(|(d, ..)| canvas.pixel(d.idx))
+        };
+        assert_eq!(show(200, 0), Some(200));
+        arrivals.put(bgrx(0), t + Duration::from_millis(2_100), &c);
+        while !c.returning.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            show(100, 2_200),
+            Some(200),
+            "the fade begins at the kept one"
+        );
+        assert!(!c.returning.load(Ordering::Relaxed));
+        assert_eq!(show(100, 2_700), Some(150));
+        assert_eq!(show(100, 3_200), Some(100));
+        assert_eq!(show(0, 3_300), Some(0), "a black one in play is shown");
+        stop.store(true, Ordering::Relaxed);
+        arrivals.wake();
+    });
+    assert_eq!(c.video_dropped.load(Ordering::Relaxed), 0);
 }

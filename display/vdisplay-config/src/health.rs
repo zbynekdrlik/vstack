@@ -160,7 +160,15 @@ pub fn judge_screen(s: &ScreenStatus, c: &ScreenConfig) -> (Health, Vec<String>)
         out.push((Health::Bad, format!("{what}: nothing on the screen")));
     } else {
         if let Some(w) = &s.window {
-            judge_window(c, w, &mut out);
+            if s.returning {
+                let wait = c.video.return_wait_s.unwrap_or_default();
+                out.push((
+                    Health::Warn,
+                    format!("the source is back: the last picture stays until a good one comes, {wait} s at the longest"),
+                ));
+            } else {
+                judge_window(c, w, &mut out);
+            }
         }
         if let Some(p) = &s.wall_problem {
             out.push((Health::Warn, format!("wall out of step: {p}")));
@@ -276,6 +284,7 @@ mod tests {
             picture_hold_ms: 50.0,
             limiter_reduction_db: 0.0,
             wall_problem: None,
+            returning: false,
             window: Some(HealthWindow {
                 secs: 5.0,
                 rates: Rates {
@@ -422,6 +431,13 @@ mod tests {
         let (h, p) = verdict(|s, _| s.wall_problem = Some("two senders".into()));
         assert_eq!(h, Health::Warn);
         assert!(p[0].contains("two senders"), "{p:?}");
+        // none is shown while the screen waits for a good one: that is no failed output
+        let (h, p) = verdict(|s, _| {
+            s.returning = true;
+            w(s).rates.video_presented_fps = 0.0;
+        });
+        assert_eq!((h, p.len()), (Health::Warn, 1), "{p:?}");
+        assert!(p[0].contains("20 s at the longest"), "{p:?}");
     }
 
     #[test]

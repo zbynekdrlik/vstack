@@ -1,7 +1,7 @@
 //! The health counters (vstack#51): what a verify check reads to grade "seka-neseka". Totals are
 //! atomics the threads bump; the status reports them and their rate over the last window.
 
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 pub use vdisplay_config::{Rates, Totals, VideoBandwidth};
 
@@ -149,6 +149,8 @@ pub struct Counters {
     pub wall_later: AtomicU64,
     /// Pictures of a wall that no other output got (the log's).
     pub wall_alone: AtomicU64,
+    /// The source is back, and the last picture stays until a good one comes (vstack#148).
+    pub returning: AtomicBool,
     /// The sound's delay (queued + the device's) minus the picture's measured arrival-to-flip
     /// delay (µs, + = the sound is late); 0 while no picture is shown or no device plays.
     pub av_offset_us: AtomicI64,

@@ -341,6 +341,30 @@ pub trait Canvas {
         rows: Range<usize>,
         maps: &mut ColumnMaps,
     ) -> bool;
+    /// Buffer `idx` as it was drawn, copied into `kept`. Slow (a card's buffer is not made to be
+    /// read): once per loss of the source, not per frame.
+    fn read(&self, idx: usize, kept: &mut Vec<u8>) -> bool;
+    /// [`Self::draw_rows`] mixed over the kept picture.
+    fn mix_rows(
+        &self,
+        idx: usize,
+        fourcc: u32,
+        pic: Picture<'_>,
+        rows: Range<usize>,
+        maps: &mut ColumnMaps,
+        fade: &mut Fade,
+    ) -> bool;
+}
+
+/// A picture faded in over the last one ([`crate::comeback`]).
+#[derive(Default)]
+pub struct Fade {
+    /// The last picture, as [`Canvas::read`] gave it; empty = there is none to mix with.
+    pub kept: Vec<u8>,
+    /// The live one is drawn here first, to be read from normal memory.
+    pub live: Vec<u8>,
+    /// The live one's share of [`crate::comeback::WHOLE`].
+    pub share: u16,
 }
 
 /// What the flip thread scans out through: an output's buffers by index (`KmsOutput` on a box).
@@ -394,6 +418,19 @@ impl Drawer {
         hold: Duration,
         counters: &Counters,
     ) -> Option<Drawn> {
+        self.draw_over(out, pool, frame, hold, counters, None)
+    }
+
+    /// [`Self::draw`], mixed over the kept picture of `fade`.
+    pub fn draw_over<F: VideoFrame>(
+        &mut self,
+        out: &impl Canvas,
+        pool: &Arc<Pool>,
+        frame: F,
+        hold: Duration,
+        counters: &Counters,
+        mut fade: Option<&mut Fade>,
+    ) -> Option<Drawn> {
         let format = out.format();
         let fourcc = frame.fourcc();
         if !drawable(fourcc, format) {
@@ -446,7 +483,10 @@ impl Drawer {
         let copy = draw_paced_by(
             out.height(),
             pace(hold),
-            |rows| out.draw_rows(idx, fourcc, frame.picture(), rows, maps),
+            |rows| match fade.as_deref_mut() {
+                Some(fade) => out.mix_rows(idx, fourcc, frame.picture(), rows, maps, fade),
+                None => out.draw_rows(idx, fourcc, frame.picture(), rows, maps),
+            },
             self.sleep,
             self.now,
         );

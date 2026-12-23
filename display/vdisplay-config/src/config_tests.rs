@@ -389,7 +389,8 @@ fn the_default_configs_etag_is_pinned() {
     // v0.1.43 added cpus (vstack#51, the box's CPU set): from "08b9d1c2c8cf6bc8".
     // v0.1.46 stopped writing the retired audio.dante_channel (vstack#76): from "e3cc0d846433dfd8".
     // v1.9.28 added video.wall_reserve_ms (vstack#130): from "f3dea17bc031fa21".
-    assert_eq!(Config::default().etag(), "\"3b353131a642faa4\"");
+    // v1.9.37 added video.return_wait_s (vstack#148): from "3b353131a642faa4".
+    assert_eq!(Config::default().etag(), "\"fe5a47cbdf5a5722\"");
 }
 
 #[test]
@@ -584,6 +585,25 @@ fn a_dante_source_or_channel_is_refused_and_named() {
         let text = format!(r#"{{"version": 2, "screens": {{"auto": {{"audio": {audio}}}}}}}"#);
         let err = Config::from_json(&text).unwrap_err();
         assert!(err.contains(names), "{audio}: {err}");
+    }
+}
+
+#[test]
+fn the_wait_after_a_loss_is_twenty_seconds_unless_set() {
+    let of = |video: &str| {
+        let text = format!(r#"{{"version": 2, "screens": {{"DP-1": {{"video": {video}}}}}}}"#);
+        Config::from_json(&text).map(|c| c.screens["DP-1"].video.return_wait_s)
+    };
+    // a file from before the setting has it too
+    assert_eq!(of("{}"), Ok(Some(20)));
+    assert_eq!(VideoSettings::default().return_wait_s, Some(20));
+    assert_eq!(of(r#"{"return_wait_s": null}"#), Ok(None));
+    for s in [1, 60] {
+        assert_eq!(of(&format!(r#"{{"return_wait_s": {s}}}"#)), Ok(Some(s)));
+    }
+    for s in [0, 61] {
+        let e = of(&format!(r#"{{"return_wait_s": {s}}}"#)).unwrap_err();
+        assert!(e.contains("screens.DP-1.video.return_wait_s"), "{e}");
     }
 }
 

@@ -377,6 +377,20 @@ impl Canvas for FakeCanvas {
         self.strips.borrow_mut().push((idx, rows));
         !pic.data.is_empty()
     }
+    fn read(&self, _idx: usize, _kept: &mut Vec<u8>) -> bool {
+        false
+    }
+    fn mix_rows(
+        &self,
+        idx: usize,
+        fourcc: u32,
+        pic: Picture<'_>,
+        rows: Range<usize>,
+        maps: &mut ColumnMaps,
+        _fade: &mut Fade,
+    ) -> bool {
+        self.draw_rows(idx, fourcc, pic, rows, maps)
+    }
 }
 
 /// A source frame that says when it was given back (an SDK buffer).

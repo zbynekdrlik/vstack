@@ -1,0 +1,203 @@
+use super::*;
+use crate::draw::{FOURCC_BGRA, FOURCC_BGRX};
+
+const WAIT: Option<Duration> = Some(Duration::from_secs(20));
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+/// A screen that played until `t` and was then lost.
+fn away(returns: &Arc<Returns>, key: &str, t: Instant) -> Comeback {
+    let mut c = Comeback::new(returns.clone(), key.into());
+    assert_eq!(c.step(t, t, WAIT, || false), Step::Show, "a first start");
+    assert!(!c.lost(t + LOST - ms(1)));
+    assert!(c.lost(t + LOST));
+    assert!(!c.lost(t + LOST * 2), "said once");
+    c
+}
+
+#[test]
+fn a_short_gap_is_no_loss() {
+    let t = Instant::now();
+    let mut c = Comeback::new(Arc::default(), "A".into());
+    assert!(!c.lost(t), "nothing came yet");
+    for n in 0..5 {
+        let at = t + (LOST - ms(1)) * n;
+        assert!(!c.lost(at));
+        assert_eq!(c.step(at, at, WAIT, || panic!("not looked at")), Step::Show);
+    }
+}
+
+#[test]
+fn the_first_good_picture_is_faded_in() {
+    let t = Instant::now();
+    let mut c = away(&Arc::default(), "A", t);
+    let mut step = |at: u64, good| c.step(t + ms(at), t + ms(at + 40), WAIT, || good);
+    assert_eq!(step(5_000, false), Step::LeaveOut);
+    assert_eq!(step(24_999, false), Step::LeaveOut);
+    assert_eq!(step(24_999, true), Step::Mix(0));
+    // a black one in the fade is mixed as well
+    assert_eq!(step(25_499, false), Step::Mix(128));
+    assert_eq!(step(25_998, true), Step::Mix(255));
+    assert_eq!(step(25_999, true), Step::Show);
+    assert_eq!(step(26_000, false), Step::Show);
+}
+
+#[test]
+fn a_source_that_stays_black_is_shown_after_the_wait() {
+    let t = Instant::now();
+    let mut c = away(&Arc::default(), "A", t);
+    let mut step = |at: u64| c.step(t + ms(at), t + ms(at), WAIT, || false);
+    assert_eq!(step(5_000), Step::LeaveOut);
+    assert_eq!(step(24_999), Step::LeaveOut);
+    assert_eq!(step(25_000), Step::Mix(0));
+}
+
+#[test]
+fn without_a_wait_the_first_picture_is_shown() {
+    let t = Instant::now();
+    let mut c = away(&Arc::default(), "A", t);
+    assert_eq!(c.step(t + ms(5_000), t, None, || false), Step::Show);
+    assert_eq!(c.step(t + ms(5_016), t, WAIT, || false), Step::Show);
+}
+
+#[test]
+fn a_second_loss_begins_anew() {
+    let t = Instant::now();
+    let mut c = away(&Arc::default(), "A", t);
+    assert_eq!(
+        c.step(t + ms(5_000), t + ms(5_000), WAIT, || true),
+        Step::Mix(0)
+    );
+    assert!(c.lost(t + ms(7_000)));
+    let t2 = t + ms(30_000);
+    assert_eq!(c.step(t2, t2, WAIT, || false), Step::LeaveOut);
+    assert_eq!(
+        c.step(t2 + ms(500), t2 + ms(500), WAIT, || true),
+        Step::Mix(0)
+    );
+}
+
+#[test]
+fn a_wall_fades_in_together() {
+    let t = Instant::now();
+    let wall = Arc::default();
+    let (mut a, mut b) = (away(&wall, "A", t), away(&wall, "B", t));
+    let step = |c: &mut Comeback, at: u64, good| c.step(t + ms(at), t + ms(at), WAIT, || good);
+    // B has no picture yet
+    assert_eq!(step(&mut a, 3_000, true), Step::LeaveOut);
+    assert_eq!(step(&mut a, 4_000, true), Step::LeaveOut);
+    // B is black by design: A's picture is enough for both
+    assert_eq!(step(&mut b, 4_000, false), Step::Mix(0));
+    for (at, share) in [(4_250, 64), (4_500, 128)] {
+        assert_eq!(step(&mut a, at, true), Step::Mix(share));
+        assert_eq!(step(&mut b, at, false), Step::Mix(share));
+    }
+    assert_eq!(step(&mut a, 5_000, true), Step::Show);
+    assert_eq!(step(&mut b, 5_000, false), Step::Show);
+}
+
+#[test]
+fn an_output_that_stays_away_holds_the_wall_no_longer_than_the_wait() {
+    let t = Instant::now();
+    let wall = Arc::default();
+    let (mut a, b) = (away(&wall, "A", t), away(&wall, "B", t));
+    let step = |c: &mut Comeback, at: u64| c.step(t + ms(at), t + ms(at), WAIT, || true);
+    assert_eq!(step(&mut a, 3_000), Step::LeaveOut);
+    assert_eq!(step(&mut a, 22_999), Step::LeaveOut);
+    assert_eq!(step(&mut a, 23_000), Step::Mix(0));
+    // one that is switched off is waited for no more
+    let mut a = away(&wall, "A", t);
+    assert_eq!(step(&mut a, 3_000), Step::LeaveOut);
+    drop(b);
+    assert_eq!(step(&mut a, 3_016), Step::Mix(0));
+}
+
+/// 64 x 64 of one colour, with `spots` pixels in `other`.
+fn black(fourcc: u32, px: [u8; 4], other: [u8; 4], spots: usize) -> bool {
+    let bpp = if fourcc == FOURCC_UYVY { 2 } else { 4 };
+    let stride = 64 * bpp + 12;
+    let mut data = vec![255; stride * 64];
+    for row in data.chunks_mut(stride) {
+        for p in row[..64 * bpp].chunks_mut(4) {
+            p.copy_from_slice(&px);
+        }
+    }
+    for p in data.chunks_mut(4).take(spots) {
+        p.copy_from_slice(&other);
+    }
+    let pic = Picture {
+        data: &data,
+        width: 64,
+        height: 64,
+        stride,
+    };
+    is_black(fourcc, pic)
+}
+
+#[test]
+fn black_is_told_from_a_picture() {
+    // limited range black, with noise, and its colour bytes do not count
+    assert!(black(FOURCC_UYVY, [128, 16, 128, 16], [0; 4], 0));
+    assert!(black(FOURCC_UYVY, [255, 32, 255, 32], [0; 4], 0));
+    assert!(!black(FOURCC_UYVY, [128, 33, 128, 33], [0; 4], 0));
+    for f in [FOURCC_BGRX, FOURCC_BGRA] {
+        // its alpha does not count
+        assert!(black(f, [32, 32, 32, 255], [0; 4], 0));
+        for px in [[33, 0, 0, 0], [0, 33, 0, 0], [0, 0, 33, 0]] {
+            assert!(!black(f, px, [0; 4], 0));
+        }
+    }
+    // a picture on a part of it
+    assert!(!black(FOURCC_BGRX, [0; 4], [200; 4], 64));
+}
+
+#[test]
+fn a_mix_goes_from_the_kept_picture_to_the_live_one() {
+    let (kept, live) = ([0, 255, 100, 16], [255, 0, 200, 16]);
+    let of = |share| {
+        let mut out = [7; 4];
+        mix(&kept, &live, share, &mut out);
+        out
+    };
+    assert_eq!(of(0), kept);
+    assert_eq!(of(WHOLE), live);
+    assert_eq!(of(300), live);
+    assert_eq!(of(64), [63, 191, 125, 16]);
+}
+
+#[test]
+fn only_the_asked_rows_are_mixed() {
+    let live = [200u8; 32];
+    let src = Picture {
+        data: &live,
+        width: 4,
+        height: 2,
+        stride: 16,
+    };
+    let of = |kept: Vec<u8>, rows| {
+        let mut dst = [7u8; 32];
+        let mut fade = Fade {
+            kept,
+            live: vec![],
+            share: 128,
+        };
+        let (out, maps) = (OutFormat::Xrgb8888, &mut ColumnMaps::default());
+        let ok = draw_mixed_rows(
+            FOURCC_BGRX,
+            src,
+            out,
+            &mut dst,
+            (4, 2, 16),
+            maps,
+            rows,
+            &mut fade,
+        );
+        (ok, dst[0], dst[16])
+    };
+    assert_eq!(of(vec![100; 32], 0..2), (true, 150, 150));
+    assert_eq!(of(vec![100; 32], 1..2), (true, 7, 150));
+    // none kept, or one of another size: the live one as it is
+    assert_eq!(of(vec![], 0..2), (true, 200, 200));
+}

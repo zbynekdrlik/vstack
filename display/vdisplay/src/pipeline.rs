@@ -5,13 +5,14 @@
 //! on vblank and measures each frame's arrival-to-screen delay, which the sound is aligned to.
 
 use crate::audio::{self, Queue};
+use crate::comeback::{is_black, Comeback, Returns, Step, LOST};
 use crate::config::{
     AudioSettings, AudioSource, AudioSync, ScreenConfig, VideoBandwidth, VideoSettings,
 };
 use crate::counters::{Counters, Lost};
 use crate::kms::{KmsOutput, Picture};
 use crate::limiter::Processor;
-use crate::present::{pool_max, Canvas, Drawer, Drawn, Mailbox, Pool, Screen, WALL_ROOM};
+use crate::present::{pool_max, Canvas, Drawer, Drawn, Fade, Mailbox, Pool, Screen, WALL_ROOM};
 use crate::rate_match::RateMatch;
 use crate::sound_pause::{sound_length, Arrivals, Cause, Kind, PauseLog, PictureLength};
 use crate::wall::Seat;
@@ -499,6 +500,19 @@ impl<F: DelayItem> Shared<F> {
         Self {
             seat: Some(seat),
             ..Self::default()
+        }
+    }
+
+    /// The longest wait for a good picture after a loss of the source (vstack#148).
+    pub fn return_wait(&self) -> Option<Duration> {
+        self.seat.as_ref()?.return_wait()
+    }
+
+    /// What the screen shares with the ones it shows a picture together with, and its key there.
+    fn returns(&self) -> (Arc<Returns>, Arc<str>) {
+        match (&self.seat, self.wall()) {
+            (Some(seat), Some(_)) => (seat.wall.returns.clone(), seat.key.clone()),
+            _ => (Arc::default(), "".into()),
         }
     }
 
@@ -1544,8 +1558,29 @@ pub fn draw_frames<F: VideoFrame>(
     stop: &AtomicBool,
 ) {
     let mut drawer = Drawer::default();
+    let mut walled = shared.wall().is_some();
+    let (returns, key) = shared.returns();
+    let mut comeback = Comeback::new(returns, key);
+    let mut fade = Fade::default();
+    // the buffer drawn last: after a loss it is the one on the screen
+    let mut last = None;
+    counters.returning.store(false, Ordering::Relaxed);
     while !stop.load(Ordering::Relaxed) {
-        let Some((frame, at)) = arrivals.take(Duration::from_millis(200)) else {
+        let got = arrivals.take(Duration::from_millis(200));
+        if walled != shared.wall().is_some() {
+            walled = !walled;
+            let (returns, key) = shared.returns();
+            comeback = Comeback::new(returns, key);
+        }
+        if comeback.lost(got.as_ref().map_or_else(Instant::now, |g| g.1)) {
+            // nothing plays: the slow read costs no picture
+            if !last.is_some_and(|i| out.read(i, &mut fade.kept)) {
+                fade.kept.clear();
+            }
+            counters.returning.store(false, Ordering::Relaxed);
+            tracing::info!("video: no picture for {LOST:?}, the last one stays");
+        }
+        let Some((frame, at)) = got else {
             continue;
         };
         let mut stamp = frame.stamp();
@@ -1563,12 +1598,38 @@ pub fn draw_frames<F: VideoFrame>(
             },
             None => None,
         };
+        let step = comeback.step(
+            at,
+            due.unwrap_or_else(|| at + shared.hold()),
+            shared.return_wait(),
+            || !is_black(frame.fourcc(), frame.picture()),
+        );
+        let waits = step == Step::LeaveOut;
+        if counters.returning.swap(waits, Ordering::Relaxed) != waits {
+            tracing::info!(
+                "video: the source is back, {}",
+                if waits {
+                    "waiting for a picture that is not black"
+                } else {
+                    "its picture is shown"
+                }
+            );
+        }
+        let over = match step {
+            Step::LeaveOut => continue,
+            Step::Mix(share) => {
+                fade.share = share;
+                Some(&mut fade)
+            }
+            Step::Show => None,
+        };
         // what is left of its wait now: a frame that is late already is drawn at once
         let left = due.map_or_else(
             || shared.hold(),
             |due| due.saturating_duration_since(Instant::now()),
         );
-        if let Some(mut drawn) = drawer.draw(out, pool, frame, left, counters) {
+        if let Some(mut drawn) = drawer.draw_over(out, pool, frame, left, counters, over) {
+            last = Some(drawn.idx);
             drawn.stamp = stamp;
             drawn.wait = due.map_or(Duration::ZERO, |due| due.saturating_duration_since(at));
             // ready only after its due time: the wall's reserve did not cover its way here
