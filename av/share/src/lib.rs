@@ -39,11 +39,12 @@
 //! **Every picture, for a recorder.** The same rules with [`ShareReader::after`] in place of
 //! [`ShareReader::newest`] (`vulkan::CardPictures::after_finished` does 1 and 2). When
 //! [`ShareReader::still_valid`] says no, that picture is lost: ask again with the same number, and the
-//! step to the next one counts it. A picture stands until the writer begins its slot again, which is
-//! after it has offered `slots - 1` more. So a reader that may be late by `n` pictures, its copy
-//! included, needs `n + 1` slots, and asks the writer's program for them ([`ShareSpec::slots`]): the
-//! [`MAX_SLOTS`] give 233 ms at 30 pictures a second and half of it at 60. [`MIN_SLOTS`] is for
-//! readers of the newest picture.
+//! step to the next one counts it. A picture surely stands until `slots - 1` newer ones are offered;
+//! from then on the writer can begin its slot at any time. So a reader that has to bear `n` newer
+//! pictures, its copy included, needs `n + 2` slots, and asks the writer's program for them
+//! ([`ShareSpec::slots`]): the [`MAX_SLOTS`] bear 6, which is 200 ms at 30 pictures a second and half
+//! of it at 60. [`MIN_SLOTS`] is for readers of the newest picture. The writer's last pictures come
+//! before its end: [`Event::Fresh`] first, [`Event::Down`] by the next call.
 //!
 //! A new writer has new memory. [`Reconnecting`] connects again by itself and says when it did.
 //!

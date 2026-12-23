@@ -67,7 +67,9 @@ impl CardPictures {
 
     /// [`ShareReader::after`] once the card has finished that picture: the oldest one above `number`
     /// that still stands. When the card still works on it, wait for it on the CPU, at most `within`.
-    /// `None` = nothing new, or not finished in that time: ask again with the same number.
+    /// `None` = nothing new, or not finished in that time. The second is the case while
+    /// [`ShareReader::offered`] is above `number`: ask again with the same number then and do not
+    /// wait for a wake-up, that picture's has been.
     pub fn after_finished(
         &self,
         share: &ShareReader,
