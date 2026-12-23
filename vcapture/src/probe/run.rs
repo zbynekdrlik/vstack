@@ -79,6 +79,8 @@ pub struct RunConfig {
     /// Optional path for `run_paint_only` to write the A/V-sync marker log CSV
     /// (`index,frame_id,emit_ts_ns`). `None` ⇒ no log written.
     pub marker_log: Option<PathBuf>,
+    /// vstack#151: the file that asks for the pilot tones under the marker.
+    pub pilot_tones: PathBuf,
 }
 
 /// The painter's default frame rate (frames/sec) when the user did not pass an
@@ -399,6 +401,7 @@ pub fn run_paint_only(cfg: &RunConfig) -> Result<u64> {
             cfg.wall_clock,
             cfg.audio_marker_cadence_ticks,
             cfg.marker_log.clone(),
+            cfg.pilot_tones.clone(),
         )
     };
     // #1172: markers accumulated across re-spawns -- a dropped dead emitter's partial log is joined
@@ -522,7 +525,8 @@ pub fn run_paint_only(cfg: &RunConfig) -> Result<u64> {
         std::thread::sleep(Duration::from_millis(100));
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let painted = painter_handle.join().expect("painter panicked")?;
+    // Its error waits until the emitter has ended: tones fade out before the card closes (vstack#151).
+    let painted = painter_handle.join().expect("painter panicked");
 
     // Join the audio emitter and write its log before returning. #1172: union the markers
     // accumulated across any re-spawns (dropped dead emitters) with the last live emitter's log, so
@@ -531,6 +535,7 @@ pub fn run_paint_only(cfg: &RunConfig) -> Result<u64> {
     if let Some(emitter) = audio_emitter {
         accumulated_markers.extend(emitter.join());
     }
+    let painted = painted?;
     if let Some(path) = &cfg.marker_log {
         // Write the marker log when a live emitter is still running at the end (initially opened,
         // or recovered) OR markers were accumulated from one that died -- matching the original

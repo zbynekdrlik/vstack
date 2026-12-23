@@ -272,6 +272,57 @@ index 18a9b81..d873164 100644
                  vk::VideoEncodeH264CapabilitiesKHR::default(),
                  h264_support
              ),
+diff --git a/src/vulkan.rs b/src/vulkan.rs
+index f0a8983..4ed123a 100644
+--- a/src/vulkan.rs
++++ b/src/vulkan.rs
+@@ -1042,6 +1042,46 @@ impl VideoContext {
+             .push(semaphore);
+     }
+ 
++    /// Destroy the semaphores of encoders and colour converters that are gone
++    /// now, rather than with the context: for a program that keeps its context
++    /// and makes encoders again and again, since a driver may hold a file open
++    /// for each. Blocks until this context's queues have done what was
++    /// submitted to them.
++    ///
++    /// # Safety
++    ///
++    /// Outside of this context's queues, nothing waits or will wait on a point
++    /// that an encoder or colour converter which is gone handed out. A
++    /// [`crate::SourceImage`] waits on the points of its frames when it is
++    /// dropped, so those must be gone before the encoder that read them.
++    pub unsafe fn destroy_retired_semaphores(&self) {
++        // Taken before the wait: whoever retired one of these submits nothing
++        // more, so what still uses it is on a queue by now, also when another
++        // thread is only halfway through dropping its encoder.
++        let retired = std::mem::take(
++            &mut *self
++                .inner
++                .retired_semaphores
++                .lock()
++                .unwrap_or_else(|poisoned| poisoned.into_inner()),
++        );
++        if retired.is_empty() {
++            return;
++        }
++        let queues = [
++            Some(self.inner.transfer_queue),
++            Some(self.inner.compute_queue),
++            self.inner.video_encode_queue,
++        ];
++        for queue in queues.into_iter().flatten() {
++            // Fails only when the device is lost, and then nothing runs.
++            let _ = unsafe { self.wait_queue_idle(queue) };
++        }
++        for semaphore in retired {
++            unsafe { self.inner.device.destroy_semaphore(semaphore, None) };
++        }
++    }
++
+     pub(crate) fn video_encode_queue_family(&self) -> Option<u32> {
+         self.inner.video_encode_queue_family
+     }
 diff --git a/tests/encode_format_support.rs b/tests/encode_format_support.rs
 index a9b8ff1..f03e975 100644
 --- a/tests/encode_format_support.rs

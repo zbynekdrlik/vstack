@@ -50,6 +50,10 @@ exclude_re = [
   # vstack#101, equivalent the same way: SA_SIGINFO | SA_RESETHAND share no bit; the fork tests
   # pin both (the handler runs, and the signal still kills).
   '^vcapture/src/abort_trace\.rs:[0-9]+:[0-9]+: replace \| with \^ in install$',
+  # vstack#151, device-bound (not equivalent: CI has no sound card): the calls into ALSA.
+  # What is made of their answers is tested with a stand-in, and the way
+  # through the real library with its `file` device.
+  '^vcapture/src/probe/qpsk_emit\.rs:[0-9]+:[0-9]+: .* <impl Output for Card<.*>>::',
   # vstack#119, plumbing: the endless thread that applies `raise_workers` to the real /proc, which
   # needs root and changes the machine it runs on. What it decides and sets is tested apart.
   '^vcapture/src/usb_workers\.rs:[0-9]+:[0-9]+: .* in keep_raised$',

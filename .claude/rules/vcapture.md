@@ -139,6 +139,10 @@ paths:
   0 faults, 58.6-58.9 of 60 fps); less memory traffic did. Whether this is all of cam2's
   disturbance is open until it is read there (the USB marker sound is the other suspect:
   `--audio-marker=false`).
+- **The painter's pilot tones (vstack#151) may sound on the rig only while the E2E records** (owner
+  23.12.2026, camera-box#1659), so never try them on cam2 by hand. How to ask for them:
+  `src/pilot_tones.rs`. The painter's sound is tested without a card: ALSA's `file` device into a FIFO,
+  where the reader sets the pace (`qpsk_emit_tests.rs`).
 - **A re-plugged card can deliver only corrupted buffers until a fresh open (vstack#104, PP cam4
   18.12.2026):** every buffer carried V4L2_BUF_FLAG_ERROR at 30 Hz instead of 60, and a restart of
   vcapture healed it. The #944 emit-freeze watchdog (`emit_freeze::EmitLiveness`) is armed by the

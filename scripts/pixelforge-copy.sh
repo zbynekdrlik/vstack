@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# vstack#131: vendor/pixelforge is the crate pixelforge as published on crates.io, plus the one change
+# vstack#131: vendor/pixelforge is the crate pixelforge as published on crates.io, plus the changes
 # in vendor/pixelforge.patch, and nothing else (vendor/PIXELFORGE.md).
 #   scripts/pixelforge-copy.sh check    fail unless the copy in this checkout is exactly that (CI)
 #   scripts/pixelforge-copy.sh write    make the copy anew from the package and the patch

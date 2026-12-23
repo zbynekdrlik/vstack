@@ -15,21 +15,27 @@
 //! module also writes each emitted marker's CSV row to an optional `marker_log_path` file
 //! INCREMENTALLY, as it fires (not just via `QpskEmitter::join()`'s full log on shutdown), so an
 //! external poller can observe actual emission mid-run — the hardened check's whole mechanism.
+//!
+//! vstack#151: while a file asks for them, quiet high tones sound under all of it ([`Pilot`]; how to
+//! ask is in `crate::pilot_tones`).
 #![cfg(target_os = "linux")]
 
+use crate::pilot_tones::{
+    event_row, samples_in, Edge, Request, RequestFile, ToneControl, Tones, EVENTS_HEADER,
+};
 use crate::qpsk_marker::{
     marker_signal, qpsk_marker_log_header, qpsk_marker_log_row, to_stereo_i16, AudioParams,
 };
-use alsa::pcm::{Access, Format, HwParams, PCM};
+use alsa::pcm::{Access, Format, HwParams, State, TstampType, PCM};
 use alsa::{Direction, ValueOr};
 use anyhow::{Context, Result};
 use std::fs::File;
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 /// One logged marker: the QPSK `index` carried in the audio, the dual-QR `frame_id` displayed when
 /// it played out, and the playout wall/proc timestamp (ns). recording-verdict pairs a decoded audio
@@ -61,6 +67,7 @@ impl QpskEmitter {
         wall_clock: bool,
         cadence_ticks: u64,
         marker_log_path: Option<PathBuf>,
+        pilot_request: PathBuf,
     ) -> Result<QpskEmitter> {
         let log = Arc::new(Mutex::new(Vec::new()));
         let log_thread = log.clone();
@@ -85,8 +92,10 @@ impl QpskEmitter {
         };
         let handle = std::thread::spawn(move || {
             crate::affinity::pin_off_capture_core("qpsk-marker");
+            let pilot = Pilot::new(pilot_request, &params, start, wall_clock);
             if let Err(e) = run_emit(
-                pcm,
+                &pcm,
+                pilot,
                 &params,
                 &current_id,
                 &refresh,
@@ -126,7 +135,8 @@ impl QpskEmitter {
 
 #[allow(clippy::too_many_arguments)]
 fn run_emit(
-    pcm: PCM,
+    pcm: &PCM,
+    mut pilot: Pilot,
     params: &AudioParams,
     current_id: &AtomicU32,
     refresh: &AtomicU64,
@@ -137,15 +147,16 @@ fn run_emit(
     log: &Mutex<QpskMarkerLog>,
     mut log_file: Option<File>,
 ) -> Result<()> {
-    let io = pcm.io_i16()?;
+    let card = Card {
+        pcm,
+        io: pcm.io_i16()?,
+    };
     let sr = params.sample_rate as i64;
     // Pre-render all 256 marker signals once (stereo i16). The emit loop just picks one — no
     // per-marker float work on the audio thread.
     let markers: Vec<Vec<i16>> = (0..=255u8)
         .map(|i| to_stereo_i16(&marker_signal(i, params), params.amplitude))
         .collect();
-    // One period of silence keeps the ring fed between markers (continuous feed).
-    let silence = vec![0i16; SILENCE_FRAMES * 2];
 
     let mut last_fired: u64 = 0;
     let cadence = cadence_ticks.max(1);
@@ -188,32 +199,265 @@ fn run_emit(
                     eprintln!("[qpsk-marker] incremental marker log flush failed: {e:#}");
                 }
             }
-            write_all(&pcm, &io, &markers[index as usize])?;
+            pilot.play(&card, &markers[index as usize])?;
         } else {
             // Keep the stream alive & self-paced (blocking write) — never let the ring drain.
-            write_all(&pcm, &io, &silence)?;
+            pilot.play(&card, &SILENCE)?;
         }
     }
-    Ok(())
+    pilot.finish(&card)
+}
+
+/// The pilot tones (vstack#151) as they go to the sound card: asked for by a file, mixed into every
+/// block, and each thing that happened written into the events file beside it.
+struct Pilot {
+    request: PathBuf,
+    events: PathBuf,
+    control: ToneControl,
+    tones: Tones,
+    block: Vec<i16>,
+    rate: u32,
+    marker: f64,
+    start: Instant,
+    wall_clock: bool,
+    /// The end of the last write that the card took whole.
+    fed: Instant,
+    /// Since when the card stands still after an underrun.
+    still: Option<Instant>,
+    underruns: u64,
+    /// When the last sample of tones that ended plays: until then the card must not be closed.
+    quiet_from: Instant,
+    /// Why the request file could not be read, so that it is told once.
+    unread: Option<String>,
+}
+
+impl Pilot {
+    fn new(request: PathBuf, params: &AudioParams, start: Instant, wall_clock: bool) -> Self {
+        let mut events = request.clone().into_os_string();
+        events.push(".csv");
+        let pilot = Self {
+            request,
+            events: events.into(),
+            control: ToneControl::default(),
+            tones: Tones::new(params.sample_rate),
+            block: Vec::new(),
+            rate: params.sample_rate,
+            marker: params.amplitude,
+            start,
+            wall_clock,
+            fed: Instant::now(),
+            still: None,
+            underruns: 0,
+            quiet_from: Instant::now(),
+            unread: None,
+        };
+        pilot.tell("start", pilot.now_ns(), 0, "");
+        pilot
+    }
+
+    fn now_ns(&self) -> i64 {
+        crate::probe::clock_ns(self.start, self.wall_clock)
+    }
+
+    /// Play a block, with the tones that are asked for now.
+    fn play(&mut self, card: &impl Output, block: &[i16]) -> Result<()> {
+        let now = self.start.elapsed();
+        let (file, unread) = match read_request(&self.request) {
+            Ok(file) => (file, None),
+            Err(reason) => (None, Some(reason)),
+        };
+        let looked = self.control.look(file, now, self.rate, self.marker);
+        let new_unread = unread.clone().filter(|_| unread != self.unread);
+        self.unread = unread;
+        match (new_unread, looked) {
+            (Some(reason), _) | (None, Err(reason)) => {
+                self.tell("refused", self.now_ns(), 0, &reason);
+            }
+            (None, Ok(Some(asked))) => self.tell("asked", self.now_ns(), 0, &asked),
+            (None, Ok(None)) => {}
+        }
+        let wanted = self.control.wanted(now).cloned();
+        self.mix_and_write(card, block, wanted.as_ref())
+    }
+
+    /// Let tones that still sound fade out before the painter closes the card.
+    fn finish(&mut self, card: &impl Output) -> Result<()> {
+        while self.tones.sounding() {
+            self.mix_and_write(card, &SILENCE, None)?;
+        }
+        let still_to_play = self.quiet_from.saturating_duration_since(Instant::now());
+        if !still_to_play.is_zero() {
+            card.play_out();
+        }
+        Ok(())
+    }
+
+    fn mix_and_write(
+        &mut self,
+        card: &impl Output,
+        block: &[i16],
+        wanted: Option<&Request>,
+    ) -> Result<()> {
+        let rate = i64::from(self.rate);
+        let queued_ns = card.queued() * 1_000_000_000 / rate;
+        let plays_ns = self.now_ns() + queued_ns;
+        self.block.clear();
+        self.block.extend_from_slice(block);
+        let edges = self.tones.add(&mut self.block, wanted.map(|r| &r.tones));
+        match write_all(card, &self.block, &mut self.fed) {
+            Ok(None) => {}
+            Ok(Some(since)) => {
+                self.still.get_or_insert(since);
+            }
+            Err(e) => {
+                let ts_ns = self.now_ns() - self.fed.elapsed().as_nanos() as i64;
+                self.tell("lost", ts_ns, 0, &format!("{e:#}"));
+                return Err(e);
+            }
+        }
+        for edge in edges {
+            let (event, frame) = match edge {
+                Edge::On(frame) => ("on", frame),
+                Edge::Off(frame) => ("off", frame),
+            };
+            let ts_ns = plays_ns + frame as i64 * 1_000_000_000 / rate;
+            let from_now = u64::try_from(ts_ns - self.now_ns()).unwrap_or(0);
+            self.quiet_from = Instant::now() + Duration::from_nanos(from_now);
+            self.tell(event, ts_ns, 0, "");
+        }
+        if let Some(since) = self.still.filter(|_| card.running()) {
+            self.still = None;
+            self.underruns += 1;
+            let stood = since.elapsed();
+            let ts_ns = self.now_ns() - stood.as_nanos() as i64;
+            let detail = format!("number {} since the start", self.underruns);
+            self.tell("underrun", ts_ns, samples_in(stood, self.rate), &detail);
+        }
+        Ok(())
+    }
+
+    /// Best effort, like the marker's log: a full disk must not stop the sound.
+    fn tell(&self, event: &str, ts_ns: i64, samples: u64, detail: &str) {
+        let row = event_row(event, ts_ns, samples, detail);
+        eprintln!("[pilot-tones] {}", row.trim_end());
+        if let Err(e) = append_event(&self.events, &row) {
+            eprintln!("[pilot-tones] {}: {e}", self.events.display());
+        }
+    }
+}
+
+/// Opened for each row, there are few: a file that somebody cleaned away is made again. It is kept
+/// over a restart of the painter, for the restart itself is a hole.
+fn append_event(path: &Path, row: &str) -> std::io::Result<()> {
+    let mut file = File::options().create(true).append(true).open(path)?;
+    if file.metadata()?.len() == 0 {
+        file.write_all(EVENTS_HEADER.as_bytes())?;
+    }
+    file.write_all(row.as_bytes())
+}
+
+fn read_request(path: &Path) -> std::result::Result<Option<RequestFile>, String> {
+    let read = || {
+        let mut file = File::open(path)?;
+        let written = file.metadata()?.modified()?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        let age = SystemTime::now().duration_since(written);
+        Ok::<_, std::io::Error>(RequestFile {
+            text,
+            written,
+            age: age.unwrap_or_default(),
+        })
+    };
+    match read() {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+    }
 }
 
 /// Frames per silence write between markers — one period, so the loop wakes ~every period to check
 /// the refresh tick while keeping the ring fed.
 const SILENCE_FRAMES: usize = 1024;
+/// It keeps the ring fed between markers (continuous feed).
+static SILENCE: [i16; SILENCE_FRAMES * 2] = [0; SILENCE_FRAMES * 2];
+
+/// The sound card, as the emit loop needs it.
+trait Output {
+    /// Blocks until there is room; how many frames of the interleaved stereo it took.
+    fn write(&self, stereo: &[i16]) -> alsa::Result<usize>;
+    /// Make it ready again after a failed write; how long it had stood still until now, by its own
+    /// stamp. That stamp can be the start of the stream instead: when the card hung without an
+    /// underrun, and on HDA cards before Linux 6.12.
+    fn recover(&self, e: alsa::Error) -> Duration;
+    fn running(&self) -> bool;
+    /// Frames that play before the next one written.
+    fn queued(&self) -> i64;
+    /// Wait until all that was written has played.
+    fn play_out(&self);
+}
+
+struct Card<'a> {
+    pcm: &'a PCM,
+    io: alsa::pcm::IO<'a, i16>,
+}
+
+impl Output for Card<'_> {
+    fn write(&self, stereo: &[i16]) -> alsa::Result<usize> {
+        self.io.writei(stereo)
+    }
+
+    fn recover(&self, e: alsa::Error) -> Duration {
+        let status = self.pcm.status();
+        let stood = status.map(|s| between(s.get_trigger_htstamp(), s.get_htstamp()));
+        self.pcm.recover(e.errno(), true).ok();
+        self.pcm.prepare().ok();
+        stood.unwrap_or_default()
+    }
+
+    fn running(&self) -> bool {
+        self.pcm.state() == State::Running
+    }
+
+    fn queued(&self) -> i64 {
+        self.pcm.delay().unwrap_or(0)
+    }
+
+    fn play_out(&self) {
+        self.pcm.drain().ok();
+    }
+}
+
+/// Zero when `to` is not after `from`.
+fn between(from: libc::timespec, to: libc::timespec) -> Duration {
+    let ns = |t: libc::timespec| i128::from(t.tv_sec) * 1_000_000_000 + i128::from(t.tv_nsec);
+    Duration::from_nanos(u64::try_from(ns(to) - ns(from)).unwrap_or(0))
+}
 
 /// Blocking interleaved write of the whole stereo buffer, recovering once from an underrun so a
-/// transient hiccup never kills the stream.
-fn write_all(pcm: &PCM, io: &alsa::pcm::IO<'_, i16>, stereo: &[i16]) -> Result<()> {
-    match io.writei(stereo) {
-        Ok(_) => Ok(()),
-        Err(e) => {
-            pcm.recover(e.errno(), true).ok();
-            pcm.prepare().ok();
-            io.writei(stereo)
-                .map(|_| ())
-                .context("ALSA writei after recover")
+/// transient hiccup never kills the stream. A write that an underrun cut goes on where it stopped.
+/// After a failed write: since when the card stood still, never before `fed`, the end of the last
+/// write it took whole.
+fn write_all(out: &impl Output, stereo: &[i16], fed: &mut Instant) -> Result<Option<Instant>> {
+    let mut rest = stereo.as_chunks::<2>().0;
+    let mut still = None;
+    while !rest.is_empty() {
+        match out.write(rest.as_flattened()) {
+            Ok(frames) => {
+                rest = &rest[frames..];
+                if rest.is_empty() {
+                    *fed = Instant::now();
+                }
+            }
+            Err(e) if still.is_some() => return Err(e).context("ALSA writei after recover"),
+            Err(e) => {
+                let stood = out.recover(e);
+                let since = Instant::now().checked_sub(stood);
+                still = Some(since.map_or(*fed, |since| since.max(*fed)));
+            }
         }
     }
+    Ok(still)
 }
 
 fn open_playback(device: &str, sample_rate: u32) -> Result<PCM> {
@@ -237,7 +481,14 @@ fn open_playback(device: &str, sample_rate: u32) -> Result<PCM> {
         // stays fed (no start/stop between markers — that was the chirp XRUN).
         swp.set_start_threshold(period * 2)?;
         swp.set_avail_min(period)?;
+        // the time of an underrun (vstack#151)
+        swp.set_tstamp_mode(true)?;
+        swp.set_tstamp_type(TstampType::Monotonic).ok();
         pcm.sw_params(&swp)?;
     }
     Ok(pcm)
 }
+
+#[cfg(test)]
+#[path = "qpsk_emit_tests.rs"]
+mod tests;
