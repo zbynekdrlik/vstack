@@ -2504,6 +2504,9 @@ fn a_still_that_comes_once_after_a_loss_is_shown() {
         assert!(seen.is_sorted_by(|a, b| a >= b), "{seen:?}");
         assert!(seen.len() > 5, "{seen:?}");
         assert!(now.elapsed() >= Duration::from_secs(1), "{seen:?}");
+        // a share of 254 of 256 reads 100 already: the whole one may still follow
+        let last = next_pixel(&canvas, &shared, &c, 300);
+        assert!(last.is_none_or(|px| px == 100), "{last:?} after {seen:?}");
         // and then it is left alone
         assert_eq!(next_pixel(&canvas, &shared, &c, 300), None);
     });
