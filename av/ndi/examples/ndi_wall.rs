@@ -6,7 +6,9 @@
 //! number as 16 black or white blocks along the top, for a camera filming the outputs. The rest
 //! is a fixed textured picture, so the stream has a real picture's size.
 //!
-//! `cargo run --release -p av-ndi --example ndi_wall -- [outputs] [secs]`
+//! The first `black` seconds are black, as from a program that starts anew (vstack#148).
+//!
+//! `cargo run --release -p av-ndi --example ndi_wall -- [outputs] [secs] [black]`
 
 use av_capture::capture::FrameRate;
 use av_ndi::ndi::NdiSender;
@@ -50,6 +52,7 @@ fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let outputs: usize = args.next().map(|a| a.parse()).transpose()?.unwrap_or(3);
     let secs: u64 = args.next().map(|a| a.parse()).transpose()?.unwrap_or(60);
+    let black: u64 = args.next().map(|a| a.parse()).transpose()?.unwrap_or(0);
     let rate = FrameRate {
         numerator: FPS as u32,
         denominator: 1,
@@ -69,6 +72,11 @@ fn main() -> anyhow::Result<()> {
                     for bit in 0..16 {
                         let luma = if frame >> bit & 1 == 1 { 235 } else { 16 };
                         fill(&mut picture, 64 + bit * 112, 40, 96, 96, luma);
+                    }
+                    if frame < black * FPS {
+                        for px in picture.as_chunks_mut::<2>().0 {
+                            *px = [128, 16];
+                        }
                     }
                     let due = start + Duration::from_nanos(frame * 1_000_000_000 / FPS);
                     std::thread::sleep(due.saturating_duration_since(Instant::now()));
