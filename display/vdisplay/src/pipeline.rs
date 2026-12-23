@@ -372,7 +372,7 @@ pub trait VideoFrame {
 
 impl VideoFrame for HeldVideo {
     fn stamp(&self) -> i64 {
-        self.timecode_100ns()
+        self.handed_over_100ns()
     }
     fn fourcc(&self) -> u32 {
         HeldVideo::fourcc(self)

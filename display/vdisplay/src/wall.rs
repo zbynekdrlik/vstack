@@ -36,6 +36,9 @@ const STEP_RUN_NS: i64 = 500_000_000;
 /// How long before a refresh its picture is due at the latest: waking up and queueing the flip
 /// took up to 2.5 ms on cam3 (22.12.2026).
 const BEFORE_NS: i64 = 4_000_000;
+/// Two outputs' pictures handed to NDI closer together than this are one picture of the sender
+/// (100 ns units): Arena hands its three over within 5 ms, and draws the next after 16.7.
+const SAME_100NS: u64 = 80_000;
 /// The other screens get a picture this soon after the first: later the same timecode is another
 /// picture's, of a sender whose clock was set back.
 const GIVEN_NS: i64 = 100_000_000;
@@ -127,6 +130,8 @@ struct Feed {
     lonely: u32,
     /// How many of all its pictures no other screen got.
     alone: u64,
+    /// The stamp its last picture went by.
+    had: i64,
     /// Its last picture had no timecode.
     untimed: bool,
     /// Its last picture with one, while the outputs have a common span.
@@ -240,9 +245,9 @@ impl Wall {
         reserve: Duration,
     ) -> (Instant, Fate, i64) {
         let at = self.ns(at);
-        let (due, fate) = self
-            .lock()
-            .due(key, timecode, at, reserve.as_nanos() as i64);
+        let mut state = self.lock();
+        let timecode = state.same(key, timecode, at);
+        let (due, fate) = state.due(key, timecode, at, reserve.as_nanos() as i64);
         let due = self.base + Duration::from_nanos(due.max(0) as u64);
         (due, fate, timecode)
     }
@@ -434,10 +439,24 @@ impl Feed {
 }
 
 impl State {
+    /// The stamp another screen gave the picture that arrived `at` on `key` stamped `timecode`: the
+    /// nearest within [`SAME_100NS`] of those that came just now and this screen has not had, else
+    /// its own.
+    fn same(&self, key: &Arc<str>, timecode: i64, at: i64) -> i64 {
+        let had = self.feeds.get(key).map_or(0, |f| f.had);
+        let off = |t: i64| t.abs_diff(timecode);
+        let news = |g: &&Given| at - g.at < GIVEN_NS && g.by != *key && g.timecode > had;
+        let given = self.due.iter().filter(news).map(|g| g.timecode);
+        given
+            .filter(|&t| off(t) < SAME_100NS)
+            .min_by_key(|&t| off(t))
+            .unwrap_or(timecode)
+    }
+
     fn due(&mut self, key: &Arc<str>, timecode: i64, at: i64, reserve: i64) -> (i64, Fate) {
         let stamp = stamp_ns(timecode);
         let mut feed = self.feeds.get(key).copied().unwrap_or_default();
-        (feed.at, feed.untimed) = (at, stamp.is_none());
+        (feed.at, feed.untimed, feed.had) = (at, stamp.is_none(), timecode);
         let given = self.due.iter_mut().find(|g| g.timecode == timecode);
         let first = given.is_none();
         // from another screen: the same picture

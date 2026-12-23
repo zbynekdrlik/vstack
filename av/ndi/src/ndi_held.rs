@@ -115,7 +115,10 @@ impl HeldVideo {
     /// When the sending machine handed the picture to NDI, by its own clock (100 ns units); the
     /// timecode when the SDK has no such moment.
     pub fn handed_over_100ns(&self) -> i64 {
-        self.timecode_100ns()
+        match self.timestamp_100ns() {
+            0 | i64::MAX => self.timecode_100ns(),
+            t => t,
+        }
     }
 
     /// How long one picture lasts at the source's frame rate; zero when it names none.
