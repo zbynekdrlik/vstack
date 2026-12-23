@@ -1,4 +1,4 @@
-//! Pauses in a source's sound, and who made them (vstack#51): the time between two frames'
+//! Pauses in a source's sound and pictures, and who made them (vstack#51): the time between two frames'
 //! arrivals here against the time between the sender's own stamps on them.
 //!
 //! An arrival is the moment the receive call gives the frame out, before vdisplay does anything
@@ -11,7 +11,6 @@
 
 use crate::audio::underrun_log_due;
 use crate::wall::stamp_ns;
-use av_ndi::ndi::ReceivedAudio;
 use std::cmp::Ordering;
 use std::time::{Duration, Instant};
 
@@ -19,6 +18,9 @@ use std::time::{Duration, Instant};
 /// 960, 1024 and 1600 samples stay within 1 ms of their length when they get the CPU; on an
 /// overloaded machine they go past the limit, a real pause.
 pub const JITTER: Duration = Duration::from_millis(10);
+
+/// Pictures up to this far apart are no pause: a source may name 60 a second and send 25.
+pub const PICTURES_APART: Duration = Duration::from_millis(70);
 
 /// How much later than its length after the one before a frame may come.
 fn may_be_late(frame: Duration) -> Duration {
@@ -38,16 +40,32 @@ pub enum Cause {
     Unknown,
 }
 
-/// A sound frame that came late after its predecessor.
+/// What the frames are: a sender that hands both to NDI in one call loses both when it pauses or
+/// the connection loses a stretch, and one alone when that one is lost after the call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Kind {
+    #[default]
+    Sound,
+    Pictures,
+}
+
+/// How long a sound frame of `samples` at `rate` lasts.
+pub fn sound_length(samples: u32, rate: u32) -> Duration {
+    Duration::from_micros(u64::from(samples) * 1_000_000 / u64::from(rate.max(1)))
+}
+
+/// A frame that came late after its predecessor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pause {
     /// Between the two arrivals.
     pub arrivals: Duration,
     /// Between the sender's two stamps; `None` when that is unknown.
     pub sender: Option<Duration>,
+    /// The sender's stamp on the later one (ns since 1970).
+    pub stamp: Option<i64>,
     /// The longer of the two frames: what lies between two arrivals without a pause.
     pub frame: Duration,
-    /// The source's sound frames the SDK threw away between the two, because vdisplay took them
+    /// The source's frames of this kind the SDK threw away between the two, because vdisplay took them
     /// too late.
     pub dropped: u32,
 }
@@ -86,22 +104,26 @@ impl Pause {
     }
 }
 
-/// The last sound frame of a connected source.
+/// The last frame of one kind of a connected source.
 #[derive(Debug, Default)]
 pub struct Arrivals {
     last: Option<(Instant, Option<i64>, Duration)>,
-    /// The SDK's count of thrown-away sound frames at the last frame.
+    /// The SDK's count of thrown-away frames at the last frame.
     dropped: i64,
 }
 
 impl Arrivals {
-    /// The frame `a` arrived `at`: the pause before it, if there was one. `dropped` is how many
-    /// sound frames the SDK has thrown away so far (0.3 µs to read, so with every frame: the
-    /// difference is this gap's own).
-    pub fn note(&mut self, a: &ReceivedAudio, at: Instant, dropped: i64) -> Option<Pause> {
-        let us = u64::from(a.samples_per_channel) * 1_000_000 / u64::from(a.sample_rate.max(1));
-        let length = Duration::from_micros(us);
-        let stamp = stamp_ns(a.timestamp_100ns);
+    /// A frame `length` long with the SDK's timestamp arrived `at`: the pause before it, if there
+    /// was one. `dropped` is how many frames of its kind the SDK has thrown away so far (0.3 µs to
+    /// read, so with every frame: the difference is this gap's own).
+    pub fn note(
+        &mut self,
+        length: Duration,
+        timestamp_100ns: i64,
+        at: Instant,
+        dropped: i64,
+    ) -> Option<Pause> {
+        let stamp = stamp_ns(timestamp_100ns);
         let dropped_before = std::mem::replace(&mut self.dropped, dropped);
         let (last_at, last_stamp, last_length) = self.last.replace((at, stamp, length))?;
         let arrivals = at.saturating_duration_since(last_at);
@@ -115,6 +137,7 @@ impl Arrivals {
                 .zip(stamp)
                 .and_then(|(before, now)| u64::try_from(now - before).ok())
                 .map(Duration::from_nanos),
+            stamp,
             frame,
             dropped: u32::try_from(self.dropped - dropped_before).unwrap_or(0),
         })
@@ -125,13 +148,24 @@ impl Arrivals {
 /// underruns, with the longest pause since the line before and how many there were.
 #[derive(Debug, Default)]
 pub struct PauseLog {
+    kind: Kind,
     logged: Option<Instant>,
     longest: Option<Pause>,
     count: u64,
 }
 
 impl PauseLog {
+    pub fn new(kind: Kind) -> Self {
+        Self {
+            kind,
+            ..Self::default()
+        }
+    }
+
     pub fn note(&mut self, p: Pause) {
+        if self.kind == Kind::Pictures && p.arrivals <= PICTURES_APART {
+            return;
+        }
         self.count += 1;
         if self.longest.is_none_or(|l| p.arrivals > l.arrivals) {
             self.longest = Some(p);
@@ -145,30 +179,50 @@ impl PauseLog {
         }
         let longest = self.longest.take()?;
         self.logged = Some(now);
-        Some(pause_line(std::mem::take(&mut self.count), &longest))
+        Some(pause_line(
+            self.kind,
+            std::mem::take(&mut self.count),
+            &longest,
+        ))
     }
 }
 
+/// `ns` since 1970 as its time of day, UTC, to the millisecond.
+fn time_of_day(ns: i64) -> String {
+    let ms = ns.rem_euclid(86_400_000_000_000) / 1_000_000;
+    let (s, m, h) = (ms / 1000 % 60, ms / 60_000 % 60, ms / 3_600_000);
+    format!("{h:02}:{m:02}:{s:02}.{:03}", ms % 1000)
+}
+
 /// The log line for `count` pauses, `p` the longest of them.
-pub fn pause_line(count: u64, p: &Pause) -> String {
+pub fn pause_line(kind: Kind, count: u64, p: &Pause) -> String {
+    let (tag, whole, one) = match kind {
+        Kind::Sound => ("audio", "sound", "sound frame"),
+        Kind::Pictures => ("video", "pictures", "picture"),
+    };
+    let stamps = p.stamp.zip(p.sender).map_or(String::new(), |(to, apart)| {
+        let from = to.saturating_sub_unsigned(apart.as_nanos() as u64);
+        format!(", {} to {} UTC", time_of_day(from), time_of_day(to))
+    });
     let sender = p
         .sender
         .map_or("unknown".to_string(), |s| format!("{} ms", s.as_millis()));
     let mut thrown_away = format!(
-        "{} sound frame(s) were thrown away because vdisplay took them too late",
+        "{} {one}(s) were thrown away because vdisplay took them too late",
         p.dropped
     );
     if p.cause() == Cause::Both {
         thrown_away += ", and the sender's stamps pause for longer than those: the sender paused too, or a frame was lost on the way";
     }
+    let late = format!(
+        "the sender's stamps do not pause: the {whole} came late after the sender handed it to NDI (its machine, the way, or vdisplay)"
+    );
     let follows = match p.cause() {
         _ if p.dropped > 0 => thrown_away.as_str(),
         Cause::Sender => {
             "the sender's stamps pause too: the sender paused, or a frame was lost on the way"
         }
-        Cause::Way => {
-            "the sender's stamps do not pause: the sound came late after the sender handed it to NDI (its machine, the way, or vdisplay)"
-        }
+        Cause::Way => late.as_str(),
         Cause::Both => {
             "the sender's stamps pause for a part of it: the sender paused or a frame was lost on the way, and the rest came late after the sender handed it to NDI (its machine, the way, or vdisplay)"
         }
@@ -177,7 +231,7 @@ pub fn pause_line(count: u64, p: &Pause) -> String {
         }
     };
     format!(
-        "audio: {count} pause(s) in the sound since the last such line, the longest: {} ms between two arrivals, {sender} between the sender's stamps (a frame is {} ms): {follows}",
+        "{tag}: {count} pause(s) in the {whole} since the last such line, the longest: {} ms between two arrivals, {sender} between the sender's stamps{stamps} (a frame is {} ms): {follows}",
         p.arrivals.as_millis(),
         p.frame.as_millis()
     )

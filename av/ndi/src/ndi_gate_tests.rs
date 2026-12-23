@@ -142,6 +142,8 @@ struct AudioScript {
 #[derive(Default)]
 struct Fake {
     calls: Vec<Call>,
+    /// The video frame's timestamp and frame rate (n, d).
+    video_time: (i64, c_int, c_int),
     /// The handle `send_create` returns (0 = null).
     create_result: usize,
     /// How long `send_send_video_v2` blocks.
@@ -381,6 +383,7 @@ unsafe extern "C" fn fake_recv_capture(
         v.fourcc = script.fourcc;
         v.line_stride_in_bytes = script.line_stride;
         v.timecode = script.timecode;
+        (v.timestamp, v.frame_rate_n, v.frame_rate_d) = fake.video_time;
         v.p_data = p_data;
         script.frame_type
     })
@@ -1632,6 +1635,8 @@ fn the_receive_performance_matches_the_sdk_layout() {
 fn the_dropped_sound_frames_are_the_sdks_own_count() {
     let r = fake_receiver(RECEIVER);
     with_fake(|f| f.dropped = [5, 7, 9]);
+    assert_eq!(r.dropped_video_frames(), 5);
+    take_calls();
     assert_eq!(r.dropped_audio_frames(), 7);
     assert_eq!(
         take_calls(),
@@ -2300,6 +2305,29 @@ fn bgra_script(bytes: Vec<u8>) -> CaptureScript {
         line_stride: 16,
         timecode: 16_000_000_000_321,
         data: Some(bytes),
+    }
+}
+
+#[test]
+fn a_held_frame_names_when_it_was_sent_and_how_long_it_lasts() {
+    use std::time::Duration;
+    let mut r = fake_receiver(RECEIVER);
+    for (n, d, want) in [
+        (30_000, 1001, Duration::from_nanos(33_366_666)),
+        (60, 1, Duration::from_nanos(16_666_666)),
+        (0, 1, Duration::ZERO),
+        (-30, 1, Duration::ZERO),
+        (30, -1, Duration::ZERO),
+    ] {
+        with_fake(|f| {
+            f.capture = Some(bgra_script(pattern(32, 7, 3)));
+            f.video_time = (16_000_000_000_789, n, d);
+        });
+        let Some(Held::Video(v)) = r.capture_held(40).unwrap() else {
+            panic!("a held video frame");
+        };
+        assert_eq!(v.timestamp_100ns(), 16_000_000_000_789);
+        assert_eq!(v.duration(), want, "{n}/{d}");
     }
 }
 
