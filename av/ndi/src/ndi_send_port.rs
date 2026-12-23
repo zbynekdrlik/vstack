@@ -14,7 +14,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::os::fd::{AsFd, BorrowedFd, RawFd};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rustix::net::{sockopt, SocketType};
@@ -23,13 +23,19 @@ use rustix::net::{sockopt, SocketType};
 /// is one for the whole process.
 const SENDERS: Range<u16> = 5961..6960;
 
-/// Creates of senders one after another, so that a port that is new is the one of this create.
-static CREATES: Mutex<()> = Mutex::new(());
+/// Creates and destroys of senders come one after another. Else a new sender could get the port of one
+/// that ends meanwhile, and that port would not be new.
+static TURN: Mutex<()> = Mutex::new(());
+
+/// Held while a sender is destroyed.
+pub(super) fn turn() -> MutexGuard<'static, ()> {
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// What `create` gives, and the port on which this process listens since then. `None` when it cannot
 /// be told: nothing or more than one is new.
 pub(super) fn created<T>(create: impl FnOnce() -> T) -> (T, Option<u16>) {
-    let _one = CREATES.lock().unwrap_or_else(PoisonError::into_inner);
+    let _turn = turn();
     let before = listening();
     let made = create();
     let (Ok(before), Ok(after)) = (before, listening()) else {

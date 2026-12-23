@@ -100,6 +100,7 @@ impl NdiSendOps for SendInstance {
     }
 
     fn send_destroy(&self, sender: *mut c_void) {
+        let _turn = send_port::turn();
         let port = self.port.swap(0, Ordering::Relaxed);
         if port != 0 {
             match send_port::reset(port) {
