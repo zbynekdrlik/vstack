@@ -1156,7 +1156,7 @@ fn dropping_a_sender_destroys_its_handle_then_the_library() {
     drop(s);
     assert_eq!(take_calls(), [Call::SendDestroy(SENDER), Call::LibDestroy]);
 
-    let mut s = fake_sender(30, 1, false);
+    let s = fake_sender(30, 1, false);
     *s.instance.exclusive() = ptr::null_mut();
     drop(s);
     assert_eq!(
