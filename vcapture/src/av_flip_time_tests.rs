@@ -187,3 +187,15 @@ fn numbers_missing_in_the_painters_log_give_nothing() {
     assert_eq!(PictureDelays::new(&r.ticks, &HashMap::new()), None);
     assert_eq!(PictureDelays::new(&[], &r.flips), None);
 }
+
+#[test]
+fn a_marker_a_second_from_its_flip_is_another_sessions() {
+    let ticks = [(10, 0.0)];
+    let delays = PictureDelays::new(&ticks, &HashMap::from([(10, START_NS)])).unwrap();
+    let pairs = |after_ns: i64| {
+        let emit_log = [(10, 10, START_NS + after_ns)];
+        delays.candidates(&emit_log, &[(0.0, 10)], &ticks).len()
+    };
+    assert_eq!(pairs(999_999_999), 1);
+    assert_eq!(pairs(1_000_000_000), 0);
+}
