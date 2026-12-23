@@ -177,3 +177,23 @@ fn it_is_told_how_many_connections_were_ended() {
         r.join().unwrap().expect_err("a reset");
     }
 }
+
+#[test]
+fn a_sender_that_ends_meanwhile_does_not_hide_the_port_of_a_new_one() {
+    let (tell, port) = std::sync::mpsc::channel();
+    let (end, ends) = std::sync::mpsc::channel::<()>();
+    let other = std::thread::spawn(move || {
+        let s = sender();
+        tell.send(s.port().unwrap()).unwrap();
+        ends.recv().unwrap();
+        drop(s);
+    });
+    let port = port.recv().unwrap();
+    let (new, told) = send_port::created(|| {
+        end.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        (port..).find_map(|p| plain(p).ok()).unwrap()
+    });
+    assert_eq!(told, Some(new.local_addr().unwrap().port()));
+    other.join().unwrap();
+}
