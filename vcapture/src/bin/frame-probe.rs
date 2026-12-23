@@ -161,6 +161,12 @@ struct Args {
     /// Omitted ⇒ no log written.
     #[arg(long)]
     marker_log: Option<PathBuf>,
+    /// vstack#151: while the audio marker is on, the painter looks at this file for a request for
+    /// quiet high steady tones under it: `<seconds> [level=-30] [freqs=17527,18428]`. No file or `0`
+    /// = off, and they end by themselves after those seconds. What happened (on, off, underruns of
+    /// this box's own card) goes into the same path with `.csv` behind it.
+    #[arg(long, default_value = camera_box::pilot_tones::REQUEST_FILE)]
+    pilot_tones: PathBuf,
 }
 
 fn main() -> Result<()> {
@@ -333,6 +339,7 @@ fn main() -> Result<()> {
         audio_marker_cadence_ticks: args.audio_marker_cadence_ticks,
         audio_marker_soft,
         marker_log: args.marker_log.clone(),
+        pilot_tones: args.pilot_tones.clone(),
     };
 
     if let Some(name) = args.synth_ndi.as_deref() {

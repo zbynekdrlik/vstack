@@ -101,10 +101,10 @@ pub fn parse_request(text: &str, rate: u32, marker: f64) -> Result<Option<Reques
     }
     let amplitude = 10f64.powf(level_dbfs / 20.0);
     let peak = marker + amplitude * freqs_hz.len() as f64;
-    // `!(<=)`: a level that is no number is refused too
-    if !(peak <= 1.0 + 1e-9) {
+    let clips = (peak * f64::from(i16::MAX)).round() > f64::from(i16::MAX);
+    if clips || !level_dbfs.is_finite() {
         return Err(format!(
-            "level={level_dbfs} is too loud: with the marker the peak would be {peak:.2} of full scale"
+            "level={level_dbfs} does not fit: with the marker the peak would be {peak:.2} of full scale"
         ));
     }
     Ok(Some(Request {
@@ -212,7 +212,7 @@ impl Tones {
     /// longer wanted fades out first, then the wanted one fades in.
     pub fn add(&mut self, stereo: &mut [i16], wanted: Option<&ToneSet>) -> Vec<Edge> {
         let mut edges = Vec::new();
-        for (i, frame) in stereo.chunks_exact_mut(2).enumerate() {
+        for (i, frame) in stereo.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             if self.sounding.is_none() {
                 let Some(set) = wanted else {
                     self.frame += 1;

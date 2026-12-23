@@ -79,6 +79,8 @@ pub struct RunConfig {
     /// Optional path for `run_paint_only` to write the A/V-sync marker log CSV
     /// (`index,frame_id,emit_ts_ns`). `None` ⇒ no log written.
     pub marker_log: Option<PathBuf>,
+    /// vstack#151: the file that asks for the pilot tones under the marker.
+    pub pilot_tones: PathBuf,
 }
 
 /// The painter's default frame rate (frames/sec) when the user did not pass an
@@ -399,6 +401,7 @@ pub fn run_paint_only(cfg: &RunConfig) -> Result<u64> {
             cfg.wall_clock,
             cfg.audio_marker_cadence_ticks,
             cfg.marker_log.clone(),
+            cfg.pilot_tones.clone(),
         )
     };
     // #1172: markers accumulated across re-spawns -- a dropped dead emitter's partial log is joined

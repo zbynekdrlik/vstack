@@ -66,10 +66,11 @@ fn a_wrong_request_is_refused_with_its_reason() {
         ("60 freqs=24000", "24000 Hz does not fit"),
         ("60 freqs=1,2,3,4,5", "more than 4 tones"),
         ("14401", "longer than the 14400 s"),
-        ("60 level=-19.9", "too loud"),
-        ("60 level=NaN", "too loud"),
-        ("60 level=inf", "too loud"),
-        ("60 level=-26 freqs=1,2,3,4", "too loud"),
+        ("60 level=-19.9", "does not fit: with"),
+        ("60 level=NaN", "does not fit: with"),
+        ("60 level=inf", "does not fit: with"),
+        ("60 level=-inf", "does not fit: with"),
+        ("60 level=-26 freqs=1,2,3,4", "does not fit: with"),
     ] {
         let e = ask(text).expect_err(text);
         assert!(e.contains(reason), "{text}: {e}");
