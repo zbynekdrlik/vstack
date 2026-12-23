@@ -3,7 +3,7 @@
 //!
 //! - A picture's timecode is here the moment its sender handed it to NDI: Resolume counts the
 //!   timecodes themselves from another start on each output (23.12.2026). It hands the outputs'
-//!   cuts of one picture over within a few ms, so the nearest one is the same picture
+//!   cuts of one picture over within a few ms, so one that near is the same picture
 //!   ([`State::same`]), and the first screen's timecode goes for all.
 //! - It is due at that moment on this box's clock, plus the reserve. The step between the two
 //!   clocks is the least delayed arrival of the last seconds, one for all screens, and the first
@@ -51,8 +51,12 @@ const AFTER_NS: i64 = 1_500_000;
 /// How much less than half a period the outputs' refreshes may lie apart: past the half, the
 /// refresh of one would belong to the next of another.
 const HALF_LESS_NS: i64 = 2_000_000;
-/// What a due time must move back out of the span for before it counts as out.
-const HYSTERESIS_NS: i64 = 1_000_000;
+/// What a due time must move back out of the span for before it counts as out: it goes by the
+/// screen that asks first, and Arena hands a picture to its outputs up to 5 ms apart. With 1 ms an
+/// even sender lost a picture each time the due time went to and fro (wall_sim_tests.rs).
+const HYSTERESIS_NS: i64 = 4_800_000;
+/// The least of it, where the outputs' refreshes leave less, and the part of a period it leaves.
+const HYSTERESIS_LEAST_NS: i64 = 1_000_000;
 /// How much closer than the limit outputs without a common moment must come to have one again.
 const CLOSER_NS: i64 = 300_000;
 /// A refresh this far from where the last ones put it is a new phase, not a wobbling stamp.
@@ -248,9 +252,10 @@ impl Wall {
         reserve: Duration,
     ) -> (Instant, Fate, i64) {
         let at = self.ns(at);
+        let reserve = reserve.as_nanos() as i64;
         let mut state = self.lock();
-        let timecode = state.same(key, timecode, at);
-        let (due, fate) = state.due(key, timecode, at, reserve.as_nanos() as i64);
+        let timecode = state.same(key, timecode, at, reserve);
+        let (due, fate) = state.due(key, timecode, at, reserve);
         let due = self.base + Duration::from_nanos(due.max(0) as u64);
         (due, fate, timecode)
     }
@@ -366,9 +371,11 @@ impl Span {
     }
 
     /// `due`, moved past the span when it falls into it. `moved` says whether the last one was,
-    /// and then the span reaches [`HYSTERESIS_NS`] further.
+    /// and then the span reaches up to [`HYSTERESIS_NS`] further.
     fn clear(self, due: i64, moved: &mut bool) -> i64 {
-        let hold = if *moved { HYSTERESIS_NS } else { 0 };
+        let clear = self.period - (self.last + AFTER_NS - self.first + BEFORE_NS);
+        let most = (clear - HYSTERESIS_LEAST_NS).max(HYSTERESIS_LEAST_NS);
+        let hold = if *moved { HYSTERESIS_NS.min(most) } else { 0 };
         let start = self.first - BEFORE_NS - hold;
         let len = self.last + AFTER_NS - start;
         let into = (due - self.from - start).rem_euclid(self.period);
@@ -442,18 +449,20 @@ impl Feed {
 }
 
 impl State {
-    /// The stamp another screen gave the picture that arrived `at` on `key` stamped `timecode`: the
-    /// nearest within [`SAME_100NS`] of those that came just now and this screen has not had, else
-    /// its own.
-    fn same(&self, key: &Arc<str>, timecode: i64, at: i64) -> i64 {
+    /// The stamp another screen gave the picture that arrived `at` on `key` stamped `timecode`:
+    /// the same one, or the first within [`SAME_100NS`] this screen has not had. One that came
+    /// longer than `reserve` ago is another sender's, whose due time would be past. Else its own.
+    fn same(&self, key: &Arc<str>, timecode: i64, at: i64, reserve: i64) -> i64 {
         let had = self.feeds.get(key).map_or(0, |f| f.had);
-        let off = |t: i64| t.abs_diff(timecode);
-        let news = |g: &&Given| at - g.at < GIVEN_NS && g.by != *key && g.timecode > had;
-        let given = self.due.iter().filter(news).map(|g| g.timecode);
-        given
-            .filter(|&t| off(t) < SAME_100NS)
-            .min_by_key(|&t| off(t))
-            .unwrap_or(timecode)
+        let near = |g: &&Given| {
+            let off = g.timecode.abs_diff(timecode);
+            g.by != *key && g.timecode > had && at - g.at <= reserve && off < SAME_100NS
+        };
+        let given = || self.due.iter().filter(near);
+        if given().any(|g| g.timecode == timecode) {
+            return timecode;
+        }
+        given().map(|g| g.timecode).min().unwrap_or(timecode)
     }
 
     fn due(&mut self, key: &Arc<str>, timecode: i64, at: i64, reserve: i64) -> (i64, Fate) {
@@ -578,7 +587,8 @@ impl State {
         let phase = |o: &Output| (o.at - from + half).rem_euclid(period) - half;
         let (first, last) = (live().map(phase).min()?, live().map(phase).max()?);
         // once they have none, they must come clearly closer to have one again
-        let together = (half - HALF_LESS_NS).min(period - BEFORE_NS - AFTER_NS - HYSTERESIS_NS);
+        let together =
+            (half - HALF_LESS_NS).min(period - BEFORE_NS - AFTER_NS - HYSTERESIS_LEAST_NS);
         let limit = together - if self.split { CLOSER_NS } else { 0 };
         let clear = last - first <= limit;
         clear.then_some(Span {
