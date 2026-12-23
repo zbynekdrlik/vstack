@@ -13,3 +13,4 @@
 - vstack#126 (closed 23.12.2026): vcapture's JPEG XS target as a setting; the PUT on cam3 moved its picture and outlived a restart.
 - vstack#145 (v1.9.35): the release test's A/V value without the walk of cam2's display (`vcapture/src/av_flip_time.rs`, `flip_corrected`). Tests: av_flip_time_tests, `all_cambox_av_sync_reports_the_value_without_the_displays_walk_145`.
 - vstack#51 (v1.9.35, still open): vdisplay names the stamps of every pause of the sound, and has the same line for the pictures (`sound_pause.rs`), for zbynekdrlik/songplayer#416.
+- vstack#130 (v1.9.36, still open): a wall pairs its pictures by the moment the sender handed them over, and loses none of an even sender (`wall.rs`, HYSTERESIS_NS). On cam3 with Arena: 15 min, 51,800 pictures per output, 3 lost in the first second, none after.
