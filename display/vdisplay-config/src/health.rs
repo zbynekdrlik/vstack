@@ -157,18 +157,21 @@ pub fn judge_screen(s: &ScreenStatus, c: &ScreenConfig) -> (Health, Vec<String>)
             Some(name) => format!("NDI source {name} not connected"),
             None => "no NDI source connected (fleet default)".to_string(),
         };
-        out.push((Health::Bad, format!("{what}: nothing on the screen")));
+        let screen = if s.totals.video_presented > 0 {
+            "no new picture, the screen keeps the last one"
+        } else {
+            "nothing on the screen"
+        };
+        out.push((Health::Bad, format!("{what}: {screen}")));
     } else {
-        if let Some(w) = &s.window {
-            if s.returning {
-                let wait = c.video.return_wait_s.unwrap_or_default();
-                out.push((
-                    Health::Warn,
-                    format!("the source is back: the last picture stays until a good one comes, {wait} s at the longest"),
-                ));
-            } else {
-                judge_window(c, w, &mut out);
-            }
+        if s.returning {
+            let wait = c.video.return_wait_s.unwrap_or_default();
+            out.push((
+                Health::Warn,
+                format!("the source is back: the last picture stays until a good one comes, {wait} s at the longest"),
+            ));
+        } else if let Some(w) = &s.window {
+            judge_window(c, w, &mut out);
         }
         if let Some(p) = &s.wall_problem {
             out.push((Health::Warn, format!("wall out of step: {p}")));
