@@ -67,6 +67,7 @@ fn main() -> anyhow::Result<()> {
         denominator: 1,
     };
     let mut sender = NdiSender::new(NAME, rate)?;
+    println!("on port {:?}", sender.port());
     let handle = sender.handle();
     println!("receivers before: {}", handle.receivers());
     let stop = Arc::new(AtomicBool::new(false));

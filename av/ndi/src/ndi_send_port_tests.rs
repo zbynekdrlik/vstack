@@ -36,6 +36,12 @@ impl SdkSocket {
     }
 
     pub(super) fn destroy(&mut self) {
+        // the SDK takes connections to the last moment
+        if let Some(l) = &self.listener {
+            l.set_nonblocking(true).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            self.accepted.extend(l.incoming().map_while(Result::ok));
+        }
         for c in self.accepted.drain(..) {
             let _ = c.shutdown(std::net::Shutdown::Both);
             // the other side ends too before it is closed
@@ -99,4 +105,63 @@ fn a_re_announced_sender_can_have_its_port_again() {
     s.reannounce_now(sig(&["10.77.9.70"])).unwrap();
     receiver.join().unwrap().expect_err("a reset");
     assert_eq!(taken(), port);
+}
+
+#[test]
+fn a_sender_says_its_port_until_it_has_none() {
+    // others that listen: one of before, one that is no sender's
+    let other = plain(5961 + 900 + (std::process::id() % 90) as u16);
+    let far = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut s = sender();
+    assert_eq!(s.port(), Some(taken()));
+    drop((other, far));
+
+    with_fake(|f| f.create_result = 0);
+    s.reannounce_now(sig(&["10.77.9.70"])).unwrap_err();
+    assert_eq!(s.port(), None, "there is no sender");
+}
+
+#[test]
+fn a_port_that_cannot_be_told_is_not_guessed() {
+    let port = 5961 + (std::process::id() % 900) as u16;
+    let from = |first: u16| (first..).find_map(|p| plain(p).ok());
+    let (_two, told) = send_port::created(|| (from(port), from(port)));
+    assert_eq!(told, None);
+    let (_none, told) = send_port::created(|| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)));
+    assert_eq!(told, None);
+}
+
+#[test]
+fn connections_that_are_not_the_senders_live_on() {
+    let s = sender();
+    let receiver = receiver();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut ours = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let mut theirs = listener.accept().unwrap().0;
+    drop(s);
+    receiver.join().unwrap().expect_err("a reset");
+    std::io::Write::write_all(&mut theirs, b"x").unwrap();
+    assert_eq!(ours.read(&mut [0; 1]).unwrap(), 1);
+}
+
+#[test]
+fn a_receiver_that_comes_back_at_once_finds_nobody() {
+    let s = sender();
+    let port = taken();
+    let first = receiver();
+    let back = std::thread::spawn(move || {
+        first.join().unwrap().expect_err("a reset");
+        // as the SDK's receivers do, again and again
+        let end = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < end {
+            if let Ok(mut c) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)) {
+                let _ = c.read(&mut [0; 1]);
+                return true;
+            }
+        }
+        false
+    });
+    drop(s);
+    assert!(!back.join().unwrap(), "it was let in again");
+    plain(port).expect("the port is free at once");
 }

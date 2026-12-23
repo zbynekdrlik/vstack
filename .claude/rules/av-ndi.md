@@ -5,6 +5,8 @@ paths:
   - "av/ndi/src/ndi_held.rs"
   - "av/ndi/src/ndi_recv_options.rs"
   - "av/ndi/src/ndi_send_handle.rs"
+  - "av/ndi/src/ndi_send_port.rs"
+  - "av/ndi/src/ndi_send_port_tests.rs"
   - "av/ndi/src/ndi_send_tests.rs"
 ---
 
@@ -18,3 +20,4 @@ paths:
 - **`dropped_audio_frames`** (`NDIlib_recv_get_performance`, vstack#51) is what the SDK threw away because "they could not be de-queued fast enough" (docs.ndi.video, recv): our own lateness, never a network loss, which the SDK does not report.
 - **`connect_with_options`** (vstack#51) creates the receiver with `RecvOptions { color: BgrxBgra | UyvyBgra, bandwidth: Highest | Lowest }` (SDK values 0/1 and 100/0, Processing.NDI.Recv.h, in `ndi_recv_options.rs`; the old constant names were swapped, the values were not). `connect_with` keeps the default (BGRX_BGRA, highest) for camera-box and obs; `options()` says what a receiver asked for. A UYVY_BGRA receiver still gets BGRA for a frame with alpha.
 - **`NdiSender::handle()`** (vstack#139, `ndi_send_handle.rs`) sends sound and counts receivers from any thread. The SDK's handle lies in a `RwLock`: sends take it for reading (a blocking picture never holds up the sound), a re-announce and the drop for writing. Never call `send_destroy` outside the write lock. NDI packs the sound, so a sent sample does not come back bit for bit: `cargo run --release -p av-ndi --example ndi_sound` checks it over the real library (dev1 has it in `/usr/lib/ndi`).
+- **A sender's port** (vstack#155, `ndi_send_port.rs`): the SDK takes the first free one from 5961 on, binds without `SO_REUSEADDR` and tells nobody, and receivers come back by port, not by name. So every create and destroy goes through `SendInstance`'s `NdiSendOps`. Before the destroy the listener is shut down first and the connections are reset after it: with the reset alone the SDK's receiver was back within a millisecond and its new connection stayed in TIME_WAIT (2 of 5 runs on dev1). `ndi_sound` prints the port; run twice, both must say 5961.
