@@ -171,6 +171,10 @@ exclude_re = [
   '^av/burn/src/burn_regions\.rs:164:30: replace > with >= in slot_rect$',
   # In square_span, sh == sw has abs_diff 0 <= tol and has already returned, so `>=` reads no new case.
   '^av/burn/src/burn_quiet_zone\.rs:197:11: replace > with >= in square_span$',
+  # vstack#150, burn-geom, pinned to line:col. In otsu_threshold a plateau needs an empty value between
+  # the two sides, so their means are 2 or more apart and the variance is 4 or more: +- EPSILON
+  # rounds away there, and an equal one is not greater on both sides.
+  '^av/burn/src/code_read\.rs:195:31: replace \+ with - in otsu_threshold$',
   # vstack#8 batch 2 tag A, pinned to line:col. In is_send_stall / is_capture_stall the first clause
   # already returned for frame_interval_ms <= 0, so the threshold interval x 1.5 is positive: a
   # duration <= 0 never reaches it, whether `< 0.0` reads `<= 0.0` or `== 0.0`.
