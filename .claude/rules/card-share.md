@@ -40,6 +40,8 @@ The rules for writers and readers are in the crate's documentation (`av/share/sr
 - **Chromium's pictures (DMA-BUF, `src/vulkan/dmabuf.rs`)** are tested with another Vulkan program as
   their maker: dev1 has no CEF or Electron and no GBM part of the NVIDIA driver. CEF must be 158 or
   later (Chromium 158.0.8127.0): before that an NVIDIA card can get an unfinished picture, or none.
+- **DMA-BUF needs `nvidia_drm modeset=1`** on the machine (dev1, 580.196.07, 23.12.2026): with `modeset=0` the
+  driver does not offer `VK_EXT_external_memory_dma_buf` and the device is refused; all else works.
 - **The driver forgives and misbehaves on imports** (580.178.04): it takes a stride or an offset that
   does not fit the DMA-BUF, and it closes the descriptor of some imports it refuses.
 - **A reader has at least `slots - 1` steps of the writer**, 33 ms with 3 slots at 60 a second. A reader
