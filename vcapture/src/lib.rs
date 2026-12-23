@@ -99,6 +99,9 @@ pub mod motion_sweep;
 // `probe::qpsk_emit` / `probe::run`.
 pub mod audio_marker_policy;
 
+// vstack#151: quiet high steady tones under the marker while the E2E records, so lost samples show.
+pub mod pilot_tones;
+
 // #188/#145 — QR-based (QPSK) audio marker, byte-compatible with the norihiro
 // obs-audio-video-sync-dock protocol. Pure Tier-0 (encode + decode + estimator); the continuous-feed
 // ALSA emitter (`probe::qpsk_emit`) and recording-verdict decode call into this. Supersedes the chirp.
