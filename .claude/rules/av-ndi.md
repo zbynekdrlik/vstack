@@ -4,6 +4,8 @@ paths:
   - "av/ndi/src/ndi_gate_tests.rs"
   - "av/ndi/src/ndi_held.rs"
   - "av/ndi/src/ndi_recv_options.rs"
+  - "av/ndi/src/ndi_send_handle.rs"
+  - "av/ndi/src/ndi_send_tests.rs"
 ---
 
 # av-ndi (the NDI SDK over dlopen)
@@ -15,3 +17,4 @@ paths:
 - **`capture_held` lends the SDK's video buffer** (vstack#51, `ndi_held.rs`): `HeldVideo` frees it (`recv_free_video_v2`) on drop, on any thread (the NDI docs sanction both). The SDK instance is `Arc<RecvInstance>`, shared by the receiver and every lent frame, so `recv_destroy` runs after the last one: a frame outliving a reconnect is sound, but it keeps the OLD receiver connected, so a consumer drops lent frames once drawn and clears them when the source goes. `capture` / `capture_frame` copy through the same header checks (`readable_len`).
 - **`dropped_audio_frames`** (`NDIlib_recv_get_performance`, vstack#51) is what the SDK threw away because "they could not be de-queued fast enough" (docs.ndi.video, recv): our own lateness, never a network loss, which the SDK does not report.
 - **`connect_with_options`** (vstack#51) creates the receiver with `RecvOptions { color: BgrxBgra | UyvyBgra, bandwidth: Highest | Lowest }` (SDK values 0/1 and 100/0, Processing.NDI.Recv.h, in `ndi_recv_options.rs`; the old constant names were swapped, the values were not). `connect_with` keeps the default (BGRX_BGRA, highest) for camera-box and obs; `options()` says what a receiver asked for. A UYVY_BGRA receiver still gets BGRA for a frame with alpha.
+- **`NdiSender::handle()`** (vstack#139, `ndi_send_handle.rs`) sends sound and counts receivers from any thread. The SDK's handle lies in a `RwLock`: sends take it for reading (a blocking picture never holds up the sound), a re-announce and the drop for writing. Never call `send_destroy` outside the write lock. NDI packs the sound, so a sent sample does not come back bit for bit: `cargo run --release -p av-ndi --example ndi_sound` checks it over the real library (dev1 has it in `/usr/lib/ndi`).
