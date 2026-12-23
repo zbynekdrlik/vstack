@@ -1005,17 +1005,38 @@ fn a_picture_stamped_a_little_later_on_another_output_is_the_same_one() {
     assert!(w.shown(&key("B"), first.2, t + PERIOD, PERIOD));
 }
 
+/// Two pictures sent close after each other: every output has them in the same order.
 #[test]
-fn the_nearest_picture_the_screen_has_not_had_is_the_same_one() {
+fn the_first_picture_the_screen_has_not_had_is_the_same_one() {
     let w = Wall::default();
     let t = Instant::now() + Duration::from_secs(1);
     let put = |k: &str, ms: f64| w.place(&key(k), handed(ms), t + us(20_000), RESERVE).2;
-    // two pictures sent close after each other on every output
     assert_eq!(put("A", 0.0), handed(0.0));
-    assert_eq!(put("A", 5.0), handed(5.0));
-    assert_eq!(put("B", 4.0), handed(5.0));
-    // B's own is behind it, and it has had that one: a picture of its own
-    assert_eq!(put("B", 6.0), handed(6.0));
-    assert_eq!(put("C", 1.0), handed(0.0));
-    assert_eq!(put("C", 2.0), handed(5.0));
+    assert_eq!(put("A", 6.0), handed(6.0));
+    assert_eq!(put("B", 3.6), handed(0.0));
+    assert_eq!(put("B", 9.6), handed(6.0));
+    // B has had both: a picture of its own
+    assert_eq!(put("B", 10.0), handed(10.0));
+    // the same stamp is the same picture, also when an older one waits
+    assert_eq!(put("C", 6.0), handed(6.0));
+}
+
+/// Two machines whose clocks lie so far apart that the one's pictures would be due before they
+/// came if they went by the other's.
+#[test]
+fn another_sender_s_picture_that_comes_after_the_reserve_is_not_the_same_one() {
+    for behind in [3u64, 31, 50, 80, 95] {
+        let w = Wall::default();
+        let t = Instant::now() + Duration::from_secs(1);
+        let mut early = 0;
+        for n in 0..600u64 {
+            let at = t + Duration::from_nanos((code(n) - code(0)) as u64 * 100);
+            w.due(&key("A"), code(n), at, RESERVE);
+            let due = w.due(&key("B"), code(n) - behind as i64 * 10_000, at, RESERVE);
+            early += u32::from(n >= 300 && due < at);
+        }
+        assert_eq!(early, 0, "{behind} ms behind");
+        let told = w.problem("B").is_some_and(|p| p.contains("another sender"));
+        assert_eq!(told, behind > 30, "{behind} ms behind");
+    }
 }

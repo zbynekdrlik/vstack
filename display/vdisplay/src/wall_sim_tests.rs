@@ -317,3 +317,24 @@ fn outputs_whose_stamps_lie_some_ms_apart_show_a_picture_in_one_refresh() {
         }
     }
 }
+
+/// Which output's picture comes first changes all the time: it must not move the due time.
+#[test]
+fn an_even_sender_that_hands_its_outputs_over_in_turn_loses_nothing() {
+    for ppm in [5.0, 20.0, 140.0] {
+        let sender = Sender {
+            skips: 0.0,
+            wobble: 0.0,
+            common: 0.0,
+            third: 0.0,
+            handed: true,
+            ppm,
+            ..ARENA
+        };
+        for n in run(sender, 40, 600) {
+            let what = format!("{ppm} ppm: {n:?}");
+            assert_eq!((n.received, n.shown), (36_000, 36_000), "{what}");
+            assert_eq!((n.apart, n.alone), (0, 0), "{what}");
+        }
+    }
+}
