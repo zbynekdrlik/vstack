@@ -376,6 +376,17 @@ mod tests {
             p,
             vec!["no NDI source connected (fleet default): nothing on the screen"]
         );
+        // it played: the last picture stays (vstack#148), so there is something on the screen
+        let (h, p) = verdict(|s, c| {
+            s.ndi_connected = false;
+            s.totals.video_presented = 1;
+            c.video.ndi_source = Some("CAM2".into());
+        });
+        assert_eq!(h, Health::Bad);
+        assert_eq!(
+            p,
+            vec!["NDI source CAM2 not connected: no new picture, the screen keeps the last one"]
+        );
     }
 
     #[test]
@@ -438,6 +449,12 @@ mod tests {
         });
         assert_eq!((h, p.len()), (Health::Warn, 1), "{p:?}");
         assert!(p[0].contains("20 s at the longest"), "{p:?}");
+        // also in the first seconds of the new connection, which has no window yet
+        let (h, p) = verdict(|s, _| {
+            s.returning = true;
+            s.window = None;
+        });
+        assert_eq!((h, p.len()), (Health::Warn, 1), "{p:?}");
     }
 
     #[test]
