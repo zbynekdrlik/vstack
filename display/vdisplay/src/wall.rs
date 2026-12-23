@@ -1,10 +1,13 @@
 //! The screens of one wall in step (vstack#130): one sender's pictures, cut for several outputs
 //! of this box, change on all of them in the same refresh.
 //!
-//! - A picture is due at its sender's timecode on this box's clock, plus the reserve. The step
-//!   between the two clocks is the least delayed arrival of the last seconds, one for all
-//!   screens, and the first screen that asks sets a timecode's due time for the others: the
-//!   same timecode is due at the same moment everywhere. No clock is touched.
+//! - A picture's timecode is here the moment its sender handed it to NDI: Resolume counts the
+//!   timecodes themselves from another start on each output (23.12.2026). It hands the outputs'
+//!   cuts of one picture over within a few ms, so the nearest one is the same picture
+//!   ([`State::same`]), and the first screen's timecode goes for all.
+//! - It is due at that moment on this box's clock, plus the reserve. The step between the two
+//!   clocks is the least delayed arrival of the last seconds, one for all screens, and the first
+//!   screen that asks sets a picture's due time for the others. No clock is touched.
 //! - The outputs refresh at one rate, a constant part of a period apart. A due time between
 //!   the first and the last of them would show on some a refresh earlier than on others, so it
 //!   is moved past the last one. As the sender's clock drifts through a whole period this
