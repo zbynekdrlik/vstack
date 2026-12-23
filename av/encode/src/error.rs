@@ -9,7 +9,8 @@ use crate::{Profile, HIGHEST_RATE, LARGEST_SIDE};
 pub enum SettingsError {
     /// A side of the picture is 0.
     NoSize { width: u32, height: u32 },
-    /// A side of the picture is odd, and the colour has half of it.
+    /// A side of the picture is odd, and the colour has half of it: in the stream, or in a 4:2:2
+    /// picture.
     OddSize { width: u32, height: u32 },
     /// A side of the picture is above [`LARGEST_SIDE`].
     TooLarge { width: u32, height: u32 },

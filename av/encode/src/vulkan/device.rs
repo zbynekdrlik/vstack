@@ -53,7 +53,7 @@ impl Requirements {
             return Err(EncodeError::Unsupported(why.into()));
         }
         let no_family = |what| EncodeError::Unsupported(format!("no queue family that {what}"));
-        // the picture's colour is drawn at half its height, which only a graphics queue does
+        // the picture's colour is drawn at another size, which only a graphics queue does
         let copies = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE;
         // SAFETY: the caller's contract.
         let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };

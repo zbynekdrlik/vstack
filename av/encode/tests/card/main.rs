@@ -142,11 +142,11 @@ fn every_profile_shows_the_pictures_that_went_in() {
         (Profile::H264ConstrainedBaseline, 66, [Yuv420, Yuv422, Rgba]),
         (Profile::H264High, 100, [Yuv420, Yuv422, Rgba]),
         (Profile::H265Main, 1, [Yuv420, Yuv422, Rgba]),
-        (Profile::H264High444, 244, [Yuv444, Yuv444, Rgba]),
-        (Profile::H265Main444, 4, [Yuv444, Yuv444, Rgba]),
+        (Profile::H264High444, 244, [Yuv444, Yuv422, Rgba]),
+        (Profile::H265Main444, 4, [Yuv444, Yuv422, Rgba]),
     ] {
         for (i, input) in inputs.into_iter().enumerate() {
-            // 4:4:4 has only two kinds of picture: the first one also as a recording
+            // a 4:4:4 stream of a 4:2:2 picture is a camera's recording
             let recorded = profile.is_444() && i == 1 || i == 0 && !profile.is_444();
             let s = Settings {
                 profile,
@@ -292,6 +292,40 @@ fn two_rows_of_colour_become_their_mean() {
     for [_, cb, cr] in &got {
         let far = cb.iter().chain(cr).map(|c| c.abs_diff(120)).max();
         assert!(far <= Some(2), "{far:?} from the mean");
+    }
+}
+
+/// The colour of a camera, each sample another than its neighbours. In 4:2:0 all of it would be 120,
+/// and a filter in width would give 110 and 130: a mean of 20 and of 10 off. A single sample can be
+/// far off, because no picture is harder for an encoder: 30 for H.264 and 11 for H.265 on an RTX 5050,
+/// with a mean of 2.1 and 0.3.
+#[test]
+fn a_444_stream_keeps_every_sample_of_a_422_picture() {
+    let (gpu, device) = encoding();
+    for profile in [Profile::H264High444, Profile::H265Main444] {
+        let s = Settings {
+            profile,
+            input: PixelFormat::Yuv422,
+            width: 640,
+            height: 361,
+            rate: 100_000_000,
+            highest_rate: 100_000_000,
+            purpose: Use::Record,
+            ..SMALL
+        };
+        let (mut encoder, mut packets) = new(&device, s);
+        let mut studio = Studio::new(&gpu, &s);
+        studio.film = Film::chequered(&gpu, s.width, s.height);
+        let written = studio.encode_many(&mut encoder, &mut packets, 3);
+        let got = decode(profile.codec(), true, (640, 361), &bytes(&written));
+        assert_eq!(got.len(), 3);
+        for colour in got.iter().flat_map(|[_, cb, cr]| [cb, cr]) {
+            let sample = |at: usize| [100, 140][(at / 640 + at % 640 / 2) % 2];
+            let off = |(at, c): (usize, &u8)| u64::from(c.abs_diff(sample(at)));
+            let mean = colour.iter().enumerate().map(off).sum::<u64>() as f64 / colour.len() as f64;
+            println!("{profile:?}: a sample is {mean:.2} off in the mean");
+            assert!(mean < 4.0, "{profile:?}: {mean}");
+        }
     }
 }
 

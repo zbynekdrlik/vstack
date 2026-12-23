@@ -88,6 +88,8 @@ pub(crate) enum Way {
     AsItIs,
     /// Each two rows of the colour become one.
     HalveColour,
+    /// Each column of the colour becomes two.
+    DoubleColour,
     /// RGB to Y and CbCr.
     Convert,
 }
@@ -110,7 +112,12 @@ impl Settings {
         if width > LARGEST_SIDE || height > LARGEST_SIDE {
             return Err(SettingsError::TooLarge { width, height });
         }
-        if !self.profile.is_444() && (width % 2 != 0 || height % 2 != 0) {
+        let (across, down) = match (self.profile.is_444(), self.input) {
+            (false, _) => (2, 2),
+            (true, PixelFormat::Yuv422) => (2, 1),
+            (true, _) => (1, 1),
+        };
+        if width % across != 0 || height % down != 0 {
             return Err(SettingsError::OddSize { width, height });
         }
         // measured: the driver takes the colour's rows for longer than they lie in memory there
@@ -132,8 +139,9 @@ impl Settings {
         match (input, profile.is_444()) {
             (PixelFormat::Yuv420, false) | (PixelFormat::Yuv444, true) => Ok(Way::AsItIs),
             (PixelFormat::Yuv422, false) => Ok(Way::HalveColour),
+            (PixelFormat::Yuv422, true) => Ok(Way::DoubleColour),
             (PixelFormat::Rgba, _) => Ok(Way::Convert),
-            (PixelFormat::Yuv420 | PixelFormat::Yuv422, true) | (PixelFormat::Yuv444, false) => {
+            (PixelFormat::Yuv420, true) | (PixelFormat::Yuv444, false) => {
                 Err(SettingsError::Refused { input, profile })
             }
         }

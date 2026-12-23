@@ -34,6 +34,12 @@ name = "card_encode_latency"
 path = "examples/card_encode_latency.rs"
 required-features = ["vulkan"]
 
+# How long a camera's recording takes beside the program's.
+[[example]]
+name = "card_encode_recording"
+path = "examples/card_encode_recording.rs"
+required-features = ["vulkan"]
+
 # Linux only, as card-share is. On another system the crate is empty.
 [target.'cfg(target_os = "linux")'.dependencies]
 card-share = { path = "../share" }
