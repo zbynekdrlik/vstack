@@ -229,17 +229,21 @@ impl Output for Card<'_> {
 }
 
 /// Blocking interleaved write of the whole stereo buffer, recovering once from an underrun so a
-/// transient hiccup never kills the stream.
+/// transient hiccup never kills the stream. A write that an underrun cut goes on where it stopped.
 fn write_all(out: &impl Output, stereo: &[i16]) -> Result<()> {
-    match out.write(stereo) {
-        Ok(_) => Ok(()),
-        Err(e) => {
-            out.recover(e);
-            out.write(stereo)
-                .map(|_| ())
-                .context("ALSA writei after recover")
+    let mut rest = stereo;
+    let mut recovered = false;
+    while !rest.is_empty() {
+        match out.write(rest) {
+            Ok(frames) => rest = &rest[frames * 2..],
+            Err(e) if recovered => return Err(e).context("ALSA writei after recover"),
+            Err(e) => {
+                recovered = true;
+                out.recover(e);
+            }
         }
     }
+    Ok(())
 }
 
 fn open_playback(device: &str, sample_rate: u32) -> Result<PCM> {
