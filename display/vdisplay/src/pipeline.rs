@@ -13,7 +13,7 @@ use crate::kms::{KmsOutput, Picture};
 use crate::limiter::Processor;
 use crate::present::{pool_max, Canvas, Drawer, Drawn, Mailbox, Pool, Screen, WALL_ROOM};
 use crate::rate_match::RateMatch;
-use crate::sound_pause::{sound_length, Arrivals, Cause, Kind, PauseLog};
+use crate::sound_pause::{sound_length, Arrivals, Cause, Kind, PauseLog, PictureLength};
 use crate::wall::Seat;
 use av_ndi::ndi::{
     Held, HeldVideo, NdiReceiver, ReceivedAudio, ReceivedFrame, RecvBandwidth, RecvColor,
@@ -1263,6 +1263,7 @@ pub fn run_feed(
         // of this connection: the time without one is no pause
         let mut arrivals = Arrivals::default();
         let mut picture_arrivals = Arrivals::default();
+        let mut picture_length = PictureLength::default();
         while running.load(Ordering::Relaxed) {
             if sinks.generation() != generation {
                 let (g, now_list) = sinks.get();
@@ -1335,10 +1336,12 @@ pub fn run_feed(
             match got {
                 Some(Held::Video(frame)) => {
                     last_frame = Instant::now();
-                    let (length, stamp) = (frame.duration(), frame.timestamp_100ns());
-                    let dropped = rx.dropped_video_frames();
-                    if let Some(p) = picture_arrivals.note(length, stamp, last_frame, dropped) {
-                        picture_pauses.note(p);
+                    let stamp = frame.timestamp_100ns();
+                    if let Some(length) = picture_length.of(frame.duration(), stamp) {
+                        let dropped = rx.dropped_video_frames();
+                        if let Some(p) = picture_arrivals.note(length, stamp, last_frame, dropped) {
+                            picture_pauses.note(p);
+                        }
                     }
                     // one buffer for every screen (vstack#67): each drawer gives its share
                     // back at once, the SDK gets it after the last; only to the screens this

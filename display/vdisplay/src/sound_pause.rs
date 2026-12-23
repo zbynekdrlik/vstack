@@ -12,6 +12,7 @@
 use crate::audio::underrun_log_due;
 use crate::wall::stamp_ns;
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// What a frame may be late beyond half its own length before that is a pause. Local streams of
@@ -19,8 +20,11 @@ use std::time::{Duration, Instant};
 /// overloaded machine they go past the limit, a real pause.
 pub const JITTER: Duration = Duration::from_millis(10);
 
-/// Pictures up to this far apart are no pause: a source may name 60 a second and send 25.
-pub const PICTURES_APART: Duration = Duration::from_millis(70);
+/// The picture steps a source's real rate is read from.
+const RECENT_STEPS: usize = 8;
+
+/// The pauses of a period whose stamps the line names.
+const NAMED_PAUSES: usize = 5;
 
 /// How much later than its length after the one before a frame may come.
 fn may_be_late(frame: Duration) -> Duration {
@@ -54,6 +58,30 @@ pub fn sound_length(samples: u32, rate: u32) -> Duration {
     Duration::from_micros(u64::from(samples) * 1_000_000 / u64::from(rate.max(1)))
 }
 
+/// How long a source's pictures last: it may name 60 a second and send 25, so the shortest of its
+/// last steps counts when that is longer. One pause does not raise it.
+#[derive(Debug, Default)]
+pub struct PictureLength {
+    last: Option<i64>,
+    steps: VecDeque<Duration>,
+}
+
+impl PictureLength {
+    /// The length of the picture with this timestamp, `named` by the source's frame rate; `None`
+    /// while neither says.
+    pub fn of(&mut self, named: Duration, timestamp_100ns: i64) -> Option<Duration> {
+        let stamp = stamp_ns(timestamp_100ns);
+        let before = std::mem::replace(&mut self.last, stamp);
+        let step = before.zip(stamp).map(|(before, now)| now - before);
+        if let Some(step) = step.and_then(|s| u64::try_from(s).ok()) {
+            self.steps.truncate(RECENT_STEPS - 1);
+            self.steps.push_front(Duration::from_nanos(step));
+        }
+        let shortest = self.steps.iter().min().copied().unwrap_or_default();
+        Some(named.max(shortest)).filter(|l| !l.is_zero())
+    }
+}
+
 /// A frame that came late after its predecessor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pause {
@@ -71,6 +99,13 @@ pub struct Pause {
 }
 
 impl Pause {
+    /// The sender's two stamps as times of day; `None` when their distance is unknown.
+    fn stamps(&self) -> Option<String> {
+        let (to, apart) = self.stamp.zip(self.sender)?;
+        let from = to.saturating_sub_unsigned(apart.as_nanos() as u64);
+        Some(format!("{} to {}", time_of_day(from), time_of_day(to)))
+    }
+
     /// Each side is judged by what a frame may be late: the sender by its stamps, the way by
     /// what the arrivals lie further apart than those.
     pub fn cause(&self) -> Cause {
@@ -152,6 +187,8 @@ pub struct PauseLog {
     logged: Option<Instant>,
     longest: Option<Pause>,
     count: u64,
+    /// The first pauses' stamps, as text.
+    stamps: Vec<String>,
 }
 
 impl PauseLog {
@@ -163,10 +200,10 @@ impl PauseLog {
     }
 
     pub fn note(&mut self, p: Pause) {
-        if self.kind == Kind::Pictures && p.arrivals <= PICTURES_APART {
-            return;
-        }
         self.count += 1;
+        if self.stamps.len() < NAMED_PAUSES {
+            self.stamps.extend(p.stamps());
+        }
         if self.longest.is_none_or(|l| p.arrivals > l.arrivals) {
             self.longest = Some(p);
         }
@@ -179,11 +216,17 @@ impl PauseLog {
         }
         let longest = self.longest.take()?;
         self.logged = Some(now);
-        Some(pause_line(
-            self.kind,
-            std::mem::take(&mut self.count),
-            &longest,
-        ))
+        let count = std::mem::take(&mut self.count);
+        let mut line = pause_line(self.kind, count, &longest);
+        let stamps = std::mem::take(&mut self.stamps);
+        if !stamps.is_empty() {
+            line += &format!("; the stamps (UTC): {}", stamps.join(", "));
+            let more = count - stamps.len() as u64;
+            if more > 0 {
+                line += &format!(" and {more} more");
+            }
+        }
+        Some(line)
     }
 }
 
@@ -200,10 +243,6 @@ pub fn pause_line(kind: Kind, count: u64, p: &Pause) -> String {
         Kind::Sound => ("audio", "sound", "sound frame"),
         Kind::Pictures => ("video", "pictures", "picture"),
     };
-    let stamps = p.stamp.zip(p.sender).map_or(String::new(), |(to, apart)| {
-        let from = to.saturating_sub_unsigned(apart.as_nanos() as u64);
-        format!(", {} to {} UTC", time_of_day(from), time_of_day(to))
-    });
     let sender = p
         .sender
         .map_or("unknown".to_string(), |s| format!("{} ms", s.as_millis()));
@@ -231,7 +270,7 @@ pub fn pause_line(kind: Kind, count: u64, p: &Pause) -> String {
         }
     };
     format!(
-        "{tag}: {count} pause(s) in the {whole} since the last such line, the longest: {} ms between two arrivals, {sender} between the sender's stamps{stamps} (a frame is {} ms): {follows}",
+        "{tag}: {count} pause(s) in the {whole} since the last such line, the longest: {} ms between two arrivals, {sender} between the sender's stamps (a frame is {} ms): {follows}",
         p.arrivals.as_millis(),
         p.frame.as_millis()
     )

@@ -248,57 +248,118 @@ fn a_short_pause_is_the_larger_shares() {
     assert_eq!(cause(59), Cause::Sender);
 }
 
-/// zbynekdrlik/songplayer#416: the sender finds the pause in its own log by the stamps.
 #[test]
-fn the_line_names_the_two_stamps_and_what_paused() {
+fn a_line_of_the_pictures_names_them() {
+    let p = |sender, dropped| {
+        let p = Pause {
+            arrivals: ms(440),
+            sender: Some(ms(sender)),
+            stamp: None,
+            frame: ms(33),
+            dropped,
+        };
+        pause_line(Kind::Pictures, 1, &p)
+    };
+    let start = "video: 1 pause(s) in the pictures since the last such line, the longest: 440 ms ";
+    assert!(p(440, 0).starts_with(start), "{}", p(440, 0));
+    assert!(p(33, 0).contains("the pictures came late after"));
+    assert!(p(440, 9).contains("9 picture(s) were thrown away"));
+}
+
+/// zbynekdrlik/songplayer#416: the sender finds each pause in its own log by the stamps, and the
+/// sound's line and the pictures' name the same ones.
+#[test]
+fn the_line_names_the_stamps_of_the_first_pauses() {
     // 23.12.2026 06:54:12.176 UTC
     let to = 1_798_008_852_176_000_000;
-    let p = Pause {
+    let pause = |n: i64, sender| Pause {
         arrivals: ms(440),
-        sender: Some(ms(12_430)),
-        stamp: Some(to),
+        sender,
+        stamp: Some(to + n * 1_000_000_000),
         frame: ms(33),
         dropped: 0,
     };
-    let line = |kind, p: &Pause| pause_line(kind, 1, p);
-    let apart = "the longest: 440 ms between two arrivals, 12430 ms between the sender's stamps, 06:53:59.746 to 06:54:12.176 UTC (a frame is 33 ms): ";
-    let sound = line(Kind::Sound, &p);
-    let start = "audio: 1 pause(s) in the sound since the last such line, ";
-    assert!(sound.starts_with(&format!("{start}{apart}")), "{sound}");
-    let pictures = line(Kind::Pictures, &p);
-    let start = "video: 1 pause(s) in the pictures since the last such line, ";
-    assert!(
-        pictures.starts_with(&format!("{start}{apart}")),
-        "{pictures}"
-    );
-    let late = Pause {
-        sender: Some(ms(33)),
-        ..p
+    let t = Instant::now();
+    let mut log = PauseLog::new(Kind::Sound);
+    let mut line = |after: u32, pauses: &[Pause]| {
+        pauses.iter().for_each(|p| log.note(*p));
+        log.to_log(t + UNDERRUN_LOG_EVERY * after).unwrap()
     };
-    let late = line(Kind::Pictures, &late);
-    assert!(late.contains("the pictures came late after"), "{late}");
-    let thrown_away = line(Kind::Pictures, &Pause { dropped: 9, ..p });
-    assert!(thrown_away.contains("9 picture(s) were"), "{thrown_away}");
+    let long = pause(0, Some(ms(12_430)));
+    let one = line(0, &[long]);
+    let want = "; the stamps (UTC): 06:53:59.746 to 06:54:12.176";
+    assert_eq!(one, pause_line(Kind::Sound, 1, &long) + want);
+    // the next line starts over; a pause without stamps is only counted
+    let two = line(1, &[pause(1, Some(ms(430))), pause(2, None)]);
+    let want = "; the stamps (UTC): 06:54:12.746 to 06:54:13.176 and 1 more";
+    assert!(two.ends_with(want), "{two}");
+    let many: Vec<Pause> = (1..=7).map(|n| pause(n, Some(ms(430)))).collect();
+    let many = line(2, &many);
+    let want = "06:54:16.746 to 06:54:17.176 and 2 more";
+    assert!(many.ends_with(want), "{many}");
+}
+
+/// The pauses of pictures stamped `steps` ms apart that arrive as they were sent, `named` ms long.
+fn picture_pauses(named: u64, steps: &[u64]) -> Vec<Pause> {
+    let (t, mut at) = (Instant::now(), 0);
+    let (mut length, mut arrivals) = (PictureLength::default(), Arrivals::default());
+    let mut out = Vec::new();
+    for step in steps {
+        at += step;
+        let stamp = T0 + at as i64 * MS;
+        if let Some(l) = length.of(ms(named), stamp) {
+            out.extend(arrivals.note(l, stamp, t + ms(at), 0));
+        }
+    }
+    out
 }
 
 #[test]
-fn a_source_that_sends_fewer_pictures_than_it_names_does_not_pause() {
-    let t = Instant::now();
-    let pause = |arrivals| Pause {
-        arrivals,
-        sender: None,
-        stamp: None,
-        frame: ms(16),
-        dropped: 0,
+fn pictures_are_measured_by_the_rate_they_really_come_at() {
+    let with_one = |step: u64, gap: u64| {
+        let mut steps = vec![step; 20];
+        steps[12] = gap;
+        steps
     };
-    let line = |kind, arrivals| {
-        let mut log = PauseLog::new(kind);
-        log.note(pause(arrivals));
-        log.to_log(t)
+    // fewer than the source names, a still picture once a second, no rate named
+    for (named, step) in [(16, 40), (16, 1000), (0, 33)] {
+        assert_eq!(picture_pauses(named, &[step; 20]), [], "{step} of {named}");
+    }
+    // one picture lost at 30 a second is a pause, as it is one of the sound
+    let p = picture_pauses(33, &with_one(33, 66));
+    assert_eq!(
+        (p.len(), p[0].sender, p[0].cause()),
+        (1, Some(ms(66)), Cause::Sender)
+    );
+    let p = picture_pauses(16, &with_one(40, 440));
+    assert_eq!(
+        (p.len(), p[0].frame, p[0].cause()),
+        (1, ms(40), Cause::Sender)
+    );
+}
+
+#[test]
+fn a_picture_length_comes_from_the_name_or_the_last_eight_steps() {
+    let undefined = i64::MAX;
+    let mut l = PictureLength::default();
+    assert_eq!(l.of(ms(0), undefined), None, "neither says");
+    assert_eq!(l.of(ms(16), undefined), Some(ms(16)));
+    let mut stamp = T0;
+    assert_eq!(l.of(ms(0), stamp), None, "the first stamp makes no step");
+    let mut next = |step: i64| {
+        stamp += step * MS;
+        l.of(ms(16), stamp)
     };
-    assert_eq!(line(Kind::Pictures, PICTURES_APART), None);
-    assert!(line(Kind::Pictures, PICTURES_APART + ms(1)).is_some());
-    assert!(line(Kind::Sound, ms(43)).is_some());
+    assert_eq!(next(20), Some(ms(20)));
+    for _ in 0..7 {
+        assert_eq!(
+            next(50),
+            Some(ms(20)),
+            "the short step is one of the last 8"
+        );
+    }
+    assert_eq!(next(50), Some(ms(50)), "and now is not");
+    assert_eq!(next(-10), Some(ms(50)), "backwards is no step");
 }
 
 #[test]
