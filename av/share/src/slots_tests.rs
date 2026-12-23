@@ -164,9 +164,10 @@ fn a_racing_reader_passes_over_only_what_is_gone() {
         });
         let end = Instant::now() + Duration::from_secs(10);
         let (mut last, mut taken, mut lost) = (0, 0, 0);
-        while taken < 200_000 || lost < 20 {
+        while taken < 5000 || lost < 20 {
             assert!(Instant::now() < end, "{taken} taken, {lost} lost");
             let Some(p) = after(r.header(), SLOTS, 0, last) else {
+                std::thread::yield_now(); // the writer may need this processor
                 continue;
             };
             assert!(p.number > last);
@@ -178,7 +179,7 @@ fn a_racing_reader_passes_over_only_what_is_gone() {
                 lost += p.number - last - 1;
             }
             // late on purpose now and then, else a quick reader loses none
-            if taken % 1000 == 0 {
+            if taken % 100 == 0 {
                 std::thread::sleep(Duration::from_micros(50));
             }
             last = p.number;

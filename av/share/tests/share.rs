@@ -372,6 +372,33 @@ fn a_reader_finds_the_next_writer_by_itself() {
     assert!(!r.still_valid(&old), "the same number of another writer");
 }
 
+/// A recorder's end: what the writer offered last still counts.
+#[test]
+fn the_last_pictures_come_before_the_end() {
+    let base = Base::new();
+    let mut share = Reconnecting::new(base.name(), Duration::from_millis(40));
+    let mut w = base.writer();
+    assert!(matches!(share.wait(SOON), Event::Connected));
+    put(&mut w, 1);
+    put(&mut w, 2);
+    drop(w);
+    let mut taken = Vec::new();
+    let end = loop {
+        match share.wait(SOON) {
+            Event::Fresh => {
+                let r = share.reader().expect("still connected");
+                while let Some(p) = r.after(taken.last().copied().unwrap_or(0)) {
+                    assert!(r.still_valid(&p));
+                    taken.push(p.number);
+                }
+            }
+            other => break other,
+        }
+    };
+    assert_eq!(taken, [1, 2]);
+    assert!(matches!(end, Event::Down(ShareError::Closed)), "{end:?}");
+}
+
 /// The descriptors are given once: a reader that lost them to a failed import needs new ones.
 #[test]
 fn a_reader_can_ask_for_a_new_connection() {
