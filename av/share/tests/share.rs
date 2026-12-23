@@ -136,6 +136,10 @@ fn a_reader_gets_the_description_the_handout_and_the_pictures() {
         put(&mut w, n);
     }
     assert!(!r.still_valid(&p), "the writer came round");
+    // three slots: picture 1 is gone
+    let in_order = [0, 1, 2, 3, 4].map(|n| r.after(n).map(|p| p.number));
+    assert_eq!(in_order, [Some(2), Some(2), Some(3), Some(4), None]);
+    assert!(r.after(3).is_some_and(|p| r.still_valid(&p)));
     let late = ShareReader::connect(&base.name()).expect("a second reader");
     let q = late.newest().expect("the picture from before it came");
     assert_eq!(q.number, 4);

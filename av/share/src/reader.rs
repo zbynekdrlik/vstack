@@ -144,6 +144,16 @@ impl ShareReader {
         slots::newest(self.map.header(), self.spec.slots, self.id, reached)
     }
 
+    /// For a reader that needs every picture, such as a recorder: the oldest one above `number` that
+    /// still stands. `None` = nothing new. The caller gives the number of the last picture it has
+    /// done with, 0 at the start of each connection (a new writer counts from 1 again), and asks
+    /// until `None` before it waits: one wake-up can stand for several pictures. A step of more than
+    /// 1 says how many it was too late for. The card may still be at work on the picture, see
+    /// [`Picture::timeline_value`].
+    pub fn after(&self, number: u64) -> Option<Picture> {
+        slots::after(self.map.header(), self.spec.slots, self.id, number)
+    }
+
     /// Whether `picture`'s slot has held that picture until now. Ask it AFTER this reader's own work
     /// on the card has finished, not after it was submitted; `false` = drop the result. Always
     /// `false` for a picture of another connection.

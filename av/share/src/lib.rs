@@ -1,5 +1,6 @@
 //! Pictures in graphics card memory for other programs on the same box (vstack#131). One writer
-//! draws; several readers, running as other users, take the newest picture on the card.
+//! draws; several readers, running as other users, take the newest picture on the card, or every one
+//! in its order.
 //!
 //! Without a feature this is the part that needs no card: the name, the socket, the shared header
 //! and the rules of the slots. The card's memory and semaphores pass through it as descriptors and
@@ -34,6 +35,15 @@
 //! 4. Only now ask [`ShareReader::still_valid`]. Asked after the submit alone, it can say yes and
 //!    the writer comes round while the copy still runs. When it says no, drop the result and take
 //!    the newest picture.
+//!
+//! **Every picture, for a recorder.** The same rules with [`ShareReader::after`] in place of
+//! [`ShareReader::newest`] (`vulkan::CardPictures::after_finished` does 1 and 2). When
+//! [`ShareReader::still_valid`] says no, that picture is lost: ask again with the same number, and the
+//! step to the next one counts it. A picture stands until the writer begins its slot again, which is
+//! after it has offered `slots - 1` more. So a reader that may be late by `n` pictures, its copy
+//! included, needs `n + 1` slots, and asks the writer's program for them ([`ShareSpec::slots`]): the
+//! [`MAX_SLOTS`] give 233 ms at 30 pictures a second and half of it at 60. [`MIN_SLOTS`] is for
+//! readers of the newest picture.
 //!
 //! A new writer has new memory. [`Reconnecting`] connects again by itself and says when it did.
 //!

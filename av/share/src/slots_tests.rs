@@ -89,6 +89,103 @@ fn the_newest_finished_picture_is_the_last_one_the_timeline_has_reached() {
     assert_eq!(finished(30), Some(3));
 }
 
+/// Takes what there is after `last`, as a recorder does between two waits. Gives the numbers.
+fn record(r: &HeaderMap, slots: usize, last: &mut u64) -> Vec<u64> {
+    let mut taken = Vec::new();
+    while let Some(p) = after(r.header(), slots, 0, *last) {
+        assert!(still_valid(r.header(), &p, 0));
+        assert_eq!(p.grid_ns, info(p.number).grid_ns);
+        *last = p.number;
+        taken.push(p.number);
+    }
+    taken
+}
+
+#[test]
+fn a_late_reader_gets_every_picture_that_still_stands_in_order() {
+    // of 20 pictures the reader sleeps during some; the writer has begun the next one each time
+    for (sleeps, want) in [
+        (5, (1..=20).collect::<Vec<_>>()),
+        (12, (1..=4).chain(11..=20).collect()),
+    ] {
+        let (mut w, r) = ring(8);
+        let (mut last, mut taken) = (0, Vec::new());
+        assert_eq!(record(&r, 8, &mut last), [], "nothing yet");
+        for n in 1..=20 {
+            put(&mut w, n);
+            w.begin();
+            if !(5..5 + sleeps).contains(&n) {
+                taken.extend(record(&r, 8, &mut last));
+            }
+        }
+        assert_eq!(taken, want, "asleep during {sleeps}");
+    }
+}
+
+#[test]
+fn a_picture_offered_during_the_look_waits_for_the_next_one() {
+    let (mut w, r) = ring(4);
+    put(&mut w, 1);
+    put(&mut w, 2);
+    // as a look sees it that began before picture 2 was offered
+    say_offered(&w, 1);
+    assert_eq!(after(r.header(), 4, 7, 0).map(|p| p.number), Some(1));
+    assert_eq!(after(r.header(), 4, 7, 1), None);
+    say_offered(&w, 2);
+    let p = after(r.header(), 4, 7, 1).expect("the second");
+    assert_eq!((p.number, p.slot, p.timeline_value), (2, 1, 20));
+    assert_eq!(after(r.header(), 4, 7, 2), None);
+}
+
+fn say_offered(w: &Ring, number: u64) {
+    let offered = &w.map.header().offered.0;
+    offered.store(number, Ordering::Release);
+}
+
+/// The writer goes round as fast as it can. A number the reader does not get has been drawn over.
+#[test]
+fn a_racing_reader_passes_over_only_what_is_gone() {
+    const SLOTS: usize = 8;
+    let (mut w, r) = ring(SLOTS);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let _stop_at_the_end = SetOnDrop(&stop);
+        s.spawn(|| {
+            for n in 1.. {
+                put(&mut w, n);
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                for _ in 0..n % 64 {
+                    std::hint::spin_loop();
+                }
+            }
+        });
+        let end = Instant::now() + Duration::from_secs(10);
+        let (mut last, mut taken, mut lost) = (0, 0, 0);
+        while taken < 200_000 || lost < 20 {
+            assert!(Instant::now() < end, "{taken} taken, {lost} lost");
+            let Some(p) = after(r.header(), SLOTS, 0, last) else {
+                continue;
+            };
+            assert!(p.number > last);
+            if p.number > last + 1 {
+                let gone = (last + 1) as usize;
+                let slot = &r.header().slots[(gone - 1) % SLOTS];
+                let there = slot.generation.load(Ordering::Acquire) == gone as u64;
+                assert!(!there, "picture {gone} stands, {} was given", p.number);
+                lost += p.number - last - 1;
+            }
+            // late on purpose now and then, else a quick reader loses none
+            if taken % 1000 == 0 {
+                std::thread::sleep(Duration::from_micros(50));
+            }
+            last = p.number;
+            taken += 1;
+        }
+    });
+}
+
 /// With three slots a picture outlives the two after it.
 #[test]
 fn a_picture_stands_until_its_slot_is_begun_again() {

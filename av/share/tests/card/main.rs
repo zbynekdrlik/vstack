@@ -173,6 +173,43 @@ fn accepted_pictures_are_right_with_the_writer_at_full_speed() {
     assert!(last - first > 1000, "the writer did not run ahead");
 }
 
+/// A recorder. The writer's 8 slots hold a picture for 117 ms at 60 a second.
+#[test]
+fn a_reader_that_is_late_now_and_then_gets_every_picture() {
+    let base = Base::new();
+    let gpu = Gpu::computing();
+    let _w = base.writer(&HD, "60");
+    let (mut share, pictures) = connect(&base, &gpu.card(Entry::Ash));
+    let mut copier = Copier::new(&gpu, share.spec());
+    let mut last = share.offered() - 1;
+    let from = last;
+    let mut take = |last: u64| {
+        let end = Instant::now() + LIMIT;
+        while Instant::now() < end {
+            let p = pictures.after_finished(&share, last, Duration::from_millis(50));
+            if let Some(p) = p.expect("look") {
+                copier.start(&pictures, &p, 0);
+                assert!(copier.finish(&pictures, &p, p.number, How::Plain));
+                assert!(share.still_valid(&p), "picture {}", p.number);
+                return p.number;
+            }
+            share.wait(Duration::from_millis(50)).expect("the writer");
+        }
+        panic!("no picture after {last}");
+    };
+    while last < from + 300 {
+        let number = take(last);
+        assert_eq!(number, last + 1);
+        last = number;
+        if number % 20 == 0 {
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    let lost = take(last) - last - 1;
+    assert!((10..40).contains(&lost), "{lost} lost in 400 ms");
+}
+
 /// The check belongs behind the reader's fence: asked after the submit it still says yes.
 #[test]
 fn a_slow_copy_notices_that_the_writer_came_round() {
@@ -217,6 +254,11 @@ fn a_writer_dies_before_its_signal(how: &str) {
         p.expect("look").expect("a finished one")
     };
     assert_eq!(look(&share).number, 3, "the card is at work on the last");
+    let after = |number| {
+        let p = pictures.after_finished(&share, number, Duration::from_millis(100));
+        p.expect("look").map(|p| p.number)
+    };
+    assert_eq!([0, 2, 3, 4].map(after), [Some(1), Some(3), None, None]);
     w.child.kill().expect("kill");
     let killed = Instant::now();
     let gone = (0..2).find_map(|_| share.wait(LIMIT).err());

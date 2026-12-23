@@ -106,22 +106,42 @@ pub(crate) fn newest(
     connection: u64,
     reached: u64,
 ) -> Option<Picture> {
-    let in_use = header.slots.iter().take(slots).enumerate();
-    in_use
-        .filter_map(|(slot, s)| {
-            let generation = s.generation.load(Ordering::Acquire);
-            let picture = Picture {
-                slot,
-                number: s.number.load(Ordering::Relaxed),
-                grid_ns: s.grid_ns.load(Ordering::Relaxed),
-                timeline_value: s.timeline_value.load(Ordering::Relaxed),
-                generation,
-                connection,
-            };
-            (generation != 0 && stands(s, generation)).then_some(picture)
-        })
+    standing(header, slots, connection)
         .filter(|p| p.timeline_value <= reached)
         .max_by_key(|p| p.number)
+}
+
+/// The oldest picture above `number` whose generation stands. `None` = none was offered yet, or the
+/// writer went round all the slots while they were read.
+pub(crate) fn after(
+    header: &Header,
+    slots: usize,
+    connection: u64,
+    number: u64,
+) -> Option<Picture> {
+    // The look at the slots is not one moment. Two pictures that are offered during it can be seen
+    // as the second one alone, so what comes from now on is left to the next call.
+    let offered = header.offered.0.load(Ordering::Acquire);
+    standing(header, slots, connection)
+        .filter(|p| p.number > number && p.number <= offered)
+        .min_by_key(|p| p.number)
+}
+
+/// Each slot's picture, when its generation stands.
+fn standing(header: &Header, slots: usize, connection: u64) -> impl Iterator<Item = Picture> + '_ {
+    let in_use = header.slots.iter().take(slots).enumerate();
+    in_use.filter_map(move |(slot, s)| {
+        let generation = s.generation.load(Ordering::Acquire);
+        let picture = Picture {
+            slot,
+            number: s.number.load(Ordering::Relaxed),
+            grid_ns: s.grid_ns.load(Ordering::Relaxed),
+            timeline_value: s.timeline_value.load(Ordering::Relaxed),
+            generation,
+            connection,
+        };
+        (generation != 0 && stands(s, generation)).then_some(picture)
+    })
 }
 
 /// Whether everything read from the picture's slot until now was that picture's.
