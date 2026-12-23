@@ -650,6 +650,30 @@ fn encoders_come_and_go_and_leave_nothing() {
     assert!(after < settled + one, "{after} {settled}");
 }
 
+/// A service keeps its device and makes encoders for months (vstack#153).
+#[test]
+fn encoders_that_are_gone_leave_no_open_file() {
+    let (gpu, device) = encoding();
+    for input in [PixelFormat::Yuv422, PixelFormat::Rgba] {
+        let s = Settings { input, ..SMALL };
+        let mut studio = Studio::new(&gpu, &s);
+        let mut open = Vec::new();
+        for _ in 0..8 {
+            let (mut encoder, mut packets) = new(&device, s);
+            studio.read.fill(0); // of this encoder's timeline
+            studio.encode_many(&mut encoder, &mut packets, 3);
+            drop((encoder, packets));
+            open.push(open_files());
+        }
+        println!("{input:?}: {open:?}");
+        assert_eq!(open[1], open[7], "{input:?}: {open:?}");
+    }
+}
+
+fn open_files() -> usize {
+    std::fs::read_dir("/proc/self/fd").expect("/proc").count()
+}
+
 #[test]
 fn a_device_that_cannot_encode_is_refused_and_not_used() {
     let gpu = Gpu::drawing();
