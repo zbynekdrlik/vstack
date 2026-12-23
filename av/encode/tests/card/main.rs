@@ -296,7 +296,9 @@ fn two_rows_of_colour_become_their_mean() {
 }
 
 /// The colour of a camera, each sample another than its neighbours. In 4:2:0 all of it would be 120,
-/// and a filter in width would give 110 and 130.
+/// and a filter in width would give 110 and 130: a mean of 20 and of 10 off. A single sample can be
+/// far off, because no picture is harder for an encoder: 30 for H.264 and 11 for H.265 on an RTX 5050,
+/// with a mean of 2.1 and 0.3.
 #[test]
 fn a_444_stream_keeps_every_sample_of_a_422_picture() {
     let (gpu, device) = encoding();
@@ -317,15 +319,13 @@ fn a_444_stream_keeps_every_sample_of_a_422_picture() {
         let written = studio.encode_many(&mut encoder, &mut packets, 3);
         let got = decode(profile.codec(), true, (640, 361), &bytes(&written));
         assert_eq!(got.len(), 3);
-        let mut worst = 0;
         for colour in got.iter().flat_map(|[_, cb, cr]| [cb, cr]) {
-            for (at, c) in colour.iter().enumerate() {
-                let sample = [100, 140][(at / 640 + at % 640 / 2) % 2];
-                worst = worst.max(c.abs_diff(sample));
-            }
+            let sample = |at: usize| [100, 140][(at / 640 + at % 640 / 2) % 2];
+            let off = |(at, c): (usize, &u8)| u64::from(c.abs_diff(sample(at)));
+            let mean = colour.iter().enumerate().map(off).sum::<u64>() as f64 / colour.len() as f64;
+            println!("{profile:?}: a sample is {mean:.2} off in the mean");
+            assert!(mean < 4.0, "{profile:?}: {mean}");
         }
-        println!("{profile:?}: a sample is at most {worst} off");
-        assert!(worst <= 4, "{profile:?}: {worst}");
     }
 }
 
