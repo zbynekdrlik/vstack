@@ -11,6 +11,11 @@
 //! since 158.0.8127.0 (its commit 3cd7aa2606). CEF 156 can hand over an unfinished one on an NVIDIA
 //! card, and older ones ask for a linear buffer that Chromium cannot draw into there (CEF's issue
 //! 4237). So: CEF 158 or later.
+//!
+//! **How Chromium gives them on NVIDIA** (vswitcher on an RTX 5050, driver 595.99.02, X11, CEF 158,
+//! 22.12.2026): with the switches `use-angle=vulkan`,
+//! `enable-features=VulkanFromANGLE,DefaultANGLEVulkan` and `disable-features=Vulkan`. With the feature
+//! `Vulkan` on every picture is empty; with ANGLE over GL none comes.
 
 use std::ffi::CStr;
 use std::os::fd::{AsRawFd, BorrowedFd};

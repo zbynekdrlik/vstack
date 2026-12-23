@@ -248,6 +248,11 @@ type NDIlib_send_send_video_v2_fn =
 #[allow(non_camel_case_types)]
 type NDIlib_send_send_video_async_v2_fn =
     unsafe extern "C" fn(*mut c_void, *const NDIlib_video_frame_v2_t);
+#[allow(non_camel_case_types)]
+type NDIlib_send_send_audio_v3_fn =
+    unsafe extern "C" fn(*mut c_void, *const NDIlib_audio_frame_v3_t);
+#[allow(non_camel_case_types)]
+type NDIlib_send_get_no_connections_fn = unsafe extern "C" fn(*mut c_void, u32) -> c_int;
 
 // Receiver function types
 #[allow(non_camel_case_types)]
@@ -314,6 +319,8 @@ struct NdiLib {
     send_send_video_v2: NDIlib_send_send_video_v2_fn,
     #[allow(dead_code)] // Keep for potential future async mode
     send_send_video_async_v2: NDIlib_send_send_video_async_v2_fn,
+    send_send_audio_v3: NDIlib_send_send_audio_v3_fn,
+    send_get_no_connections: NDIlib_send_get_no_connections_fn,
     // Receiver functions
     find_create_v2: NDIlib_find_create_v2_fn,
     find_destroy: NDIlib_find_destroy_fn,
@@ -409,6 +416,12 @@ impl NdiLib {
             let send_send_video_async_v2: NDIlib_send_send_video_async_v2_fn = *library
                 .get::<NDIlib_send_send_video_async_v2_fn>(b"NDIlib_send_send_video_async_v2")
                 .context("NDIlib_send_send_video_async_v2 not found")?;
+            let send_send_audio_v3: NDIlib_send_send_audio_v3_fn = *library
+                .get::<NDIlib_send_send_audio_v3_fn>(b"NDIlib_send_send_audio_v3")
+                .context("NDIlib_send_send_audio_v3 not found")?;
+            let send_get_no_connections: NDIlib_send_get_no_connections_fn = *library
+                .get::<NDIlib_send_get_no_connections_fn>(b"NDIlib_send_get_no_connections")
+                .context("NDIlib_send_get_no_connections not found")?;
 
             // Receiver functions
             let find_create_v2: NDIlib_find_create_v2_fn = *library
@@ -459,6 +472,8 @@ impl NdiLib {
                 send_destroy,
                 send_send_video_v2,
                 send_send_video_async_v2,
+                send_send_audio_v3,
+                send_get_no_connections,
                 find_create_v2,
                 find_destroy,
                 find_wait_for_sources,
@@ -644,9 +659,14 @@ fn uyvy_stride(width: u32) -> u32 {
     width * 2
 }
 
+#[path = "ndi_send_handle.rs"]
+mod send_handle;
+use send_handle::SendInstance;
+pub use send_handle::{NdiSendHandle, SentSound};
+
 pub struct NdiSender {
-    lib: NdiLib,
-    sender: *mut c_void,
+    // The library and the SDK's handle, shared with every `NdiSendHandle` (vstack#139).
+    instance: Arc<SendInstance>,
     ndi_name: CString, // Keep CString alive while sender exists; reused on re-announce (#297)
     frame_rate: FrameRate,
     frame_count: u64,
@@ -666,9 +686,6 @@ pub struct NdiSender {
     // back-pressure the faster capture loop and pile up V4L2 buffers.
     external_pacing: bool,
 }
-
-// SAFETY: NdiSender uses thread-safe NDI operations
-unsafe impl Send for NdiSender {}
 
 impl NdiSender {
     /// Create a new NDI sender with the specified source name and frame rate
@@ -703,8 +720,7 @@ impl NdiSender {
         );
 
         Ok(Self {
-            lib,
-            sender,
+            instance: SendInstance::new(lib, sender),
             ndi_name,
             frame_rate,
             frame_count: 0,
@@ -719,6 +735,12 @@ impl NdiSender {
             has_avx2,
             external_pacing: false,
         })
+    }
+
+    /// A handle for the sound and the number of receivers, usable from any thread next to the
+    /// pictures (vstack#139). It ends with the sender: one that outlives it sends nothing.
+    pub fn handle(&self) -> NdiSendHandle {
+        NdiSendHandle::new(Arc::clone(&self.instance))
     }
 
     /// Genlock #11: enable external pacing — the caller decimates the capture to
@@ -810,11 +832,11 @@ impl NdiSender {
         };
         // #297/#317 — destroy-FIRST then same-name create, via the test-seam dance so the
         // load-bearing ordering + null-handle safety are locked by unit tests (no real NDI). On
-        // success the dance has already swapped `self.sender` to the new handle and advanced the
-        // trigger; on failure it left `self.sender` NULL and the trigger unchanged (retry next).
+        // success the dance has already swapped the sender to the new handle and advanced the
+        // trigger; on failure it left the sender NULL and the trigger unchanged (retry next).
         let created_ok = reannounce_dance(
-            &self.lib,
-            &mut self.sender,
+            &self.instance.lib,
+            &mut self.instance.exclusive(),
             &create_settings,
             &mut self.reannounce,
             current,
@@ -1106,7 +1128,7 @@ impl NdiSender {
         // on the next poll (≤ REANNOUNCE_POLL_INTERVAL). Calling NDIlib_send_send_video_v2 with a
         // null handle is UB — drop this frame instead. Bounded, self-healing, and only reachable
         // after a genuine network change plus a create failure, so no per-frame log spam.
-        if self.sender.is_null() {
+        if self.instance.shared().is_null() {
             return Ok(());
         }
         let fourcc_str = fourcc.str()?;
@@ -1166,9 +1188,7 @@ impl NdiSender {
         // send fps); this pinpoints, per-call, whether the SDK's own blocking send is where the
         // time actually goes (network/receiver backpressure) — see `rig_core::send_stall`.
         let send_started = std::time::Instant::now();
-        unsafe {
-            (self.lib.send_send_video_v2)(self.sender, &video_frame);
-        }
+        self.instance.send_video(&video_frame);
         let send_duration_ms = send_started.elapsed().as_secs_f64() * 1000.0;
         let configured_fps =
             fps_from_frame_rate(self.frame_rate.numerator, self.frame_rate.denominator) as f64;
@@ -1239,11 +1259,7 @@ impl NdiSender {
 
 impl Drop for NdiSender {
     fn drop(&mut self) {
-        if !self.sender.is_null() {
-            unsafe {
-                (self.lib.send_destroy)(self.sender);
-            }
-        }
+        self.instance.close();
     }
 }
 

@@ -34,6 +34,22 @@ struct Sent {
     data: Vec<u8>,
 }
 
+/// One frame as `NDIlib_send_send_audio_v3` received it, with `channel_stride x no_channels` bytes
+/// copied out of `p_data`.
+#[derive(Debug, Clone, PartialEq)]
+struct SentAudio {
+    sender: usize,
+    sample_rate: c_int,
+    channels: c_int,
+    samples: c_int,
+    timecode: i64,
+    fourcc: u32,
+    stride: c_int,
+    metadata_null: bool,
+    timestamp: i64,
+    data: Vec<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Call {
     LibDestroy,
@@ -45,6 +61,11 @@ enum Call {
     },
     SendDestroy(usize),
     SendVideo(Sent),
+    SendAudio(SentAudio),
+    SendConnections {
+        sender: usize,
+        timeout_ms: u32,
+    },
     FindCreate {
         show_local: bool,
         groups_null: bool,
@@ -125,6 +146,8 @@ struct Fake {
     create_result: usize,
     /// How long `send_send_video_v2` blocks.
     send_block: Duration,
+    /// How many receivers `send_get_no_connections` reports.
+    connections: c_int,
     /// The handle `find_create_v2` returns (0 = null).
     find_result: usize,
     /// The finder's sources: name and url, `None` = null pointer.
@@ -220,6 +243,31 @@ unsafe extern "C" fn fake_send_video(sender: *mut c_void, frame: *const NDIlib_v
     if !block.is_zero() {
         std::thread::sleep(block);
     }
+}
+
+unsafe extern "C" fn fake_send_audio(sender: *mut c_void, frame: *const NDIlib_audio_frame_v3_t) {
+    let f = unsafe { &*frame };
+    let len = (f.channel_stride_in_bytes.max(0) * f.no_channels.max(0)) as usize;
+    record(Call::SendAudio(SentAudio {
+        sender: sender as usize,
+        sample_rate: f.sample_rate,
+        channels: f.no_channels,
+        samples: f.no_samples,
+        timecode: f.timecode,
+        fourcc: f.fourcc,
+        stride: f.channel_stride_in_bytes,
+        metadata_null: f.p_metadata.is_null(),
+        timestamp: f.timestamp,
+        data: unsafe { std::slice::from_raw_parts(f.p_data, len) }.to_vec(),
+    }));
+}
+
+unsafe extern "C" fn fake_send_connections(sender: *mut c_void, timeout_ms: u32) -> c_int {
+    record(Call::SendConnections {
+        sender: sender as usize,
+        timeout_ms,
+    });
+    with_fake(|fake| fake.connections)
 }
 
 unsafe extern "C" fn fake_find_create(settings: *const NDIlib_find_create_t) -> *mut c_void {
@@ -403,6 +451,8 @@ fn fake_lib() -> NdiLib {
         send_destroy: fake_send_destroy,
         send_send_video_v2: fake_send_video,
         send_send_video_async_v2: fake_send_video,
+        send_send_audio_v3: fake_send_audio,
+        send_get_no_connections: fake_send_connections,
         find_create_v2: fake_find_create,
         find_destroy: fake_find_destroy,
         find_wait_for_sources: fake_find_wait,
@@ -428,8 +478,7 @@ fn sig(addrs: &[&str]) -> crate::reannounce::NetworkSignature {
 
 fn fake_sender(numerator: u32, denominator: u32, has_avx2: bool) -> NdiSender {
     NdiSender {
-        lib: fake_lib(),
-        sender: SENDER as *mut c_void,
+        instance: SendInstance::new(fake_lib(), SENDER as *mut c_void),
         ndi_name: CString::new("CAM-T (usb)").unwrap(),
         frame_rate: FrameRate {
             numerator,
@@ -974,7 +1023,7 @@ fn an_unsupported_format_or_a_null_sender_sends_nothing() {
             .starts_with("Unsupported video format: GREY"),
         "{err}"
     );
-    s.sender = ptr::null_mut();
+    *s.instance.exclusive() = ptr::null_mut();
     s.send_frame_data_with_timecode(&[0; 8], 2, 1, fourcc(b"UYVY"), 4, 1)
         .unwrap();
     assert_eq!(take_calls(), []);
@@ -1107,8 +1156,8 @@ fn dropping_a_sender_destroys_its_handle_then_the_library() {
     drop(s);
     assert_eq!(take_calls(), [Call::SendDestroy(SENDER), Call::LibDestroy]);
 
-    let mut s = fake_sender(30, 1, false);
-    s.sender = ptr::null_mut();
+    let s = fake_sender(30, 1, false);
+    *s.instance.exclusive() = ptr::null_mut();
     drop(s);
     assert_eq!(
         take_calls(),
@@ -1137,7 +1186,7 @@ fn reannounce_now_destroys_then_creates_the_same_name_sender() {
     let new_net = sig(&["10.77.9.70"]);
     assert!(s.reannounce_now(new_net.clone()).unwrap());
     assert_eq!(take_calls(), [Call::SendDestroy(SENDER), create_call()]);
-    assert_eq!(s.sender as usize, NEW_SENDER);
+    assert_eq!(*s.instance.shared() as usize, NEW_SENDER);
     assert_eq!(s.reannounce.announced(), &new_net);
 }
 
@@ -1152,7 +1201,7 @@ fn reannounce_now_reports_a_null_create_and_leaves_the_sender_null() {
         "{err}"
     );
     assert_eq!(take_calls(), [Call::SendDestroy(SENDER), create_call()]);
-    assert!(s.sender.is_null());
+    assert!(s.instance.shared().is_null());
     assert_eq!(
         s.reannounce.announced(),
         &sig(&["10.77.9.62"]),
@@ -1197,7 +1246,7 @@ fn maybe_reannounce_does_nothing_on_an_unchanged_network() {
         s.last_reannounce_check.elapsed() < Duration::from_secs(1),
         "poll time restamped"
     );
-    assert_eq!(s.sender as usize, SENDER);
+    assert_eq!(*s.instance.shared() as usize, SENDER);
 }
 
 #[test]
@@ -2412,3 +2461,6 @@ fn capture_held_frees_an_unreadable_frame_at_once_and_passes_audio() {
     };
     assert_eq!(a.interleaved_f32, [0.0, 1.0]);
 }
+
+#[path = "ndi_send_tests.rs"]
+mod send_tests;
