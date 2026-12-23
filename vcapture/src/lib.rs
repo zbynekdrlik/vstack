@@ -347,6 +347,11 @@ pub mod switch_in_transient;
 // deliverable 4 wires the ±20ms bound on top of this).
 pub mod av_window;
 
+// vstack#145 — the A/V offset with the walking wait of cam2's free-running display taken out: the
+// picture's delay from its real flip (`--painter`) against the marker's delay from its emit stamp.
+// Reported beside today's value in `all_cambox_av_sync`, never judged.
+pub mod av_flip_time;
+
 // issue 1404 Task 5 part b — `recording-verdict --av-sync --av-run <run>`: the A/V of a SELF-MARKED
 // run (the camera-box measurement clip, 911016) paired through its OWN dual-QR tick and its own
 // marker in the same recording, instead of the cam2 painter's tick. The pure tick source (the

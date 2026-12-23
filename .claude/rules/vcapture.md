@@ -242,3 +242,11 @@ paths:
   - On and showing = `connected && drawing`. `drawing` means a framebuffer write succeeded
     within 2 s; it cannot see a screen another DRM master took over.
   - `connected` follows the render gate, so an unknown sysfs layout reads true.
+- **`all_cambox_av_sync.flip_corrected` (vstack#145, `av_flip_time`):** cam2's display is ~17 ppm fast and
+  drives every camera's HDMI, so each picture waits 0 to 16.7 ms for its slot of the 60 Hz grid and
+  today's A/V walks. `WRAP_PHASE_MS` (15.2) was read from ONE step (release test 2094533799); a camera
+  path of another length moves it: a corrected `mad_ms` of several ms instead of under 1 is the sign.
+  Two recordings can still differ by ~11 ms: most likely the file's own audio start (libobs rounds it to
+  one AAC packet when the recording joins the running stream encoder), which the tool cannot see.
+- **vcapture's memory after many off/on rounds is no leak (vstack#134):** `malloc_trim` leaves the free
+  end of each thread's malloc area, 300 MB and more; 1.1 MB of it was in use (cam3, 23.12.2026).
