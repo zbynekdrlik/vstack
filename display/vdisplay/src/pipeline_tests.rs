@@ -2469,6 +2469,7 @@ fn a_lost_source_comes_back_through_a_fade() {
             next_pixel(&canvas, &shared, &c, ms + 2_000)
         };
         assert_eq!(show(200, 0), Some(200));
+        assert!(!c.returning(Instant::now()), "it plays");
         arrivals.put(bgrx(0), t + Duration::from_millis(2_100), &c);
         until("it waits", || c.returning(Instant::now()));
         assert_eq!(
