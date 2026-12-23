@@ -157,8 +157,6 @@ fn run_emit(
     let markers: Vec<Vec<i16>> = (0..=255u8)
         .map(|i| to_stereo_i16(&marker_signal(i, params), params.amplitude))
         .collect();
-    // One period of silence keeps the ring fed between markers (continuous feed).
-    let silence = vec![0i16; SILENCE_FRAMES * 2];
 
     let mut last_fired: u64 = 0;
     let cadence = cadence_ticks.max(1);
@@ -204,7 +202,7 @@ fn run_emit(
             pilot.play(&card, &markers[index as usize])?;
         } else {
             // Keep the stream alive & self-paced (blocking write) — never let the ring drain.
-            pilot.play(&card, &silence)?;
+            pilot.play(&card, &SILENCE)?;
         }
     }
     pilot.finish(&card)
@@ -276,7 +274,7 @@ impl Pilot {
     fn finish(&mut self, card: &impl Output) -> Result<()> {
         if self.tones.sounding() {
             while self.tones.sounding() {
-                self.mix_and_write(card, &[0; SILENCE_FRAMES * 2], None)?;
+                self.mix_and_write(card, &SILENCE, None)?;
             }
             card.play_out();
         }
@@ -363,6 +361,8 @@ fn read_request(path: &Path) -> std::result::Result<Option<RequestFile>, String>
 /// Frames per silence write between markers — one period, so the loop wakes ~every period to check
 /// the refresh tick while keeping the ring fed.
 const SILENCE_FRAMES: usize = 1024;
+/// It keeps the ring fed between markers (continuous feed).
+static SILENCE: [i16; SILENCE_FRAMES * 2] = [0; SILENCE_FRAMES * 2];
 
 /// The sound card, as the emit loop needs it.
 trait Output {
@@ -418,11 +418,11 @@ fn between(from: libc::timespec, to: libc::timespec) -> Duration {
 /// transient hiccup never kills the stream. A write that an underrun cut goes on where it stopped.
 /// After an underrun: since when the card stood still.
 fn write_all(out: &impl Output, stereo: &[i16]) -> Result<Option<Instant>> {
-    let mut rest = stereo;
+    let mut rest = stereo.as_chunks::<2>().0;
     let mut still = None;
     while !rest.is_empty() {
-        match out.write(rest) {
-            Ok(frames) => rest = &rest[frames * 2..],
+        match out.write(rest.as_flattened()) {
+            Ok(frames) => rest = &rest[frames..],
             Err(e) if still.is_some() => return Err(e).context("ALSA writei after recover"),
             Err(e) => {
                 let stood = out.recover(e);

@@ -132,10 +132,6 @@ impl Rig {
     }
 }
 
-fn silence() -> Vec<i16> {
-    vec![0; SILENCE_FRAMES * 2]
-}
-
 fn wall_ns() -> i64 {
     crate::probe::clock_ns(Instant::now(), true)
 }
@@ -155,19 +151,19 @@ fn a_file_switches_the_tones_on_and_off() {
     let (mut rig, card) = (Rig::new(), Stand::default());
     rig.ask("60");
     let before = wall_ns();
-    rig.pilot.play(&card, &silence()).unwrap();
+    rig.pilot.play(&card, &SILENCE).unwrap();
     let after = wall_ns();
     for _ in 0..4 {
-        rig.pilot.play(&card, &silence()).unwrap();
+        rig.pilot.play(&card, &SILENCE).unwrap();
     }
     std::fs::remove_file(rig.dir.path().join("tones")).unwrap();
     for _ in 0..4 {
-        rig.pilot.play(&card, &silence()).unwrap();
+        rig.pilot.play(&card, &SILENCE).unwrap();
     }
     assert!(card.taken.borrow()[2 * 4096..2 * 5120]
         .iter()
         .any(|s| *s > 1500));
-    assert_eq!(card.taken.borrow()[2 * 8192..], silence());
+    assert_eq!(card.taken.borrow()[2 * 8192..], SILENCE);
     let events = rig.events();
     assert_eq!(rig.names(), ["start", "on", "off"]);
     assert_eq!(events[1].3, "17527+18428 Hz at -30 dBFS for 60 s");
@@ -184,7 +180,7 @@ fn a_wrong_request_is_told_once_and_nothing_sounds() {
     let (mut rig, card) = (Rig::new(), Stand::default());
     rig.ask("loud");
     for _ in 0..3 {
-        rig.pilot.play(&card, &silence()).unwrap();
+        rig.pilot.play(&card, &SILENCE).unwrap();
     }
     assert!(card.taken.borrow().iter().all(|s| *s == 0));
     assert_eq!(rig.names(), ["start", "refused"]);
@@ -195,17 +191,17 @@ fn a_wrong_request_is_told_once_and_nothing_sounds() {
 fn a_file_that_cannot_be_read_is_told_once_and_ends_the_tones() {
     let (mut rig, card) = (Rig::new(), Stand::default());
     rig.ask("60");
-    rig.pilot.play(&card, &silence()).unwrap();
+    rig.pilot.play(&card, &SILENCE).unwrap();
     let path = rig.dir.path().join("tones");
     std::fs::write(&path, [0xff, 0xfe]).unwrap();
     for _ in 0..5 {
-        rig.pilot.play(&card, &silence()).unwrap();
+        rig.pilot.play(&card, &SILENCE).unwrap();
     }
     assert_eq!(rig.names(), ["start", "on", "refused", "off"]);
     assert!(rig.events()[2].3.starts_with("cannot read "));
     // then words, but wrong ones
     rig.ask("loud");
-    rig.pilot.play(&card, &silence()).unwrap();
+    rig.pilot.play(&card, &SILENCE).unwrap();
     assert_eq!(rig.names().last().unwrap(), "refused");
     assert_eq!(rig.names().len(), 5);
 }
@@ -221,16 +217,16 @@ fn an_underrun_is_told_with_its_time_and_size() {
     for r in [&rig, &other] {
         r.ask("60");
     }
-    rig.pilot.play(&card, &silence()).unwrap();
-    rig.pilot.play(&card, &silence()).unwrap();
+    rig.pilot.play(&card, &SILENCE).unwrap();
+    rig.pilot.play(&card, &SILENCE).unwrap();
     card.starts_after.set(1);
     let before = wall_ns();
-    rig.pilot.play(&card, &silence()).unwrap();
+    rig.pilot.play(&card, &SILENCE).unwrap();
     assert_eq!(rig.names(), ["start", "on"], "it does not run yet");
     std::thread::sleep(Duration::from_millis(100));
-    rig.pilot.play(&card, &silence()).unwrap();
+    rig.pilot.play(&card, &SILENCE).unwrap();
     for _ in 0..4 {
-        other.pilot.play(&clean, &silence()).unwrap();
+        other.pilot.play(&clean, &SILENCE).unwrap();
     }
     assert_eq!(*card.taken.borrow(), *clean.taken.borrow());
 
@@ -243,8 +239,8 @@ fn an_underrun_is_told_with_its_time_and_size() {
     assert_eq!(detail, "number 1 since the start");
 
     card.answers.borrow_mut().push_back(Err(libc::EPIPE));
-    rig.pilot.play(&card, &silence()).unwrap();
-    rig.pilot.play(&card, &silence()).unwrap();
+    rig.pilot.play(&card, &SILENCE).unwrap();
+    rig.pilot.play(&card, &SILENCE).unwrap();
     assert_eq!(rig.names().len(), 4, "told once each");
     assert_eq!(rig.events()[3].3, "number 2 since the start");
 }
@@ -254,7 +250,7 @@ fn a_painter_that_stops_fades_the_tones_out() {
     let (mut rig, card) = (Rig::new(), Stand::default());
     rig.ask("60");
     for _ in 0..4 {
-        rig.pilot.play(&card, &silence()).unwrap();
+        rig.pilot.play(&card, &SILENCE).unwrap();
     }
     rig.pilot.finish(&card).unwrap();
     assert!(card.played_out.get());
