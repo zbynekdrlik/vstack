@@ -14,7 +14,7 @@ resolver = "2"
 exclude = ["display/vdisplay-ui", "vendor/pixelforge", ".claude"]
 
 [workspace.package]
-version = "1.9.33"
+version = "1.9.34"
 edition = "2021"
 license = "MIT"
 
