@@ -100,10 +100,58 @@ impl NdiLibraryChoice {
     }
 }
 
+/// The config's word for a library, for `av-ndi`.
+#[cfg(target_os = "linux")]
+impl From<SenderLibrary> for av_ndi::ndi::NdiLibrary {
+    fn from(library: SenderLibrary) -> Self {
+        match library {
+            SenderLibrary::Sdk => Self::Sdk,
+            SenderLibrary::Nstack => Self::Nstack,
+        }
+    }
+}
+
+/// Runs `change` as the camera's start would, while the caller waits: on the `cores` of the thread that
+/// made the first sender and without the realtime priority of the `ndi-send` thread. The threads that
+/// a library starts take both over, and loading it then holds up no JPEG XS thread.
+#[cfg(target_os = "linux")]
+pub fn as_at_the_start<T: Send>(cores: &[usize], change: impl FnOnce() -> T + Send) -> T {
+    let thread = std::thread::scope(|s| {
+        s.spawn(|| {
+            crate::affinity::pin_current_thread_to(cores);
+            change()
+        })
+        .join()
+    });
+    thread.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use SenderLibrary::{Nstack, Sdk};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_change_runs_on_the_cores_of_the_start() {
+        use crate::affinity::{current_thread_cores, pin_current_thread_to};
+        let start = current_thread_cores().unwrap();
+        let one = vec![start[0]];
+        assert!(pin_current_thread_to(&one));
+        let seen = as_at_the_start(&start, || {
+            (current_thread_cores(), std::thread::current().id())
+        });
+        assert_eq!(seen.0, Some(start));
+        assert_ne!(seen.1, std::thread::current().id());
+        assert_eq!(
+            current_thread_cores(),
+            Some(one),
+            "the caller stays where it is"
+        );
+        let library = |l: SenderLibrary| av_ndi::ndi::NdiLibrary::from(l);
+        assert_eq!(library(Sdk), av_ndi::ndi::NdiLibrary::Sdk);
+        assert_eq!(library(Nstack), av_ndi::ndi::NdiLibrary::Nstack);
+    }
 
     /// Opens or changes to a library that is on the box.
     fn there(library: SenderLibrary) -> Result<SenderLibrary, String> {
@@ -147,7 +195,13 @@ mod tests {
         assert_eq!(c.now(), (Some(Nstack), None));
         // without the SDK there is no NDI at all
         let c = NdiLibraryChoice::new(Sdk);
-        assert_eq!(c.open(|_| Err::<(), _>("no SDK")), Err("no SDK"));
+        let mut tried = Vec::new();
+        let no = |l| {
+            tried.push(l);
+            Err::<(), _>("no SDK")
+        };
+        assert_eq!(c.open(no), Err("no SDK"));
+        assert_eq!(tried, [Sdk], "once");
         assert_eq!(c.now(), (None, None));
     }
 
