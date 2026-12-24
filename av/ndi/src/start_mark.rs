@@ -306,7 +306,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mark = StartMark::new(End::Monitor, dir.path().join("missing/mark"));
         take_back();
-        assert_eq!(mark.put("ours").unwrap_err(), "vcapture ends");
+        assert_eq!(mark.put("ours").unwrap_err(), "the program ends");
     }
 
     #[test]
