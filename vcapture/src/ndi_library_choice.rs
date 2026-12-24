@@ -5,18 +5,13 @@
 //! A library that hangs or crashes at its start would take the capture and JPEG XS with it, at each
 //! start again, and nothing inside the process holds it: it may have a lock that the SDK needs too, or
 //! the loader's. So any library but the SDK starts under a mark on the disk, with a limit that ends the
-//! process, and a vcapture that finds the mark leaves that library alone.
+//! process ([`crate::start_mark`]), and a vcapture that finds the mark leaves that library alone.
 
 use crate::camera_config::SenderLibrary;
-use crate::ndi_send_thread::NDI_SEND_WEDGE_EXIT_CODE;
+use crate::start_mark::{StartMark, EXIT_CODE, START_LIMIT_S};
 use std::fmt::Display;
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
-
-/// How long a library may take to start; it takes about a second with the end of the one before it.
-const START_LIMIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Default)]
 struct State {
@@ -25,13 +20,14 @@ struct State {
     sends: Option<SenderLibrary>,
     /// Why `wanted` does not send although it was tried.
     refused: Option<String>,
+    /// A start under the mark runs: the mark is its own.
+    starting: bool,
 }
 
 #[derive(Debug)]
 pub struct NdiLibraryChoice {
     state: Mutex<State>,
-    /// The file that is there while a library starts, and names it.
-    mark: PathBuf,
+    mark: StartMark,
 }
 
 impl NdiLibraryChoice {
@@ -41,7 +37,7 @@ impl NdiLibraryChoice {
                 wanted,
                 ..State::default()
             }),
-            mark,
+            mark: StartMark::new(mark),
         };
         choice.stopped();
         choice
@@ -57,7 +53,9 @@ impl NdiLibraryChoice {
         let mut s = self.lock();
         s.wanted = library;
         s.refused = None;
-        self.unmark();
+        if !s.starting {
+            self.mark.clear();
+        }
     }
 
     /// The camera is off: nothing sends, and the next start tries what is wanted, but not a library
@@ -65,19 +63,10 @@ impl NdiLibraryChoice {
     pub fn stopped(&self) {
         let mut s = self.lock();
         s.sends = None;
-        let marked = std::fs::read_to_string(&self.mark).is_ok_and(|m| m == s.wanted.name());
-        s.refused = marked
-            .then(|| "vcapture ended while it started, choose it again to try it".to_string());
-    }
-
-    fn unmark(&self) {
-        let removed = std::fs::remove_file(&self.mark);
-        if self.mark.exists() {
-            tracing::warn!(
-                "NDI library: {} stays, the next start will not try the library: {removed:?}",
-                self.mark.display()
-            );
-        }
+        s.refused = self.mark.names(s.wanted.name()).then(|| {
+            "vcapture ended while it started; to try it again, set the library to sdk and back"
+                .to_string()
+        });
     }
 
     /// The camera starts: a sender of the wanted library, or of the NDI SDK when that cannot be used,
@@ -104,35 +93,21 @@ impl NdiLibraryChoice {
         Ok(sender)
     }
 
-    /// Runs `start` of `library` under the mark. One that takes longer than [`START_LIMIT`] ends the
-    /// process, and systemd starts it again. Without a mark there is no start.
+    /// Runs `start` of `library` under the mark.
     fn marked<S, E: Display>(
         &self,
         library: SenderLibrary,
         start: impl FnOnce() -> Result<S, E>,
     ) -> Result<S, String> {
         let name = library.name();
-        std::fs::write(&self.mark, name)
-            .map_err(|e| format!("{} not written: {e}", self.mark.display()))?;
-        let (started, wait) = channel::<()>();
-        let limit = move || {
-            if wait.recv_timeout(START_LIMIT) == Err(RecvTimeoutError::Timeout) {
-                tracing::error!(
-                    "NDI sender: {name} did not start within {} s, vcapture ends (exit {NDI_SEND_WEDGE_EXIT_CODE}) and goes on with the NDI SDK (vstack#154)",
-                    START_LIMIT.as_secs()
-                );
-                // SAFETY: ends the process. Not `exit`, which waits for the loader's lock.
-                unsafe { libc::_exit(NDI_SEND_WEDGE_EXIT_CODE) }
-            }
-        };
-        let thread = std::thread::Builder::new().name("ndi-start-limit".into());
-        let done = match thread.spawn(limit) {
-            Ok(_) => start().map_err(|e| format!("{e:#}")),
-            Err(e) => Err(format!("no thread for its limit: {e}")),
-        };
-        drop(started);
-        self.unmark();
-        done
+        // before the start: at the limit nothing can be written any more
+        tracing::info!(
+            "NDI sender: {name} starts; after {START_LIMIT_S} s without an end vcapture ends (exit {EXIT_CODE}) and comes back with the NDI SDK (vstack#154)"
+        );
+        self.lock().starting = true;
+        let done = self.mark.run(name, start);
+        self.lock().starting = false;
+        done?.map_err(|e| format!("{e:#}"))
     }
 
     /// Between two frames: when the config wants another library than the one that sends, `change`
