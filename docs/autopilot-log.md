@@ -28,3 +28,5 @@
 - vstack#154 (v1.9.45, still open): `ndi.monitor_library` chooses the library that receives the strih's picture for the operator's monitor. A start mark is taken back for good when vcapture ends for another reason (`start_mark::take_back`); a card that refused at once had left it in 391 of 400 starts. Tests: `ndi_display_library_tests.rs`, with stand-in libraries built by `cc`. nstack itself is a project of its own since 24.12.2026.
 - vstack#145 (v1.9.35, closed 24.12.2026): on camera-box's release test `flip_corrected` has a scatter of 0.8 ms instead of 5; what is left between recordings is libobs's start of the sound (obs#192).
 - vstack#119 (v1.9.21 to v1.9.39, closed 24.12.2026): layout 3 runs on cam5 with autofocus's faces, panels and the HFR button; seen by the owner on 22.12.
+- vstack#112 (v1.9.17, closed 24.12.2026): a stepped-down link that loses nothing reads `ok`, seen at real steps of cam2 and cam3 (7 bpp, receiver-late).
+- vstack#37 (v0.1.25, closed 24.12.2026): the burst shape answered and its diagnostics released; the loss cause in the receiver's report is dropped, because r8152 never fills the counter it was to read.
