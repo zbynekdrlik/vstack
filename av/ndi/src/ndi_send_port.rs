@@ -42,8 +42,24 @@ pub(super) fn created<T>(create: impl FnOnce() -> T) -> (T, Option<u16>) {
         return (made, None);
     };
     let mut new = after.difference(&before);
-    let port = new.next().filter(|_| new.next().is_none());
-    (made, port.copied())
+    let port = new.next().filter(|_| new.next().is_none()).copied();
+    if let Some(port) = port {
+        reset_at_close(port);
+    }
+    (made, port)
+}
+
+/// Whoever closes a connection of this port resets it. When the program is killed that is the kernel
+/// (vstack#157). A connection takes this over from the listener that accepts it.
+fn reset_at_close(port: u16) {
+    let done = each_socket(|fd| {
+        if own_port(fd) == Some(port) {
+            let _ = sockopt::set_socket_linger(fd, Some(Duration::ZERO));
+        }
+    });
+    if let Err(e) = done {
+        tracing::warn!("the sender's port {port} would stay taken if this program is killed: {e}");
+    }
 }
 
 /// Lets nobody in on this port any more and ends all connections that were accepted on it, so that
