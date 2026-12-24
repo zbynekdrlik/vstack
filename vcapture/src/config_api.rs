@@ -10,6 +10,7 @@ use crate::camera_config::JxsTarget;
 use crate::camera_config::{schema, CameraConfig};
 use crate::jxs_switch::{JxsFeed, JxsSwitch};
 use crate::ndi_library_choice::NdiLibraryChoice;
+use crate::start_mark::End;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -138,12 +139,12 @@ impl ConfigApi {
     ) -> Self {
         Self {
             ndi_library: NdiLibraryChoice::new(
-                "NDI sender",
+                End::Sender,
                 running.config.ndi.library,
                 file.with_file_name("ndi-library-starts"),
             ),
             monitor_library: Arc::new(NdiLibraryChoice::new(
-                "NDI display",
+                End::Monitor,
                 running.config.ndi.monitor_library,
                 file.with_file_name("ndi-monitor-library-starts"),
             )),

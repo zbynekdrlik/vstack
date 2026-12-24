@@ -2,6 +2,7 @@
 //! tiles, which needs no screen.
 
 use super::*;
+use crate::start_mark::End;
 use std::path::Path;
 
 /// A library in place of NDI's: one source, "TEST (monitor)", whose pictures are all `grey`. A file
@@ -116,7 +117,7 @@ impl Bench {
                     find_timeout_secs: 60,
                     ..NdiDisplayConfig::default()
                 },
-                library: Arc::new(NdiLibraryChoice::new("test", library, mark)),
+                library: Arc::new(NdiLibraryChoice::new(End::Monitor, library, mark)),
             },
             dir,
             running: AtomicBool::new(true),

@@ -426,7 +426,7 @@ fn a_put_changes_the_monitors_library_and_leaves_the_camera_s() {
     };
     put(Library::Sdk, Library::Nstack);
     assert_eq!(sender.follow(there), None);
-    assert!(monitor.moves_on());
+    assert!(monitor.changes());
     let mark = dir.path().join("ndi-monitor-library-starts");
     let marked = |_| {
         assert_eq!(std::fs::read_to_string(&mark).unwrap(), "nstack");

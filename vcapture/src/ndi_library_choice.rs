@@ -8,7 +8,7 @@
 //! process ([`crate::start_mark`]), and a vcapture that finds the mark leaves that library alone.
 
 use crate::camera_config::Library;
-use crate::start_mark::{StartMark, EXIT_CODE, START_LIMIT_S};
+use crate::start_mark::{End, Standing, StartMark, EXIT_CODE, START_LIMIT_S};
 use std::fmt::Display;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
@@ -20,8 +20,8 @@ struct State {
     used: Option<Library>,
     /// Why `wanted` is not used although it was tried.
     refused: Option<String>,
-    /// So many starts run or wait for the mark: it is theirs.
-    starting: u32,
+    /// A receiver got a picture with what is used.
+    proven: bool,
 }
 
 impl State {
@@ -30,25 +30,30 @@ impl State {
         let used = self.used.filter(|used| *used != self.wanted)?;
         self.refused.is_none().then_some((self.wanted, used))
     }
+
+    /// What a receiver that begins now uses.
+    fn for_receivers(&self) -> Library {
+        match self.refused {
+            Some(_) => Library::Sdk,
+            None => self.wanted,
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct NdiLibraryChoice {
-    /// Which end of NDI it is, for the log.
-    whose: &'static str,
     state: Mutex<State>,
     mark: StartMark,
 }
 
 impl NdiLibraryChoice {
-    pub fn new(whose: &'static str, wanted: Library, mark: PathBuf) -> Self {
+    pub fn new(end: End, wanted: Library, mark: PathBuf) -> Self {
         let choice = Self {
-            whose,
             state: Mutex::new(State {
                 wanted,
                 ..State::default()
             }),
-            mark: StartMark::new(mark),
+            mark: StartMark::new(end, mark),
         };
         choice.stopped();
         choice
@@ -64,9 +69,7 @@ impl NdiLibraryChoice {
         let mut s = self.lock();
         s.wanted = library;
         s.refused = None;
-        if s.starting == 0 {
-            self.mark.clear();
-        }
+        self.mark.clear();
     }
 
     /// The camera is off: nothing is used, and the next start tries what is wanted, but not a library
@@ -114,12 +117,9 @@ impl NdiLibraryChoice {
         // before the start: at the limit nothing can be written any more
         tracing::info!(
             "{}: {name} starts; after {START_LIMIT_S} s without an end vcapture ends (exit {EXIT_CODE}) and comes back with the NDI SDK (vstack#154)",
-            self.whose
+            self.mark.end().name()
         );
-        self.lock().starting += 1;
-        let done = self.mark.run(name, start);
-        self.lock().starting -= 1;
-        done?.map_err(|e| format!("{e:#}"))
+        self.mark.run(name, start)?.map_err(|e| format!("{e:#}"))
     }
 
     /// Between two frames: when the config wants another library than the one that sends, `change`
@@ -142,13 +142,13 @@ impl NdiLibraryChoice {
         Some((wanted, done))
     }
 
-    /// Before each search of a receiver: the library to search with. One that was not used since the
-    /// camera's start is loaded first, by `load`; one that cannot be used leaves the NDI SDK.
+    /// Before each search of a receiver: the library to search with. One that is not the one in use is
+    /// loaded first, by `load`; one that cannot be used leaves the NDI SDK.
     pub fn for_search<E: Display>(&self, load: impl FnOnce(Library) -> Result<(), E>) -> Library {
         {
             let s = self.lock();
-            if s.used == Some(s.wanted) {
-                return s.wanted;
+            if s.used == Some(s.for_receivers()) {
+                return s.for_receivers();
             }
         }
         let mut load = Some(load);
@@ -156,18 +156,70 @@ impl NdiLibraryChoice {
             Some(load) if library != Library::Sdk => load(library).map(|()| library),
             _ => Ok(library),
         });
-        ready.unwrap_or(Library::Sdk)
+        let used = ready.unwrap_or(Library::Sdk);
+        let whose = self.mark.end().name();
+        tracing::info!("{whose}: now with {} (vstack#154)", used.name());
+        if let (_, Some(why)) = self.now() {
+            tracing::warn!("{whose}: {why} (vstack#154)");
+        }
+        used
     }
 
-    /// Whether a receiver has to end, because the config wants another library than the one in use.
-    pub fn moves_on(&self) -> bool {
-        self.lock().next().is_some()
+    /// Whether a receiver or a search that uses `library` has to end, because the config wants another
+    /// one, or because it was refused.
+    pub fn moves_on(&self, library: Library) -> bool {
+        self.lock().for_receivers() != library
+    }
+
+    /// A receiver of `library` begins. Until the first one had a picture the mark stands, without a
+    /// limit: a hang ends no more than the receiver, but a crash ends vcapture.
+    pub fn first_receiver(&self, library: Library) -> Option<Standing<'_>> {
+        let s = self.lock();
+        if library == Library::Sdk || (s.proven && s.used == Some(library)) {
+            return None;
+        }
+        drop(s);
+        let mark = self.mark.put(library.name());
+        mark.map_err(|e| tracing::warn!("{}: {e}", self.mark.end().name()))
+            .ok()
+    }
+
+    /// A receiver of `library` had a picture.
+    pub fn received(&self, library: Library) {
+        let mut s = self.lock();
+        s.proven = s.used == Some(library);
+    }
+
+    /// `library` opens no longer, or gives no finder or no receiver: the SDK takes its place until it
+    /// is chosen anew.
+    pub fn failed(&self, library: Library, why: impl Display) {
+        if library != Library::Sdk {
+            tracing::warn!(
+                "{}: {} failed: {why:#}",
+                self.mark.end().name(),
+                library.name()
+            );
+            self.note(library, Library::Sdk, Some(format!("{why:#}")));
+        }
+    }
+
+    /// Whether a change waits for the next search.
+    pub fn changes(&self) -> bool {
+        let s = self.lock();
+        s.used.is_some_and(|used| used != s.for_receivers())
+    }
+
+    /// What receives, and why it is not what the config wants. Nothing does while a change waits.
+    pub fn receives(&self) -> (Option<Library>, Option<String>) {
+        let (used, why) = self.now();
+        (used.filter(|_| !self.changes()), why)
     }
 
     /// `tried` ended with `used`. The refusal counts only while the config still wants what was tried.
     fn note(&self, tried: Library, used: Library, refused: Option<String>) {
         let mut s = self.lock();
         s.used = Some(used);
+        s.proven = false;
         if s.wanted == tried {
             s.refused = refused;
         }
@@ -266,7 +318,7 @@ mod tests {
     fn choice(library: Library) -> (NdiLibraryChoice, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let mark = dir.path().join("mark");
-        (NdiLibraryChoice::new("test", library, mark), dir)
+        (NdiLibraryChoice::new(End::Monitor, library, mark), dir)
     }
 
     /// Opens or changes to a library that is on the box.
@@ -353,7 +405,7 @@ mod tests {
         c.stopped();
         assert_eq!(c.open(there), Ok(Nstack));
         // no mark, no start: the camera could not get out of one that hangs
-        let c = NdiLibraryChoice::new("test", Nstack, dir.path().join("no/folder"));
+        let c = NdiLibraryChoice::new(End::Monitor, Nstack, dir.path().join("no/folder"));
         assert_eq!(c.open(there), Ok(Sdk));
         let why = c.now().1.unwrap();
         assert!(why.contains("no/folder not written: "), "{why}");
@@ -384,16 +436,16 @@ mod tests {
             loaded.set(loaded.get() + 1);
             Ok::<_, String>(())
         };
-        assert!(!c.moves_on(), "nothing is used yet");
+        assert_eq!(c.receives(), (None, None));
         assert_eq!([c.for_search(load), c.for_search(load)], [Nstack; 2]);
-        assert_eq!((loaded.get(), c.now()), (1, (Some(Nstack), None)));
-        assert!(!c.moves_on());
+        assert_eq!((loaded.get(), c.receives()), (1, (Some(Nstack), None)));
+        assert_eq!([Nstack, Sdk].map(|l| c.moves_on(l)), [false, true]);
         c.want(Sdk);
-        assert!(c.moves_on());
+        assert_eq!([Nstack, Sdk].map(|l| c.moves_on(l)), [true, false]);
+        assert_eq!(c.receives(), (None, None), "not before the next search");
         assert_eq!(c.for_search(load), Sdk);
-        assert!(!c.moves_on());
+        assert_eq!(c.receives(), (Some(Sdk), None));
         c.want(Nstack);
-        assert!(c.moves_on());
         assert_eq!(c.for_search(load), Nstack);
         assert_eq!(loaded.get(), 2);
     }
@@ -408,45 +460,47 @@ mod tests {
         };
         assert_eq!([c.for_search(refuse), c.for_search(refuse)], [Sdk; 2]);
         assert_eq!(tried.get(), 1, "once for each choice");
-        let why = "nstack cannot be used: no file".to_string();
-        assert_eq!(c.now(), (Some(Sdk), Some(why)));
-        assert!(!c.moves_on(), "it would only end what works");
+        let refused = |why: &str| (Some(Sdk), Some(format!("nstack cannot be used: {why}")));
+        assert_eq!(c.receives(), refused("no file"));
+        assert!(!c.moves_on(Sdk), "it would only end what works");
         c.want(Nstack);
-        assert!(c.moves_on(), "chosen anew");
+        assert!(c.moves_on(Sdk), "chosen anew");
+        // it opened, and fails later
+        assert_eq!(c.for_search(|_| there(Nstack).map(drop)), Nstack);
+        c.failed(Nstack, "no receiver");
+        assert_eq!(c.receives(), refused("no receiver"));
+        assert!(c.moves_on(Nstack), "also for a second receiver");
+        assert_eq!(c.for_search(refuse), Sdk);
+        assert_eq!(tried.get(), 1);
+        // the SDK has nothing to go back to
+        c.want(Sdk);
+        c.failed(Sdk, "no receiver");
+        assert_eq!(c.receives(), (Some(Sdk), None));
     }
 
-    /// Two threads receive, and one of them may still load the library when the other has it.
     #[test]
-    fn a_mark_stays_until_the_last_of_two_starts_ends() {
-        use std::sync::mpsc::channel;
+    fn the_first_receiver_of_a_library_is_marked() {
         let (c, dir) = choice(Nstack);
-        let mark = dir.path().join("mark");
-        let (begun, wait_begun) = channel();
-        let (go, wait_go) = channel::<()>();
-        std::thread::scope(|s| {
-            let (c, begun) = (&c, &begun);
-            let first = s.spawn(move || {
-                c.for_search(|_| {
-                    begun.send(()).unwrap();
-                    wait_go.recv().map_err(|e| e.to_string())
-                })
-            });
-            wait_begun.recv().unwrap();
-            let marked = &mark;
-            let second = s.spawn(move || {
-                c.for_search(|_| {
-                    c.want(Nstack);
-                    let there = marked.exists();
-                    there.then_some(()).ok_or("the mark is gone")
-                })
-            });
-            // the second one waits for the first
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            go.send(()).unwrap();
-            assert_eq!(first.join().unwrap(), Nstack);
-            assert_eq!(second.join().unwrap(), Nstack);
-        });
-        assert!(!mark.exists());
+        let marked = || dir.path().join("mark").exists();
+        let load = |_| Ok::<_, String>(());
+        c.for_search(load);
+        assert!(!marked());
+        let receiver = c.first_receiver(Nstack);
+        assert!(receiver.is_some() && marked());
+        drop(receiver);
+        assert!(!marked());
+        assert!(c.first_receiver(Nstack).is_some(), "it had no picture");
+        c.received(Nstack);
+        assert!(c.first_receiver(Nstack).is_none());
+        assert!(c.first_receiver(Sdk).is_none());
+        // another one, then this one again: it may be another file by now
+        c.want(Sdk);
+        c.for_search(load);
+        c.received(Nstack); // the old receiver's last
+        c.want(Nstack);
+        c.for_search(load);
+        assert!(c.first_receiver(Nstack).is_some());
+        assert!(!marked());
     }
 
     /// The config changes while the sender does: what was tried says nothing about the new choice.

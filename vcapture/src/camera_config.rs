@@ -163,10 +163,15 @@ impl CameraConfig {
         s
     }
 
-    /// The JSON the file holds: without `ndi` while it says nothing but the default. A version before
-    /// 1.9.43 refuses a file with that key, and the camera would lose its JPEG XS target on a step back.
+    /// The JSON the file holds: without `ndi`, or one of its settings, while it says nothing but the
+    /// default. A version before 1.9.43 refuses a file with that key, and the camera would lose its JPEG
+    /// XS target on a step back; one before 1.9.45 would warn about the monitor's library.
     pub fn to_file(&self) -> String {
         let mut v = serde_json::to_value(self).expect("a config always serializes");
+        let default = json!(Library::default());
+        if let Some(ndi) = v["ndi"].as_object_mut() {
+            ndi.retain(|_, library| *library != default);
+        }
         if self.ndi == NdiSettings::default() {
             v.as_object_mut().map(|c| c.remove("ndi"));
         }
@@ -287,14 +292,14 @@ pub fn schema() -> Value {
                 "properties": {
                     "library": {
                         "title": "NDI library",
-                        "description": "sdk = NDI's own library; nstack = ours, which writes every receiver that comes, goes or falls behind into the log. The box needs its file: without it the camera sends with NDI's own, and the status says so. A change breaks the NDI picture for about a second, never JPEG XS. Set sdk before a step back to a version older than 1.9.43: it cannot read the settings otherwise.",
+                        "description": "sdk = NDI's own library; nstack = ours, which writes every receiver that comes, goes or falls behind into the log. The box needs its file: without it the camera sends with NDI's own, and the status says so. A change breaks the NDI picture for about a second, not JPEG XS. A library that hangs or crashes when it starts ends the capture program once, which comes back with NDI's own. Set both libraries to sdk before a step back to a version older than 1.9.43: it cannot read the settings otherwise.",
                         "type": "string",
                         "enum": ["sdk", "nstack"],
                         "default": Library::default()
                     },
                     "monitor_library": {
                         "title": "NDI library of the monitor",
-                        "description": "Which library receives the strih's picture for the operator's monitor: sdk = NDI's own; nstack = ours, which writes every loss, pause and reconnect into the log. The box needs its file: without it NDI's own goes on, and the status says so. A change only breaks the picture on the monitor, for a few seconds.",
+                        "description": "Which library receives the strih's picture for the operator's monitor: sdk = NDI's own; nstack = ours, which writes every loss, pause and reconnect into the log. The box needs its file: without it NDI's own goes on, and the status says so. A change only breaks the picture on the monitor, for a few seconds. A library that hangs or crashes when it starts ends the capture program once, which comes back with NDI's own. Set both libraries to sdk before a step back to a version older than 1.9.43: it cannot read the settings otherwise.",
                         "type": "string",
                         "enum": ["sdk", "nstack"],
                         "default": Library::default()

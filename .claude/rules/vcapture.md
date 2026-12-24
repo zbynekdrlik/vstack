@@ -102,9 +102,13 @@ paths:
   (`rig_service::take_unknown`), a PUT stays strict.
 - **`ndi.monitor_library`** (v1.9.45): the same choice for the receivers behind the operator's monitor
   (the strih's picture, layout 3's tiles), a second `NdiLibraryChoice` with its own mark file, so a trial
-  of one end says nothing about the other. The display thread asks before each search (`for_search`) and
-  ends a receiver or a search when the setting changes (`moves_on`). Both ends start a library under one
-  alarm of the process, so the starts wait for each other. The probe tools still use the SDK.
+  of one end says nothing about the other. The display thread asks before each search (`for_search`);
+  a receiver and a search end when their library is not the one to use any more (`moves_on`). A library
+  that opens no longer or gives no finder or receiver leaves the SDK until it is chosen anew; a source
+  that is not found says nothing about it. The mark stands once more from the first receiver's start to
+  its first picture, without the limit. What ends the process for another reason while the monitor's
+  library starts takes its mark back (`start_mark::take_back`): a new exit in `main.rs` must do so too.
+  The probe tools still use the SDK.
 - **`capture_lost` is not a picture loss (vstack#93, camera-box#1387):** it is the emit grid's
   repeats (`sent - captured` per window), so a source whose clock is slower than the grid raises it
   evenly with nothing lost. cam7's 28 an hour were first read as such a clock (119 ppm slow); its

@@ -5,6 +5,7 @@
 //! camera capture/send pipeline.
 
 use anyhow::Result;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -12,7 +13,7 @@ use crate::camera_config::Library;
 use crate::capture_power::sleep_while;
 use crate::display::{connected_connectors, FramebufferDisplay};
 use crate::display_status::{DisplayPhase, DisplayStatus};
-use crate::ndi::{NdiFinder, NdiReceiver, RecvOptions};
+use crate::ndi::{HeldVideo, NdiFinder, NdiReceiver, ReceivedFrame, RecvOptions};
 use crate::ndi_library_choice::NdiLibraryChoice;
 use crate::preview_layout::{
     draw_faces, draw_panels, draw_scaled, draw_tiles, faces_log_line, feed_change, fetch_faces,
@@ -25,6 +26,7 @@ use crate::preview_source::{
     strih_lan_log_line, PreviewLogLevel, PreviewResolution, DEFAULT_PREVIEW_SOURCE, STRIH_DNS_NAME,
 };
 use crate::preview_tap::{PreviewSource, PreviewTap, TapFrame};
+use crate::start_mark::Standing;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -309,7 +311,7 @@ fn run_tile_feed(
         ) {
             Ok(r) => r,
             Err(_) if !running.load(Ordering::Relaxed) => break,
-            Err(_) if feed.library.moves_on() => continue,
+            Err(_) if feed.library.changes() => continue,
             Err(e) => {
                 tracing::warn!("preview: layout 3 tiles: {}, retrying in 5 s", e);
                 for _ in 0..50 {
@@ -323,11 +325,11 @@ fn run_tile_feed(
         };
         tracing::info!(
             "preview: layout 3 tiles from '{}' (vstack#119)",
-            receiver.source_name()
+            receiver.receiver.source_name()
         );
         let (mut last_frame, mut last_cut) = (Instant::now(), None);
-        while wanted() && !feed.library.moves_on() {
-            match receiver.capture_held_video(100) {
+        while wanted() && !receiver.moves_on() {
+            match receiver.held(100) {
                 Ok(Some(v)) => {
                     let now = Instant::now();
                     last_frame = now;
@@ -609,15 +611,18 @@ fn render_camera_info(
 /// connectors current through the find window. The `last_*` arguments are the decisions logged
 /// last, so each is logged once per change, never per retry. The search ends once `running` is
 /// cleared (vstack#134) or the config wants another library (vstack#154).
-fn connect_preview_receiver(
-    feed: &Feed,
+fn connect_preview_receiver<'a>(
+    feed: &'a Feed,
     running: &AtomicBool,
     status: Option<&DisplayStatus>,
     last_resolution: &mut Option<PreviewResolution>,
     last_strih_lan: &mut Option<Option<std::net::IpAddr>>,
-) -> Result<NdiReceiver> {
-    let library = library_to_receive(&feed.library);
-    let config = &feed.config;
+) -> Result<PreviewReceiver<'a>> {
+    let Feed {
+        config,
+        library: choice,
+    } = feed;
+    let library = choice.for_search(|l| NdiFinder::with_library(l.into()).map(drop));
     let preferred = config.source_name.as_str();
     // issue 1431: re-resolve strih.lan on EVERY connect, so a changed router record moves the
     // preview with the intercom, the shading and the clock at the next reconnect.
@@ -640,15 +645,22 @@ fn connect_preview_receiver(
         "the strih interkom output behind {STRIH_DNS_NAME}, {preferred} or the one \
          STRIH-<box> (interkom) output"
     );
-    NdiReceiver::connect_while(
+    let stopped = Cell::new(false);
+    let (mut searched, mut found, mut mark) = (false, false, None);
+    let connected = NdiReceiver::connect_while(
         config.find_timeout_secs,
         &search_label,
         RecvOptions {
             library: library.into(),
             ..RecvOptions::default()
         },
-        || running.load(Ordering::Relaxed) && !feed.library.moves_on(),
+        || {
+            let goes_on = running.load(Ordering::Relaxed) && !choice.moves_on(library);
+            stopped.set(!goes_on);
+            goes_on
+        },
         |sources, window_elapsed| {
+            searched = true;
             // vstack#106: video.json's connectors stay current through the find window (one
             // finder pass a second); the render gate is checked again once connected.
             if let Some(status) = status {
@@ -671,21 +683,61 @@ fn connect_preview_receiver(
                 }
                 *last_resolution = Some(resolution);
             }
+            if pick.is_some() {
+                found = true;
+                mark = choice.first_receiver(library);
+            }
             pick
         },
-    )
+    );
+    match connected {
+        Ok(receiver) => Ok(PreviewReceiver {
+            receiver,
+            mark,
+            library,
+            choice,
+        }),
+        Err(e) => {
+            // not for want of a source: the library gave no finder, or no receiver
+            if !stopped.get() && (found || !searched) {
+                choice.failed(library, &e);
+            }
+            Err(e)
+        }
+    }
 }
 
-/// The library for the next search, loaded if it is new: a finder of it is made and ended.
-fn library_to_receive(choice: &NdiLibraryChoice) -> Library {
-    let before = choice.now();
-    let library = choice.for_search(|l| NdiFinder::with_library(l.into()).map(drop));
-    match choice.now() {
-        now if now == before => {}
-        (_, Some(why)) => tracing::warn!("NDI display: {why} (vstack#154)"),
-        _ => tracing::info!("NDI display: now with {} (vstack#154)", library.name()),
+/// A receiver of the preview, with the library it uses.
+struct PreviewReceiver<'a> {
+    // dropped before the mark: its end is a part of what may crash
+    receiver: NdiReceiver,
+    mark: Option<Standing<'a>>,
+    library: Library,
+    choice: &'a NdiLibraryChoice,
+}
+
+impl PreviewReceiver<'_> {
+    /// Whether another library has to take its place.
+    fn moves_on(&self) -> bool {
+        self.choice.moves_on(self.library)
     }
-    library
+
+    fn frame(&mut self, timeout_ms: u32) -> Result<Option<ReceivedFrame>> {
+        let got = self.receiver.capture_frame(timeout_ms)?;
+        Ok(got.inspect(|_| self.had_a_picture()))
+    }
+
+    fn held(&mut self, timeout_ms: u32) -> Result<Option<HeldVideo>> {
+        let got = self.receiver.capture_held_video(timeout_ms)?;
+        Ok(got.inspect(|_| self.had_a_picture()))
+    }
+
+    /// The first picture takes the mark down.
+    fn had_a_picture(&mut self) {
+        if self.mark.take().is_some() {
+            self.choice.received(self.library);
+        }
+    }
 }
 
 /// Run the NDI display loop with automatic reconnection
@@ -818,17 +870,17 @@ pub fn run_display_loop(
             &mut last_strih_lan,
         ) {
             Ok(r) => {
-                status.note_receiving(r.source_name());
+                status.note_receiving(r.receiver.source_name());
                 tracing::info!(
                     "NDI display: connected to '{}' -> framebuffer {}x{}",
-                    r.source_name(),
+                    r.receiver.source_name(),
                     fb_width,
                     fb_height
                 );
                 r
             }
             Err(_) if !running.load(Ordering::Relaxed) => break,
-            Err(_) if feed.library.moves_on() => continue,
+            Err(_) if feed.library.changes() => continue,
             Err(e) => {
                 tracing::warn!("Failed to connect to NDI source: {}, retrying in 5s...", e);
                 sleep_while(&running, Duration::from_secs(5));
@@ -863,11 +915,11 @@ pub fn run_display_loop(
                 // the local camera or layout 3 and reconnects when the switch comes back.
                 break;
             }
-            if feed.library.moves_on() {
+            if receiver.moves_on() {
                 break;
             }
             // Capture frame with 100ms timeout
-            match receiver.capture_frame(100) {
+            match receiver.frame(100) {
                 Ok(Some(frame)) => {
                     no_frame_count = 0;
                     frames_this_connection += 1;
@@ -987,7 +1039,7 @@ pub fn run_display_loop(
         // vstack#106: nothing is received any more (stall, error, unplug or double press)
         status.note_phase(DisplayPhase::Searching);
         // vstack#119: a double press that left the interkom shows its picture at once
-        let stays = tap.switch().source() == PreviewSource::Strih && !feed.library.moves_on();
+        let stays = tap.switch().source() == PreviewSource::Strih && !receiver.moves_on();
         if running.load(Ordering::Relaxed) && stays {
             tracing::info!("NDI display: disconnected, will reconnect in 2s...");
             sleep_while(&running, Duration::from_secs(2));

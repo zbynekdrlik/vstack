@@ -12,6 +12,7 @@ use camera_box::ndi::NdiSender;
 use camera_box::ndi_display::{self, NdiDisplayConfig};
 #[cfg(feature = "probe")]
 use camera_box::probe::genlock::SubmitError;
+use camera_box::start_mark::{self, End};
 
 /// #275b — one emitted frame's async cam1-burn work, handed capture thread → burn thread over
 /// the bounded ring ([`camera_box::probe::genlock::BurnRing`]). `buf` is an OWNED copy of the
@@ -436,11 +437,14 @@ async fn main() -> Result<()> {
 
     tokio::select! {
         signal = signal::ctrl_c() => signal?,
-        result = &mut side_ended => return match result {
-            Ok(Err(e)) => Err(e),
-            Ok(Ok(ended)) => anyhow::bail!("the capture side ended ({ended:?})"),
-            Err(_) => anyhow::bail!("the capture side's thread panicked"),
-        },
+        result = &mut side_ended => {
+            start_mark::take_back(End::Monitor);
+            return match result {
+                Ok(Err(e)) => Err(e),
+                Ok(Ok(ended)) => anyhow::bail!("the capture side ended ({ended:?})"),
+                Err(_) => anyhow::bail!("the capture side's thread panicked"),
+            };
+        }
     }
     tracing::info!("Shutdown signal received");
     power.switch().close();
@@ -900,6 +904,7 @@ fn run_capture_loop(
                 // owned by the burn thread: no graceful teardown is reachable from here. systemd's
                 // Restart=always tears the sender down (source goes gone, not frozen) and brings
                 // the process back up against a fresh device open.
+                start_mark::take_back(End::Monitor);
                 std::process::exit(trip.exit_code());
             })?;
         started.threads.push(("capture-wedge-watchdog", watchdog));
@@ -2595,6 +2600,7 @@ fn run_capture_loop(
                 "#663 self-heal: shutdown cleanup complete — exiting now (code {})",
                 code
             );
+            start_mark::take_back(End::Monitor);
             std::process::exit(code);
         }
     })?;
