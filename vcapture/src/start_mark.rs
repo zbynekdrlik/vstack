@@ -194,6 +194,7 @@ impl StartMark {
     }
 }
 
+/// Each test needs a process of its own, as nextest gives it: `take_back` is for good.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,5 +289,26 @@ mod tests {
         });
         assert!(refused, "no start after the end");
         assert!(!mark.file.exists());
+    }
+
+    /// Review of v1.9.45: the process could end between the write and the look at whether it ends. A
+    /// file that cannot be written shows which came first.
+    #[test]
+    fn no_mark_is_written_once_the_process_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = StartMark::new(End::Monitor, dir.path().join("missing/mark"));
+        take_back();
+        assert_eq!(mark.put("ours").unwrap_err(), "vcapture ends");
+    }
+
+    #[test]
+    fn two_starts_at_once_have_no_mark_that_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = StartMark::new(End::Monitor, dir.path().join("missing/mark"));
+        let started = || (0..20_000).filter(|_| mark.put("ours").is_ok()).count();
+        std::thread::scope(|s| {
+            let both = [s.spawn(started), s.spawn(started)];
+            assert_eq!(both.map(|t| t.join().unwrap()), [0, 0]);
+        });
     }
 }
