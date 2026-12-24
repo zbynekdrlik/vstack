@@ -815,7 +815,10 @@ mod tests {
             connected: None,
             screens: vec!["DP-1".into(), "HDMI-A-1".into()],
         };
-        let both = [receiver(None), receiver(Some("nstack cannot be used: x"))];
+        let both = [
+            receiver(None),
+            receiver(Some("nstack cannot be used: x; the NDI SDK is used")),
+        ];
         let (h, p) = process(|s| s.receivers = both.to_vec());
         let why = "DP-1, HDMI-A-1: nstack cannot be used: x; the NDI SDK is used";
         assert_eq!((h, p), (Health::Warn, vec![why.to_string()]));
