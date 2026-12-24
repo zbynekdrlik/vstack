@@ -2599,6 +2599,8 @@ fn what_does_not_fit_in_the_librarys_own_form_is_given_back_and_named() {
         });
         assert!(r.capture_held_video(40).unwrap().is_some());
         assert_eq!(r.refused(), refused, "{what}");
+        drop(r);
+        take_calls();
     }
 }
 

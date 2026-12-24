@@ -1441,7 +1441,7 @@ fn a_screen_is_cleared_only_by_the_receiver_showing_it() {
     assert_eq!(s.counters.source().as_deref(), Some("STRIH-SNV (program)"));
     assert_eq!(
         s.counters.receive(),
-        Some(("UYVY_BGRA", VideoBandwidth::Preview))
+        Some(("UYVY_UYVA", VideoBandwidth::Preview))
     );
     assert_eq!((s.owner.assigned(), s.owner.shown()), (7, 7));
     s.counters.av_offset_us.store(-1500, Ordering::Relaxed);
