@@ -406,3 +406,28 @@ fn off_the_capture_core_ndi_send_takes_no_fifo() {
 fn on_a_preempt_rt_kernel_ndi_send_takes_no_fifo() {
     assert_eq!(ndi_send_fifo(true, true), None);
 }
+
+/// Review of v1.9.43: a change of the library or a re-announce that never returns left NDI dead.
+#[test]
+fn a_look_after_a_frame_that_never_returns_is_wedged_too() {
+    let (tx, rx) = channel::<()>();
+    let (looking, looks) = std::sync::mpsc::channel();
+    let (go_on, stuck) = std::sync::mpsc::channel::<()>();
+    let look = move |_: &mut ()| {
+        looking.send(()).unwrap();
+        let _ = stuck.recv();
+    };
+    let h = spawn(rx, || {}, (), |_, _, _, _| {}, look).unwrap();
+    looks.recv().unwrap();
+    let later = Instant::now() + NDI_SEND_WEDGE;
+    assert!(is_wedged(tx.busy_for(later)));
+    drop(go_on);
+    // the look ended: it waits for a frame, or looks again and ends at once
+    let end = Instant::now() + Duration::from_secs(5);
+    while tx.busy_for(Instant::now()).is_some() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(tx.busy_for(Instant::now()), None);
+    drop(tx);
+    let _ = h.join();
+}

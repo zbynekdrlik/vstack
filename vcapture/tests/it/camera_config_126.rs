@@ -210,6 +210,10 @@ fn a_file_from_a_newer_version_keeps_what_is_known() {
     // a PUT is refused as before
     let e = CameraConfig::from_json(&newer.to_string()).unwrap_err();
     assert!(e.contains("fec"), "{e}");
+    let text = config("a", 1).to_json();
+    let twice = text.replacen('{', r#"{"version": 1,"#, 1);
+    let e = CameraConfig::from_json(&twice).unwrap_err();
+    assert!(e.contains("duplicate field `version`"), "{e}");
 }
 
 #[test]
@@ -229,6 +233,22 @@ fn a_put_changes_the_library_and_leaves_the_link() {
     assert_eq!(r.starts.lock().unwrap().len(), 1, "JPEG XS runs on");
     let saved = Running::load(&file, (config("x", 1), None));
     assert_eq!(saved.config, c);
+    // a library that was refused is not tried again for a change of the link, which never costs NDI
+    r.api.ndi_library().want(SenderLibrary::Sdk);
+    assert_eq!(
+        r.api.ndi_library().follow(|l| sent(l).map(drop)).unwrap().1,
+        Ok(())
+    );
+    r.api.ndi_library().want(SenderLibrary::Nstack);
+    r.api.ndi_library().follow(|_| Err::<(), _>("no file"));
+    c.jxs.bpp_max = 6;
+    assert_eq!(r.ask("PUT", "/api/config", None, &c.to_json()).0, 200);
+    assert_eq!(r.api.ndi_library().follow(|l| sent(l).map(drop)), None);
+    assert!(r.api.ndi_library().now().1.is_some(), "still said");
+    // the camera goes off: nothing sends, and the next start tries what is set
+    r.api.detach();
+    assert_eq!(r.api.ndi_library().now(), (None, None));
+    assert_eq!(r.api.ndi_library().open(sent), Ok(SenderLibrary::Nstack));
     // a PUT from before the key: back to the SDK
     let (status, _) = r.ask(
         "PUT",

@@ -222,12 +222,17 @@ fn another_library_takes_the_source_over_once_the_old_one_let_go() {
     s.set_external_pacing(true);
     let old = s.handle();
     with_fake(|f| (f.create_result, f.connections) = (NEW_SENDER, 1));
+    s.reannounce.mark_down();
     take_calls();
     s.change_lib(fake_lib()).unwrap();
     assert_eq!(take_calls(), [Call::SendDestroy(SENDER), create_call()]);
     assert_eq!(*s.instance.shared() as usize, NEW_SENDER);
     assert!(s.external_pacing);
     assert_eq!(s.handle().receivers(), 1);
+    // announced on the network as it is now: the next look has nothing to do again
+    let now = current_network_signature();
+    assert_eq!(s.reannounce.announced(), &now);
+    assert!(!s.reannounce.should_reannounce(&now));
     assert_eq!(old.receivers(), 0, "its sender ended");
 }
 
