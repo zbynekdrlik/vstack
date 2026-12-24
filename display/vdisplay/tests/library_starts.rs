@@ -401,9 +401,12 @@ fn the_journal_has_a_problem_once() {
     tries(2);
     let first = warnings();
     assert!(first > 0);
-    // a search that goes well is no receiver
+    // a search that goes well is no receiver: the next one comes through its trial of 3 s
+    let starts = || b.lines("libnstack.so.starts", "");
+    let before = starts();
     b.put("gone");
-    std::thread::sleep(Duration::from_secs(7));
+    until(|| starts() > before);
+    std::thread::sleep(Duration::from_secs(5));
     b.remove("gone");
     tries(b.log("libnstack.so") + 2);
     assert_eq!(b.lines("said", "nstack works again"), 0);
