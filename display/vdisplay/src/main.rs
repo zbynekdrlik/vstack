@@ -48,7 +48,8 @@ fn list_sources(library: vdisplay::config::VideoLibrary) -> vdisplay::config::So
 }
 
 /// The NDI sources the process's finder sees. The lock is held over a new finder's first wait
-/// (1.5 s): a listing that comes meanwhile waits for it, once in the process's life.
+/// (1.5 s): a listing that comes meanwhile waits for it, once each time the service is switched on or the
+/// library changes.
 fn list_ndi(
     library: vdisplay::config::VideoLibrary,
 ) -> Result<Vec<vdisplay::config::NdiSource>, String> {
