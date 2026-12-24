@@ -48,6 +48,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
+use crate::camera_config::SenderLibrary;
 use serde_json::{json, Value};
 
 /// The contract's schema number; a renamed or removed field, or a changed meaning, moves it. An
@@ -722,6 +723,8 @@ impl CamboxVideoCounters {
         let frame_tap = *self.frame_tap.lock().unwrap_or_else(|e| e.into_inner());
         let [dropped_before, corrupted_before, gaps_before] = &self.device_before;
         CounterSnapshot {
+            // not a counter: the reader of the status adds it
+            ndi_library: Default::default(),
             display: self.display.snapshot(std::time::Instant::now()),
             frame_tap,
             capture_frames: get(&self.capture_frames),
@@ -781,6 +784,9 @@ impl CamboxVideoCounters {
 /// A plain copy of [`CamboxVideoCounters`] at one read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CounterSnapshot {
+    /// vstack#154: which library sends the camera's NDI, and why it is not the one of the config
+    /// ([`crate::ndi_library_choice`]).
+    pub ndi_library: (Option<SenderLibrary>, Option<String>),
     /// vstack#106: the cameraman HDMI preview at this read.
     pub display: crate::display_status::DisplaySnapshot,
     /// vstack#114: the frame tap: its run totals, and the state and copy time of the newest window.

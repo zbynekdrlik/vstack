@@ -214,3 +214,68 @@ fn a_handle_that_outlives_its_sender_sends_nothing() {
     drop(h);
     assert_eq!(take_calls(), [Call::LibDestroy]);
 }
+
+/// vstack#154: a sender that goes on from another library.
+#[test]
+fn another_library_takes_the_source_over_once_the_old_one_let_go() {
+    let mut s = fake_sender(60, 1, false);
+    s.set_external_pacing(true);
+    let old = s.handle();
+    with_fake(|f| (f.create_result, f.connections) = (NEW_SENDER, 1));
+    s.reannounce.mark_down();
+    take_calls();
+    s.change_lib(fake_lib()).unwrap();
+    assert_eq!(take_calls(), [Call::SendDestroy(SENDER), create_call()]);
+    assert_eq!(*s.instance.shared() as usize, NEW_SENDER);
+    assert!(s.external_pacing);
+    assert_eq!(s.handle().receivers(), 1);
+    // announced on the network as it is now: the next look has nothing to do again
+    let now = current_network_signature();
+    assert_eq!(s.reannounce.announced(), &now);
+    assert!(!s.reannounce.should_reannounce(&now));
+    assert_eq!(old.receivers(), 0, "its sender ended");
+}
+
+#[test]
+fn a_library_that_makes_no_sender_leaves_the_source_with_the_old_one() {
+    unsafe extern "C" fn none(_: *const NDIlib_send_create_t) -> *mut c_void {
+        ptr::null_mut()
+    }
+    let mut broken = fake_lib();
+    broken.send_create = none;
+    let mut s = fake_sender(60, 1, false);
+    let handle = s.handle();
+    with_fake(|f| (f.create_result, f.connections) = (NEW_SENDER, 1));
+    take_calls();
+    s.change_lib(broken).unwrap_err();
+    assert_eq!(
+        take_calls(),
+        [Call::SendDestroy(SENDER), create_call(), Call::LibDestroy]
+    );
+    assert_eq!(handle.receivers(), 1, "the old library sends again");
+    assert!(!s.reannounce.saw_down());
+}
+
+#[test]
+fn a_source_that_neither_library_makes_is_made_at_the_next_look() {
+    let mut s = fake_sender(60, 1, false);
+    with_fake(|f| f.create_result = 0);
+    // the camera's status keeps this text: it says what stays true once the source is there again
+    let why = s.change_lib(fake_lib()).unwrap_err().to_string();
+    assert_eq!(why, "it made no NDI sender");
+    assert!(s.instance.shared().is_null());
+    with_fake(|f| f.create_result = NEW_SENDER);
+    overdue(&mut s);
+    // on the same network as before
+    assert!(s.maybe_reannounce_with(|| sig(&["10.77.9.62"])).unwrap());
+    assert_eq!(*s.instance.shared() as usize, NEW_SENDER);
+}
+
+/// Without nstack's file on the machine nothing ends.
+#[test]
+fn a_library_that_is_not_there_does_not_end_the_source() {
+    let mut s = fake_sender(60, 1, false);
+    take_calls();
+    s.change_library(NdiLibrary::Nstack).unwrap_err();
+    assert_eq!(take_calls(), []);
+}

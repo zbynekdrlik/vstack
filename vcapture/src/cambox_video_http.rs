@@ -373,10 +373,14 @@ pub fn start_from_env(
             ..meta.clone()
         };
         let (state, state_error) = power.now();
+        let counted = stats::CounterSnapshot {
+            ndi_library: config.ndi_library().now(),
+            ..counters.snapshot()
+        };
         crate::cambox_status::render_route(
             path,
             &meta,
-            &counters.snapshot(),
+            &counted,
             stats::now_unix_ms(),
             std::path::Path::new(rig_service::MACHINE_FILE),
             Some((running.source(), running.error.as_deref())),

@@ -9,6 +9,7 @@ use crate::cambox_video_stats::CamboxVideoCounters;
 use crate::camera_config::JxsTarget;
 use crate::camera_config::{schema, CameraConfig};
 use crate::jxs_switch::{JxsFeed, JxsSwitch};
+use crate::ndi_library_choice::NdiLibraryChoice;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -25,8 +26,8 @@ pub struct Running {
     pub config: CameraConfig,
     /// Saved over the API; `false` = the box's own environment.
     pub saved: bool,
-    /// Why the saved file or the environment's target was refused, or why the saved config will
-    /// not outlive a reboot.
+    /// Why the saved file or the environment's target was refused, what of the file was left out, or
+    /// why the saved config will not outlive a reboot.
     pub error: Option<String>,
 }
 
@@ -45,12 +46,18 @@ impl Running {
             },
         };
         match std::fs::read_to_string(file) {
-            Ok(text) => match CameraConfig::from_json(&text) {
-                Ok(config) => Self {
-                    config,
-                    saved: true,
-                    error: lost_at_reboot(file),
-                },
+            Ok(text) => match CameraConfig::from_file(&text) {
+                Ok((config, left_out)) => {
+                    let version = env!("CARGO_PKG_VERSION");
+                    let wrong = rig_service::used_without("vcapture", version, &left_out)
+                        .map(|w| format!("{}: {w}", file.display()));
+                    let error: Vec<_> = wrong.into_iter().chain(lost_at_reboot(file)).collect();
+                    Self {
+                        config,
+                        saved: true,
+                        error: (!error.is_empty()).then(|| error.join("; ")),
+                    }
+                }
                 Err(e) => own(Some(format!("{}: {e}", file.display()))),
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => own(None),
@@ -117,6 +124,7 @@ pub struct ConfigApi {
     /// The running link's switch, `None` while the camera is off (vstack#134).
     switch: Mutex<Option<JxsSwitch>>,
     counters: Arc<CamboxVideoCounters>,
+    ndi_library: NdiLibraryChoice,
 }
 
 impl ConfigApi {
@@ -127,6 +135,10 @@ impl ConfigApi {
         counters: Arc<CamboxVideoCounters>,
     ) -> Self {
         Self {
+            ndi_library: NdiLibraryChoice::new(
+                running.config.ndi.library,
+                file.with_file_name("ndi-library-starts"),
+            ),
             running: Mutex::new(running),
             file,
             switch: Mutex::new(switch),
@@ -140,6 +152,11 @@ impl ConfigApi {
 
     pub fn running(&self) -> Running {
         self.lock().clone()
+    }
+
+    /// The config's library for the camera's NDI, followed by the thread that sends it.
+    pub fn ndi_library(&self) -> &NdiLibraryChoice {
+        &self.ndi_library
     }
 
     fn switch(&self) -> MutexGuard<'_, Option<JxsSwitch>> {
@@ -167,6 +184,7 @@ impl ConfigApi {
     /// The capture side ended and its [`JxsFeed`] with it: a config is only saved until the next
     /// [`Self::attach`]. The thread that ends once the link is all gone.
     pub fn detach(&self) -> Option<std::thread::JoinHandle<()>> {
+        self.ndi_library.stopped();
         let switch = self.switch().take();
         switch.map(JxsSwitch::close)
     }
@@ -203,7 +221,7 @@ impl ConfigApi {
                 );
             }
         }
-        if let Err(e) = save(&self.file, &new.to_json()) {
+        if let Err(e) = save(&self.file, &new.to_file()) {
             return refuse(
                 500,
                 "Internal Server Error",
@@ -214,7 +232,7 @@ impl ConfigApi {
         let switch = self.switch();
         // the contract's §5: every change with its caller, before and after
         tracing::info!(
-            "api: config set by {}, saved to {}, {}: before {:?} after {:?}",
+            "api: config set by {}, saved to {}, {}: before {:?} {:?} after {:?} {:?}",
             req.who,
             self.file.display(),
             match (switch.is_some(), relink) {
@@ -223,8 +241,14 @@ impl ConfigApi {
                 (true, false) => "the JPEG XS link runs on",
             },
             running.config.jxs,
-            new.jxs
+            running.config.ndi,
+            new.jxs,
+            new.ndi
         );
+        // a change of the link alone leaves NDI as it is, also one that was refused
+        if new.ndi != running.config.ndi {
+            self.ndi_library.want(new.ndi.library);
+        }
         if let Some(switch) = switch.as_ref().filter(|_| relink) {
             switch.change(&new.jxs, || self.counters.note_jxs_link_changed());
         }

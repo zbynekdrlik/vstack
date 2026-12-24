@@ -38,6 +38,7 @@ fn many_rounds_leave_no_thread_and_no_descriptor() {
             resend_hold_ms: 0,
             bpp_max: 4,
         },
+        ndi: Default::default(),
     };
     let file = dir.path().join("config.json");
     let running = Running::load(&file, (own, None));

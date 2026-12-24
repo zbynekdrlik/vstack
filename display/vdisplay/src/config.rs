@@ -10,12 +10,9 @@ pub fn load(path: &std::path::Path) -> Result<(Config, Option<String>), String> 
         Ok(text) => {
             let read = Config::from_file(&text);
             let (config, left_out) = read.map_err(|e| format!("{}: {e}", path.display()))?;
-            let wrong = (!left_out.is_empty()).then(|| {
-                let (path, version) = (path.display(), env!("CARGO_PKG_VERSION"));
-                let left_out = left_out.join(", ");
-                format!("{path}: used without what vdisplay {version} does not know: {left_out}")
-            });
-            Ok((config, wrong))
+            let version = env!("CARGO_PKG_VERSION");
+            let wrong = rig::used_without("vdisplay", version, &left_out);
+            Ok((config, wrong.map(|w| format!("{}: {w}", path.display()))))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             tracing::warn!("config {} missing: running on the defaults", path.display());

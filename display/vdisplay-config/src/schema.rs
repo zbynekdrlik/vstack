@@ -56,37 +56,6 @@ pub fn config_schema(connectors: &[String]) -> Value {
     })
 }
 
-/// Takes out of `config` what this schema does not have, a property or one of the choices of one, and
-/// gives the paths of it (vstack#159: a file that a newer version saved).
-pub(crate) fn take_unknown(config: &mut Value) -> Vec<String> {
-    fn walk(value: &mut Value, schema: &Value, path: &str, out: &mut Vec<String>) {
-        let (Value::Object(object), Some(known)) = (value, schema["properties"].as_object()) else {
-            return;
-        };
-        // a map's items, whatever their keys are
-        let other = schema.get("additionalProperties").filter(|s| s.is_object());
-        object.retain(|key, value| {
-            let path = format!("{path}{key}");
-            let Some(schema) = known.get(key).or(other) else {
-                out.push(path);
-                return false;
-            };
-            if schema["enum"]
-                .as_array()
-                .is_some_and(|e| !e.contains(value))
-            {
-                out.push(format!("{path} ({value})"));
-                return false;
-            }
-            walk(value, schema, &format!("{path}."), out);
-            true
-        });
-    }
-    let mut out = Vec::new();
-    walk(config, &config_schema(&[]), "", &mut out);
-    out
-}
-
 /// One screen's schema: what one HDMI output shows and plays.
 pub fn screen_schema() -> Value {
     let d = ScreenConfig::default();

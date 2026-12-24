@@ -589,6 +589,16 @@ fn uyvy_stride(width: u32) -> u32 {
     width * 2
 }
 
+/// How every sender of ours is made.
+fn create_settings(name: &CStr) -> NDIlib_send_create_t {
+    NDIlib_send_create_t {
+        p_ndi_name: name.as_ptr(),
+        p_groups: ptr::null(),
+        clock_video: false, // Disable for lowest latency (no frame pacing)
+        clock_audio: false,
+    }
+}
+
 #[path = "ndi_send_port.rs"]
 mod send_port;
 
@@ -623,21 +633,21 @@ pub struct NdiSender {
 impl NdiSender {
     /// Create a new NDI sender with the specified source name and frame rate
     pub fn new(name: &str, frame_rate: FrameRate) -> Result<Self> {
-        Self::with_lib(NdiLib::load()?, name, frame_rate)
+        Self::with_library(NdiLibrary::Sdk, name, frame_rate)
+    }
+
+    /// [`Self::new`] over the library of the caller's choice (vstack#154).
+    pub fn with_library(library: NdiLibrary, name: &str, frame_rate: FrameRate) -> Result<Self> {
+        Self::with_lib(NdiLib::open(library)?, name, frame_rate)
     }
 
     fn with_lib(lib: NdiLib, name: &str, frame_rate: FrameRate) -> Result<Self> {
         let ndi_name = CString::new(name).unwrap();
 
-        let create_settings = NDIlib_send_create_t {
-            p_ndi_name: ndi_name.as_ptr(),
-            p_groups: ptr::null(),
-            clock_video: false, // Disable for lowest latency (no frame pacing)
-            clock_audio: false,
-        };
-
+        // read before the sender announces itself: an address that comes meanwhile is a change
+        let network = current_network_signature();
         let instance = SendInstance::new(lib, ptr::null_mut());
-        let sender = instance.send_create(&create_settings);
+        let sender = instance.send_create(&create_settings(&ndi_name));
         if sender.is_null() {
             anyhow::bail!("Failed to create NDI sender");
         }
@@ -666,12 +676,43 @@ impl NdiSender {
             // When the network is already up at creation this is the live signature, so a clean
             // boot does NOT trigger a spurious first re-announce; during a boot race it is empty
             // and the first poll with a real address fires.
-            reannounce: crate::reannounce::ReannounceState::new(current_network_signature()),
+            reannounce: crate::reannounce::ReannounceState::new(network),
             last_reannounce_check: std::time::Instant::now(),
             uyvy_buffer: Vec::with_capacity(1920 * 1080 * 2), // Pre-allocate for 1080p
             has_avx2,
             external_pacing: false,
         })
+    }
+
+    /// The source goes on from another library (vstack#154), under its name and, since the old one
+    /// lets go of it first, on its port: receivers come back by themselves. After an error it goes on
+    /// from the old one; when that makes no sender either, [`Self::maybe_reannounce`] tries again. A
+    /// [`Self::handle`] of before belongs to the sender that ended: take a new one.
+    pub fn change_library(&mut self, library: NdiLibrary) -> Result<()> {
+        self.change_lib(NdiLib::open(library)?)
+    }
+
+    fn change_lib(&mut self, lib: NdiLib) -> Result<()> {
+        let next = SendInstance::new(lib, ptr::null_mut());
+        self.instance.close();
+        let settings = create_settings(&self.ndi_name);
+        // whichever library does it, the source is announced on the network of this moment
+        self.reannounce = crate::reannounce::ReannounceState::new(current_network_signature());
+        let sender = next.send_create(&settings);
+        if !sender.is_null() {
+            *next.exclusive() = sender;
+            self.instance = next;
+            return Ok(());
+        }
+        let again = self.instance.send_create(&settings);
+        *self.instance.exclusive() = again;
+        if again.is_null() {
+            self.reannounce.mark_down();
+            tracing::error!(
+                "NDI sender: the old library made none again either, tried at the next look"
+            );
+        }
+        anyhow::bail!("it made no NDI sender");
     }
 
     /// A handle for the sound and the number of receivers, usable from any thread next to the
@@ -771,12 +812,6 @@ impl NdiSender {
     /// left unchanged (via `record_reannounce_attempt(_, false)`) so the next poll RETRIES the
     /// create, and this returns Err for the caller to log.
     fn reannounce_now(&mut self, current: crate::reannounce::NetworkSignature) -> Result<bool> {
-        let create_settings = NDIlib_send_create_t {
-            p_ndi_name: self.ndi_name.as_ptr(),
-            p_groups: ptr::null(),
-            clock_video: false, // match new(): no internal pacing
-            clock_audio: false,
-        };
         // #297/#317 — destroy-FIRST then same-name create, via the test-seam dance so the
         // load-bearing ordering + null-handle safety are locked by unit tests (no real NDI). On
         // success the dance has already swapped the sender to the new handle and advanced the
@@ -784,7 +819,7 @@ impl NdiSender {
         let created_ok = reannounce_dance(
             &*self.instance,
             &mut self.instance.exclusive(),
-            &create_settings,
+            &create_settings(&self.ndi_name),
             &mut self.reannounce,
             current,
         );
@@ -1688,7 +1723,12 @@ unsafe impl Send for NdiFinder {}
 
 impl NdiFinder {
     pub fn new() -> Result<Self> {
-        Self::with_lib(Arc::new(NdiLib::load()?))
+        Self::with_library(NdiLibrary::Sdk)
+    }
+
+    /// [`Self::new`] over the library of the caller's choice (vstack#154).
+    pub fn with_library(library: NdiLibrary) -> Result<Self> {
+        Self::with_lib(Arc::new(NdiLib::open(library)?))
     }
 
     fn with_lib(lib: Arc<NdiLib>) -> Result<Self> {

@@ -537,6 +537,7 @@ fn a_config_set_while_off_is_saved_and_applies_at_the_next_on() {
             resend_hold_ms: 27,
             bpp_max: 8,
         },
+        ndi: Default::default(),
     };
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("config.json");
@@ -741,13 +742,16 @@ fn the_program_starts_the_capture_side_only_through_the_switch() {
     one("self.power.stop_left(STOP_LIMIT)");
     one("run_capture_loop(self, running, &mut started)");
     assert!(follow < one("VideoCapture::open_with_controls("));
-    assert!(follow < one("NdiSender::new("));
+    assert!(follow < one("NdiSender::with_library("));
     one("install_preview_toggle_signal()");
     one("camera_box::capture_power::STOP_STUCK_EXIT_CODE");
     // nothing opens after an off that came while the device opened or the name was looked up
-    let sender = one("NdiSender::new(");
+    let sender = one("NdiSender::with_library(");
     let gone = main[..sender]
         .rfind("return Ok(()); // switched off")
         .unwrap();
     assert!(one("JxsSender::start_camera_link(") < gone);
+    // vstack#154: the thread that sends NDI follows the config's library in each look
+    let change = one("match config_api.ndi_library().follow(change)");
+    assert!(sender < change && change < one("sender.maybe_reannounce()"));
 }

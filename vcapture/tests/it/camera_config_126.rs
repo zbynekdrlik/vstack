@@ -2,8 +2,10 @@
 //! saved first, applied to the running link, read back in the status.
 
 use camera_box::cambox_video_http::{serve_api, Request};
-use camera_box::cambox_video_stats::{render_json, CamboxVideoCounters, JxsWindow, NodeMeta};
-use camera_box::camera_config::{schema, CameraConfig, JxsTarget};
+use camera_box::cambox_video_stats::{
+    render_json, CamboxVideoCounters, CounterSnapshot, JxsWindow, NodeMeta,
+};
+use camera_box::camera_config::{schema, CameraConfig, JxsTarget, NdiSettings, SenderLibrary};
 use camera_box::config_api::{save, ConfigApi, Running};
 use camera_box::jxs_switch::{self, JxsFeed};
 use serde_json::{json, Value};
@@ -20,6 +22,7 @@ fn config(host: &str, port: u16) -> CameraConfig {
             resend_hold_ms: 27,
             bpp_max: 8,
         },
+        ndi: NdiSettings::default(),
     }
 }
 
@@ -155,6 +158,243 @@ fn a_saved_config_wins_over_the_drop_in_and_a_broken_one_does_not() {
                 .unwrap()
                 .starts_with(&dir.path().display().to_string())
     );
+}
+
+/// vstack#154: the library for NDI came with 1.9.43.
+#[test]
+fn the_ndi_library_is_the_sdk_until_it_is_set() {
+    let c = config("strih.lan", 7003);
+    let mut ours = c.clone();
+    ours.ndi.library = SenderLibrary::Nstack;
+    let of = |c: &CameraConfig| serde_json::from_str::<Value>(&c.to_json()).unwrap()["ndi"].clone();
+    assert_eq!(of(&c), json!({"library": "sdk"}));
+    assert_eq!(of(&ours), json!({"library": "nstack"}));
+    assert_eq!(CameraConfig::from_json(&ours.to_json()), Ok(ours.clone()));
+    let library = &schema()["properties"]["ndi"]["properties"]["library"];
+    assert_eq!(library["enum"], json!(["sdk", "nstack"]));
+    assert_eq!(library["default"], "sdk");
+
+    // a version before it refuses the key: the file has it only when it says something
+    let before: Value = serde_json::from_str(&c.to_file()).unwrap();
+    assert_eq!(
+        before.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["jxs", "version"]
+    );
+    assert_eq!(CameraConfig::from_json(&c.to_file()), Ok(c));
+    assert_eq!(
+        ours.to_file(),
+        format!("{:#}\n", serde_json::to_value(&ours).unwrap())
+    );
+    assert_eq!(
+        CameraConfig::from_file(&ours.to_file()),
+        Ok((ours, Vec::new()))
+    );
+}
+
+/// vstack#159: without this a camera that goes back to an older version loses its JPEG XS target.
+#[test]
+fn a_file_from_a_newer_version_keeps_what_is_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.json");
+    let mut newer = serde_json::to_value(config("10.77.8.22", 7003)).unwrap();
+    newer["jxs"]["fec"] = json!(true);
+    newer["ndi"]["library"] = json!("quic");
+    save(&file, &newer.to_string()).unwrap();
+    let r = Running::load(&file, (config("strih.lan", 7003), None));
+    assert_eq!(r.config, config("10.77.8.22", 7003));
+    assert_eq!(r.source(), "saved");
+    let version = env!("CARGO_PKG_VERSION");
+    let left_out = "jxs.fec, ndi.library (\"quic\")";
+    let said = format!("used without what vcapture {version} does not know: {left_out}");
+    assert_eq!(r.error, Some(format!("{}: {said}", file.display())));
+    // a PUT is refused as before
+    let e = CameraConfig::from_json(&newer.to_string()).unwrap_err();
+    assert!(e.contains("fec"), "{e}");
+    let text = config("a", 1).to_json();
+    let twice = text.replacen('{', r#"{"version": 1,"#, 1);
+    let e = CameraConfig::from_json(&twice).unwrap_err();
+    assert!(e.contains("duplicate field `version`"), "{e}");
+}
+
+#[test]
+fn a_put_changes_the_library_and_leaves_the_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.json");
+    let r = rig(file.clone());
+    r.started(1);
+    let sent = |library: SenderLibrary| Ok::<_, String>(library);
+    assert_eq!(r.api.ndi_library().open(sent), Ok(SenderLibrary::Sdk));
+    let mut c = r.api.running().config;
+    c.ndi.library = SenderLibrary::Nstack;
+    let (status, v) = r.ask("PUT", "/api/config", None, &c.to_json());
+    assert_eq!((status, &v["ndi"]["library"]), (200, &json!("nstack")));
+    let followed = r.api.ndi_library().follow(|l| sent(l).map(drop));
+    assert_eq!(followed, Some((SenderLibrary::Nstack, Ok(()))));
+    assert_eq!(r.starts.lock().unwrap().len(), 1, "JPEG XS runs on");
+    let saved = Running::load(&file, (config("x", 1), None));
+    assert_eq!(saved.config, c);
+    // a library that was refused is not tried again for a change of the link, which never costs NDI
+    r.api.ndi_library().want(SenderLibrary::Sdk);
+    assert_eq!(
+        r.api.ndi_library().follow(|l| sent(l).map(drop)).unwrap().1,
+        Ok(())
+    );
+    r.api.ndi_library().want(SenderLibrary::Nstack);
+    r.api.ndi_library().follow(|_| Err::<(), _>("no file"));
+    c.jxs.bpp_max = 6;
+    assert_eq!(r.ask("PUT", "/api/config", None, &c.to_json()).0, 200);
+    assert_eq!(r.api.ndi_library().follow(|l| sent(l).map(drop)), None);
+    assert!(r.api.ndi_library().now().1.is_some(), "still said");
+    // the camera goes off: nothing sends, and the next start tries what is set
+    r.api.detach();
+    assert_eq!(r.api.ndi_library().now(), (None, None));
+    assert_eq!(r.api.ndi_library().open(sent), Ok(SenderLibrary::Nstack));
+    // a PUT from before the key: back to the SDK
+    let (status, _) = r.ask(
+        "PUT",
+        "/api/config",
+        None,
+        &config("strih.lan", 7003).to_file(),
+    );
+    assert_eq!(status, 200);
+    let followed = r.api.ndi_library().follow(|l| sent(l).map(drop));
+    assert_eq!(followed, Some((SenderLibrary::Sdk, Ok(()))));
+}
+
+const TRIAL: &str = "NDI_TRIAL";
+const TRIAL_FILE: &str = "NDI_TRIAL_FILE";
+
+/// The camera's process of a test that started itself ([`camera`]): its nstack hangs while it is
+/// loaded (with the loader's lock, as a real one would), ends the process, or takes 5 s.
+fn camera_that_starts_nstack() {
+    let Some(trial) = std::env::var_os(TRIAL) else {
+        return;
+    };
+    tracing_subscriber::fmt().init();
+    let file = std::path::PathBuf::from(std::env::var_os(TRIAL_FILE).unwrap());
+    let library = file.with_file_name("hangs.so");
+    let r = rig(file);
+    let opened = r.api.ndi_library().open(|wanted| {
+        match (wanted, trial.to_str()) {
+            (SenderLibrary::Sdk, _) => {}
+            (_, Some("hangs")) => {
+                use std::os::unix::ffi::OsStrExt;
+                let path = std::ffi::CString::new(library.as_os_str().as_bytes()).unwrap();
+                // SAFETY: loads the library this test built; it never returns
+                assert!(!unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW) }.is_null());
+            }
+            (_, Some("crashes")) => std::process::abort(),
+            _ => std::thread::sleep(std::time::Duration::from_secs(5)),
+        }
+        Ok::<_, String>(wanted)
+    });
+    panic!("it went on with {opened:?}");
+}
+
+/// Starts the test `name` as the camera's process, with a saved config that wants nstack.
+fn camera(name: &str, trial: &str, dir: &std::path::Path) -> std::process::Child {
+    let file = dir.join("config.json");
+    let mut c = config("strih.lan", 7003);
+    c.ndi.library = SenderLibrary::Nstack;
+    save(&file, &c.to_file()).unwrap();
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("camera_config_126::{name}"),
+            "--nocapture",
+        ])
+        .envs([(TRIAL, trial.as_ref()), (TRIAL_FILE, file.as_os_str())])
+        .spawn()
+        .unwrap()
+}
+
+/// How `camera` ended, `None` = not within 20 s.
+fn ended(mut camera: std::process::Child) -> Option<std::process::ExitStatus> {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::time::Instant::now() < end {
+        if let Some(status) = camera.try_wait().unwrap() {
+            return Some(status);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    camera.kill().unwrap();
+    None
+}
+
+/// Reviews of v1.9.43: a library that hangs or ends the process at its start cost the camera every
+/// start after it, and with it the capture and JPEG XS. It may cost one.
+#[test]
+fn a_library_that_ended_the_camera_is_not_started_again() {
+    camera_that_starts_nstack();
+    let starts = |library: SenderLibrary| Ok::<_, String>(library);
+    for (trial, code) in [("hangs", Some(82)), ("crashes", None)] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("hangs.c");
+        let hangs = "#include <unistd.h>\n\
+            __attribute__((constructor)) static void hang(void) { for (;;) pause(); }\n";
+        std::fs::write(&source, hangs).unwrap();
+        let built = std::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-o"])
+            .args([&dir.path().join("hangs.so"), &source])
+            .status();
+        assert!(built.unwrap().success());
+        let name = "a_library_that_ended_the_camera_is_not_started_again";
+        let status = ended(camera(name, trial, dir.path())).map(|s| s.code());
+        assert_eq!(status, Some(code), "{trial}");
+
+        let file = dir.path().join("config.json");
+        let r = rig(file.clone());
+        let why = "nstack cannot be used: vcapture ended while it started; \
+                   to try it again, set the library to sdk and back";
+        let refused = (Some(SenderLibrary::Sdk), Some(why.to_string()));
+        assert_eq!(r.api.ndi_library().open(starts), Ok(SenderLibrary::Sdk));
+        assert_eq!(r.api.ndi_library().now(), refused);
+        assert_eq!(r.api.ndi_library().follow(|l| starts(l).map(drop)), None);
+        // not after an off and on either
+        r.api.detach();
+        assert_eq!(r.api.ndi_library().open(starts), Ok(SenderLibrary::Sdk));
+        assert_eq!(r.api.ndi_library().now(), refused);
+        // chosen anew it is tried again, and once it started, so it does at the next start
+        let mut c = r.api.running().config;
+        for library in [SenderLibrary::Sdk, SenderLibrary::Nstack] {
+            c.ndi.library = library;
+            assert_eq!(r.ask("PUT", "/api/config", None, &c.to_json()).0, 200);
+        }
+        let followed = r.api.ndi_library().follow(|l| starts(l).map(drop));
+        assert_eq!(followed, Some((SenderLibrary::Nstack, Ok(()))));
+        let next = rig(file);
+        assert_eq!(
+            next.api.ndi_library().open(starts),
+            Ok(SenderLibrary::Nstack)
+        );
+        assert_eq!(
+            next.api.ndi_library().now(),
+            (Some(SenderLibrary::Nstack), None)
+        );
+    }
+}
+
+/// systemd stops vcapture with SIGTERM, also in the second in which the library starts: that says
+/// nothing about the library.
+#[test]
+fn a_camera_stopped_while_a_library_starts_tries_it_again() {
+    use std::os::unix::process::ExitStatusExt;
+    camera_that_starts_nstack();
+    let dir = tempfile::tempdir().unwrap();
+    let name = "a_camera_stopped_while_a_library_starts_tries_it_again";
+    let camera = camera(name, "takes its time", dir.path());
+    let mark = dir.path().join("ndi-library-starts");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !mark.exists() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(mark.exists());
+    // SAFETY: a signal to the child of this test
+    assert_eq!(unsafe { libc::kill(camera.id() as i32, libc::SIGTERM) }, 0);
+    assert_eq!(ended(camera).map(|s| s.signal()), Some(Some(libc::SIGTERM)));
+    let r = rig(dir.path().join("config.json"));
+    let opened = r.api.ndi_library().open(Ok::<_, String>);
+    assert_eq!(opened, Ok(SenderLibrary::Nstack));
 }
 
 #[test]
@@ -317,7 +557,7 @@ fn a_new_link_starts_its_counters_anew_and_the_nodes_total_goes_on() {
     c.note_jxs_link_changed();
     let s = c.snapshot();
     assert!(s.jxs_since_mono_ms >= 5);
-    let zero = camera_box::cambox_video_stats::CounterSnapshot {
+    let zero = CounterSnapshot {
         now_mono_ms: s.now_mono_ms,
         jxs_since_mono_ms: s.jxs_since_mono_ms,
         jxs_dropped_before: 2,
@@ -337,7 +577,7 @@ fn the_status_gives_a_new_link_its_grace_and_names_a_refused_config() {
     use camera_box::cambox_status::{judge, render_route, Health, STATUS_GRACE_MS};
     let mut m = meta();
     m.jxs_target = Some("strih.lan:7003".into());
-    let mut s = camera_box::cambox_video_stats::CounterSnapshot {
+    let mut s = CounterSnapshot {
         now_mono_ms: 1_000_000,
         window_mono_ms: Some(999_000),
         window_fps_milli: Some(50_000),
@@ -372,6 +612,35 @@ fn the_status_gives_a_new_link_its_grace_and_names_a_refused_config() {
         (&json!("bad file"), &json!("warn"))
     );
     assert_eq!(v["problems"], json!(["the camera's settings: bad file"]));
+    // NDI with another library than the config's (vstack#154)
+    let mut ndi = s.clone();
+    ndi.ndi_library = (Some(SenderLibrary::Nstack), None);
+    let status = |s: &CounterSnapshot, on| -> Value {
+        let config = Some(("saved", None));
+        serde_json::from_str(&render_route("/api/status", &m, s, 0, none, config, on).unwrap())
+            .unwrap()
+    };
+    let v = status(&ndi, on);
+    assert_eq!(
+        (&v["ndi_library"], &v["health"]),
+        (&json!("nstack"), &json!("ok"))
+    );
+    ndi.ndi_library = (
+        Some(SenderLibrary::Sdk),
+        Some("nstack cannot be used: x".into()),
+    );
+    let v = status(&ndi, on);
+    assert_eq!(
+        (&v["ndi_library"], &v["health"]),
+        (&json!("sdk"), &json!("warn"))
+    );
+    let why = "NDI library: nstack cannot be used: x; the NDI SDK is used";
+    assert_eq!(v["problems"], json!([why]));
+    let off = status(&ndi, (rig_service::PowerState::Off, None));
+    assert_eq!(
+        (&off["ndi_library"], &off["health"]),
+        (&Value::Null, &json!("ok"))
+    );
     // a warning never hides a bad node
     s.window_mono_ms = Some(0);
     let v: Value = serde_json::from_str(

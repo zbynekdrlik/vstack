@@ -4,10 +4,12 @@
 //! its level, and that the sender counts its receiver. NDI packs the sound on the way: a sample
 //! came back a few thousandths of a percent off (23.12.2026, library 6.3.2).
 //!
-//! `cargo run --release -p av-ndi --example ndi_sound -- [secs]`
+//! The sender can be nstack's (vstack#154); the receiver is always the NDI library's.
+//!
+//! `cargo run --release -p av-ndi --example ndi_sound -- [secs] [sdk|nstack]`
 
 use av_capture::capture::FrameRate;
-use av_ndi::ndi::{NdiReceiver, NdiSendHandle, NdiSender, Received, SentSound};
+use av_ndi::ndi::{NdiLibrary, NdiReceiver, NdiSendHandle, NdiSender, Received, SentSound};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -66,7 +68,12 @@ fn main() -> anyhow::Result<()> {
         numerator: 60,
         denominator: 1,
     };
-    let mut sender = NdiSender::new(NAME, rate)?;
+    let library = match std::env::args().nth(2).as_deref() {
+        None | Some("sdk") => NdiLibrary::Sdk,
+        Some("nstack") => NdiLibrary::Nstack,
+        Some(other) => anyhow::bail!("{other}: sdk or nstack"),
+    };
+    let mut sender = NdiSender::with_library(library, NAME, rate)?;
     println!("on port {:?}", sender.port());
     let handle = sender.handle();
     println!("receivers before: {}", handle.receivers());

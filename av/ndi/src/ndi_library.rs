@@ -255,10 +255,18 @@ mod tests {
     #[test]
     fn a_library_that_is_not_there_is_named() {
         // no test machine has it where the system looks
-        let Err(e) = NdiLib::open(NdiLibrary::Nstack) else {
-            panic!("it is there");
+        let rate = av_capture::capture::FrameRate {
+            numerator: 60,
+            denominator: 1,
         };
-        let e = e.to_string();
-        assert!(e.starts_with("nstack was not found: libnstack.so"), "{e}");
+        let nstack = NdiLibrary::Nstack;
+        for e in [
+            NdiLib::open(nstack).err(),
+            super::super::NdiSender::with_library(nstack, "A", rate).err(),
+            super::super::NdiFinder::with_library(nstack).err(),
+        ] {
+            let e = e.expect("it is there").to_string();
+            assert!(e.starts_with("nstack was not found: libnstack.so"), "{e}");
+        }
     }
 }

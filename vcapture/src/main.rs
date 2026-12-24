@@ -803,7 +803,13 @@ fn run_capture_loop(
     }
 
     // Create NDI sender with configured name and the (genlock or capture) rate
-    let mut sender = NdiSender::new(ndi_name, send_rate)?;
+    let mut sender = side
+        .config_api
+        .ndi_library()
+        .open(|library| NdiSender::with_library(library.into(), ndi_name, send_rate))?;
+    if let (_, Some(why)) = side.config_api.ndi_library().now() {
+        tracing::warn!("NDI sender: {why} (vstack#154)");
+    }
     if genlock_fps.is_some() {
         sender.set_external_pacing(true);
     }
@@ -906,6 +912,9 @@ fn run_capture_loop(
     let power = Arc::clone(&side.power);
     let preview_tap_capture = Arc::clone(&preview_tap);
     let capture_thread = std::thread::Builder::new().name("capture".into());
+    let config_api = Arc::clone(&side.config_api);
+    // this thread made the NDI sender
+    let at_the_start = camera_box::ndi_library_choice::AtTheStart::this_thread();
     let capture_handle = capture_thread.spawn(move || {
         // Apply real-time optimizations BEFORE entering the capture loop
         apply_realtime_optimizations();
@@ -1271,7 +1280,24 @@ fn run_capture_loop(
                             tracing::error!("Failed to send frame: {}", e);
                         }
                     },
-                    |sender: &mut NdiSender| {
+                    move |sender: &mut NdiSender| {
+                        // vstack#154 — the config wants another library: go over to it. The
+                        // receivers are without a picture for about a second, the capture and
+                        // JPEG XS go on.
+                        let change = |to: camera_box::camera_config::SenderLibrary| {
+                            let change = || sender.change_library(to.into());
+                            at_the_start.run(change)
+                        };
+                        match config_api.ndi_library().follow(change) {
+                            Some((to, Ok(()))) => {
+                                tracing::info!("NDI sender: now with {} (vstack#154)", to.name());
+                            }
+                            Some((to, Err(e))) => tracing::warn!(
+                                "NDI sender: {} cannot be used: {e:#} (vstack#154)",
+                                to.name()
+                            ),
+                            None => {}
+                        }
                         // #297 — re-announce the NDI sender if the host's usable network changed
                         // (boot race / link flap), so the NDI finders rediscover this box.
                         // Throttled inside to REANNOUNCE_POLL_INTERVAL; a stable network is a

@@ -85,6 +85,21 @@ paths:
   `ProtectSystem=strict`: without camera-box's `ReadWritePaths` a PUT answers 500, and without its
   `After=cambox-state.service` a boot may miss the file (camera-box#1643). `resend_hold_ms`
   must equal the receiver's own reserve, so it changes with the strih.
+- **`ndi.library`** in the same config (vstack#154, v1.9.43): `sdk` (default) | `nstack`, which library
+  sends the camera's NDI. `ndi_library_choice` holds the wish, what sends and why not; the `ndi-send`
+  thread follows it between two frames (`NdiSender::change_library`, on a thread of its own with the
+  cores and the nice of the start, `AtTheStart`). That look counts as busy for the wedge check (exit 82).
+  Any library but the SDK starts under a mark (`ndi-library-starts` beside the config) and with a limit of
+  10 s, then `_exit(82)` (`start_mark.rs`): a vcapture that finds the mark uses the SDK until the library is
+  chosen anew (`sdk`, then `nstack`). A limit that goes on inside the process does not hold: a library that
+  hangs has av-ndi's lock `TURN` or the loader's, and the SDK waits too. The limit is `alarm`, not a thread:
+  a new thread takes the loader's lock before it counts. A crash later, while it sends, restarts vcapture
+  each time, up to the unit's `StartLimitBurst`.
+  A library that was refused with an error is tried again when it is chosen anew or the camera is switched on. nstack's file is not in the release: `NSTACK_DIR` or `/usr/lib/nstack`; without it
+  the SDK sends and the status warns (`ndi_library` says what sends). In burn mode it is read at the start
+  only. The saved file has the `ndi` key only when it is not the default, because versions before 1.9.43
+  refuse it and would lose the JPEG XS target. From 1.9.43 on the file is read by `CameraConfig::from_file`
+  (`rig_service::take_unknown`), a PUT stays strict.
 - **`capture_lost` is not a picture loss (vstack#93, camera-box#1387):** it is the emit grid's
   repeats (`sent - captured` per window), so a source whose clock is slower than the grid raises it
   evenly with nothing lost. cam7's 28 an hour were first read as such a clock (119 ppm slow); its

@@ -66,7 +66,8 @@ pub fn ndi_send_fifo(pinned_to_capture_core: bool, preempt_rt: bool) -> Option<i
     (pinned_to_capture_core && !preempt_rt).then_some(NDI_SEND_FIFO_PRIORITY)
 }
 
-/// One frame's sends (with its repeats) still running after this long: the NDI SDK is wedged.
+/// One frame's sends (with its repeats) or the look after them still running after this long: the NDI
+/// library is wedged.
 pub const NDI_SEND_WEDGE: Duration = Duration::from_secs(25);
 
 /// The exit code of a wedged NDI send (77-81 are taken by the other watchdogs).
@@ -80,7 +81,7 @@ pub fn is_wedged(busy_for: Option<Duration>) -> bool {
 /// The CRITICAL line logged before the wedge exit.
 pub fn wedge_message(busy_for: Duration) -> String {
     format!(
-        "vstack#97 NDI send WEDGED: one frame's NDI send has not returned for {:.1} s (limit {} s); \
+        "vstack#97 NDI send WEDGED: the NDI library has not returned for {:.1} s (limit {} s); \
          the capture and JPEG XS kept running, NDI sent nothing — exiting now (code {}) so \
          systemd restarts vcapture with a fresh NDI sender",
         busy_for.as_secs_f64(),
@@ -109,7 +110,8 @@ struct Slot<I> {
     dropped: u64,
     /// NDI frames (timecodes) the send thread finished, since the last `take_window`.
     sent: u64,
-    /// When the send thread took the frame it is sending; None while it waits for one.
+    /// When the send thread took the frame it is sending, or began its look after one; None while it
+    /// waits for a frame.
     busy_since: Option<Instant>,
 }
 
@@ -212,7 +214,7 @@ impl<I> NdiHandoff<I> {
         }
     }
 
-    /// How long the send thread has been sending its current frame at `now`; None while idle.
+    /// How long the send thread has been at its current frame or look at `now`; None while idle.
     pub fn busy_for(&self, now: Instant) -> Option<Duration> {
         lock(&self.shared)
             .busy_since
@@ -254,6 +256,14 @@ impl<I> NdiReceiver<I> {
         s.busy_since = None;
         keep(&mut s.free, buf);
     }
+
+    /// Runs the look between two frames, which counts as busy: it may end one sender and start another
+    /// (a re-announce, another library), and a library that never returns from that is a wedge too.
+    fn look(&self, tick: impl FnOnce()) {
+        lock(&self.shared).busy_since = Some(Instant::now());
+        tick();
+        lock(&self.shared).busy_since = None;
+    }
 }
 
 /// The send loop: each handed-over frame goes out once per timecode through `send`, and `tick`
@@ -273,9 +283,9 @@ pub fn run<I, S>(
                     send(&mut state, &job.buf, &job.info, tc);
                 }
                 rx.finish(job.buf, job.timecodes.len() as u64);
-                tick(&mut state);
+                rx.look(|| tick(&mut state));
             }
-            Next::Idle => tick(&mut state),
+            Next::Idle => rx.look(|| tick(&mut state)),
             Next::Stop => return,
         }
     }
