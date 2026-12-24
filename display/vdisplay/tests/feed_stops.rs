@@ -76,7 +76,7 @@ fn stopped_after(time: Duration, folder: &Path) -> Duration {
     let runs = Arc::clone(&running);
     let libraries = Libraries::new(folder.join("mark"));
     let feed = std::thread::spawn(move || {
-        let library = libraries.of(video.library);
+        let library = &libraries.receiver(video.library);
         run_feed(1, video, library, sinks, Arc::new(Mutex::new(None)), runs);
     });
     std::thread::sleep(time);

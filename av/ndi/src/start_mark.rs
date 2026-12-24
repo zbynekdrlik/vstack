@@ -36,6 +36,12 @@ impl End {
             Self::Screens => "input",
         }
     }
+
+    /// Whether the program is nothing without it, so that a hang or a panic there ends the program too:
+    /// vdisplay has nothing to show, a camera goes on without its monitor.
+    pub(crate) fn is_all_there_is(self) -> bool {
+        self == Self::Screens
+    }
 }
 
 const ENDS: usize = 3;
@@ -136,7 +142,7 @@ pub struct StartMark {
 }
 
 /// The mark is up until this is dropped, or until the last of them is. It stays for good when this
-/// thread panics: what the library gave may have caused it, and the program is about to end.
+/// thread panics and the program ends with it: what the library gave may have caused it.
 #[derive(Debug)]
 pub struct Standing<'a> {
     mark: &'a StartMark,
@@ -150,7 +156,7 @@ impl Drop for Standing<'_> {
         let mut starts = self.mark.starts();
         *starts -= 1;
         let standing = &STANDING[self.mark.end as usize];
-        if std::thread::panicking() {
+        if std::thread::panicking() && self.mark.end.is_all_there_is() {
             standing.store(null_mut(), Ordering::SeqCst);
         } else if *starts == 0 {
             // the file first: a stop in between finds nothing to take back, not a mark that stays

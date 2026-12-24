@@ -1,62 +1,69 @@
 //! vstack#154 -- the libraries of the process's receivers and of its list of sources. nstack is used
-//! while it can be: one that is missing, gives no receiver or ended a vdisplay at its start leaves its
-//! screens to the NDI SDK ([`av_ndi::library_choice`]), until a screen gets it anew.
+//! while it can be: a receiver for which it is missing or gives nothing goes on with the NDI SDK
+//! ([`av_ndi::library_choice`]). One that ended a vdisplay is left alone by all, until a screen gets it
+//! anew.
 
 use crate::config::{Config, VideoLibrary};
+use crate::pipeline::ndi_library;
 use av_ndi::library_choice::NdiLibraryChoice;
 use av_ndi::ndi::{NdiFinder, NdiLibrary};
-use av_ndi::start_mark::End;
+use av_ndi::start_mark::{End, StartMark};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// What the receivers of each library use. Receivers of one library share it.
 #[derive(Clone)]
 pub struct Libraries {
-    sdk: Arc<NdiLibraryChoice>,
-    nstack: Arc<NdiLibraryChoice>,
+    /// It stands while nstack is on trial, for whichever receiver.
+    mark: Arc<StartMark>,
+    /// The lists of sources: the SDK's and nstack's.
+    lists: [Arc<NdiLibraryChoice>; 2],
 }
 
 impl Libraries {
-    /// `mark` is the file that stands while nstack starts.
+    /// `mark` is the file that stands while nstack is on trial.
     pub fn new(mark: PathBuf) -> Self {
-        let choice = |library| {
-            let choice = NdiLibraryChoice::new(End::Screens, library, mark.clone());
-            Arc::new(choice)
-        };
+        let mark = Arc::new(StartMark::new(End::Screens, mark));
+        let list = |library| Arc::new(NdiLibraryChoice::under(mark.clone(), library));
         Self {
-            sdk: choice(NdiLibrary::Sdk),
-            nstack: choice(NdiLibrary::Nstack),
+            lists: [NdiLibrary::Sdk, NdiLibrary::Nstack].map(list),
+            mark,
         }
     }
 
-    /// What a receiver uses that wants `library`.
-    pub fn of(&self, library: VideoLibrary) -> &Arc<NdiLibraryChoice> {
+    /// For a new receiver that wants `library`. It is its own: one that nstack gives nothing takes no
+    /// picture from the others.
+    pub fn receiver(&self, library: VideoLibrary) -> NdiLibraryChoice {
+        NdiLibraryChoice::under(self.mark.clone(), ndi_library(library))
+    }
+
+    /// For a list of the sources that `library` sees.
+    pub fn list(&self, library: VideoLibrary) -> &NdiLibraryChoice {
+        let [sdk, nstack] = &self.lists;
         match library {
-            VideoLibrary::Sdk => &self.sdk,
-            VideoLibrary::Nstack => &self.nstack,
+            VideoLibrary::Sdk => sdk,
+            VideoLibrary::Nstack => nstack,
         }
     }
 
-    /// Why `library` is not used although screens want it.
-    pub fn problem(&self, library: VideoLibrary) -> Option<String> {
-        self.of(library).problem()
-    }
-
-    /// The service is off: what failed is tried again when it is on, but not what ended a vdisplay.
+    /// The service is off: a list tries again what failed when it is on, but not what ended a vdisplay.
+    /// The receivers are gone with it.
     pub fn stopped(&self) {
-        self.nstack.stopped();
+        self.list(VideoLibrary::Nstack).stopped();
     }
 
-    /// The config changes from `old` to `new`: a screen that gets nstack tries it again.
-    pub fn follow(&self, old: &Config, new: &Config) {
-        let has = |c: &Config, key: &str| {
-            let screen = c.screens.get(key);
-            screen.is_some_and(|s| s.video.library == VideoLibrary::Nstack)
-        };
-        if new.screens.keys().any(|k| has(new, k) && !has(old, k)) {
-            self.nstack.want(NdiLibrary::Nstack);
-        }
+    /// nstack is chosen anew: also what ended a vdisplay is tried again.
+    pub fn try_again(&self) {
+        self.list(VideoLibrary::Nstack).want(NdiLibrary::Nstack);
     }
+}
+
+/// Whether a screen gets nstack by the change from `old` to `new`.
+pub fn chosen_anew(old: &Config, new: &Config) -> bool {
+    let has = |c: &Config, key: &str| {
+        let screen = c.screens.get(key);
+        screen.is_some_and(|s| s.video.library == VideoLibrary::Nstack)
+    };
+    new.screens.keys().any(|k| has(new, k) && !has(old, k))
 }
 
 /// The library to search and receive with now. One that is not in use yet starts here.
@@ -88,32 +95,42 @@ mod tests {
     }
 
     #[test]
-    fn a_screen_that_gets_nstack_tries_it_again() {
+    fn a_screen_that_gets_nstack_chooses_it_anew() {
+        use VideoLibrary::{Nstack, Sdk};
+        let one = config(&[("A", Nstack), ("B", Sdk)]);
+        for (old, new, anew) in [
+            (&one, &one, false),
+            (&one, &config(&[("A", Nstack)]), false),
+            (&one, &config(&[("A", Sdk), ("B", Sdk)]), false),
+            // the first one still has it
+            (&one, &config(&[("A", Nstack), ("B", Nstack)]), true),
+            (&config(&[("A", Sdk)]), &one, true),
+            (&config(&[]), &one, true),
+        ] {
+            assert_eq!(chosen_anew(old, new), anew, "{old:?} {new:?}");
+        }
+    }
+
+    #[test]
+    fn a_library_that_ended_the_program_is_refused_by_all_and_one_that_failed_by_one() {
         use VideoLibrary::{Nstack, Sdk};
         let dir = tempfile::tempdir().unwrap();
         let mark = dir.path().join("mark");
         std::fs::write(&mark, "nstack").unwrap();
         let l = Libraries::new(mark);
-        let refused = || l.problem(Nstack).is_some();
-        assert!(refused(), "it ended the process before this one");
-        assert_eq!(l.problem(Sdk), None);
-        let one = config(&[("A", Nstack), ("B", Sdk)]);
-        for (old, new) in [
-            (&one, &one),
-            (&one, &config(&[("A", Nstack)])),
-            (&one, &config(&[("A", Sdk), ("B", Sdk)])),
-        ] {
-            l.follow(old, new);
-            assert!(refused());
-        }
-        // the first one still has it
-        l.follow(&one, &config(&[("A", Nstack), ("B", Nstack)]));
-        assert!(!refused());
-        for old in [config(&[("A", Sdk)]), config(&[])] {
-            l.of(Nstack).for_search(|_| Err("no file"));
-            assert!(refused());
-            l.follow(&old, &config(&[("A", Nstack)]));
-            assert!(!refused());
-        }
+        let refused = |c: &NdiLibraryChoice| c.problem().is_some();
+        assert!(refused(l.list(Nstack)) && refused(&l.receiver(Nstack)));
+        assert!(!refused(l.list(Sdk)) && !refused(&l.receiver(Sdk)));
+        l.stopped();
+        assert!(refused(l.list(Nstack)), "an off and on does not try it");
+        l.try_again();
+        assert!(!refused(l.list(Nstack)));
+        let (one, other) = (l.receiver(Nstack), l.receiver(Nstack));
+        one.for_search(|_| Err("no receiver"));
+        assert!(refused(&one) && !refused(&other) && !refused(l.list(Nstack)));
+        l.list(Nstack).for_search(|_| Err("no file"));
+        assert!(refused(l.list(Nstack)));
+        l.stopped();
+        assert!(!refused(l.list(Nstack)));
     }
 }

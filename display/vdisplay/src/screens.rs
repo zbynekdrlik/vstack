@@ -11,10 +11,11 @@ use crate::config::{
     VideoLibrary, VideoSettings,
 };
 use crate::counters::Counters;
-use crate::libraries::Libraries;
+use crate::libraries::{chosen_anew, Libraries};
 use crate::pipeline::{Shared, Sink, Sinks};
 use crate::present::Mailbox;
 use crate::wall::{Seat, Wall};
+use av_ndi::library::NdiLibrary;
 use av_ndi::library_choice::NdiLibraryChoice;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -187,7 +188,7 @@ pub struct Feeder {
     pub running: Arc<AtomicBool>,
     /// The keys of the screens it feeds.
     pub screens: Mutex<Vec<String>>,
-    /// What it receives with.
+    /// What it receives with, and why not with what its screens want.
     pub library: Arc<NdiLibraryChoice>,
 }
 
@@ -197,7 +198,7 @@ impl Feeder {
     fn new(feed: Feed, libraries: &Libraries) -> Arc<Self> {
         Arc::new(Self {
             id: FEEDER_IDS.fetch_add(1, Ordering::Relaxed),
-            library: libraries.of(feed.library).clone(),
+            library: Arc::new(libraries.receiver(feed.library)),
             feed,
             sinks: Arc::default(),
             connected: Arc::default(),
@@ -268,8 +269,12 @@ impl Screens {
         let mut st = self.lock();
         let cfg = read();
         let run = effective(&cfg, st.power);
-        if let Some(old) = &st.last {
-            self.libraries.follow(old, &cfg);
+        if st.last.as_ref().is_some_and(|old| chosen_anew(old, &cfg)) {
+            self.libraries.try_again();
+            let with = |f: &&Arc<Feeder>| f.feed.library == VideoLibrary::Nstack;
+            for f in st.feeders.values().filter(with) {
+                f.library.want(NdiLibrary::Nstack);
+            }
         }
         st.last = Some(cfg);
         self.reconcile(&mut st, &run);
@@ -389,7 +394,7 @@ impl Screens {
                 source: f.feed.source.clone(),
                 bandwidth: f.feed.bandwidth,
                 library: f.feed.library,
-                library_problem: self.libraries.problem(f.feed.library),
+                library_problem: f.library.problem(),
                 connected: f
                     .connected
                     .lock()

@@ -172,7 +172,7 @@ async fn run() -> Result<()> {
         put_lock: Arc::default(),
         config_error: Arc::new(Mutex::new(config_error)),
         running: Arc::new(AtomicBool::new(true)),
-        sources: Arc::new(move |library| list_sources(libraries.of(library))),
+        sources: Arc::new(move |library| list_sources(libraries.list(library))),
         connectors: Arc::new(list_connectors),
         listing: Arc::new(tokio::sync::Semaphore::new(1)),
         listing_wait: vdisplay::api::LISTING_WAIT,

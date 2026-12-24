@@ -331,7 +331,7 @@ fn a_receiver_with_no_screen_waits_and_ends_when_stopped() {
         let (s, c, r) = (sinks.clone(), connected.clone(), running.clone());
         std::thread::spawn(move || {
             let libraries = libraries();
-            let sdk = libraries.of(VideoLibrary::Sdk);
+            let sdk = &libraries.receiver(VideoLibrary::Sdk);
             crate::pipeline::run_feed(1, VideoSettings::default(), sdk, s, c, r)
         })
     };
@@ -436,14 +436,56 @@ fn apply_gives_each_screen_to_its_receiver_also_when_moved_away_and_back() {
 /// picture that it would end.
 #[test]
 fn only_an_off_forgets_that_a_library_failed() {
-    let libraries = libraries();
-    let s = Screens::new(Arc::new(Count::default()), libraries.clone());
-    let nstack = libraries.of(VideoLibrary::Nstack);
-    nstack.for_search(|_| Err("no file"));
+    let s = Screens::new(Arc::new(Count::default()), libraries());
+    s.apply(&two_with_nstack());
+    let problems = || {
+        s.receivers()
+            .into_iter()
+            .map(|r| r.library_problem.is_some())
+    };
+    fails(&s, "A");
+    let list = s.libraries.list(VideoLibrary::Nstack);
+    list.for_search(|_| Err("no file"));
     s.set_power(PowerState::On);
-    assert!(libraries.problem(VideoLibrary::Nstack).is_some());
+    assert!(problems().eq([true, false]) && list.problem().is_some());
     s.set_power(PowerState::Off);
-    assert_eq!(libraries.problem(VideoLibrary::Nstack), None);
+    assert_eq!(list.problem(), None);
+    s.set_power(PowerState::On);
+    assert!(problems().eq([false, false]));
+}
+
+/// Screens A and B show a source each, with nstack.
+fn two_with_nstack() -> Config {
+    let of = |source| {
+        let mut c = screen(Some(source), VideoBandwidth::Full);
+        c.video.library = VideoLibrary::Nstack;
+        c
+    };
+    config(&[("A", of("ONE")), ("B", of("TWO"))])
+}
+
+/// nstack gives nothing to the receiver of this screen.
+fn fails(s: &Screens, key: &str) {
+    let st = s.lock();
+    let feeds = |f: &&Arc<Feeder>| f.screens.lock().unwrap().iter().any(|k| k == key);
+    let feeder = st.feeders.values().find(feeds).unwrap();
+    feeder.library.for_search(|_| Err("no receiver"));
+}
+
+/// vstack#154: whoever sets a screen to nstack wants it tried, also by the screens that have it.
+#[test]
+fn a_screen_that_gets_nstack_has_it_tried_again() {
+    let s = Screens::new(Arc::new(Count::default()), libraries());
+    let two = two_with_nstack();
+    s.apply(&two);
+    fails(&s, "B");
+    let refused = |s: &Screens| s.receivers().iter().any(|r| r.library_problem.is_some());
+    s.apply(&two);
+    assert!(refused(&s), "nothing new");
+    let mut three = two.clone();
+    three.screens.insert("C".into(), two.screens["A"].clone());
+    s.apply(&three);
+    assert!(!refused(&s));
 }
 
 /// vstack#75: off stops every screen and receiver and keeps the config; on brings it back

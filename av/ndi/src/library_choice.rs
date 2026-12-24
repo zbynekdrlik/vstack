@@ -16,7 +16,7 @@ use crate::start_mark::{End, Standing, StartMark, EXIT_CODE, START_LIMIT_S};
 use std::cell::{Cell, RefCell};
 use std::fmt::Display;
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// A library that crashes on something it does for the first time does so by then.
@@ -60,6 +60,8 @@ struct State {
     no_sdk: Option<String>,
     /// The last trial that what is used came through.
     passed: Option<First>,
+    /// The problem that the log has already: one that is tried again and again is told once.
+    told: Option<String>,
 }
 
 impl State {
@@ -86,17 +88,23 @@ impl State {
 #[derive(Debug)]
 pub struct NdiLibraryChoice {
     state: Mutex<State>,
-    mark: StartMark,
+    mark: Arc<StartMark>,
 }
 
 impl NdiLibraryChoice {
     pub fn new(end: End, wanted: Library, mark: PathBuf) -> Self {
+        Self::under(Arc::new(StartMark::new(end, mark)), wanted)
+    }
+
+    /// One of several under the same mark: what one of them finds wrong is no verdict for the others,
+    /// but a library that ended the program is left alone by all.
+    pub fn under(mark: Arc<StartMark>, wanted: Library) -> Self {
         let choice = Self {
             state: Mutex::new(State {
                 wanted,
                 ..State::default()
             }),
-            mark: StartMark::new(end, mark),
+            mark,
         };
         choice.stopped();
         choice
@@ -111,7 +119,7 @@ impl NdiLibraryChoice {
     pub fn want(&self, library: Library) {
         let mut s = self.lock();
         s.wanted = library;
-        (s.refused, s.no_sdk) = (None, None);
+        (s.refused, s.no_sdk, s.told) = (None, None, None);
         self.mark.clear();
     }
 
@@ -119,7 +127,7 @@ impl NdiLibraryChoice {
     /// a library that ended a process.
     pub fn stopped(&self) {
         let mut s = self.lock();
-        (s.used, s.no_sdk) = (None, None);
+        (s.used, s.no_sdk, s.told) = (None, None, None);
         let ended = self.mark.names(s.wanted.name());
         s.refused = ended.then_some(Refused::EndedTheProgram);
     }
@@ -156,10 +164,12 @@ impl NdiLibraryChoice {
     ) -> Result<S, String> {
         let name = library.name();
         // before the start: at the limit nothing can be written any more
-        tracing::info!(
-            "{}: {name} starts; after {START_LIMIT_S} s without an end the program ends (exit {EXIT_CODE}) and comes back with the NDI SDK (vstack#154)",
-            self.mark.end().name()
-        );
+        if self.lock().told.is_none() {
+            tracing::info!(
+                "{}: {name} starts; after {START_LIMIT_S} s without an end the program ends (exit {EXIT_CODE}) and comes back with the NDI SDK (vstack#154)",
+                self.mark.end().name()
+            );
+        }
         self.mark.run(name, start)?.map_err(|e| format!("{e:#}"))
     }
 
@@ -198,12 +208,25 @@ impl NdiLibraryChoice {
             _ => Ok(library),
         });
         let used = ready.unwrap_or(Library::Sdk);
-        let whose = self.mark.end().name();
-        tracing::info!("{whose}: now with {} (vstack#154)", used.name());
-        if let (_, Some(why)) = self.now() {
-            tracing::warn!("{whose}: {why} (vstack#154)");
+        if self.lock().told.is_none() {
+            let whose = self.mark.end().name();
+            tracing::info!("{whose}: now with {} (vstack#154)", used.name());
         }
+        self.tell();
         used
+    }
+
+    /// Tells the log a problem that it does not have yet.
+    fn tell(&self) {
+        let (_, problem) = self.now();
+        let mut s = self.lock();
+        if s.told == problem {
+            return;
+        }
+        if let Some(why) = &problem {
+            tracing::warn!("{}: {why} (vstack#154)", self.mark.end().name());
+        }
+        s.told = problem;
     }
 
     /// Whether a receiver or a search that uses `library` has to end, because the config wants another
@@ -249,12 +272,17 @@ impl NdiLibraryChoice {
             },
         );
         match connected {
-            Ok(ndi) => Ok(Receiver {
-                ndi,
-                trial: trial.into_inner(),
-                pictures: false,
-                choice: self,
-            }),
+            Ok(ndi) => {
+                if library == Library::Sdk {
+                    self.lock().no_sdk = None;
+                }
+                Ok(Receiver {
+                    ndi,
+                    trial: trial.into_inner(),
+                    pictures: false,
+                    choice: self,
+                })
+            }
             Err(e) => {
                 // not for want of a source: the library gave no finder, or no receiver
                 if !stopped.get() && (found || !searched) {
@@ -281,7 +309,7 @@ impl NdiLibraryChoice {
         }
         drop(s);
         let end = self.mark.end();
-        let mark = self.mark.put(library.name(), end == End::Screens);
+        let mark = self.mark.put(library.name(), end.is_all_there_is());
         let mark = mark.map_err(|e| tracing::warn!("{}: {e}", end.name()));
         Some(Trial {
             _mark: mark.ok()?,
@@ -299,6 +327,7 @@ impl NdiLibraryChoice {
             let mut s = self.lock();
             if s.used == Some(t.library) {
                 s.passed = s.passed.max(Some(t.what));
+                s.told = None;
             }
         }
     }
@@ -311,9 +340,8 @@ impl NdiLibraryChoice {
             let mut s = self.lock();
             s.no_sdk = s.refused.is_some().then_some(why);
         } else {
-            let whose = self.mark.end().name();
-            tracing::warn!("{whose}: {} failed: {why}", library.name());
             self.note(library, Library::Sdk, Some(Refused::Failed(why)));
+            self.tell();
         }
     }
 
