@@ -963,7 +963,7 @@ async fn the_cpu_set_is_saved_applied_and_its_refusal_warned() {
     let (code, _) = call(&s, "PUT", "/api/config", &cfg.to_json()).await;
     assert_eq!(code, StatusCode::OK);
     let saved = crate::config::load(&s.config_path).unwrap();
-    assert_eq!(saved.cpus, Some(vec![0, 1]));
+    assert_eq!(saved.0.cpus, Some(vec![0, 1]));
     let until = |want: serde_json::Value| {
         let s = s.clone();
         async move {
