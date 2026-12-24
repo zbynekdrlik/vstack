@@ -649,6 +649,8 @@ mod tests {
         let refused = "nstack cannot be used: no file";
         let problem = |rest: &str| Some(format!("{refused}{rest}"));
         assert_eq!(c.problem(), problem("; the NDI SDK is used"));
+        let told = || c.lock().told.clone();
+        assert_eq!(told().as_deref(), Some(refused));
         c.failed(Sdk, "none here");
         assert_eq!(c.problem(), problem("; nor can the NDI SDK: none here"));
         assert!(!c.changes() && !c.moves_on(Sdk), "not before a pause");
@@ -658,6 +660,8 @@ mod tests {
         c.failed(Sdk, "none here");
         assert_eq!(c.for_search(load), Nstack);
         assert_eq!(c.problem(), None);
+        c.failed(Nstack, "no receiver");
+        assert_eq!(told(), Some("nstack cannot be used: no receiver".into()));
         // one that ended the program would end it again
         c.stopped();
         std::fs::write(dir.path().join("mark"), "nstack").unwrap();

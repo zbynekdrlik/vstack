@@ -10,10 +10,10 @@ use av_ndi::start_mark::End;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// nstack with the source "TEST (program)" and its pictures. Files beside it take something away: `gone`
+/// A library with the source "TEST (program)" and its pictures. Files beside it take something away: `gone`
 /// the source, `dark` the pictures, `no-finder` and `no-receiver` these. `log` gets a line for each search and each receiver, with `marked`
 /// while the file `mark` stands.
-fn stand_in(folder: &Path) {
+fn stand_in(folder: &Path, file: &str) {
     let mut code = format!(
         r#"
         #include <stdint.h>
@@ -81,11 +81,11 @@ fn stand_in(folder: &Path) {
     ] {
         code += &format!("long NDIlib_{name}(void) {{ return 1; }}\n");
     }
-    let source = folder.join("libnstack.c");
+    let source = folder.join(file).with_extension("c");
     std::fs::write(&source, code).unwrap();
     let made = std::process::Command::new("cc")
         .args(["-w", "-shared", "-fPIC", "-o"])
-        .args([&folder.join("libnstack.so"), &source])
+        .args([&folder.join(file), &source])
         .status();
     assert!(made.expect("cc, which cargo needs too").success());
 }
@@ -99,8 +99,13 @@ impl Bench {
     /// `end` wants nstack.
     fn new(end: End) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        stand_in(dir.path());
-        std::env::set_var("NSTACK_DIR", dir.path());
+        for (variable, file) in [
+            ("NSTACK_DIR", "libnstack.so"),
+            ("NDI_RUNTIME_DIR_V6", "libndi.so.6"),
+        ] {
+            stand_in(dir.path(), file);
+            std::env::set_var(variable, dir.path());
+        }
         let choice = NdiLibraryChoice::new(end, Nstack, dir.path().join("mark"));
         Self { choice, dir }
     }
@@ -128,13 +133,18 @@ impl Bench {
     /// Searches while `keep` holds.
     fn connect(&self, keep: impl Fn() -> bool) -> anyhow::Result<Receiver<'_>> {
         assert_eq!(self.choice.for_search(load), Nstack);
-        self.search(20, keep)
+        self.search(Nstack, 20, keep)
     }
 
-    /// The same for so many seconds, with nstack as it is.
-    fn search(&self, seconds: u32, keep: impl Fn() -> bool) -> anyhow::Result<Receiver<'_>> {
+    /// The same for so many seconds, with `library` as it is.
+    fn search(
+        &self,
+        library: NdiLibrary,
+        seconds: u32,
+        keep: impl Fn() -> bool,
+    ) -> anyhow::Result<Receiver<'_>> {
         let options = RecvOptions {
-            library: Nstack,
+            library,
             ..RecvOptions::default()
         };
         self.choice
@@ -241,7 +251,7 @@ fn a_search_that_ends_is_the_library_s_fault_only_when_it_gave_nothing() {
     assert_eq!(refused(), None, "another one is wanted");
     b.choice.want(Nstack);
     b.put("gone");
-    assert!(b.search(0, || true).is_err());
+    assert!(b.search(Nstack, 0, || true).is_err());
     assert_eq!(refused(), None, "no source");
     b.remove("gone");
 
@@ -255,14 +265,20 @@ fn a_search_that_ends_is_the_library_s_fault_only_when_it_gave_nothing() {
         b.choice.want(Nstack);
         b.choice.for_search(load);
         b.put(taken);
-        assert!(b.search(20, || true).is_err());
+        assert!(b.search(Nstack, 20, || true).is_err());
         let why = refused().unwrap();
         let what = taken.strip_prefix("no-").unwrap();
         assert!(
             why.contains(what) && why.ends_with("the NDI SDK is used"),
             "{why}"
         );
+        // the SDK's turn, and it gives nothing either; then it does
+        assert!(b.search(Sdk, 20, || true).is_err());
+        let neither = refused().unwrap();
+        assert!(neither.contains("; nor can the NDI SDK: "), "{neither}");
         b.remove(taken);
+        drop(b.search(Sdk, 20, || true).unwrap());
+        assert_eq!(refused(), Some(why));
     }
     assert!(!b.marked());
 }
