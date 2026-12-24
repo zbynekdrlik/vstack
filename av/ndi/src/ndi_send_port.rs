@@ -54,8 +54,9 @@ pub(super) fn created<T>(create: impl FnOnce() -> T) -> (T, Option<u16>) {
 /// between the SDK's `listen` and this has it only when this is called again after it was accepted.
 pub(super) fn reset_at_close(port: u16) {
     let done = each_socket(|fd| {
-        let has_it = || sockopt::socket_linger(fd) == Ok(Some(Duration::ZERO));
-        if own_port(fd) == Some(port) && !has_it() {
+        // its port last, right before it is set: the number may be another socket's by now
+        let has_it = sockopt::socket_linger(fd) == Ok(Some(Duration::ZERO));
+        if !has_it && own_port(fd) == Some(port) {
             let _ = sockopt::set_socket_linger(fd, Some(Duration::ZERO));
         }
     });

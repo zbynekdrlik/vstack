@@ -703,6 +703,10 @@ fn a_file_is_read_without_what_is_not_known_and_a_put_is_not() {
     assert_eq!(Config::from_file(v1), Ok((from_json, nothing)));
     let v3 = Config::from_file(r#"{"version": 3, "sleep": 1}"#).unwrap_err();
     assert!(v3.starts_with("version 3: this build reads"), "{v3}");
+    // what was left out may be why the rest does not fit
+    assert!(v3.ends_with(" (left out before: sleep)"), "{v3}");
+    let v3 = Config::from_file(r#"{"version": 3}"#).unwrap_err();
+    assert!(!v3.contains("left out"), "{v3}");
 }
 
 /// vstack#159: one screen's choice that a newer version has must not cost all screens their settings.

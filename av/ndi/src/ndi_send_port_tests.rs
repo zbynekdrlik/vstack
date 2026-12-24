@@ -121,7 +121,7 @@ fn a_program_that_is_killed_leaves_its_senders_port_free() {
 }
 
 /// vstack#157, measured by vswitcher: after a crash the receivers knock already when the next sender
-/// begins to listen. Such a connection ends before the listener has its setting.
+/// begins to listen. Such a connection is made before the listener has its setting.
 #[test]
 fn a_receiver_that_was_waiting_for_the_sender_does_not_keep_its_port_either() {
     // another connection of the same program, which ends as it always did

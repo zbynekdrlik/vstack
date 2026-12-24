@@ -514,8 +514,9 @@ impl Config {
     }
 
     /// The same for the service's own file, which a newer version may have saved: what this one does
-    /// not know, a key or a choice, is left out, and its paths come with the config (vstack#159). A
-    /// number outside the bounds still refuses the file.
+    /// not know, a key or a choice, is left out, and its paths come with the config (vstack#159). What
+    /// else does not fit, such as a number outside the bounds or a mode of a new form, still refuses
+    /// the file.
     pub fn from_file(s: &str) -> Result<(Self, Vec<String>), String> {
         let mut v = serde_json::from_str(s).map_err(|e| format!("config: {e}"))?;
         let left_out = if v_is(&v, CONFIG_VERSION_V1) {
@@ -523,7 +524,11 @@ impl Config {
         } else {
             schema::take_unknown(&mut v)
         };
-        Ok((Self::from_value(v)?, left_out))
+        match Self::from_value(v) {
+            Ok(config) => Ok((config, left_out)),
+            Err(e) if left_out.is_empty() => Err(e),
+            Err(e) => Err(format!("{e} (left out before: {})", left_out.join(", "))),
+        }
     }
 
     fn from_value(v: serde_json::Value) -> Result<Self, String> {
