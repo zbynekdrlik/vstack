@@ -907,23 +907,25 @@ fn clear_lets_every_held_frame_go() {
     assert_eq!(c.totals().video_dropped, 0, "cleared frames are not drops");
 }
 
-/// vstack#51: the receiver asks for UYVY only while the output scans out packed YUV, and takes
-/// the stream `video.bandwidth` names; the input starts on BGRX until an output says otherwise.
+/// vstack#51: the receiver asks for UYVY only while the output scans out packed YUV, in the library's own
+/// form (vstack#170) until a source gave what this program does not draw, and takes the stream
+/// `video.bandwidth` names; the input starts on BGRX until an output says otherwise.
 #[test]
 fn the_receiver_asks_for_what_the_output_scans_out_and_the_stream_configured() {
     let mut v = VideoSettings::default();
-    assert_eq!(recv_options(&v, false), RecvOptions::default());
+    assert_eq!(recv_options(&v, false, false), RecvOptions::default());
+    assert_eq!(recv_options(&v, false, true), RecvOptions::default());
     assert_eq!(
-        recv_options(&v, true),
+        recv_options(&v, true, false),
         RecvOptions {
-            color: RecvColor::UyvyBgra,
+            color: RecvColor::UyvyUyva,
             bandwidth: RecvBandwidth::Highest,
             library: NdiLibrary::Sdk,
         }
     );
     v.bandwidth = VideoBandwidth::Preview;
     assert_eq!(
-        recv_options(&v, false),
+        recv_options(&v, false, false),
         RecvOptions {
             color: RecvColor::BgrxBgra,
             bandwidth: RecvBandwidth::Lowest,
@@ -931,7 +933,7 @@ fn the_receiver_asks_for_what_the_output_scans_out_and_the_stream_configured() {
         }
     );
     assert_eq!(
-        recv_options(&v, true),
+        recv_options(&v, true, true),
         RecvOptions {
             color: RecvColor::UyvyBgra,
             bandwidth: RecvBandwidth::Lowest,
@@ -939,7 +941,7 @@ fn the_receiver_asks_for_what_the_output_scans_out_and_the_stream_configured() {
         }
     );
     v.library = VideoLibrary::Nstack;
-    assert_eq!(recv_options(&v, true).library, NdiLibrary::Nstack);
+    assert_eq!(recv_options(&v, true, false).library, NdiLibrary::Nstack);
 }
 
 /// vstack#51: the input learns the screen's format once, at the first open or failure; a
@@ -1430,7 +1432,7 @@ fn the_sinks_move_their_generation_on_each_change() {
 #[test]
 fn a_screen_is_cleared_only_by_the_receiver_showing_it() {
     let s = sink("HDMI-A-1");
-    let opts = recv_options(&VideoSettings::default(), true);
+    let opts = recv_options(&VideoSettings::default(), true, false);
     // given to receiver 7 by the supervisor, shown by it once it joins
     join(7, &s, "STRIH-SNV (program)", opts, VideoBandwidth::Preview);
     assert_eq!(s.counters.source(), None, "not given to 7 yet");
@@ -1494,7 +1496,7 @@ fn a_screen_moved_to_another_receiver_is_never_left_reset() {
     // status names 2's source. One leaving thread for every round: a thread per round would
     // map and unmap a stack each time, which other tests reading /proc/self/maps would see.
     const ROUNDS: usize = 20_000;
-    let opts = recv_options(&VideoSettings::default(), false);
+    let opts = recv_options(&VideoSettings::default(), false, false);
     let screens: Vec<Arc<Sink<ReceivedFrame>>> = (0..ROUNDS).map(|_| sink("HDMI-A-1")).collect();
     let go = Arc::new(std::sync::Barrier::new(2));
     let leaving = {
@@ -1586,7 +1588,7 @@ fn a_screen_moved_away_and_back_before_its_receiver_looks_is_still_fed() {
     // vstack#67 review: two quick PUTs move screen S from receiver 1 (F) to 2 (G) and back.
     // F looks at its list only after both, so it still lists S and never joins it again; G
     // joins and leaves it meanwhile, in either order against the second PUT. S must stay F's.
-    let opts = recv_options(&VideoSettings::default(), false);
+    let opts = recv_options(&VideoSettings::default(), false, false);
     let f = Show {
         source: "F",
         options: opts,
@@ -1620,7 +1622,7 @@ fn a_screen_moved_away_and_back_before_its_receiver_looks_is_still_fed() {
 fn a_receiver_puts_nothing_into_a_screen_given_to_another() {
     // vstack#67 review: between the PUT that moves S to receiver 2 and the moment receiver 1
     // sees it, receiver 1 must not put a picture or sound into S, nor drop its picture's wait.
-    let opts = recv_options(&VideoSettings::default(), false);
+    let opts = recv_options(&VideoSettings::default(), false, false);
     let (f, g) = (
         Show {
             source: "F",
@@ -1717,7 +1719,7 @@ fn a_first_connect_stops_waiting_at_the_first_rgb_screen() {
 
 #[test]
 fn a_shared_source_sends_its_sound_to_every_screen_it_feeds() {
-    let opts = recv_options(&VideoSettings::default(), false);
+    let opts = recv_options(&VideoSettings::default(), false, false);
     let f = Show {
         source: "F",
         options: opts,
@@ -1764,7 +1766,7 @@ fn a_first_connect_waits_once_however_many_screens_are_still_opening() {
 fn a_screen_taken_back_from_another_receiver_gets_a_fresh_sound_path() {
     // vstack#67 review: S moved F -> G -> F before F looked keeps F's old sound path (its
     // alignment streak, its limiter), though G's take-over cleared S's wait and counters
-    let opts = recv_options(&VideoSettings::default(), false);
+    let opts = recv_options(&VideoSettings::default(), false, false);
     let f = Show {
         source: "F",
         options: opts,
@@ -1797,7 +1799,7 @@ fn a_screen_taken_back_from_another_receiver_gets_a_fresh_sound_path() {
 fn a_screen_taken_back_gets_a_fresh_sound_path_when_a_picture_comes_first() {
     // vstack#67 review 4: the take-back's first step was a picture, which dropped the "first"
     // flag, so the next sound kept F's stale streak and limiter
-    let opts = recv_options(&VideoSettings::default(), false);
+    let opts = recv_options(&VideoSettings::default(), false, false);
     let f = Show {
         source: "F",
         options: opts,
@@ -1858,7 +1860,7 @@ fn a_cleared_queue_counts_no_underrun_until_it_plays_again() {
 #[test]
 fn a_screen_left_or_taken_over_plays_none_of_the_old_sources_queued_sound() {
     // vstack#67 review: the queued samples of the source a screen left played before the new one
-    let opts = recv_options(&VideoSettings::default(), false);
+    let opts = recv_options(&VideoSettings::default(), false, false);
     let c = Counters::default();
     for taken_over in [false, true] {
         let s = fed_sink("HDMI-A-1");
@@ -1884,7 +1886,7 @@ fn a_screen_left_or_taken_over_plays_none_of_the_old_sources_queued_sound() {
 #[test]
 fn a_screen_its_source_left_keeps_its_last_picture() {
     let s = sink("HDMI-A-1");
-    let opts = recv_options(&VideoSettings::default(), false);
+    let opts = recv_options(&VideoSettings::default(), false, false);
     assign(&s, 7);
     join(7, &s, "STRIH-SNV (2ME PGM)", opts, VideoBandwidth::Full);
     let pool = Pool::new(3, 4);
@@ -2313,7 +2315,7 @@ fn the_flip_thread_leaves_out_a_wall_s_late_picture_and_counts_one_apart() {
 
 #[test]
 fn two_pictures_at_once_both_wait_on_a_wall() {
-    let options = recv_options(&VideoSettings::default(), false);
+    let options = recv_options(&VideoSettings::default(), false, false);
     let show = Show {
         source: "F",
         options,

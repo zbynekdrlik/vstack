@@ -224,6 +224,7 @@ const NDILIB_FRAME_TYPE_ERROR: c_int = 4;
 // this receiver has always requested and handles — label-only fix, behavior unchanged).
 const NDILIB_RECV_COLOR_FORMAT_BGRX_BGRA: c_int = 0;
 const NDILIB_RECV_COLOR_FORMAT_UYVY_BGRA: c_int = 1;
+const NDILIB_RECV_COLOR_FORMAT_FASTEST: c_int = 100;
 
 // Bandwidth (Processing.NDI.Recv.h): lowest = the source's low-bandwidth proxy stream.
 const NDILIB_RECV_BANDWIDTH_HIGHEST: c_int = 100;
@@ -1698,6 +1699,11 @@ impl NdiReceiver {
     /// The pixel format and stream this receiver was created with.
     pub fn options(&self) -> RecvOptions {
         self.options
+    }
+
+    /// What came that this receiver does not lend.
+    pub fn refused(&self) -> Option<&str> {
+        None
     }
 
     /// The exact name of the NDI source this receiver connected to.

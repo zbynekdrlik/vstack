@@ -790,7 +790,7 @@ fn strih_ip() -> Option<IpAddr> {
 /// What the NDI receiver asks for (vstack#51): UYVY while the output scans out packed YUV (no
 /// conversion in the SDK, half the bytes), else BGRX as before; the stream `video.bandwidth`
 /// picks, with the library that `video.library` picks (vstack#154).
-pub fn recv_options(video: &VideoSettings, yuv_out: bool) -> RecvOptions {
+pub fn recv_options(video: &VideoSettings, yuv_out: bool, _converted: bool) -> RecvOptions {
     RecvOptions {
         color: if yuv_out {
             RecvColor::UyvyBgra
@@ -1269,7 +1269,7 @@ pub fn run_feed(
             return;
         }
         video.library = for_search(library);
-        let options = recv_options(&video, yuv);
+        let options = recv_options(&video, yuv, false);
         let mut receiver = match connect(library, source.as_deref(), options, &running) {
             Ok(receiver) => receiver,
             Err(_) if !running.load(Ordering::Relaxed) => return,
@@ -1348,10 +1348,11 @@ pub fn run_feed(
                 break;
             }
             let rx = &mut receiver.ndi;
-            let current = rx.options() == recv_options(&video, true);
+            let current = rx.options() == recv_options(&video, true, false);
             let want = recv_options(
                 &video,
                 live_yuv(current, fed.iter().map(|f| f.sink.shared.live_output())),
+                false,
             );
             if want != rx.options() {
                 // the outputs opened in another format: ask the SDK for the one they scan out

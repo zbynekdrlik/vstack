@@ -138,7 +138,7 @@ fn a_receiver_hands_frames_to_a_lone_screen_without_an_allocation() {
     assign(&sink, 1);
     let show = Show {
         source: "STRIH-SNV (program)",
-        options: recv_options(&Default::default(), false),
+        options: recv_options(&Default::default(), false, false),
         bandwidth: Default::default(),
     };
     let mut frames: Vec<ReceivedFrame> = (0..20).map(|i| frame(i as u8)).collect();

@@ -3,7 +3,8 @@
 
 use super::{
     NdiLibrary, NDILIB_RECV_BANDWIDTH_HIGHEST, NDILIB_RECV_BANDWIDTH_LOWEST,
-    NDILIB_RECV_COLOR_FORMAT_BGRX_BGRA, NDILIB_RECV_COLOR_FORMAT_UYVY_BGRA,
+    NDILIB_RECV_COLOR_FORMAT_BGRX_BGRA, NDILIB_RECV_COLOR_FORMAT_FASTEST,
+    NDILIB_RECV_COLOR_FORMAT_UYVY_BGRA,
 };
 use std::ffi::c_int;
 
@@ -16,6 +17,10 @@ pub enum RecvColor {
     /// UYVY (4:2:2, 2 bytes a pixel, NDI's codec's own output: no conversion in the SDK), or
     /// BGRA for a frame with alpha.
     UyvyBgra,
+    /// The library's own form, which it converts nothing for (the SDK's `fastest`): UYVY, with alpha
+    /// behind it for a frame with alpha, which is not lent ([`super::HeldVideo`]). An interlaced source
+    /// comes as single fields and another format may come: [`super::NdiReceiver::refused`].
+    UyvyUyva,
 }
 
 impl RecvColor {
@@ -24,14 +29,16 @@ impl RecvColor {
         match self {
             Self::BgrxBgra => NDILIB_RECV_COLOR_FORMAT_BGRX_BGRA,
             Self::UyvyBgra => NDILIB_RECV_COLOR_FORMAT_UYVY_BGRA,
+            Self::UyvyUyva => NDILIB_RECV_COLOR_FORMAT_FASTEST,
         }
     }
 
-    /// The SDK's name for it.
+    /// The SDK's name for it; for its `fastest` what that gives.
     pub fn name(self) -> &'static str {
         match self {
             Self::BgrxBgra => "BGRX_BGRA",
             Self::UyvyBgra => "UYVY_BGRA",
+            Self::UyvyUyva => "UYVY_UYVA",
         }
     }
 }
