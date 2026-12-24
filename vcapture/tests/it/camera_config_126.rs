@@ -363,7 +363,7 @@ fn a_library_that_ended_the_camera_is_not_started_again() {
 
         let file = dir.path().join("config.json");
         let r = rig(file.clone());
-        let why = "nstack cannot be used: its last start ended the program; \
+        let why = "nstack cannot be used: its last start ended the program or did not come back; \
                    to try it again, set the library to sdk and back";
         let refused = (Some(Library::Sdk), Some(why.to_string()));
         assert_eq!(r.api.ndi_library().open(starts), Ok(Library::Sdk));
