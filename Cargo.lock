@@ -875,8 +875,8 @@ dependencies = [
 
 [[package]]
 name = "dstack-resample"
-version = "0.6.316"
-source = "git+https://github.com/zbynekdrlik/dstack?tag=v0.6.316#379ac34d55f1c6d17a786c81f9d3fe6a77a54ecc"
+version = "1.0.0"
+source = "git+https://github.com/zbynekdrlik/dstack?tag=v1.0.0#23f32ba3b192b3e254177ec25391fffce40431a5"
 dependencies = [
  "rubato",
 ]
