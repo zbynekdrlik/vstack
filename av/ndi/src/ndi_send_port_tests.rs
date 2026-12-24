@@ -11,6 +11,9 @@ pub(super) struct SdkSocket {
     first: u16,
     listener: Option<TcpListener>,
     accepted: Vec<TcpStream>,
+    /// A receiver that connects as soon as the sender listens.
+    waiting: bool,
+    early: Option<TcpStream>,
 }
 
 /// As the SDK binds: what a connection of before still holds is not to be had.
@@ -28,11 +31,16 @@ impl SdkSocket {
             first: 5961 + (std::process::id() % 900) as u16,
             listener: None,
             accepted: Vec::new(),
+            waiting: false,
+            early: None,
         }
     }
 
     pub(super) fn create(&mut self) {
         self.listener = (self.first..).find_map(|port| plain(port).ok());
+        if self.waiting {
+            self.early = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port())).ok();
+        }
     }
 
     pub(super) fn destroy(&mut self) {
@@ -108,6 +116,40 @@ fn a_program_that_is_killed_leaves_its_senders_port_free() {
         let end = r.join().unwrap().map_err(|e| e.kind());
         assert_eq!(end, Err(ErrorKind::ConnectionReset));
     }
+    plain(port).expect("the port is free at once");
+    drop(s);
+}
+
+/// vstack#157, measured by vswitcher: after a crash the receivers knock already when the next sender
+/// begins to listen. Such a connection ends before the listener has its setting.
+#[test]
+fn a_receiver_that_was_waiting_for_the_sender_does_not_keep_its_port_either() {
+    with_fake(|f| {
+        f.create_result = SENDER;
+        let mut socket = SdkSocket::new();
+        socket.waiting = true;
+        f.socket = Some(socket);
+    });
+    let rate = FrameRate {
+        numerator: 60,
+        denominator: 1,
+    };
+    let mut s = NdiSender::with_lib(fake_lib(), "CAM-T (usb)", rate).unwrap();
+    let port = taken();
+    let mut early = with_fake(|f| {
+        let socket = f.socket.as_mut().unwrap();
+        let accepted = socket.listener.as_ref().unwrap().accept().unwrap();
+        socket.accepted.push(accepted.0);
+        socket.early.take().unwrap()
+    });
+    // what a program that sends does all the time
+    s.last_reannounce_check -= crate::reannounce::REANNOUNCE_POLL_INTERVAL;
+    let same = s.reannounce.announced().clone();
+    assert!(!s.maybe_reannounce_with(|| same).unwrap());
+
+    drop(with_fake(|f| f.socket.take()));
+    let end = early.read(&mut [0; 1]).map_err(|e| e.kind());
+    assert_eq!(end, Err(ErrorKind::ConnectionReset));
     plain(port).expect("the port is free at once");
     drop(s);
 }
