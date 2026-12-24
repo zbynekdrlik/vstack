@@ -160,21 +160,29 @@ impl StartMark {
                 libc::signal(libc::SIGALRM, handler);
             }
         });
-        let written = {
+        let end = self.end as usize;
+        let ends = || TAKEN[end].load(Ordering::SeqCst);
+        {
             let mut starts = self.starts();
-            *starts += 1;
-            if *starts == 1 {
-                let path = self.path.as_ptr().cast_mut();
-                STANDING[self.end as usize].store(path, Ordering::SeqCst);
-                std::fs::write(&self.file, name)
-            } else {
-                Ok(())
+            if *starts == 0 {
+                STANDING[end].store(self.path.as_ptr().cast_mut(), Ordering::SeqCst);
+                // looked at before the write too: after it the process may not live to take it back
+                let written = if ends() {
+                    Ok(())
+                } else {
+                    std::fs::write(&self.file, name)
+                };
+                if let Err(e) = written {
+                    STANDING[end].store(null_mut(), Ordering::SeqCst);
+                    self.remove();
+                    return Err(format!("{} not written: {e}", self.file.display()));
+                }
             }
-        };
-        // its drop takes back what was done, and needs the count for it
+            *starts += 1;
+        }
+        // its drop needs the count
         let standing = Standing(self);
-        written.map_err(|e| format!("{} not written: {e}", self.file.display()))?;
-        if TAKEN[self.end as usize].load(Ordering::SeqCst) {
+        if ends() {
             return Err("vcapture ends".into());
         }
         Ok(standing)

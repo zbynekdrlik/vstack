@@ -739,8 +739,8 @@ impl PreviewReceiver<'_> {
     }
 
     /// The first picture takes the mark down, or a while without a crash: a source that sends nothing is
-    /// no fault, and what ends vcapture later is not the library's. If its first picture crashes after
-    /// that, the next start finds that source with the mark up.
+    /// no fault, and what ends vcapture later is not the library's. A first picture that crashes after
+    /// that costs a start more: the next one meets it with the mark up, unless it is late again.
     fn goes_on(&mut self, picture: bool) {
         let done = |(_, since): &mut (_, Instant)| picture || since.elapsed() >= CRASHES_WITHIN;
         if self.mark.take_if(done).is_some() {
