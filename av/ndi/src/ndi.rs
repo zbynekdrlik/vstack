@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use libloading::Library;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
 
@@ -230,6 +229,10 @@ const NDILIB_RECV_COLOR_FORMAT_UYVY_BGRA: c_int = 1;
 const NDILIB_RECV_BANDWIDTH_HIGHEST: c_int = 100;
 const NDILIB_RECV_BANDWIDTH_LOWEST: c_int = 0;
 
+#[path = "ndi_library.rs"]
+mod library;
+pub use library::NdiLibrary;
+
 #[path = "ndi_recv_options.rs"]
 mod recv_options;
 pub use recv_options::{RecvBandwidth, RecvColor, RecvOptions};
@@ -336,63 +339,6 @@ struct NdiLib {
 }
 
 impl NdiLib {
-    fn load() -> Result<Self> {
-        // Search paths for NDI library
-        let search_paths = [
-            // Environment variable paths
-            std::env::var("NDI_RUNTIME_DIR_V6").ok(),
-            std::env::var("NDI_RUNTIME_DIR_V5").ok(),
-            std::env::var("NDI_RUNTIME_DIR").ok(),
-            // Standard paths
-            Some("/usr/lib/ndi".to_string()),
-            Some("/usr/local/lib/ndi".to_string()),
-            Some("/opt/ndi/lib".to_string()),
-            // Current directory
-            Some(".".to_string()),
-        ];
-
-        let lib_names = ["libndi.so.6", "libndi.so.5", "libndi.so"];
-
-        let mut last_error = None;
-
-        for path in search_paths.iter().flatten() {
-            for lib_name in &lib_names {
-                let lib_path = Path::new(path).join(lib_name);
-                if lib_path.exists() {
-                    tracing::debug!("Trying NDI library: {:?}", lib_path);
-                    match unsafe { Library::new(&lib_path) } {
-                        Ok(lib) => {
-                            return Self::init_from_library(lib).with_context(|| {
-                                format!("Failed to initialize NDI from {:?}", lib_path)
-                            });
-                        }
-                        Err(e) => {
-                            last_error = Some(e);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Try system-wide library search
-        for lib_name in &lib_names {
-            tracing::debug!("Trying system NDI library: {}", lib_name);
-            match unsafe { Library::new(*lib_name) } {
-                Ok(lib) => {
-                    return Self::init_from_library(lib)
-                        .context("Failed to initialize NDI from system library");
-                }
-                Err(e) => {
-                    last_error = Some(e);
-                }
-            }
-        }
-
-        Err(last_error
-            .map(|e| anyhow::anyhow!("Failed to load NDI library: {}", e))
-            .unwrap_or_else(|| anyhow::anyhow!("NDI library not found")))
-    }
-
     fn init_from_library(library: Library) -> Result<Self> {
         unsafe {
             // Load required symbols and extract raw function pointers immediately
@@ -1388,7 +1334,7 @@ impl NdiReceiver {
         F: FnMut(&[crate::preview_source::DiscoveredSource], bool) -> Option<String>,
     {
         Self::connect_with_lib_options(
-            Arc::new(NdiLib::load()?),
+            Arc::new(NdiLib::open(options.library)?),
             timeout_secs,
             label,
             options,

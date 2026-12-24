@@ -97,6 +97,21 @@ fn a_sender_that_ends_with_receivers_connected_leaves_its_port_free() {
     plain(port).expect("the port is free at once");
 }
 
+/// vstack#157: nobody shuts the connections of a killed program down, the kernel closes them.
+#[test]
+fn a_program_that_is_killed_leaves_its_senders_port_free() {
+    let s = sender();
+    let port = taken();
+    let receivers = [receiver(), receiver()];
+    drop(with_fake(|f| f.socket.take()));
+    for r in receivers {
+        let end = r.join().unwrap().map_err(|e| e.kind());
+        assert_eq!(end, Err(ErrorKind::ConnectionReset));
+    }
+    plain(port).expect("the port is free at once");
+    drop(s);
+}
+
 #[test]
 fn a_re_announced_sender_can_have_its_port_again() {
     let mut s = sender();

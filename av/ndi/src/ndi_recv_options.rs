@@ -2,7 +2,7 @@
 //! streams it takes. The SDK's values are `Processing.NDI.Recv.h`'s (DistroAV's public copy).
 
 use super::{
-    NDILIB_RECV_BANDWIDTH_HIGHEST, NDILIB_RECV_BANDWIDTH_LOWEST,
+    NdiLibrary, NDILIB_RECV_BANDWIDTH_HIGHEST, NDILIB_RECV_BANDWIDTH_LOWEST,
     NDILIB_RECV_COLOR_FORMAT_BGRX_BGRA, NDILIB_RECV_COLOR_FORMAT_UYVY_BGRA,
 };
 use std::ffi::c_int;
@@ -62,6 +62,8 @@ impl RecvBandwidth {
 pub struct RecvOptions {
     pub color: RecvColor,
     pub bandwidth: RecvBandwidth,
+    /// Which library receives.
+    pub library: NdiLibrary,
 }
 
 #[cfg(test)]
@@ -80,7 +82,8 @@ mod tests {
             RecvOptions::default(),
             RecvOptions {
                 color: RecvColor::BgrxBgra,
-                bandwidth: RecvBandwidth::Highest
+                bandwidth: RecvBandwidth::Highest,
+                library: NdiLibrary::Sdk,
             }
         );
         assert_eq!(RecvColor::BgrxBgra.name(), "BGRX_BGRA");

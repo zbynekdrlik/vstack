@@ -7,7 +7,8 @@
 use crate::audio::{self, Queue};
 use crate::comeback::{is_black, Comeback, Returns, Step, LOST};
 use crate::config::{
-    AudioSettings, AudioSource, AudioSync, ScreenConfig, VideoBandwidth, VideoSettings,
+    AudioSettings, AudioSource, AudioSync, ScreenConfig, VideoBandwidth, VideoLibrary,
+    VideoSettings,
 };
 use crate::counters::{Counters, Lost};
 use crate::kms::{KmsOutput, Picture};
@@ -17,8 +18,8 @@ use crate::rate_match::RateMatch;
 use crate::sound_pause::{sound_length, Arrivals, Cause, Kind, PauseLog, PictureLength};
 use crate::wall::Seat;
 use av_ndi::ndi::{
-    Held, HeldVideo, NdiReceiver, ReceivedAudio, ReceivedFrame, RecvBandwidth, RecvColor,
-    RecvOptions,
+    Held, HeldVideo, NdiLibrary, NdiReceiver, ReceivedAudio, ReceivedFrame, RecvBandwidth,
+    RecvColor, RecvOptions,
 };
 use av_ndi::preview_source::{
     pick_preview_source, resolve_followed_preview_source, DiscoveredSource, DEFAULT_PREVIEW_SOURCE,
@@ -786,7 +787,7 @@ fn strih_ip() -> Option<IpAddr> {
 
 /// What the NDI receiver asks for (vstack#51): UYVY while the output scans out packed YUV (no
 /// conversion in the SDK, half the bytes), else BGRX as before; the stream `video.bandwidth`
-/// picks.
+/// picks, with the library that `video.library` picks (vstack#154).
 pub fn recv_options(video: &VideoSettings, yuv_out: bool) -> RecvOptions {
     RecvOptions {
         color: if yuv_out {
@@ -797,6 +798,10 @@ pub fn recv_options(video: &VideoSettings, yuv_out: bool) -> RecvOptions {
         bandwidth: match video.bandwidth {
             VideoBandwidth::Full => RecvBandwidth::Highest,
             VideoBandwidth::Preview => RecvBandwidth::Lowest,
+        },
+        library: match video.library {
+            VideoLibrary::Sdk => NdiLibrary::Sdk,
+            VideoLibrary::Nstack => NdiLibrary::Nstack,
         },
     }
 }
@@ -1256,9 +1261,10 @@ pub fn run_feed(
         warned = None;
         let name = rx.source_name().to_string();
         tracing::info!(
-            "input: connected to {name} ({}, {} stream)",
+            "input: connected to {name} ({}, {} stream, {})",
             options.color.name(),
-            video.bandwidth.name()
+            video.bandwidth.name(),
+            options.library.name()
         );
         *connected_to.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.clone());
         let show = Show {

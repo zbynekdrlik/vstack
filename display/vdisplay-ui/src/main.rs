@@ -397,6 +397,17 @@ fn App() -> impl IntoView {
                     </select>
                 </label>
                 <label>
+                    <span class="muted">"NDI library"</span>
+                    <select
+                        name="library"
+                        prop:value=move || form.with(|f| f.library.clone())
+                        on:change=move |ev| form.update(|f| f.library = event_target_value(&ev))
+                    >
+                        <option value="sdk">"NDI's own"</option>
+                        <option value="nstack">"nstack (ours)"</option>
+                    </select>
+                </label>
+                <label>
                     <span class="muted">"Sound source"</span>
                     <select
                         name="audio_source"

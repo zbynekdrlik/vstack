@@ -91,6 +91,13 @@ pub fn screen_schema() -> Value {
                         "enum": ["full", "preview"],
                         "default": d.video.bandwidth
                     },
+                    "library": {
+                        "title": "NDI library",
+                        "description": "sdk = NDI's own library; nstack = ours, which writes every lost picture, pause and reconnect into the log with its reason. The box needs the library's file: without it the input does not connect, and the log says so. A change reconnects the input.",
+                        "type": "string",
+                        "enum": ["sdk", "nstack"],
+                        "default": d.video.library
+                    },
                     "wall_reserve_ms": {
                         "title": "Wall reserve",
                         "description": "The outputs of one wall change their pictures in the same refresh: set the same reserve on each of its screens, and their sound to off. It is how long a picture waits after the earliest moment it could be shown, against uneven arrival: more = fewer lost pictures, a later wall. The sources must come from one sender (the pictures are matched by the moment it sent them). null = the screen plays alone.",
@@ -441,6 +448,22 @@ mod tests {
         let mut odd = serde_json::to_value(ScreenConfig::default()).unwrap();
         odd["video"]["bandwidth"] = "lowest".into();
         assert!(serde_json::from_value::<ScreenConfig>(odd).is_err());
+    }
+
+    /// vstack#154: the libraries are exactly the config's, each one taken.
+    #[test]
+    fn every_library_listed_is_a_library_and_every_library_is_listed() {
+        let s = screen_schema();
+        let listed = field(&s, "video.library")["enum"].as_array().unwrap();
+        let all = [VideoLibrary::Sdk, VideoLibrary::Nstack];
+        assert_eq!(listed.len(), all.len());
+        for (v, want) in listed.iter().zip(all) {
+            let mut c = serde_json::to_value(ScreenConfig::default()).unwrap();
+            c["video"]["library"] = v.clone();
+            let c: ScreenConfig = serde_json::from_value(c).unwrap();
+            assert_eq!(c.validate(""), Ok(()), "{v}");
+            assert_eq!((c.video.library, want.name()), (want, v.as_str().unwrap()));
+        }
     }
 
     /// vstack#76: the retired key is in the schema as null only, which is exactly what loads.

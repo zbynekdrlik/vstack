@@ -2105,6 +2105,7 @@ fn connect_with_options_creates_the_receiver_with_them() {
             RecvOptions {
                 color: RecvColor::UyvyBgra,
                 bandwidth: RecvBandwidth::Highest,
+                library: NdiLibrary::Sdk,
             },
             1,
             100,
@@ -2113,6 +2114,7 @@ fn connect_with_options_creates_the_receiver_with_them() {
             RecvOptions {
                 color: RecvColor::BgrxBgra,
                 bandwidth: RecvBandwidth::Lowest,
+                library: NdiLibrary::Sdk,
             },
             0,
             0,
@@ -2121,6 +2123,7 @@ fn connect_with_options_creates_the_receiver_with_them() {
             RecvOptions {
                 color: RecvColor::UyvyBgra,
                 bandwidth: RecvBandwidth::Lowest,
+                library: NdiLibrary::Sdk,
             },
             1,
             0,

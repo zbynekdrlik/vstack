@@ -266,6 +266,8 @@ fn each_part_of_the_config_reopens_only_its_own_side() {
     // vstack#51: the stream taken is the input's alone
     let mut bandwidth = base.clone();
     bandwidth.video.bandwidth = VideoBandwidth::Preview;
+    let mut library = base.clone();
+    library.video.library = VideoLibrary::Nstack;
     let flags = |new: &ScreenConfig| {
         (
             base.reconnects(new),
@@ -276,6 +278,7 @@ fn each_part_of_the_config_reopens_only_its_own_side() {
     assert_eq!(flags(&base), (false, false, false));
     assert_eq!(flags(&video), (true, false, false));
     assert_eq!(flags(&bandwidth), (true, false, false));
+    assert_eq!(flags(&library), (true, false, false));
     assert_eq!(flags(&sound), (false, true, false));
     assert_eq!(flags(&picture), (false, false, true));
 }
@@ -390,7 +393,8 @@ fn the_default_configs_etag_is_pinned() {
     // v0.1.46 stopped writing the retired audio.dante_channel (vstack#76): from "e3cc0d846433dfd8".
     // v1.9.28 added video.wall_reserve_ms (vstack#130): from "f3dea17bc031fa21".
     // v1.9.37 added video.return_wait_s (vstack#148): from "3b353131a642faa4".
-    assert_eq!(Config::default().etag(), "\"fe5a47cbdf5a5722\"");
+    // v1.9.41 added video.library (vstack#154): from "fe5a47cbdf5a5722".
+    assert_eq!(Config::default().etag(), "\"26b6d0cfdcc507eb\"");
 }
 
 #[test]
@@ -494,6 +498,19 @@ fn the_bandwidth_is_full_or_preview_and_full_by_default() {
             "{bad}: {err}"
         );
     }
+}
+
+/// vstack#154: a file from before `video.library` still loads and stays with NDI's own.
+#[test]
+fn the_library_is_ndis_own_unless_ours_is_chosen() {
+    let c = Config::from_json(r#"{"version": 1, "video": {"ndi_source": null}}"#).unwrap();
+    assert_eq!(c.screens["auto"].video.library, VideoLibrary::Sdk);
+    let c = Config::from_json(r#"{"version": 1, "video": {"library": "nstack"}}"#).unwrap();
+    assert_eq!(c.screens["auto"].video.library, VideoLibrary::Nstack);
+    assert_eq!(Config::from_json(&c.to_json()).unwrap(), c);
+    let bad = r#"{"version": 1, "video": {"library": "/tmp/x.so"}}"#;
+    let e = Config::from_json(bad).unwrap_err();
+    assert!(e.contains("unknown variant"), "{e}");
 }
 
 #[test]

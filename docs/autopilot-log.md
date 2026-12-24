@@ -18,3 +18,5 @@
 - vstack#150 (v1.9.37): what a burned code says, its square and its reader are `burn-geom`'s, features `code` and `code-read`, for vswitcher.
 - vstack#151 (v1.9.39): cam2's painter plays two quiet high tones under its marker while `/run/rig-pilot-tones` asks for them (`pilot_tones.rs`), so that camera-box's E2E sees each lost sample up to the recorded program. Not heard on the rig yet: allowed only while the E2E records.
 - vstack#153 (v1.9.39): an encoder that goes takes its semaphores along, each an open file with NVIDIA's driver (`VideoContext::destroy_retired_semaphores` in our copy of pixelforge). RGBA pictures remember those semaphores, so they let go of them first.
+- vstack#155 (v1.9.40): a sender that ends leaves its port free: its listener is shut down, then its connections are reset. Six programs one after another with a receiver connected all got 5961.
+- vstack#157 (v1.9.41): the same for a program that is killed, by linger 0 on the listener.

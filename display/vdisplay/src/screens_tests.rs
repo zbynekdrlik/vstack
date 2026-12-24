@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::{Health, VideoBandwidth};
+use crate::config::{Health, VideoBandwidth, VideoLibrary};
 use std::time::Duration;
 
 /// Counts the threads a reconcile would start: none run.
@@ -39,6 +39,7 @@ fn feed(source: Option<&str>, bandwidth: VideoBandwidth) -> Feed {
     Feed {
         source: source.map(str::to_string),
         bandwidth,
+        library: VideoLibrary::Sdk,
     }
 }
 
@@ -68,6 +69,17 @@ fn screens_on_one_source_and_stream_share_one_receiver() {
     );
     assert_eq!(feed(PGM, Preview).video().ndi_source.as_deref(), PGM);
     assert_eq!(feed(PGM, Preview).video().bandwidth, Preview);
+
+    // vstack#154: each library has a receiver of its own
+    let mut ours = screen(PGM, Full);
+    ours.video.library = VideoLibrary::Nstack;
+    let f = feeds(&config(&[
+        ("HDMI-A-1", screen(PGM, Full)),
+        ("HDMI-A-2", ours.clone()),
+    ]));
+    assert_eq!(f.len(), 2, "{f:?}");
+    assert_eq!(f[&Feed::of(&ours)], ["HDMI-A-2"]);
+    assert_eq!(Feed::of(&ours).video().library, VideoLibrary::Nstack);
 }
 
 #[test]
@@ -256,11 +268,11 @@ async fn follow_applies_each_config_until_the_sender_goes() {
     assert_eq!(*count.screens.lock().unwrap(), ["HDMI-A-1", "HDMI-A-2"]);
     assert_eq!(
         name(&feed(None, VideoBandwidth::Full)),
-        "the fleet default (full stream)"
+        "the fleet default (full stream, sdk)"
     );
     assert_eq!(
         name(&feed(PGM, VideoBandwidth::Preview)),
-        "STRIH-SNV (program) (preview stream)"
+        "STRIH-SNV (program) (preview stream, sdk)"
     );
 }
 

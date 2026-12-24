@@ -178,6 +178,9 @@ pub struct VideoSettings {
     /// Which of the source's streams to take (vstack#51).
     #[serde(default)]
     pub bandwidth: VideoBandwidth,
+    /// Which library receives it (vstack#154).
+    #[serde(default)]
+    pub library: VideoLibrary,
     /// The screen is part of a wall (vstack#130): the wall's screens change their pictures in
     /// the same refresh, matched by the moment the sender sent them, this long (ms) after the earliest
     /// one could be shown. It is the reserve against uneven arrival. `None` = it plays alone.
@@ -200,6 +203,7 @@ impl Default for VideoSettings {
         Self {
             ndi_source: None,
             bandwidth: VideoBandwidth::default(),
+            library: VideoLibrary::default(),
             wall_reserve_ms: None,
             return_wait_s: return_wait_s(),
         }
@@ -233,6 +237,30 @@ impl VideoBandwidth {
         match self {
             Self::Full => "full",
             Self::Preview => "preview",
+        }
+    }
+}
+
+/// Which library receives a source (vstack#154): both do the same, and the box needs the file of the
+/// one that is chosen.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoLibrary {
+    /// NDI's own SDK.
+    #[default]
+    Sdk,
+    /// Ours, which tells the log of every lost picture, pause and reconnect with its reason.
+    Nstack,
+}
+
+impl VideoLibrary {
+    /// The config's word for it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sdk => "sdk",
+            Self::Nstack => "nstack",
         }
     }
 }
@@ -803,12 +831,15 @@ pub struct ScreenStatus {
     pub window: Option<HealthWindow>,
 }
 
-/// One NDI receiver (vstack#67): the source and stream it takes and the screens it feeds.
+/// One NDI receiver (vstack#67): the source and stream it takes, with which library, and the
+/// screens it feeds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceiverStatus {
     /// The configured source (`None` = the fleet default).
     pub source: Option<String>,
     pub bandwidth: VideoBandwidth,
+    #[serde(default)]
+    pub library: VideoLibrary,
     /// The source connected now; `None` while not connected.
     pub connected: Option<String>,
     /// The screens it feeds, by key.
