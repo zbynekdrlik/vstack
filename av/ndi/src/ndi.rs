@@ -684,7 +684,8 @@ impl NdiSender {
 
     /// The source goes on from another library (vstack#154), under its name and, since the old one
     /// lets go of it first, on its port: receivers come back by themselves. After an error it goes on
-    /// from the old one. A [`Self::handle`] of before belongs to the sender that ended: take a new one.
+    /// from the old one; when that makes no sender either, [`Self::maybe_reannounce`] tries again. A
+    /// [`Self::handle`] of before belongs to the sender that ended: take a new one.
     pub fn change_library(&mut self, library: NdiLibrary) -> Result<()> {
         self.change_lib(NdiLib::open(library)?)
     }
@@ -694,6 +695,8 @@ impl NdiSender {
         self.instance.close();
         let settings = create_settings(&self.ndi_name);
         let sender = next.send_create(&settings);
+        // announced on the network of this moment, whichever library does it
+        self.reannounce = crate::reannounce::ReannounceState::new(current_network_signature());
         if !sender.is_null() {
             *next.exclusive() = sender;
             self.instance = next;
@@ -702,10 +705,10 @@ impl NdiSender {
         let again = self.instance.send_create(&settings);
         *self.instance.exclusive() = again;
         if again.is_null() {
-            // the next look at the network then makes it
             self.reannounce.mark_down();
+            anyhow::bail!("neither library made the NDI sender, it is tried again");
         }
-        anyhow::bail!("Failed to create NDI sender");
+        anyhow::bail!("it made no NDI sender");
     }
 
     /// A handle for the sound and the number of receivers, usable from any thread next to the

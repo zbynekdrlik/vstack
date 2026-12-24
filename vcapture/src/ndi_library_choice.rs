@@ -30,12 +30,18 @@ impl NdiLibraryChoice {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The config's choice from now on. One that was refused is tried again: its file may be there
-    /// by now.
+    /// The config's choice from now on. One that was refused is tried again when it is chosen anew, as
+    /// it is at the camera's next start: its file may be there by then.
     pub fn want(&self, library: SenderLibrary) {
         let mut s = self.lock();
         s.wanted = library;
         s.refused = None;
+    }
+
+    /// The camera is off: nothing sends, and the next start tries what is wanted.
+    pub fn stopped(&self) {
+        let mut s = self.lock();
+        (s.sends, s.refused) = (None, None);
     }
 
     /// The camera starts: a sender of the wanted library, or of the NDI SDK when that cannot be used,
@@ -57,7 +63,7 @@ impl NdiLibraryChoice {
     }
 
     /// Between two frames: when the config wants another library than the one that sends, `change`
-    /// goes over to it. `change` fails with the old one still sending. Tried once for each choice.
+    /// goes over to it, or fails and leaves the old one in use. Tried once for each choice.
     /// Gives what was tried and how it went, for the log.
     pub fn follow<E: Display>(
         &self,
@@ -111,19 +117,41 @@ impl From<SenderLibrary> for av_ndi::ndi::NdiLibrary {
     }
 }
 
-/// Runs `change` as the camera's start would, while the caller waits: on the `cores` of the thread that
-/// made the first sender and without the realtime priority of the `ndi-send` thread. The threads that
-/// a library starts take both over, and loading it then holds up no JPEG XS thread.
+/// How the thread runs that makes the camera's first NDI sender: its cores and its nice. The threads
+/// that a library starts take both over.
 #[cfg(target_os = "linux")]
-pub fn as_at_the_start<T: Send>(cores: &[usize], change: impl FnOnce() -> T + Send) -> T {
-    let thread = std::thread::scope(|s| {
-        s.spawn(|| {
-            crate::affinity::pin_current_thread_to(cores);
-            change()
-        })
-        .join()
-    });
-    thread.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+#[derive(Debug, Clone)]
+pub struct AtTheStart {
+    cores: Vec<usize>,
+    nice: libc::c_int,
+}
+
+#[cfg(target_os = "linux")]
+impl AtTheStart {
+    pub fn this_thread() -> Self {
+        Self {
+            cores: crate::affinity::current_thread_cores().unwrap_or_default(),
+            // SAFETY: a read of the calling thread's own nice
+            nice: unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) },
+        }
+    }
+
+    /// Runs `change` as that thread did, while the caller waits. Without the realtime priority of the
+    /// `ndi-send` thread, loading a library holds up no JPEG XS thread.
+    pub fn run<T: Send>(&self, change: impl FnOnce() -> T + Send) -> T {
+        let thread = std::thread::scope(|s| {
+            s.spawn(|| {
+                crate::affinity::pin_current_thread_to(&self.cores);
+                // a thread of a realtime one begins with nice 0
+                if let Err(e) = crate::affinity::set_current_thread_nice(self.nice) {
+                    tracing::warn!("NDI library change: {e}");
+                }
+                change()
+            })
+            .join()
+        });
+        thread.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
 }
 
 #[cfg(test)]
@@ -133,16 +161,22 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_change_runs_on_the_cores_of_the_start() {
+    fn a_change_runs_as_the_thread_of_the_start() {
         use crate::affinity::{current_thread_cores, pin_current_thread_to};
-        let start = current_thread_cores().unwrap();
-        let one = vec![start[0]];
-        assert!(pin_current_thread_to(&one));
-        let seen = as_at_the_start(&start, || {
-            (current_thread_cores(), std::thread::current().id())
+        let nice = || unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        let cores = current_thread_cores().unwrap();
+        let start = std::thread::spawn(|| {
+            crate::affinity::set_current_thread_nice(17).unwrap();
+            AtTheStart::this_thread()
         });
-        assert_eq!(seen.0, Some(start));
-        assert_ne!(seen.1, std::thread::current().id());
+        let start = start.join().unwrap();
+        let one = vec![cores[0]];
+        assert!(pin_current_thread_to(&one));
+        assert_ne!(nice(), 17);
+        assert_eq!(
+            start.run(|| (current_thread_cores(), nice())),
+            (Some(cores), 17)
+        );
         assert_eq!(
             current_thread_cores(),
             Some(one),

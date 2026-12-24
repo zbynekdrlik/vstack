@@ -751,4 +751,7 @@ fn the_program_starts_the_capture_side_only_through_the_switch() {
         .rfind("return Ok(()); // switched off")
         .unwrap();
     assert!(one("JxsSender::start_camera_link(") < gone);
+    // vstack#154: the thread that sends NDI follows the config's library in each look
+    let change = one("match config_api.ndi_library().follow(change)");
+    assert!(sender < change && change < one("sender.maybe_reannounce()"));
 }

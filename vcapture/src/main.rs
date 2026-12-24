@@ -914,7 +914,7 @@ fn run_capture_loop(
     let capture_thread = std::thread::Builder::new().name("capture".into());
     let config_api = Arc::clone(&side.config_api);
     // this thread made the NDI sender
-    let sender_cores = camera_box::affinity::current_thread_cores().unwrap_or_default();
+    let at_the_start = camera_box::ndi_library_choice::AtTheStart::this_thread();
     let capture_handle = capture_thread.spawn(move || {
         // Apply real-time optimizations BEFORE entering the capture loop
         apply_realtime_optimizations();
@@ -1286,14 +1286,14 @@ fn run_capture_loop(
                         // JPEG XS go on.
                         let change = |to: camera_box::camera_config::SenderLibrary| {
                             let change = || sender.change_library(to.into());
-                            camera_box::ndi_library_choice::as_at_the_start(&sender_cores, change)
+                            at_the_start.run(change)
                         };
                         match config_api.ndi_library().follow(change) {
                             Some((to, Ok(()))) => {
                                 tracing::info!("NDI sender: now with {} (vstack#154)", to.name());
                             }
                             Some((to, Err(e))) => tracing::warn!(
-                                "NDI sender: {} cannot be used, the old library goes on: {e:#} (vstack#154)",
+                                "NDI sender: {} cannot be used: {e:#} (vstack#154)",
                                 to.name()
                             ),
                             None => {}

@@ -99,7 +99,8 @@ fn is_name(s: &str) -> bool {
 impl CameraConfig {
     /// A PUT's body; the error names the field.
     pub fn from_json(text: &str) -> Result<Self, String> {
-        Self::from_value(serde_json::from_str(text).map_err(|e| format!("config: {e}"))?)
+        // not by way of a `Value`, which takes a key that is there twice
+        Self::checked(serde_json::from_str(text))
     }
 
     /// The saved file, which a newer version may have written: what this one does not know is left
@@ -107,11 +108,11 @@ impl CameraConfig {
     pub fn from_file(text: &str) -> Result<(Self, Vec<String>), String> {
         let mut v = serde_json::from_str(text).map_err(|e| format!("config: {e}"))?;
         let left_out = rig_service::take_unknown(&mut v, &schema());
-        Ok((Self::from_value(v)?, left_out))
+        Ok((Self::checked(serde_json::from_value(v))?, left_out))
     }
 
-    fn from_value(v: Value) -> Result<Self, String> {
-        let c: Self = serde_json::from_value(v).map_err(|e| format!("config: {e}"))?;
+    fn checked(read: serde_json::Result<Self>) -> Result<Self, String> {
+        let c = read.map_err(|e| format!("config: {e}"))?;
         c.validate()?;
         Ok(c)
     }
@@ -282,7 +283,7 @@ pub fn schema() -> Value {
                 "properties": {
                     "library": {
                         "title": "NDI library",
-                        "description": "sdk = NDI's own library; nstack = ours, which writes every receiver that comes, goes or falls behind into the log. The box needs its file: without it the camera sends with NDI's own, and the status says so. A change breaks the NDI picture for about a second, never JPEG XS.",
+                        "description": "sdk = NDI's own library; nstack = ours, which writes every receiver that comes, goes or falls behind into the log. The box needs its file: without it the camera sends with NDI's own, and the status says so. A change breaks the NDI picture for about a second, never JPEG XS. Set sdk before a step back to a version older than 1.9.43: it cannot read the settings otherwise.",
                         "type": "string",
                         "enum": ["sdk", "nstack"],
                         "default": SenderLibrary::default()

@@ -181,6 +181,7 @@ impl ConfigApi {
     /// The capture side ended and its [`JxsFeed`] with it: a config is only saved until the next
     /// [`Self::attach`]. The thread that ends once the link is all gone.
     pub fn detach(&self) -> Option<std::thread::JoinHandle<()>> {
+        self.ndi_library.stopped();
         let switch = self.switch().take();
         switch.map(JxsSwitch::close)
     }
@@ -241,7 +242,10 @@ impl ConfigApi {
             new.jxs,
             new.ndi
         );
-        self.ndi_library.want(new.ndi.library);
+        // a change of the link alone leaves NDI as it is, also one that was refused
+        if new.ndi != running.config.ndi {
+            self.ndi_library.want(new.ndi.library);
+        }
         if let Some(switch) = switch.as_ref().filter(|_| relink) {
             switch.change(&new.jxs, || self.counters.note_jxs_link_changed());
         }

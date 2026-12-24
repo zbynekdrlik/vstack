@@ -498,7 +498,7 @@ fn the_status_gives_a_new_link_its_grace_and_names_a_refused_config() {
         (&v["ndi_library"], &v["health"]),
         (&json!("sdk"), &json!("warn"))
     );
-    let why = "NDI goes out with the NDI SDK: nstack cannot be used: x";
+    let why = "NDI library: nstack cannot be used: x; the NDI SDK is used";
     assert_eq!(v["problems"], json!([why]));
     let off = status(&ndi, (rig_service::PowerState::Off, None));
     assert_eq!(
