@@ -272,13 +272,16 @@ fn a_search_that_ends_is_the_library_s_fault_only_when_it_gave_nothing() {
             why.contains(what) && why.ends_with("the NDI SDK is used"),
             "{why}"
         );
-        // the SDK's turn, and it gives nothing either; then it does
+        // the SDK's turn, and it gives nothing either; then it does, at first without the source
         assert!(b.search(Sdk, 20, || true).is_err());
         let neither = refused().unwrap();
         assert!(neither.contains("; nor can the NDI SDK: "), "{neither}");
         b.remove(taken);
-        drop(b.search(Sdk, 20, || true).unwrap());
+        b.put("gone");
+        assert!(b.search(Sdk, 0, || true).is_err());
         assert_eq!(refused(), Some(why));
+        b.remove("gone");
+        drop(b.search(Sdk, 20, || true).unwrap());
     }
     assert!(!b.marked());
 }

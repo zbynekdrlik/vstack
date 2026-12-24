@@ -658,8 +658,15 @@ mod tests {
         c.failed(Sdk, "none here");
         assert_eq!(c.for_search(load), Nstack);
         assert_eq!(c.problem(), None);
+        assert_eq!(told().as_deref(), Some(refused), "it only began");
         c.failed(Nstack, "no receiver");
         assert_eq!(told(), Some("nstack cannot be used: no receiver".into()));
+        c.failed(Sdk, "none here");
+        c.for_search(load);
+        let mut trial = c.first_search(Nstack);
+        trial.as_mut().unwrap().since -= CRASHES_WITHIN;
+        c.over(&mut trial);
+        assert_eq!(told(), None, "the next one is news");
         // one that ended the program would end it again
         c.stopped();
         std::fs::write(dir.path().join("mark"), "nstack").unwrap();

@@ -403,6 +403,10 @@ fn the_journal_has_a_problem_once() {
     assert!(first > 0);
     tries(5);
     assert_eq!(warnings(), first);
+    for what in ["receiver", "finder"] {
+        let line = format!("Failed to create NDI {what}; retrying");
+        assert_eq!(b.lines("said", &line), 1);
+    }
 }
 
 /// Second review of PR #165: the status went on saying that the SDK cannot be used after it could. Third
