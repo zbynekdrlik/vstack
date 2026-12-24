@@ -1,9 +1,11 @@
 //! The process's one NDI finder (vstack#75): kept for the process's life while the service is
 //! on, let go and never made while it is off (off sends nothing to the rig). A listing that
-//! began while on finishes, and its finder is then let go. Generic over what it keeps, so the
-//! rule is tested without the NDI SDK.
+//! began while on finishes, and its finder is then let go. One that belongs to another library than
+//! the listing wants (vstack#154) is let go first. Generic over what it keeps, so the rule is tested
+//! without an NDI library.
 
 use crate::config::rig::PowerState;
+use crate::config::VideoLibrary;
 use std::sync::{Mutex, MutexGuard};
 
 pub struct Kept<T> {
@@ -16,7 +18,7 @@ pub struct Kept<T> {
 
 struct State<T> {
     off: bool,
-    slot: Option<T>,
+    slot: Option<(VideoLibrary, T)>,
 }
 
 impl<T> Default for Kept<T> {
@@ -56,12 +58,13 @@ impl<T> Kept<T> {
         drop(gone);
     }
 
-    /// Use the kept one, made by `make` first when there is none (`use_` is told it is new);
+    /// Use the kept one of `library`, made by `make` first when there is none (`use_` is told it is new);
     /// while off, an error and nothing made. Uses run one at a time (a use that comes
     /// meanwhile waits for the one running); an off during a use lets the finder go when the
     /// use ends.
     pub fn with<R>(
         &self,
+        library: VideoLibrary,
         make: impl FnOnce() -> Result<T, String>,
         use_: impl FnOnce(&mut T, bool) -> R,
     ) -> Result<R, String> {
@@ -73,15 +76,16 @@ impl<T> Kept<T> {
             }
             st.slot.take()
         };
+        let kept = kept.filter(|(of, _)| *of == library);
         let new = kept.is_none();
         let mut f = match kept {
-            Some(f) => f,
+            Some((_, f)) => f,
             None => make()?,
         };
         let out = use_(&mut f, new);
         let mut st = lock(&self.state);
         if !st.off {
-            st.slot = Some(f);
+            st.slot = Some((library, f));
         }
         drop(st);
         Ok(out)
@@ -99,6 +103,7 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
     use std::time::Duration;
+    use VideoLibrary::{Nstack, Sdk};
 
     /// Counts its drops.
     struct Finder(Arc<std::sync::atomic::AtomicUsize>);
@@ -117,22 +122,26 @@ mod tests {
             made.set(made.get() + 1);
             Ok(Finder(dropped.clone()))
         };
-        assert_eq!(k.with(make, |_, new| new), Ok(true));
-        assert_eq!(k.with(make, |_, new| new), Ok(false), "kept");
+        assert_eq!(k.with(Sdk, make, |_, new| new), Ok(true));
+        assert_eq!(k.with(Sdk, make, |_, new| new), Ok(false), "kept");
         assert_eq!(made.get(), 1);
         k.set_power(PowerState::On);
         assert!(k.is_kept(), "on keeps it");
         k.set_power(PowerState::Off);
         assert!(!k.is_kept());
         assert_eq!(dropped.load(Ordering::SeqCst), 1, "let go");
-        let e = k.with(make, |_, _| ()).unwrap_err();
+        let e = k.with(Sdk, make, |_, _| ()).unwrap_err();
         assert!(e.contains("off"), "{e}");
         assert_eq!(made.get(), 1, "none made while off");
         k.set_power(PowerState::On);
-        assert_eq!(k.with(make, |_, new| new), Ok(true), "made anew once on");
+        assert_eq!(
+            k.with(Sdk, make, |_, new| new),
+            Ok(true),
+            "made anew once on"
+        );
         assert_eq!(made.get(), 2);
         // an off during a use never waits for it, and the use lets the finder go when it ends
-        k.with(make, |_, _| {
+        k.with(Sdk, make, |_, _| {
             k.set_power(PowerState::Off);
         })
         .unwrap();
@@ -140,7 +149,7 @@ mod tests {
         assert_eq!(dropped.load(Ordering::SeqCst), 2);
         k.set_power(PowerState::On);
         // off then on during a use: kept, the service is on when the use ends
-        k.with(make, |_, _| {
+        k.with(Sdk, make, |_, _| {
             k.set_power(PowerState::Off);
             k.set_power(PowerState::On);
         })
@@ -155,6 +164,7 @@ mod tests {
             let k = k.clone();
             std::thread::spawn(move || {
                 k.with(
+                    Sdk,
                     || Err("made anew: it was kept".to_string()),
                     |_, _| {
                         in_use.send(()).unwrap();
@@ -188,10 +198,27 @@ mod tests {
         // a failed make keeps none
         let k2: Kept<Finder> = Kept::default();
         assert_eq!(
-            k2.with(|| Err("ndi: no sdk".into()), |_, _| ()),
+            k2.with(Sdk, || Err("ndi: no sdk".into()), |_, _| ()),
             Err("ndi: no sdk".into())
         );
         assert!(!k2.is_kept());
+    }
+
+    #[test]
+    fn a_listing_of_another_library_lets_the_finder_of_the_one_before_go_first() {
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let k: Kept<Finder> = Kept::new();
+        let make = |gone| {
+            let dropped = dropped.clone();
+            move || {
+                assert_eq!(dropped.load(Ordering::SeqCst), gone, "let go before");
+                Ok(Finder(dropped))
+            }
+        };
+        assert_eq!(k.with(Sdk, make(0), |_, new| new), Ok(true));
+        assert_eq!(k.with(Nstack, make(1), |_, new| new), Ok(true));
+        assert_eq!(k.with(Nstack, make(1), |_, new| new), Ok(false), "kept");
+        assert_eq!(k.with(Sdk, make(2), |_, new| new), Ok(true));
     }
 
     /// A use that panics drops the finder: none is kept and the next use makes one anew.
@@ -200,13 +227,13 @@ mod tests {
         let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let k: Kept<Finder> = Kept::new();
         let make = || Ok(Finder(dropped.clone()));
-        k.with(make, |_, _| ()).unwrap();
+        k.with(Sdk, make, |_, _| ()).unwrap();
         let hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            k.with(make, |_, _| panic!("listing failed"))
+            k.with(Sdk, make, |_, _| panic!("listing failed"))
         }));
         assert!(hit.is_err());
         assert!(!k.is_kept());
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
-        assert_eq!(k.with(make, |_, new| new), Ok(true), "made anew");
+        assert_eq!(k.with(Sdk, make, |_, new| new), Ok(true), "made anew");
     }
 }

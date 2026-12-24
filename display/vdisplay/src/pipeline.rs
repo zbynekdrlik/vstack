@@ -799,10 +799,15 @@ pub fn recv_options(video: &VideoSettings, yuv_out: bool) -> RecvOptions {
             VideoBandwidth::Full => RecvBandwidth::Highest,
             VideoBandwidth::Preview => RecvBandwidth::Lowest,
         },
-        library: match video.library {
-            VideoLibrary::Sdk => NdiLibrary::Sdk,
-            VideoLibrary::Nstack => NdiLibrary::Nstack,
-        },
+        library: ndi_library(video.library),
+    }
+}
+
+/// The config's word for a library, for `av-ndi`.
+pub fn ndi_library(library: VideoLibrary) -> NdiLibrary {
+    match library {
+        VideoLibrary::Sdk => NdiLibrary::Sdk,
+        VideoLibrary::Nstack => NdiLibrary::Nstack,
     }
 }
 

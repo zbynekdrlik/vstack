@@ -5,7 +5,7 @@
 //! the status once a second. The status carries the service's own `health` and `problems`
 //! (airuleset#1448's rig service contract).
 
-use crate::config::{Config, Health, Sources, Status};
+use crate::config::{Config, Health, Sources, Status, VideoLibrary};
 use crate::counters::{Counters, Rates};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
@@ -41,7 +41,8 @@ pub struct AppState {
     pub running: Arc<std::sync::atomic::AtomicBool>,
     /// What the box can show and play from (`GET /api/sources`), run on a blocking-pool thread
     /// (the NDI wait, the device scans).
-    pub sources: Arc<dyn Fn() -> Sources + Send + Sync>,
+    /// The NDI sources come from the library it is given.
+    pub sources: Arc<dyn Fn(VideoLibrary) -> Sources + Send + Sync>,
     /// The box's HDMI connectors by name (the schema's screens).
     pub connectors: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     /// One listing at a time: a burst of requests waits here, not on blocking-pool threads
@@ -344,13 +345,14 @@ async fn get_sources(State(s): State<AppState>) -> Response {
         }
     };
     let list = s.sources.clone();
+    let library = s.config.borrow().listing_library();
     // Busy from the moment the turn is taken (a scan queued for a blocking thread shows too).
     let busy = Busy::start(s.listing_since.clone());
     // The permit goes with the scan: a request dropped mid-scan still holds it until the scan ends.
     match tokio::task::spawn_blocking(move || {
         let _one_at_a_time = permit;
         let _busy = busy;
-        list()
+        list(library)
     })
     .await
     {

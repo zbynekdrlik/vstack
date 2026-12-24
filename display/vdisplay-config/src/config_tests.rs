@@ -508,6 +508,17 @@ fn the_library_is_ndis_own_unless_ours_is_chosen() {
     let c = Config::from_json(r#"{"version": 1, "video": {"library": "nstack"}}"#).unwrap();
     assert_eq!(c.screens["auto"].video.library, VideoLibrary::Nstack);
     assert_eq!(Config::from_json(&c.to_json()).unwrap(), c);
+    // the list of sources: ours once every screen that shows something uses it
+    assert_eq!(c.listing_library(), VideoLibrary::Nstack);
+    let mut more = c.clone();
+    let mut other = c.screens["auto"].clone();
+    other.video.library = VideoLibrary::Sdk;
+    more.screens.insert("HDMI-A-2".into(), other);
+    assert_eq!(more.listing_library(), VideoLibrary::Sdk);
+    more.screens.get_mut("HDMI-A-2").unwrap().enabled = false;
+    assert_eq!(more.listing_library(), VideoLibrary::Nstack);
+    more.screens.get_mut("auto").unwrap().enabled = false;
+    assert_eq!(more.listing_library(), VideoLibrary::Sdk, "nothing shows");
     let bad = r#"{"version": 1, "video": {"library": "/tmp/x.so"}}"#;
     let e = Config::from_json(bad).unwrap_err();
     assert!(e.contains("unknown variant"), "{e}");

@@ -568,6 +568,17 @@ impl Config {
         self.screens.iter().filter(|(_, s)| s.enabled)
     }
 
+    /// The library that lists the sources (vstack#154): ours once every screen that shows something
+    /// uses it, so a box without the closed library's file has a list too.
+    pub fn listing_library(&self) -> VideoLibrary {
+        let ours = |s: &ScreenConfig| s.video.library == VideoLibrary::Nstack;
+        if self.enabled().next().is_some() && self.enabled().all(|(_, s)| ours(s)) {
+            VideoLibrary::Nstack
+        } else {
+            VideoLibrary::Sdk
+        }
+    }
+
     /// Every rule a config must meet; the message names the field.
     pub fn validate(&self) -> Result<(), String> {
         if self.version != CONFIG_VERSION {

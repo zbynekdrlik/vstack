@@ -50,9 +50,12 @@ fn state(dir: &tempfile::TempDir) -> (AppState, watch::Receiver<Config>) {
         cpus: Arc::new(crate::cpus::Affinity::new(Arc::new(Cores(Mutex::new(
             vec![0, 1, 2, 3],
         ))))),
-        sources: Arc::new(|| Sources {
+        sources: Arc::new(|library| Sources {
             ndi: vec![crate::config::NdiSource {
-                name: "STRIH-SNV (program)".into(),
+                name: match library {
+                    VideoLibrary::Sdk => "STRIH-SNV (program)".into(),
+                    VideoLibrary::Nstack => "STRIH-SNV (program, seen by nstack)".into(),
+                },
                 address: Some("10.77.9.20:5961".into()),
             }],
             pcms: vec!["hdmi:CARD=PCH,DEV=0".into()],
@@ -541,6 +544,12 @@ async fn the_sources_list_what_the_box_can_show_and_play() {
     assert_eq!(v["pcms"][0], "hdmi:CARD=PCH,DEV=0");
     assert!(v["cards"].as_array().unwrap().is_empty());
     assert!(v["errors"].as_array().unwrap().is_empty());
+    // vstack#154: ours once the screens use it
+    let mut c = s.config.borrow().clone();
+    c.screens.get_mut("auto").unwrap().video.library = VideoLibrary::Nstack;
+    s.config.send_replace(c);
+    let (_, v) = call(&s, "GET", "/api/sources", "").await;
+    assert_eq!(v["ndi"][0]["name"], "STRIH-SNV (program, seen by nstack)");
 }
 
 #[tokio::test]
@@ -642,7 +651,7 @@ async fn listings_run_one_at_a_time() {
     let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (r, m) = (running.clone(), most.clone());
-    s.sources = Arc::new(move || {
+    s.sources = Arc::new(move |_| {
         let now = r.fetch_add(1, Ordering::SeqCst) + 1;
         m.fetch_max(now, Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(30));
@@ -678,7 +687,7 @@ async fn a_dropped_listing_still_holds_its_turn_until_its_scan_ends() {
     let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (r, m) = (running.clone(), most.clone());
-    s.sources = Arc::new(move || {
+    s.sources = Arc::new(move |_| {
         let now = r.fetch_add(1, Ordering::SeqCst) + 1;
         m.fetch_max(now, Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(200));
@@ -708,7 +717,7 @@ async fn a_wedged_listing_turns_the_next_away_after_its_wait() {
     // the scan is held until the test releases it: no race against a sleep
     let (release, held) = std::sync::mpsc::channel::<()>();
     let held = Arc::new(Mutex::new(held));
-    s.sources = Arc::new(move || {
+    s.sources = Arc::new(move |_| {
         let _ = held.lock().unwrap().recv();
         Sources::default()
     });
@@ -786,7 +795,7 @@ async fn until_scanning(s: &AppState) {
 async fn a_panicking_scan_clears_its_busy_mark() {
     let dir = tempfile::tempdir().unwrap();
     let (mut s, _rx) = state(&dir);
-    s.sources = Arc::new(|| panic!("a device call failed hard"));
+    s.sources = Arc::new(|_| panic!("a device call failed hard"));
     let (code, _) = call(&s, "GET", "/api/sources", "").await;
     assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(s.status().listing_busy_s, None);

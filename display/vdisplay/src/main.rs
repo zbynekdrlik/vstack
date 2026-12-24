@@ -37,10 +37,11 @@ struct Args {
 /// and never made while the service is off (vstack#75).
 static FINDER: vdisplay::finder::Kept<av_ndi::ndi::NdiFinder> = vdisplay::finder::Kept::new();
 
-/// What the box can show and play from: the NDI sources it sees, its ALSA devices, its DRM cards.
-fn list_sources() -> vdisplay::config::Sources {
+/// What the box can show and play from: the NDI sources `library` sees, its ALSA devices, its DRM
+/// cards.
+fn list_sources(library: vdisplay::config::VideoLibrary) -> vdisplay::config::Sources {
     vdisplay::api::sources_from(
-        list_ndi(),
+        list_ndi(library),
         vdisplay::audio::list_pcms(),
         vdisplay::kms::list_cards(),
     )
@@ -48,9 +49,13 @@ fn list_sources() -> vdisplay::config::Sources {
 
 /// The NDI sources the process's finder sees. The lock is held over a new finder's first wait
 /// (1.5 s): a listing that comes meanwhile waits for it, once in the process's life.
-fn list_ndi() -> Result<Vec<vdisplay::config::NdiSource>, String> {
+fn list_ndi(
+    library: vdisplay::config::VideoLibrary,
+) -> Result<Vec<vdisplay::config::NdiSource>, String> {
+    let of = vdisplay::pipeline::ndi_library(library);
     FINDER.with(
-        || av_ndi::ndi::NdiFinder::new().map_err(|e| format!("ndi: {e:#}")),
+        library,
+        || av_ndi::ndi::NdiFinder::with_library(of).map_err(|e| format!("ndi: {e:#}")),
         |f, new| {
             f.sources(vdisplay::api::ndi_wait_ms(new))
                 .into_iter()
