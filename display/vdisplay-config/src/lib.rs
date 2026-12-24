@@ -241,8 +241,9 @@ impl VideoBandwidth {
     }
 }
 
-/// Which library receives a source (vstack#154): both do the same, and the box needs the file of the
-/// one that is chosen.
+/// Which library receives a source (vstack#154). The box needs the file of the one that is chosen. Ours
+/// finds sources by mDNS only and does not read the box's NDI config: not for a box with a discovery
+/// server or a Dante network.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
 )]
@@ -501,18 +502,37 @@ impl ScreenConfig {
     }
 }
 
+/// Whether a config is of this format.
+fn v_is(config: &serde_json::Value, version: u32) -> bool {
+    config["version"].as_u64() == Some(version.into())
+}
+
 impl Config {
     /// Parse and validate a config file's text: version 2, or a version 1 file (one screen).
     pub fn from_json(s: &str) -> Result<Self, String> {
-        let v: serde_json::Value = serde_json::from_str(s).map_err(|e| format!("config: {e}"))?;
-        let cfg: Self =
-            if v.get("version").and_then(|n| n.as_u64()) == Some(CONFIG_VERSION_V1 as u64) {
-                serde_json::from_value::<ConfigV1>(v)
-                    .map_err(|e| format!("config: {e}"))?
-                    .into()
-            } else {
-                serde_json::from_value(v).map_err(|e| format!("config: {e}"))?
-            };
+        Self::from_value(serde_json::from_str(s).map_err(|e| format!("config: {e}"))?)
+    }
+
+    /// The same for the service's own file, which a newer version may have saved: what this one does
+    /// not know is left out, and its paths come with the config (vstack#159).
+    pub fn from_file(s: &str) -> Result<(Self, Vec<String>), String> {
+        let mut v = serde_json::from_str(s).map_err(|e| format!("config: {e}"))?;
+        let left_out = if v_is(&v, CONFIG_VERSION) {
+            schema::take_unknown(&mut v)
+        } else {
+            Vec::new()
+        };
+        Ok((Self::from_value(v)?, left_out))
+    }
+
+    fn from_value(v: serde_json::Value) -> Result<Self, String> {
+        let cfg: Self = if v_is(&v, CONFIG_VERSION_V1) {
+            serde_json::from_value::<ConfigV1>(v)
+                .map_err(|e| format!("config: {e}"))?
+                .into()
+        } else {
+            serde_json::from_value(v).map_err(|e| format!("config: {e}"))?
+        };
         cfg.validate()?;
         Ok(cfg)
     }

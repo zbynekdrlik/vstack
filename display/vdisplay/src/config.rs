@@ -8,9 +8,14 @@ pub use vdisplay_config::*;
 pub fn load(path: &std::path::Path) -> Result<(Config, Option<String>), String> {
     match std::fs::read_to_string(path) {
         Ok(text) => {
-            let config = Config::from_json(&text);
-            let config = config.map_err(|e| format!("{}: {e}", path.display()))?;
-            Ok((config, None))
+            let read = Config::from_file(&text);
+            let (config, left_out) = read.map_err(|e| format!("{}: {e}", path.display()))?;
+            let wrong = (!left_out.is_empty()).then(|| {
+                let (path, version) = (path.display(), env!("CARGO_PKG_VERSION"));
+                let left_out = left_out.join(", ");
+                format!("{path}: used without what vdisplay {version} does not know: {left_out}")
+            });
+            Ok((config, wrong))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             tracing::warn!("config {} missing: running on the defaults", path.display());
