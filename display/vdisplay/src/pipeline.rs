@@ -799,14 +799,24 @@ pub fn recv_options(video: &VideoSettings, yuv_out: bool) -> RecvOptions {
             VideoBandwidth::Full => RecvBandwidth::Highest,
             VideoBandwidth::Preview => RecvBandwidth::Lowest,
         },
-        library: match video.library {
-            VideoLibrary::Sdk => NdiLibrary::Sdk,
-            VideoLibrary::Nstack => NdiLibrary::Nstack,
-        },
+        library: ndi_library(video.library),
     }
 }
 
-fn connect(configured: Option<&str>, options: RecvOptions) -> anyhow::Result<NdiReceiver> {
+/// The config's word for a library, for `av-ndi`.
+pub fn ndi_library(library: VideoLibrary) -> NdiLibrary {
+    match library {
+        VideoLibrary::Sdk => NdiLibrary::Sdk,
+        VideoLibrary::Nstack => NdiLibrary::Nstack,
+    }
+}
+
+/// Gives up within a second once `running` clears.
+fn connect(
+    configured: Option<&str>,
+    options: RecvOptions,
+    running: &AtomicBool,
+) -> anyhow::Result<NdiReceiver> {
     let ip = if configured.is_none() {
         strih_ip()
     } else {
@@ -819,9 +829,13 @@ fn connect(configured: Option<&str>, options: RecvOptions) -> anyhow::Result<Ndi
             format!("the fleet default ({DEFAULT_PREVIEW_SOURCE})"),
         ),
     };
-    NdiReceiver::connect_with_options(secs, &label, options, |found, elapsed| {
-        pick_source(configured, found, ip, elapsed)
-    })
+    NdiReceiver::connect_while(
+        secs,
+        &label,
+        options,
+        || running.load(Ordering::Relaxed),
+        |found, elapsed| pick_source(configured, found, ip, elapsed),
+    )
 }
 
 /// A picture as a receiver hands it to a screen (vstack#67): the SDK's buffer itself when one
@@ -1246,8 +1260,9 @@ pub fn run_feed(
         // the first connect waits for the screens' formats, so a start connects once
         let yuv = first_yuv(first.iter().map(|s| &*s.shared), OUTPUT_WAIT);
         let options = recv_options(&video, yuv);
-        let mut rx = match connect(source.as_deref(), options) {
+        let mut rx = match connect(source.as_deref(), options, &running) {
             Ok(rx) => rx,
+            Err(_) if !running.load(Ordering::Relaxed) => return,
             Err(e) => {
                 let msg = format!("{e:#}");
                 if warned.as_deref() != Some(msg.as_str()) {

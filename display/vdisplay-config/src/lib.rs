@@ -241,9 +241,8 @@ impl VideoBandwidth {
     }
 }
 
-/// Which library receives a source (vstack#154). The box needs the file of the one that is chosen. Ours
-/// finds sources by mDNS only and does not read the box's NDI config: not for a box with a discovery
-/// server or a Dante network.
+/// Which library receives a source (vstack#154). The box needs the file of the one that is chosen. Of
+/// the box's NDI config ours keeps only the discovery servers.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
 )]
@@ -566,6 +565,17 @@ impl Config {
     /// The screens that show something (`enabled`), in key order.
     pub fn enabled(&self) -> impl Iterator<Item = (&String, &ScreenConfig)> {
         self.screens.iter().filter(|(_, s)| s.enabled)
+    }
+
+    /// The library that lists the sources (vstack#154): ours once every screen that shows something
+    /// uses it, so a box without the closed library's file has a list too.
+    pub fn listing_library(&self) -> VideoLibrary {
+        let ours = |s: &ScreenConfig| s.video.library == VideoLibrary::Nstack;
+        if self.enabled().next().is_some() && self.enabled().all(|(_, s)| ours(s)) {
+            VideoLibrary::Nstack
+        } else {
+            VideoLibrary::Sdk
+        }
     }
 
     /// Every rule a config must meet; the message names the field.

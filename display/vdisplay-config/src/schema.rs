@@ -93,7 +93,7 @@ pub fn screen_schema() -> Value {
                     },
                     "library": {
                         "title": "NDI library",
-                        "description": "sdk = NDI's own library; nstack = ours, which writes every lost picture, pause and reconnect into the log with its reason. The box needs the library's file: without it the input does not connect, and the log says so. nstack finds sources by mDNS only: not for a box with an NDI discovery server or a Dante network. A change reconnects the input.",
+                        "description": "sdk = NDI's own library; nstack = ours, which writes every lost picture, pause and reconnect into the log with its reason. The box needs the library's file: without it the input does not connect, and the log says so. Both find sources by the discovery server of the box's NDI config, or by mDNS where none is set or none answers. A change reconnects the input.",
                         "type": "string",
                         "enum": ["sdk", "nstack"],
                         "default": d.video.library
