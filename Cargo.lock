@@ -181,6 +181,8 @@ dependencies = [
  "libloading",
  "rig-core",
  "rustix 1.1.6",
+ "serde",
+ "tempfile",
  "tracing",
  "v4l",
 ]

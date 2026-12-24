@@ -14,8 +14,8 @@ use std::sync::{Mutex, MutexGuard, Once};
 
 /// How long a start may take. An NDI library takes about a second, with the end of the one before it.
 pub const START_LIMIT_S: u32 = 10;
-/// The process ends with it at the limit, as at a wedged NDI send: systemd starts it again.
-pub const EXIT_CODE: c_int = crate::ndi_send_thread::NDI_SEND_WEDGE_EXIT_CODE;
+/// The process ends with it at the limit: systemd starts it again.
+pub const EXIT_CODE: c_int = 82;
 
 /// The end of the camera's NDI that starts a library. Each has a mark of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

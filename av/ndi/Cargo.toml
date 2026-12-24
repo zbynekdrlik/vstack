@@ -11,6 +11,7 @@ path = "src/lib.rs"
 
 [dependencies]
 rig-core = { path = "../../rig/core" }
+serde = { version = "1", features = ["derive"] }
 
 # Only the ndi module (Linux only) uses these: it takes av-capture's V4L2 frame types (and v4l's
 # FourCC) and reads the interfaces with getifaddrs. The decision modules stay portable.
@@ -22,3 +23,6 @@ libloading = "0.8"
 rustix = { version = "1.1", features = ["fs", "net"] }
 tracing = "0.1"
 v4l = "0.14"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile = "3"

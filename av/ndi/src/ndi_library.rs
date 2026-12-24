@@ -8,22 +8,9 @@ use std::ffi::{c_char, c_int, c_void, CStr};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum NdiLibrary {
-    #[default]
-    Sdk,
-    /// Ours. It tells what happens to a stream and why, which goes to the log.
-    Nstack,
-}
+pub use crate::library::NdiLibrary;
 
 impl NdiLibrary {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Sdk => "the NDI SDK",
-            Self::Nstack => "nstack",
-        }
-    }
-
     /// Its file, the first that is there counts.
     fn files(self) -> &'static [&'static str] {
         match self {
