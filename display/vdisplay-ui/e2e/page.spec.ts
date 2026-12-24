@@ -205,6 +205,7 @@ test("the library that receives is saved and applied, NDI's own by default", asy
   await expect(page.locator("#message")).toHaveText("Saved and applied.");
   const status = await (await request.get("/api/status")).json();
   expect(status.config.screens.auto.video.library).toBe("nstack");
+  await expect(page.locator("#receivers")).toContainText("(full stream, nstack) → auto");
   await page.reload();
   await expect(page.locator("select[name=library]")).toHaveValue("nstack");
   // and back
@@ -212,6 +213,7 @@ test("the library that receives is saved and applied, NDI's own by default", asy
   await page.getByRole("button", { name: "Save" }).click();
   await expect(page.locator("#message")).toHaveText("Saved and applied.");
   expect((await config(request)).screens.auto.video.library).toBe("sdk");
+  await expect(page.locator("#receivers")).toContainText("(full stream) → auto");
   expect(consoleLines).toEqual([]);
 });
 

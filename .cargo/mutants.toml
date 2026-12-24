@@ -240,19 +240,19 @@ exclude_re = [
   '^av/ndi/src/ndi\.rs:[0-9]+:[0-9]+: replace has_avx2 -> bool with true$',
   # Equivalent, pinned to line:col. In wait_for_next_boundary_100ns the wait is clamped to >= 0,
   # and `>=` only adds thread::sleep(Duration::ZERO), which returns at once: same boundary.
-  '^av/ndi/src/ndi\.rs:80:19: replace > with >= in wait_for_next_boundary_100ns$',
+  '^av/ndi/src/ndi\.rs:79:19: replace > with >= in wait_for_next_boundary_100ns$',
   # The conversions' reserve(width * height * 2) only sizes capacity ahead of the pushes, which
   # write the same bytes; `+`, and `/` on the `* 2`, never divide by zero. (`/` on width * height
   # panics at height 0 and is tested.)
-  '^av/ndi/src/ndi\.rs:(881|960):40: replace \* with \+ in NdiSender::convert_(nv12|bgra)_to_uyvy$',
-  '^av/ndi/src/ndi\.rs:(881|960):49: replace \* with [+/] in NdiSender::convert_(nv12|bgra)_to_uyvy$',
+  '^av/ndi/src/ndi\.rs:(898|977):40: replace \* with \+ in NdiSender::convert_(nv12|bgra)_to_uyvy$',
+  '^av/ndi/src/ndi\.rs:(898|977):49: replace \* with [+/] in NdiSender::convert_(nv12|bgra)_to_uyvy$',
   # configured_fps == 0.0 makes the interval 1000.0 / 0.0 = +inf, and a finite send duration is
   # never >= inf x 1.5: no stall either way.
-  '^av/ndi/src/ndi\.rs:1124:27: replace > with >= in NdiSender::send_frame_data_with_timecode$',
+  '^av/ndi/src/ndi\.rs:1139:27: replace > with >= in NdiSender::send_frame_data_with_timecode$',
   # num_sources == 0 iterates 0..0, nothing, whether or not the array is read.
-  '^av/ndi/src/ndi\.rs:1299:28: replace > with >= in NdiReceiver::connect_with_lib$',
+  '^av/ndi/src/ndi\.rs:1435:28: replace > with >= in NdiReceiver::connect_with_lib_options$',
   # nv12.len() == y_size gives &nv12[y_size..], the same empty chroma plane as `&[]`.
-  '^av/ndi/src/ndi\.rs:1904:34: replace > with >= in convert_nv12_to_uyvy$',
+  '^av/ndi/src/ndi\.rs:1873:34: replace > with >= in convert_nv12_to_uyvy$',
   # vstack#72, camera-box's `--exclude-re` set as it was (its ci.yml at 50571bddc2 gives each
   # reason), device-bound or I/O glue, not equivalent: the NDI send path and its pacing flag; the
   # wall/monotonic clock reads; the async capture loop; the DRM/KMS page-flip presenter and the

@@ -317,7 +317,7 @@ fn App() -> impl IntoView {
             </span>
         </header>
         {move || status.with(|s| s.as_ref().and_then(|s| s.config_error.clone())).map(|e| view! {
-            <section class="bad">"The config file was refused: " {e}</section>
+            <section class="bad">"The config file " {e}</section>
         })}
         <section>
             <h2>
@@ -342,9 +342,11 @@ fn App() -> impl IntoView {
             </ul>
             <p class="muted" id="receivers">
                 {move || status.with(|s| s.as_ref().map(|s| s.receivers.iter().map(|r| format!(
-                    "{} ({} stream) → {}",
+                    "{} ({} stream{}) → {}",
                     r.connected.clone().or(r.source.clone()).unwrap_or_else(|| "the fleet default".into()),
                     r.bandwidth.name(),
+                    // two receivers of one source differ in it
+                    match r.library { vdisplay_config::VideoLibrary::Sdk => "", vdisplay_config::VideoLibrary::Nstack => ", nstack" },
                     r.screens.join(", ")
                 )).collect::<Vec<_>>().join(" · ")).unwrap_or_default())}
             </p>

@@ -736,7 +736,8 @@ pub struct Status {
     /// empty when ok.
     pub problems: Vec<String>,
     pub config: Config,
-    /// Why the config file was refused at start (the service then runs on the defaults).
+    /// What was wrong with the config file at start: it was refused (the service then runs on the
+    /// defaults), or used without what this version does not know.
     pub config_error: Option<String>,
     /// Why the box's text console could not be hidden (its VT put in graphics mode): fbcon text
     /// and its cursor may then show whenever no picture is out. `None` = hidden, or no console.
