@@ -71,12 +71,12 @@ impl NdiLibraryChoice {
     }
 
     fn unmark(&self) {
-        match std::fs::remove_file(&self.mark) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => tracing::warn!(
-                "NDI library: {} stays, the next start will not try the library: {e}",
+        let removed = std::fs::remove_file(&self.mark);
+        if self.mark.exists() {
+            tracing::warn!(
+                "NDI library: {} stays, the next start will not try the library: {removed:?}",
                 self.mark.display()
-            ),
-            _ => {}
+            );
         }
     }
 
