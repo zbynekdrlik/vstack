@@ -243,8 +243,38 @@ mod tests {
 
     #[test]
     fn the_log_says_which_end_it_is() {
-        let names = [End::Sender, End::Monitor].map(End::name);
-        assert_eq!(names, ["NDI sender", "NDI display"]);
+        let names = [End::Sender, End::Monitor, End::Screens].map(End::name);
+        assert_eq!(names, ["NDI sender", "NDI display", "input"]);
+    }
+
+    /// Review of PR #165: the end of the thread took the mark down, so the next process began the same
+    /// again. And what it leaves is no other thread's to take back.
+    #[test]
+    fn a_panic_under_a_mark_leaves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = StartMark::new(End::Screens, dir.path().join("mark"));
+        let start = || mark.run("ours", || panic!("the library gave something odd"));
+        let panicked = std::thread::scope(|s| s.spawn(start).join());
+        assert!(panicked.is_err());
+        take_back();
+        assert!(mark.names("ours"));
+    }
+
+    /// A program that ends in its own way at a SIGTERM goes on to do so.
+    #[test]
+    fn a_program_s_own_end_stays() {
+        extern "C" fn own(_: c_int) {}
+        let handler = || {
+            let mut now: libc::sigaction = unsafe { std::mem::zeroed() };
+            unsafe { libc::sigaction(libc::SIGTERM, null(), &mut now) };
+            now.sa_sigaction
+        };
+        let own = own as extern "C" fn(c_int) as libc::sighandler_t;
+        unsafe { libc::signal(libc::SIGTERM, own) };
+        let dir = tempfile::tempdir().unwrap();
+        let mark = StartMark::new(End::Screens, dir.path().join("mark"));
+        mark.run("ours", || ()).unwrap();
+        assert_eq!(handler(), own);
     }
 
     fn dir_has(mark: &StartMark, name: &str) -> bool {

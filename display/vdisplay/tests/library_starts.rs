@@ -14,9 +14,10 @@ const SOURCE: &str = "TEST (program)";
 const ENDED: &str = "nstack cannot be used: its last start ended the program; \
                      to try it again, set the library to sdk and back";
 
-/// A library in place of NDI's with one source, [`SOURCE`], that sends pictures. Files beside it make it
-/// `crash`, `hang` or be `slow` at its start, and give `no-receiver`. `<file>.log` gets a line for each
-/// receiver.
+/// A library in place of NDI's with one source, [`SOURCE`], that sends pictures. Files beside it are for
+/// nstack only: `<what> <where>` makes it `crash` or `hang` at its `start`, in the `search`, when it makes
+/// the `receiver`, or once the first `picture` was given; it is `slow` at its start, and gives
+/// `no-finder` or `no-receiver`. `<file>.log` gets a line for each receiver.
 fn stand_in(folder: &Path, file: &str) {
     let mut code = format!(
         r#"
@@ -33,18 +34,30 @@ fn stand_in(folder: &Path, file: &str) {
         static source SOURCE = {{ "{SOURCE}", 0 }};
         static uint8_t DATA[64 * 36 * 4];
         static const int OURS = {ours};
+        #define TRIAL(where) do {{ \
+            if (OURS && HERE("crash " where)) __builtin_trap(); \
+            while (OURS && HERE("hang " where)) pause(); \
+        }} while (0)
         int NDIlib_initialize(void) {{
-            if (OURS && HERE("crash")) __builtin_trap();
-            while (OURS && HERE("hang")) pause();
+            TRIAL("start");
             if (OURS && HERE("slow")) sleep(3);
             return 1;
         }}
+        void *NDIlib_find_create_v2(void *settings) {{
+            return OURS && HERE("no-finder") ? 0 : DATA;
+        }}
+        int NDIlib_find_wait_for_sources(void *f, uint32_t ms) {{
+            TRIAL("search");
+            return 1;
+        }}
+        void NDIlib_recv_free_video_v2(void *r, void *p) {{ TRIAL("picture"); }}
         const source *NDIlib_find_get_current_sources(void *f, uint32_t *n) {{
             usleep(5000);
             *n = 1;
             return &SOURCE;
         }}
         void *NDIlib_recv_create_v3(void *settings) {{
+            TRIAL("receiver");
             FILE *log = fopen("{here}/{file}.log", "a");
             fputs("receiver\n", log);
             fclose(log);
@@ -70,11 +83,8 @@ fn stand_in(folder: &Path, file: &str) {
         "send_send_video_async_v2",
         "send_send_audio_v3",
         "send_get_no_connections",
-        "find_create_v2",
         "find_destroy",
-        "find_wait_for_sources",
         "recv_destroy",
-        "recv_free_video_v2",
         "recv_free_audio_v3",
         "recv_send_metadata",
         "recv_get_performance",
@@ -162,11 +172,15 @@ impl Bench {
 
     /// Waits until the one receiver has its source and `right` holds, and gives the whole status.
     fn receives(&self, right: impl Fn(&Value) -> bool) -> Value {
+        self.status(|r| r["connected"] == SOURCE && right(r))
+    }
+
+    /// Waits until `right` holds for the one receiver, and gives the whole status.
+    fn status(&self, right: impl Fn(&Value) -> bool) -> Value {
         let begun = Instant::now();
         loop {
             let status = self.ask("GET", "/api/status", "").unwrap_or_default();
-            let receiver = &status["receivers"][0];
-            if receiver["connected"] == SOURCE && right(receiver) {
+            if right(&status["receivers"][0]) {
                 return status;
             }
             let waited = begun.elapsed();
@@ -230,40 +244,55 @@ fn has_problem(status: &Value, what: &str) -> bool {
     problems.iter().any(|p| p.as_str().unwrap().contains(what))
 }
 
+/// Review of PR #165: only the opening of a library and its first receiver up to the first picture were
+/// under the guard, and a hang of the receiver was not.
 #[test]
 fn a_library_that_ended_vdisplay_is_not_started_again() {
-    for (at_the_start, signal, code) in [
-        ("crash", Some(libc::SIGILL), None),
-        ("hang", None, Some(82)),
-    ] {
-        let b = Bench::new();
-        b.put(at_the_start);
-        let ended = b.start().ended();
-        assert_eq!((ended.signal(), ended.code()), (signal, code));
-
-        // systemd starts it again
-        let mut again = b.start();
-        let status = b.receives(|_| true);
-        assert_eq!(status["receivers"][0]["library_problem"], ENDED);
-        assert!(has_problem(&status, ENDED), "{status:#}");
-        assert_eq!((b.log("libnstack.so"), b.log("libndi.so.6")), (0, 1));
-        let sources = b.ask("GET", "/api/sources", "").unwrap();
-        assert_eq!(sources["ndi"][0]["name"], SOURCE);
-
-        // another version of its file, and it is chosen anew
-        b.remove(at_the_start);
-        for library in ["sdk", "nstack"] {
-            b.ask("PUT", "/api/config", &config(library)).unwrap();
-            b.receives(|r| r["library"] == library);
+    std::thread::scope(|s| {
+        for place in ["start", "search", "receiver", "picture"] {
+            for (what, signal, code) in [
+                ("crash", Some(libc::SIGILL), None),
+                ("hang", None, Some(82)),
+            ] {
+                let named = std::thread::Builder::new().name(format!("{what} {place}"));
+                let test = move || ends_once(&format!("{what} {place}"), (signal, code));
+                named.spawn_scoped(s, test).unwrap();
+            }
         }
-        let status = b.receives(|r| r["library"] == "nstack" && b.log("libnstack.so") == 1);
-        assert_eq!(status["receivers"][0]["library_problem"], Value::Null);
-        assert!(!has_problem(&status, "nstack"), "{status:#}");
-        assert!(again.stop().success());
-        // it works: the next start tries it first
-        let _next = b.start();
-        b.receives(|_| b.log("libnstack.so") == 2);
+    });
+}
+
+/// nstack ends the first vdisplay with `trial`, and the next one leaves it alone until it is chosen anew.
+fn ends_once(trial: &str, end: (Option<i32>, Option<i32>)) {
+    let b = Bench::new();
+    b.put(trial);
+    let ended = b.start().ended();
+    assert_eq!((ended.signal(), ended.code()), end);
+    let before = b.log("libnstack.so");
+
+    // systemd starts it again
+    let mut again = b.start();
+    let status = b.receives(|_| true);
+    let why = format!("{ENDED}; the NDI SDK is used");
+    assert_eq!(status["receivers"][0]["library_problem"], *why);
+    assert!(has_problem(&status, ENDED), "{status:#}");
+    assert_eq!((b.log("libnstack.so"), b.log("libndi.so.6")), (before, 1));
+    let sources = b.ask("GET", "/api/sources", "").unwrap();
+    assert_eq!(sources["ndi"][0]["name"], SOURCE);
+
+    // another version of its file, and it is chosen anew
+    b.remove(trial);
+    for library in ["sdk", "nstack"] {
+        b.ask("PUT", "/api/config", &config(library)).unwrap();
+        b.receives(|r| r["library"] == library);
     }
+    let status = b.receives(|r| r["library"] == "nstack" && b.log("libnstack.so") > before);
+    assert_eq!(status["receivers"][0]["library_problem"], Value::Null);
+    assert!(!has_problem(&status, "nstack"), "{status:#}");
+    assert!(again.stop().success());
+    // it works: the next start tries it first
+    let _next = b.start();
+    b.receives(|_| b.log("libnstack.so") == before + 2);
 }
 
 #[test]
@@ -283,7 +312,73 @@ fn a_box_without_the_library_shows_its_picture_with_the_other_one() {
         let _running = b.start();
         let status = b.receives(|_| b.log("libndi.so.6") == 1);
         assert!(has_problem(&status, why), "{status:#}");
+        assert!(has_problem(&status, "; the NDI SDK is used"), "{status:#}");
     }
+}
+
+/// Review of PR #165: one failed start of nstack left a box without the SDK dark for good, and its status
+/// said that the SDK was used.
+#[test]
+fn a_box_with_nothing_but_the_library_tries_it_until_it_works() {
+    let b = Bench::new();
+    // a file that no loader takes, before the ones this computer may have
+    for file in ["libndi.so.6", "libndi.so.5", "libndi.so"] {
+        std::fs::write(b.dir.path().join(file), "not a library").unwrap();
+    }
+    b.put("no-finder");
+    let _running = b.start();
+    let neither = "; nor can the NDI SDK: ";
+    let said = |r: &Value| {
+        r["library_problem"]
+            .as_str()
+            .is_some_and(|p| p.contains(neither))
+    };
+    let status = b.status(said);
+    assert!(
+        has_problem(&status, "nstack cannot be used: "),
+        "{status:#}"
+    );
+    assert!(!has_problem(&status, "SDK is used"), "{status:#}");
+    b.remove("no-finder");
+    let status = b.receives(|r| r["library_problem"].is_null());
+    assert_eq!(b.log("libnstack.so"), 1, "{status:#}");
+}
+
+/// Off sends nothing to the rig (#75): a list of the sources starts no library either.
+#[test]
+fn a_vdisplay_that_is_off_starts_no_library() {
+    let b = Bench::new();
+    b.put("crash start");
+    let mut running = {
+        std::fs::write(b.dir.path().join("state.json"), r#"{"state":"off"}"#).unwrap();
+        b.start()
+    };
+    let begun = Instant::now();
+    let sources = loop {
+        if let Some(sources) = b.ask("GET", "/api/sources", "") {
+            break sources;
+        }
+        assert!(begun.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        sources.to_string().contains("the service is off"),
+        "{sources:#}"
+    );
+    assert!(running.0.try_wait().unwrap().is_none());
+    // on again after an error, it is tried again
+    b.remove("crash start");
+    b.put("no-finder");
+    let power = |on: &str| {
+        b.ask("PUT", "/api/state", &format!(r#"{{"state":"{on}"}}"#))
+            .unwrap()
+    };
+    power("on");
+    b.receives(|_| b.log("libndi.so.6") == 1);
+    b.remove("no-finder");
+    power("off");
+    power("on");
+    b.receives(|r| r["library_problem"].is_null() && b.log("libnstack.so") == 1);
 }
 
 /// A stop, or an address that is taken, in the seconds in which the library starts says nothing about
@@ -301,9 +396,12 @@ fn what_ends_vdisplay_for_another_reason_is_not_the_library_s() {
     assert!(stopped.stop().success(), "its screens are closed first");
     assert!(!b.marked());
 
+    // now and then vdisplay is gone before the library starts, so more than once
     let taken = std::net::TcpListener::bind(&b.listen).unwrap();
-    assert_eq!(b.start().ended().code(), Some(1));
-    assert!(!b.marked());
+    for _ in 0..10 {
+        assert_eq!(b.start().ended().code(), Some(1));
+        assert!(!b.marked());
+    }
     drop(taken);
 
     b.remove("slow");
