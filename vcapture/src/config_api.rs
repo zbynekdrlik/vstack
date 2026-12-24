@@ -135,7 +135,10 @@ impl ConfigApi {
         counters: Arc<CamboxVideoCounters>,
     ) -> Self {
         Self {
-            ndi_library: NdiLibraryChoice::new(running.config.ndi.library),
+            ndi_library: NdiLibraryChoice::new(
+                running.config.ndi.library,
+                file.with_file_name("ndi-library-starts"),
+            ),
             running: Mutex::new(running),
             file,
             switch: Mutex::new(switch),

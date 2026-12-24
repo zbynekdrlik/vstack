@@ -803,11 +803,10 @@ fn run_capture_loop(
     }
 
     // Create NDI sender with configured name and the (genlock or capture) rate
-    let name = ndi_name.to_string();
-    let open = move |library: camera_box::camera_config::SenderLibrary| {
-        NdiSender::with_library(library.into(), &name, send_rate)
-    };
-    let mut sender = side.config_api.ndi_library().open(open)?;
+    let mut sender = side
+        .config_api
+        .ndi_library()
+        .open(|library| NdiSender::with_library(library.into(), ndi_name, send_rate))?;
     if let (_, Some(why)) = side.config_api.ndi_library().now() {
         tracing::warn!("NDI sender: {why} (vstack#154)");
     }

@@ -89,10 +89,12 @@ paths:
   sends the camera's NDI. `ndi_library_choice` holds the wish, what sends and why not; the `ndi-send`
   thread follows it between two frames (`NdiSender::change_library`, on a thread of its own with the
   cores and the nice of the start, `AtTheStart`). That look counts as busy for the wedge check (exit 82).
-  At the start any library but the SDK has 5 s (`START_LIMIT`), then the SDK sends: without the limit a
-  library that hangs would hold up the capture and JPEG XS after each restart. A library that ends the
-  process at its start is not caught: vcapture restarts until `ndi.library` is set back.
-  A refused library is tried again when it is chosen anew or the camera is switched on. nstack's file is not in the release: `NSTACK_DIR` or `/usr/lib/nstack`; without it
+  Any library but the SDK starts under a mark (`ndi-library-starts` beside the config) and with 10 s
+  (`START_LIMIT`), then `_exit(82)`: a vcapture that finds the mark uses the SDK until the library is chosen
+  anew (`sdk`, then `nstack`). A limit inside the process does not hold: a library that hangs has av-ndi's
+  lock `TURN` or the loader's, and the SDK waits too. A crash later, while it sends, restarts vcapture each
+  time, up to the unit's `StartLimitBurst`.
+  A library that was refused with an error is tried again when it is chosen anew or the camera is switched on. nstack's file is not in the release: `NSTACK_DIR` or `/usr/lib/nstack`; without it
   the SDK sends and the status warns (`ndi_library` says what sends). In burn mode it is read at the start
   only. The saved file has the `ndi` key only when it is not the default, because versions before 1.9.43
   refuse it and would lose the JPEG XS target. From 1.9.43 on the file is read by `CameraConfig::from_file`

@@ -1,16 +1,22 @@
 //! vstack#154 -- which library the camera's NDI goes out with: what the config wants, what sends now,
 //! and why it is not the same. Shared by the settings' API, the thread that owns the NDI sender and
-//! the status. Pure: the sender comes in as closures.
+//! the status. The sender comes in as closures.
+//!
+//! A library that hangs or crashes at its start would take the capture and JPEG XS with it, at each
+//! start again, and nothing inside the process holds it: it may have a lock that the SDK needs too, or
+//! the loader's. So any library but the SDK starts under a mark on the disk, with a limit that ends the
+//! process, and a vcapture that finds the mark leaves that library alone.
 
 use crate::camera_config::SenderLibrary;
+use crate::ndi_send_thread::NDI_SEND_WEDGE_EXIT_CODE;
 use std::fmt::Display;
+use std::path::PathBuf;
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-/// How long a library other than the SDK may take for the camera's sender at the start, which the
-/// capture and JPEG XS wait for. It takes well under a second.
-const START_LIMIT: Duration = Duration::from_secs(5);
+/// How long a library may take to start; it takes about a second with the end of the one before it.
+const START_LIMIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Default)]
 struct State {
@@ -21,58 +27,112 @@ struct State {
     refused: Option<String>,
 }
 
-#[derive(Debug, Default)]
-pub struct NdiLibraryChoice(Mutex<State>);
+#[derive(Debug)]
+pub struct NdiLibraryChoice {
+    state: Mutex<State>,
+    /// The file that is there while a library starts, and names it.
+    mark: PathBuf,
+}
 
 impl NdiLibraryChoice {
-    pub fn new(wanted: SenderLibrary) -> Self {
-        Self(Mutex::new(State {
-            wanted,
-            ..State::default()
-        }))
+    pub fn new(wanted: SenderLibrary, mark: PathBuf) -> Self {
+        let choice = Self {
+            state: Mutex::new(State {
+                wanted,
+                ..State::default()
+            }),
+            mark,
+        };
+        choice.stopped();
+        choice
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The config's choice from now on. One that was refused is tried again when it is chosen anew, as
-    /// it is at the camera's next start: its file may be there by then.
+    /// The config's choice from now on. One that was refused is tried again when it is chosen anew: its
+    /// file may be there by now, or another version of it.
     pub fn want(&self, library: SenderLibrary) {
         let mut s = self.lock();
         s.wanted = library;
         s.refused = None;
+        self.unmark();
     }
 
-    /// The camera is off: nothing sends, and the next start tries what is wanted.
+    /// The camera is off: nothing sends, and the next start tries what is wanted, but not a library
+    /// that ended a vcapture.
     pub fn stopped(&self) {
         let mut s = self.lock();
-        (s.sends, s.refused) = (None, None);
+        s.sends = None;
+        let marked = std::fs::read_to_string(&self.mark).is_ok_and(|m| m == s.wanted.name());
+        s.refused = marked
+            .then(|| "vcapture ended while it started, choose it again to try it".to_string());
+    }
+
+    fn unmark(&self) {
+        match std::fs::remove_file(&self.mark) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => tracing::warn!(
+                "NDI library: {} stays, the next start will not try the library: {e}",
+                self.mark.display()
+            ),
+            _ => {}
+        }
     }
 
     /// The camera starts: a sender of the wanted library, or of the NDI SDK when that cannot be used,
-    /// so a missing file never costs the camera its NDI, and a library that hangs neither the
-    /// capture nor JPEG XS: the wedge check restarts vcapture into the same choice.
-    pub fn open<S: Send + 'static, E: Display + Send + 'static>(
+    /// so a missing file never costs the camera its NDI.
+    pub fn open<S, E: Display>(
         &self,
-        open: impl Fn(SenderLibrary) -> Result<S, E> + Clone + Send + 'static,
+        mut open: impl FnMut(SenderLibrary) -> Result<S, E>,
     ) -> Result<S, E> {
-        let wanted = self.lock().wanted;
-        let refused = if wanted == SenderLibrary::Sdk {
-            None
-        } else {
-            let other = open.clone();
-            match in_time(move || other(wanted)) {
+        let (wanted, mut refused) = {
+            let s = self.lock();
+            (s.wanted, s.refused.clone())
+        };
+        if wanted != SenderLibrary::Sdk && refused.is_none() {
+            match self.marked(wanted, || open(wanted)) {
                 Ok(sender) => {
                     self.note(wanted, wanted, None);
                     return Ok(sender);
                 }
-                refused => refused.err(),
+                Err(e) => refused = Some(e),
             }
-        };
+        }
         let sender = open(SenderLibrary::Sdk)?;
         self.note(wanted, SenderLibrary::Sdk, refused);
         Ok(sender)
+    }
+
+    /// Runs `start` of `library` under the mark. One that takes longer than [`START_LIMIT`] ends the
+    /// process, and systemd starts it again. Without a mark there is no start.
+    fn marked<S, E: Display>(
+        &self,
+        library: SenderLibrary,
+        start: impl FnOnce() -> Result<S, E>,
+    ) -> Result<S, String> {
+        let name = library.name();
+        std::fs::write(&self.mark, name)
+            .map_err(|e| format!("{} not written: {e}", self.mark.display()))?;
+        let (started, wait) = channel::<()>();
+        let limit = move || {
+            if wait.recv_timeout(START_LIMIT) == Err(RecvTimeoutError::Timeout) {
+                tracing::error!(
+                    "NDI sender: {name} did not start within {} s, vcapture ends (exit {NDI_SEND_WEDGE_EXIT_CODE}) and goes on with the NDI SDK (vstack#154)",
+                    START_LIMIT.as_secs()
+                );
+                // SAFETY: ends the process. Not `exit`, which waits for the loader's lock.
+                unsafe { libc::_exit(NDI_SEND_WEDGE_EXIT_CODE) }
+            }
+        };
+        let thread = std::thread::Builder::new().name("ndi-start-limit".into());
+        let done = match thread.spawn(limit) {
+            Ok(_) => start().map_err(|e| format!("{e:#}")),
+            Err(e) => Err(format!("no thread for its limit: {e}")),
+        };
+        drop(started);
+        self.unmark();
+        done
     }
 
     /// Between two frames: when the config wants another library than the one that sends, `change`
@@ -81,7 +141,7 @@ impl NdiLibraryChoice {
     pub fn follow<E: Display>(
         &self,
         change: impl FnOnce(SenderLibrary) -> Result<(), E>,
-    ) -> Option<(SenderLibrary, Result<(), E>)> {
+    ) -> Option<(SenderLibrary, Result<(), String>)> {
         let (wanted, sends) = {
             let s = self.lock();
             let sends = s.sends.filter(|sends| *sends != s.wanted)?;
@@ -91,10 +151,13 @@ impl NdiLibraryChoice {
             (s.wanted, sends)
         };
         // not under the lock: this ends one sender and starts another
-        let done = change(wanted);
+        let done = match wanted {
+            SenderLibrary::Sdk => change(wanted).map_err(|e| format!("{e:#}")),
+            _ => self.marked(wanted, || change(wanted)),
+        };
         match &done {
             Ok(()) => self.note(wanted, wanted, None),
-            Err(e) => self.note(wanted, sends, Some(format!("{e:#}"))),
+            Err(e) => self.note(wanted, sends, Some(e.clone())),
         }
         Some((wanted, done))
     }
@@ -119,29 +182,7 @@ impl NdiLibraryChoice {
     }
 }
 
-/// What `start` made within [`START_LIMIT`], or why there is nothing. It runs on a thread of its own,
-/// which has the cores and the nice of the caller. One that hangs stays behind; a sender it makes too
-/// late ends at once.
-fn in_time<S: Send + 'static, E: Display + Send + 'static>(
-    start: impl FnOnce() -> Result<S, E> + Send + 'static,
-) -> Result<S, String> {
-    let (tx, rx) = channel();
-    let thread = std::thread::Builder::new().name("ndi-start".into());
-    thread
-        .spawn(move || tx.send(start()))
-        .map_err(|e| format!("no thread for its start: {e}"))?;
-    match rx.recv_timeout(START_LIMIT) {
-        Ok(started) => started.map_err(|e| format!("{e:#}")),
-        Err(RecvTimeoutError::Timeout) => Err(format!(
-            "it did not start within {} s",
-            START_LIMIT.as_secs()
-        )),
-        Err(RecvTimeoutError::Disconnected) => Err("it panicked at its start".into()),
-    }
-}
-
 /// The config's word for a library, for `av-ndi`.
-#[cfg(target_os = "linux")]
 impl From<SenderLibrary> for av_ndi::ndi::NdiLibrary {
     fn from(library: SenderLibrary) -> Self {
         match library {
@@ -153,14 +194,12 @@ impl From<SenderLibrary> for av_ndi::ndi::NdiLibrary {
 
 /// How the thread runs that makes the camera's first NDI sender: its cores and its nice. The threads
 /// that a library starts take both over.
-#[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
 pub struct AtTheStart {
     cores: Vec<usize>,
     nice: libc::c_int,
 }
 
-#[cfg(target_os = "linux")]
 impl AtTheStart {
     pub fn this_thread() -> Self {
         Self {
@@ -193,7 +232,6 @@ mod tests {
     use super::*;
     use SenderLibrary::{Nstack, Sdk};
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_change_runs_as_the_thread_of_the_start() {
         use crate::affinity::{current_thread_cores, pin_current_thread_to};
@@ -222,6 +260,12 @@ mod tests {
         assert_eq!(library(Nstack), av_ndi::ndi::NdiLibrary::Nstack);
     }
 
+    /// A camera that wants `library`, with the folder of its mark.
+    fn choice(library: SenderLibrary) -> (NdiLibraryChoice, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        (NdiLibraryChoice::new(library, dir.path().join("mark")), dir)
+    }
+
     /// Opens or changes to a library that is on the box.
     fn there(library: SenderLibrary) -> Result<SenderLibrary, String> {
         Ok(library)
@@ -242,7 +286,7 @@ mod tests {
     #[test]
     fn a_camera_starts_with_what_the_config_wants() {
         for library in [Sdk, Nstack] {
-            let c = NdiLibraryChoice::new(library);
+            let (c, _dir) = choice(library);
             assert_eq!(c.now(), (None, None), "no sender yet");
             assert_eq!(changed(&c), None, "nothing to change yet");
             assert_eq!(c.open(there), Ok(library));
@@ -253,7 +297,7 @@ mod tests {
 
     #[test]
     fn a_missing_file_does_not_cost_the_camera_its_ndi() {
-        let c = NdiLibraryChoice::new(Nstack);
+        let (c, _dir) = choice(Nstack);
         assert_eq!(c.open(without_nstack), Ok(Sdk));
         let why = "nstack cannot be used: no file".to_string();
         assert_eq!(c.now(), (Some(Sdk), Some(why.clone())));
@@ -263,20 +307,47 @@ mod tests {
         assert_eq!(changed(&c), Some((Nstack, Ok(()))));
         assert_eq!(c.now(), (Some(Nstack), None));
         // without the SDK there is no NDI at all
-        let c = NdiLibraryChoice::new(Sdk);
-        let (tried, order) = channel();
-        let no = move |l| {
-            tried.send(l).unwrap();
+        let (c, _dir) = choice(Sdk);
+        let mut tried = Vec::new();
+        let no = |l| {
+            tried.push(l);
             Err::<(), _>("no SDK")
         };
         assert_eq!(c.open(no), Err("no SDK"));
-        assert_eq!(order.iter().collect::<Vec<_>>(), [Sdk], "once");
+        assert_eq!(tried, [Sdk], "once");
         assert_eq!(c.now(), (None, None));
     }
 
     #[test]
+    fn a_library_starts_only_under_its_mark() {
+        let (c, dir) = choice(Nstack);
+        let mark = dir.path().join("mark");
+        let open = |l| {
+            let marked = std::fs::read_to_string(&mark).ok();
+            assert_eq!(marked.as_deref(), (l == Nstack).then_some("nstack"));
+            there(l)
+        };
+        assert_eq!(c.open(open), Ok(Nstack));
+        assert!(!mark.exists());
+        c.want(Sdk);
+        assert_eq!(c.follow(|l| open(l).map(drop)), Some((Sdk, Ok(()))));
+        c.want(Nstack);
+        assert_eq!(c.follow(|l| open(l).map(drop)), Some((Nstack, Ok(()))));
+        assert!(!mark.exists());
+        // the mark of another library says nothing about this one
+        std::fs::write(&mark, "another").unwrap();
+        c.stopped();
+        assert_eq!(c.open(there), Ok(Nstack));
+        // no mark, no start: the camera could not get out of one that hangs
+        let c = NdiLibraryChoice::new(Nstack, dir.path().join("no/folder"));
+        assert_eq!(c.open(there), Ok(Sdk));
+        let why = c.now().1.unwrap();
+        assert!(why.contains("no/folder not written: "), "{why}");
+    }
+
+    #[test]
     fn a_change_is_made_once_and_a_failed_one_leaves_the_old_library() {
-        let c = NdiLibraryChoice::new(Sdk);
+        let (c, _dir) = choice(Sdk);
         c.open(there).unwrap();
         c.want(Nstack);
         let tried = c.follow(|l| without_nstack(l).map(drop));
@@ -293,7 +364,7 @@ mod tests {
     /// The config changes while the sender does: what was tried says nothing about the new choice.
     #[test]
     fn a_choice_made_during_a_change_is_followed_next() {
-        let c = NdiLibraryChoice::new(Sdk);
+        let (c, _dir) = choice(Sdk);
         c.open(there).unwrap();
         c.want(Nstack);
         c.follow(|l| {
