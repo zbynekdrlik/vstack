@@ -878,7 +878,7 @@ pub struct ReceiverStatus {
     /// The one its screens want.
     #[serde(default)]
     pub library: VideoLibrary,
-    /// Why the NDI SDK receives in place of `library`; `None` = it does not.
+    /// Why `library` does not receive, and what does in its place; `None` = nothing wrong with it.
     #[serde(default)]
     pub library_problem: Option<String>,
     /// The source connected now; `None` while not connected.

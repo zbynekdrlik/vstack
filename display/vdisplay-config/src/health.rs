@@ -108,8 +108,7 @@ pub fn judge(s: &Status) -> (Health, Vec<String>) {
     for r in &s.receivers {
         if let Some(p) = &r.library_problem {
             let screens = r.screens.join(", ");
-            let warning = format!("{screens}: {p}; the NDI SDK is used");
-            out.push((Health::Warn, warning));
+            out.push((Health::Warn, format!("{screens}: {p}")));
         }
     }
     if let Some(e) = &s.console_error {

@@ -6,20 +6,48 @@
 //! and JPEG XS, vdisplay's screens and API), at each start again, and nothing inside the process holds
 //! it: it may have a lock that the SDK needs too, or the loader's. So any library but the SDK starts
 //! under a mark on the disk, with a limit that ends the process ([`crate::start_mark`]), and a process
-//! that finds the mark leaves that library alone.
+//! that finds the mark leaves that library alone. For the receivers what comes after that is on trial
+//! under the mark too, each for a while: the first search, the first receiver, its first picture.
 
 use crate::library::NdiLibrary as Library;
 use crate::ndi::{NdiReceiver, RecvOptions};
 use crate::preview_source::DiscoveredSource;
 use crate::start_mark::{End, Standing, StartMark, EXIT_CODE, START_LIMIT_S};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fmt::Display;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// A library that crashes when it begins to receive does so by then.
+/// A library that crashes on something it does for the first time does so by then.
 pub const CRASHES_WITHIN: Duration = Duration::from_secs(3);
+
+/// What a library that receives does for the first time, in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum First {
+    Search,
+    Receiver,
+    Picture,
+}
+
+#[derive(Debug, Clone)]
+enum Refused {
+    /// By the mark. Not tried again by itself: it would end this process too.
+    EndedTheProgram,
+    /// With this error.
+    Failed(String),
+}
+
+impl Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EndedTheProgram => f.write_str(
+                "its last start ended the program; to try it again, set the library to sdk and back",
+            ),
+            Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 struct State {
@@ -27,9 +55,11 @@ struct State {
     /// What is used now, `None` before the first start.
     used: Option<Library>,
     /// Why `wanted` is not used although it was tried.
-    refused: Option<String>,
-    /// A receiver worked with what is used.
-    proven: bool,
+    refused: Option<Refused>,
+    /// Why the SDK cannot take the place of the refused one.
+    no_sdk: Option<String>,
+    /// The last trial that what is used came through.
+    passed: Option<First>,
 }
 
 impl State {
@@ -37,6 +67,11 @@ impl State {
     fn next(&self) -> Option<(Library, Library)> {
         let used = self.used.filter(|used| *used != self.wanted)?;
         self.refused.is_none().then_some((self.wanted, used))
+    }
+
+    /// Whether the next search tries what was refused with an error: nothing receives without it.
+    fn tries_again(&self) -> bool {
+        self.no_sdk.is_some() && matches!(self.refused, Some(Refused::Failed(_)))
     }
 
     /// What a receiver that begins now uses.
@@ -76,7 +111,7 @@ impl NdiLibraryChoice {
     pub fn want(&self, library: Library) {
         let mut s = self.lock();
         s.wanted = library;
-        s.refused = None;
+        (s.refused, s.no_sdk) = (None, None);
         self.mark.clear();
     }
 
@@ -84,11 +119,9 @@ impl NdiLibraryChoice {
     /// a library that ended a process.
     pub fn stopped(&self) {
         let mut s = self.lock();
-        s.used = None;
-        s.refused = self.mark.names(s.wanted.name()).then(|| {
-            "its last start ended the program; to try it again, set the library to sdk and back"
-                .to_string()
-        });
+        (s.used, s.no_sdk) = (None, None);
+        let ended = self.mark.names(s.wanted.name());
+        s.refused = ended.then_some(Refused::EndedTheProgram);
     }
 
     /// The function starts: a sender of the wanted library, or of the NDI SDK when that cannot be used,
@@ -99,7 +132,7 @@ impl NdiLibraryChoice {
     ) -> Result<S, E> {
         let (wanted, mut refused) = {
             let s = self.lock();
-            (s.wanted, s.refused.clone())
+            (s.wanted, s.refused.clone().filter(|_| !s.tries_again()))
         };
         if wanted != Library::Sdk && refused.is_none() {
             match self.marked(wanted, || open(wanted)) {
@@ -107,7 +140,7 @@ impl NdiLibraryChoice {
                     self.note(wanted, wanted, None);
                     return Ok(sender);
                 }
-                Err(e) => refused = Some(e),
+                Err(e) => refused = Some(Refused::Failed(e)),
             }
         }
         let sender = open(Library::Sdk)?;
@@ -145,7 +178,7 @@ impl NdiLibraryChoice {
         };
         match &done {
             Ok(()) => self.note(wanted, wanted, None),
-            Err(e) => self.note(wanted, used, Some(e.clone())),
+            Err(e) => self.note(wanted, used, Some(Refused::Failed(e.clone()))),
         }
         Some((wanted, done))
     }
@@ -155,7 +188,7 @@ impl NdiLibraryChoice {
     pub fn for_search<E: Display>(&self, load: impl FnOnce(Library) -> Result<(), E>) -> Library {
         {
             let s = self.lock();
-            if s.used == Some(s.for_receivers()) {
+            if s.used == Some(s.for_receivers()) && !s.tries_again() {
                 return s.for_receivers();
             }
         }
@@ -191,12 +224,14 @@ impl NdiLibraryChoice {
     ) -> anyhow::Result<Receiver<'_>> {
         let library = options.library;
         let stopped = Cell::new(false);
-        let (mut searched, mut mark) = (false, None);
+        let (mut searched, mut found) = (false, false);
+        let trial = RefCell::new(self.first(library, First::Search));
         let connected = NdiReceiver::connect_while(
             timeout_secs,
             label,
             options,
             || {
+                self.over(&mut trial.borrow_mut());
                 let goes_on = keep() && !self.moves_on(library);
                 stopped.set(!goes_on);
                 goes_on
@@ -205,8 +240,10 @@ impl NdiLibraryChoice {
                 searched = true;
                 let picked = pick(sources, window_elapsed);
                 if picked.is_some() {
-                    let first = self.first_receiver(library);
-                    mark = Some(first.map(|m| (m, Instant::now())));
+                    found = true;
+                    // the mark stands from one trial to the next
+                    let next = self.first(library, First::Receiver);
+                    *trial.borrow_mut() = next;
                 }
                 picked
             },
@@ -214,12 +251,13 @@ impl NdiLibraryChoice {
         match connected {
             Ok(ndi) => Ok(Receiver {
                 ndi,
-                mark: mark.flatten(),
+                trial: trial.into_inner(),
+                pictures: false,
                 choice: self,
             }),
             Err(e) => {
                 // not for want of a source: the library gave no finder, or no receiver
-                if !stopped.get() && (mark.is_some() || !searched) {
+                if !stopped.get() && (found || !searched) {
                     self.failed(library, &e);
                 }
                 Err(e)
@@ -227,35 +265,55 @@ impl NdiLibraryChoice {
         }
     }
 
-    /// Until the first receiver [works](Self::works) the mark stands, without a limit: a hang ends no
-    /// more than the receiver, but a crash ends the program.
-    fn first_receiver(&self, library: Library) -> Option<Standing<'_>> {
+    /// The mark while `library` is searched with for the first time by something other than
+    /// [`Self::connect`]. That is no trial it can come through.
+    pub fn first_search(&self, library: Library) -> Option<Trial<'_>> {
+        self.first(library, First::Search)
+    }
+
+    /// The trial of `what`, unless `library` came through it. It has the limit only where the receivers are
+    /// all there is: elsewhere a hang ends no more than the receiver, but a crash ends the program.
+    fn first(&self, library: Library, what: First) -> Option<Trial<'_>> {
         let s = self.lock();
-        if library == Library::Sdk || (s.proven && s.used == Some(library)) {
+        let passed = s.used == Some(library) && s.passed >= Some(what);
+        if library == Library::Sdk || passed {
             return None;
         }
         drop(s);
-        let mark = self.mark.put(library.name());
-        mark.map_err(|e| tracing::warn!("{}: {e}", self.mark.end().name()))
-            .ok()
+        let end = self.mark.end();
+        let mark = self.mark.put(library.name(), end == End::Screens);
+        let mark = mark.map_err(|e| tracing::warn!("{}: {e}", end.name()));
+        Some(Trial {
+            _mark: mark.ok()?,
+            library,
+            what,
+            since: Instant::now(),
+        })
     }
 
-    /// A receiver of `library` had a picture, or ran for a while without one.
-    fn works(&self, library: Library) {
-        let mut s = self.lock();
-        s.proven = s.used == Some(library);
+    /// Ends `trial` when its time is over: `library` came through it. Not after what it was about: a
+    /// source that is not there, or sends nothing, is no fault, and what ends the program later is not
+    /// the library's.
+    fn over(&self, trial: &mut Option<Trial>) {
+        if let Some(t) = trial.take_if(|t| t.since.elapsed() >= CRASHES_WITHIN) {
+            let mut s = self.lock();
+            if s.used == Some(t.library) {
+                s.passed = s.passed.max(Some(t.what));
+            }
+        }
     }
 
-    /// `library` opens no longer, or gives no finder or no receiver: the SDK takes its place until it
-    /// is chosen anew.
+    /// `library` opens no longer, or gives no finder or no receiver. The SDK takes its place until it is
+    /// chosen anew, or it is tried again because the SDK fails too.
     fn failed(&self, library: Library, why: impl Display) {
-        if library != Library::Sdk {
-            tracing::warn!(
-                "{}: {} failed: {why:#}",
-                self.mark.end().name(),
-                library.name()
-            );
-            self.note(library, Library::Sdk, Some(format!("{why:#}")));
+        let why = format!("{why:#}");
+        if library == Library::Sdk {
+            let mut s = self.lock();
+            s.no_sdk = s.refused.is_some().then_some(why);
+        } else {
+            let whose = self.mark.end().name();
+            tracing::warn!("{whose}: {} failed: {why}", library.name());
+            self.note(library, Library::Sdk, Some(Refused::Failed(why)));
         }
     }
 
@@ -272,10 +330,10 @@ impl NdiLibraryChoice {
     }
 
     /// `tried` ended with `used`. The refusal counts only while the config still wants what was tried.
-    fn note(&self, tried: Library, used: Library, refused: Option<String>) {
+    fn note(&self, tried: Library, used: Library, refused: Option<Refused>) {
         let mut s = self.lock();
         s.used = Some(used);
-        s.proven = false;
+        (s.passed, s.no_sdk) = (None, None);
         if s.wanted == tried {
             s.refused = refused;
         }
@@ -290,14 +348,34 @@ impl NdiLibraryChoice {
             why.map(|e| format!("{} cannot be used: {e}", s.wanted.name())),
         )
     }
+
+    /// Why what the config wants is not used, and what is instead.
+    pub fn problem(&self) -> Option<String> {
+        let (used, why) = self.now();
+        let (why, sdk) = (why?, Library::Sdk.name());
+        Some(match &self.lock().no_sdk {
+            Some(e) => format!("{why}; nor can {sdk}: {e}"),
+            None if used == Some(Library::Sdk) => format!("{why}; {sdk} is used"),
+            None => why,
+        })
+    }
+}
+
+/// The mark stands, because the library does something for the first time.
+pub struct Trial<'a> {
+    _mark: Standing<'a>,
+    library: Library,
+    what: First,
+    since: Instant,
 }
 
 /// A receiver of the library that could be used.
 pub struct Receiver<'a> {
     // dropped before the mark: its end is a part of what may crash
     pub ndi: NdiReceiver,
-    /// Since when it stands.
-    mark: Option<(Standing<'a>, Instant)>,
+    trial: Option<Trial<'a>>,
+    /// It had one.
+    pictures: bool,
     choice: &'a NdiLibraryChoice,
 }
 
@@ -307,15 +385,18 @@ impl Receiver<'_> {
         self.choice.moves_on(self.ndi.options().library)
     }
 
-    /// After each look for a picture. The first one takes the mark down, or a while without a crash: a
-    /// source that sends nothing is no fault, and what ends the program later is not the library's. A first
-    /// picture that crashes after that costs a start more: the next one meets it with the mark up, unless
-    /// it is late again.
+    /// After each look for a picture. One that comes late, after the receiver's trial, and crashes at once
+    /// costs a start more: the next one meets it with the mark up, unless it is late again.
     pub fn goes_on(&mut self, picture: bool) {
-        let done = |(_, since): &mut (_, Instant)| picture || since.elapsed() >= CRASHES_WITHIN;
-        if self.mark.take_if(done).is_some() {
-            self.choice.works(self.ndi.options().library);
+        if picture && !self.pictures {
+            self.pictures = true;
+            let next = self
+                .choice
+                .first(self.ndi.options().library, First::Picture);
+            // the mark stands from one trial to the next
+            self.trial = next;
         }
+        self.choice.over(&mut self.trial);
     }
 }
 
@@ -399,8 +480,8 @@ mod tests {
         c.want(Nstack);
         assert_eq!(c.follow(|l| open(l).map(drop)), Some((Nstack, Ok(()))));
         assert!(!mark.exists());
-        // SAFETY: takes back the limit, gives what was left of it
-        assert_eq!(unsafe { libc::alarm(0) }, 0, "no limit once it started");
+        let limits = std::fs::read_to_string("/proc/self/timers").unwrap();
+        assert_eq!(limits, "", "no limit once it started");
         // chosen anew while it starts: a restart that this start causes must still find the mark
         c.stopped();
         let again = |l| {
@@ -488,29 +569,85 @@ mod tests {
         assert_eq!(c.receives(), (Some(Sdk), None));
     }
 
+    /// The rest of the trials is in `tests/library_trials.rs`, with a library.
     #[test]
-    fn the_first_receiver_of_a_library_is_marked() {
+    fn a_trial_counts_for_the_library_that_is_used() {
         let (c, dir) = choice(Nstack);
-        let marked = || dir.path().join("mark").exists();
         let load = |_| Ok::<_, String>(());
+        let passes = |trial: Option<Trial>| {
+            let mut trial = trial;
+            c.over(&mut trial);
+            assert!(trial.is_some(), "it only began");
+            trial.as_mut().unwrap().since -= CRASHES_WITHIN;
+            c.over(&mut trial);
+            assert!(trial.is_none());
+        };
+        let on_trial = |library| {
+            let all = [First::Search, First::Receiver, First::Picture];
+            all.map(|what| c.first(library, what).is_some())
+        };
         c.for_search(load);
-        assert!(!marked());
-        let receiver = c.first_receiver(Nstack);
-        assert!(receiver.is_some() && marked());
-        drop(receiver);
-        assert!(!marked());
-        assert!(c.first_receiver(Nstack).is_some(), "it had no picture");
-        c.works(Nstack);
-        assert!(c.first_receiver(Nstack).is_none());
-        assert!(c.first_receiver(Sdk).is_none());
-        // another one, then this one again: it may be another file by now
+        assert_eq!((on_trial(Nstack), on_trial(Sdk)), ([true; 3], [false; 3]));
+        passes(c.first(Nstack, First::Receiver));
+        assert_eq!(on_trial(Nstack), [false, false, true]);
+        passes(c.first_search(Nstack).or(c.first(Nstack, First::Picture)));
+        assert_eq!(on_trial(Nstack), [false; 3]);
+        // one that began with the library before this one
         c.want(Sdk);
+        let old = c.first(Nstack, First::Picture);
+        assert!(old.is_none());
         c.for_search(load);
-        c.works(Nstack); // the old receiver's last
+        let old = c.first(Nstack, First::Picture);
         c.want(Nstack);
         c.for_search(load);
-        assert!(c.first_receiver(Nstack).is_some());
-        assert!(!marked());
+        c.want(Sdk);
+        c.for_search(load);
+        passes(old);
+        c.want(Nstack);
+        c.for_search(load);
+        assert_eq!(on_trial(Nstack), [true; 3], "it may be another file by now");
+        assert!(!dir.path().join("mark").exists());
+    }
+
+    /// Review of PR #165: one failed start was final on a box that has nothing but nstack.
+    #[test]
+    fn a_library_that_failed_is_tried_again_when_the_sdk_fails_too() {
+        let (c, dir) = choice(Nstack);
+        let refuse = |_| Err("no file");
+        let load = |_| Ok::<_, String>(());
+        assert_eq!(c.for_search(refuse), Sdk);
+        let refused = "nstack cannot be used: no file";
+        let problem = |rest: &str| Some(format!("{refused}{rest}"));
+        assert_eq!(c.problem(), problem("; the NDI SDK is used"));
+        c.failed(Sdk, "none here");
+        assert_eq!(c.problem(), problem("; nor can the NDI SDK: none here"));
+        assert!(!c.changes() && !c.moves_on(Sdk), "not before a pause");
+        // still nothing, then its file is there
+        assert_eq!(c.for_search(refuse), Sdk);
+        assert_eq!(c.problem(), problem("; the NDI SDK is used"));
+        c.failed(Sdk, "none here");
+        assert_eq!(c.for_search(load), Nstack);
+        assert_eq!(c.problem(), None);
+        // one that ended the program would end it again
+        c.stopped();
+        std::fs::write(dir.path().join("mark"), "nstack").unwrap();
+        c.stopped();
+        let ended = c.problem().unwrap();
+        assert!(ended.ends_with("sdk and back"), "{ended}");
+        assert_eq!(c.for_search(load), Sdk);
+        c.failed(Sdk, "none here");
+        assert_eq!(c.for_search(load), Sdk);
+        // off and on, or chosen anew
+        c.failed(Sdk, "none here");
+        c.stopped();
+        assert_eq!(c.problem(), Some(ended));
+        c.want(Nstack);
+        assert_eq!(c.problem(), None);
+        // a config that wants the SDK has no other to try
+        let (c, _dir) = choice(Sdk);
+        c.for_search(load);
+        c.failed(Sdk, "none here");
+        assert_eq!((c.problem(), c.now()), (None, (Some(Sdk), None)));
     }
 
     /// The config changes while the sender does: what was tried says nothing about the new choice.

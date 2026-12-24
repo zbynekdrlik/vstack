@@ -39,7 +39,12 @@ impl Libraries {
 
     /// Why `library` is not used although screens want it.
     pub fn problem(&self, library: VideoLibrary) -> Option<String> {
-        self.of(library).now().1
+        self.of(library).problem()
+    }
+
+    /// The service is off: what failed is tried again when it is on, but not what ended a vdisplay.
+    pub fn stopped(&self) {
+        self.nstack.stopped();
     }
 
     /// The config changes from `old` to `new`: a screen that gets nstack tries it again.

@@ -53,13 +53,17 @@ fn list_sources(library: &NdiLibraryChoice) -> vdisplay::config::Sources {
 /// The NDI sources the process's finder sees. The lock is held over a new finder's first wait
 /// (1.5 s): a listing that comes meanwhile waits for it, once each time the service is switched on or the
 /// library changes.
-fn list_ndi(library: &NdiLibraryChoice) -> Result<Vec<vdisplay::config::NdiSource>, String> {
-    let library = vdisplay::libraries::for_search(library);
-    let of = vdisplay::pipeline::ndi_library(library);
+fn list_ndi(choice: &NdiLibraryChoice) -> Result<Vec<vdisplay::config::NdiSource>, String> {
+    let of = std::cell::Cell::default();
     FINDER.with(
-        library,
-        || av_ndi::ndi::NdiFinder::with_library(of).map_err(|e| format!("ndi: {e:#}")),
+        || {
+            let library = vdisplay::libraries::for_search(choice);
+            of.set(vdisplay::pipeline::ndi_library(library));
+            library
+        },
+        || av_ndi::ndi::NdiFinder::with_library(of.get()).map_err(|e| format!("ndi: {e:#}")),
         |f, new| {
+            let _mark = new.then(|| choice.first_search(of.get()));
             f.sources(vdisplay::api::ndi_wait_ms(new))
                 .into_iter()
                 .map(|s| vdisplay::config::NdiSource {

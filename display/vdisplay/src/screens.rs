@@ -280,6 +280,9 @@ impl Screens {
     pub fn set_power(&self, power: PowerState) {
         let mut st = self.lock();
         st.power = power;
+        if power == PowerState::Off {
+            self.libraries.stopped();
+        }
         if let Some(cfg) = st.last.clone() {
             let run = effective(&cfg, power);
             self.reconcile(&mut st, &run);
@@ -431,9 +434,6 @@ fn name(f: &Feed) -> String {
 /// of a live service showing and playing nothing.
 pub struct Threads;
 
-/// The thread that a receiver and its library run in.
-const INPUT: &str = "vdisplay-input";
-
 fn spawn(name: &str, span: tracing::Span, f: impl FnOnce() + Send + 'static) {
     let label = name.to_string();
     let started = std::thread::Builder::new()
@@ -442,15 +442,14 @@ fn spawn(name: &str, span: tracing::Span, f: impl FnOnce() + Send + 'static) {
             let _entered = span.enter();
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
                 tracing::error!("vdisplay: the {label} thread panicked; exiting for a restart");
-                if label != INPUT {
-                    // not the fault of a library that starts now
-                    av_ndi::start_mark::take_back();
-                }
+                // not the fault of a library that starts elsewhere now; this thread's mark stays
+                av_ndi::start_mark::take_back();
                 std::process::exit(70);
             }
         });
     if let Err(e) = started {
         tracing::error!("vdisplay: starting the {name} thread: {e}; exiting for a restart");
+        av_ndi::start_mark::take_back();
         std::process::exit(71);
     }
 }
@@ -499,7 +498,7 @@ impl Launch for Threads {
             f.connected.clone(),
             f.running.clone(),
         );
-        spawn(INPUT, span, move || {
+        spawn("vdisplay-input", span, move || {
             crate::pipeline::run_feed(id, video, &library, sinks, connected, running)
         });
     }
