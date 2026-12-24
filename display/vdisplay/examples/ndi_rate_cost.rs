@@ -54,6 +54,9 @@ fn step(rx: &mut NdiReceiver, secs: u64, gap: Duration) -> (f64, f64, String, f6
             }
         }
     }
+    if let Some(what) = rx.refused() {
+        size = format!("no pictures: the source gives {what} in the library's own form");
+    }
     let wall = t0.elapsed().as_secs_f64();
     let cpu = (cpu_us() - c0) as f64 / 1e4 / wall;
     let own = (thread_cpu_us() - own0) as f64 / 1e4 / wall;

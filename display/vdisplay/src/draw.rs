@@ -6,8 +6,9 @@
 use drm::buffer::DrmFourcc;
 use std::ops::Range;
 
-/// The FourCCs a frame comes in. One with alpha is lent as the UYVY it begins with, except from a source
-/// that has to be converted (UYVY_BGRA, `pipeline::recv_options`): there it is BGRA.
+/// The FourCCs a frame comes in. One with alpha is lent as the UYVY it begins with. It is BGRA from a
+/// receiver of BGRX_BGRA (an RGB screen is among those it feeds) and from one of UYVY_BGRA (a source that
+/// has to be converted, `pipeline::recv_options`).
 pub const FOURCC_BGRX: u32 = u32::from_le_bytes(*b"BGRX");
 pub const FOURCC_BGRA: u32 = u32::from_le_bytes(*b"BGRA");
 pub const FOURCC_UYVY: u32 = u32::from_le_bytes(*b"UYVY");

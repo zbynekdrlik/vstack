@@ -27,7 +27,7 @@ typedef struct {
 } picture;
 static source SOURCES[] = { { "TEST (alpha)", 0 }, { "TEST (fields)", 0 } };
 static uint8_t DATA[8 * 4 * 4];
-static int fields;
+static int alpha, fields;
 int NDIlib_initialize(void) { return 1; }
 void *NDIlib_find_create_v2(void *s) { return DATA; }
 int NDIlib_find_wait_for_sources(void *f, uint32_t ms) { return 1; }
@@ -37,7 +37,7 @@ const source *NDIlib_find_get_current_sources(void *f, uint32_t *n) {
     return SOURCES;
 }
 void *NDIlib_recv_create_v3(settings *s) {
-    int alpha = strstr(s->from.name, "alpha") != 0;
+    alpha = strstr(s->from.name, "alpha") != 0;
     FILE *log = fopen(ASKED, "a");
     fprintf(log, "%s %d\n", alpha ? "alpha" : "fields", s->color);
     fclose(log);
@@ -48,7 +48,7 @@ int NDIlib_recv_capture_v3(void *r, picture *p, void *a, void *m, uint32_t ms) {
     usleep(10000);
     memset(p, 0, sizeof *p);
     p->width = 8; p->height = 4; p->stride = 8 * 2; p->data = DATA;
-    memcpy(&p->fourcc, "UYVA", 4);
+    memcpy(&p->fourcc, alpha ? "UYVA" : "UYVY", 4);
     p->rate_n = 30; p->rate_d = 1; p->format = fields ? 2 : 1;
     return 1;
 }

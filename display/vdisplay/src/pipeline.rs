@@ -1258,7 +1258,8 @@ pub fn run_feed(
     let mut pauses = PauseLog::new(Kind::Sound);
     let mut picture_pauses = PauseLog::new(Kind::Pictures);
     let source = video.ndi_source.clone();
-    // stays for this source: it gives the same again after a reconnect
+    // stays as long as this feed runs. Should another source take the place of the default one, or this one
+    // send whole pictures again, the library only converts what it need not
     let mut converted = false;
     while running.load(Ordering::Relaxed) {
         let (_, first) = sinks.get();
