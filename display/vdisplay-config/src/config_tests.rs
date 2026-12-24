@@ -702,5 +702,20 @@ fn a_file_is_read_without_what_is_not_known_and_a_put_is_not() {
     let from_json = Config::from_json(v1).unwrap();
     assert_eq!(Config::from_file(v1), Ok((from_json, nothing)));
     let v3 = Config::from_file(r#"{"version": 3, "sleep": 1}"#).unwrap_err();
-    assert!(v3.contains("unknown field `sleep`"), "{v3}");
+    assert!(v3.starts_with("version 3: this build reads"), "{v3}");
+}
+
+/// vstack#159: one screen's choice that a newer version has must not cost all screens their settings.
+#[test]
+fn a_choice_that_is_not_known_is_left_out_of_a_file_too() {
+    let newer = r#"{"version": 2, "screens": {"auto": {"video": {"ndi_source": "ONE (a)",
+        "library": "third", "bandwidth": "preview"}}}}"#;
+    let (config, left_out) = Config::from_file(newer).unwrap();
+    let video = &config.screens["auto"].video;
+    assert_eq!(video.ndi_source.as_deref(), Some("ONE (a)"));
+    assert_eq!(video.bandwidth, VideoBandwidth::Preview);
+    assert_eq!(video.library, VideoLibrary::default());
+    assert_eq!(left_out, [r#"screens.auto.video.library ("third")"#]);
+    let put = Config::from_json(newer).unwrap_err();
+    assert!(put.contains("unknown variant `third`"), "{put}");
 }

@@ -85,7 +85,7 @@ impl NdiLib {
                     return Self::init_from_library(library)
                         .with_context(|| format!("{path:?} cannot be used as {}", which.name()));
                 }
-                Err(e) if path.is_file() => {
+                Err(e) if !is_missing(&path, &e.to_string()) => {
                     let (path, e) = (path.display().to_string(), e.to_string());
                     let why = e.strip_prefix(&format!("{path}: ")).unwrap_or(&e);
                     tracing::debug!("{path}: {why}");
@@ -99,6 +99,11 @@ impl NdiLib {
             None => anyhow::bail!("{} was not found: {missing}", which.name()),
         }
     }
+}
+
+/// Whether the loader found no such file, by what it says.
+fn is_missing(path: &Path, _error: &str) -> bool {
+    !path.is_file()
 }
 
 /// nstack's `nstack_log`: from then on it calls the given function with what happens.
@@ -231,6 +236,17 @@ mod tests {
         let begin = format!("nstack cannot be opened: {}: ", file.display());
         assert!(e.starts_with(&begin), "{e}");
         assert!(e.contains("file too short"), "{e}");
+    }
+
+    /// The loader looks for a bare name in the system's folders, and a file that is there may need one
+    /// that is not.
+    #[test]
+    fn only_a_file_that_is_not_there_is_missing() {
+        let name = Path::new("libndi.so.6");
+        let missing = "cannot open shared object file: No such file or directory";
+        assert!(is_missing(name, &format!("libndi.so.6: {missing}")));
+        assert!(!is_missing(name, &format!("libavahi.so.3: {missing}")));
+        assert!(!is_missing(name, "/usr/lib/libndi.so.6: file too short"));
     }
 
     #[test]

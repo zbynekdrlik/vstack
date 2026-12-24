@@ -218,6 +218,12 @@ async fn a_refused_config_changes_nothing() {
             .starts_with("screens.auto.output.mode"),
         "{v}"
     );
+    // vstack#159: only the service's own file may have what is not known
+    let foreign = r#"{"version": 2, "screens": {"auto": {"video": {"sharpness": 3}}}}"#;
+    let (code, v) = call(&s, "PUT", "/api/config", foreign).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let error = v["error"].as_str().unwrap();
+    assert!(error.contains("unknown field `sharpness`"), "{v}");
     assert!(!rx.has_changed().unwrap());
     assert!(!dir.path().join("vdisplay.json").exists());
 }

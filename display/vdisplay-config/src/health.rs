@@ -595,7 +595,8 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_file_warns_and_the_worst_problem_sets_the_health() {
+    fn what_is_wrong_with_the_file_warns_and_the_worst_problem_sets_the_health() {
+        // refused, or used without what is not known (vstack#159): the text says which
         let (h, p) = process(|s| {
             s.config_error = Some("version 3".into());
             s.screens.get_mut("HDMI-A-1").unwrap().ndi_connected = false;
@@ -604,7 +605,7 @@ mod tests {
         assert_eq!(
             p,
             vec![
-                "config file refused, running on the defaults: version 3".to_string(),
+                "config file: version 3".to_string(),
                 "HDMI-A-1: no NDI source connected (fleet default): nothing on the screen"
                     .to_string(),
             ]
