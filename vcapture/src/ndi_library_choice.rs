@@ -274,35 +274,6 @@ mod tests {
         assert_eq!(c.now(), (None, None));
     }
 
-    /// Review of v1.9.43: the wedge check restarts a camera whose library hangs, and the saved choice
-    /// then hung the start before the capture, with the JPEG XS link.
-    #[test]
-    fn a_library_that_never_starts_does_not_hold_up_the_camera() {
-        let hangs = |library| match library {
-            Sdk => Ok::<_, String>(Sdk),
-            Nstack => loop {
-                std::thread::park();
-            },
-        };
-        let panics = |library| match library {
-            Sdk => Ok::<_, String>(Sdk),
-            Nstack => panic!("a library that panics at its start"),
-        };
-        let opened = |open: fn(SenderLibrary) -> Result<SenderLibrary, String>| {
-            let c = std::sync::Arc::new(NdiLibraryChoice::new(Nstack));
-            let (camera, (tx, rx)) = (c.clone(), std::sync::mpsc::channel());
-            std::thread::spawn(move || tx.send(camera.open(open)));
-            let sends = rx.recv_timeout(std::time::Duration::from_secs(20));
-            (sends, c.now())
-        };
-        let refused = |why: &str| {
-            let why = format!("nstack cannot be used: {why}");
-            (Ok(Ok(Sdk)), (Some(Sdk), Some(why)))
-        };
-        assert_eq!(opened(hangs), refused("it did not start within 5 s"));
-        assert_eq!(opened(panics), refused("it panicked at its start"));
-    }
-
     #[test]
     fn a_change_is_made_once_and_a_failed_one_leaves_the_old_library() {
         let c = NdiLibraryChoice::new(Sdk);
