@@ -241,9 +241,8 @@ impl VideoBandwidth {
     }
 }
 
-/// Which library receives a source (vstack#154). The box needs the file of the one that is chosen. Ours
-/// finds sources by mDNS only and does not read the box's NDI config: not for a box with a discovery
-/// server or a Dante network.
+/// Which library receives a source (vstack#154). The box needs the file of the one that is chosen. Of
+/// the box's NDI config ours keeps only the discovery servers.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
 )]
