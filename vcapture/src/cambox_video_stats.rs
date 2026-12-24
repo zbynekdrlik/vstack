@@ -48,7 +48,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use crate::camera_config::SenderLibrary;
+use crate::camera_config::Library;
 use serde_json::{json, Value};
 
 /// The contract's schema number; a renamed or removed field, or a changed meaning, moves it. An
@@ -786,7 +786,7 @@ impl CamboxVideoCounters {
 pub struct CounterSnapshot {
     /// vstack#154: which library sends the camera's NDI, and why it is not the one of the config
     /// ([`crate::ndi_library_choice`]).
-    pub ndi_library: (Option<SenderLibrary>, Option<String>),
+    pub ndi_library: (Option<Library>, Option<String>),
     /// vstack#106: the cameraman HDMI preview at this read.
     pub display: crate::display_status::DisplaySnapshot,
     /// vstack#114: the frame tap: its run totals, and the state and copy time of the newest window.

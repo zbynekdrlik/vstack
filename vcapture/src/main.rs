@@ -1284,7 +1284,7 @@ fn run_capture_loop(
                         // vstack#154 — the config wants another library: go over to it. The
                         // receivers are without a picture for about a second, the capture and
                         // JPEG XS go on.
-                        let change = |to: camera_box::camera_config::SenderLibrary| {
+                        let change = |to: camera_box::camera_config::Library| {
                             let change = || sender.change_library(to.into());
                             at_the_start.run(change)
                         };

@@ -34,13 +34,13 @@ pub struct CameraConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct NdiSettings {
-    pub library: SenderLibrary,
+    pub library: Library,
 }
 
-/// Which library sends the camera's NDI (vstack#154).
+/// A library for NDI (vstack#154).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SenderLibrary {
+pub enum Library {
     /// NDI's own.
     #[default]
     Sdk,
@@ -48,7 +48,7 @@ pub enum SenderLibrary {
     Nstack,
 }
 
-impl SenderLibrary {
+impl Library {
     pub fn name(self) -> &'static str {
         match self {
             Self::Sdk => "the NDI SDK",
@@ -286,7 +286,7 @@ pub fn schema() -> Value {
                         "description": "sdk = NDI's own library; nstack = ours, which writes every receiver that comes, goes or falls behind into the log. The box needs its file: without it the camera sends with NDI's own, and the status says so. A change breaks the NDI picture for about a second, never JPEG XS. Set sdk before a step back to a version older than 1.9.43: it cannot read the settings otherwise.",
                         "type": "string",
                         "enum": ["sdk", "nstack"],
-                        "default": SenderLibrary::default()
+                        "default": Library::default()
                     }
                 }
             }

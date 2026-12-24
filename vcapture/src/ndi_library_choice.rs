@@ -7,7 +7,7 @@
 //! the loader's. So any library but the SDK starts under a mark on the disk, with a limit that ends the
 //! process ([`crate::start_mark`]), and a vcapture that finds the mark leaves that library alone.
 
-use crate::camera_config::SenderLibrary;
+use crate::camera_config::Library;
 use crate::start_mark::{StartMark, EXIT_CODE, START_LIMIT_S};
 use std::fmt::Display;
 use std::path::PathBuf;
@@ -15,9 +15,9 @@ use std::sync::{Mutex, MutexGuard};
 
 #[derive(Debug, Default)]
 struct State {
-    wanted: SenderLibrary,
+    wanted: Library,
     /// What sends now, `None` before the first sender.
-    sends: Option<SenderLibrary>,
+    sends: Option<Library>,
     /// Why `wanted` does not send although it was tried.
     refused: Option<String>,
     /// A start under the mark runs: the mark is its own.
@@ -31,7 +31,7 @@ pub struct NdiLibraryChoice {
 }
 
 impl NdiLibraryChoice {
-    pub fn new(wanted: SenderLibrary, mark: PathBuf) -> Self {
+    pub fn new(wanted: Library, mark: PathBuf) -> Self {
         let choice = Self {
             state: Mutex::new(State {
                 wanted,
@@ -49,7 +49,7 @@ impl NdiLibraryChoice {
 
     /// The config's choice from now on. One that was refused is tried again when it is chosen anew: its
     /// file may be there by now, or another version of it.
-    pub fn want(&self, library: SenderLibrary) {
+    pub fn want(&self, library: Library) {
         let mut s = self.lock();
         s.wanted = library;
         s.refused = None;
@@ -73,13 +73,13 @@ impl NdiLibraryChoice {
     /// so a missing file never costs the camera its NDI.
     pub fn open<S, E: Display>(
         &self,
-        mut open: impl FnMut(SenderLibrary) -> Result<S, E>,
+        mut open: impl FnMut(Library) -> Result<S, E>,
     ) -> Result<S, E> {
         let (wanted, mut refused) = {
             let s = self.lock();
             (s.wanted, s.refused.clone())
         };
-        if wanted != SenderLibrary::Sdk && refused.is_none() {
+        if wanted != Library::Sdk && refused.is_none() {
             match self.marked(wanted, || open(wanted)) {
                 Ok(sender) => {
                     self.note(wanted, wanted, None);
@@ -88,15 +88,15 @@ impl NdiLibraryChoice {
                 Err(e) => refused = Some(e),
             }
         }
-        let sender = open(SenderLibrary::Sdk)?;
-        self.note(wanted, SenderLibrary::Sdk, refused);
+        let sender = open(Library::Sdk)?;
+        self.note(wanted, Library::Sdk, refused);
         Ok(sender)
     }
 
     /// Runs `start` of `library` under the mark.
     fn marked<S, E: Display>(
         &self,
-        library: SenderLibrary,
+        library: Library,
         start: impl FnOnce() -> Result<S, E>,
     ) -> Result<S, String> {
         let name = library.name();
@@ -115,8 +115,8 @@ impl NdiLibraryChoice {
     /// Gives what was tried and how it went, for the log.
     pub fn follow<E: Display>(
         &self,
-        change: impl FnOnce(SenderLibrary) -> Result<(), E>,
-    ) -> Option<(SenderLibrary, Result<(), String>)> {
+        change: impl FnOnce(Library) -> Result<(), E>,
+    ) -> Option<(Library, Result<(), String>)> {
         let (wanted, sends) = {
             let s = self.lock();
             let sends = s.sends.filter(|sends| *sends != s.wanted)?;
@@ -127,7 +127,7 @@ impl NdiLibraryChoice {
         };
         // not under the lock: this ends one sender and starts another
         let done = match wanted {
-            SenderLibrary::Sdk => change(wanted).map_err(|e| format!("{e:#}")),
+            Library::Sdk => change(wanted).map_err(|e| format!("{e:#}")),
             _ => self.marked(wanted, || change(wanted)),
         };
         match &done {
@@ -138,7 +138,7 @@ impl NdiLibraryChoice {
     }
 
     /// `tried` ended with `sends`. The refusal counts only while the config still wants what was tried.
-    fn note(&self, tried: SenderLibrary, sends: SenderLibrary, refused: Option<String>) {
+    fn note(&self, tried: Library, sends: Library, refused: Option<String>) {
         let mut s = self.lock();
         s.sends = Some(sends);
         if s.wanted == tried {
@@ -147,7 +147,7 @@ impl NdiLibraryChoice {
     }
 
     /// What sends, and why it is not what the config wants.
-    pub fn now(&self) -> (Option<SenderLibrary>, Option<String>) {
+    pub fn now(&self) -> (Option<Library>, Option<String>) {
         let s = self.lock();
         let why = s.refused.as_ref();
         (
@@ -158,11 +158,11 @@ impl NdiLibraryChoice {
 }
 
 /// The config's word for a library, for `av-ndi`.
-impl From<SenderLibrary> for av_ndi::ndi::NdiLibrary {
-    fn from(library: SenderLibrary) -> Self {
+impl From<Library> for av_ndi::ndi::NdiLibrary {
+    fn from(library: Library) -> Self {
         match library {
-            SenderLibrary::Sdk => Self::Sdk,
-            SenderLibrary::Nstack => Self::Nstack,
+            Library::Sdk => Self::Sdk,
+            Library::Nstack => Self::Nstack,
         }
     }
 }
@@ -205,7 +205,7 @@ impl AtTheStart {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use SenderLibrary::{Nstack, Sdk};
+    use Library::{Nstack, Sdk};
 
     #[test]
     fn a_change_runs_as_the_thread_of_the_start() {
@@ -230,31 +230,31 @@ mod tests {
             Some(one),
             "the caller stays where it is"
         );
-        let library = |l: SenderLibrary| av_ndi::ndi::NdiLibrary::from(l);
+        let library = |l: Library| av_ndi::ndi::NdiLibrary::from(l);
         assert_eq!(library(Sdk), av_ndi::ndi::NdiLibrary::Sdk);
         assert_eq!(library(Nstack), av_ndi::ndi::NdiLibrary::Nstack);
     }
 
     /// A camera that wants `library`, with the folder of its mark.
-    fn choice(library: SenderLibrary) -> (NdiLibraryChoice, tempfile::TempDir) {
+    fn choice(library: Library) -> (NdiLibraryChoice, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         (NdiLibraryChoice::new(library, dir.path().join("mark")), dir)
     }
 
     /// Opens or changes to a library that is on the box.
-    fn there(library: SenderLibrary) -> Result<SenderLibrary, String> {
+    fn there(library: Library) -> Result<Library, String> {
         Ok(library)
     }
 
     /// The same on a box without nstack's file.
-    fn without_nstack(library: SenderLibrary) -> Result<SenderLibrary, String> {
+    fn without_nstack(library: Library) -> Result<Library, String> {
         match library {
             Sdk => Ok(Sdk),
             Nstack => Err("no file".into()),
         }
     }
 
-    fn changed(c: &NdiLibraryChoice) -> Option<(SenderLibrary, Result<(), String>)> {
+    fn changed(c: &NdiLibraryChoice) -> Option<(Library, Result<(), String>)> {
         c.follow(|l| there(l).map(drop))
     }
 
