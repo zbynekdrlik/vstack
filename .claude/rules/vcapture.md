@@ -110,7 +110,8 @@ paths:
   that is not found says nothing about it. The mark stands once more for the first search, the first
   receiver and its first picture, 3 s each, without the limit. What ends the process for another reason takes the marks
   back (`start_mark::take_back`): a new exit in `main.rs` must do so too. `stop_stuck` does not, on
-  purpose: a display thread that hangs in the library ends there.
+  purpose: a display thread that hangs in the library ends there. A trial that has not come
+  back for 20 s keeps its mark in any case, and the log says so while vcapture runs (vstack#168, v2.0.2).
   The probe tools still use the SDK.
 - **`capture_lost` is not a picture loss (vstack#93, camera-box#1387):** it is the emit grid's
   repeats (`sent - captured` per window), so a source whose clock is slower than the grid raises it

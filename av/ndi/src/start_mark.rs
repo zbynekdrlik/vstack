@@ -9,13 +9,19 @@ use std::os::raw::{c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, Ordering};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Mutex, MutexGuard, Once};
+use std::time::Duration;
 
 /// How long a start may take. An NDI library takes about a second, with the end of the one before it.
 pub const START_LIMIT_S: u32 = 10;
 /// The process ends with it at the limit: systemd starts it again.
 pub const EXIT_CODE: c_int = 82;
+
+/// A start without the limit that takes this long hangs (vstack#168). Twice the limit: it may have waited
+/// for one at the other end, which has av-ndi's own lock until its limit and is to blame then.
+const HANGS_AFTER: Duration = Duration::from_secs(2 * START_LIMIT_S as u64);
 
 /// The end of a program's NDI that starts a library. Each has a mark of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +55,20 @@ const ENDS: usize = 3;
 /// The marks that stand now, by [`End`], for [`take_back`], which may not allocate.
 static STANDING: [AtomicPtr<c_char>; ENDS] = [const { AtomicPtr::new(null_mut()) }; ENDS];
 
+/// When the oldest start began that holds the mark up, by [`End`], in [`now_ms`]. 0 without one.
+static BEGAN: [AtomicI64; ENDS] = [const { AtomicI64::new(0) }; ENDS];
+
+/// The system's clock that only goes on. Safe in a signal handler.
+fn now_ms() -> i64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: a plain struct for the answer
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    now.tv_sec * 1000 + now.tv_nsec / 1_000_000
+}
+
 /// The marks that were taken back, by [`End`]: none goes up any more.
 static TAKEN: [AtomicBool; ENDS] = [const { AtomicBool::new(false) }; ENDS];
 
@@ -57,7 +77,8 @@ static TAKEN: [AtomicBool; ENDS] = [const { AtomicBool::new(false) }; ENDS];
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// Removes the marks that stand: the process ends for a reason that has nothing to do with
-/// the library that starts there. Safe in a signal handler.
+/// the library that starts there. Not the mark of one that hangs: whoever ends the process then does so
+/// because of it, and the next one would hang again. Safe in a signal handler.
 pub fn take_back() {
     (0..STANDING.len()).for_each(take_back_at);
 }
@@ -65,6 +86,10 @@ pub fn take_back() {
 fn take_back_at(end: usize) {
     // before the look at what stands: a mark that goes up after that sees it
     TAKEN[end].store(true, Ordering::SeqCst);
+    let began = BEGAN[end].load(Ordering::SeqCst);
+    if began != 0 && now_ms() - began >= HANGS_AFTER.as_millis() as i64 {
+        return;
+    }
     // SAFETY: `unlink` takes any pointer that is null or a path, and these live for ever
     unsafe { libc::unlink(STANDING[end].load(Ordering::SeqCst)) };
 }
@@ -150,8 +175,8 @@ pub struct StartMark {
     file: PathBuf,
     /// `file` for the handler. It stays: the handler may read it at any time, and there are two.
     path: &'static CStr,
-    /// So many starts hold the mark up.
-    starts: Mutex<u32>,
+    /// When the starts began that hold the mark up, the oldest first.
+    starts: Mutex<Vec<i64>>,
 }
 
 /// The mark is up until this is dropped, or until the last of them is. It stays for good when this
@@ -159,7 +184,28 @@ pub struct StartMark {
 #[derive(Debug)]
 pub struct Standing<'a> {
     mark: &'a StartMark,
+    began: i64,
     limit: Option<Limit>,
+    /// Its end tells [`watch`] that the start is over.
+    _watched: Option<Sender<()>>,
+}
+
+/// Says once in the log that a start of `name` hangs, while the program goes on, until what it gives ends.
+fn watch(end: End, name: &str) -> Option<Sender<()>> {
+    let (standing, over) = channel::<()>();
+    let (whose, name, began) = (end.name(), name.to_string(), now_ms());
+    let watches = move || {
+        if over.recv_timeout(HANGS_AFTER) != Err(RecvTimeoutError::Timeout) {
+            return;
+        }
+        let after = HANGS_AFTER.as_secs();
+        tracing::warn!("{whose}: {name} has not come back for {after} s; the next start of the program goes on with the NDI SDK (vstack#168)");
+        let _ = over.recv();
+        let after = (now_ms() - began) / 1000;
+        tracing::info!("{whose}: {name} came back after {after} s");
+    };
+    let watcher = std::thread::Builder::new().name("ndi-library".into());
+    watcher.spawn(watches).ok().map(|_| standing)
 }
 
 impl Drop for Standing<'_> {
@@ -167,15 +213,18 @@ impl Drop for Standing<'_> {
         // first: a mark that is down says nothing about a limit that ends the process
         self.limit = None;
         let mut starts = self.mark.starts();
-        *starts -= 1;
+        if let Some(this) = starts.iter().position(|began| *began == self.began) {
+            starts.remove(this);
+        }
         let standing = &STANDING[self.mark.end as usize];
         if std::thread::panicking() && self.mark.end.is_all_there_is() {
             standing.store(null_mut(), Ordering::SeqCst);
-        } else if *starts == 0 {
+        } else if starts.is_empty() {
             // the file first: a stop in between finds nothing to take back, not a mark that stays
             self.mark.remove();
             standing.store(null_mut(), Ordering::SeqCst);
         }
+        self.mark.note_the_oldest(&starts);
     }
 }
 
@@ -186,7 +235,7 @@ impl StartMark {
             end,
             file,
             path: Box::leak(path.into_boxed_c_str()),
-            starts: Mutex::new(0),
+            starts: Mutex::new(Vec::new()),
         }
     }
 
@@ -194,20 +243,25 @@ impl StartMark {
         self.end
     }
 
-    fn starts(&self) -> MutexGuard<'_, u32> {
+    fn starts(&self) -> MutexGuard<'_, Vec<i64>> {
         self.starts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn note_the_oldest(&self, starts: &[i64]) {
+        let oldest = starts.first().copied().unwrap_or(0);
+        BEGAN[self.end as usize].store(oldest, Ordering::SeqCst);
     }
 
     /// Whether a start of `name` ended the process before.
     pub fn names(&self, name: &str) -> bool {
         let starts = self.starts();
-        *starts == 0 && std::fs::read_to_string(&self.file).is_ok_and(|m| m == name)
+        starts.is_empty() && std::fs::read_to_string(&self.file).is_ok_and(|m| m == name)
     }
 
     /// Forgets a start that ended the process before.
     pub fn clear(&self) {
         let starts = self.starts();
-        if *starts == 0 {
+        if starts.is_empty() {
             self.remove();
         }
     }
@@ -246,9 +300,9 @@ impl StartMark {
         });
         let end = self.end as usize;
         let ends = || TAKEN[end].load(Ordering::SeqCst);
-        {
+        let began = {
             let mut starts = self.starts();
-            if *starts == 0 {
+            if starts.is_empty() {
                 STANDING[end].store(self.path.as_ptr().cast_mut(), Ordering::SeqCst);
                 // looked at before the write too: after it the process may not live to take it back
                 let written = if ends() {
@@ -262,12 +316,17 @@ impl StartMark {
                     return Err(format!("{} not written: {e}", self.file.display()));
                 }
             }
-            *starts += 1;
-        }
+            let began = now_ms();
+            starts.push(began);
+            self.note_the_oldest(&starts);
+            began
+        };
         // its drop needs the count
         let mut standing = Standing {
             mark: self,
+            began,
             limit: None,
+            _watched: None,
         };
         if ends() {
             return Err("the program ends".into());
@@ -275,6 +334,8 @@ impl StartMark {
         if limited {
             let limit = Limit::new(self.end).map_err(|e| format!("no limit for the start: {e}"))?;
             standing.limit = Some(limit);
+        } else {
+            standing._watched = watch(self.end, name);
         }
         Ok(standing)
     }

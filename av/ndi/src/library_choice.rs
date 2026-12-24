@@ -32,7 +32,7 @@ enum First {
 
 #[derive(Debug, Clone)]
 enum Refused {
-    /// By the mark. Not tried again by itself: it would end this process too.
+    /// By the mark. Not tried again by itself: it would end this process too, or hang in it.
     EndedTheProgram,
     /// With this error.
     Failed(String),
@@ -42,7 +42,7 @@ impl Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::EndedTheProgram => f.write_str(
-                "its last start ended the program; to try it again, set the library to sdk and back",
+                "its last start ended the program or did not come back; to try it again, set the library to sdk and back",
             ),
             Self::Failed(why) => f.write_str(why),
         }
@@ -322,7 +322,8 @@ impl NdiLibraryChoice {
     }
 
     /// The trial of `what`, unless `library` came through it. It has the limit only where the receivers are
-    /// all there is: elsewhere a hang ends no more than the receiver, but a crash ends the program.
+    /// all there is: elsewhere a hang ends no more than the receiver, but a crash ends the program. The
+    /// mark of a hang stays there for the next process ([`crate::start_mark::take_back`]).
     fn first(&self, library: Library, what: First) -> Option<Trial<'_>> {
         let s = self.lock();
         let passed = s.used == Some(library) && s.passed >= Some(what);
