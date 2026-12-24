@@ -93,15 +93,12 @@ impl WindowRing {
 }
 
 /// The verdict on the whole service and every problem behind it, each a line for the operator:
-/// the process's own (a refused file, the console, a stuck listing) and every screen's, which
+/// the process's own (the config file, the console, a stuck listing) and every screen's, which
 /// begin with the screen's key (vstack#67). The screens' own verdicts are in `s.screens`.
 pub fn judge(s: &Status) -> (Health, Vec<String>) {
     let mut out: Vec<(Health, String)> = Vec::new();
     if let Some(e) = &s.config_error {
-        out.push((
-            Health::Warn,
-            format!("config file refused, running on the defaults: {e}"),
-        ));
+        out.push((Health::Warn, format!("config file: {e}")));
     }
     for (key, screen) in &s.screens {
         for p in &screen.problems {

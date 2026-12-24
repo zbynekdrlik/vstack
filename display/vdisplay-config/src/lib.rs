@@ -514,13 +514,14 @@ impl Config {
     }
 
     /// The same for the service's own file, which a newer version may have saved: what this one does
-    /// not know is left out, and its paths come with the config (vstack#159).
+    /// not know, a key or a choice, is left out, and its paths come with the config (vstack#159). A
+    /// number outside the bounds still refuses the file.
     pub fn from_file(s: &str) -> Result<(Self, Vec<String>), String> {
         let mut v = serde_json::from_str(s).map_err(|e| format!("config: {e}"))?;
-        let left_out = if v_is(&v, CONFIG_VERSION) {
-            schema::take_unknown(&mut v)
-        } else {
+        let left_out = if v_is(&v, CONFIG_VERSION_V1) {
             Vec::new()
+        } else {
+            schema::take_unknown(&mut v)
         };
         Ok((Self::from_value(v)?, left_out))
     }
@@ -783,8 +784,8 @@ pub struct Status {
     /// Each screen of the config, by its key.
     #[serde(default)]
     pub screens: std::collections::BTreeMap<String, ScreenStatus>,
-    /// The NDI receivers running: one per distinct source and stream, shared by the screens
-    /// that show it (vstack#67).
+    /// The NDI receivers running: one per distinct source, stream and library, shared by the
+    /// screens that show it (vstack#67).
     #[serde(default)]
     pub receivers: Vec<ReceiverStatus>,
 }

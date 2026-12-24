@@ -317,7 +317,7 @@ fn App() -> impl IntoView {
             </span>
         </header>
         {move || status.with(|s| s.as_ref().and_then(|s| s.config_error.clone())).map(|e| view! {
-            <section class="bad">"The config file " {e}</section>
+            <section class="bad">"Config file: " {e}</section>
         })}
         <section>
             <h2>
