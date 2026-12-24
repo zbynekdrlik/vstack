@@ -92,7 +92,7 @@ paths:
   Any library but the SDK starts under a mark (`ndi-library-starts` beside the config) and with a limit of
   10 s, then `_exit(82)` (av-ndi's `start_mark.rs`): a vcapture that finds the mark uses the SDK until the library is
   chosen anew (`sdk`, then `nstack`). A limit that goes on inside the process does not hold: a library that
-  hangs has av-ndi's lock `TURN` or the loader's, and the SDK waits too. The limit is `alarm`, not a thread:
+  hangs has av-ndi's lock `TURN` or the loader's, and the SDK waits too. The limit is a system timer, not a thread:
   a new thread takes the loader's lock before it counts. A crash later, while it sends, restarts vcapture
   each time, up to the unit's `StartLimitBurst`.
   A library that was refused with an error is tried again when it is chosen anew or the camera is switched on. nstack's file is not in the release: `NSTACK_DIR` or `/usr/lib/nstack`; without it
@@ -105,8 +105,8 @@ paths:
   one end says nothing about the other; only a crash while both marks stand is blamed on both. The display thread asks before each search (`for_search`);
   a receiver and a search end when their library is not the one to use any more (`moves_on`). A library
   that opens no longer or gives no finder or receiver leaves the SDK until it is chosen anew; a source
-  that is not found says nothing about it. The mark stands once more from the first receiver's start to
-  its first picture or for 3 s, without the limit. What ends the process for another reason takes the marks
+  that is not found says nothing about it. The mark stands once more for the first search, the first
+  receiver and its first picture, 3 s each, without the limit. What ends the process for another reason takes the marks
   back (`start_mark::take_back`): a new exit in `main.rs` must do so too. `stop_stuck` does not, on
   purpose: a display thread that hangs in the library ends there.
   The probe tools still use the SDK.
