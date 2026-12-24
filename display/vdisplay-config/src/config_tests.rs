@@ -697,3 +697,14 @@ fn a_file_is_read_without_what_is_not_known_and_a_put_is_not() {
     let v3 = Config::from_file(r#"{"version": 3, "sleep": 1}"#).unwrap_err();
     assert!(v3.contains("unknown field `sleep`"), "{v3}");
 }
+
+/// A key without a value sets nothing, so nothing is lost with it. Files of before v0.1.46 have the
+/// retired `dante_channel` so.
+#[test]
+fn a_key_without_a_value_is_left_out_without_a_word() {
+    let old = r#"{"version": 2, "screens": {"auto": {"audio": {"dante_channel": null}}}}"#;
+    assert_eq!(Config::from_file(old), Ok((Config::default(), Vec::new())));
+    let set = old.replace("null", r#""strih:1""#);
+    let left_out = vec!["screens.auto.audio.dante_channel".to_string()];
+    assert_eq!(Config::from_file(&set), Ok((Config::default(), left_out)));
+}
