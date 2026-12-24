@@ -60,7 +60,8 @@ struct State {
     no_sdk: Option<String>,
     /// The last trial that what is used came through.
     passed: Option<First>,
-    /// The problem that the log has already: one that is tried again and again is told once.
+    /// The problem that the log has already, until what is wanted works: one that is tried again and
+    /// again is told once.
     told: Option<String>,
 }
 
@@ -163,7 +164,6 @@ impl NdiLibraryChoice {
         start: impl FnOnce() -> Result<S, E>,
     ) -> Result<S, String> {
         let name = library.name();
-        // before the start: at the limit nothing can be written any more
         if self.lock().told.is_none() {
             tracing::info!(
                 "{}: {name} starts; after {START_LIMIT_S} s without an end the program ends (exit {EXIT_CODE}) and comes back with the NDI SDK (vstack#154)",
@@ -220,13 +220,10 @@ impl NdiLibraryChoice {
     fn tell(&self) {
         let (_, problem) = self.now();
         let mut s = self.lock();
-        if s.told == problem {
-            return;
-        }
-        if let Some(why) = &problem {
+        if let Some(why) = problem.filter(|why| s.told.as_ref() != Some(why)) {
             tracing::warn!("{}: {why} (vstack#154)", self.mark.end().name());
+            s.told = Some(why);
         }
-        s.told = problem;
     }
 
     /// Whether a receiver or a search that uses `library` has to end, because the config wants another
@@ -261,6 +258,9 @@ impl NdiLibraryChoice {
             },
             |sources, window_elapsed| {
                 searched = true;
+                if library == Library::Sdk {
+                    self.lock().no_sdk = None;
+                }
                 let picked = pick(sources, window_elapsed);
                 if picked.is_some() {
                     found = true;
@@ -272,17 +272,12 @@ impl NdiLibraryChoice {
             },
         );
         match connected {
-            Ok(ndi) => {
-                if library == Library::Sdk {
-                    self.lock().no_sdk = None;
-                }
-                Ok(Receiver {
-                    ndi,
-                    trial: trial.into_inner(),
-                    pictures: false,
-                    choice: self,
-                })
-            }
+            Ok(ndi) => Ok(Receiver {
+                ndi,
+                trial: trial.into_inner(),
+                pictures: false,
+                choice: self,
+            }),
             Err(e) => {
                 // not for want of a source: the library gave no finder, or no receiver
                 if !stopped.get() && (found || !searched) {
@@ -327,14 +322,17 @@ impl NdiLibraryChoice {
             let mut s = self.lock();
             if s.used == Some(t.library) {
                 s.passed = s.passed.max(Some(t.what));
-                s.told = None;
+                if s.told.take().is_some() {
+                    let whose = self.mark.end().name();
+                    tracing::info!("{whose}: {} works again (vstack#154)", t.library.name());
+                }
             }
         }
     }
 
     /// `library` opens no longer, or gives no finder or no receiver. The SDK takes its place until it is
     /// chosen anew, or it is tried again because the SDK fails too.
-    fn failed(&self, library: Library, why: impl Display) {
+    pub fn failed(&self, library: Library, why: impl Display) {
         let why = format!("{why:#}");
         if library == Library::Sdk {
             let mut s = self.lock();

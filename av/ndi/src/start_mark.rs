@@ -76,8 +76,13 @@ extern "C" fn too_long(_: c_int, info: *mut libc::siginfo_t, _: *mut c_void) {
     (0..STANDING.len())
         .filter(|end| *end != to_blame)
         .for_each(take_back_at);
-    // SAFETY: a signal handler may call it
-    unsafe { libc::_exit(EXIT_CODE) };
+    const WHY: &[u8] =
+        b"a library did not come back in time: the program ends and leaves it alone (vstack#154)\n";
+    // SAFETY: a signal handler may call both
+    unsafe {
+        libc::write(libc::STDERR_FILENO, WHY.as_ptr().cast(), WHY.len());
+        libc::_exit(EXIT_CODE)
+    };
 }
 
 /// A stop from outside (SIGTERM) says nothing about what starts: it takes the marks along, then ends the

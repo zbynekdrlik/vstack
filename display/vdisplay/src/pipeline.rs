@@ -27,7 +27,7 @@ use av_ndi::preview_source::{
     pick_preview_source, resolve_followed_preview_source, DiscoveredSource, DEFAULT_PREVIEW_SOURCE,
     STRIH_DNS_NAME,
 };
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -1251,7 +1251,8 @@ pub fn run_feed(
     connected_to: Arc<Mutex<Option<String>>>,
     running: Arc<AtomicBool>,
 ) {
-    let mut warned: Option<String> = None;
+    // for each library: where neither works they are tried in turn
+    let mut warned = BTreeMap::new();
     // across reconnects: a source that flaps must not log more than one line per period
     let mut pauses = PauseLog::new(Kind::Sound);
     let mut picture_pauses = PauseLog::new(Kind::Pictures);
@@ -1275,15 +1276,15 @@ pub fn run_feed(
             Err(_) if library.changes() => continue,
             Err(e) => {
                 let msg = format!("{e:#}");
-                if warned.as_deref() != Some(msg.as_str()) {
+                if warned.get(&video.library) != Some(&msg) {
                     tracing::warn!("input: {msg}; retrying");
-                    warned = Some(msg);
+                    warned.insert(video.library, msg);
                 }
                 std::thread::sleep(RETRY);
                 continue;
             }
         };
-        warned = None;
+        warned.clear();
         let name = receiver.ndi.source_name().to_string();
         tracing::info!(
             "input: connected to {name} ({}, {} stream, {})",
