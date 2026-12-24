@@ -34,3 +34,4 @@
 - vstack#119 (v1.9.21 to v1.9.39, closed 24.12.2026): layout 3 runs on cam5 with autofocus's faces, panels and the HFR button; seen by the owner on 22.12.
 - vstack#112 (v1.9.17, closed 24.12.2026): a stepped-down link that loses nothing reads `ok`, seen at real steps of cam2 and cam3 (7 bpp, receiver-late).
 - vstack#37 (v0.1.25, closed 24.12.2026): the burst shape answered and its diagnostics released; the loss cause in the receiver's report is dropped, because r8152 never fills the counter it was to read.
+- vstack#170 (v2.0.3): a source with alpha (Resolume, SongPlayer) is received and drawn as the UYVY it is, not over BGRA and back; a source with single fields or another format is asked for once more, converted. Tests: `source_forms.rs`, `ndi_gate_tests.rs`. Tried with both libraries on dev1 (colours within 2 of 255 of what was sent).
