@@ -155,7 +155,7 @@ fn load(library: NdiLibrary) -> anyhow::Result<()> {
 /// The timers that this process has.
 fn limits() -> usize {
     let timers = std::fs::read_to_string("/proc/self/timers").unwrap();
-    timers.matches("ID:").count()
+    timers.lines().filter(|l| l.starts_with("ID:")).count()
 }
 
 /// A trial's time, with some for a busy computer.

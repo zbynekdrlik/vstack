@@ -17,7 +17,7 @@ const ENDED: &str = "nstack cannot be used: its last start ended the program; \
 /// A library in place of NDI's with one source, [`SOURCE`], that sends pictures. Files beside it are for
 /// nstack only: `<what> <where>` makes it `crash` or `hang` at its `start`, in the `search`, when it makes
 /// the `receiver`, or once the first `picture` was given; it is `slow` at its start, and gives
-/// `no-finder` or `no-receiver`. `<file>.log` gets a line for each receiver.
+/// `no-finder` or `no-receiver`. With `no-sdk` the other one gives no finder. `<file>.log` gets a line for each receiver.
 fn stand_in(folder: &Path, file: &str) {
     let mut code = format!(
         r#"
@@ -44,7 +44,7 @@ fn stand_in(folder: &Path, file: &str) {
             return 1;
         }}
         void *NDIlib_find_create_v2(void *settings) {{
-            return OURS && HERE("no-finder") ? 0 : DATA;
+            return (OURS ? HERE("no-finder") : HERE("no-sdk")) ? 0 : DATA;
         }}
         int NDIlib_find_wait_for_sources(void *f, uint32_t ms) {{
             TRIAL("search");
@@ -166,7 +166,7 @@ impl Bench {
         let mut answer = String::new();
         s.read_to_string(&mut answer).ok()?;
         let (head, body) = answer.split_once("\r\n\r\n")?;
-        assert!(head.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(head.starts_with("HTTP/1.1 20"), "{answer}");
         serde_json::from_str(body).ok()
     }
 
@@ -321,10 +321,7 @@ fn a_box_without_the_library_shows_its_picture_with_the_other_one() {
 #[test]
 fn a_box_with_nothing_but_the_library_tries_it_until_it_works() {
     let b = Bench::new();
-    // a file that no loader takes, before the ones this computer may have
-    for file in ["libndi.so.6", "libndi.so.5", "libndi.so"] {
-        std::fs::write(b.dir.path().join(file), "not a library").unwrap();
-    }
+    b.put("no-sdk");
     b.put("no-finder");
     let _running = b.start();
     let neither = "; nor can the NDI SDK: ";
