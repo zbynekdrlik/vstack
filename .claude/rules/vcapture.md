@@ -95,7 +95,9 @@ paths:
   hangs has av-ndi's lock `TURN` or the loader's, and the SDK waits too. The limit is a system timer, not a thread:
   a new thread takes the loader's lock before it counts. A crash later, while it sends, restarts vcapture
   each time, up to the unit's `StartLimitBurst`.
-  A library that was refused with an error is tried again when it is chosen anew or the camera is switched on. nstack's file is not in the release: `NSTACK_DIR` or `/usr/lib/nstack`; without it
+  A library that was refused with an error is tried again when it is chosen anew or the camera is switched on. nstack's file is not in the release: `NSTACK_DIR` or `/usr/lib/nstack`. Once opened it stays in memory (`-z nodelete`):
+  another file counts after a restart of vcapture, and until then the old one keeps a read-only root writable
+  (`mount point is busy`, cam3 and cam5, 24.12.2026). Without it
   the SDK sends and the status warns (`ndi_library` says what sends). In burn mode it is read at the start
   only. The saved file has the `ndi` key only when it is not the default, because versions before 1.9.43
   refuse it and would lose the JPEG XS target. From 1.9.43 on the file is read by `CameraConfig::from_file`

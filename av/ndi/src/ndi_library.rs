@@ -7,6 +7,7 @@ use libloading::Library;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::Mutex;
 
 pub use crate::library::NdiLibrary;
 
@@ -97,22 +98,31 @@ type NstackLog = unsafe extern "C" fn(
     *mut c_void,
 );
 
+/// Once for each library that is loaded: it answers each time with its version, and it is opened for each
+/// search.
 fn tell_us(library: &Library) {
+    static ASKED: Mutex<usize> = Mutex::new(0);
     // SAFETY: the type is that of nstack's function, and `log` can be called at any time.
     unsafe {
         if let Ok(nstack_log) = library.get::<NstackLog>(b"nstack_log") {
-            nstack_log(Some(log), ptr::null_mut());
+            let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+            // it stays in memory, so another one has another address
+            if *asked != *nstack_log as usize {
+                nstack_log(Some(log), ptr::null_mut());
+                *asked = *nstack_log as usize;
+            }
         }
     }
 }
 
-/// What nstack tells: 0 when all is as it should be, else something is wrong.
+/// What nstack tells: 0 when all is as it should be, else something is wrong. It has a target of its own,
+/// for a program that wants it in its log without what av-ndi says of each search.
 unsafe extern "C" fn log(_user: *mut c_void, wrong: c_int, what: *const c_char) {
     // SAFETY: nstack gives a text that ends with a zero and lives through the call.
     let what = unsafe { CStr::from_ptr(what) }.to_string_lossy();
     match wrong {
-        0 => tracing::info!("nstack: {what}"),
-        _ => tracing::warn!("nstack: {what}"),
+        0 => tracing::info!(target: "nstack", "{what}"),
+        _ => tracing::warn!(target: "nstack", "{what}"),
     }
 }
 
@@ -181,7 +191,7 @@ mod tests {
         let source = file.with_extension("c");
         std::fs::write(&source, code).unwrap();
         let made = std::process::Command::new("cc")
-            .args(["-shared", "-fPIC", "-o"])
+            .args(["-shared", "-fPIC", "-Wl,-z,nodelete", "-o"])
             .args([file, &source])
             .status();
         assert!(made.expect("cc, which cargo needs too").success());
