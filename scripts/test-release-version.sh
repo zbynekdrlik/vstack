@@ -26,6 +26,9 @@ expect 0 "4.5.6" read "$tmp/indented.toml"
 expect 0 "" dev-check 0.1.0 ""
 expect 0 "" dev-check 0.1.1 0.1.0
 expect 0 "" dev-check 0.10.0 0.9.0
+expect 0 "" dev-check 2.0.0 1.9.45
+expect 1 "" dev-check 1.9.46 2.0.0
+expect 1 "" dev-check 1.10.0 2.0.0
 expect 1 "" dev-check 0.1.0 0.1.0
 expect 1 "" dev-check 0.1.0 0.2.0
 expect 1 "" dev-check 0.1.0-rc1 0.0.9
