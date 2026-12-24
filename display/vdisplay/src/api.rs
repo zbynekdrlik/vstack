@@ -34,8 +34,8 @@ pub struct AppState {
     pub screens: crate::screens::Screens,
     /// One PUT at a time: the saved file and the live config are always the same one.
     pub put_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Why the config file was refused at start (the service then runs on the defaults until a
-    /// valid config is PUT); `None` once one is.
+    /// What was wrong with the config file at start: it was refused (the service then runs on the
+    /// defaults), or used without what this version does not know. `None` once a config is PUT.
     pub config_error: Arc<Mutex<Option<String>>>,
     /// Cleared at shutdown: an open /api/ws ends, so the HTTP drain never waits on it.
     pub running: Arc<std::sync::atomic::AtomicBool>,

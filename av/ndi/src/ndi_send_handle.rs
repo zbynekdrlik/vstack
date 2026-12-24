@@ -76,6 +76,14 @@ impl SendInstance {
         unsafe { (self.lib.send_send_video_v2)(*sender, frame) };
     }
 
+    /// Again and again while the sender lives, for the receivers that connected before its port was
+    /// known (vstack#157).
+    pub(super) fn keep_port_free(&self) {
+        if let Some(port) = self.port() {
+            send_port::reset_at_close(port);
+        }
+    }
+
     /// End the source on the network.
     pub(super) fn close(&self) {
         let mut sender = self.exclusive();

@@ -71,25 +71,42 @@ impl NdiLib {
     }
 
     fn open_from(which: NdiLibrary, variable: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        let mut last = None;
+        // a file that is there and cannot be opened says more than the names tried after it
+        let (mut broken, mut missing) = (None, String::new());
         for path in which.paths(variable) {
-            tracing::debug!("trying {} at {path:?}", which.name());
-            // SAFETY: both are made to be opened by programs; nothing of theirs is used after they
-            // are closed.
+            // SAFETY: both are made to be opened by programs, and nothing of theirs is used after they
+            // are closed. The threads that nstack still has then find its code: it is linked to stay in
+            // memory (`-z nodelete`).
             match unsafe { Library::new(&path) } {
                 Ok(library) => {
+                    tracing::info!("{} is {}", which.name(), path.display());
                     if which == NdiLibrary::Nstack {
                         tell_us(&library);
                     }
                     return Self::init_from_library(library)
-                        .with_context(|| format!("{path:?} is not {}", which.name()));
+                        .with_context(|| format!("{path:?} cannot be used as {}", which.name()));
                 }
-                Err(e) => last = Some(e),
+                Err(e) if !is_missing(&path, &e.to_string()) => {
+                    let (path, e) = (path.display().to_string(), e.to_string());
+                    let why = e.strip_prefix(&format!("{path}: ")).unwrap_or(&e);
+                    tracing::debug!("{path}: {why}");
+                    broken.get_or_insert(format!("{path}: {why}"));
+                }
+                Err(e) => missing = e.to_string(),
             }
         }
-        let why = last.map_or_else(String::new, |e| format!(": {e}"));
-        anyhow::bail!("{} was not found{why}", which.name())
+        match broken {
+            Some(why) => anyhow::bail!("{} cannot be opened: {why}", which.name()),
+            None => anyhow::bail!("{} was not found: {missing}", which.name()),
+        }
     }
+}
+
+/// Whether the loader found no such file, by what it says.
+fn is_missing(path: &Path, error: &str) -> bool {
+    // with another name in front it is something that the file needs
+    error.strip_prefix(&*path.to_string_lossy())
+        == Some(": cannot open shared object file: No such file or directory")
 }
 
 /// nstack's `nstack_log`: from then on it calls the given function with what happens.
@@ -203,6 +220,36 @@ mod tests {
             assert_eq!(asked, want, "{}", which.name());
         }
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Review of 1.9.41: a file for another system, or one that needs something this box lacks, was
+    /// told to be missing.
+    #[test]
+    fn a_file_that_cannot_be_opened_is_named_with_the_reason() {
+        let folder = std::env::temp_dir().join(format!("av-ndi-broken-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("libnstack.so");
+        std::fs::write(&file, "no library").unwrap();
+        let named = |_: &str| folder.to_str().map(String::from);
+        let Err(e) = NdiLib::open_from(NdiLibrary::Nstack, named) else {
+            panic!("it is no library");
+        };
+        std::fs::remove_dir_all(&folder).unwrap();
+        let e = e.to_string();
+        let begin = format!("nstack cannot be opened: {}: ", file.display());
+        assert!(e.starts_with(&begin), "{e}");
+        assert!(e.contains("file too short"), "{e}");
+    }
+
+    /// The loader looks for a bare name in the system's folders, and a file that is there may need one
+    /// that is not.
+    #[test]
+    fn only_a_file_that_is_not_there_is_missing() {
+        let name = Path::new("libndi.so.6");
+        let missing = "cannot open shared object file: No such file or directory";
+        assert!(is_missing(name, &format!("libndi.so.6: {missing}")));
+        assert!(!is_missing(name, &format!("libavahi.so.3: {missing}")));
+        assert!(!is_missing(name, "/usr/lib/libndi.so.6: file too short"));
     }
 
     #[test]

@@ -241,8 +241,9 @@ impl VideoBandwidth {
     }
 }
 
-/// Which library receives a source (vstack#154): both do the same, and the box needs the file of the
-/// one that is chosen.
+/// Which library receives a source (vstack#154). The box needs the file of the one that is chosen. Ours
+/// finds sources by mDNS only and does not read the box's NDI config: not for a box with a discovery
+/// server or a Dante network.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
 )]
@@ -501,18 +502,43 @@ impl ScreenConfig {
     }
 }
 
+/// Whether a config is of this format.
+fn v_is(config: &serde_json::Value, version: u32) -> bool {
+    config["version"].as_u64() == Some(version.into())
+}
+
 impl Config {
     /// Parse and validate a config file's text: version 2, or a version 1 file (one screen).
     pub fn from_json(s: &str) -> Result<Self, String> {
-        let v: serde_json::Value = serde_json::from_str(s).map_err(|e| format!("config: {e}"))?;
-        let cfg: Self =
-            if v.get("version").and_then(|n| n.as_u64()) == Some(CONFIG_VERSION_V1 as u64) {
-                serde_json::from_value::<ConfigV1>(v)
-                    .map_err(|e| format!("config: {e}"))?
-                    .into()
-            } else {
-                serde_json::from_value(v).map_err(|e| format!("config: {e}"))?
-            };
+        Self::from_value(serde_json::from_str(s).map_err(|e| format!("config: {e}"))?)
+    }
+
+    /// The same for the service's own file, which a newer version may have saved: what this one does
+    /// not know, a key or a choice, is left out, and its paths come with the config (vstack#159). What
+    /// else does not fit, such as a number outside the bounds or a mode of a new form, still refuses
+    /// the file.
+    pub fn from_file(s: &str) -> Result<(Self, Vec<String>), String> {
+        let mut v = serde_json::from_str(s).map_err(|e| format!("config: {e}"))?;
+        let left_out = if v_is(&v, CONFIG_VERSION_V1) {
+            Vec::new()
+        } else {
+            schema::take_unknown(&mut v)
+        };
+        match Self::from_value(v) {
+            Ok(config) => Ok((config, left_out)),
+            Err(e) if left_out.is_empty() => Err(e),
+            Err(e) => Err(format!("{e} (left out before: {})", left_out.join(", "))),
+        }
+    }
+
+    fn from_value(v: serde_json::Value) -> Result<Self, String> {
+        let cfg: Self = if v_is(&v, CONFIG_VERSION_V1) {
+            serde_json::from_value::<ConfigV1>(v)
+                .map_err(|e| format!("config: {e}"))?
+                .into()
+        } else {
+            serde_json::from_value(v).map_err(|e| format!("config: {e}"))?
+        };
         cfg.validate()?;
         Ok(cfg)
     }
@@ -716,7 +742,8 @@ pub struct Status {
     /// empty when ok.
     pub problems: Vec<String>,
     pub config: Config,
-    /// Why the config file was refused at start (the service then runs on the defaults).
+    /// What was wrong with the config file at start: it was refused (the service then runs on the
+    /// defaults), or used without what this version does not know.
     pub config_error: Option<String>,
     /// Why the box's text console could not be hidden (its VT put in graphics mode): fbcon text
     /// and its cursor may then show whenever no picture is out. `None` = hidden, or no console.
@@ -762,8 +789,8 @@ pub struct Status {
     /// Each screen of the config, by its key.
     #[serde(default)]
     pub screens: std::collections::BTreeMap<String, ScreenStatus>,
-    /// The NDI receivers running: one per distinct source and stream, shared by the screens
-    /// that show it (vstack#67).
+    /// The NDI receivers running: one per distinct source, stream and library, shared by the
+    /// screens that show it (vstack#67).
     #[serde(default)]
     pub receivers: Vec<ReceiverStatus>,
 }

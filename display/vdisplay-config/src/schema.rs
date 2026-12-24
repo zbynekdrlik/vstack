@@ -56,6 +56,37 @@ pub fn config_schema(connectors: &[String]) -> Value {
     })
 }
 
+/// Takes out of `config` what this schema does not have, a property or one of the choices of one, and
+/// gives the paths of it (vstack#159: a file that a newer version saved).
+pub(crate) fn take_unknown(config: &mut Value) -> Vec<String> {
+    fn walk(value: &mut Value, schema: &Value, path: &str, out: &mut Vec<String>) {
+        let (Value::Object(object), Some(known)) = (value, schema["properties"].as_object()) else {
+            return;
+        };
+        // a map's items, whatever their keys are
+        let other = schema.get("additionalProperties").filter(|s| s.is_object());
+        object.retain(|key, value| {
+            let path = format!("{path}{key}");
+            let Some(schema) = known.get(key).or(other) else {
+                out.push(path);
+                return false;
+            };
+            if schema["enum"]
+                .as_array()
+                .is_some_and(|e| !e.contains(value))
+            {
+                out.push(format!("{path} ({value})"));
+                return false;
+            }
+            walk(value, schema, &format!("{path}."), out);
+            true
+        });
+    }
+    let mut out = Vec::new();
+    walk(config, &config_schema(&[]), "", &mut out);
+    out
+}
+
 /// One screen's schema: what one HDMI output shows and plays.
 pub fn screen_schema() -> Value {
     let d = ScreenConfig::default();
@@ -93,7 +124,7 @@ pub fn screen_schema() -> Value {
                     },
                     "library": {
                         "title": "NDI library",
-                        "description": "sdk = NDI's own library; nstack = ours, which writes every lost picture, pause and reconnect into the log with its reason. The box needs the library's file: without it the input does not connect, and the log says so. A change reconnects the input.",
+                        "description": "sdk = NDI's own library; nstack = ours, which writes every lost picture, pause and reconnect into the log with its reason. The box needs the library's file: without it the input does not connect, and the log says so. nstack finds sources by mDNS only: not for a box with an NDI discovery server or a Dante network. A change reconnects the input.",
                         "type": "string",
                         "enum": ["sdk", "nstack"],
                         "default": d.video.library

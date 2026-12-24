@@ -1,6 +1,6 @@
 //! The screens of the process (vstack#67): one per HDMI output in the config, each a whole
-//! vdisplay (its own picture, sound and counters), and one NDI receiver per distinct source and
-//! stream, shared by every screen that shows it. `Screens::apply` brings the running ones to a
+//! vdisplay (its own picture, sound and counters), and one NDI receiver per distinct source,
+//! stream and library, shared by every screen that shows it. `Screens::apply` brings the running ones to a
 //! config: screens start, stop or take their new settings, receivers start and stop, and each
 //! receiver's screens are set live (the others play on). Which threads run is a [`Launch`]: the
 //! service's starts the real ones, the tests count them.
@@ -134,8 +134,8 @@ impl Feed {
     }
 }
 
-/// The receivers a config needs: each distinct source and stream of its enabled screens, with
-/// the screens it feeds (in key order).
+/// The receivers a config needs: each distinct source, stream and library of its enabled screens,
+/// with the screens it feeds (in key order).
 pub fn feeds(cfg: &Config) -> BTreeMap<Feed, Vec<String>> {
     let mut out: BTreeMap<Feed, Vec<String>> = BTreeMap::new();
     for (k, s) in cfg.enabled() {
