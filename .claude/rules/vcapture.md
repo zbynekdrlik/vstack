@@ -101,13 +101,14 @@ paths:
   refuse it and would lose the JPEG XS target. From 1.9.43 on the file is read by `CameraConfig::from_file`
   (`rig_service::take_unknown`), a PUT stays strict.
 - **`ndi.monitor_library`** (v1.9.45): the same choice for the receivers behind the operator's monitor
-  (the strih's picture, layout 3's tiles), a second `NdiLibraryChoice` with its own mark file, so a trial
-  of one end says nothing about the other. The display thread asks before each search (`for_search`);
+  (the strih's picture, layout 3's tiles), a second `NdiLibraryChoice` with its own mark file. A refusal at
+  one end says nothing about the other; only a crash while both marks stand is blamed on both. The display thread asks before each search (`for_search`);
   a receiver and a search end when their library is not the one to use any more (`moves_on`). A library
   that opens no longer or gives no finder or receiver leaves the SDK until it is chosen anew; a source
   that is not found says nothing about it. The mark stands once more from the first receiver's start to
-  its first picture, without the limit. What ends the process for another reason while the monitor's
-  library starts takes its mark back (`start_mark::take_back`): a new exit in `main.rs` must do so too.
+  its first picture or for 3 s, without the limit. What ends the process for another reason takes the marks
+  back (`start_mark::take_back`): a new exit in `main.rs` must do so too. `stop_stuck` does not, on
+  purpose: a display thread that hangs in the library ends there.
   The probe tools still use the SDK.
 - **`capture_lost` is not a picture loss (vstack#93, camera-box#1387):** it is the emit grid's
   repeats (`sent - captured` per window), so a source whose clock is slower than the grid raises it

@@ -685,7 +685,7 @@ fn connect_preview_receiver<'a>(
             }
             if pick.is_some() {
                 found = true;
-                mark = choice.first_receiver(library);
+                mark = choice.first_receiver(library).map(|m| (m, Instant::now()));
             }
             pick
         },
@@ -707,11 +707,15 @@ fn connect_preview_receiver<'a>(
     }
 }
 
+/// A library that crashes when it begins to receive does so by then.
+const CRASHES_WITHIN: Duration = Duration::from_secs(3);
+
 /// A receiver of the preview, with the library it uses.
 struct PreviewReceiver<'a> {
     // dropped before the mark: its end is a part of what may crash
     receiver: NdiReceiver,
-    mark: Option<Standing<'a>>,
+    /// Since when it stands.
+    mark: Option<(Standing<'a>, Instant)>,
     library: Library,
     choice: &'a NdiLibraryChoice,
 }
@@ -724,18 +728,23 @@ impl PreviewReceiver<'_> {
 
     fn frame(&mut self, timeout_ms: u32) -> Result<Option<ReceivedFrame>> {
         let got = self.receiver.capture_frame(timeout_ms)?;
-        Ok(got.inspect(|_| self.had_a_picture()))
+        self.goes_on(got.is_some());
+        Ok(got)
     }
 
     fn held(&mut self, timeout_ms: u32) -> Result<Option<HeldVideo>> {
         let got = self.receiver.capture_held_video(timeout_ms)?;
-        Ok(got.inspect(|_| self.had_a_picture()))
+        self.goes_on(got.is_some());
+        Ok(got)
     }
 
-    /// The first picture takes the mark down.
-    fn had_a_picture(&mut self) {
-        if self.mark.take().is_some() {
-            self.choice.received(self.library);
+    /// The first picture takes the mark down, or a while without a crash: a source that sends nothing is
+    /// no fault, and what ends vcapture later is not the library's. If its first picture crashes after
+    /// that, the next start finds that source with the mark up.
+    fn goes_on(&mut self, picture: bool) {
+        let done = |(_, since): &mut (_, Instant)| picture || since.elapsed() >= CRASHES_WITHIN;
+        if self.mark.take_if(done).is_some() {
+            self.choice.works(self.library);
         }
     }
 }

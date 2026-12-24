@@ -461,7 +461,8 @@ async fn main() -> Result<()> {
 const STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// End the process of a capture side that did not stop: systemd starts it anew in the saved state.
-/// On the way out anyway, that is a normal end.
+/// On the way out anyway, that is a normal end. A start mark stays ([`start_mark`]): a display thread
+/// that hangs in an NDI library is one of the reasons to get here.
 fn stop_stuck(power: &camera_box::capture_power::PowerSwitch) -> ! {
     std::process::exit(if power.closed() {
         0

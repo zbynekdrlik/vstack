@@ -9,7 +9,7 @@ use std::os::raw::{c_char, c_int};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, Once};
 
 /// How long a start may take. An NDI library takes about a second, with the end of the one before it.
@@ -38,6 +38,9 @@ impl End {
 /// The marks that stand now, by [`End`], for [`take_back`], which may not allocate.
 static STANDING: [AtomicPtr<c_char>; 2] = [const { AtomicPtr::new(null_mut()) }; 2];
 
+/// The marks that were taken back, by [`End`]: none goes up any more.
+static TAKEN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+
 /// The limit is the process's: one start waits for the other.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 /// The [`End`] that the limit is for.
@@ -50,8 +53,10 @@ pub fn take_back() {
 }
 
 fn take_back_at(end: usize) {
+    // before the look at what stands: a mark that goes up after that sees it
+    TAKEN[end].store(true, Ordering::SeqCst);
     // SAFETY: `unlink` takes any pointer that is null or a path, and these live for ever
-    unsafe { libc::unlink(STANDING[end].load(Ordering::Acquire)) };
+    unsafe { libc::unlink(STANDING[end].load(Ordering::SeqCst)) };
 }
 
 /// The limit (SIGALRM) ends the process and leaves the mark of what took too long. A stop from outside
@@ -155,17 +160,24 @@ impl StartMark {
                 libc::signal(libc::SIGALRM, handler);
             }
         });
-        let mut starts = self.starts();
-        if *starts == 0 {
-            let path = self.path.as_ptr().cast_mut();
-            STANDING[self.end as usize].store(path, Ordering::Release);
-            if let Err(e) = std::fs::write(&self.file, name) {
-                STANDING[self.end as usize].store(null_mut(), Ordering::Release);
-                return Err(format!("{} not written: {e}", self.file.display()));
+        let written = {
+            let mut starts = self.starts();
+            *starts += 1;
+            if *starts == 1 {
+                let path = self.path.as_ptr().cast_mut();
+                STANDING[self.end as usize].store(path, Ordering::SeqCst);
+                std::fs::write(&self.file, name)
+            } else {
+                Ok(())
             }
+        };
+        // its drop takes back what was done, and needs the count for it
+        let standing = Standing(self);
+        written.map_err(|e| format!("{} not written: {e}", self.file.display()))?;
+        if TAKEN[self.end as usize].load(Ordering::SeqCst) {
+            return Err("vcapture ends".into());
         }
-        *starts += 1;
-        Ok(Standing(self))
+        Ok(standing)
     }
 
     /// Runs `start` of `name` under the mark and the limit, one at a time in the process.
@@ -185,7 +197,6 @@ impl StartMark {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
 
     /// The limit is the process's: a second start under it would take the first one's away when it
     /// ends.

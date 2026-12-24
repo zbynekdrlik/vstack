@@ -20,7 +20,7 @@ struct State {
     used: Option<Library>,
     /// Why `wanted` is not used although it was tried.
     refused: Option<String>,
-    /// A receiver got a picture with what is used.
+    /// A receiver worked with what is used.
     proven: bool,
 }
 
@@ -171,8 +171,8 @@ impl NdiLibraryChoice {
         self.lock().for_receivers() != library
     }
 
-    /// A receiver of `library` begins. Until the first one had a picture the mark stands, without a
-    /// limit: a hang ends no more than the receiver, but a crash ends vcapture.
+    /// A receiver of `library` begins. Until the first one [works](Self::works) the mark stands, without
+    /// a limit: a hang ends no more than the receiver, but a crash ends vcapture.
     pub fn first_receiver(&self, library: Library) -> Option<Standing<'_>> {
         let s = self.lock();
         if library == Library::Sdk || (s.proven && s.used == Some(library)) {
@@ -184,8 +184,8 @@ impl NdiLibraryChoice {
             .ok()
     }
 
-    /// A receiver of `library` had a picture.
-    pub fn received(&self, library: Library) {
+    /// A receiver of `library` had a picture, or ran for a while without one.
+    pub fn works(&self, library: Library) {
         let mut s = self.lock();
         s.proven = s.used == Some(library);
     }
@@ -490,13 +490,13 @@ mod tests {
         drop(receiver);
         assert!(!marked());
         assert!(c.first_receiver(Nstack).is_some(), "it had no picture");
-        c.received(Nstack);
+        c.works(Nstack);
         assert!(c.first_receiver(Nstack).is_none());
         assert!(c.first_receiver(Sdk).is_none());
         // another one, then this one again: it may be another file by now
         c.want(Sdk);
         c.for_search(load);
-        c.received(Nstack); // the old receiver's last
+        c.works(Nstack); // the old receiver's last
         c.want(Nstack);
         c.for_search(load);
         assert!(c.first_receiver(Nstack).is_some());
