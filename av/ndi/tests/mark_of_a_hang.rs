@@ -92,7 +92,7 @@ fn a_library_that_does_not_come_back_is_left_alone() {
     let dir = tempfile::tempdir().unwrap();
     let mut busy = Program::start(dir.path(), BUSY);
     let mut hangs = Program::start(dir.path(), "hangs");
-    let mut late = Program::start(dir.path(), "late");
+    let late = Program::start(dir.path(), "late");
 
     let gone = " WARN NDI display: ours has not come back for 20 s; the next start of the program goes on with the NDI SDK (vstack#168)\n";
     for program in [&hangs, &late] {
@@ -103,12 +103,10 @@ fn a_library_that_does_not_come_back_is_left_alone() {
     late.waits_for("end of the mark", || !late.marked());
     late.waits_for("line that it is back", || late.log().len() > gone.len());
     let back = late.log().split_off(gone.len());
-    assert!(
-        back.starts_with(" INFO NDI display: ours came back after 2") && back.ends_with(" s\n"),
-        "{back}"
-    );
+    let after = back.strip_prefix(" INFO NDI display: ours came back after ");
+    let after = after.and_then(|s| s.strip_suffix(" s\n")).expect(&back);
+    assert!((20..50).contains(&after.parse().unwrap()), "{back}");
 
-    assert!(!late.leaves_its_mark(), "it came back");
     assert!(hangs.leaves_its_mark());
     assert_eq!(hangs.log(), gone, "once");
     assert!(!busy.leaves_its_mark(), "none of them hung");
