@@ -349,6 +349,8 @@ fn start_from_env_is_off_at_port_zero_and_serves_the_status_otherwise() {
     std::env::set_var(PORT_ENV, port.to_string());
     let config = config();
     config.ndi_library().open(|_| Ok::<_, String>(())).unwrap();
+    let load = |_| Ok::<_, String>(());
+    config.monitor_library().for_search(load);
     assert!(cambox_video_http::start_from_env(
         meta(None),
         counters.clone(),
@@ -385,8 +387,9 @@ fn start_from_env_is_off_at_port_zero_and_serves_the_status_otherwise() {
     // vstack#126: the link and its source come from the config
     assert!(out.contains("\"config_source\":\"drop-in\""), "{out}");
     assert!(out.contains("\"to\":\"strih-snv\""), "{out}");
-    // vstack#154: and the library that sends the NDI
+    // vstack#154: and the libraries that send the NDI and receive it
     assert!(out.contains("\"ndi_library\":\"sdk\""), "{out}");
+    assert!(out.contains("\"ndi_monitor_library\":\"sdk\""), "{out}");
 }
 
 #[test]

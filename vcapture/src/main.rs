@@ -12,6 +12,7 @@ use camera_box::ndi::NdiSender;
 use camera_box::ndi_display::{self, NdiDisplayConfig};
 #[cfg(feature = "probe")]
 use camera_box::probe::genlock::SubmitError;
+use camera_box::start_mark;
 
 /// #275b — one emitted frame's async cam1-burn work, handed capture thread → burn thread over
 /// the bounded ring ([`camera_box::probe::genlock::BurnRing`]). `buf` is an OWNED copy of the
@@ -436,11 +437,14 @@ async fn main() -> Result<()> {
 
     tokio::select! {
         signal = signal::ctrl_c() => signal?,
-        result = &mut side_ended => return match result {
-            Ok(Err(e)) => Err(e),
-            Ok(Ok(ended)) => anyhow::bail!("the capture side ended ({ended:?})"),
-            Err(_) => anyhow::bail!("the capture side's thread panicked"),
-        },
+        result = &mut side_ended => {
+            start_mark::take_back();
+            return match result {
+                Ok(Err(e)) => Err(e),
+                Ok(Ok(ended)) => anyhow::bail!("the capture side ended ({ended:?})"),
+                Err(_) => anyhow::bail!("the capture side's thread panicked"),
+            };
+        }
     }
     tracing::info!("Shutdown signal received");
     power.switch().close();
@@ -457,7 +461,8 @@ async fn main() -> Result<()> {
 const STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// End the process of a capture side that did not stop: systemd starts it anew in the saved state.
-/// On the way out anyway, that is a normal end.
+/// On the way out anyway, that is a normal end. A start mark stays ([`start_mark`]): a display thread
+/// that hangs in an NDI library is one of the reasons to get here.
 fn stop_stuck(power: &camera_box::capture_power::PowerSwitch) -> ! {
     std::process::exit(if power.closed() {
         0
@@ -580,13 +585,16 @@ fn run_capture_loop(
         let running_clone = Arc::clone(running);
         let tap = Arc::clone(&preview_tap);
         let status = Arc::clone(display_status);
+        let library = Arc::clone(side.config_api.monitor_library());
         tracing::info!("Starting NDI display for source: {}", config.source_name);
 
         let display = std::thread::spawn(move || {
             // Apply low priority settings BEFORE doing anything
             ndi_display::apply_low_priority();
 
-            if let Err(e) = ndi_display::run_display_loop(config, running_clone, tap, status) {
+            if let Err(e) =
+                ndi_display::run_display_loop(config, library, running_clone, tap, status)
+            {
                 tracing::error!("NDI display error: {}", e);
             }
         });
@@ -897,6 +905,7 @@ fn run_capture_loop(
                 // owned by the burn thread: no graceful teardown is reachable from here. systemd's
                 // Restart=always tears the sender down (source goes gone, not frozen) and brings
                 // the process back up against a fresh device open.
+                start_mark::take_back();
                 std::process::exit(trip.exit_code());
             })?;
         started.threads.push(("capture-wedge-watchdog", watchdog));
@@ -1284,7 +1293,7 @@ fn run_capture_loop(
                         // vstack#154 — the config wants another library: go over to it. The
                         // receivers are without a picture for about a second, the capture and
                         // JPEG XS go on.
-                        let change = |to: camera_box::camera_config::SenderLibrary| {
+                        let change = |to: camera_box::camera_config::Library| {
                             let change = || sender.change_library(to.into());
                             at_the_start.run(change)
                         };
@@ -2592,6 +2601,7 @@ fn run_capture_loop(
                 "#663 self-heal: shutdown cleanup complete — exiting now (code {})",
                 code
             );
+            start_mark::take_back();
             std::process::exit(code);
         }
     })?;
