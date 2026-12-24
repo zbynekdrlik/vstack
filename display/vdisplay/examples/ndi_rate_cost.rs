@@ -9,8 +9,10 @@
 //!   (the SDK queues or drops what arrives meanwhile);
 //! - `lowest`: every picture of the source's low-bandwidth proxy stream.
 //!
-//! `cargo run --release -p vdisplay --example ndi_rate_cost -- "<NDI name>" [secs] [uyvy | bgrx] [nstack]`
-//! (`nstack`: with our own library, vstack#154)
+//! `cargo run --release -p vdisplay --example ndi_rate_cost -- "<NDI name>" [secs] [own | uyvy | bgrx] [nstack]`
+//! (`own`: the library's own form, what vdisplay asks for on a YUV screen, vstack#170; `nstack`: with our
+//! own library, vstack#154). Never on a source that is on the air: a receiver that joins can stop its
+//! sender for a second for everybody (zbynekdrlik/nstack#31).
 
 use av_ndi::ndi::{Held, NdiLibrary, NdiReceiver, RecvBandwidth, RecvColor, RecvOptions};
 use std::time::{Duration, Instant};
@@ -52,6 +54,9 @@ fn step(rx: &mut NdiReceiver, secs: u64, gap: Duration) -> (f64, f64, String, f6
             }
         }
     }
+    if let Some(what) = rx.refused() {
+        size = format!("no pictures: the source gives {what} in the library's own form");
+    }
     let wall = t0.elapsed().as_secs_f64();
     let cpu = (cpu_us() - c0) as f64 / 1e4 / wall;
     let own = (thread_cpu_us() - own0) as f64 / 1e4 / wall;
@@ -69,10 +74,11 @@ fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let name = args
         .next()
-        .expect("usage: ndi_rate_cost <NDI name> [secs] [uyvy | bgrx] [nstack]");
+        .expect("usage: ndi_rate_cost <NDI name> [secs] [own | uyvy | bgrx] [nstack]");
     let secs: u64 = args.next().map(|a| a.parse()).transpose()?.unwrap_or(20);
     let color = match args.next().as_deref() {
         Some("uyvy") => RecvColor::UyvyBgra,
+        Some("own") => RecvColor::UyvyUyva,
         _ => RecvColor::BgrxBgra,
     };
     let library = match args.next().as_deref() {

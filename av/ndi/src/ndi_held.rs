@@ -7,7 +7,7 @@
 
 use super::{
     bytes_per_pixel, NDIlib_video_frame_v2_recv_t, NdiLib, ReceivedFrame, MAX_VIDEO_HEIGHT,
-    MAX_VIDEO_STRIDE,
+    MAX_VIDEO_STRIDE, NDILIBD_FOURCC_UYVA, NDILIBD_FOURCC_UYVY,
 };
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -94,8 +94,13 @@ impl HeldVideo {
         self.frame.yres as u32
     }
 
+    /// The form of [`Self::data`]. A picture with alpha (UYVA) begins with one that is UYVY, and only
+    /// that one is lent.
     pub fn fourcc(&self) -> u32 {
-        self.frame.fourcc
+        match self.frame.fourcc {
+            NDILIBD_FOURCC_UYVA => NDILIBD_FOURCC_UYVY,
+            other => other,
+        }
     }
 
     pub fn stride(&self) -> u32 {

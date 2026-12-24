@@ -144,6 +144,8 @@ struct Fake {
     calls: Vec<Call>,
     /// The video frame's timestamp and frame rate (n, d).
     video_time: (i64, c_int, c_int),
+    /// The video frame's `frame_format_type`: 0 interleaved, 1 progressive, 2 and 3 single fields.
+    video_format: c_int,
     /// The handle `send_create` returns (0 = null).
     create_result: usize,
     /// A sender with a real socket, as the SDK has one (`ndi_send_port_tests.rs`).
@@ -390,6 +392,7 @@ unsafe extern "C" fn fake_recv_capture(
         v.line_stride_in_bytes = script.line_stride;
         v.timecode = script.timecode;
         (v.timestamp, v.frame_rate_n, v.frame_rate_d) = fake.video_time;
+        v.frame_format_type = fake.video_format;
         v.p_data = p_data;
         script.frame_type
     })
@@ -511,6 +514,7 @@ fn fake_receiver(handle: usize) -> NdiReceiver {
         source_name: "STRIH (program)".to_string(),
         options: RecvOptions::default(),
         audio_dropped: 0,
+        refused: None,
     }
 }
 
@@ -2128,6 +2132,15 @@ fn connect_with_options_creates_the_receiver_with_them() {
             1,
             0,
         ),
+        (
+            RecvOptions {
+                color: RecvColor::UyvyUyva,
+                bandwidth: RecvBandwidth::Highest,
+                library: NdiLibrary::Sdk,
+            },
+            100,
+            100,
+        ),
     ] {
         with_fake(|f| {
             f.find_result = FINDER;
@@ -2161,6 +2174,7 @@ fn connect_with_options_creates_the_receiver_with_them() {
     }
     assert_eq!(RecvColor::BgrxBgra.name(), "BGRX_BGRA");
     assert_eq!(RecvColor::UyvyBgra.name(), "UYVY_BGRA");
+    assert_eq!(RecvColor::UyvyUyva.name(), "UYVY_UYVA");
 }
 
 #[test]
@@ -2518,6 +2532,91 @@ fn capture_held_frees_an_unreadable_frame_at_once_and_passes_audio() {
         panic!("an audio frame");
     };
     assert_eq!(a.interleaved_f32, [0.0, 1.0]);
+}
+
+/// A 4x2 picture in `fourcc` with 8-byte rows; one with alpha has its plane behind them.
+fn packed_script(fourcc: &[u8; 4], bytes: Vec<u8>) -> CaptureScript {
+    CaptureScript {
+        xres: 4,
+        fourcc: u32::from_le_bytes(*fourcc),
+        line_stride: 8,
+        ..bgra_script(bytes)
+    }
+}
+
+/// A receiver that asked for the library's own form.
+fn own_form_receiver() -> NdiReceiver {
+    let mut r = fake_receiver(RECEIVER);
+    r.options.color = RecvColor::UyvyUyva;
+    r
+}
+
+/// vstack#170: a source with alpha comes as UYVY with the alpha behind it. The UYVY is lent, as from a
+/// source without alpha, and no byte of the alpha.
+#[test]
+fn a_picture_with_alpha_is_lent_as_the_uyvy_it_begins_with() {
+    let mut r = own_form_receiver();
+    let bytes = pattern(16 + 8, 7, 3);
+    for fourcc in [b"UYVA", b"UYVY"] {
+        with_fake(|f| f.capture = Some(packed_script(fourcc, bytes.clone())));
+        let Some(Held::Video(v)) = r.capture_held(40).unwrap() else {
+            panic!("a held video frame");
+        };
+        assert_eq!((v.fourcc(), v.stride()), (NDILIBD_FOURCC_UYVY, 8));
+        assert_eq!(v.data(), &bytes[..16]);
+        assert_eq!(v.to_frame().fourcc, NDILIBD_FOURCC_UYVY);
+        assert_eq!(r.refused(), None);
+    }
+}
+
+/// vstack#170: in its own form the library gives an interlaced source as single fields, and may give a
+/// format that nobody here draws. Neither is lent: the receiver says what came, so its user can ask for
+/// converted pictures.
+#[test]
+fn what_does_not_fit_in_the_librarys_own_form_is_given_back_and_named() {
+    let (field_0, field_1, interleaved, progressive) = (2, 3, 0, 1);
+    for (fourcc, format, refused) in [
+        (b"UYVY", progressive, None),
+        (b"UYVY", interleaved, None),
+        (b"UYVY", field_0, Some("single fields")),
+        (b"UYVA", field_1, Some("single fields")),
+        (b"P216", progressive, Some("pictures in P216")),
+    ] {
+        let what = format!("{fourcc:?}, {format}");
+        let mut r = own_form_receiver();
+        with_fake(|f| {
+            f.capture = Some(packed_script(fourcc, pattern(24, 7, 3)));
+            f.video_format = format;
+        });
+        let lent = r.capture_held(40).unwrap().is_some();
+        assert_eq!(lent, refused.is_none(), "{what}");
+        assert_eq!(r.refused(), refused, "{what}");
+        let freed = |c: &Call| matches!(c, Call::RecvFree { .. });
+        assert_eq!(take_calls().iter().filter(|c| freed(c)).count(), 1);
+        // it stays said, whatever comes next
+        with_fake(|f| {
+            f.capture = Some(packed_script(b"UYVY", pattern(24, 7, 3)));
+            f.video_format = progressive;
+        });
+        assert!(r.capture_held_video(40).unwrap().is_some());
+        assert_eq!(r.refused(), refused, "{what}");
+        drop(r);
+        take_calls();
+    }
+}
+
+/// Who asked for converted pictures is not told to ask for them.
+#[test]
+fn a_receiver_of_converted_pictures_refuses_none() {
+    let mut r = fake_receiver(RECEIVER);
+    for (fourcc, format) in [(b"UYVY", 2), (b"P216", 1)] {
+        with_fake(|f| {
+            f.capture = Some(packed_script(fourcc, pattern(24, 7, 3)));
+            f.video_format = format;
+        });
+        assert_eq!(r.capture_held(40).unwrap().is_some(), fourcc == b"UYVY");
+        assert_eq!(r.refused(), None);
+    }
 }
 
 #[path = "ndi_send_port_tests.rs"]

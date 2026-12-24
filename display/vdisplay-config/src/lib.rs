@@ -820,8 +820,9 @@ pub struct ScreenStatus {
     /// The NDI source actually connected (also when `video.ndi_source` is null, the fleet
     /// default); `None` while not connected.
     pub ndi_source_name: Option<String>,
-    /// The pixel format the connected receiver asked the SDK for (`BGRX_BGRA` or `UYVY_BGRA`,
-    /// vstack#51); `None` while not connected.
+    /// The pixel format the connected receiver asked the library for (`BGRX_BGRA`, vstack#51;
+    /// `UYVY_UYVA`, or `UYVY_BGRA` for a source that has to be converted, vstack#170); `None` while
+    /// not connected.
     #[serde(default)]
     pub ndi_color: Option<String>,
     /// The size of the last frame the source sent, `WxH` (vstack#51): one other than the
