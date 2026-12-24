@@ -206,6 +206,9 @@ test("the library that receives is saved and applied, NDI's own by default", asy
   const status = await (await request.get("/api/status")).json();
   expect(status.config.screens.auto.video.library).toBe("nstack");
   await expect(page.locator("#receivers")).toContainText("(full stream, nstack) → auto");
+  // its file is not here: the page says what receives in its place, and why
+  const inItsPlace = /auto: nstack cannot be used: nstack was not found.*; the NDI SDK is used/;
+  await expect(page.locator("#problems li", { hasText: inItsPlace })).toBeVisible();
   await page.reload();
   await expect(page.locator("select[name=library]")).toHaveValue("nstack");
   // and back
@@ -214,6 +217,7 @@ test("the library that receives is saved and applied, NDI's own by default", asy
   await expect(page.locator("#message")).toHaveText("Saved and applied.");
   expect((await config(request)).screens.auto.video.library).toBe("sdk");
   await expect(page.locator("#receivers")).toContainText("(full stream) → auto");
+  await expect(page.locator("#problems li", { hasText: "nstack" })).toHaveCount(0);
   expect(consoleLines).toEqual([]);
 });
 

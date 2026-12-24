@@ -8,7 +8,7 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, Once};
 
@@ -23,6 +23,8 @@ pub enum End {
     Sender,
     /// The receivers of the picture on the operator's monitor.
     Monitor,
+    /// The receivers of vdisplay's screens.
+    Screens,
 }
 
 impl End {
@@ -31,15 +33,18 @@ impl End {
         match self {
             Self::Sender => "NDI sender",
             Self::Monitor => "NDI display",
+            Self::Screens => "input",
         }
     }
 }
 
+const ENDS: usize = 3;
+
 /// The marks that stand now, by [`End`], for [`take_back`], which may not allocate.
-static STANDING: [AtomicPtr<c_char>; 2] = [const { AtomicPtr::new(null_mut()) }; 2];
+static STANDING: [AtomicPtr<c_char>; ENDS] = [const { AtomicPtr::new(null_mut()) }; ENDS];
 
 /// The marks that were taken back, by [`End`]: none goes up any more.
-static TAKEN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+static TAKEN: [AtomicBool; ENDS] = [const { AtomicBool::new(false) }; ENDS];
 
 /// The limit is the process's: one start waits for the other.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -156,7 +161,12 @@ impl StartMark {
             // SAFETY: a handler that keeps to what a handler may do. With no mark it ends the process
             // as without it.
             unsafe {
-                libc::signal(libc::SIGTERM, handler);
+                // a program with an end of its own calls `take_back` there
+                let mut own: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(libc::SIGTERM, null(), &mut own);
+                if own.sa_sigaction == libc::SIG_DFL {
+                    libc::signal(libc::SIGTERM, handler);
+                }
                 libc::signal(libc::SIGALRM, handler);
             }
         });

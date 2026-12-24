@@ -105,6 +105,13 @@ pub fn judge(s: &Status) -> (Health, Vec<String>) {
             out.push((screen.health, format!("{key}: {p}")));
         }
     }
+    for r in &s.receivers {
+        if let Some(p) = &r.library_problem {
+            let screens = r.screens.join(", ");
+            let warning = format!("{screens}: {p}; the NDI SDK is used");
+            out.push((Health::Warn, warning));
+        }
+    }
     if let Some(e) = &s.console_error {
         out.push((
             Health::Warn,
@@ -796,5 +803,21 @@ mod tests {
                 vec!["on/off state: state not saved".to_string()]
             )
         );
+    }
+
+    #[test]
+    fn a_library_that_another_one_stands_in_for_warns() {
+        let receiver = |library_problem: Option<&str>| crate::ReceiverStatus {
+            source: None,
+            bandwidth: Default::default(),
+            library: crate::VideoLibrary::Nstack,
+            library_problem: library_problem.map(str::to_string),
+            connected: None,
+            screens: vec!["DP-1".into(), "HDMI-A-1".into()],
+        };
+        let both = [receiver(None), receiver(Some("nstack cannot be used: x"))];
+        let (h, p) = process(|s| s.receivers = both.to_vec());
+        let why = "DP-1, HDMI-A-1: nstack cannot be used: x; the NDI SDK is used";
+        assert_eq!((h, p), (Health::Warn, vec![why.to_string()]));
     }
 }

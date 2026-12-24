@@ -34,7 +34,8 @@ impl crate::cpus::Tasks for Cores {
 
 fn state(dir: &tempfile::TempDir) -> (AppState, watch::Receiver<Config>) {
     let (tx, rx) = watch::channel(Config::default());
-    let screens = crate::screens::Screens::new(Arc::new(NoThreads));
+    let libraries = crate::libraries::Libraries::new(dir.path().join("ndi-library-starts"));
+    let screens = crate::screens::Screens::new(Arc::new(NoThreads), libraries);
     screens.apply(&Config::default());
     let s = AppState {
         run_id: run_id(0x18f, 7),

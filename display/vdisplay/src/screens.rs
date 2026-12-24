@@ -11,9 +11,11 @@ use crate::config::{
     VideoLibrary, VideoSettings,
 };
 use crate::counters::Counters;
+use crate::libraries::Libraries;
 use crate::pipeline::{Shared, Sink, Sinks};
 use crate::present::Mailbox;
 use crate::wall::{Seat, Wall};
+use av_ndi::library_choice::NdiLibraryChoice;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -185,14 +187,17 @@ pub struct Feeder {
     pub running: Arc<AtomicBool>,
     /// The keys of the screens it feeds.
     pub screens: Mutex<Vec<String>>,
+    /// What it receives with.
+    pub library: Arc<NdiLibraryChoice>,
 }
 
 static FEEDER_IDS: AtomicU64 = AtomicU64::new(1);
 
 impl Feeder {
-    fn new(feed: Feed) -> Arc<Self> {
+    fn new(feed: Feed, libraries: &Libraries) -> Arc<Self> {
         Arc::new(Self {
             id: FEEDER_IDS.fetch_add(1, Ordering::Relaxed),
+            library: libraries.of(feed.library).clone(),
             feed,
             sinks: Arc::default(),
             connected: Arc::default(),
@@ -235,13 +240,15 @@ pub fn effective(cfg: &Config, power: PowerState) -> Config {
 pub struct Screens {
     state: Arc<Mutex<State>>,
     launch: Arc<dyn Launch>,
+    libraries: Libraries,
 }
 
 impl Screens {
-    pub fn new(launch: Arc<dyn Launch>) -> Self {
+    pub fn new(launch: Arc<dyn Launch>, libraries: Libraries) -> Self {
         Self {
             state: Arc::default(),
             launch,
+            libraries,
         }
     }
 
@@ -261,6 +268,9 @@ impl Screens {
         let mut st = self.lock();
         let cfg = read();
         let run = effective(&cfg, st.power);
+        if let Some(old) = &st.last {
+            self.libraries.follow(old, &cfg);
+        }
         st.last = Some(cfg);
         self.reconcile(&mut st, &run);
     }
@@ -328,7 +338,7 @@ impl Screens {
             let fd = match st.feeders.get(&f) {
                 Some(fd) => fd.clone(),
                 None => {
-                    let fd = Feeder::new(f.clone());
+                    let fd = Feeder::new(f.clone(), &self.libraries);
                     st.feeders.insert(f.clone(), fd.clone());
                     self.launch.feed(&fd);
                     tracing::info!("screens: a receiver of {} started", name(&f));
@@ -376,6 +386,7 @@ impl Screens {
                 source: f.feed.source.clone(),
                 bandwidth: f.feed.bandwidth,
                 library: f.feed.library,
+                library_problem: self.libraries.problem(f.feed.library),
                 connected: f
                     .connected
                     .lock()
@@ -420,6 +431,9 @@ fn name(f: &Feed) -> String {
 /// of a live service showing and playing nothing.
 pub struct Threads;
 
+/// The thread that a receiver and its library run in.
+const INPUT: &str = "vdisplay-input";
+
 fn spawn(name: &str, span: tracing::Span, f: impl FnOnce() + Send + 'static) {
     let label = name.to_string();
     let started = std::thread::Builder::new()
@@ -428,6 +442,10 @@ fn spawn(name: &str, span: tracing::Span, f: impl FnOnce() + Send + 'static) {
             let _entered = span.enter();
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
                 tracing::error!("vdisplay: the {label} thread panicked; exiting for a restart");
+                if label != INPUT {
+                    // not the fault of a library that starts now
+                    av_ndi::start_mark::take_back();
+                }
                 std::process::exit(70);
             }
         });
@@ -473,15 +491,16 @@ impl Launch for Threads {
 
     fn feed(&self, f: &Arc<Feeder>) {
         let span = tracing::info_span!("feed", source = %name(&f.feed));
-        let (id, video, sinks, connected, running) = (
+        let (id, video, library, sinks, connected, running) = (
             f.id,
             f.feed.video(),
+            f.library.clone(),
             f.sinks.clone(),
             f.connected.clone(),
             f.running.clone(),
         );
-        spawn("vdisplay-input", span, move || {
-            crate::pipeline::run_feed(id, video, sinks, connected, running)
+        spawn(INPUT, span, move || {
+            crate::pipeline::run_feed(id, video, &library, sinks, connected, running)
         });
     }
 }

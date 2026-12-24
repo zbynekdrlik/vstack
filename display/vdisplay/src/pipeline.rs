@@ -12,14 +12,16 @@ use crate::config::{
 };
 use crate::counters::{Counters, Lost};
 use crate::kms::{KmsOutput, Picture};
+use crate::libraries::for_search;
 use crate::limiter::Processor;
 use crate::present::{pool_max, Canvas, Drawer, Drawn, Fade, Mailbox, Pool, Screen, WALL_ROOM};
 use crate::rate_match::RateMatch;
 use crate::sound_pause::{sound_length, Arrivals, Cause, Kind, PauseLog, PictureLength};
 use crate::wall::Seat;
+use av_ndi::library_choice::{NdiLibraryChoice, Receiver};
 use av_ndi::ndi::{
-    Held, HeldVideo, NdiLibrary, NdiReceiver, ReceivedAudio, ReceivedFrame, RecvBandwidth,
-    RecvColor, RecvOptions,
+    Held, HeldVideo, NdiLibrary, ReceivedAudio, ReceivedFrame, RecvBandwidth, RecvColor,
+    RecvOptions,
 };
 use av_ndi::preview_source::{
     pick_preview_source, resolve_followed_preview_source, DiscoveredSource, DEFAULT_PREVIEW_SOURCE,
@@ -811,12 +813,14 @@ pub fn ndi_library(library: VideoLibrary) -> NdiLibrary {
     }
 }
 
-/// Gives up within a second once `running` clears.
-fn connect(
+/// Gives up within a second once `running` clears or another library has to take the place of the one in
+/// `options`.
+fn connect<'a>(
+    library: &'a NdiLibraryChoice,
     configured: Option<&str>,
     options: RecvOptions,
     running: &AtomicBool,
-) -> anyhow::Result<NdiReceiver> {
+) -> anyhow::Result<Receiver<'a>> {
     let ip = if configured.is_none() {
         strih_ip()
     } else {
@@ -829,7 +833,7 @@ fn connect(
             format!("the fleet default ({DEFAULT_PREVIEW_SOURCE})"),
         ),
     };
-    NdiReceiver::connect_while(
+    library.connect(
         secs,
         &label,
         options,
@@ -1238,10 +1242,11 @@ pub fn first_yuv<'a, F: DelayItem + 'a>(
 /// One receiver's thread (vstack#67): connect to `video`'s source and stream, hand each picture
 /// to every screen in `sinks` (one SDK buffer, no copy) and the sound to each screen's own
 /// queue; follow `sinks` live; reconnect on silence or a format change. Ends when `running`
-/// clears.
+/// clears. `library` says what it receives with: the one of `video`, or the one in its place.
 pub fn run_feed(
     id: u64,
-    video: VideoSettings,
+    mut video: VideoSettings,
+    library: &NdiLibraryChoice,
     sinks: Arc<Sinks>,
     connected_to: Arc<Mutex<Option<String>>>,
     running: Arc<AtomicBool>,
@@ -1259,10 +1264,15 @@ pub fn run_feed(
         }
         // the first connect waits for the screens' formats, so a start connects once
         let yuv = first_yuv(first.iter().map(|s| &*s.shared), OUTPUT_WAIT);
+        if !running.load(Ordering::Relaxed) {
+            return;
+        }
+        video.library = for_search(library);
         let options = recv_options(&video, yuv);
-        let mut rx = match connect(source.as_deref(), options, &running) {
-            Ok(rx) => rx,
+        let mut receiver = match connect(library, source.as_deref(), options, &running) {
+            Ok(receiver) => receiver,
             Err(_) if !running.load(Ordering::Relaxed) => return,
+            Err(_) if library.changes() => continue,
             Err(e) => {
                 let msg = format!("{e:#}");
                 if warned.as_deref() != Some(msg.as_str()) {
@@ -1274,7 +1284,7 @@ pub fn run_feed(
             }
         };
         warned = None;
-        let name = rx.source_name().to_string();
+        let name = receiver.ndi.source_name().to_string();
         tracing::info!(
             "input: connected to {name} ({}, {} stream, {})",
             options.color.name(),
@@ -1332,6 +1342,11 @@ pub fn run_feed(
                 tracing::info!("input: {name} feeds no screen, closing");
                 break;
             }
+            if receiver.moves_on() {
+                tracing::info!("input: {name} is received with another library now, reconnecting");
+                break;
+            }
+            let rx = &mut receiver.ndi;
             let current = rx.options() == recv_options(&video, true);
             let want = recv_options(
                 &video,
@@ -1371,12 +1386,13 @@ pub fn run_feed(
                     break;
                 }
             };
+            receiver.goes_on(matches!(got, Some(Held::Video(_))));
             match got {
                 Some(Held::Video(frame)) => {
                     last_frame = Instant::now();
                     let stamp = frame.timestamp_100ns();
                     if let Some(length) = picture_length.of(frame.duration(), stamp) {
-                        let dropped = rx.dropped_video_frames();
+                        let dropped = receiver.ndi.dropped_video_frames();
                         if let Some(p) = picture_arrivals.note(length, stamp, last_frame, dropped) {
                             picture_pauses.note(p);
                         }
@@ -1390,7 +1406,7 @@ pub fn run_feed(
                     last_frame = Instant::now();
                     last_audio = last_frame;
                     let length = sound_length(a.samples_per_channel, a.sample_rate);
-                    let dropped = rx.dropped_audio_frames();
+                    let dropped = receiver.ndi.dropped_audio_frames();
                     if let Some(p) = arrivals.note(length, a.timestamp_100ns, last_frame, dropped) {
                         if count_pause(id, &fed, p.cause()) {
                             pauses.note(p);
