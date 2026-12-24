@@ -165,17 +165,18 @@ mod tests {
         use crate::affinity::{current_thread_cores, pin_current_thread_to};
         let nice = || unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
         let cores = current_thread_cores().unwrap();
-        let start = std::thread::spawn(|| {
-            crate::affinity::set_current_thread_nice(17).unwrap();
+        // a thread may only raise its nice, and the tests may run at a high one
+        let raised = (nice() + 2).min(19);
+        let start = std::thread::spawn(move || {
+            crate::affinity::set_current_thread_nice(raised).unwrap();
             AtTheStart::this_thread()
         });
         let start = start.join().unwrap();
         let one = vec![cores[0]];
         assert!(pin_current_thread_to(&one));
-        assert_ne!(nice(), 17);
         assert_eq!(
             start.run(|| (current_thread_cores(), nice())),
-            (Some(cores), 17)
+            (Some(cores), raised)
         );
         assert_eq!(
             current_thread_cores(),
@@ -237,6 +238,35 @@ mod tests {
         assert_eq!(c.open(no), Err("no SDK"));
         assert_eq!(tried, [Sdk], "once");
         assert_eq!(c.now(), (None, None));
+    }
+
+    /// Review of v1.9.43: the wedge check restarts a camera whose library hangs, and the saved choice
+    /// then hung the start before the capture, with the JPEG XS link.
+    #[test]
+    fn a_library_that_never_starts_does_not_hold_up_the_camera() {
+        let hangs = |library| match library {
+            Sdk => Ok::<_, String>(Sdk),
+            Nstack => loop {
+                std::thread::park();
+            },
+        };
+        let panics = |library| match library {
+            Sdk => Ok::<_, String>(Sdk),
+            Nstack => panic!("a library that panics at its start"),
+        };
+        let opened = |open: fn(SenderLibrary) -> Result<SenderLibrary, String>| {
+            let c = std::sync::Arc::new(NdiLibraryChoice::new(Nstack));
+            let (camera, (tx, rx)) = (c.clone(), std::sync::mpsc::channel());
+            std::thread::spawn(move || tx.send(camera.open(open)));
+            let sends = rx.recv_timeout(std::time::Duration::from_secs(20));
+            (sends, c.now())
+        };
+        let refused = |why: &str| {
+            let why = format!("nstack cannot be used: {why}");
+            (Ok(Ok(Sdk)), (Some(Sdk), Some(why)))
+        };
+        assert_eq!(opened(hangs), refused("it did not start within 5 s"));
+        assert_eq!(opened(panics), refused("it panicked at its start"));
     }
 
     #[test]

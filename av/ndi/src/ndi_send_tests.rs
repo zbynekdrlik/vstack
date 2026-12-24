@@ -260,7 +260,9 @@ fn a_library_that_makes_no_sender_leaves_the_source_with_the_old_one() {
 fn a_source_that_neither_library_makes_is_made_at_the_next_look() {
     let mut s = fake_sender(60, 1, false);
     with_fake(|f| f.create_result = 0);
-    s.change_lib(fake_lib()).unwrap_err();
+    // the camera's status keeps this text: it says what stays true once the source is there again
+    let why = s.change_lib(fake_lib()).unwrap_err().to_string();
+    assert_eq!(why, "it made no NDI sender");
     assert!(s.instance.shared().is_null());
     with_fake(|f| f.create_result = NEW_SENDER);
     overdue(&mut s);
