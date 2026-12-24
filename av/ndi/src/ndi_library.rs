@@ -71,24 +71,33 @@ impl NdiLib {
     }
 
     fn open_from(which: NdiLibrary, variable: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        let mut last = None;
+        // a file that is there and cannot be opened says more than the names tried after it
+        let (mut broken, mut missing) = (None, String::new());
         for path in which.paths(variable) {
-            tracing::debug!("trying {} at {path:?}", which.name());
-            // SAFETY: both are made to be opened by programs; nothing of theirs is used after they
-            // are closed.
+            // SAFETY: both are made to be opened by programs, and nothing of theirs is used after they
+            // are closed. The threads that nstack still has then find its code: it is linked to stay in
+            // memory (`-z nodelete`).
             match unsafe { Library::new(&path) } {
                 Ok(library) => {
                     if which == NdiLibrary::Nstack {
                         tell_us(&library);
                     }
                     return Self::init_from_library(library)
-                        .with_context(|| format!("{path:?} is not {}", which.name()));
+                        .with_context(|| format!("{path:?} cannot be used as {}", which.name()));
                 }
-                Err(e) => last = Some(e),
+                Err(e) if path.is_file() => {
+                    let (path, e) = (path.display().to_string(), e.to_string());
+                    let why = e.strip_prefix(&format!("{path}: ")).unwrap_or(&e);
+                    tracing::debug!("{path}: {why}");
+                    broken.get_or_insert(format!("{path}: {why}"));
+                }
+                Err(e) => missing = e.to_string(),
             }
         }
-        let why = last.map_or_else(String::new, |e| format!(": {e}"));
-        anyhow::bail!("{} was not found{why}", which.name())
+        match broken {
+            Some(why) => anyhow::bail!("{} cannot be opened: {why}", which.name()),
+            None => anyhow::bail!("{} was not found: {missing}", which.name()),
+        }
     }
 }
 
