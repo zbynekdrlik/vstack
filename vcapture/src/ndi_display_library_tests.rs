@@ -5,9 +5,8 @@ use super::*;
 use std::path::Path;
 
 /// A library in place of NDI's: one source, "TEST (monitor)", whose pictures are all `grey`. A file
-/// beside it takes something away: `gone` the source, `broken` the pictures, `no-receiver` the
-/// receiver. In `<file>.log` it says whether the mark stood at each receiver's start, at its first
-/// picture and at its second.
+/// beside it takes something away: `gone` the source, `no-receiver` the receiver. In `<file>.log` it
+/// says whether the mark stood at each receiver's start, at its first picture and at its second.
 fn stand_in(folder: &Path, file: &str, grey: u8) {
     let mut code = format!(
         r#"
@@ -41,7 +40,6 @@ fn stand_in(folder: &Path, file: &str, grey: u8) {
         }}
         int NDIlib_recv_capture_v3(void *r, picture *p, void *a, void *m, uint32_t ms) {{
             usleep(5000);
-            if (HERE("broken")) return 4;
             if (++pictures <= 2) note(pictures == 1 ? "first" : "second");
             memset(p, 0, sizeof *p);
             memset(DATA, {grey}, sizeof DATA);
@@ -97,6 +95,7 @@ struct Bench {
     dir: tempfile::TempDir,
     feed: Feed,
     running: AtomicBool,
+    want: AtomicBool,
     tiles: Mailbox,
 }
 
@@ -121,6 +120,7 @@ impl Bench {
             },
             dir,
             running: AtomicBool::new(true),
+            want: AtomicBool::new(true),
             tiles: Mailbox::default(),
         }
     }
@@ -128,13 +128,30 @@ impl Bench {
     /// Does `what` while the tiles are received.
     fn run(&self, what: impl FnOnce()) {
         let lay = preview_layout::layout(1920, 1080);
-        let (want, stride) = (AtomicBool::new(true), tile_row_stride(&lay));
+        let stride = tile_row_stride(&lay);
         std::thread::scope(|s| {
-            s.spawn(|| run_tile_feed(&self.feed, &self.running, &want, &self.tiles, lay, stride));
+            s.spawn(|| {
+                run_tile_feed(
+                    &self.feed,
+                    &self.running,
+                    &self.want,
+                    &self.tiles,
+                    lay,
+                    stride,
+                )
+            });
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(what));
             self.running.store(false, Ordering::Relaxed);
             done.unwrap();
         });
+    }
+
+    /// The receiver ends, as when layout 3 goes, `then` happens, and it comes again.
+    fn reconnect(&self, then: impl FnOnce()) {
+        self.want.store(false, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(300));
+        then();
+        self.want.store(true, Ordering::Relaxed);
     }
 
     /// Waits until the tiles are as bright as this.
@@ -225,9 +242,7 @@ fn the_mark_stands_until_a_library_gave_its_first_picture() {
         let marked = "start marked\nfirst marked\nsecond\n";
         assert_eq!(b.log("libnstack.so"), marked);
         // it can receive: no mark for the next one
-        b.put("broken");
-        std::thread::sleep(Duration::from_millis(100));
-        b.remove("broken");
+        b.reconnect(|| {});
         connects(2);
         let again = format!("{marked}start\nfirst\nsecond\n");
         assert_eq!(b.log("libnstack.so"), again);
@@ -252,16 +267,14 @@ fn a_library_that_can_no_longer_receive_leaves_the_sdk() {
         let b = Bench::new(Library::Nstack);
         b.run(|| {
             b.shows(OURS);
-            match taken {
+            b.reconnect(|| match taken {
                 "no-receiver" => b.put(taken),
                 file => b.remove(file),
-            }
-            b.put("broken");
+            });
             until(|| b.feed.library.now().0 != Some(Library::Nstack));
             if taken == "no-receiver" {
                 b.remove(taken);
             }
-            b.remove("broken");
             let said = b.refused();
             assert!(said.contains(why), "{said}");
         });
