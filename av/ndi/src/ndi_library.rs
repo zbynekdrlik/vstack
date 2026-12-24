@@ -104,9 +104,9 @@ impl NdiLib {
 
 /// Whether the loader found no such file, by what it says.
 fn is_missing(path: &Path, error: &str) -> bool {
-    let why = error.strip_prefix(&*path.to_string_lossy());
     // with another name in front it is something that the file needs
-    why.is_some_and(|w| w.starts_with(": cannot open") && w.ends_with("No such file or directory"))
+    error.strip_prefix(&*path.to_string_lossy())
+        == Some(": cannot open shared object file: No such file or directory")
 }
 
 /// nstack's `nstack_log`: from then on it calls the given function with what happens.

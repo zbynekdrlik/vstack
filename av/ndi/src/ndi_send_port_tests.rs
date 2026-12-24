@@ -124,6 +124,9 @@ fn a_program_that_is_killed_leaves_its_senders_port_free() {
 /// begins to listen. Such a connection ends before the listener has its setting.
 #[test]
 fn a_receiver_that_was_waiting_for_the_sender_does_not_keep_its_port_either() {
+    // another connection of the same program, which ends as it always did
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let other = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     with_fake(|f| {
         f.create_result = SENDER;
         let mut socket = SdkSocket::new();
@@ -146,6 +149,7 @@ fn a_receiver_that_was_waiting_for_the_sender_does_not_keep_its_port_either() {
     s.last_reannounce_check -= crate::reannounce::REANNOUNCE_POLL_INTERVAL;
     let same = s.reannounce.announced().clone();
     assert!(!s.maybe_reannounce_with(|| same).unwrap());
+    assert_eq!(rustix::net::sockopt::socket_linger(&other), Ok(None));
 
     drop(with_fake(|f| f.socket.take()));
     let end = early.read(&mut [0; 1]).map_err(|e| e.kind());
