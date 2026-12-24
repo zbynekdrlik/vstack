@@ -7,6 +7,7 @@ use libloading::Library;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::Mutex;
 
 pub use crate::library::NdiLibrary;
 
@@ -97,22 +98,31 @@ type NstackLog = unsafe extern "C" fn(
     *mut c_void,
 );
 
+/// Once for each library that is loaded: it answers each time with its version, and it is opened for each
+/// search.
 fn tell_us(library: &Library) {
+    static ASKED: Mutex<usize> = Mutex::new(0);
     // SAFETY: the type is that of nstack's function, and `log` can be called at any time.
     unsafe {
         if let Ok(nstack_log) = library.get::<NstackLog>(b"nstack_log") {
-            nstack_log(Some(log), ptr::null_mut());
+            let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+            // it stays in memory, so another one has another address
+            if *asked != *nstack_log as usize {
+                nstack_log(Some(log), ptr::null_mut());
+                *asked = *nstack_log as usize;
+            }
         }
     }
 }
 
-/// What nstack tells: 0 when all is as it should be, else something is wrong.
+/// What nstack tells: 0 when all is as it should be, else something is wrong. It has a target of its own,
+/// for a program that wants it in its log without what av-ndi says of each search.
 unsafe extern "C" fn log(_user: *mut c_void, wrong: c_int, what: *const c_char) {
     // SAFETY: nstack gives a text that ends with a zero and lives through the call.
     let what = unsafe { CStr::from_ptr(what) }.to_string_lossy();
     match wrong {
-        0 => tracing::info!("nstack: {what}"),
-        _ => tracing::warn!("nstack: {what}"),
+        0 => tracing::info!(target: "nstack", "{what}"),
+        _ => tracing::warn!(target: "nstack", "{what}"),
     }
 }
 
@@ -181,7 +191,7 @@ mod tests {
         let source = file.with_extension("c");
         std::fs::write(&source, code).unwrap();
         let made = std::process::Command::new("cc")
-            .args(["-shared", "-fPIC", "-o"])
+            .args(["-shared", "-fPIC", "-Wl,-z,nodelete", "-o"])
             .args([file, &source])
             .status();
         assert!(made.expect("cc, which cargo needs too").success());
@@ -202,6 +212,34 @@ mod tests {
             assert_eq!(asked, want, "{}", which.name());
         }
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// vstack#166: a program that looks for a source each second had to choose between nstack's notes and
+    /// a journal without a line each second.
+    #[test]
+    fn what_ours_tells_has_a_target_of_its_own_and_its_version_comes_once() {
+        let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        stand_in(&dir.path().join("libnstack.so"));
+        stand_in(&other.path().join("libnstack.so"));
+        let out = tempfile::NamedTempFile::new().unwrap();
+        let to = out.reopen().unwrap();
+        let journal = tracing_subscriber::fmt()
+            .with_env_filter("nstack=info")
+            .with_writer(move || to.try_clone().unwrap())
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        tracing::subscriber::with_default(journal, || {
+            let open = |dir: &tempfile::TempDir| {
+                let folder = dir.path().to_str().map(String::from);
+                NdiLib::open_from(NdiLibrary::Nstack, |_| folder.clone()).unwrap()
+            };
+            // another file is another library, which is asked too
+            let _all = (open(&dir), open(&dir), open(&other));
+        });
+        let said = std::fs::read_to_string(out.path()).unwrap();
+        let once = " INFO nstack: all is well\n WARN nstack: all is not\n";
+        assert_eq!(said, once.repeat(2));
     }
 
     /// Review of 1.9.41: a file for another system, or one that needs something this box lacks, was

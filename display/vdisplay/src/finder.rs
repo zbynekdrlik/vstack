@@ -59,9 +59,9 @@ impl<T> Kept<T> {
     }
 
     /// Use the kept one of the library that `library` gives, made by `make` first when there is none
-    /// (`use_` is told it is new); while off, an error and nothing made or asked for. Uses run one at a time (a use that comes
-    /// meanwhile waits for the one running); an off during a use lets the finder go when the
-    /// use ends.
+    /// (`use_` is told it is new); while off, an error and nothing made or asked for. Uses run one
+    /// at a time (a use that comes meanwhile waits for the one running); an off during a use lets
+    /// the finder go when the use ends.
     pub fn with<R>(
         &self,
         library: impl FnOnce() -> VideoLibrary,

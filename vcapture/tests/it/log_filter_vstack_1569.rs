@@ -56,6 +56,9 @@ fn a_capture_drop_line_reaches_the_journal_at_both_levels() {
 #[test]
 fn the_ndi_crate_is_named_at_both_levels() {
     assert!(camera_box::log_filter::directives(false).contains("av_ndi=info"));
+    // vstack#166: what our own library tells
+    assert!(camera_box::log_filter::directives(false).contains(",nstack=info"));
+    assert!(camera_box::log_filter::directives(true).contains(",nstack=debug"));
     assert!(camera_box::log_filter::directives(true).contains("av_ndi=debug"));
 }
 
