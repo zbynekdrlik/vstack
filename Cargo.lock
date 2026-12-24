@@ -184,6 +184,7 @@ dependencies = [
  "serde",
  "tempfile",
  "tracing",
+ "tracing-subscriber",
  "v4l",
 ]
 
