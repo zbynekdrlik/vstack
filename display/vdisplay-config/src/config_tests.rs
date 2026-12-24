@@ -665,8 +665,10 @@ fn a_wall_has_one_reserve_and_no_sound() {
 /// vstack#159: a file that a newer version saved, after a step back to this one.
 #[test]
 fn a_file_is_read_without_what_is_not_known_and_a_put_is_not() {
-    let mut ours = Config::default();
-    ours.cpus = Some(vec![1, 2]);
+    let mut ours = Config {
+        cpus: Some(vec![1, 2]),
+        ..Config::default()
+    };
     let mut screen = ScreenConfig::default();
     screen.video.ndi_source = Some("STRIH-SNV (program)".into());
     ours.screens.insert("HDMI-A-2".into(), screen);
@@ -689,6 +691,11 @@ fn a_file_is_read_without_what_is_not_known_and_a_put_is_not() {
     assert_eq!(read, Ok((ours, left_out.map(String::from).to_vec())));
     let put = Config::from_json(&newer.to_string()).unwrap_err();
     assert!(put.contains("unknown field"), "{put}");
+
+    // a retired key is known: empty it is no reason for a word
+    let retired = r#"{"version": 2, "screens": {"auto": {"audio": {"dante_channel": null}}}}"#;
+    let read = Config::from_file(retired);
+    assert_eq!(read, Ok((Config::default(), nothing.clone())));
 
     // the format of before, and one that is not known
     let v1 = r#"{"version": 1, "audio": {"gain_db": 12}}"#;
