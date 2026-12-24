@@ -86,11 +86,11 @@ paths:
   `After=cambox-state.service` a boot may miss the file (camera-box#1643). `resend_hold_ms`
   must equal the receiver's own reserve, so it changes with the strih.
 - **`ndi.library`** in the same config (vstack#154, v1.9.43): `sdk` (default) | `nstack`, which library
-  sends the camera's NDI. `ndi_library_choice` holds the wish, what sends and why not; the `ndi-send`
+  sends the camera's NDI. av-ndi's `library_choice` holds the wish, what sends and why not (for vdisplay too); the `ndi-send`
   thread follows it between two frames (`NdiSender::change_library`, on a thread of its own with the
   cores and the nice of the start, `AtTheStart`). That look counts as busy for the wedge check (exit 82).
   Any library but the SDK starts under a mark (`ndi-library-starts` beside the config) and with a limit of
-  10 s, then `_exit(82)` (`start_mark.rs`): a vcapture that finds the mark uses the SDK until the library is
+  10 s, then `_exit(82)` (av-ndi's `start_mark.rs`): a vcapture that finds the mark uses the SDK until the library is
   chosen anew (`sdk`, then `nstack`). A limit that goes on inside the process does not hold: a library that
   hangs has av-ndi's lock `TURN` or the loader's, and the SDK waits too. The limit is `alarm`, not a thread:
   a new thread takes the loader's lock before it counts. A crash later, while it sends, restarts vcapture
