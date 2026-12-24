@@ -12,7 +12,7 @@
 - vstack#134 (v1.9.31, closed 23.12.2026): switching vcapture off and on, tried on cam3 (10 rounds) and cam5 (its monitor goes dark and comes back).
 - vstack#126 (closed 23.12.2026): vcapture's JPEG XS target as a setting; the PUT on cam3 moved its picture and outlived a restart.
 - vstack#145 (v1.9.35): the release test's A/V value without the walk of cam2's display (`vcapture/src/av_flip_time.rs`, `flip_corrected`). Tests: av_flip_time_tests, `all_cambox_av_sync_reports_the_value_without_the_displays_walk_145`.
-- vstack#51 (v1.9.35, still open): vdisplay names the stamps of every pause of the sound, and has the same line for the pictures (`sound_pause.rs`), for zbynekdrlik/songplayer#416.
+- vstack#51 (v1.9.35): vdisplay names the stamps of every pause of the sound, and has the same line for the pictures (`sound_pause.rs`), for zbynekdrlik/songplayer#416.
 - vstack#130 (v1.9.36, still open): a wall pairs its pictures by the moment the sender handed them over, and loses none of an even sender (`wall.rs`, HYSTERESIS_NS). On cam3 with Arena: 15 min, 51,800 pictures per output, 3 lost in the first second, none after.
 - vstack#148 (v1.9.37): a lost source keeps its last picture, waits up to 20 s for one that is not black and is faded in, a wall's screens together (`comeback.rs`, `video.return_wait_s`). On cam2 with two monitors: 95 s after the way back 0 dropped, 0 apart, 0 late.
 - vstack#150 (v1.9.37): what a burned code says, its square and its reader are `burn-geom`'s, features `code` and `code-read`, for vswitcher.
@@ -35,3 +35,4 @@
 - vstack#112 (v1.9.17, closed 24.12.2026): a stepped-down link that loses nothing reads `ok`, seen at real steps of cam2 and cam3 (7 bpp, receiver-late).
 - vstack#37 (v0.1.25, closed 24.12.2026): the burst shape answered and its diagnostics released; the loss cause in the receiver's report is dropped, because r8152 never fills the counter it was to read.
 - vstack#170 (v2.0.3): a source with alpha (Resolume, SongPlayer) is received and drawn as the UYVY it is, not over BGRA and back; a source with single fields or another format is asked for once more, converted. Tests: `source_forms.rs`, `ndi_gate_tests.rs`. Tried with both libraries on dev1 (colours within 2 of 255 of what was sent).
+- vstack#51 (v0.1.31 to v1.9.45, closed 24.12.2026): vdisplay runs on mediabox-besiedka-snv, 183 min of sound without an underrun; the trial on a HDMI to SDI converter is dropped, no box shows through one.
