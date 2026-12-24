@@ -286,6 +286,8 @@ fn the_mark_does_not_stand_for_a_source_without_a_picture() {
     b.put("dark");
     b.run(|| {
         until(|| b.log("libnstack.so") == "start marked\n");
+        std::thread::sleep(CRASHES_WITHIN / 6);
+        assert!(mark.exists(), "no picture, and it ran for a moment only");
         until(|| !mark.exists());
         // it ran for a while: no mark for the next one
         b.reconnect(|| {});
