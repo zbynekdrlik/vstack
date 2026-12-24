@@ -20,7 +20,7 @@ const ENDED: &str = "nstack cannot be used: its last start ended the program; \
 /// nstack only: `<what> <where>` makes it `crash` or `hang` at its `start`, in the `search`, when it makes
 /// the `receiver`, or once the first `picture` was given; it is `slow` at its start, and gives
 /// `no-finder`, `no-receiver`, or `no-preview` receiver of the small picture. With `no-sdk` the other one
-/// gives no finder. `<file>.log` gets a line for each receiver, `<file>.starts` one for each start.
+/// gives no finder, and with `gone` neither has a source. `<file>.log` gets a line for each receiver, `<file>.starts` one for each start.
 fn stand_in(folder: &Path, file: &str) {
     let mut code = format!(
         r#"
@@ -63,7 +63,7 @@ fn stand_in(folder: &Path, file: &str) {
         void NDIlib_recv_free_video_v2(void *r, void *p) {{ TRIAL("picture"); }}
         const source *NDIlib_find_get_current_sources(void *f, uint32_t *n) {{
             usleep(5000);
-            *n = 1;
+            *n = !HERE("gone");
             return &SOURCE;
         }}
         void *NDIlib_recv_create_v3(asked *settings) {{
@@ -122,9 +122,10 @@ impl Bench {
         let dir = tempfile::tempdir().unwrap();
         stand_in(dir.path(), "libndi.so.6");
         stand_in(dir.path(), "libnstack.so");
-        // an address of its own, so no other box here takes the port before vdisplay does
+        // an address of its own, so no other box takes the port before vdisplay does
         static BOXES: AtomicU8 = AtomicU8::new(1);
-        let own = Ipv4Addr::new(127, 77, BOXES.fetch_add(1, Ordering::Relaxed), 1);
+        let [.., a, b] = std::process::id().to_be_bytes();
+        let own = Ipv4Addr::new(127, a, b, BOXES.fetch_add(1, Ordering::Relaxed));
         let free = std::net::TcpListener::bind((own, 0)).unwrap();
         let b = Self {
             listen: free.local_addr().unwrap().to_string(),
@@ -378,22 +379,45 @@ fn a_box_with_nothing_but_the_library_tries_it_until_it_works() {
     let said = |what: &str| b.lines("said", what);
     assert_eq!(said("nstack cannot be used"), 1, "not at each try");
     assert_eq!(said("nstack starts"), 1);
+    // a list of the sources does so too
+    let listed = || b.ask("GET", "/api/sources", "").unwrap()["ndi"].clone();
+    assert_eq!(listed(), serde_json::json!([]));
     b.remove("no-finder");
     let status = b.receives(|r| r["library_problem"].is_null());
     assert_eq!(b.log("libnstack.so"), 1, "{status:#}");
+    until(|| listed()[0]["name"] == SOURCE);
+    until(|| said("nstack works again") > 0);
 }
 
-/// Second review of PR #165: the status went on saying that the SDK cannot be used after it could.
+/// Third review of PR #165: a box whose libraries open and give nothing told so at each try, for ever.
+#[test]
+fn the_journal_has_a_problem_once() {
+    let b = Bench::new();
+    b.put("no-sdk");
+    b.put("no-receiver");
+    let _running = b.start();
+    let tries = |n: usize| until(|| b.log("libnstack.so") >= n);
+    let warnings = || b.lines("said", " WARN ");
+    tries(2);
+    let first = warnings();
+    assert!(first > 0);
+    tries(5);
+    assert_eq!(warnings(), first);
+}
+
+/// Second review of PR #165: the status went on saying that the SDK cannot be used after it could. Third
+/// review: until it had the source.
 #[test]
 fn the_status_forgets_that_the_sdk_failed_when_it_receives() {
     let b = Bench::new();
     std::fs::write(b.dir.path().join("ndi-library-starts"), "nstack").unwrap();
     b.put("no-sdk");
+    b.put("gone");
     let _running = b.start();
     let says = |r: &Value, what: &str| r["library_problem"].as_str().unwrap().contains(what);
     b.status(|r| r.is_object() && says(r, "; nor can the NDI SDK: "));
     b.remove("no-sdk");
-    b.receives(|r| says(r, "; the NDI SDK is used") && !says(r, "nor can"));
+    b.status(|r| says(r, "; the NDI SDK is used") && !says(r, "nor can"));
     assert_eq!(b.lines("libnstack.so.starts", ""), 0);
 }
 

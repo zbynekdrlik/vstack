@@ -31,6 +31,7 @@ fn only_what_took_too_long_leaves_its_mark() {
         let child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "only_what_took_too_long_leaves_its_mark"])
             .env(FOLDER, folder)
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         let begun = Instant::now();
@@ -41,7 +42,7 @@ fn only_what_took_too_long_leaves_its_mark() {
         child
     };
     let begun = Instant::now();
-    let (mut limited, mut stopped) = (start("limited"), start("stopped"));
+    let (limited, mut stopped) = (start("limited"), start("stopped"));
     assert!(mark("limited", "monitor") && mark("stopped", "monitor"));
 
     // SAFETY: a signal to the child of this test
@@ -49,7 +50,13 @@ fn only_what_took_too_long_leaves_its_mark() {
     assert_eq!(stopped.wait().unwrap().signal(), Some(libc::SIGTERM));
     assert!(!mark("stopped", "monitor") && !mark("stopped", "screens"));
 
-    assert_eq!(limited.wait().unwrap().code(), Some(EXIT_CODE));
+    let limited = limited.wait_with_output().unwrap();
+    assert_eq!(limited.status.code(), Some(EXIT_CODE));
+    let said = String::from_utf8_lossy(&limited.stderr);
+    assert!(
+        said.contains("a library did not come back in time"),
+        "{said}"
+    );
     let limit = Duration::from_secs(START_LIMIT_S.into());
     assert!(begun.elapsed() >= limit, "{:?}", begun.elapsed());
     assert!(!mark("limited", "monitor") && mark("limited", "screens"));
