@@ -272,6 +272,7 @@ fn whole_pictures_end_the_mark_too() {
         connect_preview_receiver(&b.feed, &b.running, None, &mut resolution, &mut strih);
     let mut receiver = connected.unwrap();
     assert!(mark.exists());
+    assert_eq!(receiver.source_name(), "TEST (monitor)");
     let picture = receiver.frame(100).unwrap().unwrap();
     assert_eq!((picture.width, picture.height), (64, 36));
     assert!(picture.data.contains(&OURS));

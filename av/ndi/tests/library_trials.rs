@@ -11,7 +11,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// nstack with the source "TEST (program)" and its pictures. Files beside it take something away: `gone`
-/// the source, `dark` the pictures. `log` gets a line for each search and each receiver, with `marked`
+/// the source, `dark` the pictures, `no-finder` and `no-receiver` these. `log` gets a line for each search and each receiver, with `marked`
 /// while the file `mark` stands.
 fn stand_in(folder: &Path) {
     let mut code = format!(
@@ -34,7 +34,10 @@ fn stand_in(folder: &Path) {
             fprintf(log, "%s%s\n", what, HERE("mark") ? " marked" : "");
             fclose(log);
         }}
-        void *NDIlib_find_create_v2(void *settings) {{ searched = 0; return DATA; }}
+        void *NDIlib_find_create_v2(void *settings) {{
+            searched = 0;
+            return HERE("no-finder") ? 0 : DATA;
+        }}
         int NDIlib_find_wait_for_sources(void *f, uint32_t ms) {{
             usleep(5000);
             if (!searched++) note("search");
@@ -44,7 +47,10 @@ fn stand_in(folder: &Path) {
             *n = !HERE("gone");
             return &SOURCE;
         }}
-        void *NDIlib_recv_create_v3(void *settings) {{ note("receiver"); return DATA; }}
+        void *NDIlib_recv_create_v3(void *settings) {{
+            note("receiver");
+            return HERE("no-receiver") ? 0 : DATA;
+        }}
         int NDIlib_recv_capture_v3(void *r, picture *p, void *a, void *m, uint32_t ms) {{
             usleep(5000);
             if (HERE("dark")) return 0;
@@ -121,14 +127,18 @@ impl Bench {
 
     /// Searches while `keep` holds.
     fn connect(&self, keep: impl Fn() -> bool) -> anyhow::Result<Receiver<'_>> {
-        let library = self.choice.for_search(load);
-        assert_eq!(library, Nstack);
+        assert_eq!(self.choice.for_search(load), Nstack);
+        self.search(20, keep)
+    }
+
+    /// The same for so many seconds, with nstack as it is.
+    fn search(&self, seconds: u32, keep: impl Fn() -> bool) -> anyhow::Result<Receiver<'_>> {
         let options = RecvOptions {
-            library,
+            library: Nstack,
             ..RecvOptions::default()
         };
         self.choice
-            .connect(20, "TEST", options, keep, |sources, _| {
+            .connect(seconds, "TEST", options, keep, |sources, _| {
                 sources.first().map(|s| s.name.clone())
             })
     }
@@ -214,6 +224,47 @@ fn a_trial_ends_without_a_source_and_without_pictures() {
     assert!(b.marked());
     let took = b.on_trial(&mut receiver);
     assert!(a_trial_long(took), "{took:?}");
+}
+
+/// Only a library that gives no finder or no receiver is at fault for a search without one.
+#[test]
+fn a_search_that_ends_is_the_library_s_fault_only_when_it_gave_nothing() {
+    let b = Bench::new(End::Screens);
+    let refused = || b.choice.problem();
+    assert!(b.connect(|| false).is_err());
+    assert_eq!(refused(), None, "stopped");
+    let set_to_the_sdk = || {
+        b.choice.want(Sdk);
+        true
+    };
+    assert!(b.connect(set_to_the_sdk).is_err());
+    assert_eq!(refused(), None, "another one is wanted");
+    b.choice.want(Nstack);
+    b.put("gone");
+    assert!(b.search(0, || true).is_err());
+    assert_eq!(refused(), None, "no source");
+    b.remove("gone");
+
+    let receiver = b.connect(|| true).unwrap();
+    assert!(!receiver.moves_on());
+    b.choice.want(Sdk);
+    assert!(receiver.moves_on());
+    drop(receiver);
+
+    for taken in ["no-finder", "no-receiver"] {
+        b.choice.want(Nstack);
+        b.choice.for_search(load);
+        b.put(taken);
+        assert!(b.search(20, || true).is_err());
+        let why = refused().unwrap();
+        let what = taken.strip_prefix("no-").unwrap();
+        assert!(
+            why.contains(what) && why.ends_with("the NDI SDK is used"),
+            "{why}"
+        );
+        b.remove(taken);
+    }
+    assert!(!b.marked());
 }
 
 /// vdisplay has nothing to show without its receiver, a camera goes on without its monitor.
