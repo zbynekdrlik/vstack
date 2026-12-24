@@ -205,6 +205,25 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
+    /// Review of 1.9.41: a file for another system, or one that needs something this box lacks, was
+    /// told to be missing.
+    #[test]
+    fn a_file_that_cannot_be_opened_is_named_with_the_reason() {
+        let folder = std::env::temp_dir().join(format!("av-ndi-broken-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("libnstack.so");
+        std::fs::write(&file, "no library").unwrap();
+        let named = |_: &str| folder.to_str().map(String::from);
+        let Err(e) = NdiLib::open_from(NdiLibrary::Nstack, named) else {
+            panic!("it is no library");
+        };
+        std::fs::remove_dir_all(&folder).unwrap();
+        let e = e.to_string();
+        let begin = format!("nstack cannot be opened: {}: ", file.display());
+        assert!(e.starts_with(&begin), "{e}");
+        assert!(e.contains("file too short"), "{e}");
+    }
+
     #[test]
     fn a_library_that_is_not_there_is_named() {
         // no test machine has it where the system looks
