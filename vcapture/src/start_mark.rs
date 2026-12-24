@@ -211,6 +211,12 @@ mod tests {
         });
     }
 
+    #[test]
+    fn the_log_says_which_end_it_is() {
+        let names = [End::Sender, End::Monitor].map(End::name);
+        assert_eq!(names, ["NDI sender", "NDI display"]);
+    }
+
     fn dir_has(mark: &StartMark, name: &str) -> bool {
         std::fs::read_to_string(&mark.file).is_ok_and(|m| m == name)
     }

@@ -257,6 +257,25 @@ fn the_mark_stands_until_a_library_gave_its_first_picture() {
     assert!(!b.dir.path().join("mark").exists());
 }
 
+/// The strih's picture on the whole monitor comes another way than the tiles.
+#[test]
+fn a_whole_picture_ends_the_mark_too() {
+    let b = Bench::new(Library::Nstack);
+    let mark = b.dir.path().join("mark");
+    let (mut resolution, mut strih) = (None, None);
+    let connected =
+        connect_preview_receiver(&b.feed, &b.running, None, &mut resolution, &mut strih);
+    let mut receiver = connected.unwrap();
+    assert!(mark.exists());
+    let picture = receiver.frame(100).unwrap().unwrap();
+    assert_eq!((picture.width, picture.height), (64, 36));
+    assert!(picture.data.contains(&OURS));
+    assert!(!mark.exists());
+    assert!(!receiver.moves_on());
+    b.feed.library.want(Library::Sdk);
+    assert!(receiver.moves_on());
+}
+
 /// Review of v1.9.45: the camera went on with a library that had received before, for ever and
 /// without a word in the status.
 #[test]
