@@ -57,7 +57,7 @@ pub fn config_schema(connectors: &[String]) -> Value {
 }
 
 /// Takes out of `config` what this schema has no property for, and gives the paths of it (vstack#159:
-/// a file that a newer version saved).
+/// a file that a newer version saved). One without a value set nothing, so it is not told.
 pub(crate) fn take_unknown(config: &mut Value) -> Vec<String> {
     fn walk(value: &mut Value, schema: &Value, path: &str, out: &mut Vec<String>) {
         let (Value::Object(object), Some(known)) = (value, schema["properties"].as_object()) else {
@@ -69,6 +69,7 @@ pub(crate) fn take_unknown(config: &mut Value) -> Vec<String> {
             let path = format!("{path}{key}");
             match known.get(key).or(other) {
                 Some(schema) => walk(value, schema, &format!("{path}."), out),
+                None if value.is_null() => {}
                 None => out.push(path),
             }
             known.contains_key(key) || other.is_some()
