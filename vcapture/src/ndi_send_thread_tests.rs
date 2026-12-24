@@ -418,7 +418,7 @@ fn a_look_after_a_frame_that_never_returns_is_wedged_too() {
         let _ = stuck.recv();
     };
     let h = spawn(rx, || {}, (), |_, _, _, _| {}, look).unwrap();
-    looks.recv().unwrap();
+    looks.recv_timeout(Duration::from_secs(5)).unwrap();
     let later = Instant::now() + NDI_SEND_WEDGE;
     assert!(is_wedged(tx.busy_for(later)));
     drop(go_on);
