@@ -42,24 +42,7 @@ pub struct NdiSettings {
 }
 
 /// A library for NDI (vstack#154).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Library {
-    /// NDI's own.
-    #[default]
-    Sdk,
-    /// Ours. The box needs its file, `libnstack.so`.
-    Nstack,
-}
-
-impl Library {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Sdk => "the NDI SDK",
-            Self::Nstack => "nstack",
-        }
-    }
-}
+pub use av_ndi::library::NdiLibrary as Library;
 
 /// The JPEG XS link.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

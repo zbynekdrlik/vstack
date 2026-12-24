@@ -58,13 +58,13 @@ impl<T> Kept<T> {
         drop(gone);
     }
 
-    /// Use the kept one of `library`, made by `make` first when there is none (`use_` is told it is new);
-    /// while off, an error and nothing made. Uses run one at a time (a use that comes
+    /// Use the kept one of the library that `library` gives, made by `make` first when there is none
+    /// (`use_` is told it is new); while off, an error and nothing made or asked for. Uses run one at a time (a use that comes
     /// meanwhile waits for the one running); an off during a use lets the finder go when the
     /// use ends.
     pub fn with<R>(
         &self,
-        library: VideoLibrary,
+        library: impl FnOnce() -> VideoLibrary,
         make: impl FnOnce() -> Result<T, String>,
         use_: impl FnOnce(&mut T, bool) -> R,
     ) -> Result<R, String> {
@@ -76,6 +76,7 @@ impl<T> Kept<T> {
             }
             st.slot.take()
         };
+        let library = library();
         let kept = kept.filter(|(of, _)| *of == library);
         let new = kept.is_none();
         let mut f = match kept {
@@ -122,37 +123,45 @@ mod tests {
             made.set(made.get() + 1);
             Ok(Finder(dropped.clone()))
         };
-        assert_eq!(k.with(Sdk, make, |_, new| new), Ok(true));
-        assert_eq!(k.with(Sdk, make, |_, new| new), Ok(false), "kept");
+        assert_eq!(k.with(|| Sdk, make, |_, new| new), Ok(true));
+        assert_eq!(k.with(|| Sdk, make, |_, new| new), Ok(false), "kept");
         assert_eq!(made.get(), 1);
         k.set_power(PowerState::On);
         assert!(k.is_kept(), "on keeps it");
         k.set_power(PowerState::Off);
         assert!(!k.is_kept());
         assert_eq!(dropped.load(Ordering::SeqCst), 1, "let go");
-        let e = k.with(Sdk, make, |_, _| ()).unwrap_err();
+        let e = k.with(|| Sdk, make, |_, _| ()).unwrap_err();
         assert!(e.contains("off"), "{e}");
         assert_eq!(made.get(), 1, "none made while off");
         k.set_power(PowerState::On);
         assert_eq!(
-            k.with(Sdk, make, |_, new| new),
+            k.with(|| Sdk, make, |_, new| new),
             Ok(true),
             "made anew once on"
         );
         assert_eq!(made.get(), 2);
         // an off during a use never waits for it, and the use lets the finder go when it ends
-        k.with(Sdk, make, |_, _| {
-            k.set_power(PowerState::Off);
-        })
+        k.with(
+            || Sdk,
+            make,
+            |_, _| {
+                k.set_power(PowerState::Off);
+            },
+        )
         .unwrap();
         assert!(!k.is_kept(), "let go after the use");
         assert_eq!(dropped.load(Ordering::SeqCst), 2);
         k.set_power(PowerState::On);
         // off then on during a use: kept, the service is on when the use ends
-        k.with(Sdk, make, |_, _| {
-            k.set_power(PowerState::Off);
-            k.set_power(PowerState::On);
-        })
+        k.with(
+            || Sdk,
+            make,
+            |_, _| {
+                k.set_power(PowerState::Off);
+                k.set_power(PowerState::On);
+            },
+        )
         .unwrap();
         assert!(k.is_kept(), "kept while on");
         assert_eq!(dropped.load(Ordering::SeqCst), 2);
@@ -164,7 +173,7 @@ mod tests {
             let k = k.clone();
             std::thread::spawn(move || {
                 k.with(
-                    Sdk,
+                    || Sdk,
                     || Err("made anew: it was kept".to_string()),
                     |_, _| {
                         in_use.send(()).unwrap();
@@ -198,7 +207,7 @@ mod tests {
         // a failed make keeps none
         let k2: Kept<Finder> = Kept::default();
         assert_eq!(
-            k2.with(Sdk, || Err("ndi: no sdk".into()), |_, _| ()),
+            k2.with(|| Sdk, || Err("ndi: no sdk".into()), |_, _| ()),
             Err("ndi: no sdk".into())
         );
         assert!(!k2.is_kept());
@@ -215,10 +224,10 @@ mod tests {
                 Ok(Finder(dropped))
             }
         };
-        assert_eq!(k.with(Sdk, make(0), |_, new| new), Ok(true));
-        assert_eq!(k.with(Nstack, make(1), |_, new| new), Ok(true));
-        assert_eq!(k.with(Nstack, make(1), |_, new| new), Ok(false), "kept");
-        assert_eq!(k.with(Sdk, make(2), |_, new| new), Ok(true));
+        assert_eq!(k.with(|| Sdk, make(0), |_, new| new), Ok(true));
+        assert_eq!(k.with(|| Nstack, make(1), |_, new| new), Ok(true));
+        assert_eq!(k.with(|| Nstack, make(1), |_, new| new), Ok(false), "kept");
+        assert_eq!(k.with(|| Sdk, make(2), |_, new| new), Ok(true));
     }
 
     /// A use that panics drops the finder: none is kept and the next use makes one anew.
@@ -227,13 +236,13 @@ mod tests {
         let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let k: Kept<Finder> = Kept::new();
         let make = || Ok(Finder(dropped.clone()));
-        k.with(Sdk, make, |_, _| ()).unwrap();
+        k.with(|| Sdk, make, |_, _| ()).unwrap();
         let hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            k.with(Sdk, make, |_, _| panic!("listing failed"))
+            k.with(|| Sdk, make, |_, _| panic!("listing failed"))
         }));
         assert!(hit.is_err());
         assert!(!k.is_kept());
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
-        assert_eq!(k.with(Sdk, make, |_, new| new), Ok(true), "made anew");
+        assert_eq!(k.with(|| Sdk, make, |_, new| new), Ok(true), "made anew");
     }
 }

@@ -11,9 +11,12 @@ use crate::config::{
     VideoLibrary, VideoSettings,
 };
 use crate::counters::Counters;
+use crate::libraries::{chosen_anew, Libraries};
 use crate::pipeline::{Shared, Sink, Sinks};
 use crate::present::Mailbox;
 use crate::wall::{Seat, Wall};
+use av_ndi::library::NdiLibrary;
+use av_ndi::library_choice::NdiLibraryChoice;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -185,14 +188,17 @@ pub struct Feeder {
     pub running: Arc<AtomicBool>,
     /// The keys of the screens it feeds.
     pub screens: Mutex<Vec<String>>,
+    /// What it receives with, and why not with what its screens want.
+    pub library: Arc<NdiLibraryChoice>,
 }
 
 static FEEDER_IDS: AtomicU64 = AtomicU64::new(1);
 
 impl Feeder {
-    fn new(feed: Feed) -> Arc<Self> {
+    fn new(feed: Feed, libraries: &Libraries) -> Arc<Self> {
         Arc::new(Self {
             id: FEEDER_IDS.fetch_add(1, Ordering::Relaxed),
+            library: Arc::new(libraries.receiver(feed.library)),
             feed,
             sinks: Arc::default(),
             connected: Arc::default(),
@@ -235,13 +241,15 @@ pub fn effective(cfg: &Config, power: PowerState) -> Config {
 pub struct Screens {
     state: Arc<Mutex<State>>,
     launch: Arc<dyn Launch>,
+    libraries: Libraries,
 }
 
 impl Screens {
-    pub fn new(launch: Arc<dyn Launch>) -> Self {
+    pub fn new(launch: Arc<dyn Launch>, libraries: Libraries) -> Self {
         Self {
             state: Arc::default(),
             launch,
+            libraries,
         }
     }
 
@@ -261,6 +269,13 @@ impl Screens {
         let mut st = self.lock();
         let cfg = read();
         let run = effective(&cfg, st.power);
+        if st.last.as_ref().is_some_and(|old| chosen_anew(old, &cfg)) {
+            self.libraries.try_again();
+            let with = |f: &&Arc<Feeder>| f.feed.library == VideoLibrary::Nstack;
+            for f in st.feeders.values().filter(with) {
+                f.library.want(NdiLibrary::Nstack);
+            }
+        }
         st.last = Some(cfg);
         self.reconcile(&mut st, &run);
     }
@@ -270,6 +285,9 @@ impl Screens {
     pub fn set_power(&self, power: PowerState) {
         let mut st = self.lock();
         st.power = power;
+        if power == PowerState::Off {
+            self.libraries.stopped();
+        }
         if let Some(cfg) = st.last.clone() {
             let run = effective(&cfg, power);
             self.reconcile(&mut st, &run);
@@ -328,7 +346,7 @@ impl Screens {
             let fd = match st.feeders.get(&f) {
                 Some(fd) => fd.clone(),
                 None => {
-                    let fd = Feeder::new(f.clone());
+                    let fd = Feeder::new(f.clone(), &self.libraries);
                     st.feeders.insert(f.clone(), fd.clone());
                     self.launch.feed(&fd);
                     tracing::info!("screens: a receiver of {} started", name(&f));
@@ -376,6 +394,7 @@ impl Screens {
                 source: f.feed.source.clone(),
                 bandwidth: f.feed.bandwidth,
                 library: f.feed.library,
+                library_problem: f.library.problem(),
                 connected: f
                     .connected
                     .lock()
@@ -428,11 +447,14 @@ fn spawn(name: &str, span: tracing::Span, f: impl FnOnce() + Send + 'static) {
             let _entered = span.enter();
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
                 tracing::error!("vdisplay: the {label} thread panicked; exiting for a restart");
+                // not the fault of a library that starts elsewhere now; this thread's mark stays
+                av_ndi::start_mark::take_back();
                 std::process::exit(70);
             }
         });
     if let Err(e) = started {
         tracing::error!("vdisplay: starting the {name} thread: {e}; exiting for a restart");
+        av_ndi::start_mark::take_back();
         std::process::exit(71);
     }
 }
@@ -473,15 +495,16 @@ impl Launch for Threads {
 
     fn feed(&self, f: &Arc<Feeder>) {
         let span = tracing::info_span!("feed", source = %name(&f.feed));
-        let (id, video, sinks, connected, running) = (
+        let (id, video, library, sinks, connected, running) = (
             f.id,
             f.feed.video(),
+            f.library.clone(),
             f.sinks.clone(),
             f.connected.clone(),
             f.running.clone(),
         );
         spawn("vdisplay-input", span, move || {
-            crate::pipeline::run_feed(id, video, sinks, connected, running)
+            crate::pipeline::run_feed(id, video, &library, sinks, connected, running)
         });
     }
 }

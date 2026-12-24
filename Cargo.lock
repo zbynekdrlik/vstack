@@ -163,7 +163,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "av-capture"
-version = "1.9.45"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "rig-core",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "av-ndi"
-version = "1.9.45"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "av-capture",
@@ -181,6 +181,8 @@ dependencies = [
  "libloading",
  "rig-core",
  "rustix 1.1.6",
+ "serde",
+ "tempfile",
  "tracing",
  "v4l",
 ]
@@ -371,7 +373,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "burn-geom"
-version = "1.9.45"
+version = "2.0.0"
 dependencies = [
  "crc",
  "image",
@@ -415,7 +417,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "camera-box-jxs"
-version = "1.9.45"
+version = "2.0.0"
 dependencies = [
  "libc",
  "rig-core",
@@ -426,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "card-encode"
-version = "1.9.45"
+version = "2.0.0"
 dependencies = [
  "card-share",
  "pixelforge",
@@ -438,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "card-share"
-version = "1.9.45"
+version = "2.0.0"
 dependencies = [
  "ash",
  "libc",
@@ -875,8 +877,8 @@ dependencies = [
 
 [[package]]
 name = "dstack-resample"
-version = "0.6.316"
-source = "git+https://github.com/zbynekdrlik/dstack?tag=v0.6.316#379ac34d55f1c6d17a786c81f9d3fe6a77a54ecc"
+version = "1.0.0"
+source = "git+https://github.com/zbynekdrlik/dstack?tag=v1.0.0#23f32ba3b192b3e254177ec25391fffce40431a5"
 dependencies = [
  "rubato",
 ]
@@ -971,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "frame-tap"
-version = "1.9.45"
+version = "2.0.0"
 dependencies = [
  "rustix 1.1.6",
  "tempfile",
@@ -1368,7 +1370,7 @@ dependencies = [
 
 [[package]]
 name = "jxs-recv-ffi"
-version = "1.9.45"
+version = "2.0.0"
 dependencies = [
  "camera-box-jxs",
  "jxs-send-ffi",
@@ -1379,7 +1381,7 @@ dependencies = [
 
 [[package]]
 name = "jxs-send-ffi"
-version = "1.9.45"
+version = "2.0.0"
 dependencies = [
  "camera-box-jxs",
  "rig-core",
@@ -1893,7 +1895,7 @@ dependencies = [
 
 [[package]]
 name = "preview-layout"
-version = "1.9.45"
+version = "2.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1946,7 +1948,7 @@ checksum = "9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f"
 
 [[package]]
 name = "qpsk-marker"
-version = "1.9.45"
+version = "2.0.0"
 
 [[package]]
 name = "qrcode"
@@ -2095,7 +2097,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "rig-core"
-version = "1.9.45"
+version = "2.0.0"
 dependencies = [
  "libc",
  "tracing",
@@ -2103,7 +2105,7 @@ dependencies = [
 
 [[package]]
 name = "rig-service"
-version = "1.9.45"
+version = "2.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2430,7 +2432,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "svt-jpegxs-sys"
-version = "1.9.45"
+version = "2.0.0"
 dependencies = [
  "cmake",
  "libc",
@@ -2822,7 +2824,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vcapture"
-version = "1.9.45"
+version = "2.0.0"
 dependencies = [
  "alsa",
  "anyhow",
@@ -2860,7 +2862,7 @@ dependencies = [
 
 [[package]]
 name = "vdisplay"
-version = "1.9.45"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "av-ndi",
@@ -2888,7 +2890,7 @@ dependencies = [
 
 [[package]]
 name = "vdisplay-config"
-version = "1.9.45"
+version = "2.0.0"
 dependencies = [
  "rig-service",
  "serde",

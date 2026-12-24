@@ -814,7 +814,7 @@ fn run_capture_loop(
     let mut sender = side
         .config_api
         .ndi_library()
-        .open(|library| NdiSender::with_library(library.into(), ndi_name, send_rate))?;
+        .open(|library| NdiSender::with_library(library, ndi_name, send_rate))?;
     if let (_, Some(why)) = side.config_api.ndi_library().now() {
         tracing::warn!("NDI sender: {why} (vstack#154)");
     }
@@ -1294,7 +1294,7 @@ fn run_capture_loop(
                         // receivers are without a picture for about a second, the capture and
                         // JPEG XS go on.
                         let change = |to: camera_box::camera_config::Library| {
-                            let change = || sender.change_library(to.into());
+                            let change = || sender.change_library(to);
                             at_the_start.run(change)
                         };
                         match config_api.ndi_library().follow(change) {

@@ -1,28 +1,30 @@
 //! vstack#154 -- a start that may hang or crash, under a mark on the disk: the file is there while the
 //! start runs, so the next process knows about a start that ended this one.
 //!
-//! The limit is an alarm of the system and its handler. A thread would wait for the loader's lock
+//! The limit is a timer of the system and a signal handler. A thread would wait for the loader's lock
 //! before it counts, and a library that hangs while it is loaded holds that; so does `exit`.
 
 use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_int};
+use std::os::raw::{c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Mutex, MutexGuard, Once};
 
 /// How long a start may take. An NDI library takes about a second, with the end of the one before it.
 pub const START_LIMIT_S: u32 = 10;
-/// The process ends with it at the limit, as at a wedged NDI send: systemd starts it again.
-pub const EXIT_CODE: c_int = crate::ndi_send_thread::NDI_SEND_WEDGE_EXIT_CODE;
+/// The process ends with it at the limit: systemd starts it again.
+pub const EXIT_CODE: c_int = 82;
 
-/// The end of the camera's NDI that starts a library. Each has a mark of its own.
+/// The end of a program's NDI that starts a library. Each has a mark of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
     Sender,
     /// The receivers of the picture on the operator's monitor.
     Monitor,
+    /// The receivers of vdisplay's screens.
+    Screens,
 }
 
 impl End {
@@ -31,20 +33,28 @@ impl End {
         match self {
             Self::Sender => "NDI sender",
             Self::Monitor => "NDI display",
+            Self::Screens => "input",
         }
+    }
+
+    /// Whether the program is nothing without it, so that a hang or a panic there ends the program too:
+    /// vdisplay has nothing to show, a camera goes on without its monitor.
+    pub(crate) fn is_all_there_is(self) -> bool {
+        self == Self::Screens
     }
 }
 
+const ENDS: usize = 3;
+
 /// The marks that stand now, by [`End`], for [`take_back`], which may not allocate.
-static STANDING: [AtomicPtr<c_char>; 2] = [const { AtomicPtr::new(null_mut()) }; 2];
+static STANDING: [AtomicPtr<c_char>; ENDS] = [const { AtomicPtr::new(null_mut()) }; ENDS];
 
 /// The marks that were taken back, by [`End`]: none goes up any more.
-static TAKEN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+static TAKEN: [AtomicBool; ENDS] = [const { AtomicBool::new(false) }; ENDS];
 
-/// The limit is the process's: one start waits for the other.
+/// One start waits for the other: they would share the loader and av-ndi's own lock, and the one that
+/// waits there gets the blame for the other's time.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-/// The [`End`] that the limit is for.
-static LIMITED: AtomicUsize = AtomicUsize::new(0);
 
 /// Removes the marks that stand: the process ends for a reason that has nothing to do with
 /// the library that starts there. Safe in a signal handler.
@@ -59,23 +69,78 @@ fn take_back_at(end: usize) {
     unsafe { libc::unlink(STANDING[end].load(Ordering::SeqCst)) };
 }
 
-/// The limit (SIGALRM) ends the process and leaves the mark of what took too long. A stop from outside
-/// (SIGTERM) says nothing about what starts: it takes the marks along, then ends the process as it
-/// would anyway.
-extern "C" fn ended(signal: c_int) {
-    let to_blame = (signal == libc::SIGALRM).then(|| LIMITED.load(Ordering::Acquire));
-    for end in 0..STANDING.len() {
-        if to_blame != Some(end) {
-            take_back_at(end);
+/// The limit (SIGALRM) ends the process and leaves the mark of what took too long.
+extern "C" fn too_long(_: c_int, info: *mut libc::siginfo_t, _: *mut c_void) {
+    // SAFETY: the system gives the signal's info, with the value that [`Limit::new`] put in
+    let to_blame = unsafe { (*info).si_value() }.sival_ptr as usize;
+    (0..STANDING.len())
+        .filter(|end| *end != to_blame)
+        .for_each(take_back_at);
+    const WHY: &[u8] =
+        b"a library did not come back in time: the program ends and leaves it alone (vstack#154)\n";
+    let mut there = libc::pollfd {
+        fd: libc::STDERR_FILENO,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: a signal handler may call all three
+    unsafe {
+        // only with room for it: nothing may hold the end up
+        if libc::poll(&mut there, 1, 0) == 1 {
+            libc::write(libc::STDERR_FILENO, WHY.as_ptr().cast(), WHY.len());
         }
-    }
+        libc::_exit(EXIT_CODE)
+    };
+}
+
+/// A stop from outside (SIGTERM) says nothing about what starts: it takes the marks along, then ends the
+/// process as it would anyway.
+extern "C" fn stopped(signal: c_int) {
+    take_back();
     // SAFETY: only calls that a signal handler may make
     unsafe {
-        if signal == libc::SIGALRM {
-            libc::_exit(EXIT_CODE);
-        }
         libc::signal(signal, libc::SIG_DFL);
         libc::raise(signal);
+    }
+}
+
+/// Ends the process after [`START_LIMIT_S`], unless it is dropped before. Each has a timer of its own:
+/// several receivers may be on trial at once.
+#[derive(Debug)]
+struct Limit(libc::timer_t);
+
+// SAFETY: the timer is the process's, any thread may delete it
+unsafe impl Send for Limit {}
+// SAFETY: a shared one has nothing to call
+unsafe impl Sync for Limit {}
+
+impl Limit {
+    fn new(end: End) -> std::io::Result<Self> {
+        // SAFETY: plain structs of the system, filled in as it asks
+        unsafe {
+            let mut what: libc::sigevent = std::mem::zeroed();
+            what.sigev_notify = libc::SIGEV_SIGNAL;
+            what.sigev_signo = libc::SIGALRM;
+            what.sigev_value.sival_ptr = end as usize as *mut c_void;
+            let mut timer: libc::timer_t = std::mem::zeroed();
+            if libc::timer_create(libc::CLOCK_MONOTONIC, &mut what, &mut timer) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let limit = Self(timer);
+            let mut when: libc::itimerspec = std::mem::zeroed();
+            when.it_value.tv_sec = START_LIMIT_S.into();
+            if libc::timer_settime(timer, 0, &when, null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(limit)
+        }
+    }
+}
+
+impl Drop for Limit {
+    fn drop(&mut self) {
+        // SAFETY: made by `new`, deleted once
+        unsafe { libc::timer_delete(self.0) };
     }
 }
 
@@ -89,17 +154,27 @@ pub struct StartMark {
     starts: Mutex<u32>,
 }
 
-/// The mark is up until this is dropped, or until the last of them is.
+/// The mark is up until this is dropped, or until the last of them is. It stays for good when this
+/// thread panics and the program ends with it: what the library gave may have caused it.
 #[derive(Debug)]
-pub struct Standing<'a>(&'a StartMark);
+pub struct Standing<'a> {
+    mark: &'a StartMark,
+    limit: Option<Limit>,
+}
 
 impl Drop for Standing<'_> {
     fn drop(&mut self) {
-        let mut starts = self.0.starts();
+        // first: a mark that is down says nothing about a limit that ends the process
+        self.limit = None;
+        let mut starts = self.mark.starts();
         *starts -= 1;
-        if *starts == 0 {
-            STANDING[self.0.end as usize].store(null_mut(), Ordering::Release);
-            self.0.remove();
+        let standing = &STANDING[self.mark.end as usize];
+        if std::thread::panicking() && self.mark.end.is_all_there_is() {
+            standing.store(null_mut(), Ordering::SeqCst);
+        } else if *starts == 0 {
+            // the file first: a stop in between finds nothing to take back, not a mark that stays
+            self.mark.remove();
+            standing.store(null_mut(), Ordering::SeqCst);
         }
     }
 }
@@ -147,17 +222,26 @@ impl StartMark {
         }
     }
 
-    /// Puts the mark up for a start of `name`. Without a mark there is no start: nothing would end the
-    /// restarts.
-    pub fn put(&self, name: &str) -> Result<Standing<'_>, String> {
+    /// Puts the mark up for a start of `name`, with the limit when it is `limited`. Without a mark there
+    /// is no start: nothing would end the restarts.
+    pub fn put(&self, name: &str, limited: bool) -> Result<Standing<'_>, String> {
         static CATCH: Once = Once::new();
         CATCH.call_once(|| {
-            let handler = ended as extern "C" fn(c_int) as libc::sighandler_t;
-            // SAFETY: a handler that keeps to what a handler may do. With no mark it ends the process
-            // as without it.
+            let handler = stopped as extern "C" fn(c_int) as libc::sighandler_t;
+            // SAFETY: handlers that keep to what a handler may do. With no mark `stopped` ends the
+            // process as without it.
             unsafe {
-                libc::signal(libc::SIGTERM, handler);
-                libc::signal(libc::SIGALRM, handler);
+                // a program with an end of its own calls `take_back` there
+                let mut own: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(libc::SIGTERM, null(), &mut own);
+                if own.sa_sigaction == libc::SIG_DFL {
+                    libc::signal(libc::SIGTERM, handler);
+                }
+                let mut limit: libc::sigaction = std::mem::zeroed();
+                let too_long: extern "C" fn(c_int, *mut libc::siginfo_t, *mut c_void) = too_long;
+                limit.sa_sigaction = too_long as libc::sighandler_t;
+                limit.sa_flags = libc::SA_SIGINFO;
+                libc::sigaction(libc::SIGALRM, &limit, null_mut());
             }
         });
         let end = self.end as usize;
@@ -181,9 +265,16 @@ impl StartMark {
             *starts += 1;
         }
         // its drop needs the count
-        let standing = Standing(self);
+        let mut standing = Standing {
+            mark: self,
+            limit: None,
+        };
         if ends() {
-            return Err("vcapture ends".into());
+            return Err("the program ends".into());
+        }
+        if limited {
+            let limit = Limit::new(self.end).map_err(|e| format!("no limit for the start: {e}"))?;
+            standing.limit = Some(limit);
         }
         Ok(standing)
     }
@@ -191,14 +282,8 @@ impl StartMark {
     /// Runs `start` of `name` under the mark and the limit, one at a time in the process.
     pub fn run<T>(&self, name: &str, start: impl FnOnce() -> T) -> Result<T, String> {
         let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let _mark = self.put(name)?;
-        LIMITED.store(self.end as usize, Ordering::Release);
-        // SAFETY: the alarm is only this start's
-        unsafe { libc::alarm(START_LIMIT_S) };
-        let started = start();
-        // SAFETY: takes the alarm back
-        unsafe { libc::alarm(0) };
-        Ok(started)
+        let _mark = self.put(name, true)?;
+        Ok(start())
     }
 }
 
@@ -207,8 +292,6 @@ impl StartMark {
 mod tests {
     use super::*;
 
-    /// The limit is the process's: a second start under it would take the first one's away when it
-    /// ends.
     #[test]
     fn starts_wait_for_each_other() {
         let dir = tempfile::tempdir().unwrap();
@@ -233,8 +316,48 @@ mod tests {
 
     #[test]
     fn the_log_says_which_end_it_is() {
-        let names = [End::Sender, End::Monitor].map(End::name);
-        assert_eq!(names, ["NDI sender", "NDI display"]);
+        let names = [End::Sender, End::Monitor, End::Screens].map(End::name);
+        assert_eq!(names, ["NDI sender", "NDI display", "input"]);
+    }
+
+    /// Review of PR #165: the end of the thread took the mark down, so the next process began the same
+    /// again. And what it leaves is no other thread's to take back.
+    #[test]
+    fn a_panic_under_a_mark_leaves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = StartMark::new(End::Screens, dir.path().join("mark"));
+        let start = || mark.run("ours", || panic!("the library gave something odd"));
+        let panicked = std::thread::scope(|s| s.spawn(start).join());
+        assert!(panicked.is_err());
+        take_back();
+        assert!(mark.names("ours"));
+    }
+
+    /// Second review of PR #165: a camera goes on without the thread of its monitor.
+    #[test]
+    fn a_panic_that_ends_no_program_takes_the_mark_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = StartMark::new(End::Monitor, dir.path().join("mark"));
+        let start = || mark.run("ours", || panic!("the picture could not be drawn"));
+        assert!(std::thread::scope(|s| s.spawn(start).join()).is_err());
+        assert!(!mark.file.exists());
+    }
+
+    /// A program that ends in its own way at a SIGTERM goes on to do so.
+    #[test]
+    fn a_program_s_own_end_stays() {
+        extern "C" fn own(_: c_int) {}
+        let handler = || {
+            let mut now: libc::sigaction = unsafe { std::mem::zeroed() };
+            unsafe { libc::sigaction(libc::SIGTERM, null(), &mut now) };
+            now.sa_sigaction
+        };
+        let own = own as extern "C" fn(c_int) as libc::sighandler_t;
+        unsafe { libc::signal(libc::SIGTERM, own) };
+        let dir = tempfile::tempdir().unwrap();
+        let mark = StartMark::new(End::Screens, dir.path().join("mark"));
+        mark.run("ours", || ()).unwrap();
+        assert_eq!(handler(), own);
     }
 
     fn dir_has(mark: &StartMark, name: &str) -> bool {
@@ -245,8 +368,8 @@ mod tests {
     fn a_mark_stands_until_the_last_start_ends() {
         let dir = tempfile::tempdir().unwrap();
         let mark = StartMark::new(End::Monitor, dir.path().join("mark"));
-        let first = mark.put("ours").unwrap();
-        let second = mark.put("ours").unwrap();
+        let first = mark.put("ours", false).unwrap();
+        let second = mark.put("ours", false).unwrap();
         drop(first);
         mark.clear();
         assert!(dir_has(&mark, "ours"), "the other start still runs");
@@ -267,7 +390,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sender = StartMark::new(End::Sender, dir.path().join("sender"));
         let monitor = StartMark::new(End::Monitor, dir.path().join("monitor"));
-        let _both = (sender.put("ours").unwrap(), monitor.put("ours").unwrap());
+        let _both = (
+            sender.put("ours", false).unwrap(),
+            monitor.put("ours", false).unwrap(),
+        );
         take_back();
         assert!(!sender.file.exists() && !monitor.file.exists());
         // nor by a start that begins while the process is on its way out
@@ -290,7 +416,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mark = StartMark::new(End::Monitor, dir.path().join("mark"));
         let refused = std::thread::scope(|s| {
-            let up_and_down = s.spawn(|| (0..20_000).any(|_| mark.put("ours").is_err()));
+            let up_and_down = s.spawn(|| (0..20_000).any(|_| mark.put("ours", false).is_err()));
             std::thread::sleep(std::time::Duration::from_millis(20));
             take_back();
             up_and_down.join().unwrap()
@@ -306,14 +432,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mark = StartMark::new(End::Monitor, dir.path().join("missing/mark"));
         take_back();
-        assert_eq!(mark.put("ours").unwrap_err(), "vcapture ends");
+        assert_eq!(mark.put("ours", false).unwrap_err(), "the program ends");
     }
 
     #[test]
     fn two_starts_at_once_have_no_mark_that_cannot_be_written() {
         let dir = tempfile::tempdir().unwrap();
         let mark = StartMark::new(End::Monitor, dir.path().join("missing/mark"));
-        let started = || (0..20_000).filter(|_| mark.put("ours").is_ok()).count();
+        let started = || {
+            (0..20_000)
+                .filter(|_| mark.put("ours", false).is_ok())
+                .count()
+        };
         std::thread::scope(|s| {
             let both = [s.spawn(started), s.spawn(started)];
             assert_eq!(both.map(|t| t.join().unwrap()), [0, 0]);

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use vdisplay::config::{ScreenConfig, VideoLibrary, VideoSettings};
 use vdisplay::counters::Counters;
+use vdisplay::libraries::Libraries;
 use vdisplay::pipeline::{run_feed, Owner, Shared, Sink, Sinks, OUTPUT_WAIT};
 
 const LIBRARY: &str = r#"
@@ -54,7 +55,7 @@ fn build(folder: &Path) {
 }
 
 /// Stops a receiver so long after its start: how long it still runs then.
-fn stopped_after(time: Duration) -> Duration {
+fn stopped_after(time: Duration, folder: &Path) -> Duration {
     let (_config, config) = tokio::sync::watch::channel(ScreenConfig::default());
     let sinks = Arc::new(Sinks::default());
     sinks.set(vec![Arc::new(Sink {
@@ -73,8 +74,10 @@ fn stopped_after(time: Duration) -> Duration {
     };
     let running = Arc::new(AtomicBool::new(true));
     let runs = Arc::clone(&running);
+    let libraries = Libraries::new(folder.join("mark"));
     let feed = std::thread::spawn(move || {
-        run_feed(1, video, sinks, Arc::new(Mutex::new(None)), runs);
+        let library = &libraries.receiver(video.library);
+        run_feed(1, video, library, sinks, Arc::new(Mutex::new(None)), runs);
     });
     std::thread::sleep(time);
     assert!(!feed.is_finished());
@@ -93,10 +96,10 @@ fn a_receiver_that_is_stopped_does_not_look_for_its_source() {
     let has_looked = || folder.path().join("made").exists();
 
     // it waits for the screen's format first, which here nobody tells
-    stopped_after(OUTPUT_WAIT / 4);
+    stopped_after(OUTPUT_WAIT / 4, folder.path());
     assert!(!has_looked());
 
-    let took = stopped_after(OUTPUT_WAIT + Duration::from_millis(1500));
+    let took = stopped_after(OUTPUT_WAIT + Duration::from_millis(1500), folder.path());
     assert!(has_looked());
     // one look at the sources, a second, and the pause after it; the whole search is ten
     assert!(took < Duration::from_secs(5), "{took:?}");

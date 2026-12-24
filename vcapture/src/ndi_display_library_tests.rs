@@ -2,6 +2,8 @@
 //! tiles, which needs no screen.
 
 use super::*;
+use crate::camera_config::Library;
+use crate::ndi_library_choice::CRASHES_WITHIN;
 use crate::start_mark::End;
 use std::path::Path;
 
@@ -232,17 +234,19 @@ fn a_search_ends_when_another_library_is_set() {
 }
 
 /// Review of v1.9.45: a library that crashes when it begins to receive did so at every start of the
-/// camera, because only its loading was marked.
+/// camera, because only its loading was marked. Review of PR #165: or just after its first picture.
 #[test]
-fn the_mark_stands_until_a_library_gave_its_first_picture() {
+fn the_mark_stands_until_a_library_gave_pictures_for_a_while() {
     let b = Bench::new(Library::Nstack);
+    let mark = b.dir.path().join("mark");
     let connects = |n: usize| {
         until(|| b.log("libnstack.so").matches("second").count() >= n);
     };
     b.run(|| {
         connects(1);
-        let marked = "start marked\nfirst marked\nsecond\n";
+        let marked = "start marked\nfirst marked\nsecond marked\n";
         assert_eq!(b.log("libnstack.so"), marked);
+        until(|| !mark.exists());
         // it can receive: no mark for the next one
         b.reconnect(|| {});
         connects(2);
@@ -255,12 +259,12 @@ fn the_mark_stands_until_a_library_gave_its_first_picture() {
         connects(3);
         assert_eq!(b.log("libnstack.so"), format!("{again}{marked}"));
     });
-    assert!(!b.dir.path().join("mark").exists());
+    assert!(!mark.exists());
 }
 
 /// The strih's picture on the whole monitor comes another way than the tiles.
 #[test]
-fn a_whole_picture_ends_the_mark_too() {
+fn whole_pictures_end_the_mark_too() {
     let b = Bench::new(Library::Nstack);
     let mark = b.dir.path().join("mark");
     let (mut resolution, mut strih) = (None, None);
@@ -268,10 +272,16 @@ fn a_whole_picture_ends_the_mark_too() {
         connect_preview_receiver(&b.feed, &b.running, None, &mut resolution, &mut strih);
     let mut receiver = connected.unwrap();
     assert!(mark.exists());
+    assert_eq!(receiver.source_name(), "TEST (monitor)");
     let picture = receiver.frame(100).unwrap().unwrap();
     assert_eq!((picture.width, picture.height), (64, 36));
     assert!(picture.data.contains(&OURS));
-    assert!(!mark.exists());
+    let begun = Instant::now();
+    while mark.exists() {
+        assert!(begun.elapsed() < Duration::from_secs(20));
+        receiver.frame(100).unwrap();
+    }
+    assert!(begun.elapsed() > CRASHES_WITHIN / 2);
     assert!(!receiver.moves_on());
     b.feed.library.want(Library::Sdk);
     assert!(receiver.moves_on());

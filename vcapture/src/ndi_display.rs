@@ -5,16 +5,14 @@
 //! camera capture/send pipeline.
 
 use anyhow::Result;
-use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::camera_config::Library;
 use crate::capture_power::sleep_while;
 use crate::display::{connected_connectors, FramebufferDisplay};
 use crate::display_status::{DisplayPhase, DisplayStatus};
-use crate::ndi::{HeldVideo, NdiFinder, NdiReceiver, ReceivedFrame, RecvOptions};
-use crate::ndi_library_choice::NdiLibraryChoice;
+use crate::ndi::{HeldVideo, NdiFinder, ReceivedFrame, RecvOptions};
+use crate::ndi_library_choice::{NdiLibraryChoice, Receiver};
 use crate::preview_layout::{
     draw_faces, draw_panels, draw_scaled, draw_tiles, faces_log_line, feed_change, fetch_faces,
     fetch_panels, fresh_faces, panels_log_line, tile_due, tile_row_stride, write_error_due, Faces,
@@ -26,7 +24,6 @@ use crate::preview_source::{
     strih_lan_log_line, PreviewLogLevel, PreviewResolution, DEFAULT_PREVIEW_SOURCE, STRIH_DNS_NAME,
 };
 use crate::preview_tap::{PreviewSource, PreviewTap, TapFrame};
-use crate::start_mark::Standing;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -325,7 +322,7 @@ fn run_tile_feed(
         };
         tracing::info!(
             "preview: layout 3 tiles from '{}' (vstack#119)",
-            receiver.receiver.source_name()
+            receiver.source_name()
         );
         let (mut last_frame, mut last_cut) = (Instant::now(), None);
         while wanted() && !receiver.moves_on() {
@@ -622,7 +619,7 @@ fn connect_preview_receiver<'a>(
         config,
         library: choice,
     } = feed;
-    let library = choice.for_search(|l| NdiFinder::with_library(l.into()).map(drop));
+    let library = choice.for_search(|l| NdiFinder::with_library(l).map(drop));
     let preferred = config.source_name.as_str();
     // issue 1431: re-resolve strih.lan on EVERY connect, so a changed router record moves the
     // preview with the intercom, the shading and the clock at the next reconnect.
@@ -645,22 +642,15 @@ fn connect_preview_receiver<'a>(
         "the strih interkom output behind {STRIH_DNS_NAME}, {preferred} or the one \
          STRIH-<box> (interkom) output"
     );
-    let stopped = Cell::new(false);
-    let (mut searched, mut found, mut mark) = (false, false, None);
-    let connected = NdiReceiver::connect_while(
+    let receiver = choice.connect(
         config.find_timeout_secs,
         &search_label,
         RecvOptions {
-            library: library.into(),
+            library,
             ..RecvOptions::default()
         },
-        || {
-            let goes_on = running.load(Ordering::Relaxed) && !choice.moves_on(library);
-            stopped.set(!goes_on);
-            goes_on
-        },
+        || running.load(Ordering::Relaxed),
         |sources, window_elapsed| {
-            searched = true;
             // vstack#106: video.json's connectors stay current through the find window (one
             // finder pass a second); the render gate is checked again once connected.
             if let Some(status) = status {
@@ -683,69 +673,35 @@ fn connect_preview_receiver<'a>(
                 }
                 *last_resolution = Some(resolution);
             }
-            if pick.is_some() {
-                found = true;
-                mark = choice.first_receiver(library).map(|m| (m, Instant::now()));
-            }
             pick
         },
-    );
-    match connected {
-        Ok(receiver) => Ok(PreviewReceiver {
-            receiver,
-            mark,
-            library,
-            choice,
-        }),
-        Err(e) => {
-            // not for want of a source: the library gave no finder, or no receiver
-            if !stopped.get() && (found || !searched) {
-                choice.failed(library, &e);
-            }
-            Err(e)
-        }
-    }
+    )?;
+    Ok(PreviewReceiver(receiver))
 }
-
-/// A library that crashes when it begins to receive does so by then.
-const CRASHES_WITHIN: Duration = Duration::from_secs(3);
 
 /// A receiver of the preview, with the library it uses.
-struct PreviewReceiver<'a> {
-    // dropped before the mark: its end is a part of what may crash
-    receiver: NdiReceiver,
-    /// Since when it stands.
-    mark: Option<(Standing<'a>, Instant)>,
-    library: Library,
-    choice: &'a NdiLibraryChoice,
-}
+struct PreviewReceiver<'a>(Receiver<'a>);
 
 impl PreviewReceiver<'_> {
     /// Whether another library has to take its place.
     fn moves_on(&self) -> bool {
-        self.choice.moves_on(self.library)
+        self.0.moves_on()
+    }
+
+    fn source_name(&self) -> &str {
+        self.0.ndi.source_name()
     }
 
     fn frame(&mut self, timeout_ms: u32) -> Result<Option<ReceivedFrame>> {
-        let got = self.receiver.capture_frame(timeout_ms)?;
-        self.goes_on(got.is_some());
+        let got = self.0.ndi.capture_frame(timeout_ms)?;
+        self.0.goes_on(got.is_some());
         Ok(got)
     }
 
     fn held(&mut self, timeout_ms: u32) -> Result<Option<HeldVideo>> {
-        let got = self.receiver.capture_held_video(timeout_ms)?;
-        self.goes_on(got.is_some());
+        let got = self.0.ndi.capture_held_video(timeout_ms)?;
+        self.0.goes_on(got.is_some());
         Ok(got)
-    }
-
-    /// The first picture takes the mark down, or a while without a crash: a source that sends nothing is
-    /// no fault, and what ends vcapture later is not the library's. A first picture that crashes after
-    /// that costs a start more: the next one meets it with the mark up, unless it is late again.
-    fn goes_on(&mut self, picture: bool) {
-        let done = |(_, since): &mut (_, Instant)| picture || since.elapsed() >= CRASHES_WITHIN;
-        if self.mark.take_if(done).is_some() {
-            self.choice.works(self.library);
-        }
     }
 }
 
@@ -879,10 +835,10 @@ pub fn run_display_loop(
             &mut last_strih_lan,
         ) {
             Ok(r) => {
-                status.note_receiving(r.receiver.source_name());
+                status.note_receiving(r.source_name());
                 tracing::info!(
                     "NDI display: connected to '{}' -> framebuffer {}x{}",
-                    r.receiver.source_name(),
+                    r.source_name(),
                     fb_width,
                     fb_height
                 );

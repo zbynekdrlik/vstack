@@ -875,8 +875,12 @@ pub struct ReceiverStatus {
     /// The configured source (`None` = the fleet default).
     pub source: Option<String>,
     pub bandwidth: VideoBandwidth,
+    /// The one its screens want.
     #[serde(default)]
     pub library: VideoLibrary,
+    /// Why `library` does not receive, and what does in its place; `None` = nothing wrong with it.
+    #[serde(default)]
+    pub library_problem: Option<String>,
     /// The source connected now; `None` while not connected.
     pub connected: Option<String>,
     /// The screens it feeds, by key.
