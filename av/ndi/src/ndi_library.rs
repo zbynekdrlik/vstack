@@ -218,8 +218,9 @@ mod tests {
     /// a journal without a line each second.
     #[test]
     fn what_ours_tells_has_a_target_of_its_own_and_its_version_comes_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         stand_in(&dir.path().join("libnstack.so"));
+        stand_in(&other.path().join("libnstack.so"));
         let out = tempfile::NamedTempFile::new().unwrap();
         let to = out.reopen().unwrap();
         let journal = tracing_subscriber::fmt()
@@ -229,15 +230,16 @@ mod tests {
             .without_time()
             .finish();
         tracing::subscriber::with_default(journal, || {
-            let folder = dir.path().to_str().map(String::from);
-            let open = || NdiLib::open_from(NdiLibrary::Nstack, |_| folder.clone());
-            let _both = (open().unwrap(), open().unwrap());
+            let open = |dir: &tempfile::TempDir| {
+                let folder = dir.path().to_str().map(String::from);
+                NdiLib::open_from(NdiLibrary::Nstack, |_| folder.clone()).unwrap()
+            };
+            // another file is another library, which is asked too
+            let _all = (open(&dir), open(&dir), open(&other));
         });
         let said = std::fs::read_to_string(out.path()).unwrap();
-        assert_eq!(
-            said,
-            " INFO nstack: all is well\n WARN nstack: all is not\n"
-        );
+        let once = " INFO nstack: all is well\n WARN nstack: all is not\n";
+        assert_eq!(said, once.repeat(2));
     }
 
     /// Review of 1.9.41: a file for another system, or one that needs something this box lacks, was
