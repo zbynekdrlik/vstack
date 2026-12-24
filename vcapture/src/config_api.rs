@@ -125,6 +125,8 @@ pub struct ConfigApi {
     switch: Mutex<Option<JxsSwitch>>,
     counters: Arc<CamboxVideoCounters>,
     ndi_library: NdiLibraryChoice,
+    /// Its own, so that a receiver that fails says nothing about the sender.
+    monitor_library: Arc<NdiLibraryChoice>,
 }
 
 impl ConfigApi {
@@ -136,9 +138,15 @@ impl ConfigApi {
     ) -> Self {
         Self {
             ndi_library: NdiLibraryChoice::new(
+                "NDI sender",
                 running.config.ndi.library,
                 file.with_file_name("ndi-library-starts"),
             ),
+            monitor_library: Arc::new(NdiLibraryChoice::new(
+                "NDI display",
+                running.config.ndi.monitor_library,
+                file.with_file_name("ndi-monitor-library-starts"),
+            )),
             running: Mutex::new(running),
             file,
             switch: Mutex::new(switch),
@@ -157,6 +165,11 @@ impl ConfigApi {
     /// The config's library for the camera's NDI, followed by the thread that sends it.
     pub fn ndi_library(&self) -> &NdiLibraryChoice {
         &self.ndi_library
+    }
+
+    /// The config's library for the operator's monitor, followed by the threads that receive.
+    pub fn monitor_library(&self) -> &Arc<NdiLibraryChoice> {
+        &self.monitor_library
     }
 
     fn switch(&self) -> MutexGuard<'_, Option<JxsSwitch>> {
@@ -185,6 +198,7 @@ impl ConfigApi {
     /// [`Self::attach`]. The thread that ends once the link is all gone.
     pub fn detach(&self) -> Option<std::thread::JoinHandle<()>> {
         self.ndi_library.stopped();
+        self.monitor_library.stopped();
         let switch = self.switch().take();
         switch.map(JxsSwitch::close)
     }
@@ -246,8 +260,12 @@ impl ConfigApi {
             new.ndi
         );
         // a change of the link alone leaves NDI as it is, also one that was refused
-        if new.ndi != running.config.ndi {
+        let old = &running.config.ndi;
+        if new.ndi.library != old.library {
             self.ndi_library.want(new.ndi.library);
+        }
+        if new.ndi.monitor_library != old.monitor_library {
+            self.monitor_library.want(new.ndi.monitor_library);
         }
         if let Some(switch) = switch.as_ref().filter(|_| relink) {
             switch.change(&new.jxs, || self.counters.note_jxs_link_changed());

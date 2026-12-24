@@ -580,13 +580,16 @@ fn run_capture_loop(
         let running_clone = Arc::clone(running);
         let tap = Arc::clone(&preview_tap);
         let status = Arc::clone(display_status);
+        let library = Arc::clone(side.config_api.monitor_library());
         tracing::info!("Starting NDI display for source: {}", config.source_name);
 
         let display = std::thread::spawn(move || {
             // Apply low priority settings BEFORE doing anything
             ndi_display::apply_low_priority();
 
-            if let Err(e) = ndi_display::run_display_loop(config, running_clone, tap, status) {
+            if let Err(e) =
+                ndi_display::run_display_loop(config, library, running_clone, tap, status)
+            {
                 tracing::error!("NDI display error: {}", e);
             }
         });

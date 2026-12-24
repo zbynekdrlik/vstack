@@ -725,6 +725,7 @@ impl CamboxVideoCounters {
         CounterSnapshot {
             // not a counter: the reader of the status adds it
             ndi_library: Default::default(),
+            monitor_library: Default::default(),
             display: self.display.snapshot(std::time::Instant::now()),
             frame_tap,
             capture_frames: get(&self.capture_frames),
@@ -787,6 +788,8 @@ pub struct CounterSnapshot {
     /// vstack#154: which library sends the camera's NDI, and why it is not the one of the config
     /// ([`crate::ndi_library_choice`]).
     pub ndi_library: (Option<Library>, Option<String>),
+    /// The same for the picture that the operator's monitor receives.
+    pub monitor_library: (Option<Library>, Option<String>),
     /// vstack#106: the cameraman HDMI preview at this read.
     pub display: crate::display_status::DisplaySnapshot,
     /// vstack#114: the frame tap: its run totals, and the state and copy time of the newest window.

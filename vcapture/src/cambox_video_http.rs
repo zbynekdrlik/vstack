@@ -375,6 +375,7 @@ pub fn start_from_env(
         let (state, state_error) = power.now();
         let counted = stats::CounterSnapshot {
             ndi_library: config.ndi_library().now(),
+            monitor_library: config.monitor_library().now(),
             ..counters.snapshot()
         };
         crate::cambox_status::render_route(

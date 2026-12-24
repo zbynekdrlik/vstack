@@ -10,11 +10,15 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::Mutex;
 
 /// How long a start may take. An NDI library takes about a second, with the end of the one before it.
 pub const START_LIMIT_S: u32 = 10;
 /// The process ends with it at the limit, as at a wedged NDI send: systemd starts it again.
 pub const EXIT_CODE: c_int = crate::ndi_send_thread::NDI_SEND_WEDGE_EXIT_CODE;
+
+/// The limit and the signals are the process's, so one start waits for the other.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// The mark's path for [`ended`], which may not allocate.
 static MARK: AtomicPtr<c_char> = AtomicPtr::new(null_mut());
@@ -60,6 +64,7 @@ impl StartMark {
     /// Runs `start` of `name` under the mark, one at a time in the process. Without a mark there is no
     /// start: nothing would end the restarts.
     pub fn run<T>(&self, name: &str, start: impl FnOnce() -> T) -> Result<T, String> {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let handler = ended as extern "C" fn(c_int) as libc::sighandler_t;
         MARK.store(c_path(&self.0), Ordering::Release);
         // SAFETY: a handler that keeps to what a handler may do
@@ -87,4 +92,32 @@ impl StartMark {
 /// `path` for the handler. It stays: the handler may read it at any time, and starts are few.
 fn c_path(path: &Path) -> *mut c_char {
     CString::new(path.as_os_str().as_bytes()).map_or(null_mut(), CString::into_raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    /// The limit and the signals are the process's: a second start under them would take the first
+    /// one's limit away when it ends.
+    #[test]
+    fn starts_wait_for_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let busy = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for name in ["one", "two", "three"] {
+                let (mark, busy) = (StartMark::new(dir.path().join(name)), &busy);
+                s.spawn(move || {
+                    mark.run(name, || {
+                        assert!(!busy.swap(true, Ordering::SeqCst), "{name} did not wait");
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        assert!(mark.names(name));
+                        busy.store(false, Ordering::SeqCst);
+                    })
+                    .unwrap();
+                });
+            }
+        });
+    }
 }

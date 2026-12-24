@@ -167,12 +167,29 @@ fn the_ndi_library_is_the_sdk_until_it_is_set() {
     let mut ours = c.clone();
     ours.ndi.library = Library::Nstack;
     let of = |c: &CameraConfig| serde_json::from_str::<Value>(&c.to_json()).unwrap()["ndi"].clone();
-    assert_eq!(of(&c), json!({"library": "sdk"}));
-    assert_eq!(of(&ours), json!({"library": "nstack"}));
+    let sdk = json!({"library": "sdk", "monitor_library": "sdk"});
+    assert_eq!(of(&c), sdk);
+    assert_eq!(of(&ours)["library"], "nstack");
     assert_eq!(CameraConfig::from_json(&ours.to_json()), Ok(ours.clone()));
-    let library = &schema()["properties"]["ndi"]["properties"]["library"];
-    assert_eq!(library["enum"], json!(["sdk", "nstack"]));
-    assert_eq!(library["default"], "sdk");
+    let mut monitor = c.clone();
+    monitor.ndi.monitor_library = Library::Nstack;
+    let ours_there = json!({"library": "sdk", "monitor_library": "nstack"});
+    assert_eq!(of(&monitor), ours_there);
+    let ndi = &schema()["properties"]["ndi"]["properties"];
+    for library in ["library", "monitor_library"] {
+        assert_eq!(ndi[library]["enum"], json!(["sdk", "nstack"]));
+        assert_eq!(ndi[library]["default"], "sdk");
+    }
+    // set from a program that does not know the monitor's yet
+    let mut older: Value = serde_json::from_str(&ours.to_json()).unwrap();
+    older["ndi"]
+        .as_object_mut()
+        .unwrap()
+        .remove("monitor_library");
+    assert_eq!(
+        CameraConfig::from_json(&older.to_string()),
+        Ok(ours.clone())
+    );
 
     // a version before it refuses the key: the file has it only when it says something
     let before: Value = serde_json::from_str(&c.to_file()).unwrap();
@@ -389,6 +406,42 @@ fn a_camera_stopped_while_a_library_starts_tries_it_again() {
     let r = rig(dir.path().join("config.json"));
     let opened = r.api.ndi_library().open(Ok::<_, String>);
     assert_eq!(opened, Ok(Library::Nstack));
+}
+
+/// vstack#154: the end that shows the strih's picture has a library of its own.
+#[test]
+fn a_put_changes_the_monitors_library_and_leaves_the_camera_s() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = rig(dir.path().join("config.json"));
+    let there = |_: Library| Ok::<_, String>(());
+    let (sender, monitor) = (r.api.ndi_library(), r.api.monitor_library());
+    sender.open(there).unwrap();
+    assert_eq!(monitor.for_search(there), Library::Sdk);
+    let mut c = r.api.running().config;
+    let mut put = |library, monitor_library| {
+        (c.ndi.library, c.ndi.monitor_library) = (library, monitor_library);
+        assert_eq!(r.ask("PUT", "/api/config", None, &c.to_json()).0, 200);
+    };
+    put(Library::Sdk, Library::Nstack);
+    assert_eq!(sender.follow(there), None);
+    assert!(monitor.moves_on());
+    let mark = dir.path().join("ndi-monitor-library-starts");
+    let marked = |_| {
+        assert_eq!(std::fs::read_to_string(&mark).unwrap(), "nstack");
+        there(Library::Nstack)
+    };
+    assert_eq!(monitor.for_search(marked), Library::Nstack);
+    assert!(!mark.exists());
+    // one that was refused stays so when only the other is set
+    put(Library::Sdk, Library::Sdk);
+    put(Library::Sdk, Library::Nstack);
+    r.api.detach();
+    assert_eq!(monitor.now(), (None, None), "off");
+    assert_eq!(monitor.for_search(|_| Err("no file")), Library::Sdk);
+    put(Library::Nstack, Library::Nstack);
+    assert!(monitor.now().1.is_some());
+    put(Library::Sdk, Library::Sdk);
+    assert_eq!(monitor.now(), (Some(Library::Sdk), None));
 }
 
 #[test]
@@ -630,6 +683,25 @@ fn the_status_gives_a_new_link_its_grace_and_names_a_refused_config() {
     let off = status(&ndi, (rig_service::PowerState::Off, None));
     assert_eq!(
         (&off["ndi_library"], &off["health"]),
+        (&Value::Null, &json!("ok"))
+    );
+    // and the monitor's
+    let mut ndi = s.clone();
+    assert_eq!(status(&ndi, on)["ndi_monitor_library"], Value::Null);
+    ndi.monitor_library = (Some(Library::Nstack), None);
+    let v = status(&ndi, on);
+    assert_eq!(
+        (&v["ndi_monitor_library"], &v["health"]),
+        (&json!("nstack"), &json!("ok"))
+    );
+    ndi.monitor_library = (Some(Library::Sdk), Some("nstack cannot be used: x".into()));
+    let v = status(&ndi, on);
+    assert_eq!(v["health"], "warn");
+    let why = "NDI library of the monitor: nstack cannot be used: x; the NDI SDK is used";
+    assert_eq!(v["problems"], json!([why]));
+    let off = status(&ndi, (rig_service::PowerState::Off, None));
+    assert_eq!(
+        (&off["ndi_monitor_library"], &off["health"]),
         (&Value::Null, &json!("ok"))
     );
     // a warning never hides a bad node

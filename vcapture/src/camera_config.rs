@@ -1,6 +1,7 @@
 //! vstack#126 -- the settings of this camera that dcontroller sets over the rig-service contract
 //! (`GET`/`PUT /api/config`, `GET /api/schema`, docs/rig-service-contract.md §1): where the JPEG XS
-//! picture goes, its resends and its bits per pixel, and which library sends its NDI (vstack#154).
+//! picture goes, its resends and its bits per pixel, and which libraries send and receive its NDI
+//! (vstack#154).
 //! Pure: the file and the running link are [`crate::config_api`]'s.
 
 use camera_box_jxs::jxs_link::assembler::MAX_HOLD_MS;
@@ -30,11 +31,14 @@ pub struct CameraConfig {
     pub ndi: NdiSettings,
 }
 
-/// The camera's NDI source.
+/// Which library does which part of the camera's NDI.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct NdiSettings {
+    /// Sends the camera's picture.
     pub library: Library,
+    /// Receives the strih's picture for the operator's monitor (v1.9.45).
+    pub monitor_library: Library,
 }
 
 /// A library for NDI (vstack#154).
@@ -284,6 +288,13 @@ pub fn schema() -> Value {
                     "library": {
                         "title": "NDI library",
                         "description": "sdk = NDI's own library; nstack = ours, which writes every receiver that comes, goes or falls behind into the log. The box needs its file: without it the camera sends with NDI's own, and the status says so. A change breaks the NDI picture for about a second, never JPEG XS. Set sdk before a step back to a version older than 1.9.43: it cannot read the settings otherwise.",
+                        "type": "string",
+                        "enum": ["sdk", "nstack"],
+                        "default": Library::default()
+                    },
+                    "monitor_library": {
+                        "title": "NDI library of the monitor",
+                        "description": "Which library receives the strih's picture for the operator's monitor: sdk = NDI's own; nstack = ours, which writes every loss, pause and reconnect into the log. The box needs its file: without it NDI's own goes on, and the status says so. A change only breaks the picture on the monitor, for a few seconds.",
                         "type": "string",
                         "enum": ["sdk", "nstack"],
                         "default": Library::default()

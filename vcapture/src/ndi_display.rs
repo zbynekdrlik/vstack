@@ -8,10 +8,12 @@ use anyhow::Result;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use crate::camera_config::Library;
 use crate::capture_power::sleep_while;
 use crate::display::{connected_connectors, FramebufferDisplay};
 use crate::display_status::{DisplayPhase, DisplayStatus};
-use crate::ndi::{NdiReceiver, RecvOptions};
+use crate::ndi::{NdiFinder, NdiReceiver, RecvOptions};
+use crate::ndi_library_choice::NdiLibraryChoice;
 use crate::preview_layout::{
     draw_faces, draw_panels, draw_scaled, draw_tiles, faces_log_line, feed_change, fetch_faces,
     fetch_panels, fresh_faces, panels_log_line, tile_due, tile_row_stride, write_error_due, Faces,
@@ -44,6 +46,14 @@ pub struct NdiDisplayConfig {
     pub fb_device: String,
     /// Timeout for finding NDI source (seconds)
     pub find_timeout_secs: u32,
+}
+
+/// What the preview's receivers go by: where the picture comes from, and which library receives it
+/// (vstack#154).
+#[derive(Clone)]
+struct Feed {
+    config: NdiDisplayConfig,
+    library: Arc<NdiLibraryChoice>,
 }
 
 impl Default for NdiDisplayConfig {
@@ -238,15 +248,18 @@ struct TileFeed {
 impl TileFeed {
     /// Spawned from the display thread, so it keeps its nice 19 and its cores off the capture
     /// core. None when no thread can be had (logged); the next showing of layout 3 tries again.
-    fn start(config: &NdiDisplayConfig, running: &Arc<AtomicBool>, lay: Layout) -> Option<Self> {
+    fn start(feed: &Feed, running: &Arc<AtomicBool>, lay: Layout) -> Option<Self> {
         let want = Arc::new(AtomicBool::new(false));
         let tiles = Arc::new(Mailbox::default());
         let stride = tile_row_stride(&lay);
-        let config = tile_feed_config(config);
+        let feed = Feed {
+            config: tile_feed_config(&feed.config),
+            library: Arc::clone(&feed.library),
+        };
         let (w, t, r) = (Arc::clone(&want), Arc::clone(&tiles), Arc::clone(running));
         let thread = std::thread::Builder::new()
             .name("preview-tiles".into())
-            .spawn(move || run_tile_feed(&config, &r, &w, &t, lay, stride))
+            .spawn(move || run_tile_feed(&feed, &r, &w, &t, lay, stride))
             .map_err(|e| tracing::warn!("preview: layout 3 shows no strih tiles, no thread: {}", e))
             .ok()?;
         Some(Self {
@@ -271,7 +284,7 @@ fn tile_feed_config(config: &NdiDisplayConfig) -> NdiDisplayConfig {
 /// vstack#119: receive the strih interkom feed and cut it into layout 3's tile row while `want`
 /// is set, until `running` ends. Without `want` it holds no receiver (#528).
 fn run_tile_feed(
-    config: &NdiDisplayConfig,
+    feed: &Feed,
     running: &AtomicBool,
     want: &AtomicBool,
     tiles: &Mailbox,
@@ -288,7 +301,7 @@ fn run_tile_feed(
             continue;
         }
         let mut receiver = match connect_preview_receiver(
-            config,
+            feed,
             running,
             None,
             &mut last_resolution,
@@ -296,6 +309,7 @@ fn run_tile_feed(
         ) {
             Ok(r) => r,
             Err(_) if !running.load(Ordering::Relaxed) => break,
+            Err(_) if feed.library.moves_on() => continue,
             Err(e) => {
                 tracing::warn!("preview: layout 3 tiles: {}, retrying in 5 s", e);
                 for _ in 0..50 {
@@ -312,7 +326,7 @@ fn run_tile_feed(
             receiver.source_name()
         );
         let (mut last_frame, mut last_cut) = (Instant::now(), None);
-        while wanted() {
+        while wanted() && !feed.library.moves_on() {
             match receiver.capture_held_video(100) {
                 Ok(Some(v)) => {
                     let now = Instant::now();
@@ -473,7 +487,7 @@ fn render_camera_info(
     connector_present: &mut bool,
     logged_connector_state: &mut Option<bool>,
     status: &DisplayStatus,
-    config: &NdiDisplayConfig,
+    feed: &Feed,
     tile_feed: &mut Option<TileFeed>,
 ) {
     tracing::info!(
@@ -502,7 +516,7 @@ fn render_camera_info(
                 FeedChange::Start => {
                     af = Some(AutofocusFeed::start());
                     if tile_feed.is_none() {
-                        *tile_feed = TileFeed::start(config, running, lay);
+                        *tile_feed = TileFeed::start(feed, running, lay);
                     }
                     if let Some(t) = tile_feed.as_mut() {
                         // past the tile row of an earlier showing, which restart drops
@@ -594,14 +608,16 @@ fn render_camera_info(
 /// the one `STRIH-<box> (interkom)` output (#1362, issue 1431). `status` keeps video.json's
 /// connectors current through the find window. The `last_*` arguments are the decisions logged
 /// last, so each is logged once per change, never per retry. The search ends once `running` is
-/// cleared (vstack#134).
+/// cleared (vstack#134) or the config wants another library (vstack#154).
 fn connect_preview_receiver(
-    config: &NdiDisplayConfig,
+    feed: &Feed,
     running: &AtomicBool,
     status: Option<&DisplayStatus>,
     last_resolution: &mut Option<PreviewResolution>,
     last_strih_lan: &mut Option<Option<std::net::IpAddr>>,
 ) -> Result<NdiReceiver> {
+    let library = library_to_receive(&feed.library);
+    let config = &feed.config;
     let preferred = config.source_name.as_str();
     // issue 1431: re-resolve strih.lan on EVERY connect, so a changed router record moves the
     // preview with the intercom, the shading and the clock at the next reconnect.
@@ -616,8 +632,9 @@ fn connect_preview_receiver(
         }
     }
     tracing::info!(
-        "NDI display: connecting to preview source (preferred '{}')...",
-        preferred
+        "NDI display: connecting to preview source (preferred '{}') with {}...",
+        preferred,
+        library.name()
     );
     let search_label = format!(
         "the strih interkom output behind {STRIH_DNS_NAME}, {preferred} or the one \
@@ -626,8 +643,11 @@ fn connect_preview_receiver(
     NdiReceiver::connect_while(
         config.find_timeout_secs,
         &search_label,
-        RecvOptions::default(),
-        || running.load(Ordering::Relaxed),
+        RecvOptions {
+            library: library.into(),
+            ..RecvOptions::default()
+        },
+        || running.load(Ordering::Relaxed) && !feed.library.moves_on(),
         |sources, window_elapsed| {
             // vstack#106: video.json's connectors stay current through the find window (one
             // finder pass a second); the render gate is checked again once connected.
@@ -656,10 +676,23 @@ fn connect_preview_receiver(
     )
 }
 
+/// The library for the next search, loaded if it is new: a finder of it is made and ended.
+fn library_to_receive(choice: &NdiLibraryChoice) -> Library {
+    let before = choice.now();
+    let library = choice.for_search(|l| NdiFinder::with_library(l.into()).map(drop));
+    match choice.now() {
+        now if now == before => {}
+        (_, Some(why)) => tracing::warn!("NDI display: {why} (vstack#154)"),
+        _ => tracing::info!("NDI display: now with {} (vstack#154)", library.name()),
+    }
+    library
+}
+
 /// Run the NDI display loop with automatic reconnection
 /// This should be called from a low-priority thread
 pub fn run_display_loop(
     config: NdiDisplayConfig,
+    library: Arc<NdiLibraryChoice>,
     running: Arc<AtomicBool>,
     tap: Arc<PreviewTap>,
     status: Arc<DisplayStatus>,
@@ -722,6 +755,7 @@ pub fn run_display_loop(
 
     // vstack#119: layout 3's tile thread, started at its first showing and kept for the loop.
     let mut tile_feed: Option<TileFeed> = None;
+    let feed = Feed { config, library };
 
     // Outer reconnection loop - keeps trying to connect/reconnect
     while running.load(Ordering::Relaxed) {
@@ -748,7 +782,7 @@ pub fn run_display_loop(
                     &mut connector_present,
                     &mut logged_connector_state,
                     &status,
-                    &config,
+                    &feed,
                     &mut tile_feed,
                 );
                 continue;
@@ -777,7 +811,7 @@ pub fn run_display_loop(
         // therefore picked up on the next reconnect without a new binary.
         status.note_phase(DisplayPhase::Searching);
         let mut receiver = match connect_preview_receiver(
-            &config,
+            &feed,
             &running,
             Some(&status),
             &mut last_resolution,
@@ -794,6 +828,7 @@ pub fn run_display_loop(
                 r
             }
             Err(_) if !running.load(Ordering::Relaxed) => break,
+            Err(_) if feed.library.moves_on() => continue,
             Err(e) => {
                 tracing::warn!("Failed to connect to NDI source: {}, retrying in 5s...", e);
                 sleep_while(&running, Duration::from_secs(5));
@@ -826,6 +861,9 @@ pub fn run_display_loop(
             if tap.switch().source() != PreviewSource::Strih {
                 // Issue 1501: drop the receiver (like a monitor unplug); the outer loop renders
                 // the local camera or layout 3 and reconnects when the switch comes back.
+                break;
+            }
+            if feed.library.moves_on() {
                 break;
             }
             // Capture frame with 100ms timeout
@@ -949,7 +987,8 @@ pub fn run_display_loop(
         // vstack#106: nothing is received any more (stall, error, unplug or double press)
         status.note_phase(DisplayPhase::Searching);
         // vstack#119: a double press that left the interkom shows its picture at once
-        if running.load(Ordering::Relaxed) && tap.switch().source() == PreviewSource::Strih {
+        let stays = tap.switch().source() == PreviewSource::Strih && !feed.library.moves_on();
+        if running.load(Ordering::Relaxed) && stays {
             tracing::info!("NDI display: disconnected, will reconnect in 2s...");
             sleep_while(&running, Duration::from_secs(2));
         }
@@ -1148,6 +1187,125 @@ mod tests {
             ("/dev/fb1", 12)
         );
         assert_eq!(cam2.source_name, "STRIH-SNV (2ME PGM)");
+    }
+
+    /// A library in place of NDI's: one source, "TEST (monitor)", whose pictures are all `grey`.
+    fn stand_in(folder: &std::path::Path, file: &str, grey: u8) {
+        let mut code = format!(
+            r#"
+            #include <string.h>
+            #include <stdint.h>
+            #include <unistd.h>
+            typedef struct {{ const char *name, *url; }} source;
+            typedef struct {{
+                int width, height; uint32_t fourcc; int rate_n, rate_d; float aspect; int format;
+                int64_t timecode; uint8_t *data; int stride; const char *metadata; int64_t time;
+            }} picture;
+            static source SOURCE = {{ "TEST (monitor)", 0 }};
+            static uint8_t DATA[64 * 36 * 4];
+            const source *NDIlib_find_get_current_sources(void *f, uint32_t *n) {{ *n = 1; return &SOURCE; }}
+            int NDIlib_recv_capture_v3(void *r, picture *p, void *a, void *m, uint32_t ms) {{
+                usleep(5000);
+                memset(p, 0, sizeof *p);
+                memset(DATA, {grey}, sizeof DATA);
+                p->width = 64; p->height = 36; p->stride = 64 * 4; p->data = DATA;
+                memcpy(&p->fourcc, "BGRX", 4);
+                p->rate_n = 30; p->rate_d = 1; p->format = 1;
+                return 1;
+            }}
+            "#
+        );
+        for name in [
+            "initialize",
+            "destroy",
+            "send_create",
+            "send_destroy",
+            "send_send_video_v2",
+            "send_send_video_async_v2",
+            "send_send_audio_v3",
+            "send_get_no_connections",
+            "find_create_v2",
+            "find_destroy",
+            "find_wait_for_sources",
+            "recv_create_v3",
+            "recv_destroy",
+            "recv_free_video_v2",
+            "recv_free_audio_v3",
+            "recv_send_metadata",
+            "recv_get_performance",
+        ] {
+            code += &format!("long NDIlib_{name}(void) {{ return 1; }}\n");
+        }
+        let source = folder.join(file).with_extension("c");
+        std::fs::write(&source, code).unwrap();
+        let made = std::process::Command::new("cc")
+            .args(["-w", "-shared", "-fPIC", "-o"])
+            .args([&folder.join(file), &source])
+            .status();
+        assert!(made.expect("cc, which cargo needs too").success());
+    }
+
+    /// vstack#154: the receiver of the tiles goes over to the library that is set, while it runs.
+    #[test]
+    fn the_tiles_are_received_with_the_library_that_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["NDI_RUNTIME_DIR_V6", "NSTACK_DIR"] {
+            std::env::set_var(name, dir.path());
+        }
+        stand_in(dir.path(), "libndi.so.6", 40);
+        let feed = Feed {
+            config: NdiDisplayConfig {
+                source_name: "TEST (monitor)".to_string(),
+                ..NdiDisplayConfig::default()
+            },
+            library: Arc::new(NdiLibraryChoice::new(
+                "test",
+                Library::Sdk,
+                dir.path().join("mark"),
+            )),
+        };
+        let lay = preview_layout::layout(1920, 1080);
+        let stride = tile_row_stride(&lay);
+        let (running, want) = (AtomicBool::new(true), AtomicBool::new(true));
+        let tiles = Mailbox::default();
+        // the brightest blue of the tiles, once it is this one
+        let shows = |grey: u8| {
+            let (begun, mut seen, mut row) = (Instant::now(), 0, Vec::new());
+            let mut brightest = None;
+            // not one from before
+            tiles.take_newer(&mut seen, &mut row);
+            while brightest != Some(grey) {
+                assert!(
+                    begun.elapsed() < Duration::from_secs(20),
+                    "{brightest:?} instead of {grey}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+                if tiles.take_newer(&mut seen, &mut row) {
+                    brightest = row.iter().step_by(4).copied().max();
+                }
+            }
+        };
+        std::thread::scope(|s| {
+            s.spawn(|| run_tile_feed(&feed, &running, &want, &tiles, lay, stride));
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                shows(40);
+                // its file is not there: the old one goes on
+                feed.library.want(Library::Nstack);
+                while feed.library.now().1.is_none() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                shows(40);
+                assert_eq!(feed.library.now().0, Some(Library::Sdk));
+                stand_in(dir.path(), "libnstack.so", 200);
+                feed.library.want(Library::Nstack);
+                shows(200);
+                assert_eq!(feed.library.now(), (Some(Library::Nstack), None));
+                feed.library.want(Library::Sdk);
+                shows(40);
+            }));
+            running.store(false, Ordering::Relaxed);
+            done.unwrap();
+        });
     }
 
     /// vstack#119: video.json reads layout 3 like the other pictures: a turn that wrote is one
