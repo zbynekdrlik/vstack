@@ -588,9 +588,11 @@ mod tests {
         };
         c.for_search(load);
         assert_eq!((on_trial(Nstack), on_trial(Sdk)), ([true; 3], [false; 3]));
+        assert!(c.first_search(Nstack).is_some());
         passes(c.first(Nstack, First::Receiver));
         assert_eq!(on_trial(Nstack), [false, false, true]);
-        passes(c.first_search(Nstack).or(c.first(Nstack, First::Picture)));
+        assert!(c.first_search(Nstack).is_none());
+        passes(c.first(Nstack, First::Picture));
         assert_eq!(on_trial(Nstack), [false; 3]);
         // one that began with the library before this one
         c.want(Sdk);
