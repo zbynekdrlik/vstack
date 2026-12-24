@@ -11,10 +11,11 @@ use vdisplay::counters::Counters;
 use vdisplay::pipeline::{run_feed, Owner, Shared, Sink, Sinks, OUTPUT_WAIT};
 
 const LIBRARY: &str = r#"
+#include <fcntl.h>
 #include <unistd.h>
 int finder;
 int NDIlib_initialize(void) { return 1; }
-void* NDIlib_find_create_v2(void* settings) { return &finder; }
+void* NDIlib_find_create_v2(void* settings) { close(creat(MADE, 0600)); return &finder; }
 void NDIlib_find_destroy(void* finder) {}
 int NDIlib_find_wait_for_sources(void* finder, unsigned ms) { usleep(ms * 1000); return 0; }
 void* NDIlib_find_get_current_sources(void* finder, unsigned* count) { *count = 0; return 0; }
@@ -39,7 +40,7 @@ const NOT_CALLED: [&str; 14] = [
 ];
 
 fn build(folder: &Path) {
-    let mut code = String::from(LIBRARY);
+    let mut code = format!("#define MADE {:?}\n{LIBRARY}", folder.join("made"));
     for name in NOT_CALLED {
         code += &format!("int {name}(void) {{ return 0; }}\n");
     }
@@ -52,13 +53,8 @@ fn build(folder: &Path) {
     assert!(made.expect("cc, which cargo needs too").success());
 }
 
-#[test]
-fn a_receiver_stopped_while_it_looks_for_its_source_stops_looking() {
-    let folder = tempfile::tempdir().unwrap();
-    build(folder.path());
-    // the one test of this file: nobody else reads it now
-    std::env::set_var("NSTACK_DIR", folder.path());
-
+/// Stops a receiver so long after its start: how long it still runs then.
+fn stopped_after(time: Duration) -> Duration {
     let (_config, config) = tokio::sync::watch::channel(ScreenConfig::default());
     let sinks = Arc::new(Sinks::default());
     sinks.set(vec![Arc::new(Sink {
@@ -80,13 +76,28 @@ fn a_receiver_stopped_while_it_looks_for_its_source_stops_looking() {
     let feed = std::thread::spawn(move || {
         run_feed(1, video, sinks, Arc::new(Mutex::new(None)), runs);
     });
-    // it waits for the screen's format first, which here nobody tells
-    std::thread::sleep(OUTPUT_WAIT + Duration::from_millis(1500));
+    std::thread::sleep(time);
     assert!(!feed.is_finished());
     let stopped = Instant::now();
     running.store(false, Ordering::Relaxed);
     feed.join().unwrap();
-    let took = stopped.elapsed();
+    stopped.elapsed()
+}
+
+#[test]
+fn a_receiver_that_is_stopped_does_not_look_for_its_source() {
+    let folder = tempfile::tempdir().unwrap();
+    build(folder.path());
+    // the one test of this file: nobody else reads it now
+    std::env::set_var("NSTACK_DIR", folder.path());
+    let has_looked = || folder.path().join("made").exists();
+
+    // it waits for the screen's format first, which here nobody tells
+    stopped_after(OUTPUT_WAIT / 4);
+    assert!(!has_looked());
+
+    let took = stopped_after(OUTPUT_WAIT + Duration::from_millis(1500));
+    assert!(has_looked());
     // one look at the sources, a second, and the pause after it; the whole search is ten
     assert!(took < Duration::from_secs(5), "{took:?}");
 }
