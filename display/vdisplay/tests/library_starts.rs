@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 const SOURCE: &str = "TEST (program)";
-const ENDED: &str = "nstack cannot be used: its last start ended the program; \
+const ENDED: &str =
+    "nstack cannot be used: its last start ended the program or did not come back; \
                      to try it again, set the library to sdk and back";
 
 /// A library in place of NDI's with one source, [`SOURCE`], that sends pictures. Files beside it are for
