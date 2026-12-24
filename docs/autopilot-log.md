@@ -20,3 +20,6 @@
 - vstack#153 (v1.9.39): an encoder that goes takes its semaphores along, each an open file with NVIDIA's driver (`VideoContext::destroy_retired_semaphores` in our copy of pixelforge). RGBA pictures remember those semaphores, so they let go of them first.
 - vstack#155 (v1.9.40): a sender that ends leaves its port free: its listener is shut down, then its connections are reset. Six programs one after another with a receiver connected all got 5961.
 - vstack#157 (v1.9.41): the same for a program that is killed, by linger 0 on the listener.
+- vstack#157 (v1.9.42): a connection made while a sender starts gets linger 0 as well: `maybe_reannounce` looks at the sender's connections every 2 s (`SendInstance::keep_port_free`). 15 of 15 starts after `kill -9` on port 5961.
+- vstack#159 (v1.9.42): vdisplay's own config file is read by `Config::from_file`: what the schema does not know is left out and named in `config_error`, a PUT stays strict.
+- vstack#154 (v1.9.42, still open): a library file that cannot be opened is told with the reason; the page names the library of a receiver. On an N100 receiving costs the same with nstack as with the closed library.
