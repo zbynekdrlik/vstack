@@ -644,6 +644,8 @@ impl NdiSender {
     fn with_lib(lib: NdiLib, name: &str, frame_rate: FrameRate) -> Result<Self> {
         let ndi_name = CString::new(name).unwrap();
 
+        // read before the sender announces itself: an address that comes meanwhile is a change
+        let network = current_network_signature();
         let instance = SendInstance::new(lib, ptr::null_mut());
         let sender = instance.send_create(&create_settings(&ndi_name));
         if sender.is_null() {
@@ -674,7 +676,7 @@ impl NdiSender {
             // When the network is already up at creation this is the live signature, so a clean
             // boot does NOT trigger a spurious first re-announce; during a boot race it is empty
             // and the first poll with a real address fires.
-            reannounce: crate::reannounce::ReannounceState::new(current_network_signature()),
+            reannounce: crate::reannounce::ReannounceState::new(network),
             last_reannounce_check: std::time::Instant::now(),
             uyvy_buffer: Vec::with_capacity(1920 * 1080 * 2), // Pre-allocate for 1080p
             has_avx2,
@@ -694,9 +696,9 @@ impl NdiSender {
         let next = SendInstance::new(lib, ptr::null_mut());
         self.instance.close();
         let settings = create_settings(&self.ndi_name);
-        let sender = next.send_create(&settings);
-        // announced on the network of this moment, whichever library does it
+        // whichever library does it, the source is announced on the network of this moment
         self.reannounce = crate::reannounce::ReannounceState::new(current_network_signature());
+        let sender = next.send_create(&settings);
         if !sender.is_null() {
             *next.exclusive() = sender;
             self.instance = next;
@@ -706,7 +708,9 @@ impl NdiSender {
         *self.instance.exclusive() = again;
         if again.is_null() {
             self.reannounce.mark_down();
-            anyhow::bail!("neither library made the NDI sender, it is tried again");
+            tracing::error!(
+                "NDI sender: the old library made none again either, tried at the next look"
+            );
         }
         anyhow::bail!("it made no NDI sender");
     }

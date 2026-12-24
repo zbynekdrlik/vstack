@@ -4,7 +4,13 @@
 
 use crate::camera_config::SenderLibrary;
 use std::fmt::Display;
+use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+/// How long a library other than the SDK may take for the camera's sender at the start, which the
+/// capture and JPEG XS wait for. It takes well under a second.
+const START_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default)]
 struct State {
@@ -45,20 +51,27 @@ impl NdiLibraryChoice {
     }
 
     /// The camera starts: a sender of the wanted library, or of the NDI SDK when that cannot be used,
-    /// so a missing file never costs the camera its NDI.
-    pub fn open<S, E: Display>(
+    /// so a missing file never costs the camera its NDI, and a library that hangs neither the
+    /// capture nor JPEG XS: the wedge check restarts vcapture into the same choice.
+    pub fn open<S: Send + 'static, E: Display + Send + 'static>(
         &self,
-        mut open: impl FnMut(SenderLibrary) -> Result<S, E>,
+        open: impl Fn(SenderLibrary) -> Result<S, E> + Clone + Send + 'static,
     ) -> Result<S, E> {
         let wanted = self.lock().wanted;
-        let (sends, sender, refused) = match open(wanted) {
-            Err(e) if wanted != SenderLibrary::Sdk => {
-                let sender = open(SenderLibrary::Sdk)?;
-                (SenderLibrary::Sdk, sender, Some(format!("{e:#}")))
+        let refused = if wanted == SenderLibrary::Sdk {
+            None
+        } else {
+            let other = open.clone();
+            match in_time(move || other(wanted)) {
+                Ok(sender) => {
+                    self.note(wanted, wanted, None);
+                    return Ok(sender);
+                }
+                refused => refused.err(),
             }
-            sender => (wanted, sender?, None),
         };
-        self.note(wanted, sends, refused);
+        let sender = open(SenderLibrary::Sdk)?;
+        self.note(wanted, SenderLibrary::Sdk, refused);
         Ok(sender)
     }
 
@@ -103,6 +116,27 @@ impl NdiLibraryChoice {
             s.sends,
             why.map(|e| format!("{} cannot be used: {e}", s.wanted.name())),
         )
+    }
+}
+
+/// What `start` made within [`START_LIMIT`], or why there is nothing. It runs on a thread of its own,
+/// which has the cores and the nice of the caller. One that hangs stays behind; a sender it makes too
+/// late ends at once.
+fn in_time<S: Send + 'static, E: Display + Send + 'static>(
+    start: impl FnOnce() -> Result<S, E> + Send + 'static,
+) -> Result<S, String> {
+    let (tx, rx) = channel();
+    let thread = std::thread::Builder::new().name("ndi-start".into());
+    thread
+        .spawn(move || tx.send(start()))
+        .map_err(|e| format!("no thread for its start: {e}"))?;
+    match rx.recv_timeout(START_LIMIT) {
+        Ok(started) => started.map_err(|e| format!("{e:#}")),
+        Err(RecvTimeoutError::Timeout) => Err(format!(
+            "it did not start within {} s",
+            START_LIMIT.as_secs()
+        )),
+        Err(RecvTimeoutError::Disconnected) => Err("it panicked at its start".into()),
     }
 }
 
@@ -230,13 +264,13 @@ mod tests {
         assert_eq!(c.now(), (Some(Nstack), None));
         // without the SDK there is no NDI at all
         let c = NdiLibraryChoice::new(Sdk);
-        let mut tried = Vec::new();
-        let no = |l| {
-            tried.push(l);
+        let (tried, order) = channel();
+        let no = move |l| {
+            tried.send(l).unwrap();
             Err::<(), _>("no SDK")
         };
         assert_eq!(c.open(no), Err("no SDK"));
-        assert_eq!(tried, [Sdk], "once");
+        assert_eq!(order.iter().collect::<Vec<_>>(), [Sdk], "once");
         assert_eq!(c.now(), (None, None));
     }
 
