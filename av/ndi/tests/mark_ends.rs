@@ -45,7 +45,7 @@ fn only_what_took_too_long_leaves_its_mark() {
     };
     let begun = Instant::now();
     // nobody reads what the last one says, and there is no room for more
-    let (_unread, mut full) = std::io::pipe().unwrap();
+    let (_unread, full) = std::io::pipe().unwrap();
     // SAFETY: a flag of this test's own pipe
     let blocks = |flags: i32| unsafe { libc::fcntl(full.as_raw_fd(), libc::F_SETFL, flags) };
     assert_eq!(blocks(libc::O_NONBLOCK), 0);
