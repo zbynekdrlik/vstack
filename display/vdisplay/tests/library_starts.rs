@@ -386,7 +386,7 @@ fn a_box_with_nothing_but_the_library_tries_it_until_it_works() {
     let status = b.receives(|r| r["library_problem"].is_null());
     assert_eq!(b.log("libnstack.so"), 1, "{status:#}");
     until(|| listed()[0]["name"] == SOURCE);
-    until(|| said("nstack works again") > 0);
+    until(|| said("nstack works again") == 2);
 }
 
 /// Third review of PR #165: a box whose libraries open and give nothing told so at each try, for ever.
@@ -401,7 +401,12 @@ fn the_journal_has_a_problem_once() {
     tries(2);
     let first = warnings();
     assert!(first > 0);
-    tries(5);
+    // a search that goes well is no receiver
+    b.put("gone");
+    std::thread::sleep(Duration::from_secs(7));
+    b.remove("gone");
+    tries(b.log("libnstack.so") + 2);
+    assert_eq!(b.lines("said", "nstack works again"), 0);
     assert_eq!(warnings(), first);
     for what in ["receiver", "finder"] {
         let line = format!("Failed to create NDI {what}; retrying");
