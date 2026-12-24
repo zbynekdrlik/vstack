@@ -261,58 +261,91 @@ fn a_put_changes_the_library_and_leaves_the_link() {
     assert_eq!(followed, Some((SenderLibrary::Sdk, Ok(()))));
 }
 
+const TRIAL: &str = "NDI_TRIAL";
+const TRIAL_FILE: &str = "NDI_TRIAL_FILE";
+
+/// The camera's process of a test that started itself ([`camera`]): its nstack hangs while it is
+/// loaded (with the loader's lock, as a real one would), ends the process, or takes 5 s.
+fn camera_that_starts_nstack() {
+    let Some(trial) = std::env::var_os(TRIAL) else {
+        return;
+    };
+    tracing_subscriber::fmt().init();
+    let file = std::path::PathBuf::from(std::env::var_os(TRIAL_FILE).unwrap());
+    let library = file.with_file_name("hangs.so");
+    let r = rig(file);
+    let opened = r.api.ndi_library().open(|wanted| {
+        match (wanted, trial.to_str()) {
+            (SenderLibrary::Sdk, _) => {}
+            (_, Some("hangs")) => {
+                use std::os::unix::ffi::OsStrExt;
+                let path = std::ffi::CString::new(library.as_os_str().as_bytes()).unwrap();
+                // SAFETY: loads the library this test built; it never returns
+                assert!(!unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW) }.is_null());
+            }
+            (_, Some("crashes")) => std::process::abort(),
+            _ => std::thread::sleep(std::time::Duration::from_secs(5)),
+        }
+        Ok::<_, String>(wanted)
+    });
+    panic!("it went on with {opened:?}");
+}
+
+/// Starts the test `name` as the camera's process, with a saved config that wants nstack.
+fn camera(name: &str, trial: &str, dir: &std::path::Path) -> std::process::Child {
+    let file = dir.join("config.json");
+    let mut c = config("strih.lan", 7003);
+    c.ndi.library = SenderLibrary::Nstack;
+    save(&file, &c.to_file()).unwrap();
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("camera_config_126::{name}"),
+            "--nocapture",
+        ])
+        .envs([(TRIAL, trial.as_ref()), (TRIAL_FILE, file.as_os_str())])
+        .spawn()
+        .unwrap()
+}
+
+/// How `camera` ended, `None` = not within 20 s.
+fn ended(mut camera: std::process::Child) -> Option<std::process::ExitStatus> {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while std::time::Instant::now() < end {
+        if let Some(status) = camera.try_wait().unwrap() {
+            return Some(status);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    camera.kill().unwrap();
+    None
+}
+
 /// Reviews of v1.9.43: a library that hangs or ends the process at its start cost the camera every
 /// start after it, and with it the capture and JPEG XS. It may cost one.
 #[test]
 fn a_library_that_ended_the_camera_is_not_started_again() {
-    const FILE: &str = "NDI_TRIAL_FILE";
-    const HANGS: &str = "NDI_TRIAL_HANGS";
-    const NAME: &str = "camera_config_126::a_library_that_ended_the_camera_is_not_started_again";
+    camera_that_starts_nstack();
     let starts = |library: SenderLibrary| Ok::<_, String>(library);
-    if let Some(file) = std::env::var_os(FILE) {
-        // the camera's process: one lock for every sender, as in av-ndi
-        static TURN: Mutex<()> = Mutex::new(());
-        let r = rig(file.into());
-        let opened = r.api.ndi_library().open(move |library| {
-            let _turn = TURN.lock().unwrap();
-            if library == SenderLibrary::Nstack {
-                if std::env::var_os(HANGS).is_none() {
-                    std::process::abort();
-                }
-                std::thread::sleep(std::time::Duration::from_secs(600));
-            }
-            starts(library)
-        });
-        panic!("it went on with {opened:?}");
-    }
-    for (hangs, code) in [(true, Some(82)), (false, None)] {
+    for (trial, code) in [("hangs", Some(82)), ("crashes", None)] {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("config.json");
-        let mut c = config("strih.lan", 7003);
-        c.ndi.library = SenderLibrary::Nstack;
-        save(&file, &c.to_file()).unwrap();
-        let mut camera = std::process::Command::new(std::env::current_exe().unwrap());
-        camera
-            .args(["--exact", NAME, "--nocapture"])
-            .env(FILE, &file);
-        if hangs {
-            camera.env(HANGS, "1");
-        }
-        let mut camera = camera.spawn().unwrap();
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        let ended = loop {
-            match camera.try_wait().unwrap() {
-                Some(status) => break Some(status.code()),
-                None if std::time::Instant::now() > end => break None,
-                None => std::thread::sleep(std::time::Duration::from_millis(20)),
-            }
-        };
-        let _ = camera.kill();
-        assert_eq!(ended, Some(code), "hangs: {hangs}");
+        let source = dir.path().join("hangs.c");
+        let hangs = "#include <unistd.h>\n\
+            __attribute__((constructor)) static void hang(void) { for (;;) pause(); }\n";
+        std::fs::write(&source, hangs).unwrap();
+        let built = std::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-o"])
+            .args([&dir.path().join("hangs.so"), &source])
+            .status();
+        assert!(built.unwrap().success());
+        let name = "a_library_that_ended_the_camera_is_not_started_again";
+        let status = ended(camera(name, trial, dir.path())).map(|s| s.code());
+        assert_eq!(status, Some(code), "{trial}");
 
+        let file = dir.path().join("config.json");
         let r = rig(file.clone());
-        let why =
-            "nstack cannot be used: vcapture ended while it started, choose it again to try it";
+        let why = "nstack cannot be used: vcapture ended while it started; \
+                   to try it again, set the library to sdk and back";
         let refused = (Some(SenderLibrary::Sdk), Some(why.to_string()));
         assert_eq!(r.api.ndi_library().open(starts), Ok(SenderLibrary::Sdk));
         assert_eq!(r.api.ndi_library().now(), refused);
@@ -322,6 +355,7 @@ fn a_library_that_ended_the_camera_is_not_started_again() {
         assert_eq!(r.api.ndi_library().open(starts), Ok(SenderLibrary::Sdk));
         assert_eq!(r.api.ndi_library().now(), refused);
         // chosen anew it is tried again, and once it started, so it does at the next start
+        let mut c = r.api.running().config;
         for library in [SenderLibrary::Sdk, SenderLibrary::Nstack] {
             c.ndi.library = library;
             assert_eq!(r.ask("PUT", "/api/config", None, &c.to_json()).0, 200);
@@ -338,6 +372,29 @@ fn a_library_that_ended_the_camera_is_not_started_again() {
             (Some(SenderLibrary::Nstack), None)
         );
     }
+}
+
+/// systemd stops vcapture with SIGTERM, also in the second in which the library starts: that says
+/// nothing about the library.
+#[test]
+fn a_camera_stopped_while_a_library_starts_tries_it_again() {
+    use std::os::unix::process::ExitStatusExt;
+    camera_that_starts_nstack();
+    let dir = tempfile::tempdir().unwrap();
+    let name = "a_camera_stopped_while_a_library_starts_tries_it_again";
+    let camera = camera(name, "takes its time", dir.path());
+    let mark = dir.path().join("ndi-library-starts");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !mark.exists() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(mark.exists());
+    // SAFETY: a signal to the child of this test
+    assert_eq!(unsafe { libc::kill(camera.id() as i32, libc::SIGTERM) }, 0);
+    assert_eq!(ended(camera).map(|s| s.signal()), Some(Some(libc::SIGTERM)));
+    let r = rig(dir.path().join("config.json"));
+    let opened = r.api.ndi_library().open(Ok::<_, String>);
+    assert_eq!(opened, Ok(SenderLibrary::Nstack));
 }
 
 #[test]

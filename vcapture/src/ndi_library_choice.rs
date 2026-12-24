@@ -334,6 +334,17 @@ mod tests {
         c.want(Nstack);
         assert_eq!(c.follow(|l| open(l).map(drop)), Some((Nstack, Ok(()))));
         assert!(!mark.exists());
+        // SAFETY: takes back the limit, gives what was left of it
+        assert_eq!(unsafe { libc::alarm(0) }, 0, "no limit once it started");
+        // chosen anew while it starts: a restart that this start causes must still find the mark
+        c.stopped();
+        let again = |l| {
+            c.want(Sdk);
+            c.want(Nstack);
+            open(l)
+        };
+        assert_eq!(c.open(again), Ok(Nstack));
+        assert!(!mark.exists());
         // the mark of another library says nothing about this one
         std::fs::write(&mark, "another").unwrap();
         c.stopped();
