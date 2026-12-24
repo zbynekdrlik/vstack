@@ -1374,8 +1374,9 @@ impl NdiReceiver {
         Self::connect_while(timeout_secs, label, options, || true, pick)
     }
 
-    /// [`Self::connect_with_options`] that gives up within a finder pass (1 s) once `keep` is false
-    /// (vstack#134: a service switched off holds no finder for the rest of the window).
+    /// [`Self::connect_with_options`] that gives up within a finder pass (1 s) once `keep` is false,
+    /// and makes no finder when it is from the start (vstack#134: a service switched off holds no
+    /// finder for the rest of the window).
     pub fn connect_while<F>(
         timeout_secs: u32,
         label: &str,
@@ -1386,6 +1387,7 @@ impl NdiReceiver {
     where
         F: FnMut(&[crate::preview_source::DiscoveredSource], bool) -> Option<String>,
     {
+        anyhow::ensure!(keep(), "the search for NDI source '{label}' was stopped");
         Self::connect_with_lib_options(
             Arc::new(NdiLib::open(options.library)?),
             timeout_secs,
