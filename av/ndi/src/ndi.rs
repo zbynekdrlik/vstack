@@ -709,6 +709,8 @@ impl NdiSender {
     /// last announced, so the OBS/DistroAV NDI finder rediscovers a box whose network came up
     /// after start (boot race) or flapped to a new address. Throttled to
     /// [`crate::reannounce::REANNOUNCE_POLL_INTERVAL`]; call it freely from the capture loop.
+    /// It also sees to it that a receiver which connected while the sender started does not keep
+    /// the sender's port when this program is killed (vstack#157).
     ///
     /// Returns `Ok(true)` if it re-created (re-registered) the sender, `Ok(false)` if nothing
     /// was needed. A re-create briefly drops any connected receiver — but that only happens on
@@ -732,6 +734,7 @@ impl NdiSender {
             return Ok(false);
         }
         self.last_reannounce_check = std::time::Instant::now();
+        self.instance.keep_port_free();
         let current = read_signature();
         let reannounce = self.reannounce.should_reannounce(&current);
         if current.is_empty() {

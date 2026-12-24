@@ -50,10 +50,12 @@ pub(super) fn created<T>(create: impl FnOnce() -> T) -> (T, Option<u16>) {
 }
 
 /// Whoever closes a connection of this port resets it. When the program is killed that is the kernel
-/// (vstack#157). A connection takes this over from the listener that accepts it.
-fn reset_at_close(port: u16) {
+/// (vstack#157). A connection takes this over from the listener when it is made. One that was made
+/// between the SDK's `listen` and this has it only when this is called again after it was accepted.
+pub(super) fn reset_at_close(port: u16) {
     let done = each_socket(|fd| {
-        if own_port(fd) == Some(port) {
+        let has_it = || sockopt::socket_linger(fd) == Ok(Some(Duration::ZERO));
+        if own_port(fd) == Some(port) && !has_it() {
             let _ = sockopt::set_socket_linger(fd, Some(Duration::ZERO));
         }
     });
