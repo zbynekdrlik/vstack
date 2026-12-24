@@ -9,7 +9,8 @@
 //!   (the SDK queues or drops what arrives meanwhile);
 //! - `lowest`: every picture of the source's low-bandwidth proxy stream.
 //!
-//! `cargo run --release -p vdisplay --example ndi_rate_cost -- "<NDI name>" [secs] [uyvy]`
+//! `cargo run --release -p vdisplay --example ndi_rate_cost -- "<NDI name>" [secs] [uyvy | bgrx] [nstack]`
+//! (`nstack`: with our own library, vstack#154)
 
 use av_ndi::ndi::{Held, NdiLibrary, NdiReceiver, RecvBandwidth, RecvColor, RecvOptions};
 use std::time::{Duration, Instant};

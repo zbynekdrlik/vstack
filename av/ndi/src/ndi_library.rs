@@ -67,8 +67,12 @@ impl NdiLib {
     }
 
     pub(super) fn open(which: NdiLibrary) -> Result<Self> {
+        Self::open_from(which, |v| std::env::var(v).ok())
+    }
+
+    fn open_from(which: NdiLibrary, variable: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let mut last = None;
-        for path in which.paths(|v| std::env::var(v).ok()) {
+        for path in which.paths(variable) {
             tracing::debug!("trying {} at {path:?}", which.name());
             // SAFETY: both are made to be opened by programs; nothing of theirs is used after they
             // are closed.
@@ -138,6 +142,66 @@ mod tests {
         assert!(!NdiLibrary::Nstack
             .paths(named("NDI_RUNTIME_DIR_V6"))
             .contains(&folder.join("libnstack.so")));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// What [`NdiLib`] looks for in either library.
+    const FUNCTIONS: [&str; 19] = [
+        "NDIlib_initialize",
+        "NDIlib_destroy",
+        "NDIlib_send_create",
+        "NDIlib_send_destroy",
+        "NDIlib_send_send_video_v2",
+        "NDIlib_send_send_video_async_v2",
+        "NDIlib_send_send_audio_v3",
+        "NDIlib_send_get_no_connections",
+        "NDIlib_find_create_v2",
+        "NDIlib_find_destroy",
+        "NDIlib_find_wait_for_sources",
+        "NDIlib_find_get_current_sources",
+        "NDIlib_recv_create_v3",
+        "NDIlib_recv_destroy",
+        "NDIlib_recv_capture_v3",
+        "NDIlib_recv_free_video_v2",
+        "NDIlib_recv_free_audio_v3",
+        "NDIlib_recv_send_metadata",
+        "NDIlib_recv_get_performance",
+    ];
+
+    /// A library with the functions of the SDK, which do nothing, and with `nstack_log`, which tells
+    /// something at once and counts who asked for it in `asked`.
+    fn stand_in(file: &Path) {
+        let mut code = String::from(
+            "int asked = 0;\n\
+             void nstack_log(void (*tell)(void*, int, const char*), void* user) {\n\
+             asked++; tell(user, 0, \"all is well\"); tell(user, 1, \"all is not\"); }\n",
+        );
+        for name in FUNCTIONS {
+            code += &format!("int {name}(void) {{ return 1; }}\n");
+        }
+        let source = file.with_extension("c");
+        std::fs::write(&source, code).unwrap();
+        let made = std::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-o"])
+            .args([file, &source])
+            .status();
+        assert!(made.expect("cc, which cargo needs too").success());
+    }
+
+    #[test]
+    fn ours_is_asked_to_tell_what_happens_and_the_sdk_is_not() {
+        let folder = std::env::temp_dir().join(format!("av-ndi-stand-in-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        for (which, file, want) in [
+            (NdiLibrary::Nstack, "libnstack.so", 1),
+            (NdiLibrary::Sdk, "libndi.so.6", 0),
+        ] {
+            stand_in(&folder.join(file));
+            let lib = NdiLib::open_from(which, |_| folder.to_str().map(String::from)).unwrap();
+            // SAFETY: the stand-in has it, as an int.
+            let asked = unsafe { **lib._library.get::<*const c_int>(b"asked").unwrap() };
+            assert_eq!(asked, want, "{}", which.name());
+        }
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
