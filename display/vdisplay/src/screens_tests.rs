@@ -432,6 +432,20 @@ fn apply_gives_each_screen_to_its_receiver_also_when_moved_away_and_back() {
     );
 }
 
+/// vstack#154: an off and on tries a library that failed again. A second on changes nothing: the SDK has a
+/// picture that it would end.
+#[test]
+fn only_an_off_forgets_that_a_library_failed() {
+    let libraries = libraries();
+    let s = Screens::new(Arc::new(Count::default()), libraries.clone());
+    let nstack = libraries.of(VideoLibrary::Nstack);
+    nstack.for_search(|_| Err("no file"));
+    s.set_power(PowerState::On);
+    assert!(libraries.problem(VideoLibrary::Nstack).is_some());
+    s.set_power(PowerState::Off);
+    assert_eq!(libraries.problem(VideoLibrary::Nstack), None);
+}
+
 /// vstack#75: off stops every screen and receiver and keeps the config; on brings it back
 /// (launching anew); an off set before the first config starts nothing at all.
 #[test]
