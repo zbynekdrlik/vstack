@@ -1371,21 +1371,15 @@ impl NdiReceiver {
     where
         F: FnMut(&[crate::preview_source::DiscoveredSource], bool) -> Option<String>,
     {
-        Self::connect_with_lib_options(
-            Arc::new(NdiLib::open(options.library)?),
-            timeout_secs,
-            label,
-            options,
-            || true,
-            pick,
-        )
+        Self::connect_while(timeout_secs, label, options, || true, pick)
     }
 
-    /// [`Self::connect_with`] that gives up within a finder pass (1 s) once `keep` is false
+    /// [`Self::connect_with_options`] that gives up within a finder pass (1 s) once `keep` is false
     /// (vstack#134: a service switched off holds no finder for the rest of the window).
     pub fn connect_while<F>(
         timeout_secs: u32,
         label: &str,
+        options: RecvOptions,
         keep: impl Fn() -> bool,
         pick: F,
     ) -> Result<Self>
@@ -1393,10 +1387,10 @@ impl NdiReceiver {
         F: FnMut(&[crate::preview_source::DiscoveredSource], bool) -> Option<String>,
     {
         Self::connect_with_lib_options(
-            Arc::new(NdiLib::load()?),
+            Arc::new(NdiLib::open(options.library)?),
             timeout_secs,
             label,
-            RecvOptions::default(),
+            options,
             keep,
             pick,
         )

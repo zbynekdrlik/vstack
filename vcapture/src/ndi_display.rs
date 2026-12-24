@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::capture_power::sleep_while;
 use crate::display::{connected_connectors, FramebufferDisplay};
 use crate::display_status::{DisplayPhase, DisplayStatus};
-use crate::ndi::NdiReceiver;
+use crate::ndi::{NdiReceiver, RecvOptions};
 use crate::preview_layout::{
     draw_faces, draw_panels, draw_scaled, draw_tiles, faces_log_line, feed_change, fetch_faces,
     fetch_panels, fresh_faces, panels_log_line, tile_due, tile_row_stride, write_error_due, Faces,
@@ -626,6 +626,7 @@ fn connect_preview_receiver(
     NdiReceiver::connect_while(
         config.find_timeout_secs,
         &search_label,
+        RecvOptions::default(),
         || running.load(Ordering::Relaxed),
         |sources, window_elapsed| {
             // vstack#106: video.json's connectors stay current through the find window (one

@@ -61,11 +61,6 @@ impl NdiLibrary {
 }
 
 impl NdiLib {
-    /// NDI's own SDK.
-    pub(super) fn load() -> Result<Self> {
-        Self::open(NdiLibrary::Sdk)
-    }
-
     pub(super) fn open(which: NdiLibrary) -> Result<Self> {
         Self::open_from(which, |v| std::env::var(v).ok())
     }
