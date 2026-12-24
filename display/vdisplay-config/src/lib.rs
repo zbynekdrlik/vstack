@@ -522,7 +522,7 @@ impl Config {
         let left_out = if v_is(&v, CONFIG_VERSION_V1) {
             Vec::new()
         } else {
-            schema::take_unknown(&mut v)
+            rig_service::take_unknown(&mut v, &config_schema(&[]))
         };
         match Self::from_value(v) {
             Ok(config) => Ok((config, left_out)),

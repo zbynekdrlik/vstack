@@ -4,6 +4,7 @@
 //! what they say.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// The contract version the status declares.
 pub const CONTRACT: u32 = 2;
@@ -110,9 +111,49 @@ pub fn if_match_allows(header: &str, now: &str) -> bool {
     header == "*" || header.split(',').map(str::trim).any(|t| t == now)
 }
 
+/// Takes out of a service's own `config` file what its JSON Schema does not have, a property or one of
+/// the choices of one, and gives the paths of it (vstack#159: a newer version saved the file). A PUT is
+/// never read so.
+pub fn take_unknown(config: &mut Value, schema: &Value) -> Vec<String> {
+    fn walk(value: &mut Value, schema: &Value, path: &str, out: &mut Vec<String>) {
+        let (Value::Object(object), Some(known)) = (value, schema["properties"].as_object()) else {
+            return;
+        };
+        // a map's items, whatever their keys are
+        let other = schema.get("additionalProperties").filter(|s| s.is_object());
+        object.retain(|key, value| {
+            let path = format!("{path}{key}");
+            let Some(schema) = known.get(key).or(other) else {
+                out.push(path);
+                return false;
+            };
+            if schema["enum"]
+                .as_array()
+                .is_some_and(|e| !e.contains(value))
+            {
+                out.push(format!("{path} ({value})"));
+                return false;
+            }
+            walk(value, schema, &format!("{path}."), out);
+            true
+        });
+    }
+    let mut out = Vec::new();
+    walk(config, schema, "", &mut out);
+    out
+}
+
+/// What the status says of a file that [`take_unknown`] took something out of, `None` when nothing.
+pub fn used_without(app: &str, version: &str, left_out: &[String]) -> Option<String> {
+    let what = left_out.join(", ");
+    (!left_out.is_empty())
+        .then(|| format!("used without what {app} {version} does not know: {what}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn the_machine_is_read_from_mediabox_file_and_cleaned_to_the_rig_addresses() {
@@ -187,5 +228,46 @@ mod tests {
             ("on", "off")
         );
         assert_eq!(PowerState::default(), PowerState::On);
+    }
+
+    #[test]
+    fn what_the_schema_does_not_have_is_taken_out_and_named() {
+        let schema = json!({"properties": {
+            "at": {"type": "integer"},
+            "how": {"enum": ["a", "b"]},
+            "one": {"properties": {"x": {}}},
+            "map": {"properties": {}, "additionalProperties": {"properties": {"y": {}}}},
+            "free": {"type": "object"},
+        }});
+        let known = json!({
+            "at": "a wrong type is the reader's to refuse", "how": "b", "one": {"x": 1},
+            "map": {"HDMI": {"y": 1}}, "free": {"z": 1},
+        });
+        let mut config = known.clone();
+        assert_eq!(take_unknown(&mut config, &schema), Vec::<String>::new());
+        assert_eq!(config, known);
+        config["how"] = json!("c");
+        config["one"]["new"] = json!({"x": 1});
+        config["map"]["HDMI"]["new"] = json!(null);
+        config["sleep"] = json!(1);
+        let left_out = take_unknown(&mut config, &schema);
+        assert_eq!(
+            left_out,
+            ["how (\"c\")", "map.HDMI.new", "one.new", "sleep"]
+        );
+        let mut rest = known;
+        rest.as_object_mut().unwrap().remove("how");
+        assert_eq!(config, rest);
+        assert_eq!(take_unknown(&mut json!([1]), &schema), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_file_that_lost_something_says_what() {
+        assert_eq!(used_without("vcapture", "1.2.3", &[]), None);
+        let left_out = ["a.b".to_string(), "c".to_string()];
+        assert_eq!(
+            used_without("vcapture", "1.2.3", &left_out).as_deref(),
+            Some("used without what vcapture 1.2.3 does not know: a.b, c")
+        );
     }
 }
