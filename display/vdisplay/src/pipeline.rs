@@ -788,14 +788,15 @@ fn strih_ip() -> Option<IpAddr> {
 }
 
 /// What the NDI receiver asks for (vstack#51): UYVY while the output scans out packed YUV (no
-/// conversion in the SDK, half the bytes), else BGRX as before; the stream `video.bandwidth`
-/// picks, with the library that `video.library` picks (vstack#154).
-pub fn recv_options(video: &VideoSettings, yuv_out: bool, _converted: bool) -> RecvOptions {
+/// conversion in the library, half the bytes; a source with alpha too, vstack#170), else BGRX as
+/// before; the stream `video.bandwidth` picks, with the library that `video.library` picks
+/// (vstack#154). `converted`: the source gives in the library's own form what is not drawn here.
+pub fn recv_options(video: &VideoSettings, yuv_out: bool, converted: bool) -> RecvOptions {
     RecvOptions {
-        color: if yuv_out {
-            RecvColor::UyvyBgra
-        } else {
-            RecvColor::BgrxBgra
+        color: match (yuv_out, converted) {
+            (false, _) => RecvColor::BgrxBgra,
+            (true, false) => RecvColor::UyvyUyva,
+            (true, true) => RecvColor::UyvyBgra,
         },
         bandwidth: match video.bandwidth {
             VideoBandwidth::Full => RecvBandwidth::Highest,
@@ -1257,6 +1258,8 @@ pub fn run_feed(
     let mut pauses = PauseLog::new(Kind::Sound);
     let mut picture_pauses = PauseLog::new(Kind::Pictures);
     let source = video.ndi_source.clone();
+    // stays for this source: it gives the same again after a reconnect
+    let mut converted = false;
     while running.load(Ordering::Relaxed) {
         let (_, first) = sinks.get();
         if first.is_empty() {
@@ -1269,7 +1272,7 @@ pub fn run_feed(
             return;
         }
         video.library = for_search(library);
-        let options = recv_options(&video, yuv, false);
+        let options = recv_options(&video, yuv, converted);
         let mut receiver = match connect(library, source.as_deref(), options, &running) {
             Ok(receiver) => receiver,
             Err(_) if !running.load(Ordering::Relaxed) => return,
@@ -1348,11 +1351,11 @@ pub fn run_feed(
                 break;
             }
             let rx = &mut receiver.ndi;
-            let current = rx.options() == recv_options(&video, true, false);
+            let current = rx.options() == recv_options(&video, true, converted);
             let want = recv_options(
                 &video,
                 live_yuv(current, fed.iter().map(|f| f.sink.shared.live_output())),
-                false,
+                converted,
             );
             if want != rx.options() {
                 // the outputs opened in another format: ask the SDK for the one they scan out
@@ -1388,6 +1391,13 @@ pub fn run_feed(
                     break;
                 }
             };
+            if let Some(what) = receiver.ndi.refused() {
+                tracing::info!(
+                    "input: {name} gives {what}: asking for whole UYVY pictures, reconnecting"
+                );
+                converted = true;
+                break;
+            }
             receiver.goes_on(matches!(got, Some(Held::Video(_))));
             match got {
                 Some(Held::Video(frame)) => {

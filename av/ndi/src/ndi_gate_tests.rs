@@ -514,6 +514,7 @@ fn fake_receiver(handle: usize) -> NdiReceiver {
         source_name: "STRIH (program)".to_string(),
         options: RecvOptions::default(),
         audio_dropped: 0,
+        refused: None,
     }
 }
 

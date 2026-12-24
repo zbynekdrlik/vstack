@@ -142,6 +142,8 @@ struct NDIlib_video_frame_v2_t {
 
 // FourCC codes
 const NDILIBD_FOURCC_UYVY: u32 = u32::from_le_bytes(*b"UYVY");
+/// UYVY with a plane of alpha behind it.
+const NDILIBD_FOURCC_UYVA: u32 = u32::from_le_bytes(*b"UYVA");
 #[allow(dead_code)]
 const NDILIBD_FOURCC_BGRA: u32 = u32::from_le_bytes(*b"BGRA");
 #[allow(dead_code)]
@@ -149,6 +151,8 @@ const NDILIBD_FOURCC_BGRX: u32 = u32::from_le_bytes(*b"BGRX");
 
 // Frame format types
 const NDILIB_FRAME_FORMAT_TYPE_PROGRESSIVE: c_int = 1;
+/// The one and the other field of an interlaced picture, each alone.
+const NDILIB_FRAME_FORMAT_TYPE_FIELDS: [c_int; 2] = [2, 3];
 
 // NDI receiver types
 #[repr(C)]
@@ -1275,12 +1279,12 @@ pub const MAX_VIDEO_STRIDE: usize = 8192 * 4;
 /// The tallest video frame a receiver reads (8K).
 pub const MAX_VIDEO_HEIGHT: usize = 4320;
 
-/// The bytes one pixel of a received FourCC takes in a row: 4 for BGRA/BGRX (what the receiver
-/// asks for), 2 for UYVY. `None` for any other: its row cannot be checked, so it is not read.
+/// The bytes one pixel of a received FourCC takes in a row: 4 for BGRA/BGRX, 2 for UYVY and for UYVA's
+/// rows of colour. `None` for any other: its row cannot be checked, so it is not read.
 fn bytes_per_pixel(fourcc: u32) -> Option<usize> {
     match fourcc {
         NDILIBD_FOURCC_BGRA | NDILIBD_FOURCC_BGRX => Some(4),
-        NDILIBD_FOURCC_UYVY => Some(2),
+        NDILIBD_FOURCC_UYVY | NDILIBD_FOURCC_UYVA => Some(2),
         _ => None,
     }
 }
@@ -1331,6 +1335,8 @@ pub struct NdiReceiver {
     options: RecvOptions,
     /// Audio frames [`Self::capture`] could not read, for the rate-limited WARN.
     audio_dropped: u64,
+    /// The first thing [`Self::lend`] did not lend for its form.
+    refused: Option<String>,
 }
 
 // Send + Sync come from its parts: the instance is `Arc<RecvInstance>` (ndi_held.rs).
@@ -1547,6 +1553,7 @@ impl NdiReceiver {
             source_name: found_name,
             options,
             audio_dropped: 0,
+            refused: None,
         })
     }
 
@@ -1593,7 +1600,7 @@ impl NdiReceiver {
         if frame_type != NDILIB_FRAME_TYPE_VIDEO {
             return Ok(None);
         }
-        Ok(HeldVideo::hold(&self.recv, video_frame).map(|h| h.to_frame()))
+        Ok(self.lend(video_frame).map(|h| h.to_frame()))
     }
 
     /// Capture the next video OR audio frame (blocking with timeout, vstack#49). `None` when
@@ -1627,7 +1634,7 @@ impl NdiReceiver {
         };
 
         Ok(match frame_type {
-            NDILIB_FRAME_TYPE_VIDEO => HeldVideo::hold(&self.recv, video_frame).map(Held::Video),
+            NDILIB_FRAME_TYPE_VIDEO => self.lend(video_frame).map(Held::Video),
             NDILIB_FRAME_TYPE_AUDIO => {
                 let audio = interleave_fltp(&audio_frame);
                 if audio.is_none() {
@@ -1654,7 +1661,7 @@ impl NdiReceiver {
             )
         };
         Ok(match frame_type {
-            NDILIB_FRAME_TYPE_VIDEO => HeldVideo::hold(&self.recv, video_frame),
+            NDILIB_FRAME_TYPE_VIDEO => self.lend(video_frame),
             _ => None,
         })
     }
@@ -1701,9 +1708,30 @@ impl NdiReceiver {
         self.options
     }
 
-    /// What came that this receiver does not lend.
-    pub fn refused(&self) -> Option<&str> {
+    /// Lends a captured picture. An unreadable one is freed at once, and one that comes only in the
+    /// library's own form ([`RecvColor::UyvyUyva`]): [`Self::refused`] names it.
+    fn lend(&mut self, frame: NDIlib_video_frame_v2_recv_t) -> Option<HeldVideo> {
+        let (fourcc, format) = (frame.fourcc, frame.frame_format_type);
+        let held = HeldVideo::hold(&self.recv, frame);
+        if self.options.color != RecvColor::UyvyUyva {
+            return held;
+        }
+        let what = if NDILIB_FRAME_FORMAT_TYPE_FIELDS.contains(&format) {
+            "single fields".to_string()
+        } else if bytes_per_pixel(fourcc).is_none() {
+            let name = fourcc.to_le_bytes();
+            format!("pictures in {}", name.escape_ascii())
+        } else {
+            return held;
+        };
+        self.refused.get_or_insert(what);
         None
+    }
+
+    /// What the source gave in the library's own form ([`RecvColor::UyvyUyva`]) that this receiver does
+    /// not lend. A receiver of [`RecvColor::UyvyBgra`] gets the same source as whole pictures.
+    pub fn refused(&self) -> Option<&str> {
+        self.refused.as_deref()
     }
 
     /// The exact name of the NDI source this receiver connected to.
