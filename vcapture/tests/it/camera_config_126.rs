@@ -198,14 +198,16 @@ fn the_ndi_library_is_the_sdk_until_it_is_set() {
         ["jxs", "version"]
     );
     assert_eq!(CameraConfig::from_json(&c.to_file()), Ok(c));
-    assert_eq!(
-        ours.to_file(),
-        format!("{:#}\n", serde_json::to_value(&ours).unwrap())
-    );
-    assert_eq!(
-        CameraConfig::from_file(&ours.to_file()),
-        Ok((ours, Vec::new()))
-    );
+    // and one that knows only the first of them warns about the other
+    let of_file = |c: &CameraConfig| {
+        let file = serde_json::from_str::<Value>(&c.to_file()).unwrap();
+        file["ndi"].clone()
+    };
+    assert_eq!(of_file(&ours), json!({"library": "nstack"}));
+    assert_eq!(of_file(&monitor), json!({"monitor_library": "nstack"}));
+    for c in [ours, monitor] {
+        assert_eq!(CameraConfig::from_file(&c.to_file()), Ok((c, Vec::new())));
+    }
 }
 
 /// vstack#159: without this a camera that goes back to an older version loses its JPEG XS target.
