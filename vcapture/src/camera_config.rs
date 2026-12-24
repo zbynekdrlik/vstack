@@ -1,7 +1,7 @@
 //! vstack#126 -- the settings of this camera that dcontroller sets over the rig-service contract
 //! (`GET`/`PUT /api/config`, `GET /api/schema`, docs/rig-service-contract.md §1): where the JPEG XS
-//! picture goes, its resends and its bits per pixel. Pure: the file and the running link are
-//! [`crate::config_api`]'s.
+//! picture goes, its resends and its bits per pixel, and which library sends its NDI (vstack#154).
+//! Pure: the file and the running link are [`crate::config_api`]'s.
 
 use camera_box_jxs::jxs_link::assembler::MAX_HOLD_MS;
 use serde::{Deserialize, Serialize};
@@ -18,13 +18,43 @@ pub const HOST_MAX: usize = 253;
 /// The longest rig name of a machine.
 pub const NAME_MAX: usize = 63;
 
-/// The whole config. Every key is required and an unknown one refused: a PUT replaces it all, so a
-/// forgotten key must never pass for a wanted default.
+/// The whole config. An unknown key is refused, and all but `ndi` are required: a PUT replaces it
+/// all, so a forgotten key must never pass for a wanted default. `ndi` came later (v1.9.43), and a
+/// config without it is from before.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CameraConfig {
     pub version: u32,
     pub jxs: JxsTarget,
+    #[serde(default)]
+    pub ndi: NdiSettings,
+}
+
+/// The camera's NDI source.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct NdiSettings {
+    pub library: SenderLibrary,
+}
+
+/// Which library sends the camera's NDI (vstack#154).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SenderLibrary {
+    /// NDI's own.
+    #[default]
+    Sdk,
+    /// Ours. The box needs its file, `libnstack.so`.
+    Nstack,
+}
+
+impl SenderLibrary {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sdk => "the NDI SDK",
+            Self::Nstack => "nstack",
+        }
+    }
 }
 
 /// The JPEG XS link.
@@ -67,9 +97,21 @@ fn is_name(s: &str) -> bool {
 }
 
 impl CameraConfig {
-    /// A PUT's body or the saved file; the error names the field.
+    /// A PUT's body; the error names the field.
     pub fn from_json(text: &str) -> Result<Self, String> {
-        let c: Self = serde_json::from_str(text).map_err(|e| format!("config: {e}"))?;
+        Self::from_value(serde_json::from_str(text).map_err(|e| format!("config: {e}"))?)
+    }
+
+    /// The saved file, which a newer version may have written: what this one does not know is left
+    /// out, and its paths come with the config (vstack#159).
+    pub fn from_file(text: &str) -> Result<(Self, Vec<String>), String> {
+        let mut v = serde_json::from_str(text).map_err(|e| format!("config: {e}"))?;
+        let left_out = rig_service::take_unknown(&mut v, &schema());
+        Ok((Self::from_value(v)?, left_out))
+    }
+
+    fn from_value(v: Value) -> Result<Self, String> {
+        let c: Self = serde_json::from_value(v).map_err(|e| format!("config: {e}"))?;
         c.validate()?;
         Ok(c)
     }
@@ -109,11 +151,21 @@ impl CameraConfig {
         Ok(())
     }
 
-    /// The JSON the file holds and the API answers.
+    /// The JSON the API answers.
     pub fn to_json(&self) -> String {
         let mut s = serde_json::to_string_pretty(self).expect("a config always serializes");
         s.push('\n');
         s
+    }
+
+    /// The JSON the file holds: without `ndi` while it says nothing but the default. A version before
+    /// 1.9.43 refuses a file with that key, and the camera would lose its JPEG XS target on a step back.
+    pub fn to_file(&self) -> String {
+        let mut v = serde_json::to_value(self).expect("a config always serializes");
+        if self.ndi == NdiSettings::default() {
+            v.as_object_mut().map(|c| c.remove("ndi"));
+        }
+        format!("{v:#}\n")
     }
 
     pub fn etag(&self) -> String {
@@ -139,6 +191,7 @@ impl CameraConfig {
                 resend_hold_ms,
                 bpp_max,
             },
+            ndi: NdiSettings::default(),
         };
         let target = match target {
             Ok(None) => return (off, None),
@@ -167,7 +220,7 @@ pub fn schema() -> Value {
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "Camera config",
-        "description": "What this camera sends over JPEG XS and where (vstack#126).",
+        "description": "What this camera sends over JPEG XS and where, and how it sends NDI (vstack#126).",
         "type": "object",
         "additionalProperties": false,
         "required": ["version", "jxs"],
@@ -219,6 +272,20 @@ pub fn schema() -> Value {
                         "unit": "bpp",
                         "minimum": 1,
                         "maximum": BPP_MAX
+                    }
+                }
+            },
+            "ndi": {
+                "title": "NDI",
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "library": {
+                        "title": "NDI library",
+                        "description": "sdk = NDI's own library; nstack = ours, which writes every receiver that comes, goes or falls behind into the log. The box needs its file: without it the camera sends with NDI's own, and the status says so. A change breaks the NDI picture for about a second, never JPEG XS.",
+                        "type": "string",
+                        "enum": ["sdk", "nstack"],
+                        "default": SenderLibrary::default()
                     }
                 }
             }

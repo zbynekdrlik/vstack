@@ -2,8 +2,10 @@
 //! saved first, applied to the running link, read back in the status.
 
 use camera_box::cambox_video_http::{serve_api, Request};
-use camera_box::cambox_video_stats::{render_json, CamboxVideoCounters, JxsWindow, NodeMeta};
-use camera_box::camera_config::{schema, CameraConfig, JxsTarget};
+use camera_box::cambox_video_stats::{
+    render_json, CamboxVideoCounters, CounterSnapshot, JxsWindow, NodeMeta,
+};
+use camera_box::camera_config::{schema, CameraConfig, JxsTarget, NdiSettings, SenderLibrary};
 use camera_box::config_api::{save, ConfigApi, Running};
 use camera_box::jxs_switch::{self, JxsFeed};
 use serde_json::{json, Value};
@@ -20,6 +22,7 @@ fn config(host: &str, port: u16) -> CameraConfig {
             resend_hold_ms: 27,
             bpp_max: 8,
         },
+        ndi: NdiSettings::default(),
     }
 }
 
@@ -155,6 +158,87 @@ fn a_saved_config_wins_over_the_drop_in_and_a_broken_one_does_not() {
                 .unwrap()
                 .starts_with(&dir.path().display().to_string())
     );
+}
+
+/// vstack#154: the library for NDI came with 1.9.43.
+#[test]
+fn the_ndi_library_is_the_sdk_until_it_is_set() {
+    let c = config("strih.lan", 7003);
+    let mut ours = c.clone();
+    ours.ndi.library = SenderLibrary::Nstack;
+    let of = |c: &CameraConfig| serde_json::from_str::<Value>(&c.to_json()).unwrap()["ndi"].clone();
+    assert_eq!(of(&c), json!({"library": "sdk"}));
+    assert_eq!(of(&ours), json!({"library": "nstack"}));
+    assert_eq!(CameraConfig::from_json(&ours.to_json()), Ok(ours.clone()));
+    let library = &schema()["properties"]["ndi"]["properties"]["library"];
+    assert_eq!(library["enum"], json!(["sdk", "nstack"]));
+    assert_eq!(library["default"], "sdk");
+
+    // a version before it refuses the key: the file has it only when it says something
+    let before: Value = serde_json::from_str(&c.to_file()).unwrap();
+    assert_eq!(
+        before.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["jxs", "version"]
+    );
+    assert_eq!(CameraConfig::from_json(&c.to_file()), Ok(c));
+    assert_eq!(
+        ours.to_file(),
+        format!("{:#}\n", serde_json::to_value(&ours).unwrap())
+    );
+    assert_eq!(
+        CameraConfig::from_file(&ours.to_file()),
+        Ok((ours, Vec::new()))
+    );
+}
+
+/// vstack#159: without this a camera that goes back to an older version loses its JPEG XS target.
+#[test]
+fn a_file_from_a_newer_version_keeps_what_is_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.json");
+    let mut newer = serde_json::to_value(config("10.77.8.22", 7003)).unwrap();
+    newer["jxs"]["fec"] = json!(true);
+    newer["ndi"]["library"] = json!("quic");
+    save(&file, &newer.to_string()).unwrap();
+    let r = Running::load(&file, (config("strih.lan", 7003), None));
+    assert_eq!(r.config, config("10.77.8.22", 7003));
+    assert_eq!(r.source(), "saved");
+    let version = env!("CARGO_PKG_VERSION");
+    let left_out = "jxs.fec, ndi.library (\"quic\")";
+    let said = format!("used without what vcapture {version} does not know: {left_out}");
+    assert_eq!(r.error, Some(format!("{}: {said}", file.display())));
+    // a PUT is refused as before
+    let e = CameraConfig::from_json(&newer.to_string()).unwrap_err();
+    assert!(e.contains("fec"), "{e}");
+}
+
+#[test]
+fn a_put_changes_the_library_and_leaves_the_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.json");
+    let r = rig(file.clone());
+    r.started(1);
+    let sent = |library: SenderLibrary| Ok::<_, String>(library);
+    assert_eq!(r.api.ndi_library().open(sent), Ok(SenderLibrary::Sdk));
+    let mut c = r.api.running().config;
+    c.ndi.library = SenderLibrary::Nstack;
+    let (status, v) = r.ask("PUT", "/api/config", None, &c.to_json());
+    assert_eq!((status, &v["ndi"]["library"]), (200, &json!("nstack")));
+    let followed = r.api.ndi_library().follow(|l| sent(l).map(drop));
+    assert_eq!(followed, Some((SenderLibrary::Nstack, Ok(()))));
+    assert_eq!(r.starts.lock().unwrap().len(), 1, "JPEG XS runs on");
+    let saved = Running::load(&file, (config("x", 1), None));
+    assert_eq!(saved.config, c);
+    // a PUT from before the key: back to the SDK
+    let (status, _) = r.ask(
+        "PUT",
+        "/api/config",
+        None,
+        &config("strih.lan", 7003).to_file(),
+    );
+    assert_eq!(status, 200);
+    let followed = r.api.ndi_library().follow(|l| sent(l).map(drop));
+    assert_eq!(followed, Some((SenderLibrary::Sdk, Ok(()))));
 }
 
 #[test]
@@ -317,7 +401,7 @@ fn a_new_link_starts_its_counters_anew_and_the_nodes_total_goes_on() {
     c.note_jxs_link_changed();
     let s = c.snapshot();
     assert!(s.jxs_since_mono_ms >= 5);
-    let zero = camera_box::cambox_video_stats::CounterSnapshot {
+    let zero = CounterSnapshot {
         now_mono_ms: s.now_mono_ms,
         jxs_since_mono_ms: s.jxs_since_mono_ms,
         jxs_dropped_before: 2,
@@ -337,7 +421,7 @@ fn the_status_gives_a_new_link_its_grace_and_names_a_refused_config() {
     use camera_box::cambox_status::{judge, render_route, Health, STATUS_GRACE_MS};
     let mut m = meta();
     m.jxs_target = Some("strih.lan:7003".into());
-    let mut s = camera_box::cambox_video_stats::CounterSnapshot {
+    let mut s = CounterSnapshot {
         now_mono_ms: 1_000_000,
         window_mono_ms: Some(999_000),
         window_fps_milli: Some(50_000),
@@ -372,6 +456,35 @@ fn the_status_gives_a_new_link_its_grace_and_names_a_refused_config() {
         (&json!("bad file"), &json!("warn"))
     );
     assert_eq!(v["problems"], json!(["the camera's settings: bad file"]));
+    // NDI with another library than the config's (vstack#154)
+    let mut ndi = s.clone();
+    ndi.ndi_library = (Some(SenderLibrary::Nstack), None);
+    let status = |s: &CounterSnapshot, on| -> Value {
+        let config = Some(("saved", None));
+        serde_json::from_str(&render_route("/api/status", &m, s, 0, none, config, on).unwrap())
+            .unwrap()
+    };
+    let v = status(&ndi, on);
+    assert_eq!(
+        (&v["ndi_library"], &v["health"]),
+        (&json!("nstack"), &json!("ok"))
+    );
+    ndi.ndi_library = (
+        Some(SenderLibrary::Sdk),
+        Some("nstack cannot be used: x".into()),
+    );
+    let v = status(&ndi, on);
+    assert_eq!(
+        (&v["ndi_library"], &v["health"]),
+        (&json!("sdk"), &json!("warn"))
+    );
+    let why = "NDI goes out with the NDI SDK: nstack cannot be used: x";
+    assert_eq!(v["problems"], json!([why]));
+    let off = status(&ndi, (rig_service::PowerState::Off, None));
+    assert_eq!(
+        (&off["ndi_library"], &off["health"]),
+        (&Value::Null, &json!("ok"))
+    );
     // a warning never hides a bad node
     s.window_mono_ms = Some(0);
     let v: Value = serde_json::from_str(

@@ -78,6 +78,12 @@ pub fn judge(meta: &NodeMeta, s: &CounterSnapshot) -> (Health, Vec<String>) {
         )),
         Some(_) => judge_window(meta, s, &mut found),
     }
+    if let (Some(sends), Some(why)) = &s.ndi_library {
+        found.push((
+            Health::Warn,
+            format!("NDI goes out with {}: {why}", sends.name()),
+        ));
+    }
     if let Some(target) = &meta.jxs_target {
         judge_jxs(target, s, &mut found);
     }
@@ -348,6 +354,7 @@ pub fn render_status(
         "state": state,
         "switchable": true,
         "node": meta.node,
+        "ndi_library": s.ndi_library.0.filter(|_| state == PowerState::On),
         "links": link.into_iter().collect::<Vec<_>>(),
     })
 }

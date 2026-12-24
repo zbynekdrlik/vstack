@@ -6,9 +6,10 @@ use std::sync::Arc;
 use tokio::signal;
 use tracing_subscriber::EnvFilter;
 
+use camera_box::camera_config::SenderLibrary;
 use camera_box::capture::VideoCapture;
 use camera_box::config::{Config, DisplayConfig};
-use camera_box::ndi::NdiSender;
+use camera_box::ndi::{NdiLibrary, NdiSender};
 use camera_box::ndi_display::{self, NdiDisplayConfig};
 #[cfg(feature = "probe")]
 use camera_box::probe::genlock::SubmitError;
@@ -528,6 +529,29 @@ impl CaptureSide {
     }
 }
 
+/// Goes over to another library as a start of the camera would: the threads that it starts then have
+/// the same `cores` and no realtime priority of the `ndi-send` thread, and loading it holds up no
+/// JPEG XS thread. The caller waits, NDI is without a picture meanwhile.
+fn change_library(sender: &mut NdiSender, to: SenderLibrary, cores: &[usize]) -> Result<()> {
+    std::thread::scope(|s| {
+        let change = s.spawn(|| {
+            camera_box::affinity::pin_current_thread_to(cores);
+            sender.change_library(sender_library(to))
+        });
+        change
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("the change panicked")))
+    })
+}
+
+/// The config's word for a library, for `av-ndi` (vstack#154).
+fn sender_library(library: SenderLibrary) -> NdiLibrary {
+    match library {
+        SenderLibrary::Sdk => NdiLibrary::Sdk,
+        SenderLibrary::Nstack => NdiLibrary::Nstack,
+    }
+}
+
 fn run_capture_loop(
     side: &CaptureSide,
     running: &Arc<AtomicBool>,
@@ -803,7 +827,13 @@ fn run_capture_loop(
     }
 
     // Create NDI sender with configured name and the (genlock or capture) rate
-    let mut sender = NdiSender::new(ndi_name, send_rate)?;
+    let mut sender = side
+        .config_api
+        .ndi_library()
+        .open(|library| NdiSender::with_library(sender_library(library), ndi_name, send_rate))?;
+    if let (_, Some(why)) = side.config_api.ndi_library().now() {
+        tracing::warn!("NDI sender: {why} (vstack#154)");
+    }
     if genlock_fps.is_some() {
         sender.set_external_pacing(true);
     }
@@ -906,6 +936,9 @@ fn run_capture_loop(
     let power = Arc::clone(&side.power);
     let preview_tap_capture = Arc::clone(&preview_tap);
     let capture_thread = std::thread::Builder::new().name("capture".into());
+    let config_api = Arc::clone(&side.config_api);
+    // this thread made the NDI sender
+    let sender_cores = camera_box::affinity::current_thread_cores().unwrap_or_default();
     let capture_handle = capture_thread.spawn(move || {
         // Apply real-time optimizations BEFORE entering the capture loop
         apply_realtime_optimizations();
@@ -1271,7 +1304,21 @@ fn run_capture_loop(
                             tracing::error!("Failed to send frame: {}", e);
                         }
                     },
-                    |sender: &mut NdiSender| {
+                    move |sender: &mut NdiSender| {
+                        // vstack#154 — the config wants another library: go over to it. The
+                        // receivers are without a picture for about a second, the capture and
+                        // JPEG XS go on.
+                        let change = |to| change_library(sender, to, &sender_cores);
+                        match config_api.ndi_library().follow(change) {
+                            Some((to, Ok(()))) => {
+                                tracing::info!("NDI sender: now with {} (vstack#154)", to.name());
+                            }
+                            Some((to, Err(e))) => tracing::warn!(
+                                "NDI sender: {} cannot be used, the old library goes on: {e:#} (vstack#154)",
+                                to.name()
+                            ),
+                            None => {}
+                        }
                         // #297 — re-announce the NDI sender if the host's usable network changed
                         // (boot race / link flap), so the NDI finders rediscover this box.
                         // Throttled inside to REANNOUNCE_POLL_INTERVAL; a stable network is a
