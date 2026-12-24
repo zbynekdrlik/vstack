@@ -43,10 +43,10 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 /// The [`End`] that the limit is for.
 static LIMITED: AtomicUsize = AtomicUsize::new(0);
 
-/// Removes the mark of `end` if it stands: the process ends for a reason that has nothing to do with
+/// Removes the marks that stand: the process ends for a reason that has nothing to do with
 /// the library that starts there. Safe in a signal handler.
-pub fn take_back(end: End) {
-    take_back_at(end as usize);
+pub fn take_back() {
+    (0..STANDING.len()).for_each(take_back_at);
 }
 
 fn take_back_at(end: usize) {
@@ -236,8 +236,6 @@ mod tests {
         // one that a process before this one left
         std::fs::write(&mark.file, "ours").unwrap();
         assert!(mark.names("ours") && !mark.names("another"));
-        take_back(End::Monitor);
-        assert!(mark.names("ours"), "nothing starts now");
         mark.clear();
         assert!(!mark.names("ours"));
     }
@@ -250,10 +248,34 @@ mod tests {
         let sender = StartMark::new(End::Sender, dir.path().join("sender"));
         let monitor = StartMark::new(End::Monitor, dir.path().join("monitor"));
         let _both = (sender.put("ours").unwrap(), monitor.put("ours").unwrap());
-        take_back(End::Monitor);
-        assert_eq!(
-            (dir_has(&sender, "ours"), monitor.file.exists()),
-            (true, false)
-        );
+        take_back();
+        assert!(!sender.file.exists() && !monitor.file.exists());
+        // nor by a start that begins while the process is on its way out
+        assert!(monitor.run("ours", || panic!("it started")).is_err());
+        assert!(!monitor.file.exists());
+    }
+
+    #[test]
+    fn a_mark_of_a_process_before_this_one_is_not_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = StartMark::new(End::Monitor, dir.path().join("mark"));
+        std::fs::write(&mark.file, "ours").unwrap();
+        take_back();
+        assert!(mark.names("ours"));
+    }
+
+    /// Review of v1.9.45: a card that refuses at once ended the process while the mark was written.
+    #[test]
+    fn no_mark_stays_that_goes_up_while_the_process_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = StartMark::new(End::Monitor, dir.path().join("mark"));
+        let refused = std::thread::scope(|s| {
+            let up_and_down = s.spawn(|| (0..20_000).any(|_| mark.put("ours").is_err()));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            take_back();
+            up_and_down.join().unwrap()
+        });
+        assert!(refused, "no start after the end");
+        assert!(!mark.file.exists());
     }
 }

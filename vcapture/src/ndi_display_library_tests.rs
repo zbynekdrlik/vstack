@@ -6,7 +6,7 @@ use crate::start_mark::End;
 use std::path::Path;
 
 /// A library in place of NDI's: one source, "TEST (monitor)", whose pictures are all `grey`. A file
-/// beside it takes something away: `gone` the source, `no-receiver` the receiver. In `<file>.log` it
+/// beside it takes something away: `gone` the source, `no-receiver` the receiver, `dark` the pictures. In `<file>.log` it
 /// says whether the mark stood at each receiver's start, at its first picture and at its second.
 fn stand_in(folder: &Path, file: &str, grey: u8) {
     let mut code = format!(
@@ -41,6 +41,7 @@ fn stand_in(folder: &Path, file: &str, grey: u8) {
         }}
         int NDIlib_recv_capture_v3(void *r, picture *p, void *a, void *m, uint32_t ms) {{
             usleep(5000);
+            if (HERE("dark")) return 0;
             if (++pictures <= 2) note(pictures == 1 ? "first" : "second");
             memset(p, 0, sizeof *p);
             memset(DATA, {grey}, sizeof DATA);
@@ -274,6 +275,37 @@ fn a_whole_picture_ends_the_mark_too() {
     assert!(!receiver.moves_on());
     b.feed.library.want(Library::Sdk);
     assert!(receiver.moves_on());
+}
+
+/// Review of v1.9.45: a source that is there and sends nothing kept the mark up for ever, and whatever
+/// ended vcapture then was blamed on the library.
+#[test]
+fn the_mark_does_not_stand_for_a_source_without_a_picture() {
+    let b = Bench::new(Library::Nstack);
+    let mark = b.dir.path().join("mark");
+    b.put("dark");
+    b.run(|| {
+        until(|| b.log("libnstack.so") == "start marked\n");
+        until(|| !mark.exists());
+        // it ran for a while: no mark for the next one
+        b.reconnect(|| {});
+        until(|| b.log("libnstack.so") == "start marked\nstart\n");
+        b.remove("dark");
+        b.shows(OURS);
+        assert_eq!(b.feed.library.now(), (Some(Library::Nstack), None));
+    });
+}
+
+/// Off, or another library is set, just before a search: that says nothing about the library.
+#[test]
+fn a_search_that_is_stopped_refuses_no_library() {
+    let b = Bench::new(Library::Nstack);
+    b.running.store(false, Ordering::Relaxed);
+    let (mut resolution, mut strih) = (None, None);
+    let connected =
+        connect_preview_receiver(&b.feed, &b.running, None, &mut resolution, &mut strih);
+    assert!(connected.is_err());
+    assert_eq!(b.feed.library.now(), (Some(Library::Nstack), None));
 }
 
 /// Review of v1.9.45: the camera went on with a library that had received before, for ever and
