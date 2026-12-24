@@ -17,7 +17,7 @@ pub const START_LIMIT_S: u32 = 10;
 /// The process ends with it at the limit: systemd starts it again.
 pub const EXIT_CODE: c_int = 82;
 
-/// The end of the camera's NDI that starts a library. Each has a mark of its own.
+/// The end of a program's NDI that starts a library. Each has a mark of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
     Sender,
@@ -183,7 +183,7 @@ impl StartMark {
         // its drop needs the count
         let standing = Standing(self);
         if ends() {
-            return Err("vcapture ends".into());
+            return Err("the program ends".into());
         }
         Ok(standing)
     }

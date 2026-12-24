@@ -1,11 +1,12 @@
-//! vstack#154 -- which library one end of the camera's NDI uses, the sender or the monitor's receivers:
-//! what the config wants, what is used now, and why it is not the same. Shared by the settings' API, the
-//! threads that own that end and the status. The sender and the receivers come in as closures.
+//! vstack#154 -- which library one end of a program's NDI uses, its sender or its receivers: what the
+//! config wants, what is used now, and why it is not the same. Shared by the settings' API, the threads
+//! that own that end and the status. The sender comes in as a closure.
 //!
-//! A library that hangs or crashes at its start would take the capture and JPEG XS with it, at each
-//! start again, and nothing inside the process holds it: it may have a lock that the SDK needs too, or
-//! the loader's. So any library but the SDK starts under a mark on the disk, with a limit that ends the
-//! process ([`crate::start_mark`]), and a vcapture that finds the mark leaves that library alone.
+//! A library that hangs or crashes at its start would take the whole program with it (vcapture's capture
+//! and JPEG XS, vdisplay's screens and API), at each start again, and nothing inside the process holds
+//! it: it may have a lock that the SDK needs too, or the loader's. So any library but the SDK starts
+//! under a mark on the disk, with a limit that ends the process ([`crate::start_mark`]), and a process
+//! that finds the mark leaves that library alone.
 
 use crate::library::NdiLibrary as Library;
 use crate::ndi::{NdiReceiver, RecvOptions};
@@ -79,19 +80,19 @@ impl NdiLibraryChoice {
         self.mark.clear();
     }
 
-    /// The camera is off: nothing is used, and the next start tries what is wanted, but not a library
-    /// that ended a vcapture.
+    /// The program's function is off: nothing is used, and the next start tries what is wanted, but not
+    /// a library that ended a process.
     pub fn stopped(&self) {
         let mut s = self.lock();
         s.used = None;
         s.refused = self.mark.names(s.wanted.name()).then(|| {
-            "vcapture ended while it started; to try it again, set the library to sdk and back"
+            "its last start ended the program; to try it again, set the library to sdk and back"
                 .to_string()
         });
     }
 
-    /// The camera starts: a sender of the wanted library, or of the NDI SDK when that cannot be used,
-    /// so a missing file never costs the camera its NDI.
+    /// The function starts: a sender of the wanted library, or of the NDI SDK when that cannot be used,
+    /// so a missing file never costs the program its NDI.
     pub fn open<S, E: Display>(
         &self,
         mut open: impl FnMut(Library) -> Result<S, E>,
@@ -123,7 +124,7 @@ impl NdiLibraryChoice {
         let name = library.name();
         // before the start: at the limit nothing can be written any more
         tracing::info!(
-            "{}: {name} starts; after {START_LIMIT_S} s without an end vcapture ends (exit {EXIT_CODE}) and comes back with the NDI SDK (vstack#154)",
+            "{}: {name} starts; after {START_LIMIT_S} s without an end the program ends (exit {EXIT_CODE}) and comes back with the NDI SDK (vstack#154)",
             self.mark.end().name()
         );
         self.mark.run(name, start)?.map_err(|e| format!("{e:#}"))
@@ -227,7 +228,7 @@ impl NdiLibraryChoice {
     }
 
     /// Until the first receiver [works](Self::works) the mark stands, without a limit: a hang ends no
-    /// more than the receiver, but a crash ends vcapture.
+    /// more than the receiver, but a crash ends the program.
     fn first_receiver(&self, library: Library) -> Option<Standing<'_>> {
         let s = self.lock();
         if library == Library::Sdk || (s.proven && s.used == Some(library)) {
@@ -307,7 +308,7 @@ impl Receiver<'_> {
     }
 
     /// After each look for a picture. The first one takes the mark down, or a while without a crash: a
-    /// source that sends nothing is no fault, and what ends vcapture later is not the library's. A first
+    /// source that sends nothing is no fault, and what ends the program later is not the library's. A first
     /// picture that crashes after that costs a start more: the next one meets it with the mark up, unless
     /// it is late again.
     pub fn goes_on(&mut self, picture: bool) {
