@@ -661,3 +661,39 @@ fn a_wall_has_one_reserve_and_no_sound() {
     let e = two.validate().unwrap_err();
     assert!(e.contains("audio.source"), "{e}");
 }
+
+/// vstack#159: a file that a newer version saved, after a step back to this one.
+#[test]
+fn a_file_is_read_without_what_is_not_known_and_a_put_is_not() {
+    let mut ours = Config::default();
+    ours.cpus = Some(vec![1, 2]);
+    let mut screen = ScreenConfig::default();
+    screen.video.ndi_source = Some("STRIH-SNV (program)".into());
+    ours.screens.insert("HDMI-A-2".into(), screen);
+    let nothing = Vec::<String>::new();
+    assert_eq!(
+        Config::from_file(&ours.to_json()),
+        Ok((ours.clone(), nothing.clone()))
+    );
+
+    let mut newer: serde_json::Value = serde_json::from_str(&ours.to_json()).unwrap();
+    newer["sleep"] = serde_json::json!({"at": "22:00"});
+    newer["screens"]["HDMI-A-2"]["video"]["sharpness"] = 3.into();
+    newer["screens"]["auto"]["zoom"] = 1.into();
+    let left_out = [
+        "screens.HDMI-A-2.video.sharpness",
+        "screens.auto.zoom",
+        "sleep",
+    ];
+    let read = Config::from_file(&newer.to_string());
+    assert_eq!(read, Ok((ours, left_out.map(String::from).to_vec())));
+    let put = Config::from_json(&newer.to_string()).unwrap_err();
+    assert!(put.contains("unknown field"), "{put}");
+
+    // the format of before, and one that is not known
+    let v1 = r#"{"version": 1, "audio": {"gain_db": 12}}"#;
+    let from_json = Config::from_json(v1).unwrap();
+    assert_eq!(Config::from_file(v1), Ok((from_json, nothing)));
+    let v3 = Config::from_file(r#"{"version": 3, "sleep": 1}"#).unwrap_err();
+    assert!(v3.contains("unknown field `sleep`"), "{v3}");
+}
