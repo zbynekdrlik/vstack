@@ -589,6 +589,16 @@ fn uyvy_stride(width: u32) -> u32 {
     width * 2
 }
 
+/// How every sender of ours is made.
+fn create_settings(name: &CStr) -> NDIlib_send_create_t {
+    NDIlib_send_create_t {
+        p_ndi_name: name.as_ptr(),
+        p_groups: ptr::null(),
+        clock_video: false, // Disable for lowest latency (no frame pacing)
+        clock_audio: false,
+    }
+}
+
 #[path = "ndi_send_port.rs"]
 mod send_port;
 
@@ -634,15 +644,8 @@ impl NdiSender {
     fn with_lib(lib: NdiLib, name: &str, frame_rate: FrameRate) -> Result<Self> {
         let ndi_name = CString::new(name).unwrap();
 
-        let create_settings = NDIlib_send_create_t {
-            p_ndi_name: ndi_name.as_ptr(),
-            p_groups: ptr::null(),
-            clock_video: false, // Disable for lowest latency (no frame pacing)
-            clock_audio: false,
-        };
-
         let instance = SendInstance::new(lib, ptr::null_mut());
-        let sender = instance.send_create(&create_settings);
+        let sender = instance.send_create(&create_settings(&ndi_name));
         if sender.is_null() {
             anyhow::bail!("Failed to create NDI sender");
         }
@@ -677,6 +680,32 @@ impl NdiSender {
             has_avx2,
             external_pacing: false,
         })
+    }
+
+    /// The source goes on from another library (vstack#154), under its name and, since the old one
+    /// lets go of it first, on its port: receivers come back by themselves. After an error it goes on
+    /// from the old one. A [`Self::handle`] of before belongs to the sender that ended: take a new one.
+    pub fn change_library(&mut self, library: NdiLibrary) -> Result<()> {
+        self.change_lib(NdiLib::open(library)?)
+    }
+
+    fn change_lib(&mut self, lib: NdiLib) -> Result<()> {
+        let next = SendInstance::new(lib, ptr::null_mut());
+        self.instance.close();
+        let settings = create_settings(&self.ndi_name);
+        let sender = next.send_create(&settings);
+        if !sender.is_null() {
+            *next.exclusive() = sender;
+            self.instance = next;
+            return Ok(());
+        }
+        let again = self.instance.send_create(&settings);
+        *self.instance.exclusive() = again;
+        if again.is_null() {
+            // the next look at the network then makes it
+            self.reannounce.mark_down();
+        }
+        anyhow::bail!("Failed to create NDI sender");
     }
 
     /// A handle for the sound and the number of receivers, usable from any thread next to the
@@ -776,12 +805,6 @@ impl NdiSender {
     /// left unchanged (via `record_reannounce_attempt(_, false)`) so the next poll RETRIES the
     /// create, and this returns Err for the caller to log.
     fn reannounce_now(&mut self, current: crate::reannounce::NetworkSignature) -> Result<bool> {
-        let create_settings = NDIlib_send_create_t {
-            p_ndi_name: self.ndi_name.as_ptr(),
-            p_groups: ptr::null(),
-            clock_video: false, // match new(): no internal pacing
-            clock_audio: false,
-        };
         // #297/#317 — destroy-FIRST then same-name create, via the test-seam dance so the
         // load-bearing ordering + null-handle safety are locked by unit tests (no real NDI). On
         // success the dance has already swapped the sender to the new handle and advanced the
@@ -789,7 +812,7 @@ impl NdiSender {
         let created_ok = reannounce_dance(
             &*self.instance,
             &mut self.instance.exclusive(),
-            &create_settings,
+            &create_settings(&self.ndi_name),
             &mut self.reannounce,
             current,
         );
