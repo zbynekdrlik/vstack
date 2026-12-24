@@ -8,10 +8,10 @@
 //!
 //! The first `black` seconds are black, as from a program that starts anew (vstack#148).
 //!
-//! `cargo run --release -p av-ndi --example ndi_wall -- [outputs] [secs] [black]`
+//! `cargo run --release -p av-ndi --example ndi_wall -- [outputs] [secs] [black] [sdk|nstack]`
 
 use av_capture::capture::FrameRate;
-use av_ndi::ndi::NdiSender;
+use av_ndi::ndi::{NdiLibrary, NdiSender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const W: usize = 1920;
@@ -53,6 +53,11 @@ fn main() -> anyhow::Result<()> {
     let outputs: usize = args.next().map(|a| a.parse()).transpose()?.unwrap_or(3);
     let secs: u64 = args.next().map(|a| a.parse()).transpose()?.unwrap_or(60);
     let black: u64 = args.next().map(|a| a.parse()).transpose()?.unwrap_or(0);
+    let library = match args.next().as_deref() {
+        None | Some("sdk") => NdiLibrary::Sdk,
+        Some("nstack") => NdiLibrary::Nstack,
+        Some(other) => anyhow::bail!("{other}: sdk or nstack"),
+    };
     let rate = FrameRate {
         numerator: FPS as u32,
         denominator: 1,
@@ -61,7 +66,7 @@ fn main() -> anyhow::Result<()> {
     let threads: Vec<_> = (1..=outputs)
         .map(|n| {
             std::thread::spawn(move || -> anyhow::Result<u64> {
-                let mut sender = NdiSender::new(&format!("WALL-{n}"), rate)?;
+                let mut sender = NdiSender::with_library(library, &format!("WALL-{n}"), rate)?;
                 let clean = background(n);
                 let mut picture = clean.clone();
                 let (mut total, mut late, mut worst) = (0, 0, Duration::ZERO);

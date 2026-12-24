@@ -623,7 +623,12 @@ pub struct NdiSender {
 impl NdiSender {
     /// Create a new NDI sender with the specified source name and frame rate
     pub fn new(name: &str, frame_rate: FrameRate) -> Result<Self> {
-        Self::with_lib(NdiLib::load()?, name, frame_rate)
+        Self::with_library(NdiLibrary::Sdk, name, frame_rate)
+    }
+
+    /// [`Self::new`] over the library of the caller's choice (vstack#154).
+    pub fn with_library(library: NdiLibrary, name: &str, frame_rate: FrameRate) -> Result<Self> {
+        Self::with_lib(NdiLib::open(library)?, name, frame_rate)
     }
 
     fn with_lib(lib: NdiLib, name: &str, frame_rate: FrameRate) -> Result<Self> {
@@ -1688,7 +1693,12 @@ unsafe impl Send for NdiFinder {}
 
 impl NdiFinder {
     pub fn new() -> Result<Self> {
-        Self::with_lib(Arc::new(NdiLib::load()?))
+        Self::with_library(NdiLibrary::Sdk)
+    }
+
+    /// [`Self::new`] over the library of the caller's choice (vstack#154).
+    pub fn with_library(library: NdiLibrary) -> Result<Self> {
+        Self::with_lib(Arc::new(NdiLib::open(library)?))
     }
 
     fn with_lib(lib: Arc<NdiLib>) -> Result<Self> {
