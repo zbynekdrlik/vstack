@@ -314,6 +314,16 @@ mod tests {
         assert!(mark.names("ours"));
     }
 
+    /// Second review of PR #165: a camera goes on without the thread of its monitor.
+    #[test]
+    fn a_panic_that_ends_no_program_takes_the_mark_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = StartMark::new(End::Monitor, dir.path().join("mark"));
+        let start = || mark.run("ours", || panic!("the picture could not be drawn"));
+        assert!(std::thread::scope(|s| s.spawn(start).join()).is_err());
+        assert!(!mark.file.exists());
+    }
+
     /// A program that ends in its own way at a SIGTERM goes on to do so.
     #[test]
     fn a_program_s_own_end_stays() {
