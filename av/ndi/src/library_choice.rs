@@ -10,7 +10,7 @@
 //! under the mark too, each for a while: the first search, the first receiver, its first picture.
 
 use crate::library::NdiLibrary as Library;
-use crate::ndi::{NdiReceiver, RecvOptions};
+use crate::ndi::{NdiFinder, NdiReceiver, RecvOptions};
 use crate::preview_source::DiscoveredSource;
 use crate::start_mark::{End, Standing, StartMark, EXIT_CODE, START_LIMIT_S};
 use std::cell::{Cell, RefCell};
@@ -60,9 +60,9 @@ struct State {
     no_sdk: Option<String>,
     /// The last trial that what is used came through.
     passed: Option<First>,
-    /// The problem that the log has already, until what is wanted works: one that is tried again and
-    /// again is told once.
-    told: Option<String>,
+    /// The problem that the log has already, and what failed: one that is tried again and again is told
+    /// once, until that works.
+    told: Option<(First, String)>,
 }
 
 impl State {
@@ -212,17 +212,31 @@ impl NdiLibraryChoice {
             let whose = self.mark.end().name();
             tracing::info!("{whose}: now with {} (vstack#154)", used.name());
         }
-        self.tell();
+        self.tell(First::Search);
         used
     }
 
-    /// Tells the log a problem that it does not have yet.
-    fn tell(&self) {
-        let (_, problem) = self.now();
+    /// Tells the log that `what` failed, unless it has that problem already.
+    fn tell(&self, what: First) {
+        let (_, Some(why)) = self.now() else {
+            return;
+        };
+        let told = Some((what, why.clone()));
         let mut s = self.lock();
-        if let Some(why) = problem.filter(|why| s.told.as_ref() != Some(why)) {
+        if s.told != told {
             tracing::warn!("{}: {why} (vstack#154)", self.mark.end().name());
-            s.told = Some(why);
+            s.told = told;
+        }
+    }
+
+    /// What is used did `what`. When it is what the config wants, a problem with that, or with what comes
+    /// before it, is over.
+    fn works(&self, s: &mut State, what: First) {
+        let wanted = s.used == Some(s.wanted);
+        let over = s.told.take_if(|(failed, _)| wanted && *failed <= what);
+        if over.is_some() {
+            let (whose, name) = (self.mark.end().name(), s.wanted.name());
+            tracing::info!("{whose}: {name} works again (vstack#154)");
         }
     }
 
@@ -281,11 +295,24 @@ impl NdiLibraryChoice {
             Err(e) => {
                 // not for want of a source: the library gave no finder, or no receiver
                 if !stopped.get() && (found || !searched) {
-                    self.failed(library, &e);
+                    let what = if found {
+                        First::Receiver
+                    } else {
+                        First::Search
+                    };
+                    self.failed(library, what, &e);
                 }
                 Err(e)
             }
         }
+    }
+
+    /// A finder of the library that [`Self::for_search`] gave, for a list of the sources.
+    pub fn finder(&self, library: Library) -> anyhow::Result<NdiFinder> {
+        let finder = NdiFinder::with_library(library)
+            .inspect_err(|e| self.failed(library, First::Search, e))?;
+        self.works(&mut self.lock(), First::Search);
+        Ok(finder)
     }
 
     /// The mark while `library` is searched with for the first time by something other than
@@ -322,24 +349,21 @@ impl NdiLibraryChoice {
             let mut s = self.lock();
             if s.used == Some(t.library) {
                 s.passed = s.passed.max(Some(t.what));
-                if s.told.take().is_some() {
-                    let whose = self.mark.end().name();
-                    tracing::info!("{whose}: {} works again (vstack#154)", t.library.name());
-                }
+                self.works(&mut s, t.what);
             }
         }
     }
 
     /// `library` opens no longer, or gives no finder or no receiver. The SDK takes its place until it is
     /// chosen anew, or it is tried again because the SDK fails too.
-    pub fn failed(&self, library: Library, why: impl Display) {
+    fn failed(&self, library: Library, what: First, why: impl Display) {
         let why = format!("{why:#}");
         if library == Library::Sdk {
             let mut s = self.lock();
             s.no_sdk = s.refused.is_some().then_some(why);
         } else {
             self.note(library, Library::Sdk, Some(Refused::Failed(why)));
-            self.tell();
+            self.tell(what);
         }
     }
 
@@ -584,14 +608,14 @@ mod tests {
         assert!(c.moves_on(Sdk), "chosen anew");
         // it opened, and fails later
         assert_eq!(c.for_search(|_| there(Nstack).map(drop)), Nstack);
-        c.failed(Nstack, "no receiver");
+        c.failed(Nstack, First::Receiver, "no receiver");
         assert_eq!(c.receives(), refused("no receiver"));
         assert!(c.moves_on(Nstack), "also for a second receiver");
         assert_eq!(c.for_search(refuse), Sdk);
         assert_eq!(tried.get(), 1);
         // the SDK has nothing to go back to
         c.want(Sdk);
-        c.failed(Sdk, "no receiver");
+        c.failed(Sdk, First::Receiver, "no receiver");
         assert_eq!(c.receives(), (Some(Sdk), None));
     }
 
@@ -647,23 +671,28 @@ mod tests {
         let refused = "nstack cannot be used: no file";
         let problem = |rest: &str| Some(format!("{refused}{rest}"));
         assert_eq!(c.problem(), problem("; the NDI SDK is used"));
-        let told = || c.lock().told.clone();
+        let told = || c.lock().told.clone().map(|(_, why)| why);
+        let works = |what| c.works(&mut c.lock(), what);
         assert_eq!(told().as_deref(), Some(refused));
-        c.failed(Sdk, "none here");
+        works(First::Picture);
+        assert_eq!(told().as_deref(), Some(refused), "that was the SDK");
+        c.failed(Sdk, First::Search, "none here");
         assert_eq!(c.problem(), problem("; nor can the NDI SDK: none here"));
         assert!(!c.changes() && !c.moves_on(Sdk), "not before a pause");
         // still nothing, then its file is there
         assert_eq!(c.for_search(refuse), Sdk);
         assert_eq!(c.problem(), problem("; the NDI SDK is used"));
-        c.failed(Sdk, "none here");
+        c.failed(Sdk, First::Search, "none here");
         assert_eq!(c.for_search(load), Nstack);
         assert_eq!(c.problem(), None);
         assert_eq!(told().as_deref(), Some(refused), "it only began");
-        c.failed(Nstack, "no receiver");
+        c.failed(Nstack, First::Receiver, "no receiver");
         assert_eq!(told(), Some("nstack cannot be used: no receiver".into()));
-        c.failed(Sdk, "none here");
+        c.failed(Sdk, First::Search, "none here");
         c.for_search(load);
-        let mut trial = c.first_search(Nstack);
+        works(First::Search);
+        assert!(told().is_some(), "it was no receiver");
+        let mut trial = c.first(Nstack, First::Receiver);
         trial.as_mut().unwrap().since -= CRASHES_WITHIN;
         c.over(&mut trial);
         assert_eq!(told(), None, "the next one is news");
@@ -674,10 +703,10 @@ mod tests {
         let ended = c.problem().unwrap();
         assert!(ended.ends_with("sdk and back"), "{ended}");
         assert_eq!(c.for_search(load), Sdk);
-        c.failed(Sdk, "none here");
+        c.failed(Sdk, First::Search, "none here");
         assert_eq!(c.for_search(load), Sdk);
         // off and on, or chosen anew
-        c.failed(Sdk, "none here");
+        c.failed(Sdk, First::Search, "none here");
         c.stopped();
         assert_eq!(c.problem(), Some(ended));
         c.want(Nstack);
@@ -685,7 +714,7 @@ mod tests {
         // a config that wants the SDK has no other to try
         let (c, _dir) = choice(Sdk);
         c.for_search(load);
-        c.failed(Sdk, "none here");
+        c.failed(Sdk, First::Search, "none here");
         assert_eq!((c.problem(), c.now()), (None, (Some(Sdk), None)));
     }
 

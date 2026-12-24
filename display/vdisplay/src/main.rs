@@ -61,12 +61,7 @@ fn list_ndi(choice: &NdiLibraryChoice) -> Result<Vec<vdisplay::config::NdiSource
             of.set(vdisplay::pipeline::ndi_library(library));
             library
         },
-        || {
-            av_ndi::ndi::NdiFinder::with_library(of.get()).map_err(|e| {
-                choice.failed(of.get(), &e);
-                format!("ndi: {e:#}")
-            })
-        },
+        || choice.finder(of.get()).map_err(|e| format!("ndi: {e:#}")),
         |f, new| {
             let _mark = new.then(|| choice.first_search(of.get()));
             f.sources(vdisplay::api::ndi_wait_ms(new))

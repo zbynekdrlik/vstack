@@ -78,9 +78,17 @@ extern "C" fn too_long(_: c_int, info: *mut libc::siginfo_t, _: *mut c_void) {
         .for_each(take_back_at);
     const WHY: &[u8] =
         b"a library did not come back in time: the program ends and leaves it alone (vstack#154)\n";
-    // SAFETY: a signal handler may call both
+    let mut there = libc::pollfd {
+        fd: libc::STDERR_FILENO,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: a signal handler may call all three
     unsafe {
-        libc::write(libc::STDERR_FILENO, WHY.as_ptr().cast(), WHY.len());
+        // only with room for it: nothing may hold the end up
+        if libc::poll(&mut there, 1, 0) == 1 {
+            libc::write(libc::STDERR_FILENO, WHY.as_ptr().cast(), WHY.len());
+        }
         libc::_exit(EXIT_CODE)
     };
 }

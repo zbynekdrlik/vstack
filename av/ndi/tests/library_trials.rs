@@ -282,6 +282,12 @@ fn a_search_that_ends_is_the_library_s_fault_only_when_it_gave_nothing() {
         assert_eq!(refused(), Some(why));
         b.remove("gone");
         drop(b.search(Sdk, 20, || true).unwrap());
+        // a list of the sources tells it too
+        b.put("no-finder");
+        assert!(b.choice.finder(Sdk).is_err());
+        assert!(refused().unwrap().contains("; nor can the NDI SDK: "));
+        b.remove("no-finder");
+        assert!(b.choice.finder(Sdk).is_ok());
     }
     assert!(!b.marked());
 }
