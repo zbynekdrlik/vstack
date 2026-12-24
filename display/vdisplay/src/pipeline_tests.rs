@@ -918,6 +918,7 @@ fn the_receiver_asks_for_what_the_output_scans_out_and_the_stream_configured() {
         RecvOptions {
             color: RecvColor::UyvyBgra,
             bandwidth: RecvBandwidth::Highest,
+            library: NdiLibrary::Sdk,
         }
     );
     v.bandwidth = VideoBandwidth::Preview;
@@ -926,6 +927,7 @@ fn the_receiver_asks_for_what_the_output_scans_out_and_the_stream_configured() {
         RecvOptions {
             color: RecvColor::BgrxBgra,
             bandwidth: RecvBandwidth::Lowest,
+            library: NdiLibrary::Sdk,
         }
     );
     assert_eq!(
@@ -933,8 +935,11 @@ fn the_receiver_asks_for_what_the_output_scans_out_and_the_stream_configured() {
         RecvOptions {
             color: RecvColor::UyvyBgra,
             bandwidth: RecvBandwidth::Lowest,
+            library: NdiLibrary::Sdk,
         }
     );
+    v.library = VideoLibrary::Nstack;
+    assert_eq!(recv_options(&v, true).library, NdiLibrary::Nstack);
 }
 
 /// vstack#51: the input learns the screen's format once, at the first open or failure; a

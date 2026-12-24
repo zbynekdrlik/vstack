@@ -197,6 +197,24 @@ test("the NDI stream choice is saved and applied, the full picture by default", 
   expect(consoleLines).toEqual([]);
 });
 
+test("the library that receives is saved and applied, NDI's own by default", async ({ page, request }) => {
+  await open(page);
+  await expect(page.locator("select[name=library]")).toHaveValue("sdk");
+  await page.locator("select[name=library]").selectOption("nstack");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.locator("#message")).toHaveText("Saved and applied.");
+  const status = await (await request.get("/api/status")).json();
+  expect(status.config.screens.auto.video.library).toBe("nstack");
+  await page.reload();
+  await expect(page.locator("select[name=library]")).toHaveValue("nstack");
+  // and back
+  await page.locator("select[name=library]").selectOption("sdk");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.locator("#message")).toHaveText("Saved and applied.");
+  expect((await config(request)).screens.auto.video.library).toBe("sdk");
+  expect(consoleLines).toEqual([]);
+});
+
 test("the service's own CPU use is on the page beside the page faults", async ({ page, request }) => {
   // vstack#51: the A/B beside camera-box's capture reads it (process utime + stime per period)
   await open(page);

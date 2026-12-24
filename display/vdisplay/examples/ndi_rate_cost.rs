@@ -11,7 +11,7 @@
 //!
 //! `cargo run --release -p vdisplay --example ndi_rate_cost -- "<NDI name>" [secs] [uyvy]`
 
-use av_ndi::ndi::{Held, NdiReceiver, RecvBandwidth, RecvColor, RecvOptions};
+use av_ndi::ndi::{Held, NdiLibrary, NdiReceiver, RecvBandwidth, RecvColor, RecvOptions};
 use std::time::{Duration, Instant};
 
 /// The calling thread's own CPU (µs): what `capture_held` itself costs, the rest of the
@@ -68,15 +68,20 @@ fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let name = args
         .next()
-        .expect("usage: ndi_rate_cost <NDI name> [secs] [uyvy]");
+        .expect("usage: ndi_rate_cost <NDI name> [secs] [uyvy | bgrx] [nstack]");
     let secs: u64 = args.next().map(|a| a.parse()).transpose()?.unwrap_or(20);
     let color = match args.next().as_deref() {
         Some("uyvy") => RecvColor::UyvyBgra,
         _ => RecvColor::BgrxBgra,
     };
+    let library = match args.next().as_deref() {
+        Some("nstack") => NdiLibrary::Nstack,
+        _ => NdiLibrary::Sdk,
+    };
     let full = RecvOptions {
         color,
         bandwidth: RecvBandwidth::Highest,
+        library,
     };
     // the source's period, from a first step that takes every picture
     let mut rx = connect(&name, full)?;
@@ -98,6 +103,7 @@ fn main() -> anyhow::Result<()> {
         RecvOptions {
             color,
             bandwidth: RecvBandwidth::Lowest,
+            library,
         },
     )?;
     let (cpu, got, size, own) = step(&mut rx, secs, Duration::ZERO);

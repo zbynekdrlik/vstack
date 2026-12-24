@@ -8,7 +8,7 @@
 use crate::api::measured_ms;
 use crate::config::{
     Config, HealthWindow, Rates, ReceiverStatus, ScreenConfig, ScreenStatus, VideoBandwidth,
-    VideoSettings,
+    VideoLibrary, VideoSettings,
 };
 use crate::counters::Counters;
 use crate::pipeline::{Shared, Sink, Sinks};
@@ -104,11 +104,13 @@ impl Screen {
     }
 }
 
-/// What a receiver takes: the source (`None` = the fleet default) and the stream.
+/// What a receiver takes: the source (`None` = the fleet default) and the stream, and with which
+/// library.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Feed {
     pub source: Option<String>,
     pub bandwidth: VideoBandwidth,
+    pub library: VideoLibrary,
 }
 
 impl Feed {
@@ -116,6 +118,7 @@ impl Feed {
         Self {
             source: c.video.ndi_source.clone(),
             bandwidth: c.video.bandwidth,
+            library: c.video.library,
         }
     }
 
@@ -123,6 +126,7 @@ impl Feed {
         VideoSettings {
             ndi_source: self.source.clone(),
             bandwidth: self.bandwidth,
+            library: self.library,
             // the wall and the way back are the screen's own matter
             wall_reserve_ms: None,
             return_wait_s: None,
@@ -371,6 +375,7 @@ impl Screens {
             .map(|f| ReceiverStatus {
                 source: f.feed.source.clone(),
                 bandwidth: f.feed.bandwidth,
+                library: f.feed.library,
                 connected: f
                     .connected
                     .lock()
@@ -403,9 +408,10 @@ impl Screens {
 /// A receiver's source as the log names it.
 fn name(f: &Feed) -> String {
     format!(
-        "{} ({} stream)",
+        "{} ({} stream, {})",
         f.source.as_deref().unwrap_or("the fleet default"),
-        f.bandwidth.name()
+        f.bandwidth.name(),
+        f.library.name()
     )
 }
 
