@@ -12,7 +12,7 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Mutex, MutexGuard, Once};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long a start may take. An NDI library takes about a second, with the end of the one before it.
 pub const START_LIMIT_S: u32 = 10;
@@ -193,7 +193,7 @@ pub struct Standing<'a> {
 /// Says once in the log that a start of `name` hangs, while the program goes on, until what it gives ends.
 fn watch(end: End, name: &str) -> Option<Sender<()>> {
     let (standing, over) = channel::<()>();
-    let (whose, name, began) = (end.name(), name.to_string(), now_ms());
+    let (whose, name, began) = (end.name(), name.to_string(), Instant::now());
     let watches = move || {
         if over.recv_timeout(HANGS_AFTER) != Err(RecvTimeoutError::Timeout) {
             return;
@@ -201,7 +201,7 @@ fn watch(end: End, name: &str) -> Option<Sender<()>> {
         let after = HANGS_AFTER.as_secs();
         tracing::warn!("{whose}: {name} has not come back for {after} s; the next start of the program goes on with the NDI SDK (vstack#168)");
         let _ = over.recv();
-        let after = (now_ms() - began) / 1000;
+        let after = began.elapsed().as_secs();
         tracing::info!("{whose}: {name} came back after {after} s");
     };
     let watcher = std::thread::Builder::new().name("ndi-library".into());
