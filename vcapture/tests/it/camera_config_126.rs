@@ -8,6 +8,7 @@ use camera_box::cambox_video_stats::{
 use camera_box::camera_config::{schema, CameraConfig, JxsTarget, Library, NdiSettings};
 use camera_box::config_api::{save, ConfigApi, Running};
 use camera_box::jxs_switch::{self, JxsFeed};
+use camera_box::ndi_output::NdiOutput;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
@@ -168,13 +169,13 @@ fn the_ndi_library_is_nstack_until_it_is_set() {
     let mut sdk = c.clone();
     sdk.ndi.library = Library::Sdk;
     let of = |c: &CameraConfig| serde_json::from_str::<Value>(&c.to_json()).unwrap()["ndi"].clone();
-    let ours = json!({"library": "nstack", "monitor_library": "nstack"});
+    let ours = json!({"output": true, "library": "nstack", "monitor_library": "nstack"});
     assert_eq!(of(&c), ours);
     assert_eq!(of(&sdk)["library"], "sdk");
     assert_eq!(CameraConfig::from_json(&sdk.to_json()), Ok(sdk.clone()));
     let mut monitor = c.clone();
     monitor.ndi.monitor_library = Library::Sdk;
-    let sdk_there = json!({"library": "nstack", "monitor_library": "sdk"});
+    let sdk_there = json!({"output": true, "library": "nstack", "monitor_library": "sdk"});
     assert_eq!(of(&monitor), sdk_there);
     let ndi = &schema()["properties"]["ndi"]["properties"];
     for library in ["library", "monitor_library"] {
@@ -283,6 +284,74 @@ fn a_put_changes_the_library_and_leaves_the_link() {
     assert_eq!((status, &v["ndi"]["library"]), (200, &json!("nstack")));
     let followed = r.api.ndi_library().follow(|l| sent(l).map(drop));
     assert_eq!(followed, Some((Library::Nstack, Ok(()))));
+}
+
+/// vstack#173 (owner, 25.12.2026): where nobody takes the camera's NDI it can be switched off, and the
+/// same setting brings it back.
+#[test]
+fn a_put_switches_the_ndi_output_off_and_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.json");
+    let r = rig(file.clone());
+    r.started(1);
+    assert!(r.api.ndi_output(), "on where nobody has set it");
+    let p = &schema()["properties"]["ndi"]["properties"]["output"];
+    assert_eq!(
+        (&p["type"], &p["default"]),
+        (&json!("boolean"), &json!(true))
+    );
+    let mut c = r.api.running().config;
+    c.ndi.output = false;
+    let (status, v) = r.ask("PUT", "/api/config", None, &c.to_json());
+    assert_eq!((status, &v["ndi"]["output"]), (200, &json!(false)));
+    assert!(!r.api.ndi_output());
+    assert_eq!(r.starts.lock().unwrap().len(), 1, "JPEG XS runs on");
+    // the file says only that, and a start reads it
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(saved["ndi"], json!({"output": false}));
+    let again = rig(file.clone());
+    assert!(!again.api.ndi_output());
+    // a PUT that does not name it asks for the default
+    let before = config("strih.lan", 7003).to_file();
+    assert_eq!(r.ask("PUT", "/api/config", None, &before).0, 200);
+    assert!(r.api.ndi_output());
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(!saved.contains("ndi"), "{saved}");
+}
+
+/// vstack#173: the thread that sends follows it, and nothing is said to send while it is off.
+#[test]
+fn the_sender_follows_the_ndi_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = rig(dir.path().join("config.json"));
+    let mut c = r.api.running().config;
+    let mut put = |on: bool| {
+        c.ndi.output = on;
+        assert_eq!(r.ask("PUT", "/api/config", None, &c.to_json()).0, 200);
+    };
+    let library = r.api.ndi_library();
+    let open = || library.open(Ok::<_, String>);
+    let fails = || library.open(|_| Err::<Library, _>("no file"));
+    let mut output = NdiOutput::new(open().ok());
+    let sent = || r.api.ndi_sent_uncounted();
+    assert_eq!(
+        r.api.follow_ndi_output(&mut output, fails),
+        Some(&mut Library::Nstack)
+    );
+    assert_eq!(sent(), None, "what was emitted");
+    put(false);
+    assert_eq!(r.api.follow_ndi_output(&mut output, fails), None);
+    assert_eq!(library.now(), (None, None), "nothing sends");
+    put(true);
+    assert_eq!(r.api.follow_ndi_output(&mut output, fails), None);
+    assert_eq!(sent(), Some(0), "on, but it could not be opened");
+    let mut output = NdiOutput::new(None);
+    assert_eq!(
+        r.api.follow_ndi_output(&mut output, open),
+        Some(&mut Library::Nstack)
+    );
+    assert_eq!(library.now(), (Some(Library::Nstack), None));
+    assert_eq!(sent(), None);
 }
 
 const TRIAL: &str = "NDI_TRIAL";

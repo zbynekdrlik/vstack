@@ -374,6 +374,7 @@ pub fn start_from_env(
         };
         let (state, state_error) = power.now();
         let counted = stats::CounterSnapshot {
+            ndi_off: !config.ndi_output(),
             ndi_library: config.ndi_library().now(),
             monitor_library: config.monitor_library().receives(),
             ..counters.snapshot()

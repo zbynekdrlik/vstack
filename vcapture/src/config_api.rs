@@ -10,9 +10,11 @@ use crate::camera_config::JxsTarget;
 use crate::camera_config::{schema, CameraConfig};
 use crate::jxs_switch::{JxsFeed, JxsSwitch};
 use crate::ndi_library_choice::NdiLibraryChoice;
+use crate::ndi_output::{Change, NdiOutput, TRY_AGAIN};
 use crate::start_mark::End;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub const PATH: &str = "/api/config";
@@ -125,6 +127,7 @@ pub struct ConfigApi {
     /// The running link's switch, `None` while the camera is off (vstack#134).
     switch: Mutex<Option<JxsSwitch>>,
     counters: Arc<CamboxVideoCounters>,
+    ndi_output: AtomicBool,
     ndi_library: NdiLibraryChoice,
     /// Its own, so that a receiver that fails says nothing about the sender.
     monitor_library: Arc<NdiLibraryChoice>,
@@ -138,6 +141,7 @@ impl ConfigApi {
         counters: Arc<CamboxVideoCounters>,
     ) -> Self {
         Self {
+            ndi_output: AtomicBool::new(running.config.ndi.output),
             ndi_library: NdiLibraryChoice::new(
                 End::Sender,
                 running.config.ndi.library,
@@ -161,6 +165,42 @@ impl ConfigApi {
 
     pub fn running(&self) -> Running {
         self.lock().clone()
+    }
+
+    /// Whether the config wants the camera's NDI output (vstack#173), followed by the thread that sends
+    /// it. Never waits.
+    pub fn ndi_output(&self) -> bool {
+        self.ndi_output.load(Ordering::Relaxed)
+    }
+
+    /// Between two frames, by that thread: the output goes on or off as the config wants it. The receivers
+    /// lose the source or find it again. The capture and JPEG XS go on beside the `ndi-send` thread; the
+    /// burn thread of a test has them wait for as long as a sender takes to open or to end. The sender,
+    /// while there is one.
+    pub fn follow_ndi_output<'a, S, E: std::fmt::Display>(
+        &self,
+        output: &'a mut NdiOutput<S>,
+        open: impl FnOnce() -> Result<S, E>,
+    ) -> Option<&'a mut S> {
+        match output.follow(self.ndi_output(), std::time::Instant::now(), open) {
+            Some(Change::On) => tracing::info!("NDI output: on (vstack#173)"),
+            Some(Change::Off) => {
+                self.ndi_library.stopped();
+                tracing::info!("NDI output: off, the source is gone from the network (vstack#173)");
+            }
+            Some(Change::Failed(e)) => tracing::warn!(
+                "NDI output: on, but there is no sender, tried again in {} s: {e:#} (vstack#173)",
+                TRY_AGAIN.as_secs()
+            ),
+            None => {}
+        }
+        output.sender()
+    }
+
+    /// What NDI sent in a window that the burn thread did not count: nothing without a sender, `None` =
+    /// all that was emitted.
+    pub fn ndi_sent_uncounted(&self) -> Option<u64> {
+        self.ndi_library.now().0.is_none().then_some(0)
     }
 
     /// The config's library for the camera's NDI, followed by the thread that sends it.
@@ -262,6 +302,7 @@ impl ConfigApi {
         );
         // a change of the link alone leaves NDI as it is, also one that was refused
         let old = &running.config.ndi;
+        self.ndi_output.store(new.ndi.output, Ordering::Relaxed);
         if new.ndi.library != old.library {
             self.ndi_library.want(new.ndi.library);
         }

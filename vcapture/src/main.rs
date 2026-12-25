@@ -10,6 +10,7 @@ use camera_box::capture::VideoCapture;
 use camera_box::config::{Config, DisplayConfig};
 use camera_box::ndi::NdiSender;
 use camera_box::ndi_display::{self, NdiDisplayConfig};
+use camera_box::ndi_output::{NdiOutput, OffWindows};
 #[cfg(feature = "probe")]
 use camera_box::probe::genlock::SubmitError;
 use camera_box::start_mark;
@@ -533,6 +534,25 @@ impl CaptureSide {
     }
 }
 
+/// The camera's NDI sender, of the library that the config wants or the one that can be used.
+/// `paced`: the genlock decimates the capture to `rate`.
+fn open_ndi_sender(
+    config_api: &camera_box::config_api::ConfigApi,
+    name: &str,
+    rate: camera_box::capture::FrameRate,
+    paced: bool,
+) -> Result<NdiSender> {
+    let library = config_api.ndi_library();
+    let mut sender = library.open(|library| NdiSender::with_library(library, name, rate))?;
+    if let (_, Some(why)) = library.now() {
+        tracing::warn!("NDI sender: {why} (vstack#154)");
+    }
+    if paced {
+        sender.set_external_pacing(true);
+    }
+    Ok(sender)
+}
+
 fn run_capture_loop(
     side: &CaptureSide,
     running: &Arc<AtomicBool>,
@@ -811,20 +831,25 @@ fn run_capture_loop(
     }
 
     // Create NDI sender with configured name and the (genlock or capture) rate
-    let mut sender = side
-        .config_api
-        .ndi_library()
-        .open(|library| NdiSender::with_library(library, ndi_name, send_rate))?;
-    if let (_, Some(why)) = side.config_api.ndi_library().now() {
-        tracing::warn!("NDI sender: {why} (vstack#154)");
-    }
-    if genlock_fps.is_some() {
-        sender.set_external_pacing(true);
-    }
-    tracing::info!("NDI sender ready, streaming as '{}'", ndi_name);
-    tracing::info!(
-        "NDI send on its own thread (vstack#97): the capture thread hands each emitted frame over and never waits for a late NDI receiver"
-    );
+    let open_ndi = {
+        let (config_api, ndi_name) = (Arc::clone(&side.config_api), ndi_name.clone());
+        let paced = genlock_fps.is_some();
+        move || open_ndi_sender(&config_api, &ndi_name, send_rate, paced)
+    };
+    let ndi_on_at_start = side.config_api.ndi_output();
+    let sender = if ndi_on_at_start {
+        let sender = open_ndi()?;
+        tracing::info!("NDI sender ready, streaming as '{}'", ndi_name);
+        tracing::info!(
+            "NDI send on its own thread (vstack#97): the capture thread hands each emitted frame over and never waits for a late NDI receiver"
+        );
+        Some(sender)
+    } else {
+        tracing::info!(
+            "NDI output is off (ndi.output): no source '{ndi_name}' and no work for it (vstack#173)"
+        );
+        None
+    };
 
     // #105 node 2 — cam1 grab recorder (TEST mode). Connect BEFORE the loop so the
     // dev1 ffmpeg listener is bound and the sidecar header is written; a connect
@@ -1098,7 +1123,7 @@ fn run_capture_loop(
         #[cfg(feature = "probe")]
         let mut burn_ids = camera_box::probe::genlock::BurnFrameIdSource::default();
         #[cfg(feature = "probe")]
-        let mut capture_sender: Option<NdiSender> = Some(sender);
+        let mut capture_sender: Option<NdiSender> = sender;
         // Issue 1387 slice 1a — in burn mode the JPEG XS link moves to the burn thread with the
         // NDI sender (below), so it is offered the BURNED frame; otherwise it stays here and the
         // capture loop offers the raw frame, as in every production build.
@@ -1125,9 +1150,10 @@ fn run_capture_loop(
             // #280 — the burn thread's handle on the buffer pool: it returns each frame's buffer
             // here after the NDI send so the capture thread can refill it instead of reallocating.
             let burn_pool_consumer = Arc::clone(&burn_pool);
-            let mut burn_sender = capture_sender
-                .take()
-                .expect("NDI sender is present before the burn thread takes it");
+            // With the NDI output off (vstack#173) the burned frame goes to JPEG XS only.
+            let mut burn_output = NdiOutput::new(capture_sender.take());
+            let burn_config = Arc::clone(&config_api);
+            let (burn_start, burn_open) = (at_the_start.clone(), open_ndi.clone());
             // Issue 1387 slice 1a — the JPEG XS link moves to the burn thread too: the capture
             // loop's raw offer then finds `None`, and the burn thread offers each CURRENT frame
             // after its QR is drawn and before its NDI send (the strih programs the JPEG XS
@@ -1182,6 +1208,12 @@ fn run_capture_loop(
                             payload.as_ref(),
                             burn_jxs_link.as_ref().zip(job.jxs.as_ref()),
                         );
+                        let open = || burn_start.run(&burn_open);
+                        let sender = burn_config.follow_ndi_output(&mut burn_output, open);
+                        let Some(burn_sender) = sender else {
+                            burn_pool_consumer.put(job.buf);
+                            return;
+                        };
                         let send_result = if burn_external_pacing {
                             // Genlock on: send with the gate-stamped emitted-frame timecode.
                             burn_sender.send_frame_data_with_timecode(
@@ -1230,15 +1262,21 @@ fn run_capture_loop(
         // waiting, so a late NDI receiver (PP 18.12.2026: shading's service on strih-pp) costs
         // only NDI frames, never a captured frame or the JPEG XS program path. In burn mode the
         // cam1-burn thread owns the sender and there is no hand-off.
+        // vstack#173 — it follows `ndi.output` too: without a sender the hand-off takes no frame.
         #[cfg(feature = "probe")]
-        let production_sender = capture_sender.take();
+        let production_output = burn_handle
+            .is_none()
+            .then(|| NdiOutput::new(capture_sender.take()));
         #[cfg(not(feature = "probe"))]
-        let production_sender = Some(sender);
+        let production_output = Some(NdiOutput::new(sender));
+        let mut ndi_windows = OffWindows::new(ndi_on_at_start);
+        let ndi_config = Arc::clone(&config_api);
         let mut ndi_send_handle: Option<std::thread::JoinHandle<()>> = None;
-        let ndi_handoff = match production_sender {
-            Some(production_sender) => {
+        let ndi_handoff = match production_output {
+            Some(production_output) => {
                 let (handoff, rx) =
                     camera_box::ndi_send_thread::channel::<camera_box::capture::FrameInfo>();
+                rx.take_frames(ndi_on_at_start);
                 let handle = camera_box::ndi_send_thread::spawn(
                     rx,
                     || {
@@ -1281,15 +1319,22 @@ fn run_capture_loop(
                             }
                         }
                     },
-                    production_sender,
-                    |sender: &mut NdiSender, buf, info, tc| {
+                    production_output,
+                    |output: &mut NdiOutput<NdiSender>, buf, info, tc| {
                         // #286 — the CAPTURE-based genlock timecode (or a repeat's own boundary)
                         // is stamped as handed over, never re-derived at send time.
+                        let Some(sender) = output.sender() else {
+                            return; // no frame is taken without one
+                        };
                         if let Err(e) = sender.send_frame_zero_copy(buf, *info, tc) {
                             tracing::error!("Failed to send frame: {}", e);
                         }
                     },
-                    move |sender: &mut NdiSender| {
+                    move |output: &mut NdiOutput<NdiSender>| {
+                        let open = || at_the_start.run(&open_ndi);
+                        let Some(sender) = config_api.follow_ndi_output(output, open) else {
+                            return false;
+                        };
                         // vstack#154 — the config wants another library: go over to it. The
                         // receivers are without a picture for about a second, the capture and
                         // JPEG XS go on.
@@ -1314,6 +1359,7 @@ fn run_capture_loop(
                         if let Err(e) = sender.maybe_reannounce() {
                             tracing::warn!("#297 NDI sender re-announce check failed: {}", e);
                         }
+                        true
                     },
                 )
                 .expect("spawn ndi-send thread");
@@ -2094,8 +2140,11 @@ fn run_capture_loop(
                                 corrupted_total: corrupted,
                                 starvation_repeats: window_repeats,
                                 blind_shed: window_blind_shed,
-                                ndi_sent: ndi_window.map(|w| w.sent),
+                                ndi_sent: ndi_window
+                                    .map(|w| w.sent)
+                                    .or_else(|| ndi_config.ndi_sent_uncounted()),
                                 ndi_dropped: ndi_window.map_or(0, |w| w.dropped),
+                                ndi_off: ndi_windows.was_off(ndi_config.ndi_output()),
                             },
                         );
                         // Issue 1592 -- and its input: the captured rate and the newest luma sample

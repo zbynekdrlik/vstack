@@ -18,6 +18,9 @@
 //! capture preempts it on every frame, and the general cores stay with JPEG XS. A send that never returns ([`NDI_SEND_WEDGE`]) is
 //! a wedged NDI SDK: vcapture exits with [`NDI_SEND_WEDGE_EXIT_CODE`] and systemd restarts it, as
 //! the #945 capture wedge (25 s, exit 79) did while the send ran on the capture thread.
+//!
+//! While there is no sender (the output is off, vstack#173) the hand-off takes no frame: the capture
+//! thread copies nothing.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -105,6 +108,8 @@ pub struct NdiJob<I> {
 struct Slot<I> {
     waiting: Option<NdiJob<I>>,
     free: Vec<Vec<u8>>,
+    /// Whether frames are taken: there is a sender.
+    takes: bool,
     stopping: bool,
     /// NDI frames (timecodes) replaced while waiting, since the last `take_window`.
     dropped: u64,
@@ -164,6 +169,7 @@ pub fn channel<I>() -> (NdiHandoff<I>, NdiReceiver<I>) {
         Mutex::new(Slot {
             waiting: None,
             free: Vec::new(),
+            takes: true,
             stopping: false,
             dropped: 0,
             sent: 0,
@@ -182,9 +188,16 @@ pub fn channel<I>() -> (NdiHandoff<I>, NdiReceiver<I>) {
 impl<I> NdiHandoff<I> {
     /// Hand one emitted frame over: `data` is copied into a pooled buffer, outside the lock. It
     /// never waits for the send. If a frame is still waiting, this one replaces it, and its
-    /// timecodes count as dropped. Returns whether one was replaced.
+    /// timecodes count as dropped. Returns whether one was replaced. While no frames are taken it does
+    /// nothing.
     pub fn offer(&self, data: &[u8], info: I, timecodes: Vec<i64>) -> bool {
-        let mut buf = lock(&self.shared).free.pop().unwrap_or_default();
+        let mut buf = {
+            let mut s = lock(&self.shared);
+            if !s.takes {
+                return false;
+            }
+            s.free.pop().unwrap_or_default()
+        };
         buf.clear();
         buf.extend_from_slice(data);
         let job = NdiJob {
@@ -193,6 +206,9 @@ impl<I> NdiHandoff<I> {
             timecodes,
         };
         let mut s = lock(&self.shared);
+        if !s.takes {
+            return false; // the sender ended during the copy
+        }
         let replaced = s.waiting.replace(job);
         let was = replaced.is_some();
         if let Some(old) = replaced {
@@ -257,24 +273,38 @@ impl<I> NdiReceiver<I> {
         keep(&mut s.free, buf);
     }
 
+    /// Whether frames are taken from now on. When not, the one that waits is not sent, and the buffers
+    /// are freed.
+    pub fn take_frames(&self, takes: bool) {
+        let mut s = lock(&self.shared);
+        s.takes = takes;
+        if !takes {
+            let held = (s.waiting.take(), std::mem::take(&mut s.free));
+            // megabytes to free, and the capture thread may want the lock
+            drop(s);
+            drop(held);
+        }
+    }
+
     /// Runs the look between two frames, which counts as busy: it may end one sender and start another
     /// (a re-announce, another library), and a library that never returns from that is a wedge too.
-    fn look(&self, tick: impl FnOnce()) {
+    fn look(&self, tick: impl FnOnce() -> bool) {
         lock(&self.shared).busy_since = Some(Instant::now());
-        tick();
+        self.take_frames(tick());
         lock(&self.shared).busy_since = None;
     }
 }
 
 /// The send loop: each handed-over frame goes out once per timecode through `send`, and `tick`
-/// runs after each frame and on every idle wait (the NDI re-announce check). Both get `state`
-/// (the NDI sender). It ends when the handoff is dropped; a frame still waiting then is not sent.
-/// Every timecode handed to `send` counts as sent (a send error is the sender's to log).
+/// runs after each frame and on every idle wait (the NDI re-announce check) and says whether there is
+/// a sender for the next frame. Both get `state` (the NDI sender). It ends when the handoff is dropped;
+/// a frame still waiting then is not sent. Every timecode handed to `send` counts as sent (a send
+/// error is the sender's to log).
 pub fn run<I, S>(
     rx: NdiReceiver<I>,
     mut state: S,
     mut send: impl FnMut(&mut S, &[u8], &I, i64),
-    mut tick: impl FnMut(&mut S),
+    mut tick: impl FnMut(&mut S) -> bool,
 ) {
     loop {
         match rx.next(IDLE_TICK) {
@@ -297,7 +327,7 @@ pub fn spawn<I: Send + 'static, S: Send + 'static>(
     setup: impl FnOnce() + Send + 'static,
     state: S,
     send: impl FnMut(&mut S, &[u8], &I, i64) + Send + 'static,
-    tick: impl FnMut(&mut S) + Send + 'static,
+    tick: impl FnMut(&mut S) -> bool + Send + 'static,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("ndi-send".into())

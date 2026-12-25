@@ -25,6 +25,7 @@ fn window(captured: u64, sent: u64, dropped_total: u64) -> CaptureWindow {
         blind_shed: 0,
         ndi_sent: None,
         ndi_dropped: 0,
+        ndi_off: false,
     }
 }
 

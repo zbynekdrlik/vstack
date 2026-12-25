@@ -89,8 +89,14 @@ pub fn judge(meta: &NodeMeta, s: &CounterSnapshot) -> (Health, Vec<String>) {
             ));
         }
     }
-    if let Some(target) = &meta.jxs_target {
-        judge_jxs(target, s, &mut found);
+    match &meta.jxs_target {
+        Some(target) => judge_jxs(target, s, &mut found),
+        None if s.ndi_off => found.push((
+            Health::Warn,
+            "the NDI output is off and no JPEG XS receiver is set: the picture goes nowhere"
+                .to_string(),
+        )),
+        None => {}
     }
     let health = found.iter().map(|(h, _)| *h).max().unwrap_or(Health::Ok);
     (health, found.into_iter().map(|(_, p)| p).collect())
@@ -359,6 +365,8 @@ pub fn render_status(
         "state": state,
         "switchable": true,
         "node": meta.node,
+        // vstack#173: false = switched off by the config, no fault
+        "ndi_output": !s.ndi_off,
         "ndi_library": s.ndi_library.0.filter(|_| state == PowerState::On),
         "ndi_monitor_library": s.monitor_library.0.filter(|_| state == PowerState::On),
         "links": link.into_iter().collect::<Vec<_>>(),
