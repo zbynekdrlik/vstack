@@ -84,8 +84,9 @@ int32_t cbjxs_enc_try_packet(cbjxs_enc* e, const uint8_t** data, uint32_t* len, 
 void cbjxs_enc_close(cbjxs_enc* e);
 
 /* Open a packet-mode decoder from one whole frame's codestream (the library's init reads the
- * full frame; the header packet alone is too short). Writes the decoded geometry. */
-int32_t cbjxs_dec_open(const uint8_t* codestream, size_t len, cbjxs_dec** out, uint32_t* width,
+ * full frame; the header packet alone is too short). half != 0 decodes to half the width and
+ * height (refused for a stream without a vertical decomposition). Writes the decoded geometry. */
+int32_t cbjxs_dec_open(const uint8_t* codestream, size_t len, uint8_t half, cbjxs_dec** out, uint32_t* width,
                        uint32_t* height, uint32_t* format, uint32_t* bit_depth);
 
 /* Feed one packet (header or slice) of the frame whose planes are given. Returns

@@ -25,14 +25,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use super::{realtime_100ns, DecodeSink, JxsRecvSocket};
+use super::{realtime_100ns, DecodeSink, FrameOut, JxsRecvSocket};
 use crate::jxs_link::congestion_meter::{CongestionMeter, WallSteps};
 use crate::jxs_link::fec::{FecRepair, FEC_MAGIC};
 use crate::jxs_link::{
     self, FrameAssembler, FrameReport, PacketHeader, PushOutcome, RecvWindow, ReportWindow,
     SliceSink,
 };
-use svt_jpegxs_sys::{ChromaFormat, YuvPlanes};
+use svt_jpegxs_sys::{ChromaFormat, DecodeSize, Finished, YuvPlanes};
 
 /// Decoded frames held for a caller that has not polled yet; older ones are dropped.
 pub const MAX_READY_FRAMES: usize = 3;
@@ -108,6 +108,9 @@ pub struct DecodedFrame {
     pub first_arrival_100ns: i64,
     pub last_arrival_100ns: i64,
     pub decoded_at_100ns: i64,
+    /// Decoded to half the width and height ([`JxsReceiver::set_small`]). A frame decoded before a
+    /// change can come out after it.
+    pub small: bool,
     pub planes: YuvPlanes,
 }
 
@@ -180,22 +183,24 @@ struct Outbox {
     dropped_unread: u64,
 }
 
+/// Plane buffers kept for reuse: all that one size can have on the way, for both sizes (vstack#175).
+/// What a geometry that is gone left behind goes first.
+const MAX_POOL: usize = 2 * (MAX_READY_FRAMES + 2);
+
 impl Outbox {
-    fn take_planes(&mut self, w: u32, h: u32, chroma: ChromaFormat) -> YuvPlanes {
-        while let Some(p) = self.pool.pop() {
-            if p.width() == w && p.height() == h && p.chroma() == chroma {
-                return p;
-            }
-        }
-        YuvPlanes::with_chroma(w, h, chroma)
+    fn spare(&mut self, w: u32, h: u32, chroma: ChromaFormat) -> Option<YuvPlanes> {
+        let i = self.pool.iter().rposition(|p| p.is_like(w, h, chroma))?;
+        Some(self.pool.remove(i))
     }
 
-    fn decoded(&mut self, r: &FrameReport, at: i64, p: &YuvPlanes) {
-        let mut planes = self.take_planes(p.width(), p.height(), p.chroma());
-        let (y, u, v) = planes.planes_mut();
-        y.copy_from_slice(p.y());
-        u.copy_from_slice(p.u());
-        v.copy_from_slice(p.v());
+    fn reuse(&mut self, planes: YuvPlanes) {
+        if self.pool.len() == MAX_POOL {
+            self.pool.remove(0);
+        }
+        self.pool.push(planes);
+    }
+
+    fn decoded(&mut self, r: &FrameReport, at: i64, small: bool, planes: YuvPlanes) {
         self.ready.push_back(DecodedFrame {
             camera_id: r.camera_id,
             timecode_100ns: r.timecode,
@@ -203,18 +208,40 @@ impl Outbox {
             first_arrival_100ns: r.first_arrival,
             last_arrival_100ns: r.last_arrival,
             decoded_at_100ns: at,
+            small,
             planes,
         });
         while self.ready.len() > MAX_READY_FRAMES {
             if let Some(old) = self.ready.pop_front() {
-                self.pool.push(old.planes);
+                self.reuse(old.planes);
                 self.dropped_unread += 1;
             }
         }
     }
 }
 
-type Callback = Box<dyn FnMut(&FrameReport, Option<&YuvPlanes>, bool) + Send>;
+/// The decoder's way into the [`Outbox`]: the picture itself goes there, and the decoder goes on in
+/// a buffer of the pool (vstack#175).
+struct ToOutbox {
+    out: Arc<Mutex<Outbox>>,
+    /// The sender epoch of the frame being decoded.
+    epoch: Arc<AtomicU64>,
+}
+
+impl FrameOut for ToOutbox {
+    fn frame(&mut self, report: &FrameReport, picture: Option<Finished<'_>>, opened: bool) {
+        let at = realtime_100ns();
+        let epoch = self.epoch.load(Ordering::Relaxed);
+        let mut o = lock(&self.out);
+        o.events
+            .push((*report, at, picture.is_some(), opened, epoch));
+        if let Some(p) = picture {
+            let spare = o.spare(p.width(), p.height(), p.chroma());
+            let small = p.size() == DecodeSize::Half;
+            o.decoded(report, at, small, p.take(spare));
+        }
+    }
+}
 
 /// A frame that tells the sender nothing of its codec time or lateness: one decoded through a
 /// decoder open (vstack #21), or the joined one (vstack#52: it waited for a newer frame to close
@@ -398,7 +425,7 @@ pub struct JxsReceiver {
     feed: Arc<FeedShared>,
     out: Arc<Mutex<Outbox>>,
     /// The decoder, run by the caller's [`Self::poll`].
-    sink: DecodeSink<Callback>,
+    sink: DecodeSink<ToOutbox>,
     /// The sender epoch of the frame being decoded (the decoder callback tags its event).
     decoding_epoch: Arc<AtomicU64>,
     current: Option<DecodedFrame>,
@@ -1004,19 +1031,11 @@ impl JxsReceiver {
         // bound for a wake with nothing to read, never a wait
         sock.set_timeout(Some(Duration::from_millis(1)))?;
         let out = Arc::new(Mutex::new(Outbox::default()));
-        let sink_out = Arc::clone(&out);
         let decoding_epoch = Arc::new(AtomicU64::new(0));
-        let epoch_of = Arc::clone(&decoding_epoch);
-        let callback: Callback = Box::new(move |report, planes, opened| {
-            let at = realtime_100ns();
-            let epoch = epoch_of.load(Ordering::Relaxed);
-            let mut o = lock(&sink_out);
-            o.events
-                .push((*report, at, planes.is_some(), opened, epoch));
-            if let Some(p) = planes {
-                o.decoded(report, at, p);
-            }
-        });
+        let to_outbox = ToOutbox {
+            out: Arc::clone(&out),
+            epoch: Arc::clone(&decoding_epoch),
+        };
         let feed = Arc::new(FeedShared {
             feed: Mutex::new(Feed::default()),
             ready: Condvar::new(),
@@ -1061,7 +1080,7 @@ impl JxsReceiver {
             core: Arc::new(Mutex::new(core)),
             feed,
             out,
-            sink: DecodeSink::new(callback),
+            sink: DecodeSink::with_out(to_outbox),
             decoding_epoch,
             current: None,
             taken: Vec::new(),
@@ -1149,6 +1168,17 @@ impl JxsReceiver {
     /// timecode); the next report carries the new count.
     pub fn set_late_ms(&mut self, late_ms: f64) {
         self.core().cfg.late_ms = late_ms;
+    }
+
+    /// Decode to half the width and height (`true`), at about half of the cost, for a camera that is
+    /// seen only in a small field; `false` = in full, the default (vstack#175). It counts from the
+    /// next frame on that is not begun yet, and no frame is lost by it: [`DecodedFrame::small`] says
+    /// which size came. The first frame of a size opens a decoder, like the first one of a new bpp;
+    /// after that a change at the same bpp costs nothing, since both are kept. A stream that cannot be
+    /// decoded in half goes on in full size, and [`Self::take_last_error`] says why; `false` and then
+    /// `true` tries it again.
+    pub fn set_small(&mut self, small: bool) {
+        self.sink.half = small;
     }
 
     /// The cores the decoder's library threads run on from the next decoder open (empty = the
@@ -1336,7 +1366,7 @@ impl JxsReceiver {
     /// receives, holds and reports whether the caller polls or not (vstack#97).
     pub fn poll(&mut self, timeout: Duration) -> std::io::Result<Option<&DecodedFrame>> {
         if let Some(done) = self.current.take() {
-            lock(&self.out).pool.push(done.planes);
+            lock(&self.out).reuse(done.planes);
         }
         self.start()?;
         let deadline = Instant::now() + timeout;
@@ -1992,25 +2022,133 @@ mod tests {
     #[test]
     fn a_slow_caller_keeps_the_newest_frames_and_the_drop_is_counted() {
         let mut o = Outbox::default();
+        let mut spares = 0;
         for i in 0..5u8 {
-            o.decoded(&report(i as u64), 0, &planes(i));
+            spares += u32::from(o.spare(64, 16, ChromaFormat::Yuv422).is_some());
+            o.decoded(&report(i as u64), 0, false, planes(i));
         }
         assert_eq!(o.ready.len(), MAX_READY_FRAMES);
         assert_eq!(o.dropped_unread, 2);
         let tcs: Vec<u64> = o.ready.iter().map(|f| f.timecode_100ns).collect();
         assert_eq!(tcs, [2, 3, 4], "the oldest go, the newest stay");
-        assert_eq!(o.ready[0].planes.y()[0], 2, "each frame holds its own copy");
+        assert_eq!(
+            o.ready[0].planes.y()[0],
+            2,
+            "each frame holds its own planes"
+        );
         // the 4th frame's drop pooled a buffer that the 5th frame took again
-        assert_eq!(o.pool.len(), 1, "the dropped buffers are reused");
+        assert_eq!((o.pool.len(), spares), (1, 1), "the dropped are reused");
     }
 
     #[test]
     fn a_pooled_buffer_of_another_geometry_is_never_reused() {
         let mut o = Outbox::default();
-        o.pool.push(YuvPlanes::new(32, 16));
-        let p = o.take_planes(64, 16, ChromaFormat::Yuv422);
-        assert_eq!((p.width(), p.height()), (64, 16));
-        assert!(o.pool.is_empty(), "the stale buffer is dropped");
+        o.reuse(YuvPlanes::new(32, 16));
+        assert_eq!(o.spare(64, 16, ChromaFormat::Yuv422), None);
+        // it waits for the change back (vstack#175)
+        assert!(o.spare(32, 16, ChromaFormat::Yuv422).is_some());
+        assert!(o.pool.is_empty());
+    }
+
+    /// vstack#175: both sizes have room for all that can be on the way, and what a geometry that is
+    /// gone left behind does not stay for good.
+    #[test]
+    fn the_pool_ends_with_what_two_sizes_need() {
+        let mut o = Outbox::default();
+        for i in 0..MAX_POOL as u32 + 3 {
+            o.reuse(YuvPlanes::new(64, i + 1));
+        }
+        let heights: Vec<u32> = o.pool.iter().map(YuvPlanes::height).collect();
+        assert_eq!(heights, (4..=MAX_POOL as u32 + 3).collect::<Vec<_>>());
+        assert_eq!(MAX_POOL, 10);
+    }
+
+    /// vstack#175: the picture that a caller gets is the memory the decoder wrote, and the decoder goes
+    /// on in a buffer of the pool.
+    #[test]
+    fn a_finished_picture_reaches_the_caller_without_a_copy() {
+        use svt_jpegxs_sys::{Decoder, Encoder, EncoderSettings};
+        let mut enc = Encoder::open(EncoderSettings::issue_1387(256, 64)).expect("encoder");
+        let mut packets = Vec::new();
+        enc.encode_frame(|_, b, _| packets.push(b.to_vec()))
+            .expect("encode");
+        let mut dec = Decoder::open(&packets.concat()).expect("decoder");
+        let mut to = ToOutbox {
+            out: Arc::default(),
+            epoch: Arc::default(),
+        };
+        let pooled = YuvPlanes::new(256, 64);
+        let pooled_at = pooled.y().as_ptr();
+        lock(&to.out).reuse(pooled);
+        let mut decoded_at = Vec::new();
+        for tc in 1..=2 {
+            for p in &packets {
+                dec.send_packet(p).expect("send packet");
+            }
+            let picture = dec.finish_frame(Duration::from_secs(5)).expect("decode");
+            decoded_at.push(picture.y().as_ptr());
+            to.frame(&report(tc), Some(picture), false);
+        }
+        let ready = &lock(&to.out).ready;
+        let ready_at: Vec<_> = ready.iter().map(|f| f.planes.y().as_ptr()).collect();
+        assert_eq!(ready_at, decoded_at);
+        assert_eq!(decoded_at[1], pooled_at);
+    }
+
+    /// vstack#175: over the network, with a caller that changes its mind every third frame: each frame
+    /// comes, in the size that was asked for, only two decoders were ever opened, and the camera is told
+    /// of nothing lost or late.
+    #[test]
+    fn a_receiver_goes_to_half_size_and_back_without_losing_a_frame() {
+        use svt_jpegxs_sys::{Encoder, EncoderSettings};
+        let mut enc = Encoder::open(EncoderSettings::issue_1387(256, 64)).expect("encoder");
+        let mut packets = Vec::new();
+        enc.encode_frame(|_, b, _| packets.push(b.to_vec()))
+            .expect("encode");
+        let mut rx =
+            JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.connect(rx.local_addr().unwrap()).unwrap();
+        for k in 0..12u64 {
+            let small = k / 3 % 2 == 1;
+            rx.set_small(small);
+            for (i, p) in packets.iter().enumerate() {
+                let header = PacketHeader {
+                    camera_id: 5,
+                    timecode_100ns: 500 + k,
+                    slice_index: i as u8,
+                    slice_count: packets.len() as u8,
+                    offset: 0,
+                    slice_len: 0,
+                };
+                let mut buf = Vec::new();
+                jxs_link::build_slice_datagrams(header, p, &mut buf).unwrap();
+                for d in buf.chunks(jxs_link::DATAGRAM_LEN) {
+                    tx.send(d).unwrap();
+                }
+            }
+            let f = rx.poll(Duration::from_secs(5)).unwrap().expect("a frame");
+            let (w, h) = if small { (128, 32) } else { (256, 64) };
+            assert!(f.planes.is_like(w, h, ChromaFormat::Yuv422), "{k}");
+            assert_eq!((f.timecode_100ns, f.small), (500 + k, small));
+        }
+        let t = rx.totals();
+        assert_eq!((t.decoder_opens, t.header_changes), (2, 0));
+        assert_eq!((t.undecodable_frames, t.dropped_unread), (0, 0));
+        assert_eq!(rx.take_last_error(), None);
+        // What the camera is told: none lost. By their timecodes all are late, so all are told as late
+        // but the two that opened a decoder: a change alone makes no camera step down.
+        tx.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (mut told, mut lost, mut late) = (0, 0, 0);
+        while told < 12 {
+            let mut b = [0u8; 2048];
+            let n = tx.recv(&mut b).expect("a report");
+            let report = jxs_link::ReceiverReport::decode(&b[..n]).expect("only reports");
+            told += report.frames;
+            lost += report.lost_slices;
+            late += report.late_frames;
+        }
+        assert_eq!((told, lost, late), (12, 0, 10));
     }
 
     /// Issue 1387 slice 3: a 4:2:0 frame never lands in a pooled 4:2:2 buffer of the same size
@@ -2018,11 +2156,8 @@ mod tests {
     #[test]
     fn a_pooled_buffer_of_another_chroma_sampling_is_never_reused() {
         let mut o = Outbox::default();
-        o.pool.push(YuvPlanes::new(64, 16));
-        let p = o.take_planes(64, 16, ChromaFormat::Yuv420);
-        assert_eq!(p.chroma(), ChromaFormat::Yuv420);
-        assert_eq!(p.u().len(), 32 * 8);
-        assert!(o.pool.is_empty());
+        o.reuse(YuvPlanes::new(64, 16));
+        assert_eq!(o.spare(64, 16, ChromaFormat::Yuv420), None);
     }
 
     #[test]

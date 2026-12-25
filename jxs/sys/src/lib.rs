@@ -24,8 +24,8 @@ const OK: i32 = 0;
 const EMPTY_QUEUE: i32 = 0x8000_2033_u32 as i32;
 /// `SvtJxsErrorDecoderBitstreamTooShort` (the frame needs more packets).
 const TOO_SHORT: i32 = 0x8000_3003_u32 as i32;
-/// The largest picture a decoder opens (8K UHD): the size comes from the received stream, so a
-/// garbled header must never allocate gigabytes.
+/// The largest picture a decoder gives out (8K UHD), at whichever [`DecodeSize`]: the size comes from
+/// the received stream, so a garbled header must never allocate gigabytes.
 pub const MAX_DECODE_WIDTH: u32 = 7680;
 pub const MAX_DECODE_HEIGHT: u32 = 4320;
 
@@ -114,6 +114,7 @@ extern "C" {
     fn cbjxs_dec_open(
         codestream: *const u8,
         len: usize,
+        half: u8,
         out: *mut *mut CDec,
         width: *mut u32,
         height: *mut u32,
@@ -272,6 +273,11 @@ impl YuvPlanes {
             u: vec![0; c],
             v: vec![0; c],
         }
+    }
+
+    /// Whether these are planes of that size and sampling.
+    pub fn is_like(&self, width: u32, height: u32, chroma: ChromaFormat) -> bool {
+        (self.width, self.height, self.chroma) == (width, height, chroma)
     }
 
     pub fn width(&self) -> u32 {
@@ -521,19 +527,78 @@ impl Drop for Encoder {
     }
 }
 
-/// A packet-mode decoder that owns its output planes.
+/// How large a decoder's pictures are (vstack#175).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeSize {
+    /// As they were encoded.
+    #[default]
+    Full,
+    /// Half the width and height, rounded up, at about half of the decode's cost: the library leaves
+    /// the finest wavelet level out.
+    Half,
+}
+
+/// A packet-mode decoder that owns the planes it decodes into.
 pub struct Decoder {
     raw: *mut CDec,
     planes: YuvPlanes,
+    size: DecodeSize,
+    /// Packets of a frame went in, its last one did not.
+    is_mid_frame: bool,
+    /// Frames whose packets all went in and that did not come out.
+    in_flight: u32,
+    /// The library refused a packet or gave a frame up. Its threads may still be at that frame, so the
+    /// planes stay here until the decoder is closed.
+    has_failed: bool,
 }
 
 unsafe impl Send for Decoder {}
 
+/// A decoded picture that lies in the decoder's planes: read it there, or [`Self::take`] it. While it
+/// is there the library writes nothing: no frame is begun.
+#[derive(Debug)]
+pub struct Finished<'a> {
+    planes: &'a mut YuvPlanes,
+    size: DecodeSize,
+}
+
+impl Finished<'_> {
+    /// The size it was decoded at.
+    pub fn size(&self) -> DecodeSize {
+        self.size
+    }
+
+    /// The picture itself, not a copy: the decoder's next frame goes into `spare`, or into new planes
+    /// when there is none of this geometry.
+    pub fn take(self, spare: Option<YuvPlanes>) -> YuvPlanes {
+        let p = self.planes;
+        let next = spare
+            .filter(|s| s.is_like(p.width, p.height, p.chroma))
+            .unwrap_or_else(|| YuvPlanes::with_chroma(p.width, p.height, p.chroma));
+        std::mem::replace(p, next)
+    }
+}
+
+impl std::ops::Deref for Finished<'_> {
+    type Target = YuvPlanes;
+
+    fn deref(&self) -> &YuvPlanes {
+        self.planes
+    }
+}
+
 impl Decoder {
+    /// [`Self::open_at`] full size.
+    pub fn open(header: &[u8]) -> Result<Self, JxsError> {
+        Self::open_at(header, DecodeSize::Full)
+    }
+
     /// Open from one whole frame's codestream (every packet concatenated): the library's init
     /// parses the full frame (the header packet alone is refused as too short). The frame is
-    /// only parsed, not decoded: feed it again packet by packet to decode it.
-    pub fn open(header: &[u8]) -> Result<Self, JxsError> {
+    /// only parsed, not decoded: feed it again packet by packet to decode it. A stream without a
+    /// vertical decomposition, or whose half the chroma sampling does not fit, is refused at
+    /// [`DecodeSize::Half`].
+    pub fn open_at(header: &[u8], size: DecodeSize) -> Result<Self, JxsError> {
         let mut raw = std::ptr::null_mut();
         let (mut w, mut h, mut fmt, mut depth) = (0u32, 0u32, 0u32, 0u32);
         // SAFETY: `header` is valid for its length; the out-pointers are valid.
@@ -542,6 +607,7 @@ impl Decoder {
                 cbjxs_dec_open(
                     header.as_ptr(),
                     header.len(),
+                    (size == DecodeSize::Half).into(),
                     &mut raw,
                     &mut w,
                     &mut h,
@@ -566,7 +632,15 @@ impl Decoder {
         Ok(Self {
             raw,
             planes: YuvPlanes::with_chroma(w, h, chroma),
+            size,
+            is_mid_frame: false,
+            in_flight: 0,
+            has_failed: false,
         })
+    }
+
+    pub fn size(&self) -> DecodeSize {
+        self.size
     }
 
     pub fn width(&self) -> u32 {
@@ -587,9 +661,12 @@ impl Decoder {
         let p = &mut self.planes;
         let (sy, sc) = (p.y.len() as u32, p.u.len() as u32);
         let (wy, wc) = (p.width, p.chroma_width());
+        // until the library says otherwise, also when it refuses the packet
+        self.is_mid_frame = true;
         // SAFETY: the packet is valid for its length; the planes are owned by `self`, sized for
         // the decoded geometry, and only written by the decoder between this call and
-        // `finish_frame`.
+        // `finish_frame`. The library takes them from a frame's first packet, and only a
+        // `Finished` can change them, which there is only while no frame is begun.
         let code = unsafe {
             cbjxs_dec_send_packet(
                 self.raw,
@@ -606,7 +683,12 @@ impl Decoder {
         };
         match code {
             TOO_SHORT => Ok(Fed::NeedMore),
-            _ => check(code, "send packet").map(|()| Fed::Taken),
+            OK => {
+                self.is_mid_frame = false;
+                self.in_flight += 1;
+                Ok(Fed::Taken)
+            }
+            _ => Err(self.failed(code, "send packet")),
         }
     }
 
@@ -617,17 +699,44 @@ impl Decoder {
         // SAFETY: a valid handle; non-blocking.
         match unsafe { cbjxs_dec_get_frame(self.raw, 0) } {
             EMPTY_QUEUE => Ok(false),
-            code => check(code, "get frame").map(|()| true),
+            OK => {
+                self.in_flight = self.in_flight.saturating_sub(1);
+                Ok(true)
+            }
+            code => Err(self.failed(code, "get frame")),
         }
     }
 
+    fn failed(&mut self, code: i32, during: &'static str) -> JxsError {
+        self.has_failed = true;
+        JxsError { code, during }
+    }
+
     /// Wait at most `timeout` for the frame whose packets were all fed, and return it. Never
-    /// blocks forever: a frame the library still waits on (a corrupt last packet) is an error.
-    pub fn finish_frame(&mut self, timeout: std::time::Duration) -> Result<&YuvPlanes, JxsError> {
+    /// blocks forever: a frame the library still waits on (a corrupt last packet) is an error. So is
+    /// one with another behind it, which is being decoded into the same planes, and any frame after
+    /// one that failed: close the decoder then.
+    pub fn finish_frame(&mut self, timeout: std::time::Duration) -> Result<Finished<'_>, JxsError> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
             if self.poll_frame()? {
-                return Ok(&self.planes);
+                let in_use = if self.has_failed {
+                    Some("get frame (one before it failed, the planes may still be written)")
+                } else if self.is_mid_frame || self.in_flight > 0 {
+                    Some("get frame (the next one is begun in the same planes)")
+                } else {
+                    None
+                };
+                return match in_use {
+                    Some(during) => Err(JxsError {
+                        code: c_int::MIN,
+                        during,
+                    }),
+                    None => Ok(Finished {
+                        planes: &mut self.planes,
+                        size: self.size,
+                    }),
+                };
             }
             if std::time::Instant::now() >= deadline {
                 return Err(JxsError {
@@ -821,6 +930,157 @@ mod tests {
         }
     }
 
+    /// vstack#175: the picture that is taken is the memory it was decoded into, and the next frame goes
+    /// into the spare, whatever lay there before.
+    #[test]
+    fn a_taken_picture_is_no_copy_and_the_next_one_goes_into_the_spare() {
+        let mut enc = Encoder::open(EncoderSettings::issue_1387(W, H)).expect("open");
+        let (first, packets) = encode(&mut enc, 0);
+        let (second, more) = encode(&mut enc, 90);
+        let mut dec = Decoder::open(&packets.concat()).expect("decoder open");
+        let timeout = Duration::from_secs(5);
+        let at = |p: &YuvPlanes| [p.y().as_ptr(), p.u().as_ptr(), p.v().as_ptr()];
+
+        feed(&mut dec, &packets);
+        let mut spare = YuvPlanes::new(W, H);
+        let (y, u, v) = spare.planes_mut();
+        for p in [y, u, v] {
+            p.fill(0xEE);
+        }
+        let spare_at = at(&spare);
+        let finished = dec.finish_frame(timeout).expect("decode");
+        let was = at(&finished);
+        let one = finished.take(Some(spare));
+        assert_eq!(at(&one), was);
+
+        feed(&mut dec, &more);
+        // planes of another shape are no spare: the decoder gets new ones
+        let other = YuvPlanes::new(W / 2, H);
+        let two = dec.finish_frame(timeout).expect("decode").take(Some(other));
+        assert_eq!(at(&two), spare_at);
+        assert!(max_err(first.y(), one.y()) <= 8, "it stays as it was");
+        for (sent, came) in [
+            (second.y(), two.y()),
+            (second.u(), two.u()),
+            (second.v(), two.v()),
+        ] {
+            assert!(max_err(sent, came) <= 8, "nothing of the spare is left");
+        }
+
+        feed(&mut dec, &packets);
+        let three = dec.finish_frame(timeout).expect("decode").take(None);
+        assert_eq!((three.width(), three.height()), (W, H));
+        assert_eq!(three, one, "the same packets are the same picture");
+    }
+
+    /// vstack#175: the library's threads may still be at a frame that failed, so the planes stay where
+    /// they are until the decoder is closed, also when the next frame comes out whole.
+    #[test]
+    fn a_decoder_with_a_failed_frame_gives_no_picture_away_any_more() {
+        let mut enc = Encoder::open(EncoderSettings::issue_1387(320, 1080)).expect("open");
+        let (_, good) = encode(&mut enc, 0);
+        let mut garbled = good[2].clone();
+        for b in garbled.iter_mut().skip(2) {
+            *b ^= 0xA5;
+        }
+        let mut dec = Decoder::open(&good.concat()).expect("decoder open");
+        for p in [&good[0], &good[1], &garbled] {
+            dec.send_packet(p).expect("send packet");
+        }
+        let timeout = Duration::from_secs(5);
+        let why = |dec: &mut Decoder| dec.finish_frame(timeout).map(|_| ()).unwrap_err().during;
+        assert_eq!(why(&mut dec), "get frame", "the frame itself");
+        feed(&mut dec, &good);
+        let after = why(&mut dec);
+        assert!(after.contains("one before it failed"), "{after}");
+    }
+
+    /// vstack#175: planes that the library may still write into are given to nobody.
+    #[test]
+    fn a_picture_with_another_one_begun_behind_it_is_refused() {
+        let mut enc = Encoder::open(EncoderSettings::issue_1387(W, H)).expect("open");
+        let (_, packets) = encode(&mut enc, 0);
+        for behind in [1, packets.len()] {
+            let mut dec = Decoder::open(&packets.concat()).expect("decoder open");
+            feed(&mut dec, &packets);
+            for p in &packets[..behind] {
+                dec.send_packet(p).expect("send packet");
+            }
+            let came = dec.finish_frame(Duration::from_secs(5)).map(|_| ());
+            let why = came.expect_err("the planes are in use").during;
+            assert!(why.contains("the next one is begun"), "{behind}: {why}");
+        }
+    }
+
+    /// What the half of a plane should be: the mean of each four samples.
+    fn halved(p: &[u8], w: usize) -> Vec<u8> {
+        let pair = |r: &[u8], x: usize| u32::from(r[x]) + u32::from(r[x + 1]);
+        p.chunks(2 * w)
+            .flat_map(|two| {
+                let (a, b) = two.split_at(w);
+                let mean = move |x| ((pair(a, x) + pair(b, x) + 2) / 4) as u8;
+                (0..w).step_by(2).map(mean)
+            })
+            .collect()
+    }
+
+    /// vstack#175: the same packets decode to half the width and height, in every sampling.
+    #[test]
+    fn a_stream_decodes_to_half_its_size() {
+        for chroma in [
+            ChromaFormat::Yuv422,
+            ChromaFormat::Yuv420,
+            ChromaFormat::Yuv444,
+        ] {
+            let mut enc =
+                Encoder::open(EncoderSettings::issue_1387(W, H).with_chroma(chroma)).expect("open");
+            ramp(enc.planes_mut(), 3);
+            let original = enc.planes_mut().clone();
+            let mut packets: Vec<Vec<u8>> = Vec::new();
+            enc.encode_frame(|_, b, _| packets.push(b.to_vec()))
+                .expect("encode");
+            let whole = packets.concat();
+            assert_eq!(Decoder::open(&whole).unwrap().size(), DecodeSize::Full);
+            let mut dec = Decoder::open_at(&whole, DecodeSize::Half).expect("decoder open");
+            assert_eq!(dec.size(), DecodeSize::Half);
+            assert_eq!((dec.width(), dec.height()), (W / 2, H / 2));
+            for _ in 0..3 {
+                feed(&mut dec, &packets);
+                let out = dec.finish_frame(Duration::from_secs(5)).expect("decode");
+                assert_eq!(out.size(), DecodeSize::Half);
+                assert!(out.is_like(W / 2, H / 2, chroma));
+                let cw = original.chroma_width() as usize;
+                for (name, sent, w, came) in [
+                    ("Y", original.y(), W as usize, out.y()),
+                    ("U", original.u(), cw, out.u()),
+                    ("V", original.v(), cw, out.v()),
+                ] {
+                    let off = max_err(&halved(sent, w), came);
+                    assert!(off <= 8, "{chroma:?} {name}: {off}");
+                }
+            }
+        }
+    }
+
+    /// vstack#175: what has no half is refused at the open, and still opens in full.
+    #[test]
+    fn a_stream_without_a_half_is_refused_at_half_size() {
+        let flat = EncoderSettings {
+            ndecomp_v: 0,
+            ..EncoderSettings::issue_1387(W, H)
+        };
+        // 4:2:2 has no 129 samples a row
+        let odd = EncoderSettings::issue_1387(258, H);
+        for settings in [flat, odd] {
+            let mut enc = Encoder::open(settings).expect("open");
+            let mut whole = Vec::new();
+            enc.encode_frame(|_, b, _| whole.extend_from_slice(b))
+                .expect("encode");
+            assert!(Decoder::open_at(&whole, DecodeSize::Half).is_err());
+            assert!(Decoder::open(&whole).is_ok());
+        }
+    }
+
     #[test]
     fn a_geometry_the_sampling_cannot_take_is_refused_before_the_library_sees_it() {
         // 4:2:0 needs an even height, 4:4:4 takes an odd width
@@ -869,6 +1129,12 @@ mod tests {
 
     #[test]
     fn a_garbled_slice_is_seen_before_the_frame_ends_and_never_blocks() {
+        for size in [DecodeSize::Full, DecodeSize::Half] {
+            garbled_slice(size);
+        }
+    }
+
+    fn garbled_slice(size: DecodeSize) {
         // 1080 lines = 69 packets: enough slices to exhaust the library's frame pools if a
         // failed frame were fed to the end (the hang this guards against).
         let (w, h) = (320u32, 1080u32);
@@ -880,7 +1146,7 @@ mod tests {
             *b ^= 0xA5;
         }
         let worker = std::thread::spawn(move || {
-            let mut dec = Decoder::open(&good.concat()).expect("open");
+            let mut dec = Decoder::open_at(&good.concat(), size).expect("open");
             feed(&mut dec, &good);
             dec.finish_frame(Duration::from_secs(5))
                 .expect("good frame");
@@ -913,6 +1179,9 @@ mod tests {
         let outcome = worker.join().expect("no panic");
         // The library gives the frame up on the garbled packet itself: it answers Taken there
         // (a frame needing more would answer NeedMore), before any further packet is fed.
-        assert_eq!(outcome, "failed: Taken before the last packet at 2");
+        assert_eq!(
+            outcome, "failed: Taken before the last packet at 2",
+            "{size:?}"
+        );
     }
 }
