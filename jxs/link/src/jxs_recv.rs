@@ -342,7 +342,8 @@ mod decode {
         size: DecodeSize,
         /// Decode to half the width and height, from the next frame's first packet on (vstack#175).
         pub half: bool,
-        /// The stream cannot be decoded in half; it is tried again when its packet count changes.
+        /// A decoder in half could not be opened for this stream. It is tried again when the wish was
+        /// taken back in between, or when the packet count changes.
         has_no_half: bool,
         /// The last good bytes of every packet index (the concealment source), reused.
         prev: Vec<Vec<u8>>,
@@ -453,15 +454,20 @@ mod decode {
             }
         }
 
+        /// The kept decoder of the current header and size.
+        fn take_kept(&mut self) -> Option<Decoder> {
+            let is_it = |k: &Kept| k.header == self.last_header && k.dec.size() == self.size;
+            let i = self.cache.iter().position(is_it)?;
+            Some(self.cache.remove(i).dec)
+        }
+
         /// Go on with the kept decoder of the header and size wanted now, or with none (the frame
         /// opens one), and keep the one that was in use for `header`. Take first, keep second
         /// (vstack #24): keeping first into a full cache evicted the very decoder about to be taken
         /// on a three-level walk.
         fn swap_decoder(&mut self, header: Vec<u8>) {
             self.size = self.wanted();
-            let is_it = |k: &Kept| k.header == self.last_header && k.dec.size() == self.size;
-            let kept = self.cache.iter().position(is_it);
-            let next = kept.map(|i| self.cache.remove(i).dec);
+            let next = self.take_kept();
             let Some(dec) = std::mem::replace(&mut self.dec, next) else {
                 return;
             };
@@ -473,21 +479,33 @@ mod decode {
             self.cache.push(Kept { header, dec });
         }
 
-        /// A decoder for this whole frame at the size its first packet found wanted, or in full when it
-        /// has no half: a wish for a small picture never costs the picture.
+        /// A decoder opened from this whole frame.
         fn open(&mut self) -> Result<Decoder, JxsError> {
             let (whole, size) = (&self.whole, self.size);
-            let open =
-                |size| crate::affinity::run_on_cores(&self.cores, || Decoder::open_at(whole, size));
-            match open(size) {
-                Err(e) if size == DecodeSize::Half => {
-                    let full = open(DecodeSize::Full)?;
-                    self.has_no_half = true;
-                    self.last_error = Some(format!("decoded in full size, not in half: {e}"));
-                    Ok(full)
-                }
-                opened => opened,
+            let dec = crate::affinity::run_on_cores(&self.cores, || Decoder::open_at(whole, size))?;
+            self.opens += 1;
+            Ok(dec)
+        }
+
+        /// A decoder for this whole frame at the size its first packet found wanted. When there is none
+        /// in half, the picture comes in full, from the decoder kept for it if there is one: a wish for
+        /// a small picture never costs the picture.
+        fn open_or_full(&mut self) -> Result<Decoder, JxsError> {
+            let opened = self.open();
+            if self.size == DecodeSize::Full {
+                return opened;
             }
+            let Err(e) = opened else {
+                return opened;
+            };
+            self.size = DecodeSize::Full;
+            let full = match self.take_kept() {
+                Some(kept) => kept,
+                None => self.open()?,
+            };
+            self.has_no_half = true;
+            self.last_error = Some(format!("decoded in full size, not in half: {e}"));
+            Ok(full)
         }
 
         /// Report a frame that could not be decoded and drop the decoder (it reopens from the
@@ -508,11 +526,9 @@ mod decode {
             for p in &self.pending[..self.count] {
                 self.whole.extend_from_slice(p);
             }
-            match self.open() {
+            match self.open_or_full() {
                 Ok(d) => {
-                    self.size = d.size();
                     self.dec = Some(d);
-                    self.opens += 1;
                     self.opened = true;
                 }
                 Err(e) => {
@@ -565,6 +581,7 @@ mod decode {
                     self.has_no_half = false;
                     self.has_prev.iter_mut().for_each(|h| *h = false);
                 }
+                self.has_no_half &= self.half;
                 match bytes {
                     Some(b) if b != self.last_header.as_slice() => {
                         let old = std::mem::replace(&mut self.last_header, b.to_vec());
@@ -1166,24 +1183,35 @@ mod tests {
         assert_eq!(opened(&steps), [new, new, new, new, kept, kept, new]);
     }
 
-    /// vstack#175: a stream without a half goes on in full size, says why once and tries it no more.
+    /// vstack#175: a stream without a half goes on in full size, with the decoder it has, and says why.
+    /// It is tried once for a wish (the frame of a try is marked as one that opened a decoder).
     #[cfg(feature = "jxs")]
     #[test]
     fn a_stream_without_a_half_stays_in_full_size() {
         let frames = frames_at(&[8, 6], |s| s.ndecomp_v = 0);
-        let steps = [
-            (0, true, None),
-            (0, true, None),
-            (1, true, None),
-            (0, true, None),
-            (0, false, None),
-        ];
-        let (came, opens, error) = walk_sizes(&frames, &steps);
-        let expected = [true, false, true, false, false].map(|o| Some((256, 120, o)));
-        assert_eq!(came, expected);
-        assert_eq!(opens, 2, "one a bpp");
-        let error = error.expect("it is told");
-        assert!(error.contains("in full size, not in half"), "{error}");
+        let (small, full) = (true, false);
+        for (steps, tries, opened) in [
+            // from the first frame on, over a step of the bpp and back
+            (
+                vec![(0, small), (0, small), (1, small), (0, small), (0, full)],
+                vec![true, false, true, false, false],
+                2,
+            ),
+            // while it is decoded in full already: that decoder goes on, and is kept only once
+            (
+                vec![(0, full), (0, small), (0, small), (0, full), (0, small)],
+                vec![true, true, false, false, true],
+                1,
+            ),
+        ] {
+            let steps: Vec<_> = steps.into_iter().map(|(f, s)| (f, s, None)).collect();
+            let (came, opens, error) = walk_sizes(&frames, &steps);
+            let expected: Vec<_> = tries.iter().map(|o| Some((256, 120, *o))).collect();
+            assert_eq!(came, expected);
+            assert_eq!(opens, opened, "one a bpp");
+            let error = error.expect("it is told");
+            assert!(error.contains("in full size, not in half"), "{error}");
+        }
     }
 
     #[test]

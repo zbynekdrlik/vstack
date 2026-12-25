@@ -32,7 +32,7 @@ use crate::jxs_link::{
     self, FrameAssembler, FrameReport, PacketHeader, PushOutcome, RecvWindow, ReportWindow,
     SliceSink,
 };
-use svt_jpegxs_sys::{ChromaFormat, Finished, YuvPlanes};
+use svt_jpegxs_sys::{ChromaFormat, DecodeSize, Finished, YuvPlanes};
 
 /// Decoded frames held for a caller that has not polled yet; older ones are dropped.
 pub const MAX_READY_FRAMES: usize = 3;
@@ -108,7 +108,9 @@ pub struct DecodedFrame {
     pub first_arrival_100ns: i64,
     pub last_arrival_100ns: i64,
     pub decoded_at_100ns: i64,
-    /// Of the stream's size, or of half of it ([`JxsReceiver::set_small`]).
+    /// Decoded to half the width and height ([`JxsReceiver::set_small`]). A frame decoded before a
+    /// change can come out after it.
+    pub small: bool,
     pub planes: YuvPlanes,
 }
 
@@ -198,7 +200,7 @@ impl Outbox {
         self.pool.push(planes);
     }
 
-    fn decoded(&mut self, r: &FrameReport, at: i64, planes: YuvPlanes) {
+    fn decoded(&mut self, r: &FrameReport, at: i64, small: bool, planes: YuvPlanes) {
         self.ready.push_back(DecodedFrame {
             camera_id: r.camera_id,
             timecode_100ns: r.timecode,
@@ -206,6 +208,7 @@ impl Outbox {
             first_arrival_100ns: r.first_arrival,
             last_arrival_100ns: r.last_arrival,
             decoded_at_100ns: at,
+            small,
             planes,
         });
         while self.ready.len() > MAX_READY_FRAMES {
@@ -234,7 +237,8 @@ impl FrameOut for ToOutbox {
             .push((*report, at, picture.is_some(), opened, epoch));
         if let Some(p) = picture {
             let spare = o.spare(p.width(), p.height(), p.chroma());
-            o.decoded(report, at, p.take(spare));
+            let small = p.size() == DecodeSize::Half;
+            o.decoded(report, at, small, p.take(spare));
         }
     }
 }
@@ -1168,10 +1172,11 @@ impl JxsReceiver {
 
     /// Decode to half the width and height (`true`), at about half of the cost, for a camera that is
     /// seen only in a small field; `false` = in full, the default (vstack#175). It counts from the
-    /// next frame on that is not begun yet, and no frame is lost by it: [`DecodedFrame::planes`] says
+    /// next frame on that is not begun yet, and no frame is lost by it: [`DecodedFrame::small`] says
     /// which size came. The first frame of a size opens a decoder, like the first one of a new bpp;
-    /// after that both are kept and a change costs nothing. A stream that has no half goes on in full
-    /// size, and [`Self::take_last_error`] says why.
+    /// after that a change at the same bpp costs nothing, since both are kept. A stream that cannot be
+    /// decoded in half goes on in full size, and [`Self::take_last_error`] says why; `false` and then
+    /// `true` tries it again.
     pub fn set_small(&mut self, small: bool) {
         self.sink.half = small;
     }
@@ -2020,7 +2025,7 @@ mod tests {
         let mut spares = 0;
         for i in 0..5u8 {
             spares += u32::from(o.spare(64, 16, ChromaFormat::Yuv422).is_some());
-            o.decoded(&report(i as u64), 0, planes(i));
+            o.decoded(&report(i as u64), 0, false, planes(i));
         }
         assert_eq!(o.ready.len(), MAX_READY_FRAMES);
         assert_eq!(o.dropped_unread, 2);
@@ -2091,7 +2096,8 @@ mod tests {
     }
 
     /// vstack#175: over the network, with a caller that changes its mind every third frame: each frame
-    /// comes, in the size that was asked for, and only two decoders were ever opened.
+    /// comes, in the size that was asked for, only two decoders were ever opened, and the camera is told
+    /// of nothing lost or late.
     #[test]
     fn a_receiver_goes_to_half_size_and_back_without_losing_a_frame() {
         use svt_jpegxs_sys::{Encoder, EncoderSettings};
@@ -2122,14 +2128,27 @@ mod tests {
                 }
             }
             let f = rx.poll(Duration::from_secs(5)).unwrap().expect("a frame");
-            let came = (f.timecode_100ns, f.planes.width(), f.planes.height());
-            let size = if small { (128, 32) } else { (256, 64) };
-            assert_eq!(came, (500 + k, size.0, size.1));
+            let (w, h) = if small { (128, 32) } else { (256, 64) };
+            assert!(f.planes.is_like(w, h, ChromaFormat::Yuv422), "{k}");
+            assert_eq!((f.timecode_100ns, f.small), (500 + k, small));
         }
         let t = rx.totals();
         assert_eq!((t.decoder_opens, t.header_changes), (2, 0));
         assert_eq!((t.undecodable_frames, t.dropped_unread), (0, 0));
         assert_eq!(rx.take_last_error(), None);
+        // What the camera is told: none lost. By their timecodes all are late, so all are told as late
+        // but the two that opened a decoder: a change alone makes no camera step down.
+        tx.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (mut told, mut lost, mut late) = (0, 0, 0);
+        while told < 12 {
+            let mut b = [0u8; 2048];
+            let n = tx.recv(&mut b).expect("a report");
+            let report = jxs_link::ReceiverReport::decode(&b[..n]).expect("only reports");
+            told += report.frames;
+            lost += report.lost_slices;
+            late += report.late_frames;
+        }
+        assert_eq!((told, lost, late), (12, 0, 10));
     }
 
     /// Issue 1387 slice 3: a 4:2:0 frame never lands in a pooled 4:2:2 buffer of the same size

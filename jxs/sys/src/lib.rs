@@ -24,8 +24,8 @@ const OK: i32 = 0;
 const EMPTY_QUEUE: i32 = 0x8000_2033_u32 as i32;
 /// `SvtJxsErrorDecoderBitstreamTooShort` (the frame needs more packets).
 const TOO_SHORT: i32 = 0x8000_3003_u32 as i32;
-/// The largest picture a decoder opens (8K UHD): the size comes from the received stream, so a
-/// garbled header must never allocate gigabytes.
+/// The largest picture a decoder gives out (8K UHD), at whichever [`DecodeSize`]: the size comes from
+/// the received stream, so a garbled header must never allocate gigabytes.
 pub const MAX_DECODE_WIDTH: u32 = 7680;
 pub const MAX_DECODE_HEIGHT: u32 = 4320;
 
@@ -547,6 +547,9 @@ pub struct Decoder {
     is_mid_frame: bool,
     /// Frames whose packets all went in and that did not come out.
     in_flight: u32,
+    /// The library refused a packet or gave a frame up. Its threads may still be at that frame, so the
+    /// planes stay here until the decoder is closed.
+    has_failed: bool,
 }
 
 unsafe impl Send for Decoder {}
@@ -556,9 +559,15 @@ unsafe impl Send for Decoder {}
 #[derive(Debug)]
 pub struct Finished<'a> {
     planes: &'a mut YuvPlanes,
+    size: DecodeSize,
 }
 
 impl Finished<'_> {
+    /// The size it was decoded at.
+    pub fn size(&self) -> DecodeSize {
+        self.size
+    }
+
     /// The picture itself, not a copy: the decoder's next frame goes into `spare`, or into new planes
     /// when there is none of this geometry.
     pub fn take(self, spare: Option<YuvPlanes>) -> YuvPlanes {
@@ -626,6 +635,7 @@ impl Decoder {
             size,
             is_mid_frame: false,
             in_flight: 0,
+            has_failed: false,
         })
     }
 
@@ -673,11 +683,12 @@ impl Decoder {
         };
         match code {
             TOO_SHORT => Ok(Fed::NeedMore),
-            _ => check(code, "send packet").map(|()| {
+            OK => {
                 self.is_mid_frame = false;
                 self.in_flight += 1;
-                Fed::Taken
-            }),
+                Ok(Fed::Taken)
+            }
+            _ => Err(self.failed(code, "send packet")),
         }
     }
 
@@ -688,29 +699,44 @@ impl Decoder {
         // SAFETY: a valid handle; non-blocking.
         match unsafe { cbjxs_dec_get_frame(self.raw, 0) } {
             EMPTY_QUEUE => Ok(false),
-            code => {
+            OK => {
                 self.in_flight = self.in_flight.saturating_sub(1);
-                check(code, "get frame").map(|()| true)
+                Ok(true)
             }
+            code => Err(self.failed(code, "get frame")),
         }
     }
 
+    fn failed(&mut self, code: i32, during: &'static str) -> JxsError {
+        self.has_failed = true;
+        JxsError { code, during }
+    }
+
     /// Wait at most `timeout` for the frame whose packets were all fed, and return it. Never
-    /// blocks forever: a frame the library still waits on (a corrupt last packet) is an error, and
-    /// so is one with another behind it, which is being decoded into the same planes.
+    /// blocks forever: a frame the library still waits on (a corrupt last packet) is an error. So is
+    /// one with another behind it, which is being decoded into the same planes, and any frame after
+    /// one that failed: close the decoder then.
     pub fn finish_frame(&mut self, timeout: std::time::Duration) -> Result<Finished<'_>, JxsError> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
             if self.poll_frame()? {
-                if self.is_mid_frame || self.in_flight > 0 {
-                    return Err(JxsError {
+                let in_use = if self.has_failed {
+                    Some("get frame (one before it failed, the planes may still be written)")
+                } else if self.is_mid_frame || self.in_flight > 0 {
+                    Some("get frame (the next one is begun in the same planes)")
+                } else {
+                    None
+                };
+                return match in_use {
+                    Some(during) => Err(JxsError {
                         code: c_int::MIN,
-                        during: "get frame (the next one is begun in the same planes)",
-                    });
-                }
-                return Ok(Finished {
-                    planes: &mut self.planes,
-                });
+                        during,
+                    }),
+                    None => Ok(Finished {
+                        planes: &mut self.planes,
+                        size: self.size,
+                    }),
+                };
             }
             if std::time::Instant::now() >= deadline {
                 return Err(JxsError {
@@ -1021,6 +1047,7 @@ mod tests {
             for _ in 0..3 {
                 feed(&mut dec, &packets);
                 let out = dec.finish_frame(Duration::from_secs(5)).expect("decode");
+                assert_eq!(out.size(), DecodeSize::Half);
                 assert!(out.is_like(W / 2, H / 2, chroma));
                 let cw = original.chroma_width() as usize;
                 for (name, sent, w, came) in [
