@@ -947,6 +947,28 @@ mod tests {
         assert_eq!(three, one, "the same packets are the same picture");
     }
 
+    /// vstack#175: the library's threads may still be at a frame that failed, so the planes stay where
+    /// they are until the decoder is closed, also when the next frame comes out whole.
+    #[test]
+    fn a_decoder_with_a_failed_frame_gives_no_picture_away_any_more() {
+        let mut enc = Encoder::open(EncoderSettings::issue_1387(320, 1080)).expect("open");
+        let (_, good) = encode(&mut enc, 0);
+        let mut garbled = good[2].clone();
+        for b in garbled.iter_mut().skip(2) {
+            *b ^= 0xA5;
+        }
+        let mut dec = Decoder::open(&good.concat()).expect("decoder open");
+        for p in [&good[0], &good[1], &garbled] {
+            dec.send_packet(p).expect("send packet");
+        }
+        let timeout = Duration::from_secs(5);
+        let why = |dec: &mut Decoder| dec.finish_frame(timeout).expect_err("refused").during;
+        assert_eq!(why(&mut dec), "get frame", "the frame itself");
+        feed(&mut dec, &good);
+        let after = why(&mut dec);
+        assert!(after.contains("one before it failed"), "{after}");
+    }
+
     /// vstack#175: planes that the library may still write into are given to nobody.
     #[test]
     fn a_picture_with_another_one_begun_behind_it_is_refused() {
