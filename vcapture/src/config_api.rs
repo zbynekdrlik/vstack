@@ -174,7 +174,9 @@ impl ConfigApi {
     }
 
     /// Between two frames, by that thread: the output goes on or off as the config wants it. The receivers
-    /// lose the source or find it again, the capture and JPEG XS go on. The sender, while there is one.
+    /// lose the source or find it again. The capture and JPEG XS go on beside the `ndi-send` thread; the
+    /// burn thread of a test has them wait for as long as a sender takes to open or to end. The sender,
+    /// while there is one.
     pub fn follow_ndi_output<'a, S, E: std::fmt::Display>(
         &self,
         output: &'a mut NdiOutput<S>,
@@ -193,6 +195,12 @@ impl ConfigApi {
             None => {}
         }
         output.sender()
+    }
+
+    /// What NDI sent in a window that the burn thread did not count: nothing without a sender, `None` =
+    /// all that was emitted.
+    pub fn ndi_sent_uncounted(&self) -> Option<u64> {
+        self.ndi_library.now().0.is_none().then_some(0)
     }
 
     /// The config's library for the camera's NDI, followed by the thread that sends it.

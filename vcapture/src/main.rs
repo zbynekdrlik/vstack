@@ -2140,7 +2140,9 @@ fn run_capture_loop(
                                 corrupted_total: corrupted,
                                 starvation_repeats: window_repeats,
                                 blind_shed: window_blind_shed,
-                                ndi_sent: ndi_window.map(|w| w.sent),
+                                ndi_sent: ndi_window
+                                    .map(|w| w.sent)
+                                    .or_else(|| ndi_config.ndi_sent_uncounted()),
                                 ndi_dropped: ndi_window.map_or(0, |w| w.dropped),
                                 ndi_off: ndi_windows.was_off(ndi_config.ndi_output()),
                             },

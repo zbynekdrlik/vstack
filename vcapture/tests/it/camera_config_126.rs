@@ -331,15 +331,27 @@ fn the_sender_follows_the_ndi_output() {
     };
     let library = r.api.ndi_library();
     let open = || library.open(Ok::<_, String>);
+    let fails = || library.open(|_| Err::<Library, _>("no file"));
     let mut output = NdiOutput::new(open().ok());
-    let mut follow = || r.api.follow_ndi_output(&mut output, open).copied();
-    assert_eq!(follow(), Some(Library::Nstack));
+    let sent = || r.api.ndi_sent_uncounted();
+    assert_eq!(
+        r.api.follow_ndi_output(&mut output, fails),
+        Some(&mut Library::Nstack)
+    );
+    assert_eq!(sent(), None, "what was emitted");
     put(false);
-    assert_eq!(follow(), None);
+    assert_eq!(r.api.follow_ndi_output(&mut output, fails), None);
     assert_eq!(library.now(), (None, None), "nothing sends");
     put(true);
-    assert_eq!(follow(), Some(Library::Nstack));
+    assert_eq!(r.api.follow_ndi_output(&mut output, fails), None);
+    assert_eq!(sent(), Some(0), "on, but it could not be opened");
+    let mut output = NdiOutput::new(None);
+    assert_eq!(
+        r.api.follow_ndi_output(&mut output, open),
+        Some(&mut Library::Nstack)
+    );
     assert_eq!(library.now(), (Some(Library::Nstack), None));
+    assert_eq!(sent(), None);
 }
 
 const TRIAL: &str = "NDI_TRIAL";
