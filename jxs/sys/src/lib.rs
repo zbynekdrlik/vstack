@@ -918,7 +918,9 @@ mod tests {
         feed(&mut dec, &packets);
         let mut spare = YuvPlanes::new(W, H);
         let (y, u, v) = spare.planes_mut();
-        [y, u, v].map(|p| p.fill(0xEE));
+        for p in [y, u, v] {
+            p.fill(0xEE);
+        }
         let spare_at = at(&spare);
         let finished = dec.finish_frame(timeout).expect("decode");
         let was = at(&finished);

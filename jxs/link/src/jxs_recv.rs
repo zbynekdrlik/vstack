@@ -277,7 +277,7 @@ unsafe fn parse_cmsgs(h: &libc::msghdr) -> Cmsgs {
 }
 
 #[cfg(feature = "jxs")]
-pub use decode::{DecodeSink, FINISH_TIMEOUT};
+pub use decode::{DecodeSink, FrameOut, FINISH_TIMEOUT};
 
 // Issue 1387 slice 2: the one receive loop the probe and the strih OBS source (jxs/recv-ffi) run.
 #[cfg(feature = "jxs")]
@@ -295,7 +295,7 @@ pub use receiver::{
 mod decode {
     use crate::jxs_link::{FrameReport, SliceSink};
     use std::time::Duration;
-    use svt_jpegxs_sys::{Decoder, Fed, YuvPlanes};
+    use svt_jpegxs_sys::{DecodeSize, Decoder, Fed, Finished, JxsError, YuvPlanes};
 
     /// How long the last packet's decode may take before the frame counts as failed (the N100
     /// measured 0.15 ms after the last slice; a frame the library still waits on never ends).
@@ -304,21 +304,46 @@ mod decode {
     /// Decoders kept for picture headers seen before (vstack #20): the auto bpp steps one level at a
     /// time, so the two levels next to the current one cover every swap after the first visit.
     /// Each kept 1080p decoder holds ~13.6 MB and 2 idle library threads (measured 18.11.2026:
-    /// 1 -> 5 open decoders, RSS 24 -> 79 MB, threads 7 -> 15), per camera input.
+    /// 1 -> 5 open decoders, RSS 24 -> 79 MB, threads 7 -> 15), per camera input. So many of each
+    /// size (vstack#175): bpp steps while a camera is small never cost it the full ones.
     pub const DECODER_CACHE: usize = 2;
 
+    /// Who gets the frames of a [`DecodeSink`]: a closure reads the planes, a type of its own may take
+    /// them ([`Finished::take`]).
+    pub trait FrameOut {
+        /// `picture`: `None` = not decoded. `opened`: the frame came through a decoder open from the
+        /// whole frame, so it is late by the receiver's own init, not by the path (vstack #21).
+        fn frame(&mut self, report: &FrameReport, picture: Option<Finished<'_>>, opened: bool);
+    }
+
+    impl<F: FnMut(&FrameReport, Option<&YuvPlanes>, bool)> FrameOut for F {
+        fn frame(&mut self, report: &FrameReport, picture: Option<Finished<'_>>, opened: bool) {
+            self(report, picture.as_deref(), opened)
+        }
+    }
+
+    /// A decoder that is not in use, and the picture header it is for.
+    struct Kept {
+        header: Vec<u8>,
+        dec: Decoder,
+    }
+
     /// The receiver's [`SliceSink`]: decodes packet by packet, conceals lost packets from the
-    /// previous frame, and reports every frame to `on_frame` (`None` planes = not decoded; the
-    /// flag = the frame came through a decoder open from the whole frame, so it is late by the
-    /// receiver's own init, not by the path: vstack #21).
+    /// previous frame, and hands every frame to its [`FrameOut`].
     ///
     /// A frame FAILS (and the decoder is reopened from the next whole frame) when the library
     /// refuses a packet, lets a frame out before its last packet (its answer to a corrupt slice,
     /// which must never be fed further: every further packet would queue another failed frame
     /// until its pools run dry and `send_packet` blocks for good), or still wants more after the
     /// last packet. No path ever waits on the library without a bound.
-    pub struct DecodeSink<F: FnMut(&FrameReport, Option<&YuvPlanes>, bool)> {
+    pub struct DecodeSink<O: FrameOut> {
         dec: Option<Decoder>,
+        /// What the current frame decodes to, settled at its first packet.
+        size: DecodeSize,
+        /// Decode to half the width and height, from the next frame's first packet on (vstack#175).
+        pub half: bool,
+        /// The stream cannot be decoded in half; it is tried again when its packet count changes.
+        has_no_half: bool,
         /// The last good bytes of every packet index (the concealment source), reused.
         prev: Vec<Vec<u8>>,
         has_prev: Vec<bool>,
@@ -332,13 +357,14 @@ mod decode {
         /// forgets the concealment source and takes that header's kept decoder, else opens one from
         /// that frame (issue 1387, vstack #20).
         last_header: Vec<u8>,
-        /// The decoders of other picture headers seen before, oldest first (vstack #20): a swap
-        /// back to one of them decodes at once, with no open from a whole frame.
-        cache: Vec<(Vec<u8>, Decoder)>,
+        /// The decoders of other picture headers seen before and of the other size, oldest first
+        /// (vstack #20, #175): a swap back to one of them decodes at once, with no open from a whole
+        /// frame.
+        cache: Vec<Kept>,
         /// This frame is decoded through an open from the whole frame.
         opened: bool,
         frame_failed: bool,
-        on_frame: F,
+        out: O,
         /// Frames that could not be decoded.
         pub errors: u64,
         pub last_error: Option<String>,
@@ -354,8 +380,17 @@ mod decode {
 
     impl<F: FnMut(&FrameReport, Option<&YuvPlanes>, bool)> DecodeSink<F> {
         pub fn new(on_frame: F) -> Self {
+            Self::with_out(on_frame)
+        }
+    }
+
+    impl<O: FrameOut> DecodeSink<O> {
+        pub fn with_out(out: O) -> Self {
             Self {
                 dec: None,
+                size: DecodeSize::Full,
+                half: false,
+                has_no_half: false,
                 prev: Vec::new(),
                 has_prev: Vec::new(),
                 pending: Vec::new(),
@@ -366,7 +401,7 @@ mod decode {
                 cache: Vec::new(),
                 opened: false,
                 frame_failed: false,
-                on_frame,
+                out,
                 errors: 0,
                 last_error: None,
                 header_changes: 0,
@@ -409,27 +444,73 @@ mod decode {
             }
         }
 
+        /// The size to decode the stream at.
+        fn wanted(&self) -> DecodeSize {
+            if self.half && !self.has_no_half {
+                DecodeSize::Half
+            } else {
+                DecodeSize::Full
+            }
+        }
+
+        /// Go on with the kept decoder of the header and size wanted now, or with none (the frame
+        /// opens one), and keep the one that was in use for `header`. Take first, keep second
+        /// (vstack #24): keeping first into a full cache evicted the very decoder about to be taken
+        /// on a three-level walk.
+        fn swap_decoder(&mut self, header: Vec<u8>) {
+            self.size = self.wanted();
+            let is_it = |k: &Kept| k.header == self.last_header && k.dec.size() == self.size;
+            let kept = self.cache.iter().position(is_it);
+            let next = kept.map(|i| self.cache.remove(i).dec);
+            let Some(dec) = std::mem::replace(&mut self.dec, next) else {
+                return;
+            };
+            let is_like = |k: &Kept| k.dec.size() == dec.size();
+            if self.cache.iter().filter(|k| is_like(k)).count() == DECODER_CACHE {
+                let oldest = self.cache.iter().position(is_like);
+                oldest.map(|i| self.cache.remove(i));
+            }
+            self.cache.push(Kept { header, dec });
+        }
+
+        /// A decoder for this whole frame at the size its first packet found wanted, or in full when it
+        /// has no half: a wish for a small picture never costs the picture.
+        fn open(&mut self) -> Result<Decoder, JxsError> {
+            let (whole, size) = (&self.whole, self.size);
+            let open =
+                |size| crate::affinity::run_on_cores(&self.cores, || Decoder::open_at(whole, size));
+            match open(size) {
+                Err(e) if size == DecodeSize::Half => {
+                    let full = open(DecodeSize::Full)?;
+                    self.has_no_half = true;
+                    self.last_error = Some(format!("decoded in full size, not in half: {e}"));
+                    Ok(full)
+                }
+                opened => opened,
+            }
+        }
+
         /// Report a frame that could not be decoded and drop the decoder (it reopens from the
         /// next whole frame; a failed frame may have left it mid-frame).
         fn give_up(&mut self, report: &FrameReport) {
             self.errors += 1;
             self.dec = None;
-            (self.on_frame)(report, None, self.opened);
+            self.out.frame(report, None, self.opened);
         }
 
         fn open_from_pending(&mut self, report: &FrameReport) {
             if !self.pending_ok {
                 self.errors += 1;
-                (self.on_frame)(report, None, self.opened);
+                self.out.frame(report, None, self.opened);
                 return;
             }
             self.whole.clear();
             for p in &self.pending[..self.count] {
                 self.whole.extend_from_slice(p);
             }
-            let whole = &self.whole;
-            match crate::affinity::run_on_cores(&self.cores, || Decoder::open(whole)) {
+            match self.open() {
                 Ok(d) => {
+                    self.size = d.size();
                     self.dec = Some(d);
                     self.opens += 1;
                     self.opened = true;
@@ -437,7 +518,7 @@ mod decode {
                 Err(e) => {
                     self.last_error = Some(e.to_string());
                     self.errors += 1;
-                    (self.on_frame)(report, None, self.opened);
+                    self.out.frame(report, None, self.opened);
                     return;
                 }
             }
@@ -460,7 +541,7 @@ mod decode {
             }
             let dec = self.dec.as_mut().expect("open");
             match dec.finish_frame(FINISH_TIMEOUT) {
-                Ok(planes) => (self.on_frame)(report, Some(planes), self.opened),
+                Ok(picture) => self.out.frame(report, Some(picture), self.opened),
                 Err(e) => {
                     self.last_error = Some(e.to_string());
                     self.give_up(report);
@@ -469,7 +550,7 @@ mod decode {
         }
     }
 
-    impl<F: FnMut(&FrameReport, Option<&YuvPlanes>, bool)> SliceSink for DecodeSink<F> {
+    impl<O: FrameOut> SliceSink for DecodeSink<O> {
         fn packet(&mut self, _tc: u64, index: u8, count: u8, bytes: Option<&[u8]>) {
             let index = index as usize;
             if index == 0 {
@@ -481,11 +562,13 @@ mod decode {
                     self.dec = None;
                     self.cache.clear();
                     self.last_header.clear();
+                    self.has_no_half = false;
                     self.has_prev.iter_mut().for_each(|h| *h = false);
                 }
-                if let Some(b) = bytes {
-                    if b != self.last_header.as_slice() {
-                        if !self.last_header.is_empty() {
+                match bytes {
+                    Some(b) if b != self.last_header.as_slice() => {
+                        let old = std::mem::replace(&mut self.last_header, b.to_vec());
+                        if !old.is_empty() {
                             // A new picture header: the sender changed its bpp (issue 1387;
                             // the packet count stays). An open decoder sized its frame from the
                             // old header's codestream length and would end this frame early (or
@@ -495,29 +578,18 @@ mod decode {
                             // and are never a concealment source for the new one.
                             self.header_changes += 1;
                             self.has_prev.iter_mut().for_each(|h| *h = false);
-                            // vstack #20: keep the old header's decoder for a swap back, and take
-                            // this header's own if it was seen before (no open from a whole frame,
-                            // which made the swap's frame late and cost the strih's genlock)
-                            // (a reused decoder starts with no concealment source: a loss in its
-                            // first frame gives it up and the next frame opens anew, as before)
-                            // Take first, keep second (vstack #24): keeping first into a full cache
-                            // evicted the very decoder about to be taken on a three-level walk.
-                            let reused = self
-                                .cache
-                                .iter()
-                                .position(|(hd, _)| hd == b)
-                                .map(|i| self.cache.remove(i).1);
-                            if let Some(d) = self.dec.take() {
-                                if self.cache.len() == DECODER_CACHE {
-                                    self.cache.remove(0);
-                                }
-                                self.cache.push((std::mem::take(&mut self.last_header), d));
-                            }
-                            self.dec = reused;
                         }
-                        self.last_header.clear();
-                        self.last_header.extend_from_slice(b);
+                        // vstack #20: keep the old header's decoder for a swap back, and take
+                        // this header's own if it was seen before (no open from a whole frame,
+                        // which made the swap's frame late and cost the strih's genlock)
+                        // (a reused decoder starts with no concealment source: a loss in its
+                        // first frame gives it up and the next frame opens anew, as before)
+                        self.swap_decoder(old);
                     }
+                    // vstack#175: the other size of the same stream, whose slices stay a
+                    // concealment source, a lost header's too
+                    _ if self.size != self.wanted() => self.swap_decoder(self.last_header.clone()),
+                    _ => {}
                 }
                 if self.dec.is_none() {
                     self.pending.resize_with(self.count, Vec::new);
@@ -944,6 +1016,174 @@ mod tests {
             opened,
             [true, false, false, true, false, false, false, false]
         );
+    }
+
+    /// The packets of one frame at each bpp, 256x64 in 4:2:2, as `settings` changes them.
+    #[cfg(feature = "jxs")]
+    fn frames_at(
+        bpp: &[u32],
+        settings: impl Fn(&mut svt_jpegxs_sys::EncoderSettings),
+    ) -> Vec<Vec<Vec<u8>>> {
+        use svt_jpegxs_sys::{Encoder, EncoderSettings};
+        let frame = |bpp: &u32| {
+            let mut s = EncoderSettings::issue_1387(256, 64);
+            s.bpp_numerator = *bpp;
+            settings(&mut s);
+            let mut enc = Encoder::open(s).expect("encoder");
+            let (y, u, v) = enc.planes_mut().planes_mut();
+            for p in [y, u, v] {
+                p.fill(120);
+            }
+            let mut packets = Vec::new();
+            enc.encode_frame(|_, b, _| packets.push(b.to_vec()))
+                .expect("encode");
+            packets
+        };
+        bpp.iter().map(frame).collect()
+    }
+
+    /// What came of each step (frame index, small or not, the packet lost on the way): the width and
+    /// the mean luma, whether it came through an open; then the decoders opened and the last error.
+    #[cfg(feature = "jxs")]
+    #[allow(clippy::type_complexity)]
+    fn walk_sizes(
+        frames: &[Vec<Vec<u8>>],
+        steps: &[(usize, bool, Option<usize>)],
+    ) -> (Vec<Option<(u32, u8, bool)>>, u64, Option<String>) {
+        use crate::jxs_link::{FrameReport, SliceSink};
+        let mut came = Vec::new();
+        let mut sink = DecodeSink::new(
+            |_: &FrameReport, p: Option<&svt_jpegxs_sys::YuvPlanes>, opened: bool| {
+                let mean = |y: &[u8]| y.iter().map(|b| u64::from(*b)).sum::<u64>() / y.len() as u64;
+                came.push(p.map(|p| (p.width(), mean(p.y()) as u8, opened)))
+            },
+        );
+        for (k, (frame, small, lost)) in steps.iter().enumerate() {
+            let (tc, n) = (333_333 * (k as u64 + 1), frames[*frame].len() as u8);
+            for (i, p) in frames[*frame].iter().enumerate() {
+                // in the middle of a frame it changes nothing before the next one
+                if i == 0 {
+                    sink.half = *small;
+                }
+                sink.packet(tc, i as u8, n, (*lost != Some(i)).then_some(p));
+                sink.half = steps.get(k + 1).map_or(*small, |s| s.1);
+            }
+            sink.frame_done(&FrameReport {
+                timecode: tc,
+                camera_id: 1,
+                slice_count: n,
+                lost_slices: lost.iter().len() as u32,
+                first_arrival: 0,
+                last_arrival: 0,
+                held: false,
+                missing_dgrams: 0,
+                joined: false,
+            });
+        }
+        let (opens, error) = (sink.opens, sink.last_error.take());
+        drop(sink);
+        (came, opens, error)
+    }
+
+    /// vstack#175: a camera goes to half its size and back between two frames. None is lost, the first
+    /// one of a size is marked as one that opened its decoder, and a way back opens none.
+    #[cfg(feature = "jxs")]
+    #[test]
+    fn a_change_of_size_loses_no_frame_and_opens_each_size_once() {
+        let frames = frames_at(&[8], |_| {});
+        let steps = [false, false, true, true, false, true, false].map(|small| (0, small, None));
+        let (came, opens, error) = walk_sizes(&frames, &steps);
+        let full = |opened| Some((256, 120, opened));
+        let half = |opened| Some((128, 120, opened));
+        let expected = [
+            full(true),
+            full(false),
+            half(true),
+            half(false),
+            full(false),
+            half(false),
+            full(false),
+        ];
+        assert_eq!(came, expected);
+        assert_eq!((opens, error), (2, None));
+    }
+
+    /// vstack#175: the packets are the same stream in both sizes, so what is lost in the very frame of
+    /// a change is still taken from the one before: a slice, the header, in the frame that opens a
+    /// decoder and in one that goes back to a kept one.
+    #[cfg(feature = "jxs")]
+    #[test]
+    fn a_loss_in_the_frame_of_a_change_is_concealed() {
+        let frames = frames_at(&[8], |_| {});
+        let steps = [
+            (0, false, None),
+            (0, true, Some(2)),
+            (0, false, Some(2)),
+            (0, true, Some(0)),
+            (0, false, Some(0)),
+        ];
+        let (came, opens, error) = walk_sizes(&frames, &steps);
+        let widths: Vec<_> = came.iter().map(|c| c.map(|(w, y, _)| (w, y))).collect();
+        let expected = [256, 128, 256, 128, 256].map(|w| Some((w, 120)));
+        assert_eq!(widths, expected);
+        assert_eq!((opens, error), (2, None));
+    }
+
+    /// vstack#175: the decoders of each size are kept by themselves. Three bpp levels while a camera is
+    /// small push none of the full ones out, and within a size the oldest goes first.
+    #[cfg(feature = "jxs")]
+    #[test]
+    fn bpp_steps_in_one_size_keep_the_decoders_of_the_other() {
+        let frames = frames_at(&[8, 6, 5, 4], |_| {});
+        let opened = |steps: &[(usize, bool)]| {
+            let steps: Vec<_> = steps.iter().map(|(f, s)| (*f, *s, None)).collect();
+            let (came, _, error) = walk_sizes(&frames, &steps);
+            assert_eq!(error, None);
+            came.iter()
+                .map(|c| c.expect("no frame is lost").2)
+                .collect::<Vec<_>>()
+        };
+        let (full, small) = (false, true);
+        let (new, kept) = (true, false);
+        // two full ones, then four small ones, then both full ones again
+        let steps = [
+            (0, full),
+            (1, full),
+            (1, small),
+            (2, small),
+            (3, small),
+            (2, small),
+            (1, small),
+            (0, full),
+            (1, full),
+        ];
+        assert_eq!(
+            opened(&steps),
+            [new, new, new, new, new, kept, kept, kept, kept]
+        );
+        // four levels of one size are one too many: the oldest is gone, the others are not
+        let steps = [0, 1, 2, 3, 2, 1, 0].map(|f| (f, small));
+        assert_eq!(opened(&steps), [new, new, new, new, kept, kept, new]);
+    }
+
+    /// vstack#175: a stream without a half goes on in full size, says why once and tries it no more.
+    #[cfg(feature = "jxs")]
+    #[test]
+    fn a_stream_without_a_half_stays_in_full_size() {
+        let frames = frames_at(&[8, 6], |s| s.ndecomp_v = 0);
+        let steps = [
+            (0, true, None),
+            (0, true, None),
+            (1, true, None),
+            (0, true, None),
+            (0, false, None),
+        ];
+        let (came, opens, error) = walk_sizes(&frames, &steps);
+        let expected = [true, false, true, false, false].map(|o| Some((256, 120, o)));
+        assert_eq!(came, expected);
+        assert_eq!(opens, 2, "one a bpp");
+        let error = error.expect("it is told");
+        assert!(error.contains("in full size, not in half"), "{error}");
     }
 
     #[test]

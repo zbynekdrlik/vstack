@@ -103,6 +103,9 @@ fn main() {
         "recv_cost: {cameras} cameras, {seconds} s, 1080p 4:2:2 8 bpp ({bytes} bytes a frame)"
     );
 
+    // RECV_COST_SMALL=1: every receiver decodes to half the width and height (vstack#175)
+    let small = std::env::var("RECV_COST_SMALL").is_ok_and(|v| v == "1");
+    println!("decoded in {} size", if small { "half" } else { "full" });
     let stop = Arc::new(AtomicBool::new(false));
     let mut targets = Vec::new();
     let mut pollers = Vec::new();
@@ -111,6 +114,7 @@ fn main() {
         let mut cfg = ReceiverConfig::new("127.0.0.1:0".parse().unwrap());
         cfg.hold_ms = 27;
         let mut rx = JxsReceiver::bind(cfg).expect("bind");
+        rx.set_small(small);
         targets.push(rx.local_addr().unwrap());
         let (stop, count) = (Arc::clone(&stop), Arc::clone(decoded));
         pollers.push(
