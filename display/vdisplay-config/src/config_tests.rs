@@ -394,7 +394,8 @@ fn the_default_configs_etag_is_pinned() {
     // v1.9.28 added video.wall_reserve_ms (vstack#130): from "f3dea17bc031fa21".
     // v1.9.37 added video.return_wait_s (vstack#148): from "3b353131a642faa4".
     // v1.9.41 added video.library (vstack#154): from "fe5a47cbdf5a5722".
-    assert_eq!(Config::default().etag(), "\"26b6d0cfdcc507eb\"");
+    // v2.0.4 made nstack that library's default (vstack#101): from "26b6d0cfdcc507eb".
+    assert_eq!(Config::default().etag(), "\"f9e18225d268a125\"");
 }
 
 #[test]

@@ -44,7 +44,7 @@ fn feed(source: Option<&str>, bandwidth: VideoBandwidth) -> Feed {
     Feed {
         source: source.map(str::to_string),
         bandwidth,
-        library: VideoLibrary::Sdk,
+        library: VideoLibrary::Nstack,
     }
 }
 
@@ -76,15 +76,15 @@ fn screens_on_one_source_and_stream_share_one_receiver() {
     assert_eq!(feed(PGM, Preview).video().bandwidth, Preview);
 
     // vstack#154: each library has a receiver of its own
-    let mut ours = screen(PGM, Full);
-    ours.video.library = VideoLibrary::Nstack;
+    let mut sdk = screen(PGM, Full);
+    sdk.video.library = VideoLibrary::Sdk;
     let f = feeds(&config(&[
         ("HDMI-A-1", screen(PGM, Full)),
-        ("HDMI-A-2", ours.clone()),
+        ("HDMI-A-2", sdk.clone()),
     ]));
     assert_eq!(f.len(), 2, "{f:?}");
-    assert_eq!(f[&Feed::of(&ours)], ["HDMI-A-2"]);
-    assert_eq!(Feed::of(&ours).video().library, VideoLibrary::Nstack);
+    assert_eq!(f[&Feed::of(&sdk)], ["HDMI-A-2"]);
+    assert_eq!(Feed::of(&sdk).video().library, VideoLibrary::Sdk);
 }
 
 #[test]
@@ -273,11 +273,11 @@ async fn follow_applies_each_config_until_the_sender_goes() {
     assert_eq!(*count.screens.lock().unwrap(), ["HDMI-A-1", "HDMI-A-2"]);
     assert_eq!(
         name(&feed(None, VideoBandwidth::Full)),
-        "the fleet default (full stream, sdk)"
+        "the fleet default (full stream, nstack)"
     );
     assert_eq!(
         name(&feed(PGM, VideoBandwidth::Preview)),
-        "STRIH-SNV (program) (preview stream, sdk)"
+        "STRIH-SNV (program) (preview stream, nstack)"
     );
 }
 

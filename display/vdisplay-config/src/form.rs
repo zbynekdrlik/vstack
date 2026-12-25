@@ -314,7 +314,7 @@ mod tests {
             c.audio.limiter_ceiling_dbfs = None;
             c.audio.sync = AudioSync::LipSync;
             c.video.bandwidth = VideoBandwidth::Preview;
-            c.video.library = VideoLibrary::Nstack;
+            c.video.library = VideoLibrary::Sdk;
             c.output.mode = "1920x1080@50".into();
             c.enabled = false;
         });
@@ -323,7 +323,7 @@ mod tests {
         assert!(!f.enabled);
         assert_eq!(f.sync, "lip_sync");
         assert_eq!(f.bandwidth, "preview");
-        assert_eq!(f.library, "nstack");
+        assert_eq!(f.library, "sdk");
         assert_eq!(f.ndi_source, "STRIH-SNV (program)");
         assert_eq!(f.audio_source, "off");
         assert_eq!(f.gain_db, "24.5");
@@ -339,7 +339,7 @@ mod tests {
         assert_eq!(f.limiter_ceiling_dbfs, "-1");
         assert_eq!(f.sync, "lowest_latency");
         assert_eq!(f.bandwidth, "full");
-        assert_eq!(f.library, "sdk");
+        assert_eq!(f.library, "nstack");
         assert_eq!(f.to_config(&d, "auto"), Ok(d));
         let off = one("auto", |c| c.audio.source = AudioSource::Off);
         assert_eq!(Form::from_config(&off, "auto").audio_source, "off");
@@ -454,12 +454,12 @@ mod tests {
         f.audio_source = " off ".into();
         f.sync = " lip_sync ".into();
         f.bandwidth = " preview ".into();
-        f.library = " nstack ".into();
+        f.library = " sdk ".into();
         let cfg = f.to_config(&base, "auto").unwrap();
         assert_eq!(cfg.screens.keys().collect::<Vec<_>>(), ["HDMI-A-2"]);
         let c = &cfg.screens["HDMI-A-2"];
         assert_eq!(c.video.bandwidth, VideoBandwidth::Preview);
-        assert_eq!(c.video.library, VideoLibrary::Nstack);
+        assert_eq!(c.video.library, VideoLibrary::Sdk);
         assert_eq!(c.audio.sync, AudioSync::LipSync);
         assert_eq!(c.video.ndi_source, None);
         assert_eq!(c.audio.limiter_ceiling_dbfs, None);

@@ -540,17 +540,17 @@ async fn the_sources_list_what_the_box_can_show_and_play() {
     let (s, _rx) = state(&dir);
     let (code, v) = call(&s, "GET", "/api/sources", "").await;
     assert_eq!(code, StatusCode::OK);
-    assert_eq!(v["ndi"][0]["name"], "STRIH-SNV (program)");
+    assert_eq!(v["ndi"][0]["name"], "STRIH-SNV (program, seen by nstack)");
     assert_eq!(v["ndi"][0]["address"], "10.77.9.20:5961");
     assert_eq!(v["pcms"][0], "hdmi:CARD=PCH,DEV=0");
     assert!(v["cards"].as_array().unwrap().is_empty());
     assert!(v["errors"].as_array().unwrap().is_empty());
-    // vstack#154: ours once the screens use it
+    // vstack#154: NDI's own once a screen uses it
     let mut c = s.config.borrow().clone();
-    c.screens.get_mut("auto").unwrap().video.library = VideoLibrary::Nstack;
+    c.screens.get_mut("auto").unwrap().video.library = VideoLibrary::Sdk;
     s.config.send_replace(c);
     let (_, v) = call(&s, "GET", "/api/sources", "").await;
-    assert_eq!(v["ndi"][0]["name"], "STRIH-SNV (program, seen by nstack)");
+    assert_eq!(v["ndi"][0]["name"], "STRIH-SNV (program)");
 }
 
 #[tokio::test]
