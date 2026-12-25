@@ -267,7 +267,7 @@ fn each_part_of_the_config_reopens_only_its_own_side() {
     let mut bandwidth = base.clone();
     bandwidth.video.bandwidth = VideoBandwidth::Preview;
     let mut library = base.clone();
-    library.video.library = VideoLibrary::Nstack;
+    library.video.library = VideoLibrary::Sdk;
     let flags = |new: &ScreenConfig| {
         (
             base.reconnects(new),
@@ -500,12 +500,15 @@ fn the_bandwidth_is_full_or_preview_and_full_by_default() {
     }
 }
 
-/// vstack#154: a file from before `video.library` still loads and stays with NDI's own.
+/// vstack#101: a screen that nobody has set takes ours, also from a file older than `video.library`
+/// (vstack#154); a file that names NDI's own stays with it.
 #[test]
-fn the_library_is_ndis_own_unless_ours_is_chosen() {
-    let c = Config::from_json(r#"{"version": 1, "video": {"ndi_source": null}}"#).unwrap();
+fn the_library_is_ours_unless_ndis_own_is_chosen() {
+    let c = Config::from_json(r#"{"version": 1, "video": {"library": "sdk"}}"#).unwrap();
     assert_eq!(c.screens["auto"].video.library, VideoLibrary::Sdk);
-    let c = Config::from_json(r#"{"version": 1, "video": {"library": "nstack"}}"#).unwrap();
+    assert_eq!(Config::from_json(&c.to_json()).unwrap(), c);
+    assert_eq!(ScreenConfig::default().video.library, VideoLibrary::Nstack);
+    let c = Config::from_json(r#"{"version": 1, "video": {"ndi_source": null}}"#).unwrap();
     assert_eq!(c.screens["auto"].video.library, VideoLibrary::Nstack);
     assert_eq!(Config::from_json(&c.to_json()).unwrap(), c);
     // the list of sources: ours once every screen that shows something uses it
