@@ -405,8 +405,8 @@ fn App() -> impl IntoView {
                         prop:value=move || form.with(|f| f.library.clone())
                         on:change=move |ev| form.update(|f| f.library = event_target_value(&ev))
                     >
-                        <option value="sdk">"NDI's own"</option>
                         <option value="nstack">"nstack (ours)"</option>
+                        <option value="sdk">"NDI's own"</option>
                     </select>
                 </label>
                 <label>

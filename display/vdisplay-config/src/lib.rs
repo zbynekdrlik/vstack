@@ -249,9 +249,9 @@ impl VideoBandwidth {
 #[serde(rename_all = "lowercase")]
 pub enum VideoLibrary {
     /// NDI's own SDK.
-    #[default]
     Sdk,
     /// Ours, which tells the log of every lost picture, pause and reconnect with its reason.
+    #[default]
     Nstack,
 }
 

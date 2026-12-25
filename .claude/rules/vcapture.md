@@ -85,8 +85,11 @@ paths:
   `ProtectSystem=strict`: without camera-box's `ReadWritePaths` a PUT answers 500, and without its
   `After=cambox-state.service` a boot may miss the file (camera-box#1643). `resend_hold_ms`
   must equal the receiver's own reserve, so it changes with the strih.
-- **`ndi.library`** in the same config (vstack#154, v1.9.43): `sdk` (default) | `nstack`, which library
-  sends the camera's NDI. av-ndi's `library_choice` holds the wish, what sends and why not (for vdisplay too); the `ndi-send`
+- **`ndi.library`** in the same config (vstack#154, v1.9.43): `nstack` (default since v2.0.4) | `sdk`, which library
+  sends the camera's NDI. **The SDK's sender can end vcapture** (vstack#101): a receiver that goes while the greeting still runs
+  makes its thread `ndis:recv` throw `std::system_error` (`Invalid argument`), which nothing of ours can catch. On dev1 loops
+  that open a connection and close it ended a sender of 6.3.2 within seconds, on one core faster; receivers that come and
+  go in the regular way never did. nstack 0.4.0 to 0.5.5 stood the same. av-ndi's `library_choice` holds the wish, what sends and why not (for vdisplay too); the `ndi-send`
   thread follows it between two frames (`NdiSender::change_library`, on a thread of its own with the
   cores and the nice of the start, `AtTheStart`). That look counts as busy for the wedge check (exit 82).
   Any library but the SDK starts under a mark (`ndi-library-starts` beside the config) and with a limit of
