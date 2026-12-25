@@ -199,7 +199,7 @@ void cbjxs_enc_close(cbjxs_enc* e) {
     free(e);
 }
 
-int32_t cbjxs_dec_open(const uint8_t* codestream, size_t len, cbjxs_dec** out, uint32_t* width,
+int32_t cbjxs_dec_open(const uint8_t* codestream, size_t len, uint8_t half, cbjxs_dec** out, uint32_t* width,
                        uint32_t* height, uint32_t* format, uint32_t* bit_depth) {
     if (!codestream || !out || !width || !height || !format || !bit_depth) return (int32_t)SvtJxsErrorBadParameter;
     *out = NULL;
@@ -209,7 +209,7 @@ int32_t cbjxs_dec_open(const uint8_t* codestream, size_t len, cbjxs_dec** out, u
     d->api.packetization_mode = 1;
     d->api.verbose = VERBOSE_NONE;
     d->api.use_cpu_flags = CPU_FLAGS_ALL;
-    d->api.proxy_mode = proxy_mode_full;
+    d->api.proxy_mode = half ? proxy_mode_half : proxy_mode_full;
     svt_jpeg_xs_image_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
     pthread_mutex_lock(&cbjxs_init_lock);
