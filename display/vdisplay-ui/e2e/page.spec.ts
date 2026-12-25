@@ -286,7 +286,7 @@ test("each screen has its own section and screens on one source share one receiv
     ["NO-SUCH-BOX (e2e)", ["HDMI-A-1", "HDMI-A-2"]],
     ["OTHER-BOX (e2e)", ["HDMI-A-3"]],
   ]);
-  await expect(page.locator("#receivers")).toContainText("NO-SUCH-BOX (e2e) (full stream) → HDMI-A-1, HDMI-A-2");
+  await expect(page.locator("#receivers")).toContainText("NO-SUCH-BOX (e2e) (full stream, nstack) → HDMI-A-1, HDMI-A-2");
   // the form edits the screen picked; the others are untouched
   await expect(page.locator("select[name=editing]")).toHaveValue("HDMI-A-1");
   await page.locator("select[name=editing]").selectOption("HDMI-A-3");
