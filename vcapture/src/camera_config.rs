@@ -1,7 +1,7 @@
 //! vstack#126 -- the settings of this camera that dcontroller sets over the rig-service contract
 //! (`GET`/`PUT /api/config`, `GET /api/schema`, docs/rig-service-contract.md §1): where the JPEG XS
-//! picture goes, its resends and its bits per pixel, and which libraries send and receive its NDI
-//! (vstack#154).
+//! picture goes, its resends and its bits per pixel, whether it sends NDI at all (vstack#173), and which
+//! libraries send and receive its NDI (vstack#154).
 //! Pure: the file and the running link are [`crate::config_api`]'s.
 
 use camera_box_jxs::jxs_link::assembler::MAX_HOLD_MS;
@@ -39,10 +39,12 @@ pub use av_ndi::library::NdiLibrary as Library;
 /// (vstack#101).
 const LIBRARY: Library = Library::Nstack;
 
-/// Which library does which part of the camera's NDI.
+/// The camera's NDI: whether it sends any, and which library does which part.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct NdiSettings {
+    /// Whether the camera sends its picture over NDI (vstack#173).
+    pub output: bool,
     /// Sends the camera's picture.
     pub library: Library,
     /// Receives the strih's picture for the operator's monitor (v1.9.45).
@@ -52,6 +54,7 @@ pub struct NdiSettings {
 impl Default for NdiSettings {
     fn default() -> Self {
         Self {
+            output: true,
             library: LIBRARY,
             monitor_library: LIBRARY,
         }
@@ -163,12 +166,12 @@ impl CameraConfig {
     /// The JSON the file holds: without `ndi`, or one of its settings, while it says nothing but the
     /// default. A version before 1.9.43 refuses a file with that key, and the camera would lose its JPEG
     /// XS target on a step back; one before 1.9.45 would warn about the monitor's library. One before
-    /// 2.0.4 takes a key that is not there for the NDI SDK.
+    /// 2.0.4 takes a key that is not there for the NDI SDK, and one before 2.1.0 sends NDI in any case.
     pub fn to_file(&self) -> String {
         let mut v = serde_json::to_value(self).expect("a config always serializes");
-        let default = json!(LIBRARY);
+        let default = json!(NdiSettings::default());
         if let Some(ndi) = v["ndi"].as_object_mut() {
-            ndi.retain(|_, library| *library != default);
+            ndi.retain(|key, value| *value != default[key]);
         }
         if self.ndi == NdiSettings::default() {
             v.as_object_mut().map(|c| c.remove("ndi"));
@@ -288,6 +291,12 @@ pub fn schema() -> Value {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                    "output": {
+                        "title": "NDI output",
+                        "description": "Off = this camera is no NDI source: its name goes from the network, and it does no work for NDI. Its picture then goes only where JPEG XS sends it, and whoever received it over NDI has none. JPEG XS and the operator's monitor run on. On again takes about a second. Set it on before a step back to a version older than 1.9.43: it cannot read the settings otherwise.",
+                        "type": "boolean",
+                        "default": true
+                    },
                     "library": {
                         "title": "NDI library",
                         "description": "nstack = ours, which writes every receiver that comes, goes or falls behind into the log; sdk = NDI's own library, whose sender now and then ends the capture program, JPEG XS too, when a receiver goes just after it came. The box needs our library's file: without it the camera sends with NDI's own, and the status says so. A change breaks the NDI picture for about a second, not JPEG XS. A library that hangs or crashes when it starts ends the capture program once, which comes back with NDI's own; to try it again, set sdk and back. Set both libraries to nstack before a step back to a version older than 1.9.43: it cannot read the settings otherwise.",

@@ -105,6 +105,15 @@ paths:
   only. The saved file has the `ndi` key only when it is not the default, because versions before 1.9.43
   refuse it and would lose the JPEG XS target. From 1.9.43 on the file is read by `CameraConfig::from_file`
   (`rig_service::take_unknown`), a PUT stays strict.
+- **`ndi.output`** (vstack#173, v2.1.0): `false` = no NDI sender at all, for cameras whose picture goes over
+  JPEG XS only. A picture without a receiver still cost three passes over it (the hand-off's copy,
+  YUYV to UYVY, the copy nstack keeps for a newcomer): 2.5 ms on dev1 with nstack 0.4.0, 5.2 ms with
+  the SDK. The `ndi-send` thread follows the setting between two frames (`ndi_output.rs`); without a
+  sender the hand-off takes no frame. Doing nothing while `receivers()` is 0 instead would show a
+  newcomer the last picture that the library was given, minutes or hours old. In burn mode it is read at the
+  start only. The line `Streaming: N fps emitted / M fps captured` counts the emit gate, not NDI, so it
+  proves a living camera either way; `/api/status` says `ndi_output: false`, `/video.json` has no `ndi`
+  connection then.
 - **`ndi.monitor_library`** (v1.9.45): the same choice for the receivers behind the operator's monitor
   (the strih's picture, layout 3's tiles), a second `NdiLibraryChoice` with its own mark file. A refusal at
   one end says nothing about the other; only a crash while both marks stand is blamed on both. The display thread asks before each search (`for_search`);

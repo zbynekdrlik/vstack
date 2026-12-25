@@ -113,6 +113,68 @@ fn frames_captured_but_none_sent_to_ndi_is_bad() {
     assert!(p[0].contains("NDI"), "{p:?}");
 }
 
+/// vstack#173: an output that is off on purpose is no fault, and the status says that it is.
+#[test]
+fn an_ndi_output_that_is_off_is_no_fault() {
+    let status = |target, off| {
+        let s = CounterSnapshot {
+            ndi_off: off,
+            window_sent: None,
+            jxs_connected_at_ms: Some(START),
+            jxs_window_mono_ms: Some(NOW - 2_000),
+            jxs_window_frames: Some(150),
+            ..running(NOW - 2_000)
+        };
+        render_status(&meta(target), &s, (None, None), PowerState::On)
+    };
+    let off = status(Some("strih:7002"), true);
+    assert_eq!(off["health"], "ok", "{off}");
+    assert_eq!(off["ndi_output"], false);
+    assert_eq!(status(Some("strih:7002"), false)["ndi_output"], true);
+    // but then the picture goes somewhere
+    let nowhere = status(None, true);
+    assert_eq!(nowhere["health"], "warn");
+    assert!(
+        nowhere["problems"][0].as_str().unwrap().contains("nowhere"),
+        "{nowhere}"
+    );
+    assert_eq!(status(None, false)["health"], "ok");
+}
+
+/// vstack#173: nor is a window in which it was off for a part, and what it sent then still counts.
+#[test]
+fn a_window_with_the_ndi_output_off_judges_nothing() {
+    use camera_box::cambox_video_stats::{render_json, CamboxVideoCounters, CaptureWindow};
+    let c = CamboxVideoCounters::default();
+    let window = |ndi_sent, ndi_off| CaptureWindow {
+        captured: 300,
+        sent: 300,
+        ndi_sent,
+        ndi_off,
+        ..CaptureWindow::default()
+    };
+    c.note_capture_window(&window(Some(0), false));
+    assert_eq!(c.snapshot().window_sent, Some(0));
+    c.note_capture_window(&window(Some(120), true));
+    // the burn thread's, which has no counts of its own
+    c.note_capture_window(&window(None, true));
+    let s = c.snapshot();
+    assert_eq!((s.window_captured, s.window_sent), (Some(300), None));
+    assert_eq!((s.ndi_sent, s.emit_frames), (120, 900));
+    let kinds = |ndi_off| {
+        let s = CounterSnapshot {
+            ndi_off,
+            ..s.clone()
+        };
+        let doc = render_json(&meta(Some("strih:7002")), &s, START);
+        let all = doc["connections"].as_array().unwrap().iter();
+        all.map(|c| c["kind"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(kinds(false), ["ndi", "jxs"]);
+    assert_eq!(kinds(true), ["jxs"], "no output, no connection");
+}
+
 #[test]
 fn a_jpeg_xs_link_that_is_not_up_warns_after_the_grace() {
     let m = meta(Some("10.77.9.80:6000"));
@@ -351,6 +413,7 @@ fn start_from_env_is_off_at_port_zero_and_serves_the_status_otherwise() {
     config.ndi_library().open(|_| Ok::<_, String>(())).unwrap();
     let load = |_| Ok::<_, String>(());
     config.monitor_library().for_search(load);
+    let settings = std::sync::Arc::clone(&config);
     assert!(cambox_video_http::start_from_env(
         meta(None),
         counters.clone(),
@@ -390,6 +453,23 @@ fn start_from_env_is_off_at_port_zero_and_serves_the_status_otherwise() {
     // vstack#154: and the libraries that send the NDI and receive it
     assert!(out.contains("\"ndi_library\":\"nstack\""), "{out}");
     assert!(out.contains("\"ndi_monitor_library\":\"nstack\""), "{out}");
+    // vstack#173: and whether it sends any
+    assert!(out.contains("\"ndi_output\":true"), "{out}");
+    let mut off = settings.running().config;
+    off.ndi.output = false;
+    let put = cambox_video_http::Request {
+        method: "PUT".into(),
+        path: camera_box::config_api::PATH.into(),
+        if_match: None,
+        body: off.to_json(),
+        who: "test".into(),
+    };
+    assert_eq!(settings.answer(&put).unwrap().status, 200);
+    let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(c, "GET {PATH} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let mut out = String::new();
+    c.read_to_string(&mut out).unwrap();
+    assert!(out.contains("\"ndi_output\":false"), "{out}");
 }
 
 #[test]
@@ -461,6 +541,7 @@ fn the_counters_keep_the_newest_windows_on_their_own_clock() {
         blind_shed: 0,
         ndi_sent: None,
         ndi_dropped: 0,
+        ndi_off: false,
     });
     c.note_capture_input(&InputWindow {
         fps: 50.0,

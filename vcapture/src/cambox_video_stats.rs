@@ -104,6 +104,8 @@ pub struct CaptureWindow {
     /// vstack#97: NDI frames a newer frame replaced while they waited for a late send (in `sent`,
     /// never on the wire; the capture and JPEG XS lost none of them).
     pub ndi_dropped: u64,
+    /// vstack#173: the NDI output was off for the window or a part of it, so what it sent tells nothing.
+    pub ndi_off: bool,
 }
 
 /// Issue 1592: the input side of one finished capture report window.
@@ -487,12 +489,13 @@ impl CamboxVideoCounters {
         add(&self.ndi_duplicated, w.starvation_repeats);
         add(&self.ndi_skipped, w.blind_shed);
         // vstack#97: one counter for what NDI sent, so `frames_sent` never steps back
-        let ndi_sent = w.ndi_sent.unwrap_or(w.sent);
+        let ndi_sent = w.ndi_sent.unwrap_or(if w.ndi_off { 0 } else { w.sent });
         add(&self.ndi_sent, ndi_sent);
         add(&self.ndi_dropped_busy, w.ndi_dropped);
         self.window_captured.store(w.captured, Ordering::Relaxed);
         // the status judges the NDI output by what actually went out (vstack#97)
-        self.window_sent.store(ndi_sent, Ordering::Relaxed);
+        let judged = if w.ndi_off { NONE } else { ndi_sent };
+        self.window_sent.store(judged, Ordering::Relaxed);
         // the device counters are cumulative already: the newest value
         self.capture_dropped
             .store(w.capture_dropped_total, Ordering::Relaxed);
@@ -723,7 +726,8 @@ impl CamboxVideoCounters {
         let frame_tap = *self.frame_tap.lock().unwrap_or_else(|e| e.into_inner());
         let [dropped_before, corrupted_before, gaps_before] = &self.device_before;
         CounterSnapshot {
-            // not a counter: the reader of the status adds it
+            // not counters: the reader of the status adds them
+            ndi_off: false,
             ndi_library: Default::default(),
             monitor_library: Default::default(),
             display: self.display.snapshot(std::time::Instant::now()),
@@ -785,6 +789,8 @@ impl CamboxVideoCounters {
 /// A plain copy of [`CamboxVideoCounters`] at one read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CounterSnapshot {
+    /// vstack#173: the config wants no NDI output.
+    pub ndi_off: bool,
     /// vstack#154: which library sends the camera's NDI, and why it is not the one of the config
     /// ([`crate::ndi_library_choice`]).
     pub ndi_library: (Option<Library>, Option<String>),
@@ -852,7 +858,8 @@ pub struct CounterSnapshot {
     pub now_mono_ms: u64,
     /// When the newest capture window ended, on the same clock.
     pub window_mono_ms: Option<u64>,
-    /// The newest capture window's captured and NDI-sent frames.
+    /// The newest capture window's captured and NDI-sent frames (`window_sent` is `None` too when the
+    /// NDI output was off in it).
     pub window_captured: Option<u64>,
     pub window_sent: Option<u64>,
     /// When the newest JPEG XS window was folded in, on the same clock, and its frames.
@@ -973,21 +980,24 @@ fn ts(unix_ms: u64) -> String {
 /// The schema-1 document for one read at `read_at_unix_ms`.
 pub fn render_json(meta: &NodeMeta, s: &CounterSnapshot, read_at_unix_ms: u64) -> Value {
     let run_start = ts(meta.run_start_unix_ms);
-    let mut connections = vec![json!({
-        "id": format!("ndi:{}->{}", meta.node, meta.ndi_name),
-        "source": meta.node,
-        "sink": Value::Null,
-        "sink_input": Value::Null,
-        "stream_name": meta.ndi_name,
-        "kind": "ndi",
-        "direction": "out",
-        "latency_ms": Value::Null,
-        "frames_sent": s.ndi_sent,
-        "frames_duplicated": s.ndi_duplicated,
-        "frames_skipped": s.ndi_skipped,
-        "frames_dropped_busy": s.ndi_dropped_busy,
-        "counters_since": run_start,
-    })];
+    let mut connections = Vec::new();
+    if !s.ndi_off {
+        connections.push(json!({
+            "id": format!("ndi:{}->{}", meta.node, meta.ndi_name),
+            "source": meta.node,
+            "sink": Value::Null,
+            "sink_input": Value::Null,
+            "stream_name": meta.ndi_name,
+            "kind": "ndi",
+            "direction": "out",
+            "latency_ms": Value::Null,
+            "frames_sent": s.ndi_sent,
+            "frames_duplicated": s.ndi_duplicated,
+            "frames_skipped": s.ndi_skipped,
+            "frames_dropped_busy": s.ndi_dropped_busy,
+            "counters_since": run_start,
+        }));
+    }
     if let Some(target) = &meta.jxs_target {
         connections.push(json!({
             "id": format!("jxs:{}->{}", meta.node, target),

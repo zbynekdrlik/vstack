@@ -38,7 +38,7 @@ fn a_stuck_send_never_holds_up_the_capture_thread() {
             }
             sent_tx.send((buf[0], tc)).unwrap();
         },
-        |_| {},
+        |_| true,
     )
     .unwrap();
     assert!(!tx.offer(&frame(1), 0, vec![10]));
@@ -106,7 +106,7 @@ fn every_frame_and_repeat_goes_out_when_the_send_keeps_up() {
             assert!(buf.iter().all(|b| *b == buf[0]), "a frame's own bytes");
             sent_tx.send((buf[0], *info, tc)).unwrap();
         },
-        |_| {},
+        |_| true,
     )
     .unwrap();
     for n in 1..=20u8 {
@@ -139,7 +139,7 @@ fn the_order_and_the_bytes_survive_the_hand_off() {
         || {},
         (),
         move |_, buf, info, tc| sent_tx.send((buf.to_vec(), *info, tc)).unwrap(),
-        |_| {},
+        |_| true,
     )
     .unwrap();
     let mut got = Vec::new();
@@ -249,6 +249,7 @@ fn tick_runs_after_each_frame_and_the_thread_ends_with_the_handoff() {
         move |_, _, _, _| sent_tx.send(()).unwrap(),
         move |_| {
             t.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
         },
     )
     .unwrap();
@@ -281,7 +282,7 @@ fn setup_runs_on_the_send_thread_first() {
         },
         (),
         |_, _, _, _| {},
-        |_| {},
+        |_| true,
     )
     .unwrap();
     assert_eq!(
@@ -316,7 +317,7 @@ fn the_join_gives_up_on_a_send_that_never_returns() {
             entered_tx.send(()).unwrap();
             let _ = release_rx.recv();
         },
-        |_| {},
+        |_| true,
     )
     .unwrap();
     tx.offer(&frame(1), (), vec![1]);
@@ -342,7 +343,7 @@ fn the_join_gives_up_on_a_send_that_never_returns() {
 #[test]
 fn a_panicked_send_thread_is_reported() {
     let (tx, rx) = channel::<()>();
-    let worker = spawn(rx, || {}, (), |_, _, _, _| panic!("send"), |_| {}).unwrap();
+    let worker = spawn(rx, || {}, (), |_, _, _, _| panic!("send"), |_| true).unwrap();
     tx.offer(&frame(1), (), vec![1]);
     assert_eq!(
         join_within(worker, Duration::from_secs(2)),
@@ -416,6 +417,7 @@ fn a_look_after_a_frame_that_never_returns_is_wedged_too() {
     let look = move |_: &mut ()| {
         looking.send(()).unwrap();
         let _ = stuck.recv();
+        true
     };
     let h = spawn(rx, || {}, (), |_, _, _, _| {}, look).unwrap();
     looks.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -430,4 +432,76 @@ fn a_look_after_a_frame_that_never_returns_is_wedged_too() {
     assert_eq!(tx.busy_for(Instant::now()), None);
     drop(tx);
     let _ = h.join();
+}
+
+/// vstack#173: with the output off the capture thread copies nothing and nothing waits; the counts of
+/// what went out before stay.
+#[test]
+fn without_a_sender_no_frame_is_taken() {
+    let (tx, rx) = channel::<()>();
+    tx.offer(&frame(1), (), vec![1]);
+    let Next::Job(j) = rx.next(Duration::ZERO) else {
+        panic!("a job")
+    };
+    rx.finish(j.buf, 1);
+    assert!(!tx.offer(&frame(2), (), vec![2]));
+    rx.take_frames(false);
+    assert!(
+        matches!(rx.next(Duration::ZERO), Next::Idle),
+        "the one that waited is not sent"
+    );
+    for n in 3..6 {
+        assert!(!tx.offer(&frame(n), (), vec![3, 4]), "nothing to replace");
+    }
+    assert!(matches!(rx.next(Duration::ZERO), Next::Idle));
+    assert_eq!(lock(&rx.shared).free.capacity(), 0, "no memory is held");
+    let window = NdiWindow {
+        sent: 1,
+        dropped: 0,
+    };
+    assert_eq!(tx.take_window(), window);
+    rx.take_frames(true);
+    tx.offer(&frame(7), (), vec![7]);
+    let Next::Job(j) = rx.next(Duration::ZERO) else {
+        panic!("a job again")
+    };
+    assert_eq!(j.buf, frame(7));
+}
+
+/// vstack#173: the look between two frames says whether there is a sender, and the thread goes on
+/// looking without one, so an output that comes back is served.
+#[test]
+fn the_look_opens_and_closes_the_hand_off() {
+    let (tx, rx) = channel::<()>();
+    let on = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (wanted, sent) = (Arc::clone(&on), Arc::new(Mutex::new(Vec::new())));
+    let got = Arc::clone(&sent);
+    let worker = spawn(
+        rx,
+        || {},
+        (),
+        move |_, buf, _, _| got.lock().unwrap().push(buf[0]),
+        move |_| wanted.load(std::sync::atomic::Ordering::SeqCst),
+    )
+    .unwrap();
+    let until = |takes: bool| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while lock(&tx.shared).takes != takes {
+            assert!(Instant::now() < end, "the look comes within {IDLE_TICK:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    on.store(false, std::sync::atomic::Ordering::SeqCst);
+    until(false);
+    tx.offer(&frame(1), (), vec![1]);
+    on.store(true, std::sync::atomic::Ordering::SeqCst);
+    until(true);
+    tx.offer(&frame(2), (), vec![2]);
+    let end = Instant::now() + Duration::from_secs(5);
+    while sent.lock().unwrap().is_empty() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(tx);
+    join_ok(worker);
+    assert_eq!(*sent.lock().unwrap(), [2]);
 }

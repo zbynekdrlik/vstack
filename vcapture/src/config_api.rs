@@ -13,6 +13,7 @@ use crate::ndi_library_choice::NdiLibraryChoice;
 use crate::start_mark::End;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub const PATH: &str = "/api/config";
@@ -125,6 +126,7 @@ pub struct ConfigApi {
     /// The running link's switch, `None` while the camera is off (vstack#134).
     switch: Mutex<Option<JxsSwitch>>,
     counters: Arc<CamboxVideoCounters>,
+    ndi_output: AtomicBool,
     ndi_library: NdiLibraryChoice,
     /// Its own, so that a receiver that fails says nothing about the sender.
     monitor_library: Arc<NdiLibraryChoice>,
@@ -138,6 +140,7 @@ impl ConfigApi {
         counters: Arc<CamboxVideoCounters>,
     ) -> Self {
         Self {
+            ndi_output: AtomicBool::new(running.config.ndi.output),
             ndi_library: NdiLibraryChoice::new(
                 End::Sender,
                 running.config.ndi.library,
@@ -161,6 +164,12 @@ impl ConfigApi {
 
     pub fn running(&self) -> Running {
         self.lock().clone()
+    }
+
+    /// Whether the config wants the camera's NDI output (vstack#173), followed by the thread that sends
+    /// it. Never waits.
+    pub fn ndi_output(&self) -> bool {
+        self.ndi_output.load(Ordering::Relaxed)
     }
 
     /// The config's library for the camera's NDI, followed by the thread that sends it.
@@ -262,6 +271,7 @@ impl ConfigApi {
         );
         // a change of the link alone leaves NDI as it is, also one that was refused
         let old = &running.config.ndi;
+        self.ndi_output.store(new.ndi.output, Ordering::Relaxed);
         if new.ndi.library != old.library {
             self.ndi_library.want(new.ndi.library);
         }
