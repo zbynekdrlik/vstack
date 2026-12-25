@@ -962,7 +962,7 @@ mod tests {
             dec.send_packet(p).expect("send packet");
         }
         let timeout = Duration::from_secs(5);
-        let why = |dec: &mut Decoder| dec.finish_frame(timeout).expect_err("refused").during;
+        let why = |dec: &mut Decoder| dec.finish_frame(timeout).map(|_| ()).unwrap_err().during;
         assert_eq!(why(&mut dec), "get frame", "the frame itself");
         feed(&mut dec, &good);
         let after = why(&mut dec);
@@ -980,7 +980,7 @@ mod tests {
             for p in &packets[..behind] {
                 dec.send_packet(p).expect("send packet");
             }
-            let came = dec.finish_frame(Duration::from_secs(5));
+            let came = dec.finish_frame(Duration::from_secs(5)).map(|_| ());
             let why = came.expect_err("the planes are in use").during;
             assert!(why.contains("the next one is begun"), "{behind}: {why}");
         }
