@@ -273,18 +273,16 @@ fn a_put_changes_the_library_and_leaves_the_link() {
     assert_eq!(r.api.ndi_library().now(), (None, None));
     assert_eq!(r.api.ndi_library().open(sent), Ok(Library::Nstack));
     // a PUT from before the key: back to nstack
-    r.api.ndi_library().want(Library::Sdk);
+    c.ndi.library = Library::Sdk;
+    assert_eq!(r.ask("PUT", "/api/config", None, &c.to_json()).0, 200);
     let followed = r.api.ndi_library().follow(|l| sent(l).map(drop));
     assert_eq!(followed, Some((Library::Sdk, Ok(()))));
-    let (status, _) = r.ask(
-        "PUT",
-        "/api/config",
-        None,
-        &config("strih.lan", 7003).to_file(),
-    );
-    assert_eq!(status, 200);
-    let running = r.api.running().config.ndi.library;
-    assert_eq!(running, Library::Nstack);
+    let before = config("strih.lan", 7003).to_file();
+    assert!(!before.contains("ndi"), "{before}");
+    let (status, v) = r.ask("PUT", "/api/config", None, &before);
+    assert_eq!((status, &v["ndi"]["library"]), (200, &json!("nstack")));
+    let followed = r.api.ndi_library().follow(|l| sent(l).map(drop));
+    assert_eq!(followed, Some((Library::Nstack, Ok(()))));
 }
 
 const TRIAL: &str = "NDI_TRIAL";
