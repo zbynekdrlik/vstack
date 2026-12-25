@@ -473,15 +473,16 @@ mod decode {
             }
         }
 
-        /// Close the oldest decoder of a size that has more than [`DECODER_CACHE`]. Only at a frame's
-        /// end: until then a try for a half may take back the one that was just kept.
+        /// Close the oldest decoder of the size kept last when there are more than [`DECODER_CACHE`].
+        /// Only at a frame's end: until then a try for a half may take back the one just kept.
         fn trim_cache(&mut self) {
-            for size in [DecodeSize::Full, DecodeSize::Half] {
-                let is_of_size = |k: &Kept| k.dec.size() == size;
-                if self.cache.iter().filter(|k| is_of_size(k)).count() > DECODER_CACHE {
-                    let oldest = self.cache.iter().position(is_of_size);
-                    oldest.map(|i| self.cache.remove(i));
-                }
+            let Some(size) = self.cache.last().map(|k| k.dec.size()) else {
+                return;
+            };
+            let is_of_size = |k: &Kept| k.dec.size() == size;
+            if self.cache.iter().filter(|k| is_of_size(k)).count() > DECODER_CACHE {
+                let oldest = self.cache.iter().position(is_of_size);
+                oldest.map(|i| self.cache.remove(i));
             }
         }
 
