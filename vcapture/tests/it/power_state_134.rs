@@ -236,7 +236,7 @@ fn a_state_that_cannot_be_saved_is_not_applied_and_the_status_says_so() {
     let api = PowerApi::load(file.clone(), Arc::default());
     let side = Arc::new(Side::default());
     let supervisor = follow(api.switch(), &side);
-    within("it runs", || api.switch().settled());
+    within("it runs", || side.up.load(Ordering::SeqCst) == 1);
     let r = put(&api, "off");
     assert_eq!((r.status, r.reason), (500, "Internal Server Error"));
     let e = error_of(&r);
