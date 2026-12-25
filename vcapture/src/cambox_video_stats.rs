@@ -486,8 +486,10 @@ impl CamboxVideoCounters {
         add(&self.capture_frames, w.captured);
         add(&self.emit_frames, w.sent);
         add(&self.capture_lost, w.sent.saturating_sub(w.captured));
-        add(&self.ndi_duplicated, w.starvation_repeats);
-        add(&self.ndi_skipped, w.blind_shed);
+        if !w.ndi_off {
+            add(&self.ndi_duplicated, w.starvation_repeats);
+            add(&self.ndi_skipped, w.blind_shed);
+        }
         // vstack#97: one counter for what NDI sent, so `frames_sent` never steps back
         let ndi_sent = w.ndi_sent.unwrap_or(if w.ndi_off { 0 } else { w.sent });
         add(&self.ndi_sent, ndi_sent);

@@ -147,8 +147,10 @@ fn a_window_with_the_ndi_output_off_judges_nothing() {
     use camera_box::cambox_video_stats::{render_json, CamboxVideoCounters, CaptureWindow};
     let c = CamboxVideoCounters::default();
     let window = |ndi_sent, ndi_off| CaptureWindow {
-        captured: 300,
+        captured: 298,
         sent: 300,
+        starvation_repeats: 2,
+        blind_shed: 1,
         ndi_sent,
         ndi_off,
         ..CaptureWindow::default()
@@ -159,8 +161,10 @@ fn a_window_with_the_ndi_output_off_judges_nothing() {
     // the burn thread's, which has no counts of its own
     c.note_capture_window(&window(None, true));
     let s = c.snapshot();
-    assert_eq!((s.window_captured, s.window_sent), (Some(300), None));
+    assert_eq!((s.window_captured, s.window_sent), (Some(298), None));
     assert_eq!((s.ndi_sent, s.emit_frames), (120, 900));
+    // what NDI repeats and leaves out counts only while it is on, the capture's own loss always
+    assert_eq!((s.ndi_duplicated, s.ndi_skipped, s.capture_lost), (2, 1, 6));
     let kinds = |ndi_off| {
         let s = CounterSnapshot {
             ndi_off,

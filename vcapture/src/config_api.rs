@@ -10,6 +10,7 @@ use crate::camera_config::JxsTarget;
 use crate::camera_config::{schema, CameraConfig};
 use crate::jxs_switch::{JxsFeed, JxsSwitch};
 use crate::ndi_library_choice::NdiLibraryChoice;
+use crate::ndi_output::{Change, NdiOutput, TRY_AGAIN};
 use crate::start_mark::End;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -170,6 +171,28 @@ impl ConfigApi {
     /// it. Never waits.
     pub fn ndi_output(&self) -> bool {
         self.ndi_output.load(Ordering::Relaxed)
+    }
+
+    /// Between two frames, by that thread: the output goes on or off as the config wants it. The receivers
+    /// lose the source or find it again, the capture and JPEG XS go on. The sender, while there is one.
+    pub fn follow_ndi_output<'a, S, E: std::fmt::Display>(
+        &self,
+        output: &'a mut NdiOutput<S>,
+        open: impl FnOnce() -> Result<S, E>,
+    ) -> Option<&'a mut S> {
+        match output.follow(self.ndi_output(), std::time::Instant::now(), open) {
+            Some(Change::On) => tracing::info!("NDI output: on (vstack#173)"),
+            Some(Change::Off) => {
+                self.ndi_library.stopped();
+                tracing::info!("NDI output: off, the source is gone from the network (vstack#173)");
+            }
+            Some(Change::Failed(e)) => tracing::warn!(
+                "NDI output: on, but there is no sender, tried again in {} s: {e:#} (vstack#173)",
+                TRY_AGAIN.as_secs()
+            ),
+            None => {}
+        }
+        output.sender()
     }
 
     /// The config's library for the camera's NDI, followed by the thread that sends it.

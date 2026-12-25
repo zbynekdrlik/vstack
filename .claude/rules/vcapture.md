@@ -110,8 +110,8 @@ paths:
   YUYV to UYVY, the copy nstack keeps for a newcomer): 2.5 ms on dev1 with nstack 0.4.0, 5.2 ms with
   the SDK. The `ndi-send` thread follows the setting between two frames (`ndi_output.rs`); without a
   sender the hand-off takes no frame. Doing nothing while `receivers()` is 0 instead would show a
-  newcomer the last picture that the library was given, minutes or hours old. In burn mode it is read at the
-  start only. The line `Streaming: N fps emitted / M fps captured` counts the emit gate, not NDI, so it
+  newcomer the last picture that the library was given, minutes or hours old. In burn mode the burn
+  thread follows it too, unlike `ndi.library`. The line `Streaming: N fps emitted / M fps captured` counts the emit gate, not NDI, so it
   proves a living camera either way; `/api/status` says `ndi_output: false`, `/video.json` has no `ndi`
   connection then.
 - **`ndi.monitor_library`** (v1.9.45): the same choice for the receivers behind the operator's monitor

@@ -755,8 +755,10 @@ fn the_program_starts_the_capture_side_only_through_the_switch() {
     let change = one("match config_api.ndi_library().follow(change)");
     assert!(sender < change && change < one("sender.maybe_reannounce()"));
     // vstack#173: and before that whether it sends at all; a camera with the output off opens nothing
-    let output = one("match output.follow(");
-    assert!(sender < output && output < change);
+    // in burn mode as in production
+    let output = one("config_api.follow_ndi_output(output, open)");
+    let burning = one("burn_config.follow_ndi_output(&mut burn_output, open)");
+    assert!(sender < burning && burning < output && output < change);
     let asked = main[..sender].rfind("if ndi_on_at_start {").unwrap();
     assert!(gone < asked);
 }

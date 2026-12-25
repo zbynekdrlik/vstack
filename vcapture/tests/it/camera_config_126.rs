@@ -8,6 +8,7 @@ use camera_box::cambox_video_stats::{
 use camera_box::camera_config::{schema, CameraConfig, JxsTarget, Library, NdiSettings};
 use camera_box::config_api::{save, ConfigApi, Running};
 use camera_box::jxs_switch::{self, JxsFeed};
+use camera_box::ndi_output::NdiOutput;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
@@ -316,6 +317,29 @@ fn a_put_switches_the_ndi_output_off_and_on() {
     assert!(r.api.ndi_output());
     let saved = std::fs::read_to_string(&file).unwrap();
     assert!(!saved.contains("ndi"), "{saved}");
+}
+
+/// vstack#173: the thread that sends follows it, and nothing is said to send while it is off.
+#[test]
+fn the_sender_follows_the_ndi_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = rig(dir.path().join("config.json"));
+    let mut c = r.api.running().config;
+    let mut put = |on: bool| {
+        c.ndi.output = on;
+        assert_eq!(r.ask("PUT", "/api/config", None, &c.to_json()).0, 200);
+    };
+    let library = r.api.ndi_library();
+    let open = || library.open(Ok::<_, String>);
+    let mut output = NdiOutput::new(open().ok());
+    let mut follow = || r.api.follow_ndi_output(&mut output, open).copied();
+    assert_eq!(follow(), Some(Library::Nstack));
+    put(false);
+    assert_eq!(follow(), None);
+    assert_eq!(library.now(), (None, None), "nothing sends");
+    put(true);
+    assert_eq!(follow(), Some(Library::Nstack));
+    assert_eq!(library.now(), (Some(Library::Nstack), None));
 }
 
 const TRIAL: &str = "NDI_TRIAL";

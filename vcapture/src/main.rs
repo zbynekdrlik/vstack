@@ -10,7 +10,7 @@ use camera_box::capture::VideoCapture;
 use camera_box::config::{Config, DisplayConfig};
 use camera_box::ndi::NdiSender;
 use camera_box::ndi_display::{self, NdiDisplayConfig};
-use camera_box::ndi_output::{Change as OutputChange, NdiOutput, OffWindows};
+use camera_box::ndi_output::{NdiOutput, OffWindows};
 #[cfg(feature = "probe")]
 use camera_box::probe::genlock::SubmitError;
 use camera_box::start_mark;
@@ -1150,9 +1150,10 @@ fn run_capture_loop(
             // #280 — the burn thread's handle on the buffer pool: it returns each frame's buffer
             // here after the NDI send so the capture thread can refill it instead of reallocating.
             let burn_pool_consumer = Arc::clone(&burn_pool);
-            // `None` with the NDI output off (vstack#173): the burned frame goes to JPEG XS only.
-            // The burn thread reads that setting at the start and does not follow it.
-            let mut burn_sender = capture_sender.take();
+            // With the NDI output off (vstack#173) the burned frame goes to JPEG XS only.
+            let mut burn_output = NdiOutput::new(capture_sender.take());
+            let burn_config = Arc::clone(&config_api);
+            let (burn_start, burn_open) = (at_the_start.clone(), open_ndi.clone());
             // Issue 1387 slice 1a — the JPEG XS link moves to the burn thread too: the capture
             // loop's raw offer then finds `None`, and the burn thread offers each CURRENT frame
             // after its QR is drawn and before its NDI send (the strih programs the JPEG XS
@@ -1207,7 +1208,9 @@ fn run_capture_loop(
                             payload.as_ref(),
                             burn_jxs_link.as_ref().zip(job.jxs.as_ref()),
                         );
-                        let Some(burn_sender) = burn_sender.as_mut() else {
+                        let open = || burn_start.run(&burn_open);
+                        let sender = burn_config.follow_ndi_output(&mut burn_output, open);
+                        let Some(burn_sender) = sender else {
                             burn_pool_consumer.put(job.buf);
                             return;
                         };
@@ -1328,30 +1331,8 @@ fn run_capture_loop(
                         }
                     },
                     move |output: &mut NdiOutput<NdiSender>| {
-                        // vstack#173 — the config wants the output on or off: the receivers lose
-                        // the source or find it again, the capture and JPEG XS go on.
                         let open = || at_the_start.run(&open_ndi);
-                        match output.follow(
-                            config_api.ndi_output(),
-                            std::time::Instant::now(),
-                            open,
-                        ) {
-                            Some(OutputChange::On) => {
-                                tracing::info!("NDI output: on (vstack#173)");
-                            }
-                            Some(OutputChange::Off) => {
-                                config_api.ndi_library().stopped();
-                                tracing::info!(
-                                    "NDI output: off, the source is gone from the network (vstack#173)"
-                                );
-                            }
-                            Some(OutputChange::Failed(e)) => tracing::warn!(
-                                "NDI output: on, but there is no sender, tried again in {} s: {e:#} (vstack#173)",
-                                camera_box::ndi_output::TRY_AGAIN.as_secs()
-                            ),
-                            None => {}
-                        }
-                        let Some(sender) = output.sender() else {
+                        let Some(sender) = config_api.follow_ndi_output(output, open) else {
                             return false;
                         };
                         // vstack#154 — the config wants another library: go over to it. The
@@ -2150,12 +2131,6 @@ fn run_capture_loop(
                                     Some(camera_box::ndi_send_thread::NDI_SEND_WEDGE_EXIT_CODE);
                             }
                         }
-                        // vstack#173 -- the burn thread's output stays as it started.
-                        let ndi_on = if ndi_handoff.is_some() {
-                            ndi_config.ndi_output()
-                        } else {
-                            ndi_on_at_start
-                        };
                         // Issue 1540 -- fold this finished window into the served totals.
                         video_counters.note_capture_window(
                             &camera_box::cambox_video_stats::CaptureWindow {
@@ -2167,7 +2142,7 @@ fn run_capture_loop(
                                 blind_shed: window_blind_shed,
                                 ndi_sent: ndi_window.map(|w| w.sent),
                                 ndi_dropped: ndi_window.map_or(0, |w| w.dropped),
-                                ndi_off: ndi_windows.was_off(ndi_on),
+                                ndi_off: ndi_windows.was_off(ndi_config.ndi_output()),
                             },
                         );
                         // Issue 1592 -- and its input: the captured rate and the newest luma sample
