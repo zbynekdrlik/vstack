@@ -160,36 +160,34 @@ fn a_saved_config_wins_over_the_drop_in_and_a_broken_one_does_not() {
     );
 }
 
-/// vstack#154: the library for NDI came with 1.9.43.
+/// vstack#101: the NDI SDK's sender ends the whole program when a receiver goes at the wrong moment, so
+/// a camera that nobody has set takes nstack for both ends. The library came with 1.9.43 (vstack#154).
 #[test]
-fn the_ndi_library_is_the_sdk_until_it_is_set() {
+fn the_ndi_library_is_nstack_until_it_is_set() {
     let c = config("strih.lan", 7003);
-    let mut ours = c.clone();
-    ours.ndi.library = Library::Nstack;
+    let mut sdk = c.clone();
+    sdk.ndi.library = Library::Sdk;
     let of = |c: &CameraConfig| serde_json::from_str::<Value>(&c.to_json()).unwrap()["ndi"].clone();
-    let sdk = json!({"library": "sdk", "monitor_library": "sdk"});
-    assert_eq!(of(&c), sdk);
-    assert_eq!(of(&ours)["library"], "nstack");
-    assert_eq!(CameraConfig::from_json(&ours.to_json()), Ok(ours.clone()));
+    let ours = json!({"library": "nstack", "monitor_library": "nstack"});
+    assert_eq!(of(&c), ours);
+    assert_eq!(of(&sdk)["library"], "sdk");
+    assert_eq!(CameraConfig::from_json(&sdk.to_json()), Ok(sdk.clone()));
     let mut monitor = c.clone();
-    monitor.ndi.monitor_library = Library::Nstack;
-    let ours_there = json!({"library": "sdk", "monitor_library": "nstack"});
-    assert_eq!(of(&monitor), ours_there);
+    monitor.ndi.monitor_library = Library::Sdk;
+    let sdk_there = json!({"library": "nstack", "monitor_library": "sdk"});
+    assert_eq!(of(&monitor), sdk_there);
     let ndi = &schema()["properties"]["ndi"]["properties"];
     for library in ["library", "monitor_library"] {
         assert_eq!(ndi[library]["enum"], json!(["sdk", "nstack"]));
-        assert_eq!(ndi[library]["default"], "sdk");
+        assert_eq!(ndi[library]["default"], "nstack");
     }
     // set from a program that does not know the monitor's yet
-    let mut older: Value = serde_json::from_str(&ours.to_json()).unwrap();
+    let mut older: Value = serde_json::from_str(&sdk.to_json()).unwrap();
     older["ndi"]
         .as_object_mut()
         .unwrap()
         .remove("monitor_library");
-    assert_eq!(
-        CameraConfig::from_json(&older.to_string()),
-        Ok(ours.clone())
-    );
+    assert_eq!(CameraConfig::from_json(&older.to_string()), Ok(sdk.clone()));
 
     // a version before it refuses the key: the file has it only when it says something
     let before: Value = serde_json::from_str(&c.to_file()).unwrap();
@@ -197,16 +195,26 @@ fn the_ndi_library_is_the_sdk_until_it_is_set() {
         before.as_object().unwrap().keys().collect::<Vec<_>>(),
         ["jxs", "version"]
     );
-    assert_eq!(CameraConfig::from_json(&c.to_file()), Ok(c));
+    assert_eq!(CameraConfig::from_json(&c.to_file()), Ok(c.clone()));
     // and one that knows only the first of them warns about the other
     let of_file = |c: &CameraConfig| {
         let file = serde_json::from_str::<Value>(&c.to_file()).unwrap();
         file["ndi"].clone()
     };
-    assert_eq!(of_file(&ours), json!({"library": "nstack"}));
-    assert_eq!(of_file(&monitor), json!({"monitor_library": "nstack"}));
-    for c in [ours, monitor] {
+    assert_eq!(of_file(&sdk), json!({"library": "sdk"}));
+    assert_eq!(of_file(&monitor), json!({"monitor_library": "sdk"}));
+    for c in [sdk, monitor] {
         assert_eq!(CameraConfig::from_file(&c.to_file()), Ok((c, Vec::new())));
+    }
+    // the files of the versions whose own was the SDK: they named nstack where it was set
+    for ndi in [
+        json!({"library": "nstack"}),
+        json!({"monitor_library": "nstack"}),
+    ] {
+        let mut file: Value = serde_json::from_str(&c.to_file()).unwrap();
+        file["ndi"] = ndi;
+        let read = CameraConfig::from_file(&file.to_string());
+        assert_eq!(read, Ok((c.clone(), Vec::new())));
     }
 }
 
@@ -242,23 +250,19 @@ fn a_put_changes_the_library_and_leaves_the_link() {
     let r = rig(file.clone());
     r.started(1);
     let sent = |library: Library| Ok::<_, String>(library);
-    assert_eq!(r.api.ndi_library().open(sent), Ok(Library::Sdk));
+    assert_eq!(r.api.ndi_library().open(sent), Ok(Library::Nstack));
     let mut c = r.api.running().config;
-    c.ndi.library = Library::Nstack;
+    c.ndi.library = Library::Sdk;
     let (status, v) = r.ask("PUT", "/api/config", None, &c.to_json());
-    assert_eq!((status, &v["ndi"]["library"]), (200, &json!("nstack")));
+    assert_eq!((status, &v["ndi"]["library"]), (200, &json!("sdk")));
     let followed = r.api.ndi_library().follow(|l| sent(l).map(drop));
-    assert_eq!(followed, Some((Library::Nstack, Ok(()))));
+    assert_eq!(followed, Some((Library::Sdk, Ok(()))));
     assert_eq!(r.starts.lock().unwrap().len(), 1, "JPEG XS runs on");
     let saved = Running::load(&file, (config("x", 1), None));
     assert_eq!(saved.config, c);
     // a library that was refused is not tried again for a change of the link, which never costs NDI
-    r.api.ndi_library().want(Library::Sdk);
-    assert_eq!(
-        r.api.ndi_library().follow(|l| sent(l).map(drop)).unwrap().1,
-        Ok(())
-    );
-    r.api.ndi_library().want(Library::Nstack);
+    c.ndi.library = Library::Nstack;
+    assert_eq!(r.ask("PUT", "/api/config", None, &c.to_json()).0, 200);
     r.api.ndi_library().follow(|_| Err::<(), _>("no file"));
     c.jxs.bpp_max = 6;
     assert_eq!(r.ask("PUT", "/api/config", None, &c.to_json()).0, 200);
@@ -268,16 +272,17 @@ fn a_put_changes_the_library_and_leaves_the_link() {
     r.api.detach();
     assert_eq!(r.api.ndi_library().now(), (None, None));
     assert_eq!(r.api.ndi_library().open(sent), Ok(Library::Nstack));
-    // a PUT from before the key: back to the SDK
-    let (status, _) = r.ask(
-        "PUT",
-        "/api/config",
-        None,
-        &config("strih.lan", 7003).to_file(),
-    );
-    assert_eq!(status, 200);
+    // a PUT from before the key: back to nstack
+    c.ndi.library = Library::Sdk;
+    assert_eq!(r.ask("PUT", "/api/config", None, &c.to_json()).0, 200);
     let followed = r.api.ndi_library().follow(|l| sent(l).map(drop));
     assert_eq!(followed, Some((Library::Sdk, Ok(()))));
+    let before = config("strih.lan", 7003).to_file();
+    assert!(!before.contains("ndi"), "{before}");
+    let (status, v) = r.ask("PUT", "/api/config", None, &before);
+    assert_eq!((status, &v["ndi"]["library"]), (200, &json!("nstack")));
+    let followed = r.api.ndi_library().follow(|l| sent(l).map(drop));
+    assert_eq!(followed, Some((Library::Nstack, Ok(()))));
 }
 
 const TRIAL: &str = "NDI_TRIAL";
@@ -417,13 +422,14 @@ fn a_put_changes_the_monitors_library_and_leaves_the_camera_s() {
     let r = rig(dir.path().join("config.json"));
     let there = |_: Library| Ok::<_, String>(());
     let (sender, monitor) = (r.api.ndi_library(), r.api.monitor_library());
-    sender.open(there).unwrap();
-    assert_eq!(monitor.for_search(there), Library::Sdk);
     let mut c = r.api.running().config;
     let mut put = |library, monitor_library| {
         (c.ndi.library, c.ndi.monitor_library) = (library, monitor_library);
         assert_eq!(r.ask("PUT", "/api/config", None, &c.to_json()).0, 200);
     };
+    put(Library::Sdk, Library::Sdk);
+    sender.open(there).unwrap();
+    assert_eq!(monitor.for_search(there), Library::Sdk);
     put(Library::Sdk, Library::Nstack);
     assert_eq!(sender.follow(there), None);
     assert!(monitor.changes());

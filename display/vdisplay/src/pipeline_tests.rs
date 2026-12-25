@@ -913,14 +913,18 @@ fn clear_lets_every_held_frame_go() {
 #[test]
 fn the_receiver_asks_for_what_the_output_scans_out_and_the_stream_configured() {
     let mut v = VideoSettings::default();
-    assert_eq!(recv_options(&v, false, false), RecvOptions::default());
-    assert_eq!(recv_options(&v, false, true), RecvOptions::default());
+    let bgrx = RecvOptions {
+        library: NdiLibrary::Nstack,
+        ..RecvOptions::default()
+    };
+    assert_eq!(recv_options(&v, false, false), bgrx);
+    assert_eq!(recv_options(&v, false, true), bgrx);
     assert_eq!(
         recv_options(&v, true, false),
         RecvOptions {
             color: RecvColor::UyvyUyva,
             bandwidth: RecvBandwidth::Highest,
-            library: NdiLibrary::Sdk,
+            library: NdiLibrary::Nstack,
         }
     );
     v.bandwidth = VideoBandwidth::Preview;
@@ -929,7 +933,7 @@ fn the_receiver_asks_for_what_the_output_scans_out_and_the_stream_configured() {
         RecvOptions {
             color: RecvColor::BgrxBgra,
             bandwidth: RecvBandwidth::Lowest,
-            library: NdiLibrary::Sdk,
+            library: NdiLibrary::Nstack,
         }
     );
     assert_eq!(
@@ -937,11 +941,11 @@ fn the_receiver_asks_for_what_the_output_scans_out_and_the_stream_configured() {
         RecvOptions {
             color: RecvColor::UyvyBgra,
             bandwidth: RecvBandwidth::Lowest,
-            library: NdiLibrary::Sdk,
+            library: NdiLibrary::Nstack,
         }
     );
-    v.library = VideoLibrary::Nstack;
-    assert_eq!(recv_options(&v, true, false).library, NdiLibrary::Nstack);
+    v.library = VideoLibrary::Sdk;
+    assert_eq!(recv_options(&v, true, false).library, NdiLibrary::Sdk);
 }
 
 /// vstack#51: the input learns the screen's format once, at the first open or failure; a

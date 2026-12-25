@@ -388,8 +388,8 @@ fn start_from_env_is_off_at_port_zero_and_serves_the_status_otherwise() {
     assert!(out.contains("\"config_source\":\"drop-in\""), "{out}");
     assert!(out.contains("\"to\":\"strih-snv\""), "{out}");
     // vstack#154: and the libraries that send the NDI and receive it
-    assert!(out.contains("\"ndi_library\":\"sdk\""), "{out}");
-    assert!(out.contains("\"ndi_monitor_library\":\"sdk\""), "{out}");
+    assert!(out.contains("\"ndi_library\":\"nstack\""), "{out}");
+    assert!(out.contains("\"ndi_monitor_library\":\"nstack\""), "{out}");
 }
 
 #[test]
