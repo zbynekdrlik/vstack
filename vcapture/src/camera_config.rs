@@ -290,14 +290,14 @@ pub fn schema() -> Value {
                 "properties": {
                     "library": {
                         "title": "NDI library",
-                        "description": "nstack = ours, which writes every receiver that comes, goes or falls behind into the log; sdk = NDI's own library, whose sender now and then ends the capture program, JPEG XS too, when a receiver goes just after it came. The box needs our library's file: without it the camera sends with NDI's own, and the status says so. A change breaks the NDI picture for about a second, not JPEG XS. A library that hangs or crashes when it starts ends the capture program once, which comes back with NDI's own; to try it again, set sdk and back.",
+                        "description": "nstack = ours, which writes every receiver that comes, goes or falls behind into the log; sdk = NDI's own library, whose sender now and then ends the capture program, JPEG XS too, when a receiver goes just after it came. The box needs our library's file: without it the camera sends with NDI's own, and the status says so. A change breaks the NDI picture for about a second, not JPEG XS. A library that hangs or crashes when it starts ends the capture program once, which comes back with NDI's own; to try it again, set sdk and back. Set both libraries to nstack before a step back to a version older than 1.9.43: it cannot read the settings otherwise.",
                         "type": "string",
                         "enum": ["sdk", "nstack"],
                         "default": LIBRARY
                     },
                     "monitor_library": {
                         "title": "NDI library of the monitor",
-                        "description": "Which library receives the strih's picture for the operator's monitor: nstack = ours, which writes every loss, pause and reconnect into the log; sdk = NDI's own. The box needs our library's file: without it NDI's own goes on, and the status says so. A change only breaks the picture on the monitor, for a few seconds. A library that hangs or crashes when it starts ends the capture program once, which comes back with NDI's own; to try it again, set sdk and back.",
+                        "description": "Which library receives the strih's picture for the operator's monitor: nstack = ours, which writes every loss, pause and reconnect into the log; sdk = NDI's own. The box needs our library's file: without it NDI's own goes on, and the status says so. A change only breaks the picture on the monitor, for a few seconds. A library that hangs or crashes when it starts ends the capture program once, which comes back with NDI's own; to try it again, set sdk and back. Set both libraries to nstack before a step back to a version older than 1.9.43: it cannot read the settings otherwise.",
                         "type": "string",
                         "enum": ["sdk", "nstack"],
                         "default": LIBRARY
