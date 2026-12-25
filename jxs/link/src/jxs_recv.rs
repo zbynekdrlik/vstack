@@ -1214,6 +1214,28 @@ mod tests {
         }
     }
 
+    /// vstack#175: a try for a half that there is none of costs no kept decoder, at the bpp in use nor
+    /// at one that comes back with the try.
+    #[cfg(feature = "jxs")]
+    #[test]
+    fn a_try_for_a_half_drops_no_kept_decoder() {
+        let frames = frames_at(&[8, 6, 5], |s| s.ndecomp_v = 0);
+        for tried_at in [2, 0] {
+            // three levels in full, the try, then the level that is the longest in the cache
+            let steps = [
+                (0, false),
+                (1, false),
+                (2, false),
+                (tried_at, true),
+                (0, false),
+            ];
+            let (came, opens, _) = walk_sizes(&frames, &steps.map(|(f, s)| (f, s, None)));
+            let expected = [true, true, true, true, false].map(|o| Some((256, 120, o)));
+            assert_eq!(came, expected, "{tried_at}");
+            assert_eq!(opens, 3, "{tried_at}: one a level");
+        }
+    }
+
     #[test]
     fn recvmmsg_with_gro_returns_every_datagram_of_a_gso_slice() {
         let mut rx = JxsRecvSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
