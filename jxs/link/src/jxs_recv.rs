@@ -468,15 +468,21 @@ mod decode {
         fn swap_decoder(&mut self, header: Vec<u8>) {
             self.size = self.wanted();
             let next = self.take_kept();
-            let Some(dec) = std::mem::replace(&mut self.dec, next) else {
-                return;
-            };
-            let is_like = |k: &Kept| k.dec.size() == dec.size();
-            if self.cache.iter().filter(|k| is_like(k)).count() == DECODER_CACHE {
-                let oldest = self.cache.iter().position(is_like);
-                oldest.map(|i| self.cache.remove(i));
+            if let Some(dec) = std::mem::replace(&mut self.dec, next) {
+                self.cache.push(Kept { header, dec });
             }
-            self.cache.push(Kept { header, dec });
+        }
+
+        /// Close the oldest decoder of a size that has more than [`DECODER_CACHE`]. Only at a frame's
+        /// end: until then a try for a half may take back the one that was just kept.
+        fn trim_cache(&mut self) {
+            for size in [DecodeSize::Full, DecodeSize::Half] {
+                let is_of_size = |k: &Kept| k.dec.size() == size;
+                if self.cache.iter().filter(|k| is_of_size(k)).count() > DECODER_CACHE {
+                    let oldest = self.cache.iter().position(is_of_size);
+                    oldest.map(|i| self.cache.remove(i));
+                }
+            }
         }
 
         /// A decoder opened from this whole frame.
@@ -663,6 +669,7 @@ mod decode {
             } else {
                 self.finish(report);
             }
+            self.trim_cache();
         }
     }
 }
