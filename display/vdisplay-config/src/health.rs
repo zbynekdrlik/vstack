@@ -805,21 +805,17 @@ mod tests {
     }
 
     #[test]
-    fn a_library_that_another_one_stands_in_for_warns() {
+    fn a_library_that_cannot_be_used_warns() {
         let receiver = |library_problem: Option<&str>| crate::ReceiverStatus {
             source: None,
             bandwidth: Default::default(),
-            library: crate::VideoLibrary::Nstack,
             library_problem: library_problem.map(str::to_string),
             connected: None,
             screens: vec!["DP-1".into(), "HDMI-A-1".into()],
         };
-        let both = [
-            receiver(None),
-            receiver(Some("nstack cannot be used: x; the NDI SDK is used")),
-        ];
+        let both = [receiver(None), receiver(Some("nstack cannot be used: x"))];
         let (h, p) = process(|s| s.receivers = both.to_vec());
-        let why = "DP-1, HDMI-A-1: nstack cannot be used: x; the NDI SDK is used";
+        let why = "DP-1, HDMI-A-1: nstack cannot be used: x";
         assert_eq!((h, p), (Health::Warn, vec![why.to_string()]));
     }
 }

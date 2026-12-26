@@ -62,3 +62,13 @@ fn the_unit_reads_the_machines_ndi_config_from_etc_ndi() {
         .iter()
         .any(|e| e == "NDI_CONFIG_DIR=/etc/ndi"));
 }
+
+#[test]
+fn the_unit_names_the_one_library_and_where_it_lies() {
+    // vstack#154: vdisplay has nothing but nstack for NDI. The folder is the service's own, which the
+    // read-only root of a camera box leaves writable.
+    let environment = values("Environment");
+    let nstack = "NSTACK_DIR=/var/lib/vdisplay/nstack";
+    assert!(environment.iter().any(|e| e == nstack), "{environment:?}");
+    assert!(!UNIT.contains("NDI_RUNTIME_DIR"));
+}

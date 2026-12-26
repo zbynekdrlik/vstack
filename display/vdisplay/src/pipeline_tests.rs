@@ -944,8 +944,6 @@ fn the_receiver_asks_for_what_the_output_scans_out_and_the_stream_configured() {
             library: NdiLibrary::Nstack,
         }
     );
-    v.library = VideoLibrary::Sdk;
-    assert_eq!(recv_options(&v, true, false).library, NdiLibrary::Sdk);
 }
 
 /// vstack#51: the input learns the screen's format once, at the first open or failure; a

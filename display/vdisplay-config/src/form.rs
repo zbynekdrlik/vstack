@@ -1,7 +1,7 @@
 //! The UI's config form (vstack#51), as plain text fields: built from a [`Config`], turned back
 //! into one with each field's own error. Pure, so `cargo test` covers what the page does.
 
-use crate::{AudioSource, AudioSync, Config, ScreenConfig, Sources, VideoBandwidth, VideoLibrary};
+use crate::{AudioSource, AudioSync, Config, ScreenConfig, Sources, VideoBandwidth};
 
 /// The form's fields for one screen, as the page edits them (vstack#67: the page edits one
 /// screen at a time, picked by its key).
@@ -16,8 +16,6 @@ pub struct Form {
     pub ndi_source: String,
     /// `full` or `preview` (vstack#51).
     pub bandwidth: String,
-    /// `sdk` or `nstack` (vstack#154).
-    pub library: String,
     /// `ndi` or `off`.
     pub audio_source: String,
     /// `lowest_latency` or `lip_sync`.
@@ -44,7 +42,6 @@ impl Form {
             enabled: c.enabled,
             ndi_source: c.video.ndi_source.clone().unwrap_or_default(),
             bandwidth: c.video.bandwidth.name().to_string(),
-            library: c.video.library.name().to_string(),
             audio_source: match c.audio.source {
                 AudioSource::Ndi => "ndi",
                 AudioSource::Off => "off",
@@ -87,15 +84,6 @@ impl Form {
             other => {
                 return Err(format!(
                     "{at}video.bandwidth {other:?}: expected full or preview"
-                ))
-            }
-        };
-        c.video.library = match self.library.trim() {
-            "sdk" => VideoLibrary::Sdk,
-            "nstack" => VideoLibrary::Nstack,
-            other => {
-                return Err(format!(
-                    "{at}video.library {other:?}: expected sdk or nstack"
                 ))
             }
         };
@@ -314,7 +302,6 @@ mod tests {
             c.audio.limiter_ceiling_dbfs = None;
             c.audio.sync = AudioSync::LipSync;
             c.video.bandwidth = VideoBandwidth::Preview;
-            c.video.library = VideoLibrary::Sdk;
             c.output.mode = "1920x1080@50".into();
             c.enabled = false;
         });
@@ -323,7 +310,6 @@ mod tests {
         assert!(!f.enabled);
         assert_eq!(f.sync, "lip_sync");
         assert_eq!(f.bandwidth, "preview");
-        assert_eq!(f.library, "sdk");
         assert_eq!(f.ndi_source, "STRIH-SNV (program)");
         assert_eq!(f.audio_source, "off");
         assert_eq!(f.gain_db, "24.5");
@@ -339,7 +325,6 @@ mod tests {
         assert_eq!(f.limiter_ceiling_dbfs, "-1");
         assert_eq!(f.sync, "lowest_latency");
         assert_eq!(f.bandwidth, "full");
-        assert_eq!(f.library, "nstack");
         assert_eq!(f.to_config(&d, "auto"), Ok(d));
         let off = one("auto", |c| c.audio.source = AudioSource::Off);
         assert_eq!(Form::from_config(&off, "auto").audio_source, "off");
@@ -454,12 +439,10 @@ mod tests {
         f.audio_source = " off ".into();
         f.sync = " lip_sync ".into();
         f.bandwidth = " preview ".into();
-        f.library = " sdk ".into();
         let cfg = f.to_config(&base, "auto").unwrap();
         assert_eq!(cfg.screens.keys().collect::<Vec<_>>(), ["HDMI-A-2"]);
         let c = &cfg.screens["HDMI-A-2"];
         assert_eq!(c.video.bandwidth, VideoBandwidth::Preview);
-        assert_eq!(c.video.library, VideoLibrary::Sdk);
         assert_eq!(c.audio.sync, AudioSync::LipSync);
         assert_eq!(c.video.ndi_source, None);
         assert_eq!(c.audio.limiter_ceiling_dbfs, None);
@@ -535,8 +518,7 @@ mod tests {
     fn each_bad_field_is_named() {
         let base = Config::default();
         type Break = fn(&mut Form);
-        let cases: [(&str, Break); 10] = [
-            ("video.library", |f| f.library = "ndi".into()),
+        let cases: [(&str, Break); 9] = [
             ("video.bandwidth", |f| f.bandwidth = "lowest".into()),
             ("audio.source", |f| f.audio_source = "loud".into()),
             ("audio.sync", |f| f.sync = "fast".into()),

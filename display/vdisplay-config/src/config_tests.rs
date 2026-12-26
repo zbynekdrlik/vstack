@@ -266,8 +266,6 @@ fn each_part_of_the_config_reopens_only_its_own_side() {
     // vstack#51: the stream taken is the input's alone
     let mut bandwidth = base.clone();
     bandwidth.video.bandwidth = VideoBandwidth::Preview;
-    let mut library = base.clone();
-    library.video.library = VideoLibrary::Sdk;
     let flags = |new: &ScreenConfig| {
         (
             base.reconnects(new),
@@ -278,7 +276,6 @@ fn each_part_of_the_config_reopens_only_its_own_side() {
     assert_eq!(flags(&base), (false, false, false));
     assert_eq!(flags(&video), (true, false, false));
     assert_eq!(flags(&bandwidth), (true, false, false));
-    assert_eq!(flags(&library), (true, false, false));
     assert_eq!(flags(&sound), (false, true, false));
     assert_eq!(flags(&picture), (false, false, true));
 }
@@ -395,7 +392,9 @@ fn the_default_configs_etag_is_pinned() {
     // v1.9.37 added video.return_wait_s (vstack#148): from "3b353131a642faa4".
     // v1.9.41 added video.library (vstack#154): from "fe5a47cbdf5a5722".
     // v2.0.4 made nstack that library's default (vstack#101): from "26b6d0cfdcc507eb".
-    assert_eq!(Config::default().etag(), "\"f9e18225d268a125\"");
+    // v2.3.0 stopped writing the retired video.library (vstack#154): from "f9e18225d268a125", back to
+    // the tag from before it.
+    assert_eq!(Config::default().etag(), "\"fe5a47cbdf5a5722\"");
 }
 
 #[test]
@@ -501,31 +500,23 @@ fn the_bandwidth_is_full_or_preview_and_full_by_default() {
     }
 }
 
-/// vstack#101: a screen that nobody has set takes ours, also from a file older than `video.library`
-/// (vstack#154); a file that names NDI's own stays with it.
+/// vstack#154: which library receives was a setting from v1.9.41 to v2.2.0. Files, camera-box's installer
+/// and dcontroller PUTs still name one: it is read, whatever it says, and never written back.
 #[test]
-fn the_library_is_ours_unless_ndis_own_is_chosen() {
-    let c = Config::from_json(r#"{"version": 1, "video": {"library": "sdk"}}"#).unwrap();
-    assert_eq!(c.screens["auto"].video.library, VideoLibrary::Sdk);
-    assert_eq!(Config::from_json(&c.to_json()).unwrap(), c);
-    assert_eq!(ScreenConfig::default().video.library, VideoLibrary::Nstack);
-    let c = Config::from_json(r#"{"version": 1, "video": {"ndi_source": null}}"#).unwrap();
-    assert_eq!(c.screens["auto"].video.library, VideoLibrary::Nstack);
-    assert_eq!(Config::from_json(&c.to_json()).unwrap(), c);
-    // the list of sources: ours once every screen that shows something uses it
-    assert_eq!(c.listing_library(), VideoLibrary::Nstack);
-    let mut more = c.clone();
-    let mut other = c.screens["auto"].clone();
-    other.video.library = VideoLibrary::Sdk;
-    more.screens.insert("HDMI-A-2".into(), other);
-    assert_eq!(more.listing_library(), VideoLibrary::Sdk);
-    more.screens.get_mut("HDMI-A-2").unwrap().enabled = false;
-    assert_eq!(more.listing_library(), VideoLibrary::Nstack);
-    more.screens.get_mut("auto").unwrap().enabled = false;
-    assert_eq!(more.listing_library(), VideoLibrary::Sdk, "nothing shows");
-    let bad = r#"{"version": 1, "video": {"library": "/tmp/x.so"}}"#;
-    let e = Config::from_json(bad).unwrap_err();
-    assert!(e.contains("unknown variant"), "{e}");
+fn the_retired_library_is_read_and_never_written_back() {
+    for library in [r#""sdk""#, r#""nstack""#, r#""quic""#, "null"] {
+        let v2 = format!(
+            r#"{{"version": 2, "screens": {{"auto": {{"video": {{"library": {library}}}}}}}}}"#
+        );
+        let v1 = format!(r#"{{"version": 1, "video": {{"library": {library}}}}}"#);
+        for text in [v1, v2] {
+            assert_eq!(Config::from_json(&text), Ok(Config::default()), "{text}");
+            let file = Config::from_file(&text);
+            assert_eq!(file, Ok((Config::default(), vec![])), "no word: {text}");
+        }
+    }
+    let saved = Config::default().to_json();
+    assert!(!saved.contains("library"), "{saved}");
 }
 
 #[test]
@@ -728,13 +719,13 @@ fn a_file_is_read_without_what_is_not_known_and_a_put_is_not() {
 #[test]
 fn a_choice_that_is_not_known_is_left_out_of_a_file_too() {
     let newer = r#"{"version": 2, "screens": {"auto": {"video": {"ndi_source": "ONE (a)",
-        "library": "third", "bandwidth": "preview"}}}}"#;
+        "bandwidth": "third", "return_wait_s": 5}}}}"#;
     let (config, left_out) = Config::from_file(newer).unwrap();
     let video = &config.screens["auto"].video;
     assert_eq!(video.ndi_source.as_deref(), Some("ONE (a)"));
-    assert_eq!(video.bandwidth, VideoBandwidth::Preview);
-    assert_eq!(video.library, VideoLibrary::default());
-    assert_eq!(left_out, [r#"screens.auto.video.library ("third")"#]);
+    assert_eq!(video.return_wait_s, Some(5));
+    assert_eq!(video.bandwidth, VideoBandwidth::default());
+    assert_eq!(left_out, [r#"screens.auto.video.bandwidth ("third")"#]);
     let put = Config::from_json(newer).unwrap_err();
     assert!(put.contains("unknown variant `third`"), "{put}");
 }

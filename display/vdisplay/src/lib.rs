@@ -11,7 +11,7 @@ pub mod cpus;
 pub mod draw;
 pub mod finder;
 pub mod kms;
-pub mod libraries;
+pub mod library;
 pub mod limiter;
 pub mod pipeline;
 pub mod present;

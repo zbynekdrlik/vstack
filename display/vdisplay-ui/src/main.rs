@@ -342,11 +342,9 @@ fn App() -> impl IntoView {
             </ul>
             <p class="muted" id="receivers">
                 {move || status.with(|s| s.as_ref().map(|s| s.receivers.iter().map(|r| format!(
-                    "{} ({} stream{}) → {}",
+                    "{} ({} stream) → {}",
                     r.connected.clone().or(r.source.clone()).unwrap_or_else(|| "the fleet default".into()),
                     r.bandwidth.name(),
-                    // two receivers of one source differ in it
-                    match r.library { vdisplay_config::VideoLibrary::Sdk => "", vdisplay_config::VideoLibrary::Nstack => ", nstack" },
                     r.screens.join(", ")
                 )).collect::<Vec<_>>().join(" · ")).unwrap_or_default())}
             </p>
@@ -396,17 +394,6 @@ fn App() -> impl IntoView {
                     >
                         <option value="full">"Full picture"</option>
                         <option value="preview">"Preview (low-bandwidth proxy)"</option>
-                    </select>
-                </label>
-                <label>
-                    <span class="muted">"NDI library"</span>
-                    <select
-                        name="library"
-                        prop:value=move || form.with(|f| f.library.clone())
-                        on:change=move |ev| form.update(|f| f.library = event_target_value(&ev))
-                    >
-                        <option value="nstack">"nstack (ours)"</option>
-                        <option value="sdk">"NDI's own"</option>
                     </select>
                 </label>
                 <label>

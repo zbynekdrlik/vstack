@@ -197,29 +197,20 @@ test("the NDI stream choice is saved and applied, the full picture by default", 
   expect(consoleLines).toEqual([]);
 });
 
-test("the library that receives is saved and applied, ours by default", async ({ page, request }) => {
+test("the page says why nothing is received, and has no choice of a library", async ({ page, request }) => {
   await open(page);
-  await expect(page.locator("select[name=library]")).toHaveValue("nstack");
-  await expect(page.locator("#receivers")).toContainText("(full stream, nstack) → auto");
-  // its file is not here: the page says what receives in its place, and why
-  const inItsPlace = /auto: nstack cannot be used: nstack was not found.*; (the NDI SDK is used|nor can the NDI SDK: )/;
-  await expect(page.locator("#problems li", { hasText: inItsPlace })).toBeVisible();
-  await page.locator("select[name=library]").selectOption("sdk");
-  await page.getByRole("button", { name: "Save" }).click();
-  await expect(page.locator("#message")).toHaveText("Saved and applied.");
-  const status = await (await request.get("/api/status")).json();
-  expect(status.config.screens.auto.video.library).toBe("sdk");
   await expect(page.locator("#receivers")).toContainText("(full stream) → auto");
-  await expect(page.locator("#problems li", { hasText: "nstack" })).toHaveCount(0);
-  await page.reload();
-  await expect(page.locator("select[name=library]")).toHaveValue("sdk");
-  // and back
-  await page.locator("select[name=library]").selectOption("nstack");
-  await page.getByRole("button", { name: "Save" }).click();
-  await expect(page.locator("#message")).toHaveText("Saved and applied.");
-  expect((await config(request)).screens.auto.video.library).toBe("nstack");
-  await expect(page.locator("#receivers")).toContainText("(full stream, nstack) → auto");
-  await expect(page.locator("#problems li", { hasText: inItsPlace })).toBeVisible();
+  // the library's file is not here
+  const why = /auto: nstack cannot be used: nstack was not found/;
+  await expect(page.locator("#problems li", { hasText: why })).toBeVisible();
+  await expect(page.locator("select[name=library]")).toHaveCount(0);
+  // a client from before v2.3.0 still names one: it is taken and not kept
+  const cfg = await config(request);
+  cfg.screens.auto.video.library = "sdk";
+  const put = await request.put("/api/config", { data: cfg });
+  expect(put.status()).toBe(200);
+  expect((await config(request)).screens.auto.video.library).toBeUndefined();
+  await expect(page.locator("#problems li", { hasText: why })).toBeVisible();
   expect(consoleLines).toEqual([]);
 });
 
@@ -286,7 +277,7 @@ test("each screen has its own section and screens on one source share one receiv
     ["NO-SUCH-BOX (e2e)", ["HDMI-A-1", "HDMI-A-2"]],
     ["OTHER-BOX (e2e)", ["HDMI-A-3"]],
   ]);
-  await expect(page.locator("#receivers")).toContainText("NO-SUCH-BOX (e2e) (full stream, nstack) → HDMI-A-1, HDMI-A-2");
+  await expect(page.locator("#receivers")).toContainText("NO-SUCH-BOX (e2e) (full stream) → HDMI-A-1, HDMI-A-2");
   // the form edits the screen picked; the others are untouched
   await expect(page.locator("select[name=editing]")).toHaveValue("HDMI-A-1");
   await page.locator("select[name=editing]").selectOption("HDMI-A-3");

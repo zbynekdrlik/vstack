@@ -92,11 +92,10 @@ pub fn screen_schema() -> Value {
                         "default": d.video.bandwidth
                     },
                     "library": {
-                        "title": "NDI library",
-                        "description": "nstack = ours, which writes every lost picture, pause and reconnect into the log with its reason; sdk = NDI's own library. The box needs our library's file: without it NDI's own receives, and the status says so. Both find sources by the discovery server of the box's NDI config, or by mDNS where none is set or none answers. A change reconnects the input.",
-                        "type": "string",
-                        "enum": ["sdk", "nstack"],
-                        "default": d.video.library
+                        "description": "Retired (vstack#154): vdisplay has one library for NDI, nstack. Read for files and clients from before v2.3.0, whatever it says; never used or written back.",
+                        "default": null,
+                        "readOnly": true,
+                        "deprecated": true
                     },
                     "wall_reserve_ms": {
                         "title": "Wall reserve",
@@ -343,9 +342,11 @@ mod tests {
         );
         let mut got = vec![];
         schema_paths(&screen_schema(), "", &mut got);
-        // read but never written (vstack#76): listed so a client checking its body against the
-        // schema still sends what the service takes
-        want.push("audio.dante_channel".to_string());
+        // read but never written (vstack#76, vstack#154): listed so a client checking its body
+        // against the schema still sends what the service takes
+        for retired in ["audio.dante_channel", "video.library"] {
+            want.push(retired.to_string());
+        }
         want.sort();
         got.sort();
         assert_eq!(got, want);
@@ -362,7 +363,7 @@ mod tests {
             if f.get("properties").is_some() {
                 continue;
             }
-            // a key the config never writes (the retired audio.dante_channel) indexes as null
+            // a key the config never writes (a retired one) indexes as null
             let want = p.split('.').fold(&d, |v, k| &v[k]);
             assert!(f.get("default").is_some(), "{p}: no default");
             assert_eq!(&f["default"], want, "{p}");
@@ -448,22 +449,6 @@ mod tests {
         let mut odd = serde_json::to_value(ScreenConfig::default()).unwrap();
         odd["video"]["bandwidth"] = "lowest".into();
         assert!(serde_json::from_value::<ScreenConfig>(odd).is_err());
-    }
-
-    /// vstack#154: the libraries are exactly the config's, each one taken.
-    #[test]
-    fn every_library_listed_is_a_library_and_every_library_is_listed() {
-        let s = screen_schema();
-        let listed = field(&s, "video.library")["enum"].as_array().unwrap();
-        let all = [VideoLibrary::Sdk, VideoLibrary::Nstack];
-        assert_eq!(listed.len(), all.len());
-        for (v, want) in listed.iter().zip(all) {
-            let mut c = serde_json::to_value(ScreenConfig::default()).unwrap();
-            c["video"]["library"] = v.clone();
-            let c: ScreenConfig = serde_json::from_value(c).unwrap();
-            assert_eq!(c.validate(""), Ok(()), "{v}");
-            assert_eq!((c.video.library, want.name()), (want, v.as_str().unwrap()));
-        }
     }
 
     /// vstack#76: the retired key is in the schema as null only, which is exactly what loads.

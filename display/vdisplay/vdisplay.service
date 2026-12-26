@@ -22,14 +22,13 @@ RestartSec=2
 Nice=19
 CPUWeight=20
 
-Environment=NDI_RUNTIME_DIR_V6=/usr/lib/ndi
-# Our own library (vstack#154), for screens whose video.library is nstack: libnstack.so. The root of a
-# camera box is read-only, so it lies in the service's own folder.
+# The library for NDI, our own (vstack#154): libnstack.so. The root of a camera box is read-only, so it
+# lies in the service's own folder.
 Environment=NSTACK_DIR=/var/lib/vdisplay/nstack
 # The machine's one NDI config (dstack#609, dstack#155 standard): networks.discovery, so NDI
 # never uses the Dante network. The box's owner (camera-box on media boxes) writes
-# /etc/ndi/ndi-config.v1.json; without the file the SDK uses mDNS as before. ProtectHome=yes
-# hides ~/.ndi, so the SDK is pointed here.
+# /etc/ndi/ndi-config.v1.json; without the file the library uses mDNS. ProtectHome=yes hides ~/.ndi,
+# so the library is pointed here.
 Environment=NDI_CONFIG_DIR=/etc/ndi
 
 StandardOutput=journal

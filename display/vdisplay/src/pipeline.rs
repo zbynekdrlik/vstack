@@ -7,12 +7,11 @@
 use crate::audio::{self, Queue};
 use crate::comeback::{is_black, Comeback, Returns, Step, LOST};
 use crate::config::{
-    AudioSettings, AudioSource, AudioSync, ScreenConfig, VideoBandwidth, VideoLibrary,
-    VideoSettings,
+    AudioSettings, AudioSource, AudioSync, ScreenConfig, VideoBandwidth, VideoSettings,
 };
 use crate::counters::{Counters, Lost};
 use crate::kms::{KmsOutput, Picture};
-use crate::libraries::for_search;
+use crate::library::start;
 use crate::limiter::Processor;
 use crate::present::{pool_max, Canvas, Drawer, Drawn, Fade, Mailbox, Pool, Screen, WALL_ROOM};
 use crate::rate_match::RateMatch;
@@ -27,7 +26,7 @@ use av_ndi::preview_source::{
     pick_preview_source, resolve_followed_preview_source, DiscoveredSource, DEFAULT_PREVIEW_SOURCE,
     STRIH_DNS_NAME,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -789,8 +788,7 @@ fn strih_ip() -> Option<IpAddr> {
 
 /// What the NDI receiver asks for (vstack#51): UYVY while the output scans out packed YUV (no
 /// conversion in the library, half the bytes; a source with alpha too, vstack#170), else BGRX as
-/// before; the stream `video.bandwidth` picks, with the library that `video.library` picks
-/// (vstack#154). `converted`: the source gives in the library's own form what is not drawn here.
+/// before; the stream `video.bandwidth` picks. `converted`: the source gives in the library's own form what is not drawn here.
 pub fn recv_options(video: &VideoSettings, yuv_out: bool, converted: bool) -> RecvOptions {
     RecvOptions {
         color: match (yuv_out, converted) {
@@ -802,20 +800,11 @@ pub fn recv_options(video: &VideoSettings, yuv_out: bool, converted: bool) -> Re
             VideoBandwidth::Full => RecvBandwidth::Highest,
             VideoBandwidth::Preview => RecvBandwidth::Lowest,
         },
-        library: ndi_library(video.library),
+        library: NdiLibrary::Nstack,
     }
 }
 
-/// The config's word for a library, for `av-ndi`.
-pub fn ndi_library(library: VideoLibrary) -> NdiLibrary {
-    match library {
-        VideoLibrary::Sdk => NdiLibrary::Sdk,
-        VideoLibrary::Nstack => NdiLibrary::Nstack,
-    }
-}
-
-/// Gives up within a second once `running` clears or another library has to take the place of the one in
-/// `options`.
+/// Gives up within a second once `running` clears.
 fn connect<'a>(
     library: &'a NdiLibraryChoice,
     configured: Option<&str>,
@@ -1243,17 +1232,16 @@ pub fn first_yuv<'a, F: DelayItem + 'a>(
 /// One receiver's thread (vstack#67): connect to `video`'s source and stream, hand each picture
 /// to every screen in `sinks` (one SDK buffer, no copy) and the sound to each screen's own
 /// queue; follow `sinks` live; reconnect on silence or a format change. Ends when `running`
-/// clears. `library` says what it receives with: the one of `video`, or the one in its place.
+/// clears. `library` says whether the library can be used.
 pub fn run_feed(
     id: u64,
-    mut video: VideoSettings,
+    video: VideoSettings,
     library: &NdiLibraryChoice,
     sinks: Arc<Sinks>,
     connected_to: Arc<Mutex<Option<String>>>,
     running: Arc<AtomicBool>,
 ) {
-    // for each library: where neither works they are tried in turn
-    let mut warned = BTreeMap::new();
+    let mut warned = None;
     // across reconnects: a source that flaps must not log more than one line per period
     let mut pauses = PauseLog::new(Kind::Sound);
     let mut picture_pauses = PauseLog::new(Kind::Pictures);
@@ -1272,23 +1260,23 @@ pub fn run_feed(
         if !running.load(Ordering::Relaxed) {
             return;
         }
-        video.library = for_search(library);
+        start(library);
         let options = recv_options(&video, yuv, converted);
         let mut receiver = match connect(library, source.as_deref(), options, &running) {
             Ok(receiver) => receiver,
             Err(_) if !running.load(Ordering::Relaxed) => return,
-            Err(_) if library.changes() => continue,
             Err(e) => {
                 let msg = format!("{e:#}");
-                if warned.get(&video.library) != Some(&msg) {
+                // what is wrong with the library is in the log already
+                if library.problem().is_none() && warned.as_ref() != Some(&msg) {
                     tracing::warn!("input: {msg}; retrying");
-                    warned.insert(video.library, msg);
+                    warned = Some(msg);
                 }
                 std::thread::sleep(RETRY);
                 continue;
             }
         };
-        warned.clear();
+        warned = None;
         let name = receiver.ndi.source_name().to_string();
         tracing::info!(
             "input: connected to {name} ({}, {} stream, {})",
@@ -1345,10 +1333,6 @@ pub fn run_feed(
             }
             if fed.is_empty() {
                 tracing::info!("input: {name} feeds no screen, closing");
-                break;
-            }
-            if receiver.moves_on() {
-                tracing::info!("input: {name} is received with another library now, reconnecting");
                 break;
             }
             let rx = &mut receiver.ndi;
