@@ -29,8 +29,8 @@ impl FakeCard {
 }
 
 impl Pages for FakeCard {
-    fn page(&mut self, i: usize) -> (&mut [u8], usize) {
-        (&mut self.memory[i], PITCH)
+    fn page(&mut self, i: usize) -> Result<(&mut [u8], usize)> {
+        Ok((&mut self.memory[i], PITCH))
     }
 
     fn turn_to(&mut self, i: usize) -> Result<()> {

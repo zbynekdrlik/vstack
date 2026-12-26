@@ -5,9 +5,9 @@ use anyhow::Result;
 
 /// Two pages on a graphics card, one of which the monitor reads.
 pub trait Pages {
-    /// The memory of page `i` (0 or 1) and its bytes per row.
-    fn page(&mut self, i: usize) -> (&mut [u8], usize);
-    /// Have the monitor read page `i` from its next refresh on; returns once it does.
+    /// The memory of page `i` (0 or 1) and its bytes per row, once no monitor reads it any more.
+    fn page(&mut self, i: usize) -> Result<(&mut [u8], usize)>;
+    /// Have the monitor read page `i` from its next refresh on.
     fn turn_to(&mut self, i: usize) -> Result<()>;
 }
 
@@ -23,7 +23,7 @@ impl<P: Pages> Card<P> {
     }
 
     fn show(&mut self, parts: &[Part]) -> Result<()> {
-        let (page, pitch) = self.pages.page(self.next);
+        let (page, pitch) = self.pages.page(self.next)?;
         for part in parts {
             part.draw(page, pitch)?;
         }
