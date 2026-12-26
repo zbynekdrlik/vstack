@@ -9,15 +9,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::capture_power::{sleep_as_long_as, sleep_while};
-use crate::display::{connected_connectors, FramebufferDisplay};
+use crate::display::{connected_connectors, FramebufferDisplay, WholeScreen};
 use crate::display_status::{DisplayPhase, DisplayStatus};
 use crate::ndi::{HeldVideo, NdiFinder, ReceivedFrame, RecvOptions};
 use crate::ndi_library_choice::{NdiLibraryChoice, Receiver};
 use crate::preview_layout::{
     draw_faces, draw_panels, draw_scaled, draw_tiles, faces_log_line, feed_change, fetch_faces,
     fetch_panels, fresh_faces, panels_log_line, tile_due, tile_row_stride, write_error_due, Faces,
-    FeedChange, Layout, Mailbox, PanelPoll, PanelUpdate, Picture, Put, Rect, Screen,
-    AUTOFOCUS_ADDR, FACES_EVERY,
+    FeedChange, Layout, Mailbox, PanelPoll, PanelUpdate, Picture, Rect, Screen, AUTOFOCUS_ADDR,
+    FACES_EVERY,
 };
 use crate::preview_source::{
     pick_preview_source, preview_log_level, preview_log_line, resolve_followed_preview_source,
@@ -178,6 +178,18 @@ fn note_write(status: &DisplayStatus, result: &Result<()>) {
     }
 }
 
+/// Show one received picture on the whole screen.
+fn show_frame(
+    display: &mut FramebufferDisplay,
+    data: &[u8],
+    width: u32,
+    height: u32,
+    fourcc: u32,
+) -> Result<()> {
+    let picture = WholeScreen::of(data, width, height, fourcc, display.dimensions());
+    display.show(&picture.parts())
+}
+
 /// Issue 1501: show the local camera from `tap` while its switch says local. Returns when the
 /// switch moves on (or on shutdown). Renders only with a monitor present, and
 /// sleeps 10 ms when the tap holds no newer frame.
@@ -209,7 +221,13 @@ fn render_local_preview(
             std::thread::sleep(std::time::Duration::from_millis(10));
             continue;
         }
-        let written = display.display_frame(&frame.data, frame.width, frame.height, frame.fourcc);
+        let written = show_frame(
+            display,
+            &frame.data,
+            frame.width,
+            frame.height,
+            frame.fourcc,
+        );
         note_write(status, &written);
         if let Err(e) = written {
             if shown.is_multiple_of(300) {
@@ -436,33 +454,15 @@ fn run_autofocus_poll(
     }
 }
 
-/// The framebuffer writes of one layout 3 turn: one presented picture for video.json, as in the
-/// other pictures, however many areas the turn wrote; or one write error, the turn's first
-/// failure, warned at the first failed turn and then every 300th. A turn that wrote nothing
-/// counts nothing.
-fn note_layout_turn(
-    status: &DisplayStatus,
-    writes: impl IntoIterator<Item = Result<()>>,
-    failed_turns: &mut u64,
-) {
-    let mut wrote = false;
-    let mut first_err = None;
-    for w in writes {
-        wrote = true;
-        if let (Err(e), None) = (w, &first_err) {
-            first_err = Some(e);
-        }
-    }
-    if !wrote {
-        return;
-    }
-    let result = first_err.map_or(Ok(()), Err);
-    note_write(status, &result);
-    if let Err(e) = result {
+/// One showing of layout 3, noted for video.json: a presented picture, or a write error, warned at
+/// the first and then every 300th.
+fn note_layout_turn(status: &DisplayStatus, shown: Result<()>, failed_turns: &mut u64) {
+    note_write(status, &shown);
+    if let Err(e) = shown {
         *failed_turns += 1;
         if write_error_due(*failed_turns) {
             tracing::warn!(
-                "preview: layout 3 cannot write the framebuffer (failed turns: {}): {}",
+                "preview: layout 3 cannot be shown (failed turns: {}): {}",
                 failed_turns,
                 e
             );
@@ -472,9 +472,7 @@ fn note_layout_turn(
 
 /// vstack#119: show layout 3, the local camera with autofocus's faces and panels over four strih
 /// tiles, until the switch moves on (or on shutdown). Renders and feeds only with a monitor.
-/// What reaches the screen: the camera band (the camera and both panels, whole rows) with each
-/// camera picture, the tile row with each tile row, and the whole screen once a second, so
-/// whatever the console draws on fb0 goes as it does in the other pictures.
+/// Each camera picture shows the whole screen, with the newest tiles and panels ([`Screen::turn`]).
 #[allow(clippy::too_many_arguments)]
 fn render_camera_info(
     display: &mut FramebufferDisplay,
@@ -490,7 +488,7 @@ fn render_camera_info(
         "preview: showing layout 3, the LOCAL camera over Ableset, Camera info, PVW and PGM (double press, vstack#119)"
     );
     let (fb_w, fb_h) = display.dimensions();
-    let mut screen = Screen::new(fb_w, fb_h, display.line_length() as usize);
+    let mut screen = Screen::new(fb_w, fb_h);
     let (lay, stride) = (screen.lay, screen.stride);
     let mut af: Option<AutofocusFeed> = None;
     let mut frame = TapFrame::default();
@@ -565,19 +563,12 @@ fn render_camera_info(
             Some(t) => t.tiles.take_newer(&mut t.seen, &mut screen.tiles),
             None => false,
         };
-        let puts = screen.turn(Instant::now(), camera, panels_new, tiles_new);
-        // every planned area is written, also after a failed one
-        let writes: Vec<Result<()>> = puts
-            .iter()
-            .map(|put| match *put {
-                Put::Canvas(area) => display.write_rect(&screen.canvas, area),
-                Put::Tiles => {
-                    display.write_block(&screen.tiles, tile_row_stride(&lay), lay.tile_row)
-                }
-            })
-            .collect();
-        note_layout_turn(status, writes, &mut failed_turns);
-        if tiles_new && puts.contains(&Put::Tiles) {
+        if screen.turn(Instant::now(), camera, panels_new || tiles_new) {
+            let parts = screen.parts().map_err(anyhow::Error::from);
+            let shown = parts.and_then(|parts| display.show(&parts));
+            note_layout_turn(status, shown, &mut failed_turns);
+        }
+        if tiles_new && screen.whole_tiles() {
             tile_frames += 1;
         }
         if !(camera || panels_new || tiles_new) {
@@ -926,8 +917,13 @@ pub fn run_display_loop(
                     }
 
                     // Display the frame (ignore errors - display may be disconnected)
-                    let written =
-                        display.display_frame(&frame.data, frame.width, frame.height, frame.fourcc);
+                    let written = show_frame(
+                        &mut display,
+                        &frame.data,
+                        frame.width,
+                        frame.height,
+                        frame.fourcc,
+                    );
                     note_write(&status, &written);
                     if let Err(e) = written {
                         // Only log occasionally to avoid spam
@@ -1203,9 +1199,8 @@ mod tests {
         assert_eq!(cam2.source_name, "STRIH-SNV (2ME PGM)");
     }
 
-    /// vstack#119: video.json reads layout 3 like the other pictures: a turn that wrote is one
-    /// presented picture however many areas it wrote, a failed one is one write error with its
-    /// first failure, and a turn that wrote nothing counts nothing.
+    /// vstack#119: video.json reads layout 3 like the other pictures: a showing is one presented
+    /// picture, a failed one is one write error.
     #[test]
     fn a_layout_3_turn_counts_once_for_video_json() {
         let status = DisplayStatus::following(crate::preview_tap::PreviewSwitch::new());
@@ -1215,24 +1210,14 @@ mod tests {
             (s.frames_presented, s.write_errors, s.last_error, drawing)
         };
         let mut failed = 0;
-        note_layout_turn(&status, [], &mut failed);
-        assert_eq!((read(&status), failed), ((0, 0, None, false), 0));
-        note_layout_turn(&status, [Ok(()), Ok(()), Ok(())], &mut failed);
+        note_layout_turn(&status, Ok(()), &mut failed);
         assert_eq!((read(&status), failed), ((1, 0, None, true), 0));
-        let turn = [
-            Ok(()),
-            Err(anyhow::anyhow!("fb0 gone")),
-            Err(anyhow::anyhow!("later")),
-        ];
-        note_layout_turn(&status, turn, &mut failed);
-        let (presented, errors, last, _) = read(&status);
-        assert_eq!((presented, errors, failed), (1, 1, 1));
-        assert!(
-            last.is_some_and(|e| e.contains("fb0 gone")),
-            "the first failure"
-        );
-        note_layout_turn(&status, [Err(anyhow::anyhow!("again"))], &mut failed);
-        assert_eq!((read(&status).1, failed), (2, 2));
+        for n in 1..=2 {
+            note_layout_turn(&status, Err(anyhow::anyhow!("fb0 gone")), &mut failed);
+            let (presented, errors, last, _) = read(&status);
+            assert_eq!((presented, errors, failed), (1, n, n));
+            assert_eq!(last.as_deref(), Some("fb0 gone"));
+        }
     }
 }
 
