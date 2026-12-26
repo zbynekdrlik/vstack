@@ -624,30 +624,40 @@ mod tests {
     /// screen's size fills it; whatever was there before is gone each time.
     #[test]
     fn a_picture_fills_the_whole_screen() {
+        use std::os::unix::fs::FileExt;
         let fourcc = u32::from_le_bytes(*b"BGRA");
+        let read = |fb: &FramebufferDisplay| {
+            // nothing goes past the screen's end, which a file would grow for
+            assert_eq!(fb.file.metadata().unwrap().len(), 48);
+            let mut bytes = [0; 48];
+            fb.file.read_exact_at(&mut bytes, 0).unwrap();
+            bytes
+        };
         // a 3x3 screen, its rows 16 bytes apart in the framebuffer
-        for (w, h) in [(2, 2), (3, 3), (3, 1), (6, 6)] {
-            let data: Vec<u8> = vec![7; w as usize * h as usize * 4];
+        for (w, h) in [(2, 2), (3, 3), (3, 1), (1, 3), (6, 6)] {
+            let value = |x, y| (100 + y * w + x) as u8;
+            let data: Vec<u8> = (0..h)
+                .flat_map(|y| (0..w).flat_map(move |x| [value(x, y); 4]))
+                .collect();
             let picture = WholeScreen::of(&data, w, h, fourcc, (3, 3));
             let file = tempfile::tempfile().unwrap();
-            std::os::unix::fs::FileExt::write_all_at(&file, &[9; 48], 0).unwrap();
+            file.write_all_at(&[9; 48], 0).unwrap();
             let mut fb = FramebufferDisplay::over(file, 3, 3, 16);
             fb.show(&picture.parts()).unwrap();
-            let mut got = [0; 48];
-            std::os::unix::fs::FileExt::read_exact_at(&fb.file, &mut got, 0).unwrap();
-            for (i, b) in got.iter().enumerate() {
+            for (i, b) in read(&fb).iter().enumerate() {
                 let (x, y) = (i as u32 % 16 / 4, i as u32 / 16);
                 let want = match x {
                     3 => 9, // the row's padding is no pixel
-                    _ if x < w && y < h => 7,
+                    _ if w == 6 => value(2 * x, 2 * y),
+                    _ if x < w && y < h => value(x, y),
                     _ => 0,
                 };
                 assert_eq!(*b, want, "{w}x{h}: {x}, {y}");
             }
             fb.clear().unwrap();
-            std::os::unix::fs::FileExt::read_exact_at(&fb.file, &mut got, 0).unwrap();
-            let left = got.iter().enumerate().filter(|(_, b)| **b != 0);
-            assert!(left.clone().all(|(i, _)| i % 16 >= 12) && left.count() == 12);
+            for (i, b) in read(&fb).iter().enumerate() {
+                assert_eq!(*b, if i % 16 < 12 { 0 } else { 9 }, "{i}");
+            }
         }
     }
 
