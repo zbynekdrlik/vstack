@@ -13,11 +13,12 @@ use crate::display::{connected_connectors, FramebufferDisplay};
 use crate::display_status::{DisplayPhase, DisplayStatus};
 use crate::ndi::{HeldVideo, NdiFinder, ReceivedFrame, RecvOptions};
 use crate::ndi_library_choice::{NdiLibraryChoice, Receiver};
+use crate::operator_screen::OperatorScreen;
 use crate::preview_layout::{
     draw_faces, draw_panels, draw_scaled, draw_tiles, faces_log_line, feed_change, fetch_faces,
     fetch_panels, fresh_faces, panels_log_line, tile_due, tile_row_stride, write_error_due, Faces,
-    FeedChange, Layout, Mailbox, PanelPoll, PanelUpdate, Picture, Put, Rect, Screen,
-    AUTOFOCUS_ADDR, FACES_EVERY,
+    FeedChange, Layout, Mailbox, PanelPoll, PanelUpdate, Picture, Rect, Screen, AUTOFOCUS_ADDR,
+    FACES_EVERY,
 };
 use crate::preview_source::{
     pick_preview_source, preview_log_level, preview_log_line, resolve_followed_preview_source,
@@ -161,16 +162,23 @@ pub fn follows_strih_lan(preferred: &str) -> bool {
     preferred == crate::preview_source::DEFAULT_PREVIEW_SOURCE
 }
 
-/// vstack#106: read the connectors, note them for video.json, and whether to render (`None`, an
-/// unknown sysfs layout, renders: never silently go dark).
-fn poll_connectors(status: &DisplayStatus) -> bool {
-    let connectors = connected_connectors(DRM_CLASS_DIR);
+/// Read the connectors for `display`, which drives the monitors that are there (vstack#178), and
+/// for video.json, and whether to render.
+fn poll_monitors(display: &mut OperatorScreen, status: &DisplayStatus) -> bool {
+    display.look_at_monitors(DRM_CLASS_DIR);
+    status.note_presenter(display.presenter());
+    note_connectors(status, connected_connectors(DRM_CLASS_DIR))
+}
+
+/// vstack#106: the connectors for video.json, and whether to render (`None`, an unknown sysfs
+/// layout, renders: never silently go dark).
+fn note_connectors(status: &DisplayStatus, connectors: Option<Vec<String>>) -> bool {
     let present = connectors.as_ref().is_none_or(|c| !c.is_empty());
     status.note_connectors(connectors);
     present
 }
 
-/// vstack#106: one framebuffer write, noted for video.json (a frame presented, or the error).
+/// vstack#106: one picture, noted for video.json (presented, or the error).
 fn note_write(status: &DisplayStatus, result: &Result<()>) {
     match result {
         Ok(()) => status.note_presented(std::time::Instant::now()),
@@ -182,7 +190,7 @@ fn note_write(status: &DisplayStatus, result: &Result<()>) {
 /// switch moves on (or on shutdown). Renders only with a monitor present, and
 /// sleeps 10 ms when the tap holds no newer frame.
 fn render_local_preview(
-    display: &mut FramebufferDisplay,
+    display: &mut OperatorScreen,
     tap: &PreviewTap,
     running: &AtomicBool,
     connector_present: &mut bool,
@@ -196,7 +204,7 @@ fn render_local_preview(
     let mut last_check = std::time::Instant::now();
     while running.load(Ordering::Relaxed) && tap.switch().source() == PreviewSource::Local {
         if last_check.elapsed() >= std::time::Duration::from_secs(1) {
-            *connector_present = poll_connectors(status);
+            *connector_present = poll_monitors(display, status);
             status.note_phase(if *connector_present {
                 DisplayPhase::Local
             } else {
@@ -209,7 +217,8 @@ fn render_local_preview(
             std::thread::sleep(std::time::Duration::from_millis(10));
             continue;
         }
-        let written = display.display_frame(&frame.data, frame.width, frame.height, frame.fourcc);
+        let picture = display.whole(&frame.data, frame.width, frame.height, frame.fourcc);
+        let written = display.show(&picture.parts(), Instant::now());
         note_write(status, &written);
         if let Err(e) = written {
             if shown.is_multiple_of(300) {
@@ -436,33 +445,15 @@ fn run_autofocus_poll(
     }
 }
 
-/// The framebuffer writes of one layout 3 turn: one presented picture for video.json, as in the
-/// other pictures, however many areas the turn wrote; or one write error, the turn's first
-/// failure, warned at the first failed turn and then every 300th. A turn that wrote nothing
-/// counts nothing.
-fn note_layout_turn(
-    status: &DisplayStatus,
-    writes: impl IntoIterator<Item = Result<()>>,
-    failed_turns: &mut u64,
-) {
-    let mut wrote = false;
-    let mut first_err = None;
-    for w in writes {
-        wrote = true;
-        if let (Err(e), None) = (w, &first_err) {
-            first_err = Some(e);
-        }
-    }
-    if !wrote {
-        return;
-    }
-    let result = first_err.map_or(Ok(()), Err);
-    note_write(status, &result);
-    if let Err(e) = result {
+/// One showing of layout 3, noted for video.json: a presented picture, or a write error, warned at
+/// the first and then every 300th.
+fn note_layout_turn(status: &DisplayStatus, shown: Result<()>, failed_turns: &mut u64) {
+    note_write(status, &shown);
+    if let Err(e) = shown {
         *failed_turns += 1;
         if write_error_due(*failed_turns) {
             tracing::warn!(
-                "preview: layout 3 cannot write the framebuffer (failed turns: {}): {}",
+                "preview: layout 3 cannot be shown (failed turns: {}): {}",
                 failed_turns,
                 e
             );
@@ -472,12 +463,10 @@ fn note_layout_turn(
 
 /// vstack#119: show layout 3, the local camera with autofocus's faces and panels over four strih
 /// tiles, until the switch moves on (or on shutdown). Renders and feeds only with a monitor.
-/// What reaches the screen: the camera band (the camera and both panels, whole rows) with each
-/// camera picture, the tile row with each tile row, and the whole screen once a second, so
-/// whatever the console draws on fb0 goes as it does in the other pictures.
+/// Each camera picture shows the whole screen, with the newest tiles and panels ([`Screen::turn`]).
 #[allow(clippy::too_many_arguments)]
 fn render_camera_info(
-    display: &mut FramebufferDisplay,
+    display: &mut OperatorScreen,
     tap: &PreviewTap,
     running: &Arc<AtomicBool>,
     connector_present: &mut bool,
@@ -490,7 +479,7 @@ fn render_camera_info(
         "preview: showing layout 3, the LOCAL camera over Ableset, Camera info, PVW and PGM (double press, vstack#119)"
     );
     let (fb_w, fb_h) = display.dimensions();
-    let mut screen = Screen::new(fb_w, fb_h, display.line_length() as usize);
+    let mut screen = Screen::new(fb_w, fb_h);
     let (lay, stride) = (screen.lay, screen.stride);
     let mut af: Option<AutofocusFeed> = None;
     let mut frame = TapFrame::default();
@@ -500,7 +489,7 @@ fn render_camera_info(
     let mut last_report = Instant::now();
     while running.load(Ordering::Relaxed) && tap.switch().source() == PreviewSource::CameraAndInfo {
         if last_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
-            *connector_present = poll_connectors(status);
+            *connector_present = poll_monitors(display, status);
             status.note_phase(if *connector_present {
                 DisplayPhase::CameraInfo
             } else {
@@ -565,19 +554,12 @@ fn render_camera_info(
             Some(t) => t.tiles.take_newer(&mut t.seen, &mut screen.tiles),
             None => false,
         };
-        let puts = screen.turn(Instant::now(), camera, panels_new, tiles_new);
-        // every planned area is written, also after a failed one
-        let writes: Vec<Result<()>> = puts
-            .iter()
-            .map(|put| match *put {
-                Put::Canvas(area) => display.write_rect(&screen.canvas, area),
-                Put::Tiles => {
-                    display.write_block(&screen.tiles, tile_row_stride(&lay), lay.tile_row)
-                }
-            })
-            .collect();
-        note_layout_turn(status, writes, &mut failed_turns);
-        if tiles_new && puts.contains(&Put::Tiles) {
+        if screen.turn(Instant::now(), camera, panels_new || tiles_new) {
+            let parts = screen.parts().map_err(anyhow::Error::from);
+            let shown = parts.and_then(|parts| display.show(&parts, Instant::now()));
+            note_layout_turn(status, shown, &mut failed_turns);
+        }
+        if tiles_new && screen.whole_tiles() {
             tile_frames += 1;
         }
         if !(camera || panels_new || tiles_new) {
@@ -654,7 +636,7 @@ fn connect_preview_receiver<'a>(
             // vstack#106: video.json's connectors stay current through the find window (one
             // finder pass a second); the render gate is checked again once connected.
             if let Some(status) = status {
-                poll_connectors(status);
+                note_connectors(status, connected_connectors(DRM_CLASS_DIR));
             }
             let resolution = resolve_followed_preview_source(sources, preferred, strih_ip);
             let pick = pick_preview_source(&resolution, window_elapsed);
@@ -726,13 +708,13 @@ pub fn run_display_loop(
         match FramebufferDisplay::open(&config.fb_device) {
             Ok(d) => {
                 tracing::info!("Framebuffer opened successfully");
-                display = d;
+                display = OperatorScreen::new(d);
                 break;
             }
             Err(e) => {
                 // vstack#106: video.json says whether a monitor is attached while /dev/fb0 is
                 // missing (sysfs needs no framebuffer).
-                poll_connectors(&status);
+                note_connectors(&status, connected_connectors(DRM_CLASS_DIR));
                 // Log every 30 seconds (15 attempts * 2 seconds)
                 if attempt % 15 == 1 {
                     tracing::warn!(
@@ -755,7 +737,7 @@ pub fn run_display_loop(
     // emits on an actual CHANGE, so a reconnect with an unchanged connector does NOT re-log — the
     // diagnostic is never spammed per reconnect (anti-flood, #130).
     // `None` (unknown sysfs layout) → render (never silently go dark).
-    let mut connector_present = poll_connectors(&status);
+    let mut connector_present = poll_monitors(&mut display, &status);
     let mut logged_connector_state: Option<bool> = None;
     log_connector_state(connector_present, &mut logged_connector_state);
 
@@ -806,7 +788,7 @@ pub fn run_display_loop(
         // unconditionally and only gated the *render*, wasting network/decode on every box
         // regardless of whether a monitor is attached). `None` (unknown sysfs layout) => treat
         // as present, same fail-safe as everywhere else in this function (never silently go dark).
-        connector_present = poll_connectors(&status);
+        connector_present = poll_monitors(&mut display, &status);
         log_connector_state(connector_present, &mut logged_connector_state);
         if !should_pull_ndi(connector_present) {
             status.note_phase(DisplayPhase::NoMonitor);
@@ -870,7 +852,7 @@ pub fn run_display_loop(
         // (re)connect (a monitor may have been (un)plugged during the gap); the shared
         // `logged_connector_state` (hoisted above the outer loop) means this only re-logs on
         // an actual change, never once per reconnect.
-        connector_present = poll_connectors(&status);
+        connector_present = poll_monitors(&mut display, &status);
         log_connector_state(connector_present, &mut logged_connector_state);
 
         // Inner display loop - runs until source disappears
@@ -888,7 +870,7 @@ pub fn run_display_loop(
 
                     // #135: re-poll connector presence ~once/sec.
                     if frames_this_connection.is_multiple_of(CONNECTOR_RECHECK_FRAMES) {
-                        connector_present = poll_connectors(&status);
+                        connector_present = poll_monitors(&mut display, &status);
                     }
 
                     // Debug: log fourcc on first frame
@@ -926,8 +908,9 @@ pub fn run_display_loop(
                     }
 
                     // Display the frame (ignore errors - display may be disconnected)
-                    let written =
-                        display.display_frame(&frame.data, frame.width, frame.height, frame.fourcc);
+                    let picture =
+                        display.whole(&frame.data, frame.width, frame.height, frame.fourcc);
+                    let written = display.show(&picture.parts(), Instant::now());
                     note_write(&status, &written);
                     if let Err(e) = written {
                         // Only log occasionally to avoid spam
@@ -960,7 +943,7 @@ pub fn run_display_loop(
                     // vstack#106: keep video.json's connectors current while no frame comes
                     // (about once a second); the render gate itself is checked per frame above.
                     if no_frame_count.is_multiple_of(10) {
-                        connector_present = poll_connectors(&status);
+                        connector_present = poll_monitors(&mut display, &status);
                     }
 
                     // After 10 seconds (100 * 100ms) with no frames, reconnect.
@@ -1203,9 +1186,22 @@ mod tests {
         assert_eq!(cam2.source_name, "STRIH-SNV (2ME PGM)");
     }
 
-    /// vstack#119: video.json reads layout 3 like the other pictures: a turn that wrote is one
-    /// presented picture however many areas it wrote, a failed one is one write error with its
-    /// first failure, and a turn that wrote nothing counts nothing.
+    /// No monitor renders nothing; an unknown sysfs layout renders, never silently dark (vstack#106).
+    #[test]
+    fn the_connectors_decide_whether_to_render_and_stand_in_video_json() {
+        let status = DisplayStatus::default();
+        for (connectors, renders) in [
+            (Some(vec!["card0-HDMI-A-1".to_string()]), true),
+            (Some(vec![]), false),
+            (None, true),
+        ] {
+            assert_eq!(note_connectors(&status, connectors.clone()), renders);
+            assert_eq!(status.snapshot(Instant::now()).connectors, connectors);
+        }
+    }
+
+    /// vstack#119: video.json reads layout 3 like the other pictures: a showing is one presented
+    /// picture, a failed one is one write error.
     #[test]
     fn a_layout_3_turn_counts_once_for_video_json() {
         let status = DisplayStatus::following(crate::preview_tap::PreviewSwitch::new());
@@ -1215,24 +1211,14 @@ mod tests {
             (s.frames_presented, s.write_errors, s.last_error, drawing)
         };
         let mut failed = 0;
-        note_layout_turn(&status, [], &mut failed);
-        assert_eq!((read(&status), failed), ((0, 0, None, false), 0));
-        note_layout_turn(&status, [Ok(()), Ok(()), Ok(())], &mut failed);
+        note_layout_turn(&status, Ok(()), &mut failed);
         assert_eq!((read(&status), failed), ((1, 0, None, true), 0));
-        let turn = [
-            Ok(()),
-            Err(anyhow::anyhow!("fb0 gone")),
-            Err(anyhow::anyhow!("later")),
-        ];
-        note_layout_turn(&status, turn, &mut failed);
-        let (presented, errors, last, _) = read(&status);
-        assert_eq!((presented, errors, failed), (1, 1, 1));
-        assert!(
-            last.is_some_and(|e| e.contains("fb0 gone")),
-            "the first failure"
-        );
-        note_layout_turn(&status, [Err(anyhow::anyhow!("again"))], &mut failed);
-        assert_eq!((read(&status).1, failed), (2, 2));
+        for n in 1..=2 {
+            note_layout_turn(&status, Err(anyhow::anyhow!("fb0 gone")), &mut failed);
+            let (presented, errors, last, _) = read(&status);
+            assert_eq!((presented, errors, failed), (1, n, n));
+            assert_eq!(last.as_deref(), Some("fb0 gone"));
+        }
     }
 }
 

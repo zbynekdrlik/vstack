@@ -538,6 +538,7 @@ fn a_config_set_while_off_is_saved_and_applies_at_the_next_on() {
             bpp_max: 8,
         },
         ndi: Default::default(),
+        monitor: Default::default(),
     };
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("config.json");

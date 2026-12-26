@@ -553,112 +553,92 @@ fn tiles_are_cut_at_most_every_25_ms() {
 }
 
 #[test]
-fn the_screen_takes_a_camera_picture_at_once_panels_soon_and_everything_each_second() {
-    use ScreenWrite::*;
+fn the_screen_is_shown_with_each_camera_picture_and_soon_without_one() {
     let ms = Duration::from_millis;
-    // first turn, and each second
-    assert_eq!(screen_write(false, false, None, None), Everything);
-    assert_eq!(
-        screen_write(true, true, Some(ms(5)), Some(ms(1000))),
-        Everything
-    );
-    assert_eq!(
-        screen_write(false, false, Some(ms(5)), Some(ms(999))),
-        Nothing
-    );
-    // a camera picture goes out at once
-    assert_eq!(screen_write(true, false, Some(ms(1)), Some(ms(10))), Band);
-    // new panels ride on the next camera picture, or go alone after 100 ms
-    assert_eq!(
-        screen_write(false, true, Some(ms(99)), Some(ms(500))),
-        Nothing
-    );
-    assert_eq!(
-        screen_write(false, true, Some(ms(100)), Some(ms(500))),
-        Band
-    );
-    assert_eq!(screen_write(false, true, None, Some(ms(500))), Band);
-    assert_eq!(screen_write(false, false, None, Some(ms(500))), Nothing);
+    // the first turn, and each second
+    assert!(show_due(false, false, None));
+    assert!(show_due(false, false, Some(ms(1000))));
+    assert!(!show_due(false, false, Some(ms(999))));
+    // a camera picture at once
+    assert!(show_due(true, false, Some(ms(1))));
+    // new tiles and panels ride on the next camera picture, or go alone after 100 ms
+    assert!(!show_due(false, true, Some(ms(99))));
+    assert!(show_due(false, true, Some(ms(100))));
 }
 
+/// vstack#178: a showing is the whole screen, so tiles that come between two camera pictures make
+/// none of their own: 30 a second, not 60.
 #[test]
-fn a_turn_writes_what_changed_and_the_tile_row_at_most_once() {
-    use Put::*;
+fn tiles_and_panels_wait_for_a_camera_picture() {
     let ms = Duration::from_millis;
-    let mut sc = Screen::new(1920, 1080, 1920 * 4);
-    let (band, row) = (sc.lay.band, sc.lay.tile_row);
-    assert_eq!(tile_row_stride(&sc.lay), 1920 * 4);
-    assert_eq!(sc.canvas.len(), 1920 * 4 * 1080);
+    let mut sc = Screen::new(1920, 1080);
     let t0 = Instant::now();
-    // first turn: the whole screen; no tile row yet, so the canvas's black one
-    assert_eq!(
-        sc.turn(t0, false, false, false),
-        [Canvas(band), Canvas(row)]
+    assert!(sc.turn(t0, false, false), "the first turn");
+    assert!(sc.turn(t0 + ms(10), true, false));
+    assert!(!sc.turn(t0 + ms(20), false, false), "nothing new");
+    assert!(!sc.turn(t0 + ms(25), false, true));
+    assert!(sc.turn(t0 + ms(43), true, false), "the camera takes them");
+    assert!(!sc.turn(t0 + ms(50), false, false), "nothing new");
+    // without the camera they go 100 ms after the last showing, also when newer ones come
+    assert!(!sc.turn(t0 + ms(110), false, true));
+    assert!(!sc.turn(t0 + ms(142), false, true));
+    assert!(sc.turn(t0 + ms(143), false, false));
+    assert!(
+        !sc.turn(t0 + ms(243), false, false),
+        "nothing waits after it"
     );
-    assert_eq!(sc.turn(t0 + ms(10), true, false, false), [Canvas(band)]);
-    assert_eq!(sc.turn(t0 + ms(20), false, false, false), []);
-    // a whole tile row goes out on its own
-    sc.tiles = vec![9; 1920 * 4 * 270];
-    assert!(sc.whole_tiles());
-    assert_eq!(sc.turn(t0 + ms(30), false, false, true), [Tiles]);
-    assert_eq!(
-        sc.turn(t0 + ms(40), true, false, true),
-        [Canvas(band), Tiles]
-    );
-    // new panels wait for a camera picture, or go alone 100 ms after the band; newer panels
-    // while some wait keep them waiting
-    assert_eq!(sc.turn(t0 + ms(45), false, true, false), []);
-    assert_eq!(sc.turn(t0 + ms(60), false, true, false), []);
-    assert_eq!(sc.turn(t0 + ms(139), false, false, false), []);
-    assert_eq!(sc.turn(t0 + ms(140), false, false, false), [Canvas(band)]);
-    assert_eq!(sc.turn(t0 + ms(150), false, false, false), []);
-    // each second the whole screen, with the newest tile row once
-    assert_eq!(
-        sc.turn(t0 + ms(1000), false, false, true),
-        [Canvas(band), Tiles]
-    );
-    assert_eq!(sc.turn(t0 + ms(1010), false, false, false), []);
-    // a block that is no whole row is never shown; the second's write gives the black row
-    sc.tiles = vec![9; 1920 * 4 * 270 - 1];
-    assert!(!sc.whole_tiles());
-    assert_eq!(sc.turn(t0 + ms(1020), false, false, true), []);
-    assert_eq!(
-        sc.turn(t0 + ms(2000), false, false, true),
-        [Canvas(band), Canvas(row)]
-    );
-    // a new showing starts black, with nothing on the screen
-    sc.canvas.fill(7);
-    sc.tiles = vec![9; 1920 * 4 * 270];
-    // new panels 10 ms after the band wait
-    assert_eq!(sc.turn(t0 + ms(2010), false, true, false), []);
+    // each second in any case
+    assert!(!sc.turn(t0 + ms(1142), false, false));
+    assert!(sc.turn(t0 + ms(1143), false, false));
+    // a new showing: nothing is on the screen yet
     sc.restart();
-    assert!(sc.canvas.iter().all(|&b| b == 0));
-    assert!(sc.tiles.is_empty() && !sc.whole_tiles());
-    assert_eq!(
-        sc.turn(t0 + ms(2020), false, false, false),
-        [Canvas(band), Canvas(row)]
-    );
-    // that whole-screen turn took the panels left pending at 2010: nothing waits after it
-    assert_eq!(sc.turn(t0 + ms(2130), false, false, false), []);
+    assert!(sc.turn(t0 + ms(1144), false, false));
 }
 
+/// What the parts of `sc` make of a screen that was full of 9.
+fn drawn(sc: &Screen, w: u32, h: u32) -> Vec<u8> {
+    let stride = w as usize * 4;
+    let mut page = vec![9; stride * h as usize];
+    for part in sc.parts().unwrap() {
+        part.draw(&mut page, stride).unwrap();
+    }
+    page
+}
+
+/// vstack#178: whatever the page held before, the parts leave nothing of it.
 #[test]
-fn the_whole_screen_includes_the_area_outside_layout_3() {
-    let mut sc = Screen::new(1918, 1080, 1918 * 4);
-    let lay = sc.lay;
-    assert_eq!(lay.rest, [rect(1918, 0, 0, 1078), rect(0, 1078, 1918, 2)]);
-    assert_eq!(
-        sc.turn(Instant::now(), false, false, false),
-        [
-            Put::Canvas(lay.band),
-            Put::Canvas(lay.tile_row),
-            Put::Canvas(rect(0, 1078, 1918, 2))
-        ],
-        "the empty column is left out"
-    );
+fn the_parts_are_the_whole_screen() {
+    // 1918 wide: two rows below the layout; 2000 wide: a column beside it
+    for (w, h) in [(1920, 1080), (1918, 1080), (2000, 1080)] {
+        let mut sc = Screen::new(w, h);
+        let row = tile_row_stride(&sc.lay);
+        assert_eq!(sc.canvas.len(), (w * h * 4) as usize);
+        assert!(drawn(&sc, w, h).iter().all(|&b| b == 0), "{w}: black first");
+        sc.canvas.fill(5);
+        sc.tiles = vec![7; row * sc.lay.tile_row.h as usize];
+        assert!(sc.whole_tiles());
+        let page = drawn(&sc, w, h);
+        let (band, tiles) = (sc.lay.band, sc.lay.tile_row);
+        for y in [0, band.h - 1, band.h, band.h + tiles.h - 1, h - 1] {
+            for x in [0, band.w - 1, w - 1] {
+                let want = match (x < band.w, y < band.h, y < band.h + tiles.h) {
+                    (true, true, _) => 5,
+                    (true, false, true) => 7,
+                    _ => 0,
+                };
+                assert_eq!(px(&page, sc.stride, x, y), [want; 4], "{w}: {x}, {y}");
+            }
+        }
+        assert!(!page.contains(&9), "{w}");
+        // a block that is no whole row is never shown
+        sc.tiles.pop();
+        assert!(!sc.whole_tiles());
+        assert_eq!(px(&drawn(&sc, w, h), sc.stride, 0, tiles.y), [0; 4]);
+        sc.restart();
+        assert!(sc.tiles.is_empty() && sc.canvas.iter().all(|&b| b == 0));
+    }
     // a screen too small for a tile row never takes an empty block as one
-    let tiny = Screen::new(2, 2, 8);
-    assert_eq!(tiny.lay.tile_row.h, 0);
+    let tiny = Screen::new(2, 2);
     assert!(!tiny.whole_tiles());
 }
 
@@ -1317,6 +1297,41 @@ fn the_panels_log_only_when_they_start_or_stop_coming() {
 mod framebuffer_write {
     use super::*;
     use std::os::unix::fs::FileExt;
+
+    /// To the framebuffer; the same part drawn into a page of memory leaves the same bytes.
+    fn write_block_at(
+        f: &std::fs::File,
+        block: &[u8],
+        block_stride: usize,
+        stride: usize,
+        to: Rect,
+    ) -> std::io::Result<()> {
+        let part = Part::Pixels {
+            rows: block,
+            stride: block_stride,
+            to,
+        };
+        let len = |f: &std::fs::File| f.metadata().map(|m| m.len() as usize);
+        let mut page = file_bytes(f, len(f)?);
+        page.resize(80, 0);
+        let drawn = part.draw(&mut page, stride);
+        let written = part.write_at(f, stride);
+        assert_eq!(drawn.is_ok(), written.is_ok());
+        if written.is_ok() {
+            let len = len(f)?;
+            assert_eq!(page[..len], file_bytes(f, len));
+        }
+        written
+    }
+
+    fn write_rect_at(
+        f: &std::fs::File,
+        canvas: &[u8],
+        stride: usize,
+        at: Rect,
+    ) -> std::io::Result<()> {
+        Part::of(canvas, stride, at)?.write_at(f, stride)
+    }
 
     fn canvas(stride: usize, rows: usize) -> Vec<u8> {
         (0..stride * rows).map(|i| (i % 251) as u8).collect()

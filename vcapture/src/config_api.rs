@@ -11,6 +11,7 @@ use crate::camera_config::{schema, CameraConfig};
 use crate::jxs_switch::{JxsFeed, JxsSwitch};
 use crate::ndi_library_choice::NdiLibraryChoice;
 use crate::ndi_output::{Change, NdiOutput};
+use crate::preview_tap::PreviewSwitch;
 use crate::start_mark::{End, StartMark};
 use av_ndi::library::NdiLibrary;
 use std::io::Write;
@@ -133,6 +134,8 @@ pub struct ConfigApi {
     ndi_library: NdiLibraryChoice,
     /// Its own, so that a receiver that fails says nothing about the sender.
     monitor_library: Arc<NdiLibraryChoice>,
+    /// What the operator's monitor shows (vstack#179).
+    preview: Arc<PreviewSwitch>,
 }
 
 impl ConfigApi {
@@ -154,7 +157,15 @@ impl ConfigApi {
             file,
             switch: Mutex::new(switch),
             counters,
+            preview: PreviewSwitch::new(),
         }
+    }
+
+    /// The config's picture after a start is the start picture of `preview`, now and after each PUT.
+    pub fn with_preview(mut self, preview: Arc<PreviewSwitch>) -> Self {
+        preview.set_start(self.running().config.monitor.start);
+        self.preview = preview;
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, Running> {
@@ -288,7 +299,7 @@ impl ConfigApi {
         let switch = self.switch();
         // the contract's §5: every change with its caller, before and after
         tracing::info!(
-            "api: config set by {}, saved to {}, {}: before {:?} {:?} after {:?} {:?}",
+            "api: config set by {}, saved to {}, {}: before {:?} {:?} {:?} after {:?} {:?} {:?}",
             req.who,
             self.file.display(),
             match (switch.is_some(), relink) {
@@ -298,14 +309,17 @@ impl ConfigApi {
             },
             running.config.jxs,
             running.config.ndi,
+            running.config.monitor,
             new.jxs,
-            new.ndi
+            new.ndi,
+            new.monitor
         );
         if !new.ndi.output {
             // on again, it also tries a library that ended the program
             self.ndi_library.want(NdiLibrary::Nstack);
         }
         self.ndi_output.store(new.ndi.output, Ordering::Relaxed);
+        self.preview.set_start(new.monitor.start);
         if let Some(switch) = switch.as_ref().filter(|_| relink) {
             switch.change(&new.jxs, || self.counters.note_jxs_link_changed());
         }

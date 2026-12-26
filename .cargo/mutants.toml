@@ -6,13 +6,17 @@ test_tool = "nextest"
 # receiver, run by its own test and the example), not product code.
 exclude_globs = [
   "jxs/sys/csrc/**", "jxs/link/src/jxs_resend_bench.rs", "jxs/link/examples/**", "display/vdisplay/examples/**",
-  "av/tap/examples/**", "av/preview/examples/**",
+  "av/tap/examples/**", "av/preview/examples/**", "vcapture/examples/**",
   # vstack#72, camera-box's `-e` set as it was: the probe's hardware glue (painter/reader/run/fb/
   # multi_reader drive /dev/fb0, DRM and NDI; colour_sample runs ffmpeg on a recording) and two
   # probe CLIs, verified by the on-device loopback E2E, not by unit tests.
   "vcapture/src/probe/painter.rs", "vcapture/src/probe/reader.rs", "vcapture/src/probe/run.rs",
   "vcapture/src/probe/fb.rs", "vcapture/src/probe/multi_reader.rs", "vcapture/src/probe/colour_sample.rs",
   "vcapture/src/bin/frame-probe.rs", "vcapture/src/bin/jxs-recv-probe.rs",
+  # vstack#178, device-bound, not equivalent: two pages on a graphics card with a monitor, which CI
+  # has not. When the card is taken, drawn into and given back is operator_screen.rs's, mutated and
+  # tested on a pretended card.
+  "vcapture/src/card_pages.rs",
   # vstack#114: prints what a reader gets from the frame tap; a test runs it, its sums are for eyes.
   "av/tap/src/bin/frame-tap-read.rs",
   # vstack#131: the same for a card share.
@@ -62,19 +66,18 @@ exclude_re = [
   # source or autofocus). These loops open receivers, start threads, sleep and write the device.
   # The decisions they take are pure and tested where they live:
   # - preview-layout (pixel by pixel): layout, draw_scaled, draw_tiles, draw_faces, draw_panels,
-  #   Mailbox, write_block_at, write_rect_at, fetch_faces, fetch_panels, PanelPoll, feed_change,
-  #   tile_due, screen_write, write_error_due, and Screen: what each turn of layout 3 writes, the
-  #   tile row's check and a new showing's reset;
+  #   Mailbox, Part, fetch_faces, fetch_panels, PanelPoll, feed_change, tile_due, show_due,
+  #   write_error_due, and Screen: when layout 3 is shown and of what parts;
+  # - display: WholeScreen and FramebufferDisplay's writes, on a file;
   # - preview_tap: PreviewSource::next / mode / shows_camera;
   # - here: tile_feed_config and note_layout_turn (not excluded): one count per turn.
   # Still untested in render_camera_info: the order of the feed start against the stale tile
-  # row's drop, and that every planned write is made. render_local_preview (issue 1501, the
+  # row's drop. render_local_preview (issue 1501, the
   # local camera picture) is in this set since vstack#119 changed its log line; it reads the tap
   # and writes fb0 whole, as before. run_display_loop is in this set since
   # vstack#119 touched it; its own branches (the source routing, the 2 s reconnect wait) are
   # tested nowhere and were not before.
-  '^vcapture/src/ndi_display\.rs:[0-9]+:[0-9]+: (.* in |replace )(render_camera_info|render_local_preview|run_tile_feed|run_autofocus_poll|connect_preview_receiver|run_display_loop|TileFeed::start|AutofocusFeed::start|<impl Drop for AutofocusFeed>::drop)( |$)',
-  '^vcapture/src/display\.rs:[0-9]+:[0-9]+: replace FramebufferDisplay::(line_length|write_rect|write_block|display_frame) ',
+  '^vcapture/src/ndi_display\.rs:[0-9]+:[0-9]+: (.* in |replace )(render_camera_info|render_local_preview|run_tile_feed|run_autofocus_poll|connect_preview_receiver|run_display_loop|poll_monitors|TileFeed::start|AutofocusFeed::start|<impl Drop for AutofocusFeed>::drop)( |$)',
   # vstack#51 vdisplay, device-bound plumbing (not equivalent: CI has no DRM card, ALSA device or
   # NDI source). Each function's decisions live in pure, tested code (pick_connector, pick_mode,
   # draw, draw_frame, draw_frame_rows, present::Drawer, choose_format, format_attempts, cea_timing, Mapping, Queue, buffer_frames, AudioPath, plan, silent, Shared, config::load, sources_from, card_nodes); what is left
@@ -264,7 +267,9 @@ exclude_re = [
   # vstack#134: likewise the capture side's run, and the screen kept dark while off (the console's
   # ioctls and /dev/fb0). When a run starts, stops and is given up is capture_power's, tested.
   '^vcapture/src/main\.rs:[0-9]+:[0-9]+: (replace (main|CaptureSide::run) -> .*|.* in (main|CaptureSide::run))$',
-  '^vcapture/src/display\.rs:[0-9]+:[0-9]+: (replace (DarkScreen::keep with|FramebufferDisplay::clear -> ).*|.* in (DarkScreen::keep|FramebufferDisplay::clear))$',
+  '^vcapture/src/display\.rs:[0-9]+:[0-9]+: (replace DarkScreen::keep with .*|.* in DarkScreen::keep)$',
+  # vstack#178: the framebuffer's ioctls, which a plain file refuses.
+  '^vcapture/src/display\.rs:[0-9]+:[0-9]+: (replace (FramebufferDisplay::light_up|var_screen_info) -> .*|.* in (FramebufferDisplay::light_up|var_screen_info))$',
   '^av/ndi/src/ndi\.rs:[0-9]+:[0-9]+: replace NdiReceiver::connect_while -> .*$',
   '^vcapture/src/power_button\.rs:[0-9]+:[0-9]+: replace run_power_button_monitor with \(\)$',
 ]

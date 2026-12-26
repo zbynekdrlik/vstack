@@ -1,13 +1,14 @@
 //! Issue 1501: the cameraman preview's source switch and the local-camera frame tap.
 //!
-//! After every camera-box start the HDMI preview shows the strih NDI feed. A double press of the
-//! power button moves [`PreviewSwitch`] on: strih, the local camera, the local camera over the
+//! After every start the HDMI preview shows the picture the camera's settings name (vstack#179), the
+//! strih NDI feed where they name none. A double press of the power button moves [`PreviewSwitch`] on: strih, the local camera, the local camera over the
 //! strih tiles (vstack#119, layout 3), strih again. While it shows the camera, the capture thread
 //! offers every second emitted frame to [`PreviewTap`]: one row memcpy into a free slot under
 //! `try_lock`, a busy slot is a counted skip, never a wait. The display thread takes the newest
 //! frame. While the switch says strih, `offer` returns after one atomic load.
 //! Pure std, no I/O, so it unit-tests on default features.
 
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -54,15 +55,19 @@ pub fn install_preview_toggle_signal() {
     });
 }
 
-/// Which picture the cameraman preview shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which picture the cameraman preview shows; in the settings by its [`PreviewSource::mode`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PreviewSource {
-    /// The strih NDI feed (`STRIH-SNV (interkom)`), the default after every start.
+    /// The strih NDI feed (`STRIH-SNV (interkom)`).
+    #[default]
+    #[serde(rename = "interkom")]
     Strih,
     /// The camera this box grabs.
+    #[serde(rename = "camera")]
     Local,
     /// vstack#119, layout 3: the camera this box grabs with autofocus's faces on it, over a row of
     /// four tiles cut from the strih interkom feed (Ableset, Camera info, PVW, PGM).
+    #[serde(rename = "camera_info")]
     CameraAndInfo,
 }
 
@@ -122,6 +127,8 @@ impl PreviewSource {
 #[derive(Debug, Default)]
 pub struct PreviewSwitch {
     source: AtomicU8,
+    /// The picture after a start (vstack#179).
+    start: AtomicU8,
 }
 
 impl PreviewSwitch {
@@ -141,10 +148,18 @@ impl PreviewSwitch {
         next
     }
 
-    /// Back to the strih feed, as after a start (vstack#134: the camera was switched off).
+    /// Back to the picture of a start (vstack#134: the camera was switched off).
     pub fn reset(&self) {
-        self.source
-            .store(PreviewSource::Strih.as_u8(), Ordering::Relaxed);
+        let start = self.start.load(Ordering::Relaxed);
+        self.source.store(start, Ordering::Relaxed);
+    }
+
+    /// The picture after a start (vstack#179). Another one than so far shows at once; the same one
+    /// leaves what a double press chose.
+    pub fn set_start(&self, start: PreviewSource) {
+        if self.start.swap(start.as_u8(), Ordering::Relaxed) != start.as_u8() {
+            self.reset();
+        }
     }
 }
 
@@ -295,6 +310,23 @@ mod tests {
         let switch = PreviewSwitch::new();
         assert_ne!(switch.toggle(), PreviewSource::Strih);
         switch.reset();
+        assert_eq!(switch.source(), PreviewSource::Strih);
+    }
+
+    /// vstack#179 (owner 26.12.2026, cam5 starts on layout 3).
+    #[test]
+    fn a_start_shows_the_set_picture_and_the_button_still_moves_on() {
+        let switch = PreviewSwitch::new();
+        switch.set_start(PreviewSource::CameraAndInfo);
+        assert_eq!(switch.source(), PreviewSource::CameraAndInfo, "at once");
+        assert_eq!(switch.toggle(), PreviewSource::Strih);
+        // the setting written again is no change
+        switch.set_start(PreviewSource::CameraAndInfo);
+        assert_eq!(switch.source(), PreviewSource::Strih);
+        assert_eq!(switch.toggle(), PreviewSource::Local);
+        switch.reset();
+        assert_eq!(switch.source(), PreviewSource::CameraAndInfo);
+        switch.set_start(PreviewSource::Strih);
         assert_eq!(switch.source(), PreviewSource::Strih);
     }
 

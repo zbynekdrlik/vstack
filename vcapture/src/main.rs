@@ -364,9 +364,10 @@ async fn main() -> Result<()> {
         tracing::warn!("the camera's settings: {e} (vstack#126)");
     }
     tracing::info!(
-        "camera config ({}): {:?} (vstack#126)",
+        "camera config ({}): {:?} {:?} (vstack#126)",
         camera_config.source(),
-        camera_config.config.jxs
+        camera_config.config.jxs,
+        camera_config.config.monitor
     );
 
     // vstack#134: the API lives as long as the process; the capture side below comes and goes.
@@ -374,12 +375,13 @@ async fn main() -> Result<()> {
         config_file.with_file_name(camera_box::capture_power::FILE_NAME),
         Arc::clone(&video_counters),
     ));
-    let config_api = Arc::new(camera_box::config_api::ConfigApi::new(
+    let config_api = camera_box::config_api::ConfigApi::new(
         camera_config,
         config_file,
         None,
         Arc::clone(&video_counters),
-    ));
+    );
+    let config_api = Arc::new(config_api.with_preview(Arc::clone(&preview_switch)));
     camera_box::cambox_video_http::start_from_env(
         camera_box::cambox_video_stats::NodeMeta::of_this_box(&resolved_hostname, &config.ndi_name),
         Arc::clone(&video_counters),
@@ -502,7 +504,7 @@ impl CaptureSide {
     /// One run: up to `running` cleared, and all that it started gone. A part that does not end
     /// ends the process, so an off is never half an off: systemd starts it anew in the saved state.
     fn run(&self, running: &Arc<AtomicBool>) -> Result<()> {
-        // as after a start: the strih picture, no press left over from the time off
+        // as after a start: its picture, no press left over from the time off
         camera_box::preview_tap::take_preview_toggle_request();
         self.preview_switch.reset();
         camera_box::capture_power::sleep_while(running, self.first_open.pause());
@@ -586,8 +588,7 @@ fn run_capture_loop(
     let device_path = device_path.as_str();
 
     // Issue 1501: the power button. A double press cycles the cameraman preview (the strih NDI
-    // feed after every start, then the local camera, then layout 3, vstack#119). Its own thread
-    // on every box.
+    // feed, the local camera, layout 3, vstack#119). Its own thread on every box.
     let preview_tap = camera_box::preview_tap::PreviewTap::new(Arc::clone(preview_switch));
     {
         let (p, r) = (Arc::clone(preview_switch), Arc::clone(running));

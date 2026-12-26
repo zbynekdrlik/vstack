@@ -43,6 +43,10 @@ pub mod genlock_pacing;
 // Issue 1372: it also holds the capture loop's mono->realtime stamp offset (`StampOffset`), re-sampled
 // in the frame the wall clock steps. Issue 1487: it lives in vstack's rig-core (portable there).
 pub use rig_core::genlock_stamp;
+/// Pages on a graphics card, which a monitor turns to at its refresh (vstack#178, #79).
+#[cfg(target_os = "linux")]
+pub mod card_pages;
+
 // (#889) dupe-preferring decimation for the genlock capture->emit gate — a fast/over-rate
 // grabber's internal-buffer repeat gets preferentially shed over the genuine unique tick next to
 // it. Linux-gated because it wraps the ndi boundary math (`genlock_pacing::genlock_emit_gate`) and is
@@ -52,6 +56,9 @@ pub use rig_core::genlock_stamp;
 pub mod dupe_decimation;
 #[cfg(target_os = "linux")]
 pub mod ndi_display;
+/// vstack#178: the operator's monitor, shown whole pictures only.
+#[cfg(target_os = "linux")]
+pub mod operator_screen;
 
 // #464 — the pure Auto-fallback PRESENTER decision (`resolve_presenter_kind`), extracted out of
 // `probe::presenter::open_presenter`'s hardware I/O. No probe deps, so it unit-tests Tier-0;

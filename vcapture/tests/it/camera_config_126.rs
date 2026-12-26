@@ -6,10 +6,11 @@ use camera_box::cambox_video_http::{serve_api, Request};
 use camera_box::cambox_video_stats::{
     render_json, CamboxVideoCounters, CounterSnapshot, JxsWindow, NodeMeta,
 };
-use camera_box::camera_config::{schema, CameraConfig, JxsTarget, NdiSettings};
+use camera_box::camera_config::{schema, CameraConfig, JxsTarget, MonitorSettings, NdiSettings};
 use camera_box::config_api::{save, ConfigApi, Running};
 use camera_box::jxs_switch::{self, JxsFeed};
 use camera_box::ndi_output::NdiOutput;
+use camera_box::preview_tap::{PreviewSource, PreviewSwitch};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
@@ -25,6 +26,7 @@ fn config(host: &str, port: u16) -> CameraConfig {
             bpp_max: 8,
         },
         ndi: NdiSettings::default(),
+        monitor: MonitorSettings::default(),
     }
 }
 
@@ -265,6 +267,65 @@ fn a_put_switches_the_ndi_output_off_and_on() {
     assert!(r.api.ndi_output());
     let saved = std::fs::read_to_string(&file).unwrap();
     assert!(!saved.contains("ndi"), "{saved}");
+}
+
+/// vstack#179 (owner 26.12.2026): cam5's monitor shows layout 3 after a start, and what a double press
+/// chose stays when another setting is written.
+#[test]
+fn a_put_sets_the_picture_after_a_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.json");
+    let start = || {
+        let preview = PreviewSwitch::new();
+        let mut r = rig(file.clone());
+        r.api = r.api.with_preview(Arc::clone(&preview));
+        (r, preview)
+    };
+    let put = |r: &Rig, c: &CameraConfig| r.ask("PUT", "/api/config", None, &c.to_json()).0;
+    let p = &schema()["properties"]["monitor"]["properties"]["start"];
+    let words = [
+        PreviewSource::Strih,
+        PreviewSource::Local,
+        PreviewSource::CameraAndInfo,
+    ]
+    .map(|s| {
+        let word = serde_json::to_value(s).unwrap();
+        assert_eq!(word, s.mode(), "the word of video.json's display.mode");
+        word
+    });
+    assert_eq!(
+        (&p["enum"], &p["default"]),
+        (&json!(words), &json!("interkom"))
+    );
+
+    let (r, preview) = start();
+    assert_eq!(preview.source(), PreviewSource::Strih, "nobody has set it");
+    let mut c = r.api.running().config;
+    c.monitor.start = PreviewSource::CameraAndInfo;
+    assert_eq!(put(&r, &c), 200);
+    assert_eq!(preview.source(), PreviewSource::CameraAndInfo, "at once");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(saved["monitor"], json!({"start": "camera_info"}));
+    // another setting leaves what the button chose
+    preview.toggle();
+    c.jxs.bpp_max = 6;
+    assert_eq!(put(&r, &c), 200);
+    assert_eq!(preview.source(), PreviewSource::Strih);
+    // the next start reads the file
+    let (r, preview) = start();
+    assert_eq!(preview.source(), PreviewSource::CameraAndInfo);
+    // a config without it asks for the default, and an unknown picture is refused
+    let mut v = serde_json::to_value(&c).unwrap();
+    v["monitor"]["start"] = json!("layout 3");
+    let e = CameraConfig::from_json(&v.to_string()).unwrap_err();
+    assert!(e.contains("layout 3") && e.contains("camera_info"), "{e}");
+    c.monitor = MonitorSettings::default();
+    assert!(
+        !c.to_file().contains("monitor"),
+        "an older version reads it"
+    );
+    assert_eq!(put(&r, &c), 200);
+    assert_eq!(preview.source(), PreviewSource::Strih);
 }
 
 /// vstack#173: the thread that sends follows it, and nothing is said to send while it is off.

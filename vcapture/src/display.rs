@@ -1,19 +1,19 @@
 //! Framebuffer display for HDMI output
 //!
-//! Simple framebuffer-based display that writes directly to /dev/fb0.
-//! Used for displaying NDI streams on the local HDMI output.
+//! The kernel's framebuffer, /dev/fb0, and a received picture as the parts of a whole screen.
 
 use anyhow::{Context, Result};
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 
-use crate::preview_layout::{write_block_at, write_rect_at, Rect};
+use crate::preview_layout::{Part, Rect};
 
 // Framebuffer ioctl constants
 const FBIOGET_VSCREENINFO: libc::c_ulong = 0x4600;
+const FBIOPUT_VSCREENINFO: libc::c_ulong = 0x4601;
 const FBIOGET_FSCREENINFO: libc::c_ulong = 0x4602;
+/// Set the mode also when it is the one already set.
+const FB_ACTIVATE_FORCE: u32 = 128;
 
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
@@ -78,21 +78,22 @@ struct FbFixScreenInfo {
     reserved: [u16; 2],
 }
 
-/// Framebuffer display wrapper
+fn var_screen_info(file: &File) -> Result<FbVarScreenInfo> {
+    let mut vinfo = FbVarScreenInfo::default();
+    // SAFETY: the ioctl fills one struct of the kernel's layout.
+    if unsafe { libc::ioctl(file.as_raw_fd(), FBIOGET_VSCREENINFO, &mut vinfo) } < 0 {
+        anyhow::bail!("Failed to get framebuffer variable info");
+    }
+    Ok(vinfo)
+}
+
+/// The kernel's framebuffer, the one memory the monitor reads while nobody holds its card.
 pub struct FramebufferDisplay {
     file: File,
     width: u32,
     height: u32,
-    #[allow(dead_code)]
-    bits_per_pixel: u32,
+    /// Bytes per row.
     line_length: u32,
-    /// #244: reusable zero buffer for the per-row right-margin padding in the
-    /// letterboxed/padded-stride branch of `display_frame`, hoisted out of the hot path so
-    /// it allocates once (resized in place) instead of `vec![0u8; right_pad]` every frame.
-    pad_buf: Vec<u8>,
-    /// #244: reusable zero buffer for one full blank fb row (the bottom-letterbox fill),
-    /// same per-frame-alloc hoist as `pad_buf`.
-    blank_row: Vec<u8>,
 }
 
 impl FramebufferDisplay {
@@ -104,18 +105,11 @@ impl FramebufferDisplay {
             .open(device)
             .with_context(|| format!("Failed to open framebuffer: {}", device))?;
 
-        let fd = file.as_raw_fd();
-
-        // Get variable screen info
-        let mut vinfo = FbVarScreenInfo::default();
-        let ret = unsafe { libc::ioctl(fd, FBIOGET_VSCREENINFO, &mut vinfo) };
-        if ret < 0 {
-            anyhow::bail!("Failed to get framebuffer variable info");
-        }
+        let vinfo = var_screen_info(&file)?;
 
         // Get fixed screen info
         let mut finfo = FbFixScreenInfo::default();
-        let ret = unsafe { libc::ioctl(fd, FBIOGET_FSCREENINFO, &mut finfo) };
+        let ret = unsafe { libc::ioctl(file.as_raw_fd(), FBIOGET_FSCREENINFO, &mut finfo) };
         if ret < 0 {
             anyhow::bail!("Failed to get framebuffer fixed info");
         }
@@ -128,16 +122,17 @@ impl FramebufferDisplay {
             finfo.line_length
         );
 
-        Ok(Self {
+        Ok(Self::over(file, vinfo.xres, vinfo.yres, finfo.line_length))
+    }
+
+    /// A screen of `width` x `height`, `line_length` bytes per row, in `file`.
+    pub(crate) fn over(file: File, width: u32, height: u32, line_length: u32) -> Self {
+        Self {
             file,
-            width: vinfo.xres,
-            height: vinfo.yres,
-            bits_per_pixel: vinfo.bits_per_pixel,
-            line_length: finfo.line_length,
-            // #244: start empty; grown in place on first use of the padded/letterbox branch.
-            pad_buf: Vec::new(),
-            blank_row: Vec::new(),
-        })
+            width,
+            height,
+            line_length,
+        }
     }
 
     /// Get display dimensions
@@ -145,129 +140,72 @@ impl FramebufferDisplay {
         (self.width, self.height)
     }
 
-    /// Display a frame (handles format conversion and scaling)
-    pub fn display_frame(
-        &mut self,
-        data: &[u8],
-        width: u32,
-        height: u32,
-        fourcc: u32,
-    ) -> Result<()> {
-        // Convert to BGRA for framebuffer
-        let bgra_data = to_bgra(data, width, height, fourcc);
-
-        // #135: NEVER software-upscale beyond the source. Render at min(fb, source)
-        // per axis — a 1080p source on a (possibly latched 4K phantom) fb renders 1:1
-        // (the killer 1080→4K nested-loop upscale is never taken); a larger source is
-        // downscaled to fit. The rendered frame is top-left aligned into the fb and the
-        // remaining fb area is left as letterbox (untouched), so a bigger fb costs only
-        // a 1:1 copy, not a per-fb-pixel upscale.
-        let (render_w, render_h) = clamp_render_dims(width, height, self.width, self.height);
-        let render_data = if render_w != width || render_h != height {
-            self.scale_nearest(&bgra_data, width, height, render_w, render_h)
-        } else {
-            bgra_data
-        };
-
-        // Write the rendered frame into the fb. When the render exactly fills the fb
-        // width and the fb has no row padding, write it in one shot; otherwise write
-        // row by row (left-aligned), padding each fb row out to its full line_length
-        // and blacking out the rows BELOW the render (vertical letterbox).
-        let render_stride = render_w as usize * 4;
-        let fb_stride = self.line_length as usize;
-        if render_w == self.width && fb_stride == render_stride && render_h == self.height {
-            // Exact fit, no padding - write entire frame at once.
-            self.file.write_all_at(&render_data, 0)?;
-        } else {
-            // Row-by-row: copy each rendered row left-aligned, pad the rest of the fb
-            // row with zeros (right margin). Then black out the rows below the render
-            // (bottom margin) so a smaller-than-fb render never leaves stale framebuffer
-            // content (boot console / a previous taller frame) visible in the letterbox.
-            self.file.seek(SeekFrom::Start(0))?;
-            let right_pad = fb_stride.saturating_sub(render_stride);
-            // #244: reuse the hoisted zero buffer for the per-row right margin instead of a
-            // fresh `vec![0u8; right_pad]` every frame. After the first padded frame at a
-            // given size this allocates nothing — only the render+write work remains in this
-            // CPU-sensitive display path.
-            ensure_zero_scratch(&mut self.pad_buf, right_pad);
-            for y in 0..render_h as usize {
-                let src_offset = y * render_stride;
-                let src_end = src_offset + render_stride;
-                if src_end <= render_data.len() {
-                    self.file.write_all(&render_data[src_offset..src_end])?;
-                    if right_pad > 0 {
-                        self.file.write_all(&self.pad_buf)?;
-                    }
-                }
-            }
-            // Black out the bottom letterbox (rows render_h..fb_height) with the hoisted,
-            // reused full-stride zero buffer (#244: no per-frame alloc).
-            if render_h < self.height {
-                ensure_zero_scratch(&mut self.blank_row, fb_stride);
-                for _ in render_h..self.height {
-                    self.file.write_all(&self.blank_row)?;
-                }
-            }
+    /// Write a whole picture, part by part, into the memory the monitor may be reading.
+    pub fn show(&mut self, parts: &[Part]) -> Result<()> {
+        for part in parts {
+            part.write_at(&self.file, self.line_length as usize)?;
         }
-
         Ok(())
     }
 
-    /// Simple nearest-neighbor scaling
-    fn scale_nearest(&self, src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
-        let mut dst = vec![0u8; (dst_w * dst_h * 4) as usize];
-
-        for dst_y in 0..dst_h {
-            let src_y = (dst_y * src_h / dst_h).min(src_h - 1);
-            for dst_x in 0..dst_w {
-                let src_x = (dst_x * src_w / dst_w).min(src_w - 1);
-
-                let src_idx = ((src_y * src_w + src_x) * 4) as usize;
-                let dst_idx = ((dst_y * dst_w + dst_x) * 4) as usize;
-
-                if src_idx + 3 < src.len() && dst_idx + 3 < dst.len() {
-                    dst[dst_idx] = src[src_idx];
-                    dst[dst_idx + 1] = src[src_idx + 1];
-                    dst[dst_idx + 2] = src[src_idx + 2];
-                    dst[dst_idx + 3] = src[src_idx + 3];
-                }
-            }
+    /// Have the kernel set its console's outputs again, unchanged: that lights a monitor that was
+    /// plugged in while a program had the graphics card. Refused while one has it.
+    pub fn light_up(&self) -> Result<()> {
+        let mut vinfo = var_screen_info(&self.file)?;
+        vinfo.activate = FB_ACTIVATE_FORCE;
+        // SAFETY: the ioctl reads and fills the one struct.
+        if unsafe { libc::ioctl(self.file.as_raw_fd(), FBIOPUT_VSCREENINFO, &mut vinfo) } < 0 {
+            return Err(std::io::Error::last_os_error()).context("set the framebuffer's mode");
         }
-
-        dst
-    }
-
-    /// vstack#119: the framebuffer's row length in bytes.
-    pub fn line_length(&self) -> u32 {
-        self.line_length
-    }
-
-    /// vstack#119: write `rect` of `canvas`, a whole screen laid out like the framebuffer, to the
-    /// same place on the screen.
-    pub fn write_rect(&self, canvas: &[u8], rect: Rect) -> Result<()> {
-        write_rect_at(&self.file, canvas, self.line_length as usize, rect)?;
-        Ok(())
-    }
-
-    /// vstack#119: write `block`, rows of `block_stride` bytes, to the rectangle `to` of the
-    /// screen.
-    pub fn write_block(&self, block: &[u8], block_stride: usize, to: Rect) -> Result<()> {
-        write_block_at(
-            &self.file,
-            block,
-            block_stride,
-            self.line_length as usize,
-            to,
-        )?;
         Ok(())
     }
 
     /// Clear the display to black
     pub fn clear(&mut self) -> Result<()> {
-        let black = vec![0u8; (self.line_length * self.height) as usize];
-        self.file.seek(SeekFrom::Start(0))?;
-        self.file.write_all(&black)?;
-        Ok(())
+        let (w, h) = self.dimensions();
+        self.show(&[Part::Black(Rect { x: 0, y: 0, w, h })])
+    }
+}
+
+/// A received picture on the whole screen: at its top left, black around it.
+pub struct WholeScreen {
+    bgra: Vec<u8>,
+    width: u32,
+    height: u32,
+    screen: (u32, u32),
+}
+
+impl WholeScreen {
+    /// #135: never larger than it came. A 1080p picture on a (possibly latched 4K phantom) screen
+    /// stays 1:1, a larger one is scaled down to fit.
+    pub fn of(data: &[u8], width: u32, height: u32, fourcc: u32, screen: (u32, u32)) -> Self {
+        let mut bgra = to_bgra(data, width, height, fourcc);
+        // a picture that came cut off is black where it ends
+        bgra.resize(width as usize * height as usize * 4, 0);
+        let (w, h) = clamp_render_dims(width, height, screen.0, screen.1);
+        if (w, h) != (width, height) {
+            bgra = scale_nearest_neighbor(&bgra, width, height, w, h);
+        }
+        Self {
+            bgra,
+            width: w,
+            height: h,
+            screen,
+        }
+    }
+
+    pub fn parts(&self) -> [Part<'_>; 3] {
+        let (w, h) = (self.width, self.height);
+        let rect = |x, y, w, h| Rect { x, y, w, h };
+        [
+            Part::Pixels {
+                rows: &self.bgra,
+                stride: w as usize * 4,
+                to: rect(0, 0, w, h),
+            },
+            Part::Black(rect(w, 0, self.screen.0 - w, h)),
+            Part::Black(rect(0, h, self.screen.0, self.screen.1 - h)),
+        ]
     }
 }
 
@@ -360,7 +298,7 @@ pub fn convert_rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
     bgra
 }
 
-/// Simple nearest-neighbor scaling (standalone version for testing)
+/// Simple nearest-neighbor scaling
 pub fn scale_nearest_neighbor(
     src: &[u8],
     src_w: u32,
@@ -388,21 +326,6 @@ pub fn scale_nearest_neighbor(
     }
 
     dst
-}
-
-/// Resize a reusable zero-fill scratch buffer to exactly `len` bytes, reusing its existing
-/// allocation (#244: hoisted out of the per-frame `display_frame` path so the
-/// padded/letterbox branch no longer does a `vec![0u8; n]` allocation every frame).
-///
-/// These scratch buffers are only ever WRITE SOURCES of zeros (their bytes are never
-/// mutated after a resize), so resizing only when the length changes keeps every byte 0:
-/// growing fills the new bytes with 0, shrinking drops the (already-zero) tail, and an
-/// unchanged length is a no-op. After the first call at a given size, subsequent frames at
-/// the same size reuse the buffer's heap allocation — zero per-frame allocation.
-pub fn ensure_zero_scratch(buf: &mut Vec<u8>, len: usize) {
-    if buf.len() != len {
-        buf.resize(len, 0);
-    }
 }
 
 /// Cap the render resolution so the display never SOFTWARE-UPSCALES beyond the
@@ -458,9 +381,24 @@ pub fn any_connector_connected(drm_class_dir: &str) -> Option<bool> {
 /// connectors that drive the framebuffer with a real monitor, by [`connector_is_connected`]. `Some(vec![])` when connectors
 /// are readable and none is; `None` when no connector status could be read at all.
 pub fn connected_connectors(drm_class_dir: &str) -> Option<Vec<String>> {
+    connectors_where(drm_class_dir, connector_is_connected)
+}
+
+/// vstack#178: the connectors with a monitor on them, lit or not. The kernel's console lights no new
+/// monitor while a program has the card, so one that was plugged in then is `connected` and not
+/// `enabled` until the card is given back.
+pub fn plugged_connectors(drm_class_dir: &str) -> Option<Vec<String>> {
+    connectors_where(drm_class_dir, |status, _, _| status.trim() == "connected")
+}
+
+/// The connectors `is` says yes to, by their `status`, `enabled` and `modes`, in the order of names.
+fn connectors_where(
+    drm_class_dir: &str,
+    is: impl Fn(&str, &str, &str) -> bool,
+) -> Option<Vec<String>> {
     let entries = std::fs::read_dir(drm_class_dir).ok()?;
     let mut saw_any_status = false;
-    let mut connected = Vec::new();
+    let mut found = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         // Connector dirs are like `cardN-HDMI-A-1`; they contain a `status` file.
@@ -469,71 +407,18 @@ pub fn connected_connectors(drm_class_dir: &str) -> Option<Vec<String>> {
             saw_any_status = true;
             let enabled = std::fs::read_to_string(path.join("enabled")).unwrap_or_default();
             let modes = std::fs::read_to_string(path.join("modes")).unwrap_or_default();
-            if connector_is_connected(&status, &enabled, &modes) {
-                connected.push(entry.file_name().to_string_lossy().into_owned());
+            if is(&status, &enabled, &modes) {
+                found.push(entry.file_name().to_string_lossy().into_owned());
             }
         }
     }
-    connected.sort();
-    saw_any_status.then_some(connected)
+    found.sort();
+    saw_any_status.then_some(found)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // ----- #244: reusable per-frame zero scratch buffer (no per-frame alloc) -----
-
-    #[test]
-    fn ensure_zero_scratch_grows_with_zeros() {
-        // From empty (the open() initial state) → grown to the needed length, all zero.
-        let mut buf = Vec::new();
-        ensure_zero_scratch(&mut buf, 5);
-        assert_eq!(
-            buf,
-            vec![0u8; 5],
-            "grow from empty must be all-zero of the new len"
-        );
-    }
-
-    #[test]
-    fn ensure_zero_scratch_shrinks_keeping_zeros() {
-        // A bigger buffer reused for a smaller pad shrinks; the retained prefix is zero.
-        let mut buf = vec![0u8; 8];
-        ensure_zero_scratch(&mut buf, 3);
-        assert_eq!(
-            buf,
-            vec![0u8; 3],
-            "shrink must keep all-zero of the new len"
-        );
-    }
-
-    #[test]
-    fn ensure_zero_scratch_same_len_is_noop_and_reuses_alloc() {
-        // The steady-state hot path: same size every frame → no realloc, capacity preserved
-        // (no per-frame allocation — the #244 fix), contents stay all-zero.
-        let mut buf = vec![0u8; 4];
-        let cap_before = buf.capacity();
-        let ptr_before = buf.as_ptr();
-        ensure_zero_scratch(&mut buf, 4);
-        assert_eq!(buf, vec![0u8; 4]);
-        assert_eq!(buf.capacity(), cap_before, "same-len must not reallocate");
-        assert_eq!(
-            buf.as_ptr(),
-            ptr_before,
-            "same-len must reuse the existing allocation"
-        );
-    }
-
-    #[test]
-    fn ensure_zero_scratch_zero_len() {
-        // The no-padding case (right_pad == 0) yields an empty buffer, never a panic.
-        let mut buf = vec![0u8; 6];
-        ensure_zero_scratch(&mut buf, 0);
-        assert!(buf.is_empty(), "len 0 must yield an empty buffer");
-    }
-
-    // ----- #135: upscale cap (never software-upscale beyond source) -----
 
     #[test]
     fn clamp_render_dims_never_upscales_beyond_source() {
@@ -648,6 +533,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// vstack#178: a monitor the console has not lit counts, an output without one does not.
+    #[test]
+    fn plugged_connectors_names_the_ones_with_a_monitor() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_connector(tmp.path(), "card1-HDMI-A-1", "connected\n", "enabled\n");
+        write_connector(tmp.path(), "card1-HDMI-A-2", "connected\n", "disabled\n");
+        write_connector(tmp.path(), "card1-DP-1", "disconnected\n", "enabled\n");
+        let names = plugged_connectors(tmp.path().to_str().unwrap());
+        assert_eq!(names.unwrap(), ["card1-HDMI-A-1", "card1-HDMI-A-2"]);
+    }
+
     #[test]
     fn connected_connectors_names_the_ones_driving_a_monitor() {
         // vstack#106: the live cam2 layout again, by name
@@ -750,6 +646,58 @@ mod tests {
         let to = |f: &[u8; 4]| to_bgra(&[1, 2, 3, 4], 1, 1, u32::from_le_bytes(*f));
         assert_eq!(to(b"RGBA"), [3, 2, 1, 4]);
         assert_eq!(to(b"BGRA"), [1, 2, 3, 4]);
+    }
+
+    /// A picture smaller than the screen is black around, a larger one is scaled down, one of the
+    /// screen's size fills it; whatever was there before is gone each time.
+    #[test]
+    fn a_picture_fills_the_whole_screen() {
+        use std::os::unix::fs::FileExt;
+        let fourcc = u32::from_le_bytes(*b"BGRA");
+        let read = |fb: &FramebufferDisplay| {
+            // nothing goes past the screen's end, which a file would grow for
+            assert_eq!(fb.file.metadata().unwrap().len(), 48);
+            let mut bytes = [0; 48];
+            fb.file.read_exact_at(&mut bytes, 0).unwrap();
+            bytes
+        };
+        // a 3x3 screen, its rows 16 bytes apart in the framebuffer
+        for (w, h) in [(2, 2), (3, 3), (3, 1), (1, 3), (6, 6)] {
+            let value = |x, y| (100 + y * w + x) as u8;
+            let data: Vec<u8> = (0..h)
+                .flat_map(|y| (0..w).flat_map(move |x| [value(x, y); 4]))
+                .collect();
+            let picture = WholeScreen::of(&data, w, h, fourcc, (3, 3));
+            let file = tempfile::tempfile().unwrap();
+            file.write_all_at(&[9; 48], 0).unwrap();
+            let mut fb = FramebufferDisplay::over(file, 3, 3, 16);
+            fb.show(&picture.parts()).unwrap();
+            for (i, b) in read(&fb).iter().enumerate() {
+                let (x, y) = (i as u32 % 16 / 4, i as u32 / 16);
+                let want = match x {
+                    3 => 9, // the row's padding is no pixel
+                    _ if w == 6 => value(2 * x, 2 * y),
+                    _ if x < w && y < h => value(x, y),
+                    _ => 0,
+                };
+                assert_eq!(*b, want, "{w}x{h}: {x}, {y}");
+            }
+            fb.clear().unwrap();
+            for (i, b) in read(&fb).iter().enumerate() {
+                assert_eq!(*b, if i % 16 < 12 { 0 } else { 9 }, "{i}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_cut_off_is_black_where_it_ends() {
+        let fourcc = u32::from_le_bytes(*b"BGRA");
+        let picture = WholeScreen::of(&[7; 5], 1, 2, fourcc, (1, 2));
+        let mut page = [9; 8];
+        for part in picture.parts() {
+            part.draw(&mut page, 4).unwrap();
+        }
+        assert_eq!(page, [7, 7, 7, 7, 7, 0, 0, 0]);
     }
 
     #[test]

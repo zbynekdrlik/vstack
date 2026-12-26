@@ -6,14 +6,17 @@
 //! the framebuffer it opened, the connected DRM connectors, the source it shows, each frame it
 //! presented and each failed write. The HTTP thread reads a [`DisplaySnapshot`]. A frame
 //! presented within [`DRAWING_WITHIN`] counts as drawing: on and showing = `connected` and
-//! `drawing`. `drawing` means the framebuffer write succeeded; it cannot see a screen another DRM
-//! master took over or a blanked console. Pure std, no I/O.
+//! `drawing`. With `presenter` `kms` the picture is on the monitor whole (vstack#178). With `fbdev`
+//! `drawing` means the framebuffer write succeeded; it cannot see a screen another DRM master took
+//! over or a blanked console. Pure std, no I/O.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+
+use crate::presenter_kind::PresenterKind;
 
 /// A frame presented within this long counts as drawing. The preview shows 30-60 fps, and the
 /// display thread reconnects after 10 s without frames.
@@ -61,6 +64,7 @@ pub struct Framebuffer {
 struct Inner {
     phase: Option<DisplayPhase>,
     framebuffer: Option<Framebuffer>,
+    presenter: Option<PresenterKind>,
     connectors: Option<Vec<String>>,
     source: Option<String>,
     last_presented: Option<Instant>,
@@ -86,6 +90,10 @@ pub struct DisplaySnapshot {
     /// from the switch itself, so a press shows at once; shown or not, as `phase` tells.
     pub mode: Option<&'static str>,
     pub framebuffer: Option<Framebuffer>,
+    /// vstack#178: how the last picture was shown: `Kms`, through the card's two pages, or `Fbdev`,
+    /// written into the framebuffer the monitor reads, where it can tear. None: no picture yet, or
+    /// the monitors changed since.
+    pub presenter: Option<PresenterKind>,
     /// The connected DRM connectors (`card1-HDMI-A-1`); None: the sysfs layout is unknown.
     pub connectors: Option<Vec<String>>,
     /// The NDI source shown, `local` for the local camera, None while nothing is shown.
@@ -136,17 +144,21 @@ impl DisplayStatus {
         });
     }
 
+    pub fn note_presenter(&self, presenter: Option<PresenterKind>) {
+        self.lock().presenter = presenter;
+    }
+
     pub fn note_connectors(&self, connectors: Option<Vec<String>>) {
         self.lock().connectors = connectors;
     }
 
-    /// One frame drawn into the framebuffer at `now`.
+    /// One picture shown at `now`.
     pub fn note_presented(&self, now: Instant) {
         self.frames_presented.fetch_add(1, Ordering::Relaxed);
         self.lock().last_presented = Some(now);
     }
 
-    /// One failed framebuffer write at `now`.
+    /// One picture that could not be shown at `now`.
     pub fn note_write_error(&self, error: &str, now: Instant) {
         self.write_errors.fetch_add(1, Ordering::Relaxed);
         self.lock().last_error = Some((error.to_string(), now));
@@ -164,6 +176,7 @@ impl DisplayStatus {
             phase: i.phase,
             mode: self.switch.as_ref().map(|s| s.source().mode()),
             framebuffer: i.framebuffer.clone(),
+            presenter: i.presenter,
             connectors: i.connectors.clone(),
             source: i.source.clone(),
             last_frame_age_ms: i
@@ -210,6 +223,7 @@ impl DisplaySnapshot {
                 "width": f.width,
                 "height": f.height,
             })),
+            "presenter": self.presenter.map(PresenterKind::as_str),
             "source": self.source,
             "drawing": self.drawing(),
             "last_frame_age_ms": self.last_frame_age_ms,

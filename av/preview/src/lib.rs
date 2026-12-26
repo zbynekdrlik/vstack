@@ -1,9 +1,8 @@
 //! vstack#119 (owner 21.12.2026): layout 3 of the cameraman preview, its pure part. The local
 //! camera, with autofocus's faces drawn on it, over a row of four tiles cut from the strih
 //! interkom feed. Nothing here needs a device: vcapture's `ndi_display` feeds it pictures, asks
-//! [`Screen::turn`] what to write, and writes it to the framebuffer through [`write_rect_at`] and
-//! [`write_block_at`]. [`fetch_faces`] is a local
-//! HTTP GET. A crate of its own so each mutant builds and tests in seconds.
+//! [`Screen::turn`] whether to show the screen, and shows its [`Screen::parts`]. [`fetch_faces`] is
+//! a local HTTP GET. A crate of its own so each mutant builds and tests in seconds.
 //!
 //! The geometry, in the largest 16:9 area of the screen at its top left, at most 1920x1080 (W x H):
 //! - the tiles are W/4 x H/4, side by side in the bottom row;
@@ -55,7 +54,7 @@ pub struct Layout {
     pub tile_row: Rect,
     /// autofocus's panels left and right of the camera.
     pub panels: [Rect; 2],
-    /// The camera's rows across the area: the camera and both panels, written together.
+    /// The camera's rows across the area: the camera and both panels.
     pub band: Rect,
     /// The screen outside the area (right of it, below it), empty on a 16:9 screen up to 1080p.
     pub rest: [Rect; 2],
@@ -735,61 +734,99 @@ pub fn faces_log_line(answered: Option<bool>, now: bool) -> Option<&'static str>
     })
 }
 
-/// vstack#119: write `block`, `to.h` rows of `block_stride` bytes, to the rectangle `to` of `file`,
-/// a framebuffer of `stride` bytes a row: the first `to.w` pixels of each block row. Whole screen
-/// rows laid out like the screen are one write; otherwise each row is one write. A rectangle past
-/// the screen's right edge, or a block too short for it, is an error.
-#[cfg(unix)]
-pub fn write_block_at(
-    file: &impl std::os::unix::fs::FileExt,
-    block: &[u8],
-    block_stride: usize,
-    stride: usize,
-    to: Rect,
-) -> std::io::Result<()> {
-    let outside = || {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "vstack#119: the rectangle lies outside the screen or the block",
-        )
-    };
-    let (x0, width, rows) = (to.x as usize * 4, to.w as usize * 4, to.h as usize);
-    if x0 + width > stride || width > block_stride {
-        return Err(outside());
-    }
-    if rows == 0 {
-        return Ok(());
-    }
-    let block = block
-        .get(..(rows - 1) * block_stride + width)
-        .ok_or_else(outside)?;
-    if width == stride && block_stride == stride {
-        return file.write_all_at(block, (to.y as usize * stride) as u64);
-    }
-    for (r, line) in block.chunks(block_stride).enumerate() {
-        let at = (to.y as usize + r) * stride + x0;
-        file.write_all_at(&line[..width], at as u64)?;
-    }
-    Ok(())
+/// What one place of the screen shows (vstack#178). A picture is the list of its parts, and every
+/// place of the screen is in one of them, so whoever draws them all draws a whole picture.
+#[derive(Debug, Clone, Copy)]
+pub enum Part<'a> {
+    /// `rows`, BGRA, `stride` bytes apart, shown at `to`.
+    Pixels {
+        rows: &'a [u8],
+        stride: usize,
+        to: Rect,
+    },
+    Black(Rect),
 }
 
-/// vstack#119: write `rect` of `canvas` (rows of `stride` bytes, laid out like `file`) to the same
-/// bytes of `file`, through [`write_block_at`].
-#[cfg(unix)]
-pub fn write_rect_at(
-    file: &impl std::os::unix::fs::FileExt,
-    canvas: &[u8],
-    stride: usize,
-    rect: Rect,
-) -> std::io::Result<()> {
-    let start = rect.y as usize * stride + rect.x as usize * 4;
-    let block = canvas.get(start..).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "vstack#119: the rectangle lies outside the canvas",
-        )
-    })?;
-    write_block_at(file, block, stride, stride, rect)
+fn outside() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "vstack#119: the rectangle lies outside the screen or its pixels",
+    )
+}
+
+impl<'a> Part<'a> {
+    /// The place `at` of `canvas`, a whole screen of `stride` bytes per row, at the same place.
+    pub fn of(canvas: &'a [u8], stride: usize, at: Rect) -> std::io::Result<Self> {
+        let start = at.y as usize * stride + at.x as usize * 4;
+        Ok(Part::Pixels {
+            rows: canvas.get(start..).ok_or_else(outside)?,
+            stride,
+            to: at,
+        })
+    }
+
+    /// Hands `put` the bytes of this part with their place on a screen of `stride` bytes per row
+    /// (`None` = that many black ones). Whole rows laid out like the screen come in one piece. A
+    /// place past the screen's right edge, or pixels that do not fill it, is an error.
+    fn pieces(
+        &self,
+        stride: usize,
+        mut put: impl FnMut(usize, usize, Option<&[u8]>) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let (Part::Pixels { to, .. } | Part::Black(to)) = self;
+        let (x0, width, rows) = (to.x as usize * 4, to.w as usize * 4, to.h as usize);
+        let at = |r: usize| (to.y as usize + r) * stride + x0;
+        if x0 + width > stride {
+            return Err(outside());
+        }
+        if rows == 0 || width == 0 {
+            return Ok(());
+        }
+        let Part::Pixels {
+            rows: block,
+            stride: apart,
+            ..
+        } = *self
+        else {
+            return (0..rows).try_for_each(|r| put(at(r), width, None));
+        };
+        if width > apart {
+            return Err(outside());
+        }
+        let block = block
+            .get(..(rows - 1) * apart + width)
+            .ok_or_else(outside)?;
+        if width == stride && apart == stride {
+            return put(at(0), block.len(), Some(block));
+        }
+        let mut lines = block.chunks(apart).enumerate();
+        lines.try_for_each(|(r, line)| put(at(r), width, Some(&line[..width])))
+    }
+
+    /// Write this part to `file`, a screen of `stride` bytes per row (`/dev/fb0`).
+    #[cfg(unix)]
+    pub fn write_at(
+        &self,
+        file: &impl std::os::unix::fs::FileExt,
+        stride: usize,
+    ) -> std::io::Result<()> {
+        self.pieces(stride, |at, len, bytes| match bytes {
+            Some(bytes) => file.write_all_at(bytes, at as u64),
+            None => file.write_all_at(&vec![0; len], at as u64),
+        })
+    }
+
+    /// Draw this part into `page`, the memory of a screen of `stride` bytes per row.
+    pub fn draw(&self, page: &mut [u8], stride: usize) -> std::io::Result<()> {
+        self.pieces(stride, |at, len, bytes| {
+            let to = page.get_mut(at..at + len).ok_or_else(outside)?;
+            match bytes {
+                Some(bytes) => to.copy_from_slice(bytes),
+                None => to.fill(0),
+            }
+            Ok(())
+        })
+    }
 }
 
 /// What layout 3's feeds (tiles, faces, panels) do after a look at the monitor: they run only
@@ -819,12 +856,12 @@ pub fn tile_due(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|t| now.saturating_duration_since(t) >= TILE_EVERY)
 }
 
-/// The whole screen is written again this often. fbcon is bound to the framebuffer on the
-/// cameras (a login on tty1, its cursor blinking): what it draws outside the moving pictures goes
-/// within this time.
+/// The screen is shown again this often when nothing on it changes. Without the graphics card the
+/// picture goes to the framebuffer, where fbcon is bound on the cameras (a login on tty1, its cursor
+/// blinking): what it draws goes within this time.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(1);
-/// New panels wait at most this long for a camera picture to take them to the screen.
-pub const BAND_WAIT: Duration = Duration::from_millis(100);
+/// New tiles and panels wait at most this long for a camera picture to take them to the screen.
+pub const CAMERA_WAIT: Duration = Duration::from_millis(100);
 
 /// Whether the `errors`-th failed turn of layout 3 (a turn whose framebuffer writes failed) is
 /// logged: the first, then every 300th (5-10 s: a turn takes a camera picture, a tile row or
@@ -833,32 +870,12 @@ pub fn write_error_due(errors: u64) -> bool {
     errors == 1 || errors.is_multiple_of(300)
 }
 
-/// What layout 3 writes to the screen now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScreenWrite {
-    Nothing,
-    /// [`Layout::band`]: the camera and the panels.
-    Band,
-    /// The band, the tile row and [`Layout::rest`]: the whole screen.
-    Everything,
-}
-
-/// [`ScreenWrite`] after a turn of the loop: `camera`, a new camera picture is in the canvas;
-/// `panels`, new panels are in the canvas but not yet on the screen; `since_band` and `since_all`,
-/// the time since the band and the whole screen were last written (None: never).
-pub fn screen_write(
-    camera: bool,
-    panels: bool,
-    since_band: Option<Duration>,
-    since_all: Option<Duration>,
-) -> ScreenWrite {
-    if since_all.is_none_or(|d| d >= REFRESH_EVERY) {
-        ScreenWrite::Everything
-    } else if camera || (panels && since_band.is_none_or(|d| d >= BAND_WAIT)) {
-        ScreenWrite::Band
-    } else {
-        ScreenWrite::Nothing
-    }
+/// Whether layout 3 is shown now, `since` it was shown last (None: never): `camera`, a new camera
+/// picture is in it; `waiting`, new tiles or panels are. Each showing is the whole screen, 8 MB of
+/// memory traffic on the capture box (vstack#95), so tiles and panels go with the next camera
+/// picture and make no showing of their own while the camera runs (vstack#178).
+pub fn show_due(camera: bool, waiting: bool, since: Option<Duration>) -> bool {
+    camera || since.is_none_or(|d| d >= REFRESH_EVERY || (waiting && d >= CAMERA_WAIT))
 }
 
 /// The bytes per row of the tile row's own block: its width in BGRA.
@@ -866,51 +883,40 @@ pub fn tile_row_stride(lay: &Layout) -> usize {
     lay.tile_row.w as usize * 4
 }
 
-/// One framebuffer write of a layout 3 turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Put {
-    /// This area of [`Screen::canvas`].
-    Canvas(Rect),
-    /// [`Screen::tiles`], the newest tile row, at [`Layout::tile_row`].
-    Tiles,
-}
-
-/// Layout 3's screen: the canvas the camera, faces and panels are drawn into, the newest tile
-/// row, and what of them is not on the screen yet. The display loop draws, asks [`Screen::turn`]
-/// what to write, and writes it.
+/// Layout 3's screen: the canvas the camera, faces and panels are drawn into, and the newest tile
+/// row. The display loop draws, asks [`Screen::turn`] whether to show it, and shows its
+/// [`Screen::parts`].
 pub struct Screen {
     pub lay: Layout,
-    /// Bytes per screen row.
+    /// Bytes per row of the canvas.
     pub stride: usize,
     /// The whole screen, BGRA.
     pub canvas: Vec<u8>,
     /// The newest tile row, [`tile_row_stride`] bytes per row; anything else is not shown.
     pub tiles: Vec<u8>,
-    last_band: Option<Instant>,
-    last_all: Option<Instant>,
-    panels_pending: bool,
+    shown: Option<Instant>,
+    waiting: bool,
 }
 
 impl Screen {
-    /// A black screen of `fb_w` x `fb_h` with `stride` bytes per row.
-    pub fn new(fb_w: u32, fb_h: u32, stride: usize) -> Self {
+    /// A black screen of `w` x `h`.
+    pub fn new(w: u32, h: u32) -> Self {
+        let stride = w as usize * 4;
         Screen {
-            lay: layout(fb_w, fb_h),
+            lay: layout(w, h),
             stride,
-            canvas: vec![0; stride * fb_h as usize],
+            canvas: vec![0; stride * h as usize],
             tiles: Vec::new(),
-            last_band: None,
-            last_all: None,
-            panels_pending: false,
+            shown: None,
+            waiting: false,
         }
     }
 
-    /// A new showing, or a monitor back: black, no tile row, nothing on the screen yet. The next
-    /// turn writes the whole screen, which also takes any panels still pending.
+    /// A new showing, or a monitor back: black, no tile row, nothing on the screen yet.
     pub fn restart(&mut self) {
         self.canvas.fill(0);
         self.tiles.clear();
-        self.last_all = None;
+        self.shown = None;
     }
 
     /// Whether [`Screen::tiles`] holds a whole tile row.
@@ -919,44 +925,33 @@ impl Screen {
             && !self.tiles.is_empty()
     }
 
-    /// The writes of the turn at `now`, in order: `camera`, a new camera picture is in the
-    /// canvas; `panels`, new panels are; `tiles`, a new tile row is in [`Screen::tiles`]. The
-    /// tile row goes out at most once a turn: the newest whole row, or black from the canvas
-    /// while there is none.
-    pub fn turn(&mut self, now: Instant, camera: bool, panels: bool, tiles: bool) -> Vec<Put> {
-        self.panels_pending |= panels;
-        let since = |t: Option<Instant>| t.map(|t| now.saturating_duration_since(t));
-        let whole = self.whole_tiles();
-        let mut puts = Vec::with_capacity(4);
-        match screen_write(
-            camera,
-            self.panels_pending,
-            since(self.last_band),
-            since(self.last_all),
-        ) {
-            ScreenWrite::Everything => {
-                puts.push(Put::Canvas(self.lay.band));
-                puts.push(if whole {
-                    Put::Tiles
-                } else {
-                    Put::Canvas(self.lay.tile_row)
-                });
-                let rest = self.lay.rest.into_iter().filter(|r| r.w > 0 && r.h > 0);
-                puts.extend(rest.map(Put::Canvas));
-                (self.last_band, self.last_all) = (Some(now), Some(now));
-                self.panels_pending = false;
-            }
-            ScreenWrite::Band => {
-                puts.push(Put::Canvas(self.lay.band));
-                self.last_band = Some(now);
-                self.panels_pending = false;
-            }
-            ScreenWrite::Nothing => {}
+    /// Whether the screen is shown in the turn at `now` ([`show_due`]): `camera`, a new camera
+    /// picture is in the canvas; `others`, new panels or a new tile row are there.
+    pub fn turn(&mut self, now: Instant, camera: bool, others: bool) -> bool {
+        self.waiting |= others;
+        let since = self.shown.map(|t| now.saturating_duration_since(t));
+        let due = show_due(camera, self.waiting, since);
+        if due {
+            (self.shown, self.waiting) = (Some(now), false);
         }
-        if tiles && whole && !puts.contains(&Put::Tiles) {
-            puts.push(Put::Tiles);
-        }
-        puts
+        due
+    }
+
+    /// The whole screen: the camera and the panels, the newest whole tile row (black while there is
+    /// none), and black outside the layout.
+    pub fn parts(&self) -> std::io::Result<[Part<'_>; 4]> {
+        let [right, below] = self.lay.rest;
+        let tiles = if self.whole_tiles() {
+            Part::Pixels {
+                rows: &self.tiles,
+                stride: tile_row_stride(&self.lay),
+                to: self.lay.tile_row,
+            }
+        } else {
+            Part::Black(self.lay.tile_row)
+        };
+        let band = Part::of(&self.canvas, self.stride, self.lay.band)?;
+        Ok([band, tiles, Part::Black(right), Part::Black(below)])
     }
 }
 
