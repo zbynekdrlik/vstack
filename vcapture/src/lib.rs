@@ -52,6 +52,9 @@ pub use rig_core::genlock_stamp;
 pub mod dupe_decimation;
 #[cfg(target_os = "linux")]
 pub mod ndi_display;
+/// vstack#178: the operator's monitor, shown whole pictures only.
+#[cfg(target_os = "linux")]
+pub mod operator_screen;
 
 // #464 — the pure Auto-fallback PRESENTER decision (`resolve_presenter_kind`), extracted out of
 // `probe::presenter::open_presenter`'s hardware I/O. No probe deps, so it unit-tests Tier-0;
