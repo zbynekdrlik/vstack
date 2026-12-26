@@ -533,6 +533,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// vstack#178: a monitor the console has not lit counts, an output without one does not.
+    #[test]
+    fn plugged_connectors_names_the_ones_with_a_monitor() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_connector(tmp.path(), "card1-HDMI-A-1", "connected\n", "enabled\n");
+        write_connector(tmp.path(), "card1-HDMI-A-2", "connected\n", "disabled\n");
+        write_connector(tmp.path(), "card1-DP-1", "disconnected\n", "enabled\n");
+        let names = plugged_connectors(tmp.path().to_str().unwrap());
+        assert_eq!(names.unwrap(), ["card1-HDMI-A-1", "card1-HDMI-A-2"]);
+    }
+
     #[test]
     fn connected_connectors_names_the_ones_driving_a_monitor() {
         // vstack#106: the live cam2 layout again, by name
