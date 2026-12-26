@@ -135,10 +135,11 @@ impl NdiLibraryChoice {
         }
     }
 
-    /// Why there is nothing to search or receive with, `None` = there is.
+    /// Why there is nothing to search or receive with, `None` = there is, as always with a replacement.
     fn nothing(&self) -> Option<String> {
         let (used, why) = self.now();
-        why.filter(|_| used.is_none())
+        let nothing = used.is_none() && self.lock().instead.is_none();
+        why.filter(|_| nothing)
     }
 
     /// The program's function is off: nothing is used, and the next start tries what is wanted, but not
@@ -723,6 +724,18 @@ mod tests {
             without_nstack(l)
         });
         assert_eq!((opened, c.now()), (Ok(Sdk), (Some(Sdk), None)));
+    }
+
+    /// Also before it was asked for a library: vswitcher takes what is there.
+    #[test]
+    fn with_a_replacement_there_is_always_something() {
+        let (c, dir) = choice(Nstack);
+        std::fs::write(dir.path().join("mark"), "nstack").unwrap();
+        c.stopped();
+        assert!(c.problem().is_some());
+        assert_eq!(c.nothing(), None);
+        assert_eq!(c.for_search(|_| there(Nstack).map(drop)), Sdk);
+        assert_eq!(c.nothing(), None);
     }
 
     /// A program's end that has nstack and nothing else, with the folder of its mark.
