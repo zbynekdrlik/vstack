@@ -733,7 +733,7 @@ fn run_capture_loop(
     // #1242 — per-camera NDI SEND stagger inside the genlock frame slot. All camboxes emit on
     // the same grid and (on the splitter rig) capture the same HDMI signal, so their ~300 KB
     // frames used to leave within ~1 ms of each other and overflow the strih-snv 2.5 GbE switch
-    // port. Camera N now hands its frame to the NDI SDK (N-1) x STAGGER_US after its emit-gate
+    // port. Camera N now hands its frame to the NDI library (N-1) x STAGGER_US after its emit-gate
     // decision (see `send_stagger`'s module doc for the arithmetic, the clamp to the shorter of
     // the send and capture intervals, and the capture-loop budget guard). The emit grid and the
     // FLOOR-boundary timecode are untouched. One rule for every box: the number comes from the OS
@@ -1911,7 +1911,7 @@ fn run_capture_loop(
                     // instant any completed 1-second bucket's emit dips below the send floor: this
                     // is the box-side prong of #707 B1's freeze discriminator — if it fires during
                     // a strih freeze the box emit path dipped; if the box stays clean (buckets ~60)
-                    // while strih freezes, the loss is downstream (link / NDI SDK), read off the
+                    // while strih freezes, the loss is downstream (link / NDI library), read off the
                     // transport sampler instead.
                     let emitted_this = (emit_count - emit_before) as u32;
                     // #944 — stamp the emit-liveness heartbeat when a good frame was DISPATCHED to
@@ -1933,7 +1933,7 @@ fn run_capture_loop(
                             camera_box::emit_rate_ring::BUCKET_FLOOR_FRACTION,
                         ) {
                             tracing::warn!(
-                                "#707 B1 emit-1s DIP: a 1-second window emitted {} frames vs a {} fps configured send rate (floor {:.0}) while capture stayed {} that second — a sub-5s emit pause on THIS box. Discriminator: during a strih freeze this WARN = the box emit path dipped; if the box stays clean while strih freezes, the loss is downstream (link/NDI SDK — read the transport sampler CSV). recent emit-1s: {:?} cap-1s: {:?}",
+                                "#707 B1 emit-1s DIP: a 1-second window emitted {} frames vs a {} fps configured send rate (floor {:.0}) while capture stayed {} that second — a sub-5s emit pause on THIS box. Discriminator: during a strih freeze this WARN = the box emit path dipped; if the box stays clean while strih freezes, the loss is downstream (link/NDI library — read the transport sampler CSV). recent emit-1s: {:?} cap-1s: {:?}",
                                 bucket.emit,
                                 send_fps,
                                 send_fps as f64 * camera_box::emit_rate_ring::BUCKET_FLOOR_FRACTION,
@@ -2094,7 +2094,7 @@ fn run_capture_loop(
                                 w.sent
                             );
                         }
-                        // A send that never returns is a wedged NDI SDK: restart, as the #945
+                        // A send that never returns is a wedged NDI library: restart, as the #945
                         // capture wedge did while this send ran on the capture thread.
                         if let Some(busy) = ndi_handoff
                             .as_ref()

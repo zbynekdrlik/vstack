@@ -8,7 +8,7 @@ use anyhow::Result;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::capture_power::sleep_while;
+use crate::capture_power::{sleep_as_long_as, sleep_while};
 use crate::display::{connected_connectors, FramebufferDisplay};
 use crate::display_status::{DisplayPhase, DisplayStatus};
 use crate::ndi::{HeldVideo, NdiFinder, ReceivedFrame, RecvOptions};
@@ -313,12 +313,7 @@ fn run_tile_feed(
                 if feed.library.problem().is_none() {
                     tracing::warn!("preview: layout 3 tiles: {}, retrying in 5 s", e);
                 }
-                for _ in 0..50 {
-                    if !wanted() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
+                sleep_as_long_as(wanted, Duration::from_secs(5));
                 continue;
             }
         };
@@ -635,11 +630,14 @@ fn connect_preview_receiver<'a>(
             *last_strih_lan = Some(strih_ip);
         }
     }
-    tracing::info!(
-        "NDI display: connecting to preview source (preferred '{}') with {}...",
-        preferred,
-        library.name()
-    );
+    // what is wrong with the library is in the log already
+    if choice.problem().is_none() {
+        tracing::info!(
+            "NDI display: connecting to preview source (preferred '{}') with {}...",
+            preferred,
+            library.name()
+        );
+    }
     let search_label = format!(
         "the strih interkom output behind {STRIH_DNS_NAME}, {preferred} or the one \
          STRIH-<box> (interkom) output"
@@ -847,7 +845,10 @@ pub fn run_display_loop(
                 if feed.library.problem().is_none() {
                     tracing::warn!("Failed to connect to NDI source: {}, retrying in 5s...", e);
                 }
-                sleep_while(&running, Duration::from_secs(5));
+                // a double press for another layout is not kept waiting
+                let strih = || tap.switch().source() == PreviewSource::Strih;
+                let wanted = || running.load(Ordering::Relaxed) && strih();
+                sleep_as_long_as(wanted, Duration::from_secs(5));
                 continue;
             }
         };

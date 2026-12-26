@@ -241,8 +241,13 @@ fn give_memory_back() {
 
 /// Sleep for `time`, or until `running` is cleared.
 pub fn sleep_while(running: &AtomicBool, time: Duration) {
+    sleep_as_long_as(|| running.load(Ordering::Relaxed), time);
+}
+
+/// Sleep for `time`, or until `wanted` says no.
+pub fn sleep_as_long_as(wanted: impl Fn() -> bool, time: Duration) {
     let end = Instant::now() + time;
-    while running.load(Ordering::Relaxed) {
+    while wanted() {
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return;

@@ -241,15 +241,15 @@ exclude_re = [
   # The conversions' reserve(width * height * 2) only sizes capacity ahead of the pushes, which
   # write the same bytes; `+`, and `/` on the `* 2`, never divide by zero. (`/` on width * height
   # panics at height 0 and is tested.)
-  '^av/ndi/src/ndi\.rs:(910|989):40: replace \* with \+ in NdiSender::convert_(nv12|bgra)_to_uyvy$',
-  '^av/ndi/src/ndi\.rs:(910|989):49: replace \* with [+/] in NdiSender::convert_(nv12|bgra)_to_uyvy$',
+  '^av/ndi/src/ndi\.rs:(908|987):40: replace \* with \+ in NdiSender::convert_(nv12|bgra)_to_uyvy$',
+  '^av/ndi/src/ndi\.rs:(908|987):49: replace \* with [+/] in NdiSender::convert_(nv12|bgra)_to_uyvy$',
   # configured_fps == 0.0 makes the interval 1000.0 / 0.0 = +inf, and a finite send duration is
   # never >= inf x 1.5: no stall either way.
-  '^av/ndi/src/ndi\.rs:1151:27: replace > with >= in NdiSender::send_frame_data_with_timecode$',
+  '^av/ndi/src/ndi\.rs:1149:27: replace > with >= in NdiSender::send_frame_data_with_timecode$',
   # num_sources == 0 iterates 0..0, nothing, whether or not the array is read.
-  '^av/ndi/src/ndi\.rs:1445:28: replace > with >= in NdiReceiver::connect_with_lib_options$',
+  '^av/ndi/src/ndi\.rs:1443:28: replace > with >= in NdiReceiver::connect_with_lib_options$',
   # nv12.len() == y_size gives &nv12[y_size..], the same empty chroma plane as `&[]`.
-  '^av/ndi/src/ndi\.rs:1915:34: replace > with >= in convert_nv12_to_uyvy$',
+  '^av/ndi/src/ndi\.rs:1913:34: replace > with >= in convert_nv12_to_uyvy$',
   # vstack#72, camera-box's `--exclude-re` set as it was (its ci.yml at 50571bddc2 gives each
   # reason), device-bound or I/O glue, not equivalent: the NDI send path and its pacing flag; the
   # wall/monotonic clock reads; the async capture loop; the DRM/KMS page-flip presenter and the

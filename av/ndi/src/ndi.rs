@@ -414,8 +414,6 @@ impl NdiLib {
                 anyhow::bail!("NDIlib_initialize failed");
             }
 
-            tracing::info!("NDI library loaded successfully");
-
             Ok(Self {
                 _library: library,
                 destroy,

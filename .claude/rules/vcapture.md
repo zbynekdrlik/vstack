@@ -90,14 +90,16 @@ paths:
   file of its own beside the config (`ndi-library-starts`, `ndi-monitor-library-starts`). The keys `ndi.library` and
   `ndi.monitor_library` are retired: read whatever they say, never written. Its file is not in the release:
   `NSTACK_DIR` or `/usr/lib/nstack`, and it must lie there BEFORE a camera gets v2.3.0. **A library that cannot be used costs
-  the camera its NDI and nothing else**: the capture side and JPEG XS start and go on, the status warns, and it is
+  the camera its NDI and nothing else**: the capture side and JPEG XS start and go on, the status says why (a camera that is
+  to send NDI and sends none is `bad` after the grace, as before), and it is
   tried again (the sender every `TRY_AGAIN`, the monitor before each search). Once opened it stays in memory
   (`-z nodelete`): a file replaced at the same path counts after a restart of vcapture, and until then the old one keeps a
   read-only root writable (`mount point is busy`, cam3 and cam5, 24.12.2026).
   Why not the closed SDK: its sender ends vcapture (vstack#101) when a receiver goes while the greeting still runs (its thread
   `ndis:recv` throws `std::system_error`, which nothing of ours can catch).
   It starts under its mark and with a limit of 10 s, then `_exit(82)` (av-ndi's `start_mark.rs`). A vcapture that finds the
-  mark leaves it alone until somebody switches the NDI output or the camera off and on (`ConfigApi::switched_off`); a
+  mark leaves it alone until somebody switches the camera off and on (`ConfigApi::switched_off`), or for the sender's mark the
+  NDI output; a
   capture side that ends by itself is no such switch. A limit that goes on inside the process does not hold: a
   library that hangs has av-ndi's lock `TURN` or the loader's. The limit is a system timer, not a thread: a new thread
   takes the loader's lock before it counts. A crash later, while it sends, restarts vcapture each time, up to the unit's

@@ -49,8 +49,8 @@ impl<S> NdiOutput<S> {
         open: impl FnOnce() -> Result<S, E>,
     ) -> Option<Change<E>> {
         if !on {
-            self.again_at = None;
-            return self.sender.take().map(|_| Change::Off);
+            let tried = self.again_at.take().is_some();
+            return (self.sender.take().is_some() || tried).then_some(Change::Off);
         }
         if self.sender.is_some() || self.again_at.is_some_and(|at| now < at) {
             return None;
