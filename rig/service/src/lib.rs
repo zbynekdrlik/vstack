@@ -87,6 +87,18 @@ pub fn state_from_json(text: &str) -> Result<PowerState, String> {
         .map_err(|e| format!("state: {e} (want {{\"state\": \"on\"|\"off\"}})"))
 }
 
+/// A setting that a program once had. Saved files and other programs' requests still name it: it is read,
+/// whatever it says, and neither used nor written back. Its schema entry says no `enum`, or
+/// [`take_unknown`] warns about the old values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Retired;
+
+impl<'de> Deserialize<'de> for Retired {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        serde::de::IgnoredAny::deserialize(d).map(|_| Self)
+    }
+}
+
 /// The state file's text for `state`.
 pub fn state_json(state: PowerState) -> String {
     serde_json::to_string(&StateBody { state }).unwrap_or_default()

@@ -395,9 +395,14 @@ pub fn start_from_env(
         move |path| render(path),
         move |req| {
             let status = || read_back(crate::cambox_status::PATH).unwrap_or_default();
-            config_api
-                .answer(req)
-                .or_else(|| power_api.answer(req, status))
+            config_api.answer(req).or_else(|| {
+                let answer = power_api.answer(req, status)?;
+                let off = power_api.now().0 == rig_service::PowerState::Off;
+                if answer.status == 202 && off {
+                    config_api.switched_off();
+                }
+                Some(answer)
+            })
         },
     )
 }

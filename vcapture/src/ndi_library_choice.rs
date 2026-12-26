@@ -1,5 +1,5 @@
-//! vstack#154 -- how vcapture changes the library of a camera's NDI while it sends. Which one it is and
-//! why: [`av_ndi::library_choice`].
+//! vstack#154 -- how vcapture opens the library of a camera's NDI while the camera runs. Whether it can be
+//! used and why not: [`av_ndi::library_choice`].
 
 pub use av_ndi::library_choice::{NdiLibraryChoice, Receiver, CRASHES_WITHIN};
 
@@ -20,17 +20,17 @@ impl AtTheStart {
         }
     }
 
-    /// Runs `change` as that thread did, while the caller waits. Without the realtime priority of the
+    /// Runs `open` as that thread did, while the caller waits. Without the realtime priority of the
     /// `ndi-send` thread, loading a library holds up no JPEG XS thread.
-    pub fn run<T: Send>(&self, change: impl FnOnce() -> T + Send) -> T {
+    pub fn run<T: Send>(&self, open: impl FnOnce() -> T + Send) -> T {
         let thread = std::thread::scope(|s| {
             s.spawn(|| {
                 crate::affinity::pin_current_thread_to(&self.cores);
                 // a thread of a realtime one begins with nice 0
                 if let Err(e) = crate::affinity::set_current_thread_nice(self.nice) {
-                    tracing::warn!("NDI library change: {e}");
+                    tracing::warn!("NDI library: {e}");
                 }
-                change()
+                open()
             })
             .join()
         });
@@ -43,7 +43,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_change_runs_as_the_thread_of_the_start() {
+    fn a_later_open_runs_as_the_thread_of_the_start() {
         use crate::affinity::{current_thread_cores, pin_current_thread_to};
         let nice = || unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
         let cores = current_thread_cores().unwrap();

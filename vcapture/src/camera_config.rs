@@ -5,6 +5,7 @@
 //! Pure: the file and the running link are [`crate::config_api`]'s.
 
 use camera_box_jxs::jxs_link::assembler::MAX_HOLD_MS;
+use rig_service::Retired;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -31,32 +32,28 @@ pub struct CameraConfig {
     pub ndi: NdiSettings,
 }
 
-/// A library for NDI (vstack#154).
-pub use av_ndi::library::NdiLibrary as Library;
-
-/// What a camera takes that nobody has set. Not the NDI SDK: its sender throws in a thread of its own
-/// when a receiver goes while the greeting still runs, and that ends the whole program, JPEG XS too
-/// (vstack#101).
-const LIBRARY: Library = Library::Nstack;
-
-/// The camera's NDI: whether it sends any, and which library does which part.
+/// The camera's NDI. It has one library, nstack (vstack#154). Not the NDI SDK: its sender throws in a
+/// thread of its own when a receiver goes while the greeting still runs, and that ends the whole program,
+/// JPEG XS too (vstack#101).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct NdiSettings {
     /// Whether the camera sends its picture over NDI (vstack#173).
     pub output: bool,
-    /// Sends the camera's picture.
-    pub library: Library,
-    /// Receives the strih's picture for the operator's monitor (v1.9.45).
-    pub monitor_library: Library,
+    /// The library that sent the camera's picture, a choice from v1.9.43 to v2.2.0.
+    #[serde(rename = "library", skip_serializing)]
+    pub retired_library: Retired,
+    /// The one that received the picture for the operator's monitor, from v1.9.45 on.
+    #[serde(rename = "monitor_library", skip_serializing)]
+    pub retired_monitor_library: Retired,
 }
 
 impl Default for NdiSettings {
     fn default() -> Self {
         Self {
             output: true,
-            library: LIBRARY,
-            monitor_library: LIBRARY,
+            retired_library: Retired,
+            retired_monitor_library: Retired,
         }
     }
 }
@@ -163,16 +160,12 @@ impl CameraConfig {
         s
     }
 
-    /// The JSON the file holds: without `ndi`, or one of its settings, while it says nothing but the
-    /// default. A version before 1.9.43 refuses a file with that key, and the camera would lose its JPEG
-    /// XS target on a step back; one before 1.9.45 would warn about the monitor's library. One before
-    /// 2.0.4 takes a key that is not there for the NDI SDK, and one before 2.1.0 sends NDI in any case.
+    /// The JSON the file holds: without `ndi` while it says nothing but the default. A version before
+    /// 1.9.43 refuses a file with that key, and the camera would lose its JPEG XS target on a step back.
+    /// One before 2.0.4 sends and receives with the NDI SDK then, and one before 2.1.0 sends NDI in any
+    /// case.
     pub fn to_file(&self) -> String {
         let mut v = serde_json::to_value(self).expect("a config always serializes");
-        let default = json!(NdiSettings::default());
-        if let Some(ndi) = v["ndi"].as_object_mut() {
-            ndi.retain(|key, value| *value != default[key]);
-        }
         if self.ndi == NdiSettings::default() {
             v.as_object_mut().map(|c| c.remove("ndi"));
         }
@@ -228,6 +221,11 @@ impl CameraConfig {
 
 /// The config's JSON Schema (draft 2020-12), dcontroller's form; the bounds are `validate`'s.
 pub fn schema() -> Value {
+    let retired = json!({
+        "description": "Retired (vstack#154): a camera has one library for NDI, nstack. Read for files and clients from before v2.3.0, whatever it says; never used or written back.",
+        "readOnly": true,
+        "deprecated": true
+    });
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "Camera config",
@@ -297,20 +295,8 @@ pub fn schema() -> Value {
                         "type": "boolean",
                         "default": true
                     },
-                    "library": {
-                        "title": "NDI library",
-                        "description": "nstack = ours, which writes every receiver that comes, goes or falls behind into the log; sdk = NDI's own library, whose sender now and then ends the capture program, JPEG XS too, when a receiver goes just after it came. The box needs our library's file: without it the camera sends with NDI's own, and the status says so. A change breaks the NDI picture for about a second, not JPEG XS. A library that hangs or crashes when it starts ends the capture program once, which comes back with NDI's own; to try it again, set sdk and back. Set both libraries to nstack before a step back to a version older than 1.9.43: it cannot read the settings otherwise.",
-                        "type": "string",
-                        "enum": ["sdk", "nstack"],
-                        "default": LIBRARY
-                    },
-                    "monitor_library": {
-                        "title": "NDI library of the monitor",
-                        "description": "Which library receives the strih's picture for the operator's monitor: nstack = ours, which writes every loss, pause and reconnect into the log; sdk = NDI's own. The box needs our library's file: without it NDI's own goes on, and the status says so. A change only breaks the picture on the monitor, for a few seconds. A library that hangs or crashes when it starts ends the capture program once, which comes back with NDI's own; to try it again, set sdk and back. Set both libraries to nstack before a step back to a version older than 1.9.43: it cannot read the settings otherwise.",
-                        "type": "string",
-                        "enum": ["sdk", "nstack"],
-                        "default": LIBRARY
-                    }
+                    "library": retired,
+                    "monitor_library": retired
                 }
             }
         }

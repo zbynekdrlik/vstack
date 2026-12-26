@@ -746,19 +746,17 @@ fn the_program_starts_the_capture_side_only_through_the_switch() {
     one("install_preview_toggle_signal()");
     one("camera_box::capture_power::STOP_STUCK_EXIT_CODE");
     // nothing opens after an off that came while the device opened or the name was looked up
-    let sender = one("open_ndi()?");
-    let gone = main[..sender]
+    let asked = one("if ndi_on_at_start {");
+    let gone = main[..asked]
         .rfind("return Ok(()); // switched off")
         .unwrap();
     assert!(one("JxsSender::start_camera_link(") < gone);
-    // vstack#154: the thread that sends NDI follows the config's library in each look
-    let change = one("match config_api.ndi_library().follow(change)");
-    assert!(sender < change && change < one("sender.maybe_reannounce()"));
-    // vstack#173: and before that whether it sends at all; a camera with the output off opens nothing
-    // in burn mode as in production
+    // vstack#154: a library that cannot be used costs the camera its NDI and nothing else
+    let start = one(".follow_ndi_output(&mut ndi_output, &open_ndi)");
+    assert!(asked < start && !main.contains("open_ndi()?"));
+    // vstack#173: the thread that sends NDI looks before each frame whether it sends at all, in burn
+    // mode as in production
     let output = one("config_api.follow_ndi_output(output, open)");
     let burning = one("burn_config.follow_ndi_output(&mut burn_output, open)");
-    assert!(sender < burning && burning < output && output < change);
-    let asked = main[..sender].rfind("if ndi_on_at_start {").unwrap();
-    assert!(gone < asked);
+    assert!(start < burning && burning < output && output < one("sender.maybe_reannounce()"));
 }
