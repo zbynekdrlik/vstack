@@ -482,10 +482,11 @@ fn start_from_env_is_off_at_port_zero_and_serves_the_status_otherwise() {
     ));
     let switch = std::sync::Arc::clone(on.switch());
     std::thread::spawn(move || {
-        let minute = std::time::Duration::from_secs(60);
         switch.follow(
             |running| {
-                camera_box::capture_power::sleep_while(running, minute);
+                while running.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
                 Ok::<_, String>(())
             },
             |_| (),
@@ -506,7 +507,8 @@ fn start_from_env_is_off_at_port_zero_and_serves_the_status_otherwise() {
         on
     ));
     config_refuses(&settings);
-    for (state, code, refused) in [("neither", 400, true), ("off", 202, false)] {
+    let on_by_hand = ("on", 202, true);
+    for (state, code, refused) in [("neither", 400, true), on_by_hand, ("off", 202, false)] {
         let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         let body = format!(r#"{{"state":"{state}"}}"#);
         write!(
