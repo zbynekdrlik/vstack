@@ -1,11 +1,17 @@
 //! Pages of memory on a graphics card (DRM/KMS) and turning a monitor from one to the other at its
 //! refresh: what the operator's monitor (vstack#178) and the test painter (`probe::kms`, #79) share.
 //!
-//! Device glue: it runs only on a card with a monitor.
+//! Device glue: it runs only on a card with a monitor. Which page is drawn, and when the card is
+//! taken, is decided and tested in [`crate::operator_screen`].
 
+use crate::operator_screen::Pages;
+use crate::presenter_kind::order_drm_card_candidates;
 use anyhow::{bail, Context, Result};
 use drm::buffer::{Buffer, DrmFourcc};
-use drm::control::{dumbbuffer::DumbBuffer, framebuffer, Device as ControlDevice, Event};
+use drm::control::{
+    connector, crtc, dumbbuffer::DumbBuffer, framebuffer, Device as ControlDevice, Event, Mode,
+    PageFlipFlags,
+};
 use drm::Device as DrmDevice;
 use rig_core::mapping::Mapping;
 use std::fs::{File, OpenOptions};
@@ -135,6 +141,166 @@ impl Page {
         drop(self.map);
         let _ = card.destroy_framebuffer(self.fb);
         let _ = card.destroy_dumb_buffer(self.db);
+    }
+}
+
+/// A monitor output as the kernel's console had it.
+struct Output {
+    /// The CRTC with its mode, and the console's framebuffer it read.
+    was: crtc::Info,
+    mode: Mode,
+    connectors: Vec<connector::Handle>,
+}
+
+/// The outputs the kernel's console drives, taken over in the modes it set, and given back on drop.
+/// So a monitor's mode stays the kernel's choice (`video=1920x1080@60` on its command line), and a
+/// box with two monitors shows the picture on both, as the console does.
+pub struct CardPages {
+    card: Card,
+    outputs: Vec<Output>,
+    /// Both pages; emptied only by `Drop`.
+    pages: Vec<Page>,
+    /// The monitors read these pages, no longer the console's.
+    on: bool,
+    /// The outputs that have not turned to the last page yet.
+    turning: usize,
+    label: String,
+}
+
+impl CardPages {
+    /// Take the first card whose monitors the console drives, for a picture of `picture` pixels.
+    pub fn take_over(picture: (u32, u32)) -> Result<Self> {
+        let entries: Vec<String> = std::fs::read_dir("/dev/dri")
+            .context("read /dev/dri")?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path().to_string_lossy().into_owned())
+            .collect();
+        let mut refused = Vec::new();
+        for path in order_drm_card_candidates(&entries) {
+            match Self::of_card(&path, picture) {
+                Ok(taken) => return Ok(taken),
+                Err(e) => refused.push(format!("{path}: {e:#}")),
+            }
+        }
+        if refused.is_empty() {
+            bail!("no graphics card in /dev/dri");
+        }
+        bail!("{}", refused.join("; "))
+    }
+
+    fn of_card(path: &str, picture: (u32, u32)) -> Result<Self> {
+        let card = Card::open(path)?;
+        card.acquire_master_lock()
+            .context("another program holds it")?;
+        // from here on a failure drops it, and that gives everything back
+        let mut taken = Self {
+            card,
+            outputs: Vec::new(),
+            pages: Vec::new(),
+            on: false,
+            turning: 0,
+            label: path.to_string(),
+        };
+        taken.read_outputs().context("read its outputs")?;
+        if taken.outputs.is_empty() {
+            bail!("the kernel's console drives no monitor on it");
+        }
+        // a page holds the picture and every monitor's whole mode
+        let sizes = taken.outputs.iter().map(|o| o.mode.size());
+        let (w, h) = sizes.fold(picture, |(w, h), (mw, mh)| {
+            (w.max(mw.into()), h.max(mh.into()))
+        });
+        for _ in 0..2 {
+            taken.pages.push(Page::new(&taken.card, w, h, 0)?);
+        }
+        Ok(taken)
+    }
+
+    fn read_outputs(&mut self) -> Result<()> {
+        for &conn in self.card.resource_handles()?.connectors() {
+            // unprobed: what the kernel knows and drives now
+            let Ok(info) = self.card.get_connector(conn, false) else {
+                continue;
+            };
+            let encoder = info.current_encoder().map(|e| self.card.get_encoder(e));
+            let Some(crtc) = encoder.and_then(|e| e.ok()?.crtc()) else {
+                continue;
+            };
+            let same = |o: &&mut Output| o.was.handle() == crtc;
+            let mode = if let Some(output) = self.outputs.iter_mut().find(same) {
+                output.connectors.push(conn);
+                output.mode
+            } else {
+                let was = self.card.get_crtc(crtc)?;
+                let Some(mode) = was.mode() else {
+                    continue;
+                };
+                self.outputs.push(Output {
+                    was,
+                    mode,
+                    connectors: vec![conn],
+                });
+                mode
+            };
+            let (w, h) = mode.size();
+            self.label += &format!(", {info} {w}x{h}@{}", mode.vrefresh());
+        }
+        Ok(())
+    }
+}
+
+impl Pages for CardPages {
+    /// The wait is here, before the next drawing, and not after the turn: a picture that took half
+    /// an interval to draw would else wait up to a whole refresh more before the next one is taken.
+    fn page(&mut self, i: usize) -> Result<(&mut [u8], usize)> {
+        self.card.wait_flips(self.turning)?;
+        self.turning = 0;
+        let (memory, pitch) = self.pages[i].memory();
+        Ok((memory, pitch as usize))
+    }
+
+    fn turn_to(&mut self, i: usize) -> Result<()> {
+        let fb = self.pages[i].fb;
+        for o in &self.outputs {
+            let crtc = o.was.handle();
+            if self.on {
+                self.card
+                    .page_flip(crtc, fb, PageFlipFlags::EVENT, None)
+                    .context("drmModePageFlip")?;
+                self.turning += 1;
+            } else {
+                // the console's own mode, so the monitor sees only another picture
+                self.card
+                    .set_crtc(crtc, Some(fb), (0, 0), &o.connectors, Some(o.mode))
+                    .context("set the CRTC's scanout")?;
+            }
+        }
+        self.on = true;
+        Ok(())
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+}
+
+impl Drop for CardPages {
+    fn drop(&mut self) {
+        // Not left to the kernel: it puts its console back only when the last program closes the card,
+        // and until then the outputs would be off.
+        for o in &self.outputs {
+            let (was, mode) = (&o.was, Some(o.mode));
+            let (crtc, fb, at) = (was.handle(), was.framebuffer(), was.position());
+            if let Err(e) = self.card.set_crtc(crtc, fb, at, &o.connectors, mode) {
+                tracing::warn!("preview: {crtc:?} was not given back to the console: {e}");
+            }
+        }
+        for page in std::mem::take(&mut self.pages) {
+            page.destroy(&self.card);
+        }
+        if let Err(e) = self.card.release_master_lock() {
+            tracing::warn!("preview: release DRM master failed: {e}");
+        }
     }
 }
 

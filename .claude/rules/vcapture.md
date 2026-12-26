@@ -252,11 +252,7 @@ paths:
   - Threads:
     - `preview-tiles` lives as long as the display loop and holds an NDI receiver only while layout 3 shows on a monitor. One thread, so presses or a flapping monitor never stack receivers.
     - `preview-af` is per showing and not joined. One turn has a 200 ms budget per read.
-  - What reaches fb0:
-    - the camera band (camera and panels, whole rows) with each camera picture;
-    - the tile row with each tile row (at most every 25 ms, so a 60 fps interkom gives 30);
-    - the whole screen once a second.
-    - fbcon is bound on the cameras (a login on tty1, its cursor blinking), and this overwrites it as the other pictures do. Never write a black area only once.
+  - One showing is the whole screen, 8.3 MB, with each camera picture (30 a second). Tiles and panels make no showing of their own while the camera runs: they go with its next picture (`show_due`).
   - Its drawing reaches the card. On cam5 (4 cores, vcapture's drawing on CPUs 0-1, 21.12.2026) layout 3 took vcapture from 151 % to 187 % of a core. In that hour the card re-timed 58 times instead of 1, and the grid crossed 8 times instead of 3. No captured picture was lost.
     - The CPU cost was `draw_scaled` converting pixel by pixel: 6.1 ms a frame on dev1. Converted row by row with chroma tables (1.9.23) it takes about 2.75 ms (`time_draw`).
     - Before and after you change what layout 3 draws, time it on dev1: `cargo run --release -p preview-layout --example time_draw`.
@@ -266,8 +262,13 @@ paths:
   - video.json `display.mode` (`interkom` / `camera` / `camera_info`) reads the switch itself, so a press shows at once.
   - Checking it on a camera, without the button:
     - `systemctl kill -s SIGUSR1 --kill-whom=main vcapture.service` is one double press (owner 13.11.2026). Two of them show layout 3, a third returns to strih.
-    - Then read `/dev/fb0` (1920x1080, 32 bpp, stride 7680) region by region with python on the box, sampling every 6th pixel: camera, panels, the four tiles.
-    - Back on strih, read the interkom picture's quadrants the same way. Each tile must match its quadrant's mean and non-black share. A black tile whose quadrant is black too is the strih's picture, not a fault (cam5, 21.12.2026, vstack#119).
+    - The picture cannot be read from the box any more: with `presenter` `kms` `/dev/fb0` is black (vstack#178). Read `display` in video.json, and look at the monitor for the picture itself.
+- **The preview is shown through the graphics card (vstack#178, owner 26.12.2026: the camera's picture fell apart into lines):**
+  - `/dev/fb0` is one page here, and the monitor reads it while it is being written. `operator_screen.rs` draws into the one of two card pages the monitor does not read and turns to it at the refresh. A part of the screen written on its own would be missing from every second picture, so each picture is a list of parts that cover the whole screen.
+  - vcapture is DRM master while it shows, so nothing else can drive the card's outputs: the test painter and vdisplay need `CAMERA_BOX_NO_DISPLAY=1` on vcapture, as they did for `/dev/fb0`.
+  - It takes over the outputs the kernel's console drives, in the console's modes (`video=` on the kernel's command line), and gives them back when the monitors change, on a failure and at the camera's off. `card_pages.rs` runs only on a card with a monitor.
+  - Refused (another master, no output): the picture goes to `/dev/fb0` as before, one WARN a reason, asked again every 10 s. video.json `display.presenter` says which: `kms` or `fbdev`.
+  - `/dev/fb0` stays open in both cases, because camera-box's `rig-mode.sh` reads with `fuser` from it whether the preview runs.
 - **The card re-times when the kernel's USB copy workers wait for a CPU (vstack#95, vstack#119, 22.12.2026):**
   - `uvcvideo` copies the card's data in unbound kernel workers (`kworker/u*`, nice -20), and a USB request goes back to the card only after its copy. All vcapture's normal threads, dsync (FIFO 50) and the test painter (FIFO 40) run on CPUs 0-1, where these workers may run too.
   - A hold of 1.4-1.7 ms was followed 0.5 s later by a `#1482 capture phase step` line (cam5, 22.12.2026).
@@ -278,8 +279,8 @@ paths:
   - A comparison camera needs a monitor too: cam3 has none (`waiting_for_framebuffer`), so it draws nothing.
 - **video.json `display` (vstack#106) is the cameraman HDMI preview, for dcontroller#294:**
   - `display_status::DisplayStatus` is written by the display thread.
-  - On and showing = `connected && drawing`. `drawing` means a framebuffer write succeeded
-    within 2 s; it cannot see a screen another DRM master took over.
+  - On and showing = `connected && drawing`: a picture was shown within 2 s. With `presenter`
+    `fbdev` it cannot see a screen another DRM master took over.
   - `connected` follows the render gate, so an unknown sysfs layout reads true.
 - **`all_cambox_av_sync.flip_corrected` (vstack#145, `av_flip_time`):** cam2's display is ~17 ppm fast and
   drives every camera's HDMI, so each picture waits 0 to 16.7 ms for its slot of the 60 Hz grid and

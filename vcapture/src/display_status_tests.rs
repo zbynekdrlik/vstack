@@ -179,3 +179,17 @@ fn an_unknown_layout_without_a_framebuffer_is_not_connected() {
     d.note_framebuffer("/dev/fb0", 1920, 1080);
     assert!(d.snapshot(Instant::now()).connected());
 }
+
+/// vstack#178: whether the pictures are whole on the monitor, or can tear.
+#[test]
+fn video_json_names_how_the_picture_is_shown() {
+    let d = DisplayStatus::default();
+    let read = |d: &DisplayStatus| d.snapshot(Instant::now()).to_json()["presenter"].clone();
+    assert_eq!(read(&d), Value::Null);
+    d.note_presenter(Some(PresenterKind::Kms));
+    assert_eq!(read(&d), "kms");
+    d.note_presenter(Some(PresenterKind::Fbdev));
+    assert_eq!(read(&d), "fbdev");
+    d.note_stopped();
+    assert_eq!(read(&d), Value::Null);
+}

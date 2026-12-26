@@ -1,5 +1,6 @@
 use super::*;
 use crate::preview_layout::Rect;
+use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex};
 
 /// A 2x2 monitor on a card whose rows are 12 bytes apart. It reads its page all the time, so that
@@ -10,6 +11,10 @@ struct Monitor {
     reads: Option<(usize, Vec<u8>)>,
     /// Every picture it showed.
     showed: Vec<Vec<u8>>,
+    /// Fail the next turn.
+    broken: bool,
+    /// How often the card was given back.
+    given_back: usize,
 }
 
 struct FakeCard {
@@ -41,9 +46,24 @@ impl Pages for FakeCard {
                 "drawn into what the monitor reads"
             );
         }
+        if m.broken {
+            anyhow::bail!("no turn");
+        }
         m.reads = Some((i, self.memory[i].clone()));
         m.showed.push(self.memory[i].clone());
         Ok(())
+    }
+
+    fn label(&self) -> &str {
+        "a pretended card"
+    }
+}
+
+impl Drop for FakeCard {
+    fn drop(&mut self) {
+        let mut m = self.monitor.lock().unwrap();
+        m.given_back += 1;
+        m.reads = None;
     }
 }
 
@@ -79,4 +99,132 @@ fn the_monitor_never_reads_a_page_that_is_being_drawn() {
         );
         assert_eq!(m.showed.len(), picture as usize);
     }
+}
+
+/// A 2x2 framebuffer with the console's text (9) on it, and a card that is refused while `refuse`
+/// holds a reason. `asked` counts how often it was asked for.
+#[derive(Default)]
+struct Rig {
+    monitor: Arc<Mutex<Monitor>>,
+    refuse: Arc<Mutex<Option<&'static str>>>,
+    asked: Arc<Mutex<usize>>,
+}
+
+impl Rig {
+    fn screen(&self) -> (OperatorScreen<FakeCard>, std::fs::File) {
+        let file = tempfile::tempfile().unwrap();
+        file.write_all_at(&[9; 16], 0).unwrap();
+        let fb = FramebufferDisplay::over(file.try_clone().unwrap(), 2, 2, 8);
+        let (monitor, refuse) = (Arc::clone(&self.monitor), Arc::clone(&self.refuse));
+        let asked = Arc::clone(&self.asked);
+        let take = move |picture| {
+            assert_eq!(picture, (2, 2));
+            *asked.lock().unwrap() += 1;
+            match *refuse.lock().unwrap() {
+                Some(why) => anyhow::bail!(why),
+                None => Ok(FakeCard::new(&monitor)),
+            }
+        };
+        (OperatorScreen::with_card(fb, Box::new(take)), file)
+    }
+
+    fn asked(&self) -> usize {
+        *self.asked.lock().unwrap()
+    }
+}
+
+fn read(fb: &std::fs::File) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    fb.read_exact_at(&mut bytes, 0).unwrap();
+    bytes
+}
+
+const KMS: Option<PresenterKind> = Some(PresenterKind::Kms);
+const FBDEV: Option<PresenterKind> = Some(PresenterKind::Fbdev);
+
+#[test]
+fn the_picture_goes_to_the_card_and_the_console_under_it_is_black() {
+    let rig = Rig::default();
+    let (mut screen, fb) = rig.screen();
+    assert_eq!((screen.dimensions(), screen.presenter()), ((2, 2), None));
+    let now = Instant::now();
+    for picture in 1..=3 {
+        screen.show(&[all(&[picture; 16])], now).unwrap();
+        assert_eq!(screen.presenter(), KMS);
+        // black, so nothing old is left on the monitor when the program is killed
+        assert_eq!(read(&fb), [0; 16]);
+    }
+    assert_eq!(rig.asked(), 1, "taken once");
+    // what the console wrote since is gone when it has the monitor again
+    fb.write_all_at(&[9; 16], 0).unwrap();
+    drop(screen);
+    assert_eq!(read(&fb), [0; 16]);
+    let m = rig.monitor.lock().unwrap();
+    assert_eq!((m.showed.len(), m.given_back), (3, 1));
+}
+
+#[test]
+fn a_refused_card_leaves_the_picture_in_the_framebuffer_and_is_asked_for_again() {
+    let rig = Rig::default();
+    *rig.refuse.lock().unwrap() = Some("another program has it");
+    let (mut screen, fb) = rig.screen();
+    let t0 = Instant::now();
+    screen.show(&[all(&[1; 16])], t0).unwrap();
+    assert_eq!((read(&fb), screen.presenter()), ([1; 16], FBDEV));
+    *rig.refuse.lock().unwrap() = None;
+    let just_before = t0 + ASK_AGAIN - Duration::from_millis(1);
+    screen.show(&[all(&[2; 16])], just_before).unwrap();
+    assert_eq!((read(&fb), screen.presenter()), ([2; 16], FBDEV));
+    assert_eq!(rig.asked(), 1);
+    screen.show(&[all(&[3; 16])], t0 + ASK_AGAIN).unwrap();
+    assert_eq!((read(&fb), screen.presenter()), ([0; 16], KMS));
+    assert_eq!(rig.asked(), 2);
+}
+
+#[test]
+fn a_card_that_fails_is_given_back_and_taken_again_later() {
+    let rig = Rig::default();
+    let (mut screen, fb) = rig.screen();
+    let t0 = Instant::now();
+    screen.show(&[all(&[1; 16])], t0).unwrap();
+    rig.monitor.lock().unwrap().broken = true;
+    let failed = screen.show(&[all(&[2; 16])], t0);
+    assert_eq!(failed.unwrap_err().to_string(), "no turn");
+    assert_eq!(rig.monitor.lock().unwrap().given_back, 1);
+    rig.monitor.lock().unwrap().broken = false;
+    // the next picture is on the monitor at once, the way it was before vstack#178
+    screen.show(&[all(&[3; 16])], t0).unwrap();
+    assert_eq!((read(&fb), screen.presenter()), ([3; 16], FBDEV));
+    screen.show(&[all(&[4; 16])], t0 + ASK_AGAIN).unwrap();
+    assert_eq!((rig.asked(), screen.presenter()), (2, KMS));
+}
+
+/// The card drives the outputs it had when it was taken: a monitor that goes, comes, or moves to the
+/// other connector gives it back to the kernel, which lights what is there.
+#[test]
+fn another_monitor_takes_the_card_anew() {
+    let rig = Rig::default();
+    let (mut screen, _fb) = rig.screen();
+    let now = Instant::now();
+    let a = ["card0-HDMI-A-1".to_string()];
+    let given_back = || rig.monitor.lock().unwrap().given_back;
+    screen.note_monitors(Some(&a));
+    screen.show(&[all(&[1; 16])], now).unwrap();
+    screen.note_monitors(Some(&a));
+    screen.show(&[all(&[2; 16])], now).unwrap();
+    assert_eq!((rig.asked(), given_back()), (1, 0), "the same monitor");
+    screen.note_monitors(Some(&[]));
+    assert_eq!(given_back(), 1, "unplugged");
+    screen.note_monitors(Some(&a));
+    screen.show(&[all(&[3; 16])], now).unwrap();
+    assert_eq!((rig.asked(), given_back()), (2, 1), "plugged in again");
+    // also when the card was refused just now: another monitor is another answer
+    *rig.refuse.lock().unwrap() = Some("no monitor on it");
+    screen.note_monitors(Some(&["card0-HDMI-A-2".to_string()]));
+    screen.show(&[all(&[4; 16])], now).unwrap();
+    assert_eq!((rig.asked(), screen.presenter()), (3, FBDEV));
+    *rig.refuse.lock().unwrap() = None;
+    screen.note_monitors(None);
+    screen.show(&[all(&[5; 16])], now).unwrap();
+    assert_eq!((rig.asked(), screen.presenter()), (4, KMS));
 }

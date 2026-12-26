@@ -13,6 +13,7 @@ use crate::display::{connected_connectors, FramebufferDisplay, WholeScreen};
 use crate::display_status::{DisplayPhase, DisplayStatus};
 use crate::ndi::{HeldVideo, NdiFinder, ReceivedFrame, RecvOptions};
 use crate::ndi_library_choice::{NdiLibraryChoice, Receiver};
+use crate::operator_screen::OperatorScreen;
 use crate::preview_layout::{
     draw_faces, draw_panels, draw_scaled, draw_tiles, faces_log_line, feed_change, fetch_faces,
     fetch_panels, fresh_faces, panels_log_line, tile_due, tile_row_stride, write_error_due, Faces,
@@ -164,13 +165,24 @@ pub fn follows_strih_lan(preferred: &str) -> bool {
 /// vstack#106: read the connectors, note them for video.json, and whether to render (`None`, an
 /// unknown sysfs layout, renders: never silently go dark).
 fn poll_connectors(status: &DisplayStatus) -> bool {
+    note_connectors(status, connected_connectors(DRM_CLASS_DIR))
+}
+
+/// [`poll_connectors`] for `display`, which drives the monitors that are there (vstack#178).
+fn poll_monitors(display: &mut OperatorScreen, status: &DisplayStatus) -> bool {
     let connectors = connected_connectors(DRM_CLASS_DIR);
+    display.note_monitors(connectors.as_deref());
+    status.note_presenter(display.presenter());
+    note_connectors(status, connectors)
+}
+
+fn note_connectors(status: &DisplayStatus, connectors: Option<Vec<String>>) -> bool {
     let present = connectors.as_ref().is_none_or(|c| !c.is_empty());
     status.note_connectors(connectors);
     present
 }
 
-/// vstack#106: one framebuffer write, noted for video.json (a frame presented, or the error).
+/// vstack#106: one picture, noted for video.json (presented, or the error).
 fn note_write(status: &DisplayStatus, result: &Result<()>) {
     match result {
         Ok(()) => status.note_presented(std::time::Instant::now()),
@@ -180,21 +192,21 @@ fn note_write(status: &DisplayStatus, result: &Result<()>) {
 
 /// Show one received picture on the whole screen.
 fn show_frame(
-    display: &mut FramebufferDisplay,
+    display: &mut OperatorScreen,
     data: &[u8],
     width: u32,
     height: u32,
     fourcc: u32,
 ) -> Result<()> {
     let picture = WholeScreen::of(data, width, height, fourcc, display.dimensions());
-    display.show(&picture.parts())
+    display.show(&picture.parts(), Instant::now())
 }
 
 /// Issue 1501: show the local camera from `tap` while its switch says local. Returns when the
 /// switch moves on (or on shutdown). Renders only with a monitor present, and
 /// sleeps 10 ms when the tap holds no newer frame.
 fn render_local_preview(
-    display: &mut FramebufferDisplay,
+    display: &mut OperatorScreen,
     tap: &PreviewTap,
     running: &AtomicBool,
     connector_present: &mut bool,
@@ -208,7 +220,7 @@ fn render_local_preview(
     let mut last_check = std::time::Instant::now();
     while running.load(Ordering::Relaxed) && tap.switch().source() == PreviewSource::Local {
         if last_check.elapsed() >= std::time::Duration::from_secs(1) {
-            *connector_present = poll_connectors(status);
+            *connector_present = poll_monitors(display, status);
             status.note_phase(if *connector_present {
                 DisplayPhase::Local
             } else {
@@ -475,7 +487,7 @@ fn note_layout_turn(status: &DisplayStatus, shown: Result<()>, failed_turns: &mu
 /// Each camera picture shows the whole screen, with the newest tiles and panels ([`Screen::turn`]).
 #[allow(clippy::too_many_arguments)]
 fn render_camera_info(
-    display: &mut FramebufferDisplay,
+    display: &mut OperatorScreen,
     tap: &PreviewTap,
     running: &Arc<AtomicBool>,
     connector_present: &mut bool,
@@ -498,7 +510,7 @@ fn render_camera_info(
     let mut last_report = Instant::now();
     while running.load(Ordering::Relaxed) && tap.switch().source() == PreviewSource::CameraAndInfo {
         if last_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
-            *connector_present = poll_connectors(status);
+            *connector_present = poll_monitors(display, status);
             status.note_phase(if *connector_present {
                 DisplayPhase::CameraInfo
             } else {
@@ -565,7 +577,7 @@ fn render_camera_info(
         };
         if screen.turn(Instant::now(), camera, panels_new || tiles_new) {
             let parts = screen.parts().map_err(anyhow::Error::from);
-            let shown = parts.and_then(|parts| display.show(&parts));
+            let shown = parts.and_then(|parts| display.show(&parts, Instant::now()));
             note_layout_turn(status, shown, &mut failed_turns);
         }
         if tiles_new && screen.whole_tiles() {
@@ -717,7 +729,7 @@ pub fn run_display_loop(
         match FramebufferDisplay::open(&config.fb_device) {
             Ok(d) => {
                 tracing::info!("Framebuffer opened successfully");
-                display = d;
+                display = OperatorScreen::new(d);
                 break;
             }
             Err(e) => {
@@ -746,7 +758,7 @@ pub fn run_display_loop(
     // emits on an actual CHANGE, so a reconnect with an unchanged connector does NOT re-log — the
     // diagnostic is never spammed per reconnect (anti-flood, #130).
     // `None` (unknown sysfs layout) → render (never silently go dark).
-    let mut connector_present = poll_connectors(&status);
+    let mut connector_present = poll_monitors(&mut display, &status);
     let mut logged_connector_state: Option<bool> = None;
     log_connector_state(connector_present, &mut logged_connector_state);
 
@@ -797,7 +809,7 @@ pub fn run_display_loop(
         // unconditionally and only gated the *render*, wasting network/decode on every box
         // regardless of whether a monitor is attached). `None` (unknown sysfs layout) => treat
         // as present, same fail-safe as everywhere else in this function (never silently go dark).
-        connector_present = poll_connectors(&status);
+        connector_present = poll_monitors(&mut display, &status);
         log_connector_state(connector_present, &mut logged_connector_state);
         if !should_pull_ndi(connector_present) {
             status.note_phase(DisplayPhase::NoMonitor);
@@ -861,7 +873,7 @@ pub fn run_display_loop(
         // (re)connect (a monitor may have been (un)plugged during the gap); the shared
         // `logged_connector_state` (hoisted above the outer loop) means this only re-logs on
         // an actual change, never once per reconnect.
-        connector_present = poll_connectors(&status);
+        connector_present = poll_monitors(&mut display, &status);
         log_connector_state(connector_present, &mut logged_connector_state);
 
         // Inner display loop - runs until source disappears
@@ -879,7 +891,7 @@ pub fn run_display_loop(
 
                     // #135: re-poll connector presence ~once/sec.
                     if frames_this_connection.is_multiple_of(CONNECTOR_RECHECK_FRAMES) {
-                        connector_present = poll_connectors(&status);
+                        connector_present = poll_monitors(&mut display, &status);
                     }
 
                     // Debug: log fourcc on first frame
@@ -956,7 +968,7 @@ pub fn run_display_loop(
                     // vstack#106: keep video.json's connectors current while no frame comes
                     // (about once a second); the render gate itself is checked per frame above.
                     if no_frame_count.is_multiple_of(10) {
-                        connector_present = poll_connectors(&status);
+                        connector_present = poll_monitors(&mut display, &status);
                     }
 
                     // After 10 seconds (100 * 100ms) with no frames, reconnect.
@@ -1197,6 +1209,20 @@ mod tests {
             ("/dev/fb1", 12)
         );
         assert_eq!(cam2.source_name, "STRIH-SNV (2ME PGM)");
+    }
+
+    /// No monitor renders nothing; an unknown sysfs layout renders, never silently dark (vstack#106).
+    #[test]
+    fn the_connectors_decide_whether_to_render_and_stand_in_video_json() {
+        let status = DisplayStatus::default();
+        for (connectors, renders) in [
+            (Some(vec!["card0-HDMI-A-1".to_string()]), true),
+            (Some(vec![]), false),
+            (None, true),
+        ] {
+            assert_eq!(note_connectors(&status, connectors.clone()), renders);
+            assert_eq!(status.snapshot(Instant::now()).connectors, connectors);
+        }
     }
 
     /// vstack#119: video.json reads layout 3 like the other pictures: a showing is one presented

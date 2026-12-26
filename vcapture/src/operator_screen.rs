@@ -1,7 +1,25 @@
-//! vstack#178: the operator's monitor.
+//! vstack#178: the operator's monitor, which shows whole pictures only.
+//!
+//! Drawn straight into `/dev/fb0`, a picture is on the monitor while it is still being written: the
+//! monitor reads the memory 60 times a second, the drawing thread is interrupted by the capture, and
+//! the picture falls apart into lines, the new one above, the old one below. So a picture is drawn
+//! into a page of the graphics card the monitor does not read, and the monitor turns to it at its
+//! next refresh.
+//!
+//! The card is the kernel console's until it is taken over, and one program at a time may have it
+//! (DRM master). Where it cannot be had the picture goes to `/dev/fb0` as before, the reason is in
+//! the log, and the card is asked for again every [`ASK_AGAIN`]. `/dev/fb0` stays open in either
+//! case: camera-box's `rig-mode.sh` reads from it that the preview runs.
 
+use crate::card_pages::CardPages;
+use crate::display::FramebufferDisplay;
+use crate::presenter_kind::PresenterKind;
 use crate::preview_layout::Part;
 use anyhow::Result;
+use std::time::{Duration, Instant};
+
+/// How long the picture goes to `/dev/fb0` after the card was refused or failed.
+pub const ASK_AGAIN: Duration = Duration::from_secs(10);
 
 /// Two pages on a graphics card, one of which the monitor reads.
 pub trait Pages {
@@ -9,9 +27,11 @@ pub trait Pages {
     fn page(&mut self, i: usize) -> Result<(&mut [u8], usize)>;
     /// Have the monitor read page `i` from its next refresh on.
     fn turn_to(&mut self, i: usize) -> Result<()>;
+    /// The card and its monitors, for the log.
+    fn label(&self) -> &str;
 }
 
-/// The page to draw next.
+/// The card, and the page to draw next.
 struct Card<P> {
     pages: P,
     next: usize,
@@ -27,7 +47,140 @@ impl<P: Pages> Card<P> {
         for part in parts {
             part.draw(page, pitch)?;
         }
-        self.pages.turn_to(self.next)
+        self.pages.turn_to(self.next)?;
+        self.next = 1 - self.next;
+        Ok(())
+    }
+}
+
+/// Takes the card over for a picture of that many pixels.
+type Take<P> = Box<dyn FnMut((u32, u32)) -> Result<P>>;
+
+/// The operator's monitor.
+pub struct OperatorScreen<P: Pages = CardPages> {
+    fb: FramebufferDisplay,
+    take: Take<P>,
+    card: Option<Card<P>>,
+    /// The card is not asked for before this.
+    ask_at: Option<Instant>,
+    /// Why the card was not had when it was last asked for.
+    refused: Option<String>,
+    /// The connectors with a monitor when last looked.
+    monitors: Option<Vec<String>>,
+    shown: Option<PresenterKind>,
+}
+
+impl OperatorScreen {
+    /// The monitor behind `fb`, shown through the graphics card.
+    pub fn new(fb: FramebufferDisplay) -> Self {
+        Self::with_card(fb, Box::new(CardPages::take_over))
+    }
+}
+
+impl<P: Pages> OperatorScreen<P> {
+    fn with_card(fb: FramebufferDisplay, take: Take<P>) -> Self {
+        Self {
+            fb,
+            take,
+            card: None,
+            ask_at: None,
+            refused: None,
+            monitors: None,
+            shown: None,
+        }
+    }
+
+    /// The size of a picture that fills the monitor.
+    pub fn dimensions(&self) -> (u32, u32) {
+        self.fb.dimensions()
+    }
+
+    /// What showed the last picture: the card's pages, or the framebuffer the monitor reads.
+    pub fn presenter(&self) -> Option<PresenterKind> {
+        self.shown
+    }
+
+    /// Show the picture made of `parts`, which cover the whole screen.
+    pub fn show(&mut self, parts: &[Part], now: Instant) -> Result<()> {
+        if self.card.is_none() && self.ask_at.is_none_or(|at| now >= at) {
+            self.ask_for_the_card(now);
+        }
+        let Some(card) = &mut self.card else {
+            self.fb.show(parts)?;
+            self.shown = Some(PresenterKind::Fbdev);
+            return Ok(());
+        };
+        if let Err(e) = card.show(parts) {
+            tracing::warn!(
+                "preview: the graphics card failed ({e:#}); the picture goes to the framebuffer, where it can tear (vstack#178)"
+            );
+            self.let_go();
+            self.ask_at = Some(now + ASK_AGAIN);
+            return Err(e);
+        }
+        self.shown = Some(PresenterKind::Kms);
+        Ok(())
+    }
+
+    /// `monitors`: the connectors with a monitor now (None: unknown). The card drives the outputs it
+    /// had when it was taken, so a change gives it back, and the next picture takes it anew.
+    pub fn note_monitors(&mut self, monitors: Option<&[String]>) {
+        if self.monitors.as_deref() != monitors {
+            self.let_go();
+            self.ask_at = None;
+            self.monitors = monitors.map(<[String]>::to_vec);
+        }
+    }
+
+    fn ask_for_the_card(&mut self, now: Instant) {
+        // The console's outputs are what is taken over, and a monitor that was plugged in while a
+        // program had the card is lit by the kernel only when it is asked to.
+        if let Err(e) = self.fb.light_up() {
+            tracing::debug!("preview: the console's outputs were not lit: {e:#}");
+        }
+        match (self.take)(self.fb.dimensions()) {
+            Ok(pages) => {
+                tracing::info!(
+                    "preview: shown through the graphics card, whole pictures only: {} (vstack#178)",
+                    pages.label()
+                );
+                self.card = Some(Card::new(pages));
+                (self.ask_at, self.refused) = (None, None);
+                // what the monitor shows when this program ends without giving the card back
+                self.clear_fb();
+            }
+            Err(e) => {
+                let why = format!("{e:#}");
+                if self.refused.as_ref() != Some(&why) {
+                    tracing::warn!(
+                        "preview: the graphics card cannot be taken ({why}); the picture goes to the framebuffer, where it can tear (vstack#178)"
+                    );
+                }
+                self.refused = Some(why);
+                self.ask_at = Some(now + ASK_AGAIN);
+            }
+        }
+    }
+
+    /// Give the card back to the kernel's console, over a black framebuffer.
+    fn let_go(&mut self) {
+        if let Some(card) = self.card.take() {
+            self.clear_fb();
+            tracing::info!("preview: the graphics card is given back");
+            drop(card);
+        }
+    }
+
+    fn clear_fb(&mut self) {
+        if let Err(e) = self.fb.clear() {
+            tracing::warn!("preview: the framebuffer was not cleared: {e:#}");
+        }
+    }
+}
+
+impl<P: Pages> Drop for OperatorScreen<P> {
+    fn drop(&mut self) {
+        self.let_go();
     }
 }
 

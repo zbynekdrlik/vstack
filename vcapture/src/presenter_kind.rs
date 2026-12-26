@@ -49,6 +49,15 @@ impl PresenterKind {
             other => anyhow::bail!("unknown --presenter '{}' (use auto|kms|fbdev)", other),
         }
     }
+
+    /// The word [`PresenterKind::parse`] takes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PresenterKind::Auto => "auto",
+            PresenterKind::Kms => "kms",
+            PresenterKind::Fbdev => "fbdev",
+        }
+    }
 }
 
 /// The outcome of resolving a requested [`PresenterKind`] against whether the KMS presenter could
@@ -189,6 +198,17 @@ mod tests {
             "no digits after 'card' -> None"
         );
         assert_eq!(drm_card_index("cardX"), None, "non-numeric suffix -> None");
+    }
+
+    #[test]
+    fn a_kinds_word_parses_back_to_it() {
+        for kind in [
+            PresenterKind::Auto,
+            PresenterKind::Kms,
+            PresenterKind::Fbdev,
+        ] {
+            assert_eq!(PresenterKind::parse(kind.as_str()).unwrap(), kind);
+        }
     }
 
     #[test]

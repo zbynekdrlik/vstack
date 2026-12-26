@@ -10,7 +10,10 @@ use crate::preview_layout::{Part, Rect};
 
 // Framebuffer ioctl constants
 const FBIOGET_VSCREENINFO: libc::c_ulong = 0x4600;
+const FBIOPUT_VSCREENINFO: libc::c_ulong = 0x4601;
 const FBIOGET_FSCREENINFO: libc::c_ulong = 0x4602;
+/// Set the mode also when it is the one already set.
+const FB_ACTIVATE_FORCE: u32 = 128;
 
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
@@ -75,6 +78,15 @@ struct FbFixScreenInfo {
     reserved: [u16; 2],
 }
 
+fn var_screen_info(file: &File) -> Result<FbVarScreenInfo> {
+    let mut vinfo = FbVarScreenInfo::default();
+    // SAFETY: the ioctl fills one struct of the kernel's layout.
+    if unsafe { libc::ioctl(file.as_raw_fd(), FBIOGET_VSCREENINFO, &mut vinfo) } < 0 {
+        anyhow::bail!("Failed to get framebuffer variable info");
+    }
+    Ok(vinfo)
+}
+
 /// The kernel's framebuffer, the one memory the monitor reads while nobody holds its card.
 pub struct FramebufferDisplay {
     file: File,
@@ -93,18 +105,11 @@ impl FramebufferDisplay {
             .open(device)
             .with_context(|| format!("Failed to open framebuffer: {}", device))?;
 
-        let fd = file.as_raw_fd();
-
-        // Get variable screen info
-        let mut vinfo = FbVarScreenInfo::default();
-        let ret = unsafe { libc::ioctl(fd, FBIOGET_VSCREENINFO, &mut vinfo) };
-        if ret < 0 {
-            anyhow::bail!("Failed to get framebuffer variable info");
-        }
+        let vinfo = var_screen_info(&file)?;
 
         // Get fixed screen info
         let mut finfo = FbFixScreenInfo::default();
-        let ret = unsafe { libc::ioctl(fd, FBIOGET_FSCREENINFO, &mut finfo) };
+        let ret = unsafe { libc::ioctl(file.as_raw_fd(), FBIOGET_FSCREENINFO, &mut finfo) };
         if ret < 0 {
             anyhow::bail!("Failed to get framebuffer fixed info");
         }
@@ -139,6 +144,18 @@ impl FramebufferDisplay {
     pub fn show(&mut self, parts: &[Part]) -> Result<()> {
         for part in parts {
             part.write_at(&self.file, self.line_length as usize)?;
+        }
+        Ok(())
+    }
+
+    /// Have the kernel set its console's outputs again, unchanged: that lights a monitor that was
+    /// plugged in while a program had the graphics card. Refused while one has it.
+    pub fn light_up(&self) -> Result<()> {
+        let mut vinfo = var_screen_info(&self.file)?;
+        vinfo.activate = FB_ACTIVATE_FORCE;
+        // SAFETY: the ioctl reads and fills the one struct.
+        if unsafe { libc::ioctl(self.file.as_raw_fd(), FBIOPUT_VSCREENINFO, &mut vinfo) } < 0 {
+            return Err(std::io::Error::last_os_error()).context("set the framebuffer's mode");
         }
         Ok(())
     }
