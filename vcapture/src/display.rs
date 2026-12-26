@@ -180,6 +180,8 @@ impl WholeScreen {
     /// stays 1:1, a larger one is scaled down to fit.
     pub fn of(data: &[u8], width: u32, height: u32, fourcc: u32, screen: (u32, u32)) -> Self {
         let mut bgra = to_bgra(data, width, height, fourcc);
+        // a picture that came cut off is black where it ends
+        bgra.resize(width as usize * height as usize * 4, 0);
         let (w, h) = clamp_render_dims(width, height, screen.0, screen.1);
         if (w, h) != (width, height) {
             bgra = scale_nearest_neighbor(&bgra, width, height, w, h);

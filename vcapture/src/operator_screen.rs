@@ -12,7 +12,7 @@
 //! case: camera-box's `rig-mode.sh` reads from it that the preview runs.
 
 use crate::card_pages::CardPages;
-use crate::display::{connected_connectors, FramebufferDisplay, WholeScreen};
+use crate::display::{plugged_connectors, FramebufferDisplay, WholeScreen};
 use crate::presenter_kind::PresenterKind;
 use crate::preview_layout::Part;
 use anyhow::Result;
@@ -130,7 +130,7 @@ impl<P: Pages> OperatorScreen<P> {
     /// had when it was taken, so another set of monitors gives it back: the kernel's console lights
     /// what is there, and the next picture takes the card anew.
     pub fn look_at_monitors(&mut self, drm_class_dir: &str) {
-        let monitors = connected_connectors(drm_class_dir);
+        let monitors = plugged_connectors(drm_class_dir);
         if self.monitors != monitors {
             self.let_go();
             self.ask_at = None;
@@ -160,9 +160,11 @@ impl<P: Pages> OperatorScreen<P> {
 
     /// The picture goes to the framebuffer for a while; said once for each reason.
     fn do_without(&mut self, now: Instant, why: String) {
-        tracing::warn!(
-            "preview: {why}; the picture goes to the framebuffer, where it can tear (vstack#178)"
-        );
+        if self.refused.as_ref() != Some(&why) {
+            tracing::warn!(
+                "preview: {why}; the picture goes to the framebuffer, where it can tear (vstack#178)"
+            );
+        }
         self.refused = Some(why);
         self.ask_at = Some(now + ASK_AGAIN);
     }
