@@ -177,6 +177,8 @@ pub struct StartMark {
     path: &'static CStr,
     /// When the starts began that hold the mark up, the oldest first.
     starts: Mutex<Vec<i64>>,
+    /// With the program's start.
+    made: Instant,
 }
 
 /// The mark is up until this is dropped, or until the last of them is. It stays for good when this
@@ -236,7 +238,21 @@ impl StartMark {
             file,
             path: Box::leak(path.into_boxed_c_str()),
             starts: Mutex::new(Vec::new()),
+            made: Instant::now(),
         }
+    }
+
+    /// The same as if it were made `ago`.
+    #[cfg(test)]
+    pub(crate) fn made(mut self, ago: Duration) -> Self {
+        self.made -= ago;
+        self
+    }
+
+    /// How long ago it was made.
+    #[allow(dead_code)]
+    pub(crate) fn age(&self) -> Duration {
+        self.made.elapsed()
     }
 
     pub fn end(&self) -> End {

@@ -22,6 +22,10 @@ use std::time::{Duration, Instant};
 /// A library that crashes on something it does for the first time does so by then.
 pub const CRASHES_WITHIN: Duration = Duration::from_secs(3);
 
+/// How long after its start a program that is nothing without its NDI tries a library again that ended the
+/// one before it. Its API answers until then.
+pub const AGAIN_AFTER: Duration = Duration::from_secs(60);
+
 /// What a library that receives does for the first time, in this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum First {
@@ -111,6 +115,11 @@ impl NdiLibraryChoice {
         choice
     }
 
+    /// [`Self::under`] for a program that has nstack and nothing to take its place.
+    pub fn only_nstack(mark: Arc<StartMark>) -> Self {
+        Self::under(mark, Library::Nstack)
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -138,7 +147,7 @@ impl NdiLibraryChoice {
     pub fn open<S, E: Display>(
         &self,
         mut open: impl FnMut(Library) -> Result<S, E>,
-    ) -> Result<S, E> {
+    ) -> Result<S, String> {
         let (wanted, mut refused) = {
             let s = self.lock();
             (s.wanted, s.refused.clone().filter(|_| !s.tries_again()))
@@ -152,7 +161,7 @@ impl NdiLibraryChoice {
                 Err(e) => refused = Some(Refused::Failed(e)),
             }
         }
-        let sender = open(Library::Sdk)?;
+        let sender = open(Library::Sdk).map_err(|e| format!("{e:#}"))?;
         self.note(wanted, Library::Sdk, refused);
         Ok(sender)
     }
@@ -510,7 +519,7 @@ mod tests {
             tried.push(l);
             Err::<(), _>("no SDK")
         };
-        assert_eq!(c.open(no), Err("no SDK"));
+        assert_eq!(c.open(no), Err("no SDK".into()));
         assert_eq!(tried, [Sdk], "once");
         assert_eq!(c.now(), (None, None));
     }
@@ -737,5 +746,113 @@ mod tests {
         });
         assert_eq!(c.now(), (Some(Nstack), None));
         assert_eq!(changed(&c), Some((Sdk, Ok(()))));
+    }
+
+    /// A program's end that has nstack and nothing else, with the folder of its mark.
+    fn only(end: End) -> (NdiLibraryChoice, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = StartMark::new(end, dir.path().join("mark"));
+        (NdiLibraryChoice::only_nstack(Arc::new(mark)), dir)
+    }
+
+    /// The same after nstack ended the process that began `ago`.
+    fn ended(end: End, ago: Duration) -> (NdiLibraryChoice, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mark"), "nstack").unwrap();
+        let mark = StartMark::new(end, dir.path().join("mark")).made(ago);
+        (NdiLibraryChoice::only_nstack(Arc::new(mark)), dir)
+    }
+
+    const NO_FILE: &str = "nstack cannot be used: no file";
+
+    #[test]
+    fn with_nothing_in_its_place_a_missing_library_is_told_and_tried_again() {
+        let (c, dir) = only(End::Sender);
+        let asked = RefCell::new(Vec::new());
+        let open = |there: bool| {
+            c.open(|library| {
+                asked.borrow_mut().push(library);
+                there.then_some(library).ok_or("no file")
+            })
+        };
+        assert_eq!(
+            [open(false), open(false)],
+            [Err(NO_FILE.into()), Err(NO_FILE.into())]
+        );
+        assert_eq!(
+            asked.take(),
+            [Nstack; 2],
+            "never another, and again each time"
+        );
+        assert_eq!(c.now(), (None, Some(NO_FILE.into())));
+        assert_eq!(c.problem(), Some(NO_FILE.into()));
+        assert!(c.lock().told.is_some(), "the log has it");
+        assert_eq!(open(true), Ok(Nstack));
+        assert_eq!((c.now(), c.problem()), ((Some(Nstack), None), None));
+        assert!(c.lock().told.is_none(), "the next one is news");
+        assert!(!dir.path().join("mark").exists());
+    }
+
+    #[test]
+    fn with_nothing_in_its_place_a_library_that_ended_a_camera_waits_for_somebody() {
+        for (end, how) in [
+            (End::Sender, "switch the NDI output off and on"),
+            (End::Monitor, "switch the camera off and on"),
+        ] {
+            let (c, _dir) = ended(end, Duration::from_secs(3600));
+            let never = |_| -> Result<(), String> { panic!("it would end the program again") };
+            let why = c.open(never).unwrap_err();
+            assert!(why.starts_with("nstack cannot be used: its last start ended"));
+            assert!(why.contains(how), "{why}");
+            assert_eq!(c.for_search(never), Nstack, "there is no other");
+            // the function ends for a reason of its own, and starts again
+            c.stopped();
+            assert_eq!(c.open(never), Err(why));
+            c.want(Nstack);
+            assert_eq!(c.open(there), Ok(Nstack));
+        }
+    }
+
+    #[test]
+    fn with_nothing_in_its_place_what_is_all_there_is_tries_again_by_itself() {
+        let never = |_| -> Result<(), String> { panic!("not so soon") };
+        let (c, _dir) = ended(End::Screens, AGAIN_AFTER - Duration::from_secs(5));
+        assert_eq!(c.for_search(never), Nstack);
+        let why = c.problem().unwrap();
+        assert!(
+            why.ends_with("it is tried again 60 s after the start"),
+            "{why}"
+        );
+        let (c, dir) = ended(End::Screens, AGAIN_AFTER);
+        let load = |library| {
+            assert!(dir.path().join("mark").exists());
+            there(library).map(drop)
+        };
+        assert_eq!(c.for_search(load), Nstack);
+        assert_eq!((c.now(), c.problem()), ((Some(Nstack), None), None));
+        assert!(!dir.path().join("mark").exists());
+    }
+
+    #[test]
+    fn with_nothing_in_its_place_a_receiver_never_moves_on() {
+        let (c, _dir) = only(End::Monitor);
+        let tried = Cell::new(0);
+        let refuse = |_| {
+            tried.set(tried.get() + 1);
+            Err::<(), _>("no file")
+        };
+        assert_eq!([c.for_search(refuse), c.for_search(refuse)], [Nstack; 2]);
+        assert_eq!(tried.get(), 2);
+        assert_eq!(c.receives(), (None, Some(NO_FILE.into())));
+        assert!(!c.moves_on(Nstack));
+        // it opened, and fails later
+        assert_eq!(c.for_search(|l| there(l).map(drop)), Nstack);
+        assert_eq!(c.receives(), (Some(Nstack), None));
+        c.failed(Nstack, First::Receiver, "no receiver");
+        let why = "nstack cannot be used: no receiver";
+        assert_eq!(c.receives(), (None, Some(why.into())));
+        assert!(!c.moves_on(Nstack));
+        assert_eq!(c.for_search(|l| there(l).map(drop)), Nstack);
+        assert_eq!(c.receives(), (Some(Nstack), None), "tried again");
     }
 }
