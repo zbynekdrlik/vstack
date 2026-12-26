@@ -1,7 +1,7 @@
 //! The CPU cores the service runs on (vstack#51, cam1 finding 10.12.2026: vdisplay's threads on
 //! the core of the grabber's xhci IRQ cost camera-box's capture ~3 % of its frames). The config's
 //! `cpus` (a box setting dcontroller sets) is applied live with `sched_setaffinity` to every
-//! thread of the process (`/proc/self/task`), the NDI SDK's own included. A new thread inherits
+//! thread of the process (`/proc/self/task`), the NDI library's own included. A new thread inherits
 //! its creator's set, and a pass every [`REAPPLY`] catches one made while a walk ran. `None` =
 //! the cores the process was started with (its unit's `CPUAffinity`), read once at start.
 //!

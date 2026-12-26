@@ -15,7 +15,7 @@ pub const FOURCC_UYVY: u32 = u32::from_le_bytes(*b"UYVY");
 
 /// The output buffers' pixel format (vstack#51). A packed 4:2:2 one moves half the bytes of
 /// XRGB8888 through the draw and the scanout (4 MB instead of 8 MB per 1080p frame), and NDI's
-/// codec decodes to UYVY itself, so the SDK converts nothing.
+/// codec decodes to UYVY itself, so the library converts nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutFormat {
     /// 4 bytes a pixel, the BGRX bytes as they come.
@@ -52,7 +52,7 @@ impl OutFormat {
         }
     }
 
-    /// Packed 4:2:2 YUV: the receiver then asks the SDK for UYVY.
+    /// Packed 4:2:2 YUV: the receiver then asks the library for UYVY.
     pub fn is_yuv(self) -> bool {
         self != Self::Xrgb8888
     }

@@ -884,7 +884,7 @@ fn a_copied_frame_is_drawn_as_it_is() {
     assert_eq!(p.data, &[9; 32][..]);
 }
 
-/// vstack#51: a source that goes lets its held frames go (each lent SDK frame keeps its receiver
+/// vstack#51: a source that goes lets its held frames go (each lent frame keeps its receiver
 /// connected); the delay line works on after.
 #[test]
 fn clear_lets_every_held_frame_go() {

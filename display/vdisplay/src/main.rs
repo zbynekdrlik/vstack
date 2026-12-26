@@ -128,7 +128,7 @@ async fn run() -> Result<()> {
     );
     let (tx, rx) = watch::channel(config.clone());
     // the CPU set first (vstack#51): every thread made after this inherits it, and it is kept
-    // on each applied config and re-applied every few seconds (the NDI SDK's own threads)
+    // on each applied config and re-applied every few seconds (the NDI library's own threads)
     let cpus = Arc::new(vdisplay::cpus::Affinity::new(Arc::new(
         vdisplay::cpus::Proc,
     )));

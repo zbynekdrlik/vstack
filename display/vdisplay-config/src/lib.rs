@@ -644,7 +644,7 @@ pub struct Totals {
     #[serde(default)]
     pub minor_faults: u64,
     /// The process's CPU time since it started (µs, getrusage user + system, every thread: the
-    /// NDI SDK's decode threads too, vstack#51).
+    /// NDI library's decode threads too, vstack#51).
     #[serde(default)]
     pub cpu_us: u64,
 }
@@ -725,7 +725,7 @@ pub struct Status {
     #[serde(default)]
     pub console_error: Option<String>,
     /// The process's CPU use over the last period (%, 100 = one core busy, every thread: the NDI
-    /// SDK's decode threads too, vstack#51).
+    /// library's decode threads too, vstack#51).
     #[serde(default)]
     pub cpu_pct: f64,
     /// The process's minor page faults per second over the last period (vstack#51).

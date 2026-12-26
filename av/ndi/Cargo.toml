@@ -2,7 +2,7 @@
 name = "av-ndi"
 version.workspace = true
 edition.workspace = true
-description = "The cambox NDI side (camera-box #1487, vstack #8 batch 2): the NDI sender and receiver over the runtime-loaded NDI SDK, and the pure send-stagger, re-announce and preview-source decisions"
+description = "The cambox NDI side (camera-box #1487, vstack #8 batch 2): the NDI sender and receiver over a library loaded at run time, nstack or the NDI SDK, and the pure send-stagger, re-announce and preview-source decisions"
 license.workspace = true
 publish = false
 

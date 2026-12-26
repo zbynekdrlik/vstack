@@ -1,7 +1,7 @@
 //! Draw on arrival (vstack#51, ROZHODNUTÉ 9.12.2026). On cam1 the picture's wait for the sound
-//! (84-108 ms) was the factor in camera-box's capture loss: a held SDK frame was drawn ~100 ms
-//! after decode (read from DRAM, not cache) and the SDK decoded into 3-5 buffers in turn. So a
-//! frame is drawn into an output buffer the moment it arrives and its SDK buffer goes back at
+//! (84-108 ms) was the factor in camera-box's capture loss: a held frame was drawn ~100 ms
+//! after decode (read from DRAM, not cache) and the library decoded into 3-5 buffers in turn. So a
+//! frame is drawn into an output buffer the moment it arrives and its lent buffer goes back at
 //! once; the DRAWN buffers are the delay line ([`crate::pipeline::Shared`] of [`Drawn`]), and a
 //! flip thread scans the due one out. The copy is paced in strips across the slack the wait
 //! gives ([`pace`]), and across [`PACE_MIN`] when there is none, so it is never one memory
@@ -67,7 +67,7 @@ impl<F> Mailbox<F> {
         drop(slot);
         self.ready.notify_one();
         counters.lose(Lost::Arrival, over as u64);
-        // the replaced frames (SDK buffers) go back here, outside the lock
+        // the replaced frames (lent buffers) go back here, outside the lock
         drop((older, old));
     }
 
@@ -198,7 +198,7 @@ pub fn pool_max(buffer_bytes: usize) -> usize {
 }
 
 /// A drawn (or scanned-out) output buffer: its index, its size, when its copy took; dropping it
-/// gives the buffer back to its pool. The delay line holds these instead of SDK frames.
+/// gives the buffer back to its pool. The delay line holds these instead of lent frames.
 pub struct Drawn {
     pub idx: usize,
     pub bytes: usize,
@@ -406,7 +406,7 @@ impl Default for Drawer {
 
 impl Drawer {
     /// Draw `frame` into a free buffer of `out` (made when none is free, up to `pool`'s bound),
-    /// paced across the picture's wait `hold` ([`pace`]); the frame (the SDK's buffer) goes
+    /// paced across the picture's wait `hold` ([`pace`]); the frame (the library's buffer) goes
     /// back the moment it is drawn, whatever the wait. `Some` = the drawn buffer for the delay
     /// line; `None` = nothing to show (not drawable: `video_unreadable`; no buffer:
     /// `video_dropped`).
@@ -429,7 +429,7 @@ impl Drawer {
             self.sleep,
             self.now,
         );
-        // the SDK's buffer goes back the moment it is drawn
+        // the library's buffer goes back the moment it is drawn
         drop(frame);
         match copy {
             Some(t) => {

@@ -364,7 +364,7 @@ pub trait DelayItem {
     fn wait(&self) -> Duration;
 }
 
-/// A picture the screen can draw: the SDK's own buffer ([`HeldVideo`], drawn without a copy and
+/// A picture the screen can draw: the library's own buffer ([`HeldVideo`], drawn without a copy and
 /// freed when dropped, vstack#51) or a copied frame.
 pub trait VideoFrame {
     fn fourcc(&self) -> u32;
@@ -426,7 +426,7 @@ pub struct Shared<F = Drawn> {
     /// The wait the alignment asks for (µs, 0..=MAX_PICTURE_HOLD).
     pub hold_target_us: AtomicI64,
     /// What the last output opened scans out ([`OutputKind`] as u8, vstack#51): the input asks
-    /// the SDK for UYVY while it is YUV. Kept while the output is down, so a flapping sink does
+    /// the library for UYVY while it is YUV. Kept while the output is down, so a flapping sink does
     /// not reconnect the input. Or [`NEVER_OPENED`]: no output has opened yet and the last open
     /// failed (vstack#67), so a receiver shared with other screens leaves it out of its format
     /// choice. One atomic, so a reader never sees the two half set (vstack#67 review).
@@ -647,7 +647,7 @@ impl<F: DelayItem> Shared<F> {
         self.hold_target_us.swap(us, Ordering::Relaxed) != us
     }
 
-    /// Let every held frame go (the source is gone: a lent SDK frame would keep its receiver
+    /// Let every held frame go (the source is gone: a lent frame would keep its receiver
     /// connected while no screen takes it); the deque keeps its room.
     pub fn clear(&self) {
         self.held.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -832,9 +832,9 @@ fn connect<'a>(
     )
 }
 
-/// A picture as a receiver hands it to a screen (vstack#67): the SDK's buffer itself when one
+/// A picture as a receiver hands it to a screen (vstack#67): the library's buffer itself when one
 /// screen shows the source (no allocation per frame, as before), shared by an `Arc` (one small
-/// allocation per frame, never a copy) when several do; the SDK gets it back after the last.
+/// allocation per frame, never a copy) when several do; the library gets it back after the last.
 pub enum Frame<T = HeldVideo> {
     One(T),
     Shared(Arc<T>),
@@ -1048,7 +1048,7 @@ fn reset<F>(sink: &Sink<F>) {
     c.set_source(None);
     c.set_receive(None);
     c.set_ndi_frame(None);
-    // the old source's frames go with it (an SDK buffer holds its receiver open)
+    // the old source's frames go with it (a lent buffer holds its receiver open)
     sink.arrivals.clear();
     sink.shared.clear();
     // and its queued sound: none of it plays before the next source's (the floor's sizes too)
@@ -1090,7 +1090,7 @@ pub fn assign<F>(sink: &Sink<F>, id: u64) {
     sink.owner.lock().assigned = id;
 }
 
-/// Hand a picture to the screens of `sinks` given to receiver `id`: one SDK buffer, shared by
+/// Hand a picture to the screens of `sinks` given to receiver `id`: one lent buffer, shared by
 /// an `Arc` when several show it, never a copy, and no allocation for one screen. The check and
 /// the put are one step under each screen's owner lock: a screen given to another receiver
 /// gets nothing (a stale count only means a share that drops).
@@ -1230,7 +1230,7 @@ pub fn first_yuv<'a, F: DelayItem + 'a>(
 }
 
 /// One receiver's thread (vstack#67): connect to `video`'s source and stream, hand each picture
-/// to every screen in `sinks` (one SDK buffer, no copy) and the sound to each screen's own
+/// to every screen in `sinks` (one lent buffer, no copy) and the sound to each screen's own
 /// queue; follow `sinks` live; reconnect on silence or a format change. Ends when `running`
 /// clears. `library` says whether the library can be used.
 pub fn run_feed(
@@ -1343,7 +1343,7 @@ pub fn run_feed(
                 converted,
             );
             if want != rx.options() {
-                // the outputs opened in another format: ask the SDK for the one they scan out
+                // the outputs opened in another format: ask the library for the one they scan out
                 tracing::info!(
                     "input: the outputs now take {}, reconnecting",
                     want.color.name()
@@ -1363,7 +1363,7 @@ pub fn run_feed(
                     tracing::warn!("{line}");
                 }
             }
-            // held: the picture is drawn from the SDK's buffer, no copy (vstack#51)
+            // held: the picture is drawn from the library's buffer, no copy (vstack#51)
             let got = match rx.capture_held(40) {
                 Ok(g) => g,
                 Err(e) => {
@@ -1395,7 +1395,7 @@ pub fn run_feed(
                         }
                     }
                     // one buffer for every screen (vstack#67): each drawer gives its share
-                    // back at once, the SDK gets it after the last; only to the screens this
+                    // back at once, the library gets it after the last; only to the screens this
                     // receiver still feeds (a moved one is another's)
                     deliver_video(id, fed.iter().map(|f| &*f.sink), &show, frame, last_frame);
                 }
@@ -1586,7 +1586,7 @@ pub fn flip_frames(
 }
 
 /// The drawer of one open: each arriving frame drawn into a free output buffer ([`Drawer`]),
-/// its SDK buffer given back at once, the drawn buffer handed to the delay line. Returns on
+/// its lent buffer given back at once, the drawn buffer handed to the delay line. Returns on
 /// `stop`.
 pub fn draw_frames<F: VideoFrame>(
     out: &impl Canvas,

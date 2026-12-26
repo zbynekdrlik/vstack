@@ -85,46 +85,39 @@ paths:
   `ProtectSystem=strict`: without camera-box's `ReadWritePaths` a PUT answers 500, and without its
   `After=cambox-state.service` a boot may miss the file (camera-box#1643). `resend_hold_ms`
   must equal the receiver's own reserve, so it changes with the strih.
-- **`ndi.library`** in the same config (vstack#154, v1.9.43): `nstack` (default since v2.0.4) | `sdk`, which library
-  sends the camera's NDI. **The SDK's sender can end vcapture** (vstack#101): a receiver that goes while the greeting still runs
-  makes its thread `ndis:recv` throw `std::system_error` (`Invalid argument`), which nothing of ours can catch. On dev1 loops
-  that open a connection and close it ended a sender of 6.3.2 within seconds, on one core faster; receivers that come and
-  go in the regular way never did. nstack 0.4.0 to 0.5.5 stood the same. av-ndi's `library_choice` holds the wish, what sends and why not (for vdisplay too); the `ndi-send`
-  thread follows it between two frames (`NdiSender::change_library`, on a thread of its own with the
-  cores and the nice of the start, `AtTheStart`). That look counts as busy for the wedge check (exit 82).
-  Any library but the SDK starts under a mark (`ndi-library-starts` beside the config) and with a limit of
-  10 s, then `_exit(82)` (av-ndi's `start_mark.rs`): a vcapture that finds the mark uses the SDK until the library is
-  chosen anew (`sdk`, then `nstack`). A limit that goes on inside the process does not hold: a library that
-  hangs has av-ndi's lock `TURN` or the loader's, and the SDK waits too. The limit is a system timer, not a thread:
-  a new thread takes the loader's lock before it counts. A crash later, while it sends, restarts vcapture
-  each time, up to the unit's `StartLimitBurst`.
-  A library that was refused with an error is tried again when it is chosen anew or the camera is switched on. nstack's file is not in the release: `NSTACK_DIR` or `/usr/lib/nstack`. Once opened it stays in memory (`-z nodelete`):
-  a file replaced at the same path counts after a restart of vcapture, and until then the old one keeps a read-only root writable
-  (`mount point is busy`, cam3 and cam5, 24.12.2026). Without it
-  the SDK sends and the status warns (`ndi_library` says what sends). In burn mode it is read at the start
-  only. The saved file has the `ndi` key only when it is not the default, because versions before 1.9.43
-  refuse it and would lose the JPEG XS target. From 1.9.43 on the file is read by `CameraConfig::from_file`
-  (`rig_service::take_unknown`), a PUT stays strict.
+- **nstack, the one library for NDI** (vstack#154, alone since v2.3.0), at both ends: the camera's NDI (`ndi_library`
+  in the status) and the operator's monitor (`ndi_monitor_library`), each an `NdiLibraryChoice::only_nstack` with a mark
+  file of its own beside the config (`ndi-library-starts`, `ndi-monitor-library-starts`). The keys `ndi.library` and
+  `ndi.monitor_library` are retired: read whatever they say, never written. Its file is not in the release:
+  `NSTACK_DIR` or `/usr/lib/nstack`, and it must lie there BEFORE a camera gets v2.3.0. **A library that cannot be used costs
+  the camera its NDI and nothing else**: the capture side and JPEG XS start and go on, the status warns, and it is
+  tried again (the sender every `TRY_AGAIN`, the monitor before each search). Once opened it stays in memory
+  (`-z nodelete`): a file replaced at the same path counts after a restart of vcapture, and until then the old one keeps a
+  read-only root writable (`mount point is busy`, cam3 and cam5, 24.12.2026).
+  Why not the closed SDK: its sender ends vcapture (vstack#101) when a receiver goes while the greeting still runs (its thread
+  `ndis:recv` throws `std::system_error`, which nothing of ours can catch).
+  It starts under its mark and with a limit of 10 s, then `_exit(82)` (av-ndi's `start_mark.rs`). A vcapture that finds the
+  mark leaves it alone until somebody switches the NDI output or the camera off and on (`ConfigApi::switched_off`); a
+  capture side that ends by itself is no such switch. A limit that goes on inside the process does not hold: a
+  library that hangs has av-ndi's lock `TURN` or the loader's. The limit is a system timer, not a thread: a new thread
+  takes the loader's lock before it counts. A crash later, while it sends, restarts vcapture each time, up to the unit's
+  `StartLimitBurst`. The monitor's mark stands once more for the first search, the first receiver and its first
+  picture, 3 s each, without the limit; a source that is not found says nothing about the library. What ends the process
+  for another reason takes the marks back (`start_mark::take_back`): a new exit in `main.rs` must do so too. `stop_stuck`
+  does not, on purpose: a display thread that hangs in the library ends there. A trial that has not come back for 20 s
+  keeps its mark in any case, and the log says so while vcapture runs (vstack#168, v2.0.2).
+  The saved file has the `ndi` key only when the output is off, because versions before 1.9.43 refuse it and would lose
+  the JPEG XS target. From 1.9.43 on the file is read by `CameraConfig::from_file` (`rig_service::take_unknown`), a PUT
+  stays strict. The probe tools still use the SDK.
 - **`ndi.output`** (vstack#173, v2.1.0): `false` = no NDI sender at all, for cameras whose picture goes over
   JPEG XS only. A picture without a receiver still cost three passes over it (the hand-off's copy,
   YUYV to UYVY, the copy nstack keeps for a newcomer): 2.5 ms on dev1 with nstack 0.4.0, 5.2 ms with
   the SDK. The `ndi-send` thread follows the setting between two frames (`ndi_output.rs`); without a
   sender the hand-off takes no frame. Doing nothing while `receivers()` is 0 instead would show a
   newcomer the last picture that the library was given, minutes or hours old. In burn mode the burn
-  thread follows it too, unlike `ndi.library`. The line `Streaming: N fps emitted / M fps captured` counts the emit gate, not NDI, so it
+  thread follows it too. The line `Streaming: N fps emitted / M fps captured` counts the emit gate, not NDI, so it
   proves a living camera either way; `/api/status` says `ndi_output: false`, `/video.json` has no `ndi`
   connection then.
-- **`ndi.monitor_library`** (v1.9.45): the same choice for the receivers behind the operator's monitor
-  (the strih's picture, layout 3's tiles), a second `NdiLibraryChoice` with its own mark file. A refusal at
-  one end says nothing about the other; only a crash while both marks stand is blamed on both. The display thread asks before each search (`for_search`);
-  a receiver and a search end when their library is not the one to use any more (`moves_on`). A library
-  that opens no longer or gives no finder or receiver leaves the SDK until it is chosen anew; a source
-  that is not found says nothing about it. The mark stands once more for the first search, the first
-  receiver and its first picture, 3 s each, without the limit. What ends the process for another reason takes the marks
-  back (`start_mark::take_back`): a new exit in `main.rs` must do so too. `stop_stuck` does not, on
-  purpose: a display thread that hangs in the library ends there. A trial that has not come
-  back for 20 s keeps its mark in any case, and the log says so while vcapture runs (vstack#168, v2.0.2).
-  The probe tools still use the SDK.
 - **`capture_lost` is not a picture loss (vstack#93, camera-box#1387):** it is the emit grid's
   repeats (`sent - captured` per window), so a source whose clock is slower than the grid raises it
   evenly with nothing lost. cam7's 28 an hour were first read as such a clock (119 ppm slow); its
