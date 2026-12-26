@@ -43,6 +43,10 @@ pub mod genlock_pacing;
 // Issue 1372: it also holds the capture loop's mono->realtime stamp offset (`StampOffset`), re-sampled
 // in the frame the wall clock steps. Issue 1487: it lives in vstack's rig-core (portable there).
 pub use rig_core::genlock_stamp;
+/// Pages on a graphics card, which a monitor turns to at its refresh (vstack#178, #79).
+#[cfg(target_os = "linux")]
+pub mod card_pages;
+
 // (#889) dupe-preferring decimation for the genlock capture->emit gate — a fast/over-rate
 // grabber's internal-buffer repeat gets preferentially shed over the genuine unique tick next to
 // it. Linux-gated because it wraps the ndi boundary math (`genlock_pacing::genlock_emit_gate`) and is

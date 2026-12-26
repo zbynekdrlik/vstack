@@ -91,10 +91,10 @@ libc = "0.2"
 alsa = { version = "0.11", optional = true }
 # Input device events (the power button's preview double press)
 evdev = "0.12"
-# DRM/KMS page-flip presenter for the tear-free 1:1 painter (#79, Linux-only, probe).
-drm = { version = "0.15", optional = true }
-# The MAP_DUMB offset of a painter buffer, so it is mapped once (vstack#95); drm 0.15 links 0.9.
-drm-ffi = { version = "0.9.1", optional = true }
+# DRM/KMS page flips: the operator's monitor (vstack#178) and the tear-free 1:1 painter (#79, probe).
+drm = "0.15"
+# The MAP_DUMB offset of a page, so it is mapped once (vstack#95); drm 0.15 links 0.9.
+drm-ffi = "0.9.1"
 # Issue 1387: the JPEG XS link's codec (SVT-JPEG-XS, vendored in vstack and built statically by its
 # jxs/sys/build.rs: cmake + nasm). Behind the `jxs` feature so a default build needs neither; CI's
 # deployed camera-box-linux-amd64 is built WITH it (ci.yml `build`).
@@ -111,15 +111,9 @@ tempfile = "3.9"
 criterion = { version = "0.5", features = ["html_reports"] }
 
 [features]
-# `dep:drm` is a target-specific optional dependency (declared only under
-# cfg(target_os="linux") above). On Linux the probe feature enables it (the KMS
-# page-flip presenter); on a non-Linux target (the #193 Windows recording-verdict
-# build) `dep:drm` resolves to nothing because the dependency does not exist there,
-# so the probe feature still activates the cross-platform crates (image/rqrr/…) while
-# the KMS/fb modules that need drm are cfg(target_os="linux")-gated out.
-probe = ["burn-geom/code-read", "dep:rqrr", "dep:image", "dep:drm", "dep:drm-ffi", "dep:lz4_flex", "dep:alsa"]
+probe = ["burn-geom/code-read", "dep:rqrr", "dep:image", "dep:lz4_flex", "dep:alsa"]
 # Issue 1387: the JPEG XS link's encoder/decoder (the cambox sender + the jxs-recv-probe bin).
-# Linux-only dependency, like drm above: on another target the feature enables nothing.
+# Linux-only dependency: on another target the feature enables nothing.
 jxs = ["dep:svt-jpegxs-sys", "camera-box-jxs/jxs"]
 
 [[bin]]

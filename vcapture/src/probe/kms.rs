@@ -315,37 +315,10 @@ pub const TARGET_REFRESH_MHZ: u32 = 60_000;
 #[cfg(target_os = "linux")]
 mod hw {
     use super::*;
+    use crate::card_pages::{Card, Page};
     use crate::probe::scene::{Lacks, Stale};
-    use drm::buffer::{Buffer, DrmFourcc};
-    use drm::control::{
-        connector, crtc, dumbbuffer::DumbBuffer, framebuffer, Device as ControlDevice, Event, Mode,
-        PageFlipFlags,
-    };
+    use drm::control::{connector, crtc, Device as ControlDevice, Mode, PageFlipFlags};
     use drm::Device as DrmDevice;
-    use rig_core::mapping::Mapping;
-    use std::fs::{File, OpenOptions};
-    use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd};
-    use std::time::{Duration, Instant};
-
-    /// A DRM device node wrapping an owned `File` — the `AsFd` glue the `drm`
-    /// crate's `Device` / `control::Device` traits build on.
-    struct Card(File);
-
-    impl AsFd for Card {
-        fn as_fd(&self) -> BorrowedFd<'_> {
-            self.0.as_fd()
-        }
-    }
-    impl DrmDevice for Card {}
-    impl ControlDevice for Card {}
-
-    /// One double-buffer slot: a dumb BO, its framebuffer handle and its mapping, held for the
-    /// slot's life (vstack#95: never a map and unmap per painted frame).
-    struct Slot {
-        db: DumbBuffer,
-        fb: framebuffer::Handle,
-        map: Mapping,
-    }
 
     /// Live DRM/KMS page-flip presenter (see module docs).
     pub struct KmsPresenter {
@@ -356,7 +329,7 @@ mod hw {
         width: u32,
         height: u32,
         /// The two buffers; emptied only by `Drop`.
-        slots: Vec<Slot>,
+        slots: Vec<Page>,
         /// What each slot still lacks of the newest frame (vstack#95).
         stale: Stale,
         /// Index of the BO currently scanned out (front buffer).
@@ -446,19 +419,7 @@ mod hw {
             mode_refresh_mhz: u32,
             detached_fbcon: bool,
         ) -> Result<Self> {
-            // O_NONBLOCK so `receive_events()` returns EAGAIN instead of blocking
-            // the read forever when no page-flip event is queued — this is what
-            // makes `wait_flip_complete`'s 500 ms timeout actually able to fire
-            // on a wedged/lost flip (a blocking fd would park the painter thread
-            // inside read() and never reach the deadline check).
-            use std::os::unix::fs::OpenOptionsExt;
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(device)
-                .with_context(|| format!("open DRM device {}", device))?;
-            let card = Card(file);
+            let card = Card::open(device)?;
 
             // Become DRM master so set_crtc / page_flip are permitted.
             card.acquire_master_lock()
@@ -575,13 +536,14 @@ mod hw {
 
             // Two dumb BOs + framebuffers — the real double buffer. If a later
             // step fails, destroy the slots already created so they don't leak
-            // their ~8 MB BO + FB (Slot has no Drop, and on the error path the
+            // their ~8 MB BO + FB (Page has no Drop, and on the error path the
             // returned `Self` — whose Drop would free them — is never built).
-            let slot0 = tryc!(Self::make_slot(&card, width, height));
-            let slot1 = match Self::make_slot(&card, width, height) {
+            // White, so the first frame before paint is not garbage.
+            let slot0 = tryc!(Page::new(&card, width, height, 0xFF));
+            let slot1 = match Page::new(&card, width, height, 0xFF) {
                 Ok(s) => s,
                 Err(e) => {
-                    Self::destroy_slot(&card, slot0);
+                    slot0.destroy(&card);
                     return Err((card, e));
                 }
             };
@@ -591,8 +553,8 @@ mod hw {
                 .set_crtc(crtc, Some(slot0.fb), (0, 0), &[connector], Some(mode))
                 .context("set initial CRTC scanout")
             {
-                Self::destroy_slot(&card, slot0);
-                Self::destroy_slot(&card, slot1);
+                slot0.destroy(&card);
+                slot1.destroy(&card);
                 return Err((card, e));
             }
 
@@ -714,60 +676,15 @@ mod hw {
                 .ok_or_else(|| anyhow!("device has no CRTC"))
         }
 
-        fn make_slot(card: &Card, width: u32, height: u32) -> Result<Slot> {
-            let db = card
-                .create_dumb_buffer((width, height), DrmFourcc::Xrgb8888, 32)
-                .context("create dumb buffer")?;
-            // From here, any failure must destroy `db` or it leaks (it is only
-            // wrapped in a Slot — whose teardown frees it — on success).
-            let fb = match card.add_framebuffer(&db, 24, 32) {
-                Ok(fb) => fb,
-                Err(e) => {
-                    let _ = card.destroy_dumb_buffer(db);
-                    return Err(anyhow::Error::from(e).context("add framebuffer for dumb buffer"));
-                }
-            };
-            // DRM_IOCTL_MODE_MAP_DUMB gives the offset to mmap; the kernel sized the buffer at
-            // least pitch x height.
-            let len = db.pitch() as usize * height as usize;
-            let mapped = drm_ffi::mode::dumbbuffer::map(card.as_fd(), db.handle().into(), 0, 0)
-                // SAFETY: the card's fd backs the whole buffer at that offset, and the slot
-                // unmaps it before the buffer is destroyed.
-                .and_then(|m| unsafe { Mapping::new(card.as_fd(), m.offset, len) });
-            let mut map = match mapped {
-                Ok(map) => map,
-                Err(e) => {
-                    let _ = card.destroy_framebuffer(fb);
-                    let _ = card.destroy_dumb_buffer(db);
-                    return Err(anyhow::Error::from(e).context("map dumb buffer"));
-                }
-            };
-            // Clear to white so the first frame before paint is not garbage.
-            map.bytes().fill(0xFF);
-            Ok(Slot { db, fb, map })
-        }
-
-        /// Unmap a slot, then destroy its framebuffer AND its backing dumb buffer (the GEM BO).
-        /// Used by both the `build` error paths and `Drop` so the two-object
-        /// teardown lives in one place (`DumbBuffer` is `Copy`, no `Drop`).
-        fn destroy_slot(card: &Card, slot: Slot) {
-            drop(slot.map);
-            let _ = card.destroy_framebuffer(slot.fb);
-            let _ = card.destroy_dumb_buffer(slot.db);
-        }
-
         /// Bring the back buffer up to the newest frame and flip to it at the next vblank.
         fn show(&mut self, bgra: &[u8], damage: Option<&[Rect]>) -> Result<()> {
             let back = next_bo_index(self.front);
             let (w, h) = (self.width, self.height);
             self.stale.note(damage);
-            let slot = &mut self.slots[back];
-            let pitch = slot.db.pitch();
+            let (memory, pitch) = self.slots[back].memory();
             match self.stale.of(back) {
-                Lacks::All => copy_bgra_into(slot.map.bytes(), bgra, w, h, pitch)?,
-                Lacks::These(rects) => {
-                    copy_bgra_rects_into(slot.map.bytes(), bgra, w, h, pitch, rects)?
-                }
+                Lacks::All => copy_bgra_into(memory, bgra, w, h, pitch)?,
+                Lacks::These(rects) => copy_bgra_rects_into(memory, bgra, w, h, pitch, rects)?,
             }
             self.stale.settle(back);
             // Flip the back BO in at the next vblank, requesting the completion
@@ -776,56 +693,9 @@ mod hw {
             self.card
                 .page_flip(self.crtc, self.slots[back].fb, PageFlipFlags::EVENT, None)
                 .context("drmModePageFlip")?;
-            self.wait_flip_complete()?;
+            self.card.wait_flips(1)?;
             self.front = back;
             Ok(())
-        }
-
-        /// Block until the next page-flip completes (vblank), with a timeout so a
-        /// stuck flip surfaces as an error rather than hanging the run forever.
-        ///
-        /// The wait is one `poll` on the card up to the deadline (vstack#95: it was a 200 µs
-        /// sleep and a read in turn, 3000-5000 wakeups a second). The fd is O_NONBLOCK (see
-        /// `open_inner`), so a read with nothing queued returns `WouldBlock` and the deadline is
-        /// checked again.
-        fn wait_flip_complete(&self) -> Result<()> {
-            let deadline = Instant::now() + Duration::from_millis(500);
-            loop {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    bail!("timed out waiting for DRM page-flip completion event");
-                }
-                let mut pfd = libc::pollfd {
-                    fd: self.card.as_fd().as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // Round up: a sub-millisecond remainder must still wait, not spin.
-                let ms = left.as_micros().div_ceil(1000) as libc::c_int;
-                // SAFETY: one valid pollfd, for the length of the call.
-                if unsafe { libc::poll(&mut pfd, 1, ms) } < 0 {
-                    let e = std::io::Error::last_os_error();
-                    if e.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(anyhow::Error::from(e).context("poll the DRM card"));
-                }
-                if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                    bail!("the DRM card reported poll events {:#x}", pfd.revents);
-                }
-                match self.card.receive_events() {
-                    Ok(events) => {
-                        for ev in events {
-                            if let Event::PageFlip(_) = ev {
-                                return Ok(());
-                            }
-                        }
-                    }
-                    // No event ready yet on the non-blocking fd: check the deadline again.
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(e) => return Err(anyhow::Error::from(e).context("receive DRM events")),
-                }
-            }
         }
     }
 
@@ -878,12 +748,8 @@ mod hw {
             // Restore the console: drop master and rebind fbcon so cam2's normal
             // HDMI display returns after the run. Best-effort — log failures.
             let _ = (self.crtc, self.connector, self.mode); // keep fields used
-                                                            // Tear down BOTH objects each slot allocated: the framebuffer
-                                                            // (metadata) AND the backing dumb buffer (the GEM BO). `drm` 0.15's
-                                                            // `DumbBuffer` has no `Drop`, so omitting `destroy_dumb_buffer`
-                                                            // leaks the ~8 MB (1080p XRGB) kernel allocation on every teardown.
             for slot in std::mem::take(&mut self.slots) {
-                Self::destroy_slot(&self.card, slot);
+                slot.destroy(&self.card);
             }
             if self.held_master {
                 if let Err(e) = self.card.release_master_lock() {
@@ -963,27 +829,6 @@ pub mod fbcon {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// vstack#95: no mmap, faults and munmap per painted frame (60 a second) beside the USB capture
-    /// of the same box. A DRM card is needed to run the presenter, so this reads the source: the
-    /// one map is in `make_slot`.
-    #[test]
-    fn each_painter_buffer_is_mapped_once_for_its_life() {
-        let src = include_str!("kms.rs");
-        let code = &src[..src.find("mod tests {").expect("the tests module")];
-        assert!(
-            !code.contains("map_dumb_buffer("),
-            "drm's map borrows its buffer: it can only live for one frame"
-        );
-        assert_eq!(code.matches("Mapping::new(").count(), 1, "one map");
-        let at = |s: &str| code.find(s).unwrap_or_else(|| panic!("{s}"));
-        let map = at("Mapping::new(");
-        assert!(at("fn make_slot(") < map && map < at("fn destroy_slot("));
-        let destroy = &code[at("fn destroy_slot(")..at("fn wait_flip_complete(")];
-        let unmap = destroy.find("drop(slot.map)").expect("unmapped");
-        let free = destroy.find("destroy_dumb_buffer(").expect("freed");
-        assert!(unmap < free, "unmapped before the buffer goes");
-    }
 
     /// vstack#95: only the rectangles are copied, cut to the frame, rows at the buffer's pitch.
     #[test]
