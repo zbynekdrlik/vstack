@@ -91,7 +91,8 @@ pub struct DisplaySnapshot {
     pub mode: Option<&'static str>,
     pub framebuffer: Option<Framebuffer>,
     /// vstack#178: how the last picture was shown: `Kms`, through the card's two pages, or `Fbdev`,
-    /// written into the framebuffer the monitor reads, where it can tear. None: no picture yet.
+    /// written into the framebuffer the monitor reads, where it can tear. None: no picture yet, or
+    /// the monitors changed since.
     pub presenter: Option<PresenterKind>,
     /// The connected DRM connectors (`card1-HDMI-A-1`); None: the sysfs layout is unknown.
     pub connectors: Option<Vec<String>>,

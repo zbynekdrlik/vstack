@@ -164,6 +164,21 @@ fn the_picture_goes_to_the_card_and_the_console_under_it_is_black() {
 }
 
 #[test]
+fn a_received_picture_covers_the_monitor() {
+    let rig = Rig::default();
+    let (mut screen, _fb) = rig.screen();
+    let picture = screen.whole(&[5; 4], 1, 1, u32::from_le_bytes(*b"BGRA"));
+    screen.show(&picture.parts(), Instant::now()).unwrap();
+    let m = rig.monitor.lock().unwrap();
+    // the rows are 12 bytes apart, the last 4 of each are no pixel
+    let want = [
+        [5, 5, 5, 5, 0, 0, 0, 0, 9, 9, 9, 9],
+        [0, 0, 0, 0, 0, 0, 0, 0, 9, 9, 9, 9],
+    ];
+    assert_eq!(m.showed, [want.concat()]);
+}
+
+#[test]
 fn a_refused_card_leaves_the_picture_in_the_framebuffer_and_is_asked_for_again() {
     let rig = Rig::default();
     *rig.refuse.lock().unwrap() = Some("another program has it");
@@ -191,12 +206,70 @@ fn a_card_that_fails_is_given_back_and_taken_again_later() {
     let failed = screen.show(&[all(&[2; 16])], t0);
     assert_eq!(failed.unwrap_err().to_string(), "no turn");
     assert_eq!(rig.monitor.lock().unwrap().given_back, 1);
+    assert_eq!(screen.presenter(), None);
     rig.monitor.lock().unwrap().broken = false;
     // the next picture is on the monitor at once, the way it was before vstack#178
     screen.show(&[all(&[3; 16])], t0).unwrap();
     assert_eq!((read(&fb), screen.presenter()), ([3; 16], FBDEV));
     screen.show(&[all(&[4; 16])], t0 + ASK_AGAIN).unwrap();
     assert_eq!((rig.asked(), screen.presenter()), (2, KMS));
+}
+
+/// The log says why the picture can tear, once for each reason and not at every try.
+#[test]
+fn the_log_says_each_reason_once() {
+    let out = tempfile::NamedTempFile::new().unwrap();
+    let to = out.reopen().unwrap();
+    let journal = tracing_subscriber::fmt()
+        .with_env_filter("warn")
+        .with_writer(move || to.try_clone().unwrap())
+        .finish();
+    let warned = || {
+        let log = std::fs::read_to_string(out.path()).unwrap();
+        log.lines()
+            .filter(|l| l.contains("where it can tear"))
+            .count()
+    };
+    let rig = Rig::default();
+    let (mut screen, _fb) = rig.screen();
+    let mut now = Instant::now();
+    let mut again = |refuse, broken| {
+        *rig.refuse.lock().unwrap() = refuse;
+        rig.monitor.lock().unwrap().broken = broken;
+        now += ASK_AGAIN;
+        let _ = screen.show(&[all(&[1; 16])], now);
+        warned()
+    };
+    tracing::subscriber::with_default(journal, || {
+        assert_eq!(
+            (again(Some("busy"), false), again(Some("busy"), false)),
+            (1, 1)
+        );
+        assert_eq!(again(Some("no monitor"), false), 2, "another reason");
+        assert_eq!((again(None, true), again(None, true)), (3, 3), "it fails");
+        assert_eq!(again(None, false), 3, "it works");
+        assert_eq!(again(None, true), 4, "it fails after it worked");
+    });
+}
+
+/// The box's connectors as the kernel lists them.
+struct Drm(tempfile::TempDir);
+
+impl Drm {
+    fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+
+    fn set(&self, connector: &str, status: &str, enabled: &str) {
+        let dir = self.0.path().join(connector);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("status"), status).unwrap();
+        std::fs::write(dir.join("enabled"), enabled).unwrap();
+    }
+
+    fn dir(&self) -> &str {
+        self.0.path().to_str().unwrap()
+    }
 }
 
 /// The card drives the outputs it had when it was taken: a monitor that goes, comes, or moves to the
@@ -206,25 +279,32 @@ fn another_monitor_takes_the_card_anew() {
     let rig = Rig::default();
     let (mut screen, _fb) = rig.screen();
     let now = Instant::now();
-    let a = ["card0-HDMI-A-1".to_string()];
     let given_back = || rig.monitor.lock().unwrap().given_back;
-    screen.note_monitors(Some(&a));
-    screen.show(&[all(&[1; 16])], now).unwrap();
-    screen.note_monitors(Some(&a));
-    screen.show(&[all(&[2; 16])], now).unwrap();
+    let drm = Drm::new();
+    drm.set("card0-HDMI-A-1", "connected\n", "enabled\n");
+    drm.set("card0-HDMI-A-2", "disconnected\n", "disabled\n");
+    for picture in 1..=2 {
+        screen.look_at_monitors(drm.dir());
+        screen.show(&[all(&[picture; 16])], now).unwrap();
+    }
     assert_eq!((rig.asked(), given_back()), (1, 0), "the same monitor");
-    screen.note_monitors(Some(&[]));
-    assert_eq!(given_back(), 1, "unplugged");
-    screen.note_monitors(Some(&a));
+    drm.set("card0-HDMI-A-1", "disconnected\n", "enabled\n");
+    screen.look_at_monitors(drm.dir());
+    assert_eq!((given_back(), screen.presenter()), (1, None), "unplugged");
+    drm.set("card0-HDMI-A-1", "connected\n", "enabled\n");
+    screen.look_at_monitors(drm.dir());
     screen.show(&[all(&[3; 16])], now).unwrap();
     assert_eq!((rig.asked(), given_back()), (2, 1), "plugged in again");
+    // The second one stays dark while the card is taken: the kernel lights it for its console only.
+    drm.set("card0-HDMI-A-2", "connected\n", "disabled\n");
+    screen.look_at_monitors(drm.dir());
+    assert_eq!(given_back(), 2, "a second monitor");
     // also when the card was refused just now: another monitor is another answer
     *rig.refuse.lock().unwrap() = Some("no monitor on it");
-    screen.note_monitors(Some(&["card0-HDMI-A-2".to_string()]));
     screen.show(&[all(&[4; 16])], now).unwrap();
     assert_eq!((rig.asked(), screen.presenter()), (3, FBDEV));
     *rig.refuse.lock().unwrap() = None;
-    screen.note_monitors(None);
+    screen.look_at_monitors("/no/such/drm/dir");
     screen.show(&[all(&[5; 16])], now).unwrap();
     assert_eq!((rig.asked(), screen.presenter()), (4, KMS));
 }

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::capture_power::{sleep_as_long_as, sleep_while};
-use crate::display::{connected_connectors, FramebufferDisplay, WholeScreen};
+use crate::display::{connected_connectors, FramebufferDisplay};
 use crate::display_status::{DisplayPhase, DisplayStatus};
 use crate::ndi::{HeldVideo, NdiFinder, ReceivedFrame, RecvOptions};
 use crate::ndi_library_choice::{NdiLibraryChoice, Receiver};
@@ -162,20 +162,16 @@ pub fn follows_strih_lan(preferred: &str) -> bool {
     preferred == crate::preview_source::DEFAULT_PREVIEW_SOURCE
 }
 
-/// vstack#106: read the connectors, note them for video.json, and whether to render (`None`, an
-/// unknown sysfs layout, renders: never silently go dark).
-fn poll_connectors(status: &DisplayStatus) -> bool {
+/// Read the connectors for `display`, which drives the monitors that are there (vstack#178), and
+/// for video.json, and whether to render.
+fn poll_monitors(display: &mut OperatorScreen, status: &DisplayStatus) -> bool {
+    display.look_at_monitors(DRM_CLASS_DIR);
+    status.note_presenter(display.presenter());
     note_connectors(status, connected_connectors(DRM_CLASS_DIR))
 }
 
-/// [`poll_connectors`] for `display`, which drives the monitors that are there (vstack#178).
-fn poll_monitors(display: &mut OperatorScreen, status: &DisplayStatus) -> bool {
-    let connectors = connected_connectors(DRM_CLASS_DIR);
-    display.note_monitors(connectors.as_deref());
-    status.note_presenter(display.presenter());
-    note_connectors(status, connectors)
-}
-
+/// vstack#106: the connectors for video.json, and whether to render (`None`, an unknown sysfs
+/// layout, renders: never silently go dark).
 fn note_connectors(status: &DisplayStatus, connectors: Option<Vec<String>>) -> bool {
     let present = connectors.as_ref().is_none_or(|c| !c.is_empty());
     status.note_connectors(connectors);
@@ -188,18 +184,6 @@ fn note_write(status: &DisplayStatus, result: &Result<()>) {
         Ok(()) => status.note_presented(std::time::Instant::now()),
         Err(e) => status.note_write_error(&e.to_string(), std::time::Instant::now()),
     }
-}
-
-/// Show one received picture on the whole screen.
-fn show_frame(
-    display: &mut OperatorScreen,
-    data: &[u8],
-    width: u32,
-    height: u32,
-    fourcc: u32,
-) -> Result<()> {
-    let picture = WholeScreen::of(data, width, height, fourcc, display.dimensions());
-    display.show(&picture.parts(), Instant::now())
 }
 
 /// Issue 1501: show the local camera from `tap` while its switch says local. Returns when the
@@ -233,13 +217,8 @@ fn render_local_preview(
             std::thread::sleep(std::time::Duration::from_millis(10));
             continue;
         }
-        let written = show_frame(
-            display,
-            &frame.data,
-            frame.width,
-            frame.height,
-            frame.fourcc,
-        );
+        let picture = display.whole(&frame.data, frame.width, frame.height, frame.fourcc);
+        let written = display.show(&picture.parts(), Instant::now());
         note_write(status, &written);
         if let Err(e) = written {
             if shown.is_multiple_of(300) {
@@ -657,7 +636,7 @@ fn connect_preview_receiver<'a>(
             // vstack#106: video.json's connectors stay current through the find window (one
             // finder pass a second); the render gate is checked again once connected.
             if let Some(status) = status {
-                poll_connectors(status);
+                note_connectors(status, connected_connectors(DRM_CLASS_DIR));
             }
             let resolution = resolve_followed_preview_source(sources, preferred, strih_ip);
             let pick = pick_preview_source(&resolution, window_elapsed);
@@ -735,7 +714,7 @@ pub fn run_display_loop(
             Err(e) => {
                 // vstack#106: video.json says whether a monitor is attached while /dev/fb0 is
                 // missing (sysfs needs no framebuffer).
-                poll_connectors(&status);
+                note_connectors(&status, connected_connectors(DRM_CLASS_DIR));
                 // Log every 30 seconds (15 attempts * 2 seconds)
                 if attempt % 15 == 1 {
                     tracing::warn!(
@@ -929,13 +908,9 @@ pub fn run_display_loop(
                     }
 
                     // Display the frame (ignore errors - display may be disconnected)
-                    let written = show_frame(
-                        &mut display,
-                        &frame.data,
-                        frame.width,
-                        frame.height,
-                        frame.fourcc,
-                    );
+                    let picture =
+                        display.whole(&frame.data, frame.width, frame.height, frame.fourcc);
+                    let written = display.show(&picture.parts(), Instant::now());
                     note_write(&status, &written);
                     if let Err(e) = written {
                         // Only log occasionally to avoid spam

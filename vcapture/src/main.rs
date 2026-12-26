@@ -504,7 +504,7 @@ impl CaptureSide {
     /// One run: up to `running` cleared, and all that it started gone. A part that does not end
     /// ends the process, so an off is never half an off: systemd starts it anew in the saved state.
     fn run(&self, running: &Arc<AtomicBool>) -> Result<()> {
-        // as after a start: the strih picture, no press left over from the time off
+        // as after a start: its picture, no press left over from the time off
         camera_box::preview_tap::take_preview_toggle_request();
         self.preview_switch.reset();
         camera_box::capture_power::sleep_while(running, self.first_open.pause());
@@ -588,8 +588,7 @@ fn run_capture_loop(
     let device_path = device_path.as_str();
 
     // Issue 1501: the power button. A double press cycles the cameraman preview (the strih NDI
-    // feed after every start, then the local camera, then layout 3, vstack#119). Its own thread
-    // on every box.
+    // feed, the local camera, layout 3, vstack#119). Its own thread on every box.
     let preview_tap = camera_box::preview_tap::PreviewTap::new(Arc::clone(preview_switch));
     {
         let (p, r) = (Arc::clone(preview_switch), Arc::clone(running));

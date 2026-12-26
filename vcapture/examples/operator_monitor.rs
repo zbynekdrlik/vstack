@@ -21,9 +21,8 @@ fn main() -> anyhow::Result<()> {
     let mut drawing = Duration::ZERO;
     while start.elapsed() < Duration::from_secs(seconds) {
         let begun = Instant::now();
-        let monitors = connected_connectors("/sys/class/drm");
-        screen.note_monitors(monitors.as_deref());
-        if monitors.is_some_and(|m| m.is_empty()) {
+        screen.look_at_monitors("/sys/class/drm");
+        if connected_connectors("/sys/class/drm").is_some_and(|m| m.is_empty()) {
             std::thread::sleep(Duration::from_millis(100));
             continue;
         }

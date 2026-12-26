@@ -38,7 +38,7 @@
 //! the main thread BEFORE its watchdog thread is even spawned, so device-open latency is never
 //! charged against `CAPTURE_WEDGE_THRESHOLD_S`. The painter-wedge watchdog is spawned in
 //! `run.rs` BEFORE the painter thread (and its `open_presenter()` call — device open,
-//! `acquire_master_lock`, connector/mode enumeration, the two `make_slot()` dumb-buffer
+//! `acquire_master_lock`, connector/mode enumeration, the two `Page::new()` dumb-buffer
 //! allocations, the initial `set_crtc`, none of which has any inner timeout of its own) —
 //! `run_painter` therefore seeds the SAME heartbeat immediately after `open_presenter()` succeeds,
 //! before its paint loop starts, so `PAINTER_WEDGE_THRESHOLD_S` only ever measures PER-FRAME
@@ -50,18 +50,18 @@
 //!
 /// How many seconds the painter loop may go WITHOUT a successful `paint_one_frame()` completing
 /// before the watchdog treats it as WEDGED. The KMS vblank-locked path ticks every ~16.6ms (60Hz);
-/// `KmsPresenter::wait_flip_complete()`'s OWN internal 500ms non-blocking-poll timeout already
+/// `Card::wait_flips()`'s OWN internal 500ms non-blocking-poll timeout already
 /// bails (and unwinds the painter thread with a clean `Err`) well before this fires on an ordinary
 /// "flip issued, event never arrived" stall — so this threshold exists for the harder case: a
 /// block inside `page_flip()`'s ioctl issuance itself (or a genuine kernel D-state hang) that
-/// `wait_flip_complete` never even gets scheduled to reach. ~6x the existing 500ms internal bound
+/// `wait_flips` never even gets scheduled to reach. ~6x the existing 500ms internal bound
 /// gives that ordinary path ample margin to finish unwinding on its own; still catches a genuine
 /// indefinite hang in single-digit seconds instead of leaving an entire multi-minute recording
 /// silently ruined (issue 930's paired run).
 pub const PAINTER_WEDGE_THRESHOLD_S: f64 = 3.0;
 
 // Compile-time guarantee (not a runtime clippy::assertions_on_constants target): the threshold
-// must always give the existing 500ms wait_flip_complete() event timeout ample margin to unwind
+// must always give the existing 500ms wait_flips() event timeout ample margin to unwind
 // on its own first, so this watchdog never double-reports that already-handled stall as a wedge.
 const _: () = assert!(PAINTER_WEDGE_THRESHOLD_S >= 2.0);
 

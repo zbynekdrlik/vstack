@@ -379,9 +379,24 @@ pub fn any_connector_connected(drm_class_dir: &str) -> Option<bool> {
 /// connectors that drive the framebuffer with a real monitor, by [`connector_is_connected`]. `Some(vec![])` when connectors
 /// are readable and none is; `None` when no connector status could be read at all.
 pub fn connected_connectors(drm_class_dir: &str) -> Option<Vec<String>> {
+    connectors_where(drm_class_dir, connector_is_connected)
+}
+
+/// vstack#178: the connectors with a monitor on them, lit or not. The kernel's console lights no new
+/// monitor while a program has the card, so one that was plugged in then is `connected` and not
+/// `enabled` until the card is given back.
+pub fn plugged_connectors(drm_class_dir: &str) -> Option<Vec<String>> {
+    connectors_where(drm_class_dir, |status, _, _| status.trim() == "connected")
+}
+
+/// The connectors `is` says yes to, by their `status`, `enabled` and `modes`, in the order of names.
+fn connectors_where(
+    drm_class_dir: &str,
+    is: impl Fn(&str, &str, &str) -> bool,
+) -> Option<Vec<String>> {
     let entries = std::fs::read_dir(drm_class_dir).ok()?;
     let mut saw_any_status = false;
-    let mut connected = Vec::new();
+    let mut found = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         // Connector dirs are like `cardN-HDMI-A-1`; they contain a `status` file.
@@ -390,13 +405,13 @@ pub fn connected_connectors(drm_class_dir: &str) -> Option<Vec<String>> {
             saw_any_status = true;
             let enabled = std::fs::read_to_string(path.join("enabled")).unwrap_or_default();
             let modes = std::fs::read_to_string(path.join("modes")).unwrap_or_default();
-            if connector_is_connected(&status, &enabled, &modes) {
-                connected.push(entry.file_name().to_string_lossy().into_owned());
+            if is(&status, &enabled, &modes) {
+                found.push(entry.file_name().to_string_lossy().into_owned());
             }
         }
     }
-    connected.sort();
-    saw_any_status.then_some(connected)
+    found.sort();
+    saw_any_status.then_some(found)
 }
 
 #[cfg(test)]
@@ -659,6 +674,17 @@ mod tests {
                 assert_eq!(*b, if i % 16 < 12 { 0 } else { 9 }, "{i}");
             }
         }
+    }
+
+    #[test]
+    fn a_picture_cut_off_is_black_where_it_ends() {
+        let fourcc = u32::from_le_bytes(*b"BGRA");
+        let picture = WholeScreen::of(&[7; 5], 1, 2, fourcc, (1, 2));
+        let mut page = [9; 8];
+        for part in picture.parts() {
+            part.draw(&mut page, 4).unwrap();
+        }
+        assert_eq!(page, [7, 7, 7, 7, 7, 0, 0, 0]);
     }
 
     #[test]
