@@ -1,9 +1,10 @@
 //! vstack#126 -- the settings of this camera that dcontroller sets over the rig-service contract
 //! (`GET`/`PUT /api/config`, `GET /api/schema`, docs/rig-service-contract.md §1): where the JPEG XS
-//! picture goes, its resends and its bits per pixel, whether it sends NDI at all (vstack#173), and which
-//! libraries send and receive its NDI (vstack#154).
+//! picture goes, its resends and its bits per pixel, whether it sends NDI at all (vstack#173), and what
+//! the operator's monitor shows after a start (vstack#179).
 //! Pure: the file and the running link are [`crate::config_api`]'s.
 
+use crate::preview_tap::PreviewSource;
 use camera_box_jxs::jxs_link::assembler::MAX_HOLD_MS;
 use rig_service::Retired;
 use serde::{Deserialize, Serialize};
@@ -20,9 +21,9 @@ pub const HOST_MAX: usize = 253;
 /// The longest rig name of a machine.
 pub const NAME_MAX: usize = 63;
 
-/// The whole config. An unknown key is refused, and all but `ndi` are required: a PUT replaces it
-/// all, so a forgotten key must never pass for a wanted default. `ndi` came later (v1.9.43), and a
-/// config without it is from before.
+/// The whole config. An unknown key is refused, and all but `ndi` and `monitor` are required: a PUT
+/// replaces it all, so a forgotten key must never pass for a wanted default. Those two came later
+/// (v1.9.43, v2.4.0), and a config without them is from before.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CameraConfig {
@@ -30,6 +31,16 @@ pub struct CameraConfig {
     pub jxs: JxsTarget,
     #[serde(default)]
     pub ndi: NdiSettings,
+    #[serde(default)]
+    pub monitor: MonitorSettings,
+}
+
+/// The operator's monitor at the camera's HDMI output.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct MonitorSettings {
+    /// What it shows after a start of the program and when the camera is switched on (vstack#179).
+    pub start: PreviewSource,
 }
 
 /// The camera's NDI. It has one library, nstack (vstack#154). Not the NDI SDK: its sender throws in a
@@ -160,14 +171,18 @@ impl CameraConfig {
         s
     }
 
-    /// The JSON the file holds: without `ndi` while it says nothing but the default. A version before
-    /// 1.9.43 refuses a file with that key, and the camera would lose its JPEG XS target on a step back.
+    /// The JSON the file holds: without `ndi` or `monitor` while it says nothing but the default. A
+    /// version before 1.9.43 refuses a file with a key it does not know, and the camera would lose its
+    /// JPEG XS target on a step back.
     /// One before 2.0.4 sends and receives with the NDI SDK then, and one before 2.1.0 sends NDI in any
     /// case.
     pub fn to_file(&self) -> String {
         let mut v = serde_json::to_value(self).expect("a config always serializes");
         if self.ndi == NdiSettings::default() {
             v.as_object_mut().map(|c| c.remove("ndi"));
+        }
+        if self.monitor == MonitorSettings::default() {
+            v.as_object_mut().map(|c| c.remove("monitor"));
         }
         format!("{v:#}\n")
     }
@@ -196,6 +211,7 @@ impl CameraConfig {
                 bpp_max,
             },
             ndi: NdiSettings::default(),
+            monitor: MonitorSettings::default(),
         };
         let target = match target {
             Ok(None) => return (off, None),
@@ -229,7 +245,7 @@ pub fn schema() -> Value {
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "Camera config",
-        "description": "What this camera sends over JPEG XS and where, and how it sends NDI (vstack#126).",
+        "description": "What this camera sends over JPEG XS and where, whether it sends NDI, and what the operator's monitor shows after a start (vstack#126).",
         "type": "object",
         "additionalProperties": false,
         "required": ["version", "jxs"],
@@ -297,6 +313,24 @@ pub fn schema() -> Value {
                     },
                     "library": retired,
                     "monitor_library": retired
+                }
+            },
+            "monitor": {
+                "title": "Operator's monitor",
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "start": {
+                        "title": "Picture after a start",
+                        "description": "What the monitor at the camera shows after a start and when the camera is switched on. interkom = the strih's interkom picture; camera = the camera's own picture; camera_info = layout 3, the camera's picture with autofocus beside it over Ableset, Camera info, PVW and PGM. A change shows at once. A double press of the camera's power button still moves on through the three.",
+                        "type": "string",
+                        "enum": [
+                            PreviewSource::Strih.mode(),
+                            PreviewSource::Local.mode(),
+                            PreviewSource::CameraAndInfo.mode()
+                        ],
+                        "default": PreviewSource::default().mode()
+                    }
                 }
             }
         }

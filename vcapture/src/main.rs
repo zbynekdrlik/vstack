@@ -364,9 +364,10 @@ async fn main() -> Result<()> {
         tracing::warn!("the camera's settings: {e} (vstack#126)");
     }
     tracing::info!(
-        "camera config ({}): {:?} (vstack#126)",
+        "camera config ({}): {:?} {:?} (vstack#126)",
         camera_config.source(),
-        camera_config.config.jxs
+        camera_config.config.jxs,
+        camera_config.config.monitor
     );
 
     // vstack#134: the API lives as long as the process; the capture side below comes and goes.
@@ -374,12 +375,13 @@ async fn main() -> Result<()> {
         config_file.with_file_name(camera_box::capture_power::FILE_NAME),
         Arc::clone(&video_counters),
     ));
-    let config_api = Arc::new(camera_box::config_api::ConfigApi::new(
+    let config_api = camera_box::config_api::ConfigApi::new(
         camera_config,
         config_file,
         None,
         Arc::clone(&video_counters),
-    ));
+    );
+    let config_api = Arc::new(config_api.with_preview(Arc::clone(&preview_switch)));
     camera_box::cambox_video_http::start_from_env(
         camera_box::cambox_video_stats::NodeMeta::of_this_box(&resolved_hostname, &config.ndi_name),
         Arc::clone(&video_counters),

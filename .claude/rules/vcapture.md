@@ -84,7 +84,8 @@ paths:
   directory is on the cameras' one partition that outlives a reboot, and the unit is
   `ProtectSystem=strict`: without camera-box's `ReadWritePaths` a PUT answers 500, and without its
   `After=cambox-state.service` a boot may miss the file (camera-box#1643). `resend_hold_ms`
-  must equal the receiver's own reserve, so it changes with the strih.
+  must equal the receiver's own reserve, so it changes with the strih. `monitor.start` is the picture of the
+  operator's monitor after a start and after off and on (vstack#179; cam5: `camera_info`, layout 3).
 - **nstack, the one library for NDI** (vstack#154, alone since v2.3.0), at both ends: the camera's NDI (`ndi_library`
   in the status) and the operator's monitor (`ndi_monitor_library`), each an `NdiLibraryChoice::only_nstack` with a mark
   file of its own beside the config (`ndi-library-starts`, `ndi-monitor-library-starts`). The keys `ndi.library` and
@@ -242,7 +243,7 @@ paths:
   assert: gate those items with `#[cfg(target_os = "linux")]`. Check before pushing:
   `cargo check -p vcapture --features probe --lib --target x86_64-pc-windows-gnu`.
 - **The cameraman preview has three pictures (vstack#119, owner 21.12.2026).**
-  - A double press cycles strih interkom, the local camera, then layout 3, then back.
+  - A double press cycles strih interkom, the local camera, then layout 3, then back. A start shows the one `monitor.start` names.
   - Layout 3: the camera at 3/4 of the area, centred at the top, with autofocus's faces drawn on it. autofocus's two panels sit beside it, four tiles below. The area is the largest 16:9 part of the screen at its top left, at most 1920x1080.
   - The tiles are the quadrants of the strih scene "Interkom", cut from the interkom NDI feed even on a box whose preview shows another source. The order is Ableset (bottom right), Camera info (bottom left), PVW (top left), PGM (top right) (`TILE_QUADRANTS` in `av/preview`). A change to that scene on a strih moves the tiles, so check it there before blaming the camera.
   - autofocus (127.0.0.1:8797, autofocus#5) is read 4 times a second, only while layout 3 shows:
