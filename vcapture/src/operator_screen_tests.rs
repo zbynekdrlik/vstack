@@ -247,9 +247,37 @@ fn the_log_says_each_reason_once() {
         );
         assert_eq!(again(Some("no monitor"), false), 2, "another reason");
         assert_eq!((again(None, true), again(None, true)), (3, 3), "it fails");
-        assert_eq!(again(None, false), 3, "it works");
+        assert_eq!((again(None, false), again(None, false)), (3, 3), "it works");
         assert_eq!(again(None, true), 4, "it fails after it worked");
     });
+}
+
+/// A card that shows its first picture and fails at the next one is taken again and again: that is
+/// one fault, said once, and not one every 10 s.
+#[test]
+fn a_card_that_fails_after_its_first_picture_is_said_once() {
+    let out = tempfile::NamedTempFile::new().unwrap();
+    let to = out.reopen().unwrap();
+    let journal = tracing_subscriber::fmt()
+        .with_env_filter("warn")
+        .with_writer(move || to.try_clone().unwrap())
+        .finish();
+    let rig = Rig::default();
+    let (mut screen, _fb) = rig.screen();
+    let mut now = Instant::now();
+    tracing::subscriber::with_default(journal, || {
+        for _ in 0..4 {
+            for broken in [false, true] {
+                rig.monitor.lock().unwrap().broken = broken;
+                let shown = screen.show(&[all(&[1; 16])], now);
+                assert_eq!(shown.is_err(), broken);
+            }
+            now += ASK_AGAIN;
+        }
+    });
+    assert_eq!(rig.asked(), 4);
+    let log = std::fs::read_to_string(out.path()).unwrap();
+    assert_eq!(log.matches("where it can tear").count(), 1, "{log}");
 }
 
 /// The box's connectors as the kernel lists them.

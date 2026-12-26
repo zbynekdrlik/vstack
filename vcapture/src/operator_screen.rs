@@ -63,7 +63,7 @@ pub struct OperatorScreen<P: Pages = CardPages> {
     card: Option<Card<P>>,
     /// The card is not asked for before this.
     ask_at: Option<Instant>,
-    /// Why the picture went to the framebuffer last, until the card shows one.
+    /// Why the picture went to the framebuffer last, until the card has worked for [`ASK_AGAIN`].
     refused: Option<String>,
     /// The connectors with a monitor on them, lit or not, when last looked.
     monitors: Option<Vec<String>>,
@@ -122,7 +122,10 @@ impl<P: Pages> OperatorScreen<P> {
             return Err(e);
         }
         self.shown = Some(PresenterKind::Kms);
-        self.refused = None;
+        // one picture is no proof: a card can show its first and fail at the next, at every try
+        if self.ask_at.is_none_or(|at| now >= at + ASK_AGAIN) {
+            self.refused = None;
+        }
         Ok(())
     }
 
