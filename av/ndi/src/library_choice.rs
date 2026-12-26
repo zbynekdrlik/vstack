@@ -65,12 +65,6 @@ struct State {
 }
 
 impl State {
-    /// The library to go over to and the one in use. Not one that was refused.
-    fn next(&self) -> Option<(Library, Library)> {
-        let used = self.used.filter(|used| *used != self.wanted)?;
-        self.refused.is_none().then_some((self.wanted, used))
-    }
-
     /// What a receiver that begins now uses. Without a replacement the refused one, which
     /// [`NdiLibraryChoice::nothing`] keeps from it.
     fn for_receivers(&self) -> Library {
@@ -204,26 +198,6 @@ impl NdiLibraryChoice {
             );
         }
         self.mark.run(name, start)?.map_err(|e| format!("{e:#}"))
-    }
-
-    /// Between two frames: when the config wants another library than the one that sends, `change`
-    /// goes over to it, or fails and leaves the old one in use. Tried once for each choice.
-    /// Gives what was tried and how it went, for the log.
-    pub fn follow<E: Display>(
-        &self,
-        change: impl FnOnce(Library) -> Result<(), E>,
-    ) -> Option<(Library, Result<(), String>)> {
-        let (wanted, used) = self.lock().next()?;
-        // not under the lock: this ends one sender and starts another
-        let done = match wanted {
-            Library::Sdk => change(wanted).map_err(|e| format!("{e:#}")),
-            _ => self.marked(wanted, || change(wanted)),
-        };
-        match &done {
-            Ok(()) => self.note(wanted, Some(wanted), None),
-            Err(e) => self.note(wanted, Some(used), Some(Refused::Failed(e.clone()))),
-        }
-        Some((wanted, done))
     }
 
     /// Before each search of a receiver: the library to search with. One that is not the one in use is
@@ -410,7 +384,7 @@ impl NdiLibraryChoice {
     }
 
     /// Whether a change waits for the next search.
-    pub fn changes(&self) -> bool {
+    fn changes(&self) -> bool {
         let s = self.lock();
         s.used.is_some_and(|used| used != s.for_receivers())
     }
@@ -479,11 +453,6 @@ pub struct Receiver<'a> {
 }
 
 impl Receiver<'_> {
-    /// Whether another library has to take its place.
-    pub fn moves_on(&self) -> bool {
-        self.choice.moves_on(self.ndi.options().library)
-    }
-
     /// After each look for a picture. One that comes late, after the receiver's trial, and crashes at once
     /// costs a start more: the next one meets it with the mark up, unless it is late again.
     pub fn goes_on(&mut self, picture: bool) {
@@ -511,7 +480,7 @@ mod tests {
         (NdiLibraryChoice::new(End::Monitor, library, mark), dir)
     }
 
-    /// Opens or changes to a library that is on the box.
+    /// Opens a library that is on the box.
     fn there(library: Library) -> Result<Library, String> {
         Ok(library)
     }
@@ -524,19 +493,13 @@ mod tests {
         }
     }
 
-    fn changed(c: &NdiLibraryChoice) -> Option<(Library, Result<(), String>)> {
-        c.follow(|l| there(l).map(drop))
-    }
-
     #[test]
     fn a_camera_starts_with_what_the_config_wants() {
         for library in [Sdk, Nstack] {
             let (c, _dir) = choice(library);
             assert_eq!(c.now(), (None, None), "no sender yet");
-            assert_eq!(changed(&c), None, "nothing to change yet");
             assert_eq!(c.open(there), Ok(library));
             assert_eq!(c.now(), (Some(library), None));
-            assert_eq!(changed(&c), None);
         }
     }
 
@@ -546,10 +509,10 @@ mod tests {
         assert_eq!(c.open(without_nstack), Ok(Sdk));
         let why = "nstack cannot be used: no file".to_string();
         assert_eq!(c.now(), (Some(Sdk), Some(why.clone())));
-        assert_eq!(changed(&c), None, "tried once");
+        assert_eq!(c.open(there), Ok(Sdk), "tried once");
         // set again: the file may be there now
         c.want(Nstack);
-        assert_eq!(changed(&c), Some((Nstack, Ok(()))));
+        assert_eq!(c.open(there), Ok(Nstack));
         assert_eq!(c.now(), (Some(Nstack), None));
         // without the SDK there is no NDI at all
         let (c, _dir) = choice(Sdk);
@@ -575,9 +538,9 @@ mod tests {
         assert_eq!(c.open(open), Ok(Nstack));
         assert!(!mark.exists());
         c.want(Sdk);
-        assert_eq!(c.follow(|l| open(l).map(drop)), Some((Sdk, Ok(()))));
+        assert_eq!(c.open(open), Ok(Sdk));
         c.want(Nstack);
-        assert_eq!(c.follow(|l| open(l).map(drop)), Some((Nstack, Ok(()))));
+        assert_eq!(c.open(open), Ok(Nstack));
         assert!(!mark.exists());
         let limits = std::fs::read_to_string("/proc/self/timers").unwrap();
         assert_eq!(limits, "", "no limit once it started");
@@ -599,22 +562,6 @@ mod tests {
         assert_eq!(c.open(there), Ok(Sdk));
         let why = c.now().1.unwrap();
         assert!(why.contains("no/folder not written: "), "{why}");
-    }
-
-    #[test]
-    fn a_change_is_made_once_and_a_failed_one_leaves_the_old_library() {
-        let (c, _dir) = choice(Sdk);
-        c.open(there).unwrap();
-        c.want(Nstack);
-        let tried = c.follow(|l| without_nstack(l).map(drop));
-        assert_eq!(tried, Some((Nstack, Err("no file".into()))));
-        let why = "nstack cannot be used: no file".to_string();
-        assert_eq!(c.now(), (Some(Sdk), Some(why)));
-        assert_eq!(changed(&c), None);
-        // back to what sends: nothing to do, nothing wrong any more
-        c.want(Sdk);
-        assert_eq!(c.now(), (Some(Sdk), None));
-        assert_eq!(changed(&c), None);
     }
 
     #[test]
@@ -767,24 +714,15 @@ mod tests {
         assert_eq!((c.problem(), c.now()), (None, (Some(Sdk), None)));
     }
 
-    /// The config changes while the sender does: what was tried says nothing about the new choice.
+    /// The config changes while a library starts: how that went says nothing about the new choice.
     #[test]
-    fn a_choice_made_during_a_change_is_followed_next() {
-        let (c, _dir) = choice(Sdk);
-        c.open(there).unwrap();
-        c.want(Nstack);
-        c.follow(|l| {
+    fn a_choice_made_during_a_start_forgets_how_it_went() {
+        let (c, _dir) = choice(Nstack);
+        let opened = c.open(|l| {
             c.want(Sdk);
-            without_nstack(l).map(drop)
+            without_nstack(l)
         });
-        assert_eq!(c.now(), (Some(Sdk), None));
-        c.want(Nstack);
-        c.follow(|l| {
-            c.want(Sdk);
-            there(l).map(drop)
-        });
-        assert_eq!(c.now(), (Some(Nstack), None));
-        assert_eq!(changed(&c), Some((Sdk, Ok(()))));
+        assert_eq!((opened, c.now()), (Ok(Sdk), (Some(Sdk), None)));
     }
 
     /// A program's end that has nstack and nothing else, with the folder of its mark.

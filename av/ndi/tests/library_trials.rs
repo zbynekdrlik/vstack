@@ -264,12 +264,6 @@ fn a_search_that_ends_is_the_library_s_fault_only_when_it_gave_nothing() {
     assert_eq!(refused(), None, "no source");
     b.remove("gone");
 
-    let receiver = b.connect(|| true).unwrap();
-    assert!(!receiver.moves_on());
-    b.choice.want(Sdk);
-    assert!(receiver.moves_on());
-    drop(receiver);
-
     for taken in ["no-finder", "no-receiver"] {
         b.choice.want(Nstack);
         b.choice.for_search(load);
