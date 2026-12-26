@@ -4,6 +4,7 @@
 //! The limit is a timer of the system and a signal handler. A thread would wait for the loader's lock
 //! before it counts, and a library that hangs while it is loaded holds that; so does `exit`.
 
+use crate::library_choice::AGAIN_AFTER;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
@@ -40,6 +41,19 @@ impl End {
             Self::Sender => "NDI sender",
             Self::Monitor => "NDI display",
             Self::Screens => "input",
+        }
+    }
+
+    /// What it takes until a library that ended the program is tried again, where nothing takes its place
+    /// ([`crate::library_choice::NdiLibraryChoice::only_nstack`]). For the status.
+    pub(crate) fn tried_again(self) -> String {
+        match self {
+            Self::Sender => "to try it again, switch the NDI output off and on".into(),
+            Self::Monitor => "to try it again, switch the camera off and on".into(),
+            Self::Screens => format!(
+                "it is tried again {} s after the start",
+                AGAIN_AFTER.as_secs()
+            ),
         }
     }
 
@@ -201,7 +215,7 @@ fn watch(end: End, name: &str) -> Option<Sender<()>> {
             return;
         }
         let after = HANGS_AFTER.as_secs();
-        tracing::warn!("{whose}: {name} has not come back for {after} s; the next start of the program goes on with the NDI SDK (vstack#168)");
+        tracing::warn!("{whose}: {name} has not come back for {after} s; the next start of the program leaves it alone (vstack#168)");
         let _ = over.recv();
         let after = began.elapsed().as_secs();
         tracing::info!("{whose}: {name} came back after {after} s");
@@ -250,7 +264,6 @@ impl StartMark {
     }
 
     /// How long ago it was made.
-    #[allow(dead_code)]
     pub(crate) fn age(&self) -> Duration {
         self.made.elapsed()
     }
