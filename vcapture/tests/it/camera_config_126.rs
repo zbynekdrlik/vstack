@@ -1,11 +1,12 @@
 //! vstack#126: dcontroller sets where a camera sends its JPEG XS picture (`/api/config` on `:8896`):
 //! saved first, applied to the running link, read back in the status.
 
+use av_ndi::library::NdiLibrary as Library;
 use camera_box::cambox_video_http::{serve_api, Request};
 use camera_box::cambox_video_stats::{
     render_json, CamboxVideoCounters, CounterSnapshot, JxsWindow, NodeMeta,
 };
-use camera_box::camera_config::{schema, CameraConfig, JxsTarget, Library, NdiSettings};
+use camera_box::camera_config::{schema, CameraConfig, JxsTarget, NdiSettings};
 use camera_box::config_api::{save, ConfigApi, Running};
 use camera_box::jxs_switch::{self, JxsFeed};
 use camera_box::ndi_output::NdiOutput;
@@ -161,61 +162,50 @@ fn a_saved_config_wins_over_the_drop_in_and_a_broken_one_does_not() {
     );
 }
 
-/// vstack#101: the NDI SDK's sender ends the whole program when a receiver goes at the wrong moment, so
-/// a camera that nobody has set takes nstack for both ends. The library came with 1.9.43 (vstack#154).
+/// vstack#154: which library a camera takes was a setting from v1.9.43 to v2.2.0. It has one now, and
+/// the files and clients that still name one are read, whatever they say.
 #[test]
-fn the_ndi_library_is_nstack_until_it_is_set() {
+fn the_retired_ndi_libraries_are_read_and_never_written() {
     let c = config("strih.lan", 7003);
-    let mut sdk = c.clone();
-    sdk.ndi.library = Library::Sdk;
-    let of = |c: &CameraConfig| serde_json::from_str::<Value>(&c.to_json()).unwrap()["ndi"].clone();
-    let ours = json!({"output": true, "library": "nstack", "monitor_library": "nstack"});
-    assert_eq!(of(&c), ours);
-    assert_eq!(of(&sdk)["library"], "sdk");
-    assert_eq!(CameraConfig::from_json(&sdk.to_json()), Ok(sdk.clone()));
-    let mut monitor = c.clone();
-    monitor.ndi.monitor_library = Library::Sdk;
-    let sdk_there = json!({"output": true, "library": "nstack", "monitor_library": "sdk"});
-    assert_eq!(of(&monitor), sdk_there);
-    let ndi = &schema()["properties"]["ndi"]["properties"];
-    for library in ["library", "monitor_library"] {
-        assert_eq!(ndi[library]["enum"], json!(["sdk", "nstack"]));
-        assert_eq!(ndi[library]["default"], "nstack");
+    let named = |ndi: Value| {
+        let mut v: Value = serde_json::from_str(&c.to_json()).unwrap();
+        v["ndi"] = ndi;
+        v.to_string()
+    };
+    for ndi in [
+        json!({"library": "sdk"}),
+        json!({"library": "nstack", "monitor_library": "sdk"}),
+        json!({"output": true, "monitor_library": "quic"}),
+        json!({"library": null}),
+    ] {
+        let text = named(ndi);
+        assert_eq!(CameraConfig::from_json(&text), Ok(c.clone()), "{text}");
+        let file = CameraConfig::from_file(&text);
+        assert_eq!(file, Ok((c.clone(), Vec::new())), "no warning: {text}");
     }
-    // set from a program that does not know the monitor's yet
-    let mut older: Value = serde_json::from_str(&sdk.to_json()).unwrap();
-    older["ndi"]
-        .as_object_mut()
-        .unwrap()
-        .remove("monitor_library");
-    assert_eq!(CameraConfig::from_json(&older.to_string()), Ok(sdk.clone()));
-
-    // a version before it refuses the key: the file has it only when it says something
-    let before: Value = serde_json::from_str(&c.to_file()).unwrap();
+    let v: Value = serde_json::from_str(&c.to_json()).unwrap();
+    assert_eq!(v["ndi"], json!({"output": true}));
+    let mut off = c.clone();
+    off.ndi.output = false;
+    let file: Value = serde_json::from_str(&off.to_file()).unwrap();
+    assert_eq!(file["ndi"], json!({"output": false}));
     assert_eq!(
-        before.as_object().unwrap().keys().collect::<Vec<_>>(),
+        CameraConfig::from_file(&off.to_file()),
+        Ok((off, Vec::new()))
+    );
+    // a version before 1.9.43 refuses the key: the file has it only when it says something
+    let file: Value = serde_json::from_str(&c.to_file()).unwrap();
+    assert_eq!(
+        file.as_object().unwrap().keys().collect::<Vec<_>>(),
         ["jxs", "version"]
     );
-    assert_eq!(CameraConfig::from_json(&c.to_file()), Ok(c.clone()));
-    // and one that knows only the first of them warns about the other
-    let of_file = |c: &CameraConfig| {
-        let file = serde_json::from_str::<Value>(&c.to_file()).unwrap();
-        file["ndi"].clone()
-    };
-    assert_eq!(of_file(&sdk), json!({"library": "sdk"}));
-    assert_eq!(of_file(&monitor), json!({"monitor_library": "sdk"}));
-    for c in [sdk, monitor] {
-        assert_eq!(CameraConfig::from_file(&c.to_file()), Ok((c, Vec::new())));
-    }
-    // the files of the versions whose own was the SDK: they named nstack where it was set
-    for ndi in [
-        json!({"library": "nstack"}),
-        json!({"monitor_library": "nstack"}),
-    ] {
-        let mut file: Value = serde_json::from_str(&c.to_file()).unwrap();
-        file["ndi"] = ndi;
-        let read = CameraConfig::from_file(&file.to_string());
-        assert_eq!(read, Ok((c.clone(), Vec::new())));
+    let ndi = &schema()["properties"]["ndi"]["properties"];
+    for library in ["library", "monitor_library"] {
+        let entry = &ndi[library];
+        assert_eq!(
+            (&entry["deprecated"], &entry["readOnly"]),
+            (&json!(true), &json!(true))
+        );
     }
 }
 
@@ -226,13 +216,13 @@ fn a_file_from_a_newer_version_keeps_what_is_known() {
     let file = dir.path().join("config.json");
     let mut newer = serde_json::to_value(config("10.77.8.22", 7003)).unwrap();
     newer["jxs"]["fec"] = json!(true);
-    newer["ndi"]["library"] = json!("quic");
+    newer["ndi"]["clock"] = json!("ptp");
     save(&file, &newer.to_string()).unwrap();
     let r = Running::load(&file, (config("strih.lan", 7003), None));
     assert_eq!(r.config, config("10.77.8.22", 7003));
     assert_eq!(r.source(), "saved");
     let version = env!("CARGO_PKG_VERSION");
-    let left_out = "jxs.fec, ndi.library (\"quic\")";
+    let left_out = "jxs.fec, ndi.clock";
     let said = format!("used without what vcapture {version} does not know: {left_out}");
     assert_eq!(r.error, Some(format!("{}: {said}", file.display())));
     // a PUT is refused as before
@@ -242,48 +232,6 @@ fn a_file_from_a_newer_version_keeps_what_is_known() {
     let twice = text.replacen('{', r#"{"version": 1,"#, 1);
     let e = CameraConfig::from_json(&twice).unwrap_err();
     assert!(e.contains("duplicate field `version`"), "{e}");
-}
-
-#[test]
-fn a_put_changes_the_library_and_leaves_the_link() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("config.json");
-    let r = rig(file.clone());
-    r.started(1);
-    let sent = |library: Library| Ok::<_, String>(library);
-    assert_eq!(r.api.ndi_library().open(sent), Ok(Library::Nstack));
-    let mut c = r.api.running().config;
-    c.ndi.library = Library::Sdk;
-    let (status, v) = r.ask("PUT", "/api/config", None, &c.to_json());
-    assert_eq!((status, &v["ndi"]["library"]), (200, &json!("sdk")));
-    let followed = r.api.ndi_library().follow(|l| sent(l).map(drop));
-    assert_eq!(followed, Some((Library::Sdk, Ok(()))));
-    assert_eq!(r.starts.lock().unwrap().len(), 1, "JPEG XS runs on");
-    let saved = Running::load(&file, (config("x", 1), None));
-    assert_eq!(saved.config, c);
-    // a library that was refused is not tried again for a change of the link, which never costs NDI
-    c.ndi.library = Library::Nstack;
-    assert_eq!(r.ask("PUT", "/api/config", None, &c.to_json()).0, 200);
-    r.api.ndi_library().follow(|_| Err::<(), _>("no file"));
-    c.jxs.bpp_max = 6;
-    assert_eq!(r.ask("PUT", "/api/config", None, &c.to_json()).0, 200);
-    assert_eq!(r.api.ndi_library().follow(|l| sent(l).map(drop)), None);
-    assert!(r.api.ndi_library().now().1.is_some(), "still said");
-    // the camera goes off: nothing sends, and the next start tries what is set
-    r.api.detach();
-    assert_eq!(r.api.ndi_library().now(), (None, None));
-    assert_eq!(r.api.ndi_library().open(sent), Ok(Library::Nstack));
-    // a PUT from before the key: back to nstack
-    c.ndi.library = Library::Sdk;
-    assert_eq!(r.ask("PUT", "/api/config", None, &c.to_json()).0, 200);
-    let followed = r.api.ndi_library().follow(|l| sent(l).map(drop));
-    assert_eq!(followed, Some((Library::Sdk, Ok(()))));
-    let before = config("strih.lan", 7003).to_file();
-    assert!(!before.contains("ndi"), "{before}");
-    let (status, v) = r.ask("PUT", "/api/config", None, &before);
-    assert_eq!((status, &v["ndi"]["library"]), (200, &json!("nstack")));
-    let followed = r.api.ndi_library().follow(|l| sent(l).map(drop));
-    assert_eq!(followed, Some((Library::Nstack, Ok(()))));
 }
 
 /// vstack#173 (owner, 25.12.2026): where nobody takes the camera's NDI it can be switched off, and the
@@ -343,8 +291,12 @@ fn the_sender_follows_the_ndi_output() {
     assert_eq!(r.api.follow_ndi_output(&mut output, fails), None);
     assert_eq!(library.now(), (None, None), "nothing sends");
     put(true);
+    // vstack#154: nothing takes the place of a library that is missing. The camera goes on without its
+    // NDI, the status says why, and it is tried again
     assert_eq!(r.api.follow_ndi_output(&mut output, fails), None);
     assert_eq!(sent(), Some(0), "on, but it could not be opened");
+    let why = Some("nstack cannot be used: no file".to_string());
+    assert_eq!(library.now(), (None, why));
     let mut output = NdiOutput::new(None);
     assert_eq!(
         r.api.follow_ndi_output(&mut output, open),
@@ -352,6 +304,29 @@ fn the_sender_follows_the_ndi_output() {
     );
     assert_eq!(library.now(), (Some(Library::Nstack), None));
     assert_eq!(sent(), None);
+}
+
+/// Review of v2.3.0: switched off while a sender that fails was being opened, the camera went on saying
+/// that its library cannot be used.
+#[test]
+fn an_output_that_is_off_has_nothing_wrong_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = rig(dir.path().join("config.json"));
+    let library = r.api.ndi_library();
+    let mut output = NdiOutput::<Library>::new(None);
+    let switched_off_meanwhile = || {
+        library.open(|_| {
+            let mut c = r.api.running().config;
+            c.ndi.output = false;
+            assert_eq!(r.ask("PUT", "/api/config", None, &c.to_json()).0, 200);
+            Err::<Library, _>("no file")
+        })
+    };
+    let sender = r.api.follow_ndi_output(&mut output, switched_off_meanwhile);
+    assert_eq!(sender, None);
+    let never = || -> Result<Library, String> { panic!("it is off") };
+    assert_eq!(r.api.follow_ndi_output(&mut output, never), None);
+    assert_eq!(library.now(), (None, None));
 }
 
 const TRIAL: &str = "NDI_TRIAL";
@@ -368,15 +343,14 @@ fn camera_that_starts_nstack() {
     let library = file.with_file_name("hangs.so");
     let r = rig(file);
     let opened = r.api.ndi_library().open(|wanted| {
-        match (wanted, trial.to_str()) {
-            (Library::Sdk, _) => {}
-            (_, Some("hangs")) => {
+        match trial.to_str() {
+            Some("hangs") => {
                 use std::os::unix::ffi::OsStrExt;
                 let path = std::ffi::CString::new(library.as_os_str().as_bytes()).unwrap();
                 // SAFETY: loads the library this test built; it never returns
                 assert!(!unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW) }.is_null());
             }
-            (_, Some("crashes")) => std::process::abort(),
+            Some("crashes") => std::process::abort(),
             _ => std::thread::sleep(std::time::Duration::from_secs(5)),
         }
         Ok::<_, String>(wanted)
@@ -384,12 +358,10 @@ fn camera_that_starts_nstack() {
     panic!("it went on with {opened:?}");
 }
 
-/// Starts the test `name` as the camera's process, with a saved config that wants nstack.
+/// Starts the test `name` as the camera's process, with a saved config.
 fn camera(name: &str, trial: &str, dir: &std::path::Path) -> std::process::Child {
     let file = dir.join("config.json");
-    let mut c = config("strih.lan", 7003);
-    c.ndi.library = Library::Nstack;
-    save(&file, &c.to_file()).unwrap();
+    save(&file, &config("strih.lan", 7003).to_file()).unwrap();
     std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -438,27 +410,65 @@ fn a_library_that_ended_the_camera_is_not_started_again() {
         let file = dir.path().join("config.json");
         let r = rig(file.clone());
         let why = "nstack cannot be used: its last start ended the program or did not come back; \
-                   to try it again, set the library to sdk and back";
-        let refused = (Some(Library::Sdk), Some(why.to_string()));
-        assert_eq!(r.api.ndi_library().open(starts), Ok(Library::Sdk));
+                   to try it again, switch the NDI output off and on";
+        let refused = (None, Some(why.to_string()));
+        let not = |library: Library| -> Result<Library, String> { panic!("{library:?}") };
+        let open = || r.api.ndi_library().open(starts);
+        assert_eq!(r.api.ndi_library().open(not), Err(why.to_string()));
         assert_eq!(r.api.ndi_library().now(), refused);
-        assert_eq!(r.api.ndi_library().follow(|l| starts(l).map(drop)), None);
-        // not after an off and on either
+        // not when the capture side ends and comes again, nor for a change of the link
         r.api.detach();
-        assert_eq!(r.api.ndi_library().open(starts), Ok(Library::Sdk));
-        assert_eq!(r.api.ndi_library().now(), refused);
-        // chosen anew it is tried again, and once it started, so it does at the next start
+        assert_eq!(r.api.ndi_library().open(not), Err(why.to_string()));
         let mut c = r.api.running().config;
-        for library in [Library::Sdk, Library::Nstack] {
-            c.ndi.library = library;
+        c.jxs.bpp_max = 6;
+        let mut put = |output| {
+            c.ndi.output = output;
             assert_eq!(r.ask("PUT", "/api/config", None, &c.to_json()).0, 200);
-        }
-        let followed = r.api.ndi_library().follow(|l| starts(l).map(drop));
-        assert_eq!(followed, Some((Library::Nstack, Ok(()))));
+        };
+        put(true);
+        assert_eq!(r.api.ndi_library().open(not), Err(why.to_string()));
+        assert_eq!(r.api.ndi_library().now(), refused);
+        let next = rig(file.clone());
+        assert_eq!(next.api.ndi_library().open(not), Err(why.to_string()));
+        // the output off and on: it is tried again, and once it started, so it does at the next start
+        put(false);
+        put(true);
+        assert_eq!(open(), Ok(Library::Nstack));
+        assert_eq!(r.api.ndi_library().now(), (Some(Library::Nstack), None));
         let next = rig(file);
         assert_eq!(next.api.ndi_library().open(starts), Ok(Library::Nstack));
         assert_eq!(next.api.ndi_library().now(), (Some(Library::Nstack), None));
     }
+}
+
+/// vstack#154: the camera off and on by hand tries both ends again; the monitor has no switch of its own.
+#[test]
+fn a_camera_switched_off_and_on_tries_its_libraries_again() {
+    let dir = tempfile::tempdir().unwrap();
+    for mark in ["ndi-library-starts", "ndi-monitor-library-starts"] {
+        std::fs::write(dir.path().join(mark), "nstack").unwrap();
+    }
+    let r = rig(dir.path().join("config.json"));
+    let (sender, monitor) = (r.api.ndi_library(), r.api.monitor_library());
+    let there = |_: Library| Ok::<_, String>(());
+    let not = |_: Library| -> Result<(), String> { panic!("it ended the camera") };
+    let tries = || {
+        let sent = sender.open(not).is_err();
+        monitor.for_search(not);
+        (sent, monitor.problem())
+    };
+    let (refused, why) = tries();
+    assert!(refused);
+    let again = "to try it again, switch the camera off and on";
+    assert!(why.as_ref().is_some_and(|w| w.ends_with(again)), "{why:?}");
+    // the capture side that ends by itself is no switch
+    r.api.detach();
+    assert_eq!(tries(), (true, why));
+    r.api.switched_off();
+    assert_eq!(sender.open(there), Ok(()));
+    assert_eq!(monitor.for_search(there), Library::Nstack);
+    assert_eq!(sender.now(), (Some(Library::Nstack), None));
+    assert_eq!(monitor.now(), (Some(Library::Nstack), None));
 }
 
 /// systemd stops vcapture with SIGTERM, also in the second in which the library starts: that says
@@ -482,43 +492,6 @@ fn a_camera_stopped_while_a_library_starts_tries_it_again() {
     let r = rig(dir.path().join("config.json"));
     let opened = r.api.ndi_library().open(Ok::<_, String>);
     assert_eq!(opened, Ok(Library::Nstack));
-}
-
-/// vstack#154: the end that shows the strih's picture has a library of its own.
-#[test]
-fn a_put_changes_the_monitors_library_and_leaves_the_camera_s() {
-    let dir = tempfile::tempdir().unwrap();
-    let r = rig(dir.path().join("config.json"));
-    let there = |_: Library| Ok::<_, String>(());
-    let (sender, monitor) = (r.api.ndi_library(), r.api.monitor_library());
-    let mut c = r.api.running().config;
-    let mut put = |library, monitor_library| {
-        (c.ndi.library, c.ndi.monitor_library) = (library, monitor_library);
-        assert_eq!(r.ask("PUT", "/api/config", None, &c.to_json()).0, 200);
-    };
-    put(Library::Sdk, Library::Sdk);
-    sender.open(there).unwrap();
-    assert_eq!(monitor.for_search(there), Library::Sdk);
-    put(Library::Sdk, Library::Nstack);
-    assert_eq!(sender.follow(there), None);
-    assert!(monitor.changes());
-    let mark = dir.path().join("ndi-monitor-library-starts");
-    let marked = |_| {
-        assert_eq!(std::fs::read_to_string(&mark).unwrap(), "nstack");
-        there(Library::Nstack)
-    };
-    assert_eq!(monitor.for_search(marked), Library::Nstack);
-    assert!(!mark.exists());
-    // one that was refused stays so when only the other is set
-    put(Library::Sdk, Library::Sdk);
-    put(Library::Sdk, Library::Nstack);
-    r.api.detach();
-    assert_eq!(monitor.now(), (None, None), "off");
-    assert_eq!(monitor.for_search(|_| Err("no file")), Library::Sdk);
-    put(Library::Nstack, Library::Nstack);
-    assert!(monitor.now().1.is_some());
-    put(Library::Sdk, Library::Sdk);
-    assert_eq!(monitor.now(), (Some(Library::Sdk), None));
 }
 
 #[test]
@@ -736,7 +709,7 @@ fn the_status_gives_a_new_link_its_grace_and_names_a_refused_config() {
         (&json!("bad file"), &json!("warn"))
     );
     assert_eq!(v["problems"], json!(["the camera's settings: bad file"]));
-    // NDI with another library than the config's (vstack#154)
+    // NDI without its library (vstack#154)
     let mut ndi = s.clone();
     ndi.ndi_library = (Some(Library::Nstack), None);
     let status = |s: &CounterSnapshot, on| -> Value {
@@ -749,13 +722,13 @@ fn the_status_gives_a_new_link_its_grace_and_names_a_refused_config() {
         (&v["ndi_library"], &v["health"]),
         (&json!("nstack"), &json!("ok"))
     );
-    ndi.ndi_library = (Some(Library::Sdk), Some("nstack cannot be used: x".into()));
+    ndi.ndi_library = (None, Some("nstack cannot be used: x".into()));
     let v = status(&ndi, on);
     assert_eq!(
         (&v["ndi_library"], &v["health"]),
-        (&json!("sdk"), &json!("warn"))
+        (&Value::Null, &json!("warn"))
     );
-    let why = "NDI library: nstack cannot be used: x; the NDI SDK is used";
+    let why = "NDI library: nstack cannot be used: x";
     assert_eq!(v["problems"], json!([why]));
     let off = status(&ndi, (rig_service::PowerState::Off, None));
     assert_eq!(
@@ -771,10 +744,10 @@ fn the_status_gives_a_new_link_its_grace_and_names_a_refused_config() {
         (&v["ndi_monitor_library"], &v["health"]),
         (&json!("nstack"), &json!("ok"))
     );
-    ndi.monitor_library = (Some(Library::Sdk), Some("nstack cannot be used: x".into()));
+    ndi.monitor_library = (None, Some("nstack cannot be used: x".into()));
     let v = status(&ndi, on);
     assert_eq!(v["health"], "warn");
-    let why = "NDI library of the monitor: nstack cannot be used: x; the NDI SDK is used";
+    let why = "NDI library of the monitor: nstack cannot be used: x";
     assert_eq!(v["problems"], json!([why]));
     let off = status(&ndi, (rig_service::PowerState::Off, None));
     assert_eq!(

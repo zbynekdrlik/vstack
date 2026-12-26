@@ -6,8 +6,9 @@
 use av_ndi::library::NdiLibrary::{self, Nstack, Sdk};
 use av_ndi::library_choice::{NdiLibraryChoice, Receiver, CRASHES_WITHIN};
 use av_ndi::ndi::{NdiFinder, RecvOptions};
-use av_ndi::start_mark::End;
+use av_ndi::start_mark::{End, StartMark};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// A library with the source "TEST (program)" and its pictures. Files beside it take something away: `gone`
@@ -107,6 +108,14 @@ impl Bench {
             std::env::set_var(variable, dir.path());
         }
         let choice = NdiLibraryChoice::new(end, Nstack, dir.path().join("mark"));
+        Self { choice, dir }
+    }
+
+    /// `end` has nstack and nothing to take its place.
+    fn only_nstack(end: End) -> Self {
+        let Self { dir, .. } = Self::new(end);
+        let mark = Arc::new(StartMark::new(end, dir.path().join("mark")));
+        let choice = NdiLibraryChoice::only_nstack(mark);
         Self { choice, dir }
     }
 
@@ -255,12 +264,6 @@ fn a_search_that_ends_is_the_library_s_fault_only_when_it_gave_nothing() {
     assert_eq!(refused(), None, "no source");
     b.remove("gone");
 
-    let receiver = b.connect(|| true).unwrap();
-    assert!(!receiver.moves_on());
-    b.choice.want(Sdk);
-    assert!(receiver.moves_on());
-    drop(receiver);
-
     for taken in ["no-finder", "no-receiver"] {
         b.choice.want(Nstack);
         b.choice.for_search(load);
@@ -308,4 +311,44 @@ fn a_trial_has_a_limit_only_where_the_receiver_is_all_there_is() {
         assert_eq!(limits(), 0);
         assert!(!b.marked());
     }
+}
+
+/// The SDK's stand-in is there and works, and is asked for nothing.
+#[test]
+fn with_nothing_in_its_place_the_sdk_is_never_asked() {
+    let b = Bench::only_nstack(End::Screens);
+    let problem = || b.choice.problem().unwrap_or_default();
+    for (taken, asked) in [
+        ("no-finder", ""),
+        ("no-receiver", "search marked\nreceiver marked\n"),
+    ] {
+        b.put(taken);
+        for _ in 0..2 {
+            assert!(b.connect(|| true).is_err());
+            assert_eq!(b.log(), asked, "{taken}");
+            let what = taken.strip_prefix("no-").unwrap();
+            let why = problem();
+            assert!(why.contains(what) && !why.contains("SDK"), "{why}");
+        }
+        assert!(
+            b.choice.finder(Nstack).is_err(),
+            "not before it is tried again"
+        );
+        b.remove(taken);
+        drop(b.connect(|| true).unwrap());
+        assert_eq!(b.log(), "search marked\nreceiver marked\n");
+        assert_eq!(problem(), "");
+        assert!(b.choice.finder(Nstack).is_ok());
+    }
+    // its file is gone: no search, and the reason is the file
+    std::fs::remove_file(b.dir.path().join("libnstack.so")).unwrap();
+    b.choice.stopped();
+    assert_eq!(b.choice.for_search(load), Nstack);
+    let e = b.search(Nstack, 20, || true).err().unwrap().to_string();
+    assert!(
+        e.starts_with("nstack cannot be used: nstack was not found"),
+        "{e}"
+    );
+    assert_eq!((e, b.log()), (problem(), String::new()));
+    assert!(!b.marked());
 }

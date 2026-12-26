@@ -4,6 +4,7 @@
 use super::NdiLib;
 use anyhow::{Context, Result};
 use libloading::Library;
+use std::collections::BTreeSet;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -62,9 +63,11 @@ impl NdiLib {
             // memory (`-z nodelete`).
             match unsafe { Library::new(&path) } {
                 Ok(library) => {
-                    tracing::info!("{} is {}", which.name(), path.display());
-                    if which == NdiLibrary::Nstack {
-                        tell_us(&library);
+                    if is_new(&library, &path) {
+                        tracing::info!("{} is {}", which.name(), path.display());
+                        if which == NdiLibrary::Nstack {
+                            tell_us(&library);
+                        }
                     }
                     return Self::init_from_library(library)
                         .with_context(|| format!("{path:?} cannot be used as {}", which.name()));
@@ -98,19 +101,23 @@ type NstackLog = unsafe extern "C" fn(
     *mut c_void,
 );
 
-/// Once for each library that is loaded: it answers each time with its version, and it is opened for each
-/// search.
+/// Whether this is the first time that a library is opened, which a program does for each search. One that
+/// stays in memory has its functions where they were, and another file at the same path has them elsewhere.
+fn is_new(library: &Library, path: &Path) -> bool {
+    static SEEN: Mutex<BTreeSet<(PathBuf, usize)>> = Mutex::new(BTreeSet::new());
+    // SAFETY: only the address is read.
+    let at = unsafe { library.get::<*const c_void>(b"NDIlib_initialize") };
+    let at = at.map_or(0, |f| *f as usize);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.insert((path.to_path_buf(), at))
+}
+
+/// It answers with its version.
 fn tell_us(library: &Library) {
-    static ASKED: Mutex<usize> = Mutex::new(0);
     // SAFETY: the type is that of nstack's function, and `log` can be called at any time.
     unsafe {
         if let Ok(nstack_log) = library.get::<NstackLog>(b"nstack_log") {
-            let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
-            // it stays in memory, so another one has another address
-            if *asked != *nstack_log as usize {
-                nstack_log(Some(log), ptr::null_mut());
-                *asked = *nstack_log as usize;
-            }
+            nstack_log(Some(log), ptr::null_mut());
         }
     }
 }
@@ -240,6 +247,30 @@ mod tests {
         let said = std::fs::read_to_string(out.path()).unwrap();
         let once = " INFO nstack: all is well\n WARN nstack: all is not\n";
         assert_eq!(said, once.repeat(2));
+    }
+
+    /// Review of 2.3.0: a program whose library gives no sender opens it again every 2 s, and each time the
+    /// journal had where it lies and that it was loaded.
+    #[test]
+    fn where_a_library_lies_is_said_once() {
+        let dir = tempfile::tempdir().unwrap();
+        stand_in(&dir.path().join("libnstack.so"));
+        let out = tempfile::NamedTempFile::new().unwrap();
+        let to = out.reopen().unwrap();
+        let journal = tracing_subscriber::fmt()
+            .with_env_filter("av_ndi=info")
+            .with_writer(move || to.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(journal, || {
+            for _ in 0..3 {
+                let folder = dir.path().to_str().map(String::from);
+                NdiLib::open_from(NdiLibrary::Nstack, |_| folder.clone()).unwrap();
+            }
+        });
+        let said = std::fs::read_to_string(out.path()).unwrap();
+        assert_eq!(said.lines().count(), 1, "{said}");
+        let file = dir.path().join("libnstack.so");
+        assert!(said.contains(&format!("nstack is {}", file.display())));
     }
 
     /// Review of 1.9.41: a file for another system, or one that needs something this box lacks, was

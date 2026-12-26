@@ -49,8 +49,8 @@ impl<S> NdiOutput<S> {
         open: impl FnOnce() -> Result<S, E>,
     ) -> Option<Change<E>> {
         if !on {
-            self.again_at = None;
-            return self.sender.take().map(|_| Change::Off);
+            let tried = self.again_at.take().is_some();
+            return (self.sender.take().is_some() || tried).then_some(Change::Off);
         }
         if self.sender.is_some() || self.again_at.is_some_and(|at| now < at) {
             return None;
@@ -142,7 +142,8 @@ mod tests {
         let early = now + TRY_AGAIN - Duration::from_millis(1);
         assert_eq!(o.follow(true, early, none), None);
         // switched off and on: at once
-        assert_eq!(o.follow(false, early, none), None);
+        assert_eq!(o.follow(false, early, none), Some(Change::Off));
+        assert_eq!(o.follow(false, early, none), None, "said once");
         assert_eq!(
             o.follow(true, early, fails),
             Some(Change::Failed("no library"))

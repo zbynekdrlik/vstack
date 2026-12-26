@@ -173,7 +173,7 @@ pub struct Counters {
     pub ndi_source_name: std::sync::Mutex<Option<String>>,
     /// The copies into the output's back buffer since the last rate reading.
     pub draws: std::sync::Mutex<DrawSamples>,
-    /// What the connected NDI receiver takes: its pixel format (the SDK's name) and stream
+    /// What the connected NDI receiver takes: its pixel format (the library's name) and stream
     /// (`None` while not connected, vstack#51).
     pub receive: std::sync::Mutex<Option<(&'static str, VideoBandwidth)>>,
     /// The open HDMI output's buffer format (`None` while no output is open, vstack#51).

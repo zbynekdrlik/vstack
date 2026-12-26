@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::{Health, VideoBandwidth, VideoLibrary};
+use crate::config::{Health, VideoBandwidth};
 use std::time::Duration;
 
 /// Counts the threads a reconcile would start: none run.
@@ -19,8 +19,8 @@ impl Launch for Count {
 }
 
 /// No library starts here.
-fn libraries() -> Libraries {
-    Libraries::new("/no/such/folder".into())
+fn library() -> Library {
+    Library::new("/no/such/folder".into())
 }
 
 fn screen(source: Option<&str>, bandwidth: VideoBandwidth) -> ScreenConfig {
@@ -44,7 +44,6 @@ fn feed(source: Option<&str>, bandwidth: VideoBandwidth) -> Feed {
     Feed {
         source: source.map(str::to_string),
         bandwidth,
-        library: VideoLibrary::Nstack,
     }
 }
 
@@ -74,17 +73,6 @@ fn screens_on_one_source_and_stream_share_one_receiver() {
     );
     assert_eq!(feed(PGM, Preview).video().ndi_source.as_deref(), PGM);
     assert_eq!(feed(PGM, Preview).video().bandwidth, Preview);
-
-    // vstack#154: each library has a receiver of its own
-    let mut sdk = screen(PGM, Full);
-    sdk.video.library = VideoLibrary::Sdk;
-    let f = feeds(&config(&[
-        ("HDMI-A-1", screen(PGM, Full)),
-        ("HDMI-A-2", sdk.clone()),
-    ]));
-    assert_eq!(f.len(), 2, "{f:?}");
-    assert_eq!(f[&Feed::of(&sdk)], ["HDMI-A-2"]);
-    assert_eq!(Feed::of(&sdk).video().library, VideoLibrary::Sdk);
 }
 
 #[test]
@@ -124,7 +112,7 @@ fn the_plan_starts_stops_and_updates_by_key() {
 fn apply_brings_the_screens_and_receivers_to_each_config() {
     use VideoBandwidth::*;
     let count = Arc::new(Count::default());
-    let s = Screens::new(count.clone(), libraries());
+    let s = Screens::new(count.clone(), library());
     s.apply(&config(&[
         ("HDMI-A-1", screen(PGM, Full)),
         ("HDMI-A-2", screen(PGM, Full)),
@@ -257,7 +245,7 @@ fn a_screen_reports_its_counters_output_and_rates() {
 #[tokio::test]
 async fn follow_applies_each_config_until_the_sender_goes() {
     let count = Arc::new(Count::default());
-    let s = Screens::new(count.clone(), libraries());
+    let s = Screens::new(count.clone(), library());
     let (tx, rx) = watch::channel(Config::default());
     let task = tokio::spawn(s.clone().follow(rx));
     tx.send(config(&[
@@ -273,11 +261,11 @@ async fn follow_applies_each_config_until_the_sender_goes() {
     assert_eq!(*count.screens.lock().unwrap(), ["HDMI-A-1", "HDMI-A-2"]);
     assert_eq!(
         name(&feed(None, VideoBandwidth::Full)),
-        "the fleet default (full stream, nstack)"
+        "the fleet default (full stream)"
     );
     assert_eq!(
         name(&feed(PGM, VideoBandwidth::Preview)),
-        "STRIH-SNV (program) (preview stream, nstack)"
+        "STRIH-SNV (program) (preview stream)"
     );
 }
 
@@ -298,7 +286,7 @@ async fn a_stopped_screens_and_receivers_threads_end_and_let_go_of_it() {
     let s = Screen::new("HDMI-A-1", ScreenConfig::default());
     s.running.store(false, Ordering::Relaxed);
     Threads.screen(&s);
-    let f = Feeder::new(feed(PGM, VideoBandwidth::Full), &libraries());
+    let f = Feeder::new(feed(PGM, VideoBandwidth::Full), &library());
     f.running.store(false, Ordering::Relaxed);
     Threads.feed(&f);
     // the video and sound threads and the rates task each held the screen's parts
@@ -330,9 +318,8 @@ fn a_receiver_with_no_screen_waits_and_ends_when_stopped() {
     let t = {
         let (s, c, r) = (sinks.clone(), connected.clone(), running.clone());
         std::thread::spawn(move || {
-            let libraries = libraries();
-            let sdk = &libraries.receiver(VideoLibrary::Sdk);
-            crate::pipeline::run_feed(1, VideoSettings::default(), sdk, s, c, r)
+            let library = &library().receiver();
+            crate::pipeline::run_feed(1, VideoSettings::default(), library, s, c, r)
         })
     };
     std::thread::sleep(std::time::Duration::from_millis(250));
@@ -403,7 +390,7 @@ fn apply_gives_each_screen_to_its_receiver_also_when_moved_away_and_back() {
     // vstack#67 review: the supervisor alone knows the assignment, so a screen moved away and
     // back before its receiver looked is still that receiver's.
     use VideoBandwidth::*;
-    let s = Screens::new(Arc::new(Count::default()), libraries());
+    let s = Screens::new(Arc::new(Count::default()), library());
     let both = config(&[
         ("HDMI-A-1", screen(PGM, Full)),
         ("HDMI-A-2", screen(PGM, Full)),
@@ -432,19 +419,24 @@ fn apply_gives_each_screen_to_its_receiver_also_when_moved_away_and_back() {
     );
 }
 
-/// vstack#154: an off and on tries a library that failed again. A second on changes nothing: the SDK has a
-/// picture that it would end.
+/// vstack#154: what is wrong with one receiver's library is said at that one, and an off and on forgets it.
 #[test]
 fn only_an_off_forgets_that_a_library_failed() {
-    let s = Screens::new(Arc::new(Count::default()), libraries());
-    s.apply(&two_with_nstack());
+    let s = Screens::new(Arc::new(Count::default()), library());
+    let of = |source| screen(Some(source), VideoBandwidth::Full);
+    s.apply(&config(&[("A", of("ONE")), ("B", of("TWO"))]));
     let problems = || {
         s.receivers()
             .into_iter()
             .map(|r| r.library_problem.is_some())
     };
-    fails(&s, "A");
-    let list = s.libraries.list(VideoLibrary::Nstack);
+    {
+        let st = s.lock();
+        let feeds_a = |f: &&Arc<Feeder>| f.screens.lock().unwrap().iter().any(|k| k == "A");
+        let feeder = st.feeders.values().find(feeds_a).unwrap();
+        feeder.library.for_search(|_| Err("no receiver"));
+    }
+    let list = s.library.list();
     list.for_search(|_| Err("no file"));
     s.set_power(PowerState::On);
     assert!(problems().eq([true, false]) && list.problem().is_some());
@@ -454,46 +446,12 @@ fn only_an_off_forgets_that_a_library_failed() {
     assert!(problems().eq([false, false]));
 }
 
-/// Screens A and B show a source each, with nstack.
-fn two_with_nstack() -> Config {
-    let of = |source| {
-        let mut c = screen(Some(source), VideoBandwidth::Full);
-        c.video.library = VideoLibrary::Nstack;
-        c
-    };
-    config(&[("A", of("ONE")), ("B", of("TWO"))])
-}
-
-/// nstack gives nothing to the receiver of this screen.
-fn fails(s: &Screens, key: &str) {
-    let st = s.lock();
-    let feeds = |f: &&Arc<Feeder>| f.screens.lock().unwrap().iter().any(|k| k == key);
-    let feeder = st.feeders.values().find(feeds).unwrap();
-    feeder.library.for_search(|_| Err("no receiver"));
-}
-
-/// vstack#154: whoever sets a screen to nstack wants it tried, also by the screens that have it.
-#[test]
-fn a_screen_that_gets_nstack_has_it_tried_again() {
-    let s = Screens::new(Arc::new(Count::default()), libraries());
-    let two = two_with_nstack();
-    s.apply(&two);
-    fails(&s, "B");
-    let refused = |s: &Screens| s.receivers().iter().any(|r| r.library_problem.is_some());
-    s.apply(&two);
-    assert!(refused(&s), "nothing new");
-    let mut three = two.clone();
-    three.screens.insert("C".into(), two.screens["A"].clone());
-    s.apply(&three);
-    assert!(!refused(&s));
-}
-
 /// vstack#75: off stops every screen and receiver and keeps the config; on brings it back
 /// (launching anew); an off set before the first config starts nothing at all.
 #[test]
 fn off_stops_every_screen_and_receiver_and_on_brings_them_back() {
     let count = Arc::new(Count::default());
-    let s = Screens::new(count.clone(), libraries());
+    let s = Screens::new(count.clone(), library());
     s.set_power(PowerState::Off);
     assert_eq!(s.power(), PowerState::Off);
     let cfg = config(&[
@@ -536,7 +494,7 @@ fn off_stops_every_screen_and_receiver_and_on_brings_them_back() {
 /// one that runs and is kept for on.
 #[test]
 fn apply_latest_runs_and_keeps_the_config_read_under_the_lock() {
-    let s = Screens::new(Arc::new(Count::default()), libraries());
+    let s = Screens::new(Arc::new(Count::default()), library());
     let one = config(&[("HDMI-A-1", screen(PGM, VideoBandwidth::Full))]);
     let two = config(&[
         ("HDMI-A-1", screen(IK, VideoBandwidth::Full)),

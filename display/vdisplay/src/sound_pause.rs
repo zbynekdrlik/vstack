@@ -2,10 +2,10 @@
 //! arrivals here against the time between the sender's own stamps on them.
 //!
 //! An arrival is the moment the receive call gives the frame out, before vdisplay does anything
-//! with it. One thread takes a source's pictures and its sound, so a frame that waited in the SDK
+//! with it. One thread takes a source's pictures and its sound, so a frame that waited in the library
 //! while that thread had no CPU counts as late on the way: the "way" is everything after the
 //! sender's submit, the receive thread included. A missing frame leaves the same gap in the
-//! stamps as a pause of the sender does. The SDK counts those it threw away because they were
+//! stamps as a pause of the sender does. The library counts those it threw away because they were
 //! taken too late, so their length is taken off the stamps' gap; it reports none lost on the
 //! network, so the line names that possibility beside the sender's pause.
 
@@ -93,7 +93,7 @@ pub struct Pause {
     pub stamp: Option<i64>,
     /// The longer of the two frames: what lies between two arrivals without a pause.
     pub frame: Duration,
-    /// The source's frames of this kind the SDK threw away between the two, because vdisplay took them
+    /// The source's frames of this kind the library threw away between the two, because vdisplay took them
     /// too late.
     pub dropped: u32,
 }
@@ -143,13 +143,13 @@ impl Pause {
 #[derive(Debug, Default)]
 pub struct Arrivals {
     last: Option<(Instant, Option<i64>, Duration)>,
-    /// The SDK's count of thrown-away frames at the last frame.
+    /// The library's count of thrown-away frames at the last frame.
     dropped: i64,
 }
 
 impl Arrivals {
-    /// A frame `length` long with the SDK's timestamp arrived `at`: the pause before it, if there
-    /// was one. `dropped` is how many frames of its kind the SDK has thrown away so far (0.3 µs to
+    /// A frame `length` long with the library's timestamp arrived `at`: the pause before it, if there
+    /// was one. `dropped` is how many frames of its kind the library has thrown away so far (0.3 µs to
     /// read, so with every frame: the difference is this gap's own).
     pub fn note(
         &mut self,

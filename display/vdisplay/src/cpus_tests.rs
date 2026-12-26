@@ -101,7 +101,7 @@ fn every_thread_is_put_on_the_configs_set_and_a_new_one_on_the_next_pass() {
     );
     assert_eq!(f.all(), vec![vec![0, 1]; 3]);
     assert_eq!(a.status(), (Some(vec![0, 1]), None));
-    // a thread the NDI SDK made from a thread not yet moved has the old set until the next
+    // a thread the NDI library made from a thread not yet moved has the old set until the next
     // pass, which moves it and logs nothing (the set did not change)
     f.sets.lock().unwrap().insert(3, vec![0, 1, 2, 3]);
     f.spawn(4, 3);

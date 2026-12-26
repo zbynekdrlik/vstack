@@ -893,7 +893,7 @@ pub mod first_open;
 /// vstack#114: the newest frames for another process on the box (autofocus).
 #[cfg(target_os = "linux")]
 pub mod frame_tap_feed;
-/// vstack#154: the NDI SDK or nstack, our own library, for the camera's NDI.
+/// vstack#154: nstack, our own library, for the camera's NDI and for the operator's monitor.
 #[cfg(target_os = "linux")]
 pub mod ndi_library_choice;
 /// vstack#173: the camera's NDI output on or off while it runs.

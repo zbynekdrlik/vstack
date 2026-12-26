@@ -82,11 +82,8 @@ pub fn judge(meta: &NodeMeta, s: &CounterSnapshot) -> (Health, Vec<String>) {
         ("NDI library", &s.ndi_library),
         ("NDI library of the monitor", &s.monitor_library),
     ] {
-        if let (Some(used), Some(why)) = library {
-            found.push((
-                Health::Warn,
-                format!("{whose}: {why}; {} is used", used.name()),
-            ));
+        if let (_, Some(why)) = library {
+            found.push((Health::Warn, format!("{whose}: {why}")));
         }
     }
     match &meta.jxs_target {

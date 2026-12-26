@@ -87,6 +87,18 @@ pub fn state_from_json(text: &str) -> Result<PowerState, String> {
         .map_err(|e| format!("state: {e} (want {{\"state\": \"on\"|\"off\"}})"))
 }
 
+/// A setting that a program once had. Saved files and other programs' requests still name it: it is read,
+/// whatever it says, and neither used nor written back. Its schema entry says no `enum`, or
+/// [`take_unknown`] warns about the old values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Retired;
+
+impl<'de> Deserialize<'de> for Retired {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        serde::de::IgnoredAny::deserialize(d).map(|_| Self)
+    }
+}
+
 /// The state file's text for `state`.
 pub fn state_json(state: PowerState) -> String {
     serde_json::to_string(&StateBody { state }).unwrap_or_default()
@@ -154,6 +166,27 @@ pub fn used_without(app: &str, version: &str, left_out: &[String]) -> Option<Str
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_retired_setting_is_read_whatever_it_says_and_nothing_else_is_lost() {
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(deny_unknown_fields)]
+        struct Config {
+            #[serde(default)]
+            library: Retired,
+            output: bool,
+        }
+        let want = Config {
+            library: Retired,
+            output: true,
+        };
+        for old in [json!("sdk"), json!(null), json!(3), json!({"a": ["b"]})] {
+            let text = json!({"library": old, "output": true}).to_string();
+            assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), want);
+        }
+        let without: Config = serde_json::from_str(r#"{"output": true}"#).unwrap();
+        assert_eq!(without, want);
+    }
 
     #[test]
     fn the_machine_is_read_from_mediabox_file_and_cleaned_to_the_rig_addresses() {

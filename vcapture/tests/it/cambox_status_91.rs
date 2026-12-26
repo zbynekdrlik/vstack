@@ -454,7 +454,7 @@ fn start_from_env_is_off_at_port_zero_and_serves_the_status_otherwise() {
     // vstack#126: the link and its source come from the config
     assert!(out.contains("\"config_source\":\"drop-in\""), "{out}");
     assert!(out.contains("\"to\":\"strih-snv\""), "{out}");
-    // vstack#154: and the libraries that send the NDI and receive it
+    // vstack#154: and the library that sends the NDI and receives it
     assert!(out.contains("\"ndi_library\":\"nstack\""), "{out}");
     assert!(out.contains("\"ndi_monitor_library\":\"nstack\""), "{out}");
     // vstack#173: and whether it sends any
@@ -474,6 +474,64 @@ fn start_from_env_is_off_at_port_zero_and_serves_the_status_otherwise() {
     let mut out = String::new();
     c.read_to_string(&mut out).unwrap();
     assert!(out.contains("\"ndi_output\":false"), "{out}");
+    // vstack#154: an off by hand forgets what was refused, so the next on tries the library again.
+    // The camera above still waits for its on, so this is another one, and it runs
+    let on = std::sync::Arc::new(camera_box::capture_power::PowerApi::load(
+        dir.path().join("on.json"),
+        counters.clone(),
+    ));
+    let switch = std::sync::Arc::clone(on.switch());
+    std::thread::spawn(move || {
+        switch.follow(
+            |running| {
+                while running.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Ok::<_, String>(())
+            },
+            |_| (),
+        )
+    });
+    while !on.switch().settled() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let free = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    std::env::set_var(PORT_ENV, port.to_string());
+    let config = std::sync::Arc::clone(&settings);
+    assert!(cambox_video_http::start_from_env(
+        meta(None),
+        counters,
+        config,
+        on
+    ));
+    config_refuses(&settings);
+    let on_by_hand = ("on", 202, true);
+    for (state, code, refused) in [("neither", 400, true), on_by_hand, ("off", 202, false)] {
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let body = format!(r#"{{"state":"{state}"}}"#);
+        write!(
+            c,
+            "PUT /api/state HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with(&format!("HTTP/1.1 {code} ")), "{out}");
+        assert_eq!(settings.ndi_library().problem().is_some(), refused);
+        assert_eq!(settings.monitor_library().problem().is_some(), refused);
+    }
+}
+
+/// Neither end of `config` can use its library.
+fn config_refuses(config: &camera_box::config_api::ConfigApi) {
+    // what was in use goes with the capture side
+    config.detach();
+    let fails = |_| Err::<(), _>("no file");
+    assert!(config.ndi_library().open(fails).is_err());
+    config.monitor_library().for_search(fails);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! The screens of the process (vstack#67): one per HDMI output in the config, each a whole
-//! vdisplay (its own picture, sound and counters), and one NDI receiver per distinct source,
-//! stream and library, shared by every screen that shows it. `Screens::apply` brings the running ones to a
+//! vdisplay (its own picture, sound and counters), and one NDI receiver per distinct source and
+//! stream, shared by every screen that shows it. `Screens::apply` brings the running ones to a
 //! config: screens start, stop or take their new settings, receivers start and stop, and each
 //! receiver's screens are set live (the others play on). Which threads run is a [`Launch`]: the
 //! service's starts the real ones, the tests count them.
@@ -8,14 +8,13 @@
 use crate::api::measured_ms;
 use crate::config::{
     Config, HealthWindow, Rates, ReceiverStatus, ScreenConfig, ScreenStatus, VideoBandwidth,
-    VideoLibrary, VideoSettings,
+    VideoSettings,
 };
 use crate::counters::Counters;
-use crate::libraries::{chosen_anew, Libraries};
+use crate::library::Library;
 use crate::pipeline::{Shared, Sink, Sinks};
 use crate::present::Mailbox;
 use crate::wall::{Seat, Wall};
-use av_ndi::library::NdiLibrary;
 use av_ndi::library_choice::NdiLibraryChoice;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -107,13 +106,11 @@ impl Screen {
     }
 }
 
-/// What a receiver takes: the source (`None` = the fleet default) and the stream, and with which
-/// library.
+/// What a receiver takes: the source (`None` = the fleet default) and the stream.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Feed {
     pub source: Option<String>,
     pub bandwidth: VideoBandwidth,
-    pub library: VideoLibrary,
 }
 
 impl Feed {
@@ -121,7 +118,6 @@ impl Feed {
         Self {
             source: c.video.ndi_source.clone(),
             bandwidth: c.video.bandwidth,
-            library: c.video.library,
         }
     }
 
@@ -129,16 +125,16 @@ impl Feed {
         VideoSettings {
             ndi_source: self.source.clone(),
             bandwidth: self.bandwidth,
-            library: self.library,
             // the wall and the way back are the screen's own matter
             wall_reserve_ms: None,
             return_wait_s: None,
+            ..VideoSettings::default()
         }
     }
 }
 
-/// The receivers a config needs: each distinct source, stream and library of its enabled screens,
-/// with the screens it feeds (in key order).
+/// The receivers a config needs: each distinct source and stream of its enabled screens, with the
+/// screens it feeds (in key order).
 pub fn feeds(cfg: &Config) -> BTreeMap<Feed, Vec<String>> {
     let mut out: BTreeMap<Feed, Vec<String>> = BTreeMap::new();
     for (k, s) in cfg.enabled() {
@@ -188,17 +184,17 @@ pub struct Feeder {
     pub running: Arc<AtomicBool>,
     /// The keys of the screens it feeds.
     pub screens: Mutex<Vec<String>>,
-    /// What it receives with, and why not with what its screens want.
+    /// Whether its library can be used, and why not.
     pub library: Arc<NdiLibraryChoice>,
 }
 
 static FEEDER_IDS: AtomicU64 = AtomicU64::new(1);
 
 impl Feeder {
-    fn new(feed: Feed, libraries: &Libraries) -> Arc<Self> {
+    fn new(feed: Feed, library: &Library) -> Arc<Self> {
         Arc::new(Self {
             id: FEEDER_IDS.fetch_add(1, Ordering::Relaxed),
-            library: Arc::new(libraries.receiver(feed.library)),
+            library: Arc::new(library.receiver()),
             feed,
             sinks: Arc::default(),
             connected: Arc::default(),
@@ -241,15 +237,15 @@ pub fn effective(cfg: &Config, power: PowerState) -> Config {
 pub struct Screens {
     state: Arc<Mutex<State>>,
     launch: Arc<dyn Launch>,
-    libraries: Libraries,
+    library: Library,
 }
 
 impl Screens {
-    pub fn new(launch: Arc<dyn Launch>, libraries: Libraries) -> Self {
+    pub fn new(launch: Arc<dyn Launch>, library: Library) -> Self {
         Self {
             state: Arc::default(),
             launch,
-            libraries,
+            library,
         }
     }
 
@@ -269,13 +265,6 @@ impl Screens {
         let mut st = self.lock();
         let cfg = read();
         let run = effective(&cfg, st.power);
-        if st.last.as_ref().is_some_and(|old| chosen_anew(old, &cfg)) {
-            self.libraries.try_again();
-            let with = |f: &&Arc<Feeder>| f.feed.library == VideoLibrary::Nstack;
-            for f in st.feeders.values().filter(with) {
-                f.library.want(NdiLibrary::Nstack);
-            }
-        }
         st.last = Some(cfg);
         self.reconcile(&mut st, &run);
     }
@@ -286,7 +275,7 @@ impl Screens {
         let mut st = self.lock();
         st.power = power;
         if power == PowerState::Off {
-            self.libraries.stopped();
+            self.library.switched_off();
         }
         if let Some(cfg) = st.last.clone() {
             let run = effective(&cfg, power);
@@ -346,7 +335,7 @@ impl Screens {
             let fd = match st.feeders.get(&f) {
                 Some(fd) => fd.clone(),
                 None => {
-                    let fd = Feeder::new(f.clone(), &self.libraries);
+                    let fd = Feeder::new(f.clone(), &self.library);
                     st.feeders.insert(f.clone(), fd.clone());
                     self.launch.feed(&fd);
                     tracing::info!("screens: a receiver of {} started", name(&f));
@@ -393,7 +382,6 @@ impl Screens {
             .map(|f| ReceiverStatus {
                 source: f.feed.source.clone(),
                 bandwidth: f.feed.bandwidth,
-                library: f.feed.library,
                 library_problem: f.library.problem(),
                 connected: f
                     .connected
@@ -427,10 +415,9 @@ impl Screens {
 /// A receiver's source as the log names it.
 fn name(f: &Feed) -> String {
     format!(
-        "{} ({} stream, {})",
+        "{} ({} stream)",
         f.source.as_deref().unwrap_or("the fleet default"),
-        f.bandwidth.name(),
-        f.library.name()
+        f.bandwidth.name()
     )
 }
 

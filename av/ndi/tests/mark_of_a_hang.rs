@@ -94,7 +94,7 @@ fn a_library_that_does_not_come_back_is_left_alone() {
     let mut hangs = Program::start(dir.path(), "hangs");
     let late = Program::start(dir.path(), "late");
 
-    let gone = " WARN NDI display: ours has not come back for 20 s; the next start of the program goes on with the NDI SDK (vstack#168)\n";
+    let gone = " WARN NDI display: ours has not come back for 20 s; the next start of the program leaves it alone (vstack#168)\n";
     for program in [&hangs, &late] {
         program.waits_for("line about the hang", || !program.log().is_empty());
         assert_eq!(program.log(), gone);

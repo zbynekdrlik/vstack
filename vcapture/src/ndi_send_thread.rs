@@ -16,7 +16,7 @@
 //!
 //! The thread runs on the capture core ([`ndi_send_cores`]) at [`NDI_SEND_FIFO_PRIORITY`]: the
 //! capture preempts it on every frame, and the general cores stay with JPEG XS. A send that never returns ([`NDI_SEND_WEDGE`]) is
-//! a wedged NDI SDK: vcapture exits with [`NDI_SEND_WEDGE_EXIT_CODE`] and systemd restarts it, as
+//! a wedged NDI library: vcapture exits with [`NDI_SEND_WEDGE_EXIT_CODE`] and systemd restarts it, as
 //! the #945 capture wedge (25 s, exit 79) did while the send ran on the capture thread.
 //!
 //! While there is no sender (the output is off, vstack#173) the hand-off takes no frame: the capture
@@ -287,7 +287,7 @@ impl<I> NdiReceiver<I> {
     }
 
     /// Runs the look between two frames, which counts as busy: it may end one sender and start another
-    /// (a re-announce, another library), and a library that never returns from that is a wedge too.
+    /// (a re-announce, the output off and on), and a library that never returns from that is a wedge too.
     fn look(&self, tick: impl FnOnce() -> bool) {
         lock(&self.shared).busy_since = Some(Instant::now());
         self.take_frames(tick());

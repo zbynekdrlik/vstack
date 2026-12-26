@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use vdisplay::config::{ScreenConfig, VideoLibrary, VideoSettings};
+use vdisplay::config::{ScreenConfig, VideoSettings};
 use vdisplay::counters::Counters;
-use vdisplay::libraries::Libraries;
+use vdisplay::library::Library;
 use vdisplay::pipeline::{run_feed, Owner, Shared, Sink, Sinks, OUTPUT_WAIT};
 
 const LIBRARY: &str = r#"
@@ -69,14 +69,13 @@ fn stopped_after(time: Duration, folder: &Path) -> Duration {
     })]);
     let video = VideoSettings {
         ndi_source: Some("NOBODY (x)".into()),
-        library: VideoLibrary::Nstack,
         ..VideoSettings::default()
     };
     let running = Arc::new(AtomicBool::new(true));
     let runs = Arc::clone(&running);
-    let libraries = Libraries::new(folder.join("mark"));
+    let library = Library::new(folder.join("mark"));
     let feed = std::thread::spawn(move || {
-        let library = &libraries.receiver(video.library);
+        let library = &library.receiver();
         run_feed(1, video, library, sinks, Arc::new(Mutex::new(None)), runs);
     });
     std::thread::sleep(time);

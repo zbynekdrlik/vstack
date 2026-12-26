@@ -407,7 +407,7 @@ fn a_frame_that_cannot_be_drawn_aside_counts_as_unreadable() {
     assert_eq!(aside(0, vec![1]), (None, 2));
 }
 
-/// A source frame that says when it was given back (an SDK buffer).
+/// A source frame that says when it was given back (a lent buffer).
 struct Lent {
     fourcc: u32,
     data: Vec<u8>,

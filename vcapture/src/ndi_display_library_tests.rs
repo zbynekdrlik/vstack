@@ -1,16 +1,17 @@
-//! vstack#154: the monitor's receiver over stand-ins for both libraries, by the thread of layout 3's
-//! tiles, which needs no screen.
+//! vstack#154: the monitor's receiver over a stand-in for the library, by the thread of layout 3's tiles,
+//! which needs no screen.
 
 use super::*;
-use crate::camera_config::Library;
 use crate::ndi_library_choice::CRASHES_WITHIN;
-use crate::start_mark::End;
+use crate::start_mark::{End, StartMark};
+use av_ndi::library::NdiLibrary as Library;
 use std::path::Path;
 
-/// A library in place of NDI's: one source, "TEST (monitor)", whose pictures are all `grey`. A file
+/// A library in place of nstack: one source, "TEST (monitor)", whose pictures are all [`GREY`]. A file
 /// beside it takes something away: `gone` the source, `no-receiver` the receiver, `dark` the pictures. In `<file>.log` it
 /// says whether the mark stood at each receiver's start, at its first picture and at its second.
-fn stand_in(folder: &Path, file: &str, grey: u8) {
+fn stand_in(folder: &Path) {
+    let file = OURS;
     let mut code = format!(
         r#"
         #include <stdint.h>
@@ -46,7 +47,7 @@ fn stand_in(folder: &Path, file: &str, grey: u8) {
             if (HERE("dark")) return 0;
             if (++pictures <= 2) note(pictures == 1 ? "first" : "second");
             memset(p, 0, sizeof *p);
-            memset(DATA, {grey}, sizeof DATA);
+            memset(DATA, {GREY}, sizeof DATA);
             p->width = 64; p->height = 36; p->stride = 64 * 4; p->data = DATA;
             memcpy(&p->fourcc, "BGRX", 4);
             p->rate_n = 30; p->rate_d = 1; p->format = 1;
@@ -92,8 +93,8 @@ fn until(what: impl Fn() -> bool) {
     }
 }
 
-const SDK: u8 = 40;
-const OURS: u8 = 200;
+const GREY: u8 = 200;
+const OURS: &str = "libnstack.so";
 
 struct Bench {
     dir: tempfile::TempDir,
@@ -104,15 +105,11 @@ struct Bench {
 }
 
 impl Bench {
-    /// Both libraries are there, and `library` is set.
-    fn new(library: Library) -> Self {
+    fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        for name in ["NDI_RUNTIME_DIR_V6", "NSTACK_DIR"] {
-            std::env::set_var(name, dir.path());
-        }
-        stand_in(dir.path(), "libndi.so.6", SDK);
-        stand_in(dir.path(), "libnstack.so", OURS);
-        let mark = dir.path().join("mark");
+        std::env::set_var("NSTACK_DIR", dir.path());
+        stand_in(dir.path());
+        let mark = StartMark::new(End::Monitor, dir.path().join("mark"));
         Self {
             feed: Feed {
                 config: NdiDisplayConfig {
@@ -120,7 +117,7 @@ impl Bench {
                     find_timeout_secs: 60,
                     ..NdiDisplayConfig::default()
                 },
-                library: Arc::new(NdiLibraryChoice::new(End::Monitor, library, mark)),
+                library: Arc::new(NdiLibraryChoice::only_nstack(Arc::new(mark))),
             },
             dir,
             running: AtomicBool::new(true),
@@ -158,18 +155,14 @@ impl Bench {
         self.want.store(true, Ordering::Relaxed);
     }
 
-    /// Waits until the tiles are as bright as this.
-    fn shows(&self, grey: u8) {
+    /// Waits for new tiles with the source's picture.
+    fn shows(&self) {
         let (begun, mut seen, mut row) = (Instant::now(), 0, Vec::new());
         let mut brightest = None;
         // not one from before
         self.tiles.take_newer(&mut seen, &mut row);
-        while brightest != Some(grey) {
-            let waited = begun.elapsed();
-            assert!(
-                waited < Duration::from_secs(20),
-                "{brightest:?}, not {grey}"
-            );
+        while brightest != Some(GREY) {
+            assert!(begun.elapsed() < Duration::from_secs(20), "{brightest:?}");
             std::thread::sleep(Duration::from_millis(10));
             if self.tiles.take_newer(&mut seen, &mut row) {
                 brightest = row.iter().step_by(4).copied().max();
@@ -185,79 +178,77 @@ impl Bench {
         std::fs::remove_file(self.dir.path().join(file)).unwrap();
     }
 
-    fn log(&self, library: &str) -> String {
-        std::fs::read_to_string(self.dir.path().join(format!("{library}.log"))).unwrap_or_default()
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join(format!("{OURS}.log"))).unwrap_or_default()
     }
 
-    /// Waits until the SDK took the place of nstack, and gives the reason.
+    /// Waits until the library is said not to be usable, and gives the reason. Nothing is used then.
     fn refused(&self) -> String {
-        self.shows(SDK);
+        until(|| self.feed.library.problem().is_some());
         match self.feed.library.now() {
-            (Some(Library::Sdk), Some(why)) => why,
+            (None, Some(why)) => why,
             other => panic!("{other:?}"),
         }
     }
 }
 
+/// Without its file there is no picture on the monitor, the reason is known, and it comes when the file
+/// does.
 #[test]
-fn the_receiver_goes_over_to_the_library_that_is_set() {
-    let b = Bench::new(Library::Sdk);
-    let library = &b.feed.library;
-    b.remove("libnstack.so");
+fn a_library_that_is_not_there_is_tried_until_it_is() {
+    let b = Bench::new();
+    b.remove(OURS);
     b.run(|| {
-        b.shows(SDK);
-        // its file is not there: the old one goes on
-        library.want(Library::Nstack);
-        until(|| library.now().1.is_some());
         assert!(b.refused().contains("nstack was not found"));
-        stand_in(b.dir.path(), "libnstack.so", OURS);
-        library.want(Library::Nstack);
-        b.shows(OURS);
-        assert_eq!(library.now(), (Some(Library::Nstack), None));
-        library.want(Library::Sdk);
-        b.shows(SDK);
+        stand_in(b.dir.path());
+        b.shows();
+        assert_eq!(b.feed.library.now(), (Some(Library::Nstack), None));
     });
 }
 
+/// Review of v2.3.0: each try every 5 s said that the monitor connects with nstack, which is not there.
 #[test]
-fn a_search_ends_when_another_library_is_set() {
-    let b = Bench::new(Library::Sdk);
-    b.put("gone");
-    b.run(|| {
-        until(|| b.feed.library.now().0.is_some());
-        b.feed.library.want(Library::Nstack);
-        until(|| b.feed.library.now().0 == Some(Library::Nstack));
-        b.remove("gone");
-        b.shows(OURS);
+fn a_library_that_is_not_there_is_in_the_log_once() {
+    let b = Bench::new();
+    b.remove(OURS);
+    let out = tempfile::NamedTempFile::new().unwrap();
+    let to = out.reopen().unwrap();
+    let journal = tracing_subscriber::fmt()
+        .with_env_filter("info")
+        .with_writer(move || to.try_clone().unwrap())
+        .finish();
+    let (mut resolution, mut strih) = (None, None);
+    let mut tried = || {
+        let to = connect_preview_receiver(&b.feed, &b.running, None, &mut resolution, &mut strih);
+        assert!(to.is_err());
+        std::fs::read_to_string(out.path()).unwrap()
+    };
+    let said = tracing::subscriber::with_default(journal, || {
+        let first = tried();
+        assert_eq!((tried(), tried()), (first.clone(), first.clone()));
+        first
     });
-    assert_eq!(b.log("libndi.so.6"), "");
+    assert!(said.contains("nstack cannot be used"), "{said}");
 }
 
 /// Review of v1.9.45: a library that crashes when it begins to receive did so at every start of the
 /// camera, because only its loading was marked. Review of PR #165: or just after its first picture.
 #[test]
 fn the_mark_stands_until_a_library_gave_pictures_for_a_while() {
-    let b = Bench::new(Library::Nstack);
+    let b = Bench::new();
     let mark = b.dir.path().join("mark");
     let connects = |n: usize| {
-        until(|| b.log("libnstack.so").matches("second").count() >= n);
+        until(|| b.log().matches("second").count() >= n);
     };
     b.run(|| {
         connects(1);
         let marked = "start marked\nfirst marked\nsecond marked\n";
-        assert_eq!(b.log("libnstack.so"), marked);
+        assert_eq!(b.log(), marked);
         until(|| !mark.exists());
         // it can receive: no mark for the next one
         b.reconnect(|| {});
         connects(2);
-        let again = format!("{marked}start\nfirst\nsecond\n");
-        assert_eq!(b.log("libnstack.so"), again);
-        b.feed.library.want(Library::Sdk);
-        b.shows(SDK);
-        assert!(!b.log("libndi.so.6").contains("marked"));
-        b.feed.library.want(Library::Nstack);
-        connects(3);
-        assert_eq!(b.log("libnstack.so"), format!("{again}{marked}"));
+        assert_eq!(b.log(), format!("{marked}start\nfirst\nsecond\n"));
     });
     assert!(!mark.exists());
 }
@@ -265,7 +256,7 @@ fn the_mark_stands_until_a_library_gave_pictures_for_a_while() {
 /// The strih's picture on the whole monitor comes another way than the tiles.
 #[test]
 fn whole_pictures_end_the_mark_too() {
-    let b = Bench::new(Library::Nstack);
+    let b = Bench::new();
     let mark = b.dir.path().join("mark");
     let (mut resolution, mut strih) = (None, None);
     let connected =
@@ -275,43 +266,40 @@ fn whole_pictures_end_the_mark_too() {
     assert_eq!(receiver.source_name(), "TEST (monitor)");
     let picture = receiver.frame(100).unwrap().unwrap();
     assert_eq!((picture.width, picture.height), (64, 36));
-    assert!(picture.data.contains(&OURS));
+    assert!(picture.data.contains(&GREY));
     let begun = Instant::now();
     while mark.exists() {
         assert!(begun.elapsed() < Duration::from_secs(20));
         receiver.frame(100).unwrap();
     }
     assert!(begun.elapsed() > CRASHES_WITHIN / 2);
-    assert!(!receiver.moves_on());
-    b.feed.library.want(Library::Sdk);
-    assert!(receiver.moves_on());
 }
 
 /// Review of v1.9.45: a source that is there and sends nothing kept the mark up for ever, and whatever
 /// ended vcapture then was blamed on the library.
 #[test]
 fn the_mark_does_not_stand_for_a_source_without_a_picture() {
-    let b = Bench::new(Library::Nstack);
+    let b = Bench::new();
     let mark = b.dir.path().join("mark");
     b.put("dark");
     b.run(|| {
-        until(|| b.log("libnstack.so") == "start marked\n");
+        until(|| b.log() == "start marked\n");
         std::thread::sleep(CRASHES_WITHIN / 6);
         assert!(mark.exists(), "no picture, and it ran for a moment only");
         until(|| !mark.exists());
         // it ran for a while: no mark for the next one
         b.reconnect(|| {});
-        until(|| b.log("libnstack.so") == "start marked\nstart\n");
+        until(|| b.log() == "start marked\nstart\n");
         b.remove("dark");
-        b.shows(OURS);
+        b.shows();
         assert_eq!(b.feed.library.now(), (Some(Library::Nstack), None));
     });
 }
 
-/// Off, or another library is set, just before a search: that says nothing about the library.
+/// Off just before a search: that says nothing about the library.
 #[test]
 fn a_search_that_is_stopped_refuses_no_library() {
-    let b = Bench::new(Library::Nstack);
+    let b = Bench::new();
     b.running.store(false, Ordering::Relaxed);
     let (mut resolution, mut strih) = (None, None);
     let connected =
@@ -323,24 +311,23 @@ fn a_search_that_is_stopped_refuses_no_library() {
 /// Review of v1.9.45: the camera went on with a library that had received before, for ever and
 /// without a word in the status.
 #[test]
-fn a_library_that_can_no_longer_receive_leaves_the_sdk() {
-    for (taken, why) in [
-        ("libnstack.so", "nstack was not found"),
-        ("no-receiver", "receiver"),
-    ] {
-        let b = Bench::new(Library::Nstack);
+fn a_library_that_can_no_longer_receive_is_said_and_comes_back() {
+    for (taken, why) in [(OURS, "nstack was not found"), ("no-receiver", "receiver")] {
+        let b = Bench::new();
         b.run(|| {
-            b.shows(OURS);
+            b.shows();
             b.reconnect(|| match taken {
                 "no-receiver" => b.put(taken),
                 file => b.remove(file),
             });
-            until(|| b.feed.library.now().0 != Some(Library::Nstack));
-            if taken == "no-receiver" {
-                b.remove(taken);
-            }
             let said = b.refused();
             assert!(said.contains(why), "{said}");
+            match taken {
+                "no-receiver" => b.remove(taken),
+                _ => stand_in(b.dir.path()),
+            }
+            b.shows();
+            assert_eq!(b.feed.library.now(), (Some(Library::Nstack), None));
         });
     }
 }
@@ -348,13 +335,13 @@ fn a_library_that_can_no_longer_receive_leaves_the_sdk() {
 /// A source that is not there says nothing about the library.
 #[test]
 fn a_library_that_finds_no_source_stays() {
-    let mut b = Bench::new(Library::Nstack);
+    let mut b = Bench::new();
     b.feed.config.find_timeout_secs = 0;
     b.put("gone");
     b.run(|| {
         std::thread::sleep(Duration::from_millis(500));
         b.remove("gone");
-        b.shows(OURS);
+        b.shows();
         assert_eq!(b.feed.library.now(), (Some(Library::Nstack), None));
     });
 }

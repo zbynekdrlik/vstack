@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use av_ndi::library_choice::NdiLibraryChoice;
+use av_ndi::ndi::NdiLibrary;
 use av_ndi::start_mark;
 use clap::Parser;
 use std::path::PathBuf;
@@ -10,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use vdisplay::api::{self, AppState};
 use vdisplay::config::Config;
-use vdisplay::libraries::Libraries;
+use vdisplay::library::{self, Library};
 use vdisplay::screens::{Screens, Threads};
 
 #[derive(Parser, Debug)]
@@ -40,8 +41,7 @@ struct Args {
 /// and never made while the service is off (vstack#75).
 static FINDER: vdisplay::finder::Kept<av_ndi::ndi::NdiFinder> = vdisplay::finder::Kept::new();
 
-/// What the box can show and play from: the NDI sources `library` sees, its ALSA devices, its DRM
-/// cards.
+/// What the box can show and play from: the NDI sources, its ALSA devices, its DRM cards.
 fn list_sources(library: &NdiLibraryChoice) -> vdisplay::config::Sources {
     vdisplay::api::sources_from(
         list_ndi(library),
@@ -51,19 +51,15 @@ fn list_sources(library: &NdiLibraryChoice) -> vdisplay::config::Sources {
 }
 
 /// The NDI sources the process's finder sees. The lock is held over a new finder's first wait
-/// (1.5 s): a listing that comes meanwhile waits for it, once each time the service is switched on or the
-/// library changes.
+/// (1.5 s): a listing that comes meanwhile waits for it, once each time the service is switched on.
 fn list_ndi(choice: &NdiLibraryChoice) -> Result<Vec<vdisplay::config::NdiSource>, String> {
-    let of = std::cell::Cell::default();
     FINDER.with(
         || {
-            let library = vdisplay::libraries::for_search(choice);
-            of.set(vdisplay::pipeline::ndi_library(library));
-            library
+            let finder = choice.finder(library::start(choice));
+            finder.map_err(|e| format!("ndi: {e:#}"))
         },
-        || choice.finder(of.get()).map_err(|e| format!("ndi: {e:#}")),
         |f, new| {
-            let _mark = new.then(|| choice.first_search(of.get()));
+            let _mark = new.then(|| choice.first_search(NdiLibrary::Nstack));
             f.sources(vdisplay::api::ndi_wait_ms(new))
                 .into_iter()
                 .map(|s| vdisplay::config::NdiSource {
@@ -132,7 +128,7 @@ async fn run() -> Result<()> {
     );
     let (tx, rx) = watch::channel(config.clone());
     // the CPU set first (vstack#51): every thread made after this inherits it, and it is kept
-    // on each applied config and re-applied every few seconds (the NDI SDK's own threads)
+    // on each applied config and re-applied every few seconds (the NDI library's own threads)
     let cpus = Arc::new(vdisplay::cpus::Affinity::new(Arc::new(
         vdisplay::cpus::Proc,
     )));
@@ -144,8 +140,8 @@ async fn run() -> Result<()> {
         .unwrap_or_default();
     // every screen of the config, each on its own HDMI output; one receiver per source
     // (vstack#67), brought to each config the API applies
-    let libraries = Libraries::new(args.state.with_file_name("ndi-library-starts"));
-    let screens = Screens::new(Arc::new(Threads), libraries.clone());
+    let library = Library::new(args.state.with_file_name("ndi-library-starts"));
+    let screens = Screens::new(Arc::new(Threads), library.clone());
     // off survives a restart (vstack#75): the saved on/off before any screen starts
     let (power, state_error) = vdisplay::api::read_state(&args.state);
     if let Some(e) = &state_error {
@@ -172,7 +168,7 @@ async fn run() -> Result<()> {
         put_lock: Arc::default(),
         config_error: Arc::new(Mutex::new(config_error)),
         running: Arc::new(AtomicBool::new(true)),
-        sources: Arc::new(move |library| list_sources(libraries.list(library))),
+        sources: Arc::new(move || list_sources(library.list())),
         connectors: Arc::new(list_connectors),
         listing: Arc::new(tokio::sync::Semaphore::new(1)),
         listing_wait: vdisplay::api::LISTING_WAIT,

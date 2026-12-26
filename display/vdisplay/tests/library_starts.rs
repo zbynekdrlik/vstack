@@ -1,7 +1,7 @@
-//! vstack#154: a library that ends vdisplay, hangs or gives nothing at its start costs the screens one
-//! start, not every one (mediabox-besiedka-snv, 24.12.2026: nstack was built for a newer processor, and
-//! vdisplay ended with SIGILL at each start until its config was changed by hand). The program itself,
-//! over stand-ins for both libraries.
+//! vstack#154: a library that ends vdisplay, hangs or gives nothing at its start leaves the program and its
+//! API there to say so (mediabox-besiedka-snv, 24.12.2026: nstack was built for a newer processor, and
+//! vdisplay ended with SIGILL at each start). The program itself, over a stand-in for nstack, and one for
+//! the NDI SDK, which it never touches.
 
 use serde_json::Value;
 use std::io::{Read, Write};
@@ -15,13 +15,13 @@ use std::time::{Duration, Instant};
 const SOURCE: &str = "TEST (program)";
 const ENDED: &str =
     "nstack cannot be used: its last start ended the program or did not come back; \
-                     to try it again, set the library to sdk and back";
+                     it is tried again 60 s after the start";
 
 /// A library in place of NDI's with one source, [`SOURCE`], that sends pictures. Files beside it are for
 /// nstack only: `<what> <where>` makes it `crash` or `hang` at its `start`, in the `search`, when it makes
 /// the `receiver`, or once the first `picture` was given; it is `slow` at its start, and gives
-/// `no-finder`, `no-receiver`, or `no-preview` receiver of the small picture. With `no-sdk` the other one
-/// gives no finder, and with `gone` neither has a source. `<file>.log` gets a line for each receiver, `<file>.starts` one for each start.
+/// `no-finder`, `no-receiver`, or `no-preview` receiver of the small picture. With `gone` it has no
+/// source. `<file>.log` gets a line for each receiver, `<file>.starts` one for each start.
 fn stand_in(folder: &Path, file: &str) {
     let mut code = format!(
         r#"
@@ -55,7 +55,7 @@ fn stand_in(folder: &Path, file: &str) {
             return 1;
         }}
         void *NDIlib_find_create_v2(void *settings) {{
-            return (OURS ? HERE("no-finder") : HERE("no-sdk")) ? 0 : DATA;
+            return OURS && HERE("no-finder") ? 0 : DATA;
         }}
         int NDIlib_find_wait_for_sources(void *f, uint32_t ms) {{
             TRIAL("search");
@@ -118,7 +118,7 @@ struct Bench {
 }
 
 impl Bench {
-    /// One screen shows [`SOURCE`] with nstack.
+    /// One screen shows [`SOURCE`]. The config still names the SDK (camera-box's installer wrote it so).
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         stand_in(dir.path(), "libndi.so.6");
@@ -132,7 +132,7 @@ impl Bench {
             listen: free.local_addr().unwrap().to_string(),
             dir,
         };
-        std::fs::write(b.dir.path().join("config.json"), config("nstack")).unwrap();
+        std::fs::write(b.dir.path().join("config.json"), config().to_string()).unwrap();
         b
     }
 
@@ -208,8 +208,20 @@ impl Bench {
         }
     }
 
-    fn log(&self, library: &str) -> usize {
-        self.lines(&format!("{library}.log"), "")
+    /// How often a receiver was asked for.
+    fn log(&self) -> usize {
+        self.lines("libnstack.so.log", "")
+    }
+
+    /// Switches the service, `None` while it is still busy with the change before.
+    fn power(&self, on: bool) -> Option<Value> {
+        let state = if on { "on" } else { "off" };
+        self.ask("PUT", "/api/state", &format!(r#"{{"state":"{state}"}}"#))
+    }
+
+    /// The list of sources.
+    fn sources(&self) -> Value {
+        self.ask("GET", "/api/sources", "").unwrap()
     }
 
     /// How many lines of `file` have `what`.
@@ -224,6 +236,8 @@ impl Drop for Bench {
         if std::thread::panicking() {
             let said = std::fs::read_to_string(self.dir.path().join("said"));
             println!("{}", said.unwrap_or_default());
+        } else {
+            assert_eq!(self.lines("libndi.so.6.starts", ""), 0, "the SDK");
         }
     }
 }
@@ -236,17 +250,16 @@ fn until(what: impl Fn() -> bool) {
     }
 }
 
-/// One screen on a card that is not there, silent, with this library.
-fn config(library: &str) -> String {
+/// One screen on a card that is not there, silent.
+fn config() -> Value {
     serde_json::json!({
         "version": 2,
         "screens": { "HDMI-A-1": {
-            "video": { "ndi_source": SOURCE, "library": library },
+            "video": { "ndi_source": SOURCE, "library": "sdk" },
             "audio": { "source": "off" },
             "output": { "card": "/dev/dri/card99" }
         }}
     })
-    .to_string()
 }
 
 struct Running(Child);
@@ -302,165 +315,120 @@ fn a_library_that_ended_vdisplay_is_not_started_again() {
     });
 }
 
-/// nstack ends the first vdisplay with `trial`, and the next one leaves it alone until it is chosen anew.
+/// nstack ends the first vdisplay with `trial`, and the next one leaves it alone and says so.
 fn ends_once(trial: &str, end: (Option<i32>, Option<i32>)) {
     let b = Bench::new();
     b.put(trial);
     let ended = b.start().ended();
     assert_eq!((ended.signal(), ended.code()), end);
-    let before = b.log("libnstack.so");
+    let (receivers, starts) = (b.log(), b.lines("libnstack.so.starts", ""));
 
     // systemd starts it again
     let mut again = b.start();
-    let status = b.receives(|_| true);
-    let why = format!("{ENDED}; the NDI SDK is used");
-    assert_eq!(status["receivers"][0]["library_problem"], *why);
+    let status = b.status(|r| r["library_problem"] == ENDED);
+    assert_eq!(status["receivers"][0]["connected"], Value::Null);
     assert!(has_problem(&status, ENDED), "{status:#}");
-    assert_eq!((b.log("libnstack.so"), b.log("libndi.so.6")), (before, 1));
-    let sources = b.ask("GET", "/api/sources", "").unwrap();
-    assert_eq!(sources["ndi"][0]["name"], SOURCE);
+    let sources = b.sources();
+    assert_eq!(sources["ndi"], serde_json::json!([]));
+    assert!(sources["errors"].to_string().contains(ENDED), "{sources:#}");
+    let asked = (b.log(), b.lines("libnstack.so.starts", ""));
+    assert_eq!(asked, (receivers, starts));
 
-    // another version of its file, and it is chosen anew
+    // another version of its file, and the service off and on: it need not wait for its minute
     b.remove(trial);
-    for library in ["sdk", "nstack"] {
-        b.ask("PUT", "/api/config", &config(library)).unwrap();
-        b.receives(|r| r["library"] == library);
-    }
-    let status = b.receives(|r| r["library"] == "nstack" && b.log("libnstack.so") > before);
-    assert_eq!(status["receivers"][0]["library_problem"], Value::Null);
+    b.power(false).unwrap();
+    b.power(true).unwrap();
+    let status = b.receives(|r| r["library_problem"].is_null());
     assert!(!has_problem(&status, "nstack"), "{status:#}");
+    assert_eq!(b.sources()["ndi"][0]["name"], SOURCE);
+    until(|| !b.marked());
     assert!(again.stop().success());
-    // it works: the next start tries it first
+    // it works: the next start has no reason to leave it alone
     let _next = b.start();
-    b.receives(|_| b.log("libnstack.so") == before + 2);
+    b.receives(|r| r["library_problem"].is_null() && b.log() == receivers + 2);
 }
 
+/// Without its file, or while it gives nothing, the screens are dark and the status says why. It is tried
+/// until it works, and the log has the reason once.
 #[test]
-fn a_box_without_the_library_shows_its_picture_with_the_other_one() {
-    for (taken, why) in [
-        (
-            "libnstack.so",
-            "nstack cannot be used: nstack was not found",
-        ),
+fn a_library_that_gives_nothing_is_tried_until_it_works() {
+    let file = "libnstack.so";
+    for (what, why) in [
+        (file, "nstack cannot be used: nstack was not found"),
+        ("no-finder", "nstack cannot be used: "),
         ("no-receiver", "nstack cannot be used: "),
     ] {
         let b = Bench::new();
-        match taken {
-            "no-receiver" => b.put(taken),
-            file => b.remove(file),
+        match what {
+            "libnstack.so" => b.remove(what),
+            _ => b.put(what),
         }
         let _running = b.start();
-        let status = b.receives(|_| b.log("libndi.so.6") == 1);
+        let said = |r: &Value| {
+            let problem = r["library_problem"].as_str();
+            problem.is_some_and(|p| p.starts_with(why) && !p.contains("SDK"))
+        };
+        let status = b.status(said);
         assert!(has_problem(&status, why), "{status:#}");
-        assert!(has_problem(&status, "; the NDI SDK is used"), "{status:#}");
+        if what != "no-receiver" {
+            let sources = b.sources();
+            assert_eq!(sources["ndi"], serde_json::json!([]));
+            assert!(sources["errors"].to_string().contains(why), "{sources:#}");
+        }
+        std::thread::sleep(Duration::from_secs(5));
+        let told = |what: &str| b.lines("said", what);
+        let ends = if what == "no-receiver" { 1 } else { 2 };
+        assert_eq!(told("nstack cannot be used"), ends, "{what}: once each end");
+        match what {
+            "libnstack.so" => stand_in(b.dir.path(), what),
+            _ => b.remove(what),
+        }
+        let status = b.receives(|r| r["library_problem"].is_null());
+        assert!(!has_problem(&status, "nstack"), "{status:#}");
+        until(|| b.sources()["ndi"][0]["name"] == SOURCE);
+        until(|| told("nstack works again") == ends);
     }
 }
 
-/// Review of PR #165: one failed start of nstack left a box without the SDK dark for good, and its status
-/// said that the SDK was used.
-#[test]
-fn a_box_with_nothing_but_the_library_tries_it_until_it_works() {
-    let b = Bench::new();
-    b.put("no-sdk");
-    b.put("no-finder");
-    let _running = b.start();
-    let neither = "; nor can the NDI SDK: ";
-    let said = |r: &Value| {
-        r["library_problem"]
-            .as_str()
-            .is_some_and(|p| p.contains(neither))
-    };
-    let status = b.status(said);
-    assert!(
-        has_problem(&status, "nstack cannot be used: "),
-        "{status:#}"
-    );
-    assert!(!has_problem(&status, "SDK is used"), "{status:#}");
-    until(|| b.lines("libnstack.so.starts", "") > 2);
-    let said = |what: &str| b.lines("said", what);
-    assert_eq!(said("nstack cannot be used"), 1, "not at each try");
-    assert_eq!(said("nstack starts"), 1);
-    // a list of the sources does so too
-    let listed = || b.ask("GET", "/api/sources", "").unwrap()["ndi"].clone();
-    assert_eq!(listed(), serde_json::json!([]));
-    b.remove("no-finder");
-    let status = b.receives(|r| r["library_problem"].is_null());
-    assert_eq!(b.log("libnstack.so"), 1, "{status:#}");
-    until(|| listed()[0]["name"] == SOURCE);
-    until(|| said("nstack works again") == 2);
-}
-
-/// Third review of PR #165: a box whose libraries open and give nothing told so at each try, for ever.
+/// Third review of PR #165: a box whose library opens and gives nothing told so at each try, for ever.
 #[test]
 fn the_journal_has_a_problem_once() {
     let b = Bench::new();
-    b.put("no-sdk");
     b.put("no-receiver");
     let _running = b.start();
-    let tries = |n: usize| until(|| b.log("libnstack.so") >= n);
+    let tries = |n: usize| until(|| b.log() >= n);
     let warnings = || b.lines("said", " WARN ");
     tries(2);
     let first = warnings();
     assert!(first > 0);
     // a search that goes well is no receiver: the next one comes through its trial of 3 s
-    let starts = || b.lines("libnstack.so.starts", "");
-    let before = starts();
     b.put("gone");
-    until(|| starts() > before);
     std::thread::sleep(Duration::from_secs(5));
     b.remove("gone");
-    tries(b.log("libnstack.so") + 2);
+    tries(b.log() + 2);
     assert_eq!(b.lines("said", "nstack works again"), 0);
     assert_eq!(warnings(), first);
-    for what in ["receiver", "finder"] {
-        let line = format!("Failed to create NDI {what}; retrying");
-        assert_eq!(b.lines("said", &line), 1);
-    }
+    let line = "Failed to create NDI receiver";
+    assert_eq!(b.lines("said", line), 1);
 }
 
-/// Second review of PR #165: the status went on saying that the SDK cannot be used after it could. Third
-/// review: until it had the source.
-#[test]
-fn the_status_forgets_that_the_sdk_failed_when_it_receives() {
-    let b = Bench::new();
-    std::fs::write(b.dir.path().join("ndi-library-starts"), "nstack").unwrap();
-    b.put("no-sdk");
-    b.put("gone");
-    let _running = b.start();
-    let says = |r: &Value, what: &str| r["library_problem"].as_str().unwrap().contains(what);
-    b.status(|r| r.is_object() && says(r, "; nor can the NDI SDK: "));
-    b.remove("no-sdk");
-    b.status(|r| says(r, "; the NDI SDK is used") && !says(r, "nor can"));
-    assert_eq!(b.lines("libnstack.so.starts", ""), 0);
-}
-
-/// Second review of PR #165: nstack that gave no receiver for one screen was taken from the other too, and
-/// where nothing else works that went on for ever.
+/// Second review of PR #165: nstack that gave no receiver for one screen was taken from the other too.
 #[test]
 fn a_receiver_that_works_stays_when_another_one_fails() {
-    for with_the_sdk in [true, false] {
-        let b = Bench::new();
-        b.put("no-preview");
-        if !with_the_sdk {
-            b.put("no-sdk");
-        }
-        let mut two: Value = serde_json::from_str(&config("nstack")).unwrap();
-        let mut second = two["screens"]["HDMI-A-1"].clone();
-        second["video"]["bandwidth"] = "preview".into();
-        two["screens"]["HDMI-A-2"] = second;
-        std::fs::write(b.dir.path().join("config.json"), two.to_string()).unwrap();
-        let _running = b.start();
-        until(|| match with_the_sdk {
-            true => b.lines("libndi.so.6.log", "preview") == 1,
-            false => b.lines("libnstack.so.log", "preview") > 2,
-        });
-        let status = b.receives(|r| r["bandwidth"] == "full");
-        assert_eq!(status["receivers"][0]["library_problem"], Value::Null);
-        let second = &status["receivers"][1]["library_problem"];
-        assert!(second.as_str().unwrap().contains("receiver"), "{status:#}");
-        assert_eq!(b.lines("libnstack.so.log", "full"), 1, "connected once");
-        assert_eq!(b.lines("libndi.so.6.log", "full"), 0);
-    }
+    let b = Bench::new();
+    b.put("no-preview");
+    let mut two = config();
+    let mut second = two["screens"]["HDMI-A-1"].clone();
+    second["video"]["bandwidth"] = "preview".into();
+    two["screens"]["HDMI-A-2"] = second;
+    std::fs::write(b.dir.path().join("config.json"), two.to_string()).unwrap();
+    let _running = b.start();
+    until(|| b.lines("libnstack.so.log", "preview") > 2);
+    let status = b.receives(|r| r["bandwidth"] == "full");
+    assert_eq!(status["receivers"][0]["library_problem"], Value::Null);
+    let second = &status["receivers"][1]["library_problem"];
+    assert!(second.as_str().unwrap().contains("receiver"), "{status:#}");
+    assert_eq!(b.lines("libnstack.so.log", "full"), 1, "connected once");
 }
 
 /// Second review of PR #165: the end of a failing start came after the off, and was remembered.
@@ -471,15 +439,14 @@ fn an_off_while_a_library_fails_forgets_it() {
     b.put("no-finder");
     let _running = b.start();
     until(|| b.marked());
-    let power = |on: &str| b.ask("PUT", "/api/state", &format!(r#"{{"state":"{on}"}}"#));
-    until(|| power("off").is_some());
-    assert!(b.marked(), "it still starts");
-    until(|| !b.marked());
+    until(|| b.power(false).is_some());
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(!b.marked());
     b.remove("no-finder");
     b.remove("slow");
-    power("on").unwrap();
+    b.power(true).unwrap();
     b.receives(|r| r["library_problem"].is_null());
-    assert_eq!((b.log("libnstack.so"), b.log("libndi.so.6")), (1, 0));
+    assert_eq!(b.log(), 1);
 }
 
 /// Off sends nothing to the rig (#75): a list of the sources starts no library either.
@@ -504,19 +471,10 @@ fn a_vdisplay_that_is_off_starts_no_library() {
         "{sources:#}"
     );
     assert!(running.0.try_wait().unwrap().is_none());
-    // on again after an error, it is tried again
+    assert_eq!(b.lines("libnstack.so.starts", ""), 0);
     b.remove("crash start");
-    b.put("no-finder");
-    let power = |on: &str| {
-        b.ask("PUT", "/api/state", &format!(r#"{{"state":"{on}"}}"#))
-            .unwrap()
-    };
-    power("on");
-    b.receives(|_| b.log("libndi.so.6") == 1);
-    b.remove("no-finder");
-    power("off");
-    power("on");
-    b.receives(|r| r["library_problem"].is_null() && b.log("libnstack.so") == 1);
+    b.power(true).unwrap();
+    b.receives(|r| r["library_problem"].is_null() && b.log() == 1);
 }
 
 /// A stop, or an address that is taken, in the seconds in which the library starts says nothing about
@@ -544,5 +502,5 @@ fn what_ends_vdisplay_for_another_reason_is_not_the_library_s() {
 
     b.remove("slow");
     let _next = b.start();
-    b.receives(|_| b.log("libnstack.so") == 1);
+    b.receives(|_| b.log() == 1);
 }

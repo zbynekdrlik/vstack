@@ -10,8 +10,9 @@ use crate::camera_config::JxsTarget;
 use crate::camera_config::{schema, CameraConfig};
 use crate::jxs_switch::{JxsFeed, JxsSwitch};
 use crate::ndi_library_choice::NdiLibraryChoice;
-use crate::ndi_output::{Change, NdiOutput, TRY_AGAIN};
-use crate::start_mark::End;
+use crate::ndi_output::{Change, NdiOutput};
+use crate::start_mark::{End, StartMark};
+use av_ndi::library::NdiLibrary;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -128,6 +129,7 @@ pub struct ConfigApi {
     switch: Mutex<Option<JxsSwitch>>,
     counters: Arc<CamboxVideoCounters>,
     ndi_output: AtomicBool,
+    /// Whether the camera's NDI can be sent with nstack, and why not (vstack#154).
     ndi_library: NdiLibraryChoice,
     /// Its own, so that a receiver that fails says nothing about the sender.
     monitor_library: Arc<NdiLibraryChoice>,
@@ -140,18 +142,14 @@ impl ConfigApi {
         switch: Option<JxsSwitch>,
         counters: Arc<CamboxVideoCounters>,
     ) -> Self {
+        let nstack = |end, mark| {
+            let mark = StartMark::new(end, file.with_file_name(mark));
+            NdiLibraryChoice::only_nstack(Arc::new(mark))
+        };
         Self {
             ndi_output: AtomicBool::new(running.config.ndi.output),
-            ndi_library: NdiLibraryChoice::new(
-                End::Sender,
-                running.config.ndi.library,
-                file.with_file_name("ndi-library-starts"),
-            ),
-            monitor_library: Arc::new(NdiLibraryChoice::new(
-                End::Monitor,
-                running.config.ndi.monitor_library,
-                file.with_file_name("ndi-monitor-library-starts"),
-            )),
+            ndi_library: nstack(End::Sender, "ndi-library-starts"),
+            monitor_library: Arc::new(nstack(End::Monitor, "ndi-monitor-library-starts")),
             running: Mutex::new(running),
             file,
             switch: Mutex::new(switch),
@@ -176,8 +174,8 @@ impl ConfigApi {
     /// Between two frames, by that thread: the output goes on or off as the config wants it. The receivers
     /// lose the source or find it again. The capture and JPEG XS go on beside the `ndi-send` thread; the
     /// burn thread of a test has them wait for as long as a sender takes to open or to end. The sender,
-    /// while there is one.
-    pub fn follow_ndi_output<'a, S, E: std::fmt::Display>(
+    /// while there is one; [`Self::ndi_library`] tells the log why there is none.
+    pub fn follow_ndi_output<'a, S, E>(
         &self,
         output: &'a mut NdiOutput<S>,
         open: impl FnOnce() -> Result<S, E>,
@@ -188,11 +186,7 @@ impl ConfigApi {
                 self.ndi_library.stopped();
                 tracing::info!("NDI output: off, the source is gone from the network (vstack#173)");
             }
-            Some(Change::Failed(e)) => tracing::warn!(
-                "NDI output: on, but there is no sender, tried again in {} s: {e:#} (vstack#173)",
-                TRY_AGAIN.as_secs()
-            ),
-            None => {}
+            Some(Change::Failed(_)) | None => {}
         }
         output.sender()
     }
@@ -203,12 +197,12 @@ impl ConfigApi {
         self.ndi_library.now().0.is_none().then_some(0)
     }
 
-    /// The config's library for the camera's NDI, followed by the thread that sends it.
+    /// Opens the library for the thread that sends the camera's NDI.
     pub fn ndi_library(&self) -> &NdiLibraryChoice {
         &self.ndi_library
     }
 
-    /// The config's library for the operator's monitor, followed by the threads that receive.
+    /// The same for the threads that receive for the operator's monitor.
     pub fn monitor_library(&self) -> &Arc<NdiLibraryChoice> {
         &self.monitor_library
     }
@@ -242,6 +236,13 @@ impl ConfigApi {
         self.monitor_library.stopped();
         let switch = self.switch().take();
         switch.map(JxsSwitch::close)
+    }
+
+    /// Somebody switched the camera off: its next on also tries a library that ended the program. Not a
+    /// run that ends for another reason ([`Self::detach`]): each such trial may cost the picture.
+    pub fn switched_off(&self) {
+        self.ndi_library.want(NdiLibrary::Nstack);
+        self.monitor_library.want(NdiLibrary::Nstack);
     }
 
     /// The answer to a request this API serves, `None` = not its path or method.
@@ -300,15 +301,11 @@ impl ConfigApi {
             new.jxs,
             new.ndi
         );
-        // a change of the link alone leaves NDI as it is, also one that was refused
-        let old = &running.config.ndi;
+        if !new.ndi.output {
+            // on again, it also tries a library that ended the program
+            self.ndi_library.want(NdiLibrary::Nstack);
+        }
         self.ndi_output.store(new.ndi.output, Ordering::Relaxed);
-        if new.ndi.library != old.library {
-            self.ndi_library.want(new.ndi.library);
-        }
-        if new.ndi.monitor_library != old.monitor_library {
-            self.monitor_library.want(new.ndi.monitor_library);
-        }
         if let Some(switch) = switch.as_ref().filter(|_| relink) {
             switch.change(&new.jxs, || self.counters.note_jxs_link_changed());
         }

@@ -178,9 +178,9 @@ pub struct VideoSettings {
     /// Which of the source's streams to take (vstack#51).
     #[serde(default)]
     pub bandwidth: VideoBandwidth,
-    /// Which library receives it (vstack#154).
-    #[serde(default)]
-    pub library: VideoLibrary,
+    /// Which library received it, a choice from v1.9.41 to v2.2.0. It is nstack now (vstack#154).
+    #[serde(default, rename = "library", skip_serializing)]
+    pub retired_library: rig::Retired,
     /// The screen is part of a wall (vstack#130): the wall's screens change their pictures in
     /// the same refresh, matched by the moment the sender sent them, this long (ms) after the earliest
     /// one could be shown. It is the reserve against uneven arrival. `None` = it plays alone.
@@ -203,7 +203,7 @@ impl Default for VideoSettings {
         Self {
             ndi_source: None,
             bandwidth: VideoBandwidth::default(),
-            library: VideoLibrary::default(),
+            retired_library: rig::Retired,
             wall_reserve_ms: None,
             return_wait_s: return_wait_s(),
         }
@@ -237,30 +237,6 @@ impl VideoBandwidth {
         match self {
             Self::Full => "full",
             Self::Preview => "preview",
-        }
-    }
-}
-
-/// Which library receives a source (vstack#154). The box needs the file of the one that is chosen. Of
-/// the box's NDI config ours keeps only the discovery servers.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum VideoLibrary {
-    /// NDI's own SDK.
-    Sdk,
-    /// Ours, which tells the log of every lost picture, pause and reconnect with its reason.
-    #[default]
-    Nstack,
-}
-
-impl VideoLibrary {
-    /// The config's word for it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Sdk => "sdk",
-            Self::Nstack => "nstack",
         }
     }
 }
@@ -567,17 +543,6 @@ impl Config {
         self.screens.iter().filter(|(_, s)| s.enabled)
     }
 
-    /// The library that lists the sources (vstack#154): ours once every screen that shows something
-    /// uses it, so a box without the closed library's file has a list too.
-    pub fn listing_library(&self) -> VideoLibrary {
-        let ours = |s: &ScreenConfig| s.video.library == VideoLibrary::Nstack;
-        if self.enabled().next().is_some() && self.enabled().all(|(_, s)| ours(s)) {
-            VideoLibrary::Nstack
-        } else {
-            VideoLibrary::Sdk
-        }
-    }
-
     /// Every rule a config must meet; the message names the field.
     pub fn validate(&self) -> Result<(), String> {
         if self.version != CONFIG_VERSION {
@@ -679,7 +644,7 @@ pub struct Totals {
     #[serde(default)]
     pub minor_faults: u64,
     /// The process's CPU time since it started (µs, getrusage user + system, every thread: the
-    /// NDI SDK's decode threads too, vstack#51).
+    /// NDI library's decode threads too, vstack#51).
     #[serde(default)]
     pub cpu_us: u64,
 }
@@ -760,7 +725,7 @@ pub struct Status {
     #[serde(default)]
     pub console_error: Option<String>,
     /// The process's CPU use over the last period (%, 100 = one core busy, every thread: the NDI
-    /// SDK's decode threads too, vstack#51).
+    /// library's decode threads too, vstack#51).
     #[serde(default)]
     pub cpu_pct: f64,
     /// The process's minor page faults per second over the last period (vstack#51).
@@ -869,17 +834,14 @@ pub struct ScreenStatus {
     pub window: Option<HealthWindow>,
 }
 
-/// One NDI receiver (vstack#67): the source and stream it takes, with which library, and the
-/// screens it feeds.
+/// One NDI receiver (vstack#67): the source and stream it takes, and the screens it feeds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceiverStatus {
     /// The configured source (`None` = the fleet default).
     pub source: Option<String>,
     pub bandwidth: VideoBandwidth,
-    /// The one its screens want.
-    #[serde(default)]
-    pub library: VideoLibrary,
-    /// Why `library` does not receive, and what does in its place; `None` = nothing wrong with it.
+    /// Why its library cannot be used, and nothing is received (vstack#154); `None` = nothing wrong
+    /// with it.
     #[serde(default)]
     pub library_problem: Option<String>,
     /// The source connected now; `None` while not connected.
