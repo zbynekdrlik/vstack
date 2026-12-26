@@ -168,6 +168,27 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_retired_setting_is_read_whatever_it_says_and_nothing_else_is_lost() {
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(deny_unknown_fields)]
+        struct Config {
+            #[serde(default)]
+            library: Retired,
+            output: bool,
+        }
+        let want = Config {
+            library: Retired,
+            output: true,
+        };
+        for old in [json!("sdk"), json!(null), json!(3), json!({"a": ["b"]})] {
+            let text = json!({"library": old, "output": true}).to_string();
+            assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), want);
+        }
+        let without: Config = serde_json::from_str(r#"{"output": true}"#).unwrap();
+        assert_eq!(without, want);
+    }
+
+    #[test]
     fn the_machine_is_read_from_mediabox_file_and_cleaned_to_the_rig_addresses() {
         let m = machine_from_json(
             r#"{"name": " mediabox-besiedka-snv ", "venue": "snv",

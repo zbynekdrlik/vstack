@@ -206,6 +206,31 @@ fn a_library_that_is_not_there_is_tried_until_it_is() {
     });
 }
 
+/// Review of v2.3.0: each try every 5 s said that the monitor connects with nstack, which is not there.
+#[test]
+fn a_library_that_is_not_there_is_in_the_log_once() {
+    let b = Bench::new();
+    b.remove(OURS);
+    let out = tempfile::NamedTempFile::new().unwrap();
+    let to = out.reopen().unwrap();
+    let journal = tracing_subscriber::fmt()
+        .with_env_filter("info")
+        .with_writer(move || to.try_clone().unwrap())
+        .finish();
+    let (mut resolution, mut strih) = (None, None);
+    let mut tried = || {
+        let to = connect_preview_receiver(&b.feed, &b.running, None, &mut resolution, &mut strih);
+        assert!(to.is_err());
+        std::fs::read_to_string(out.path()).unwrap()
+    };
+    let said = tracing::subscriber::with_default(journal, || {
+        let first = tried();
+        assert_eq!((tried(), tried()), (first.clone(), first.clone()));
+        first
+    });
+    assert!(said.contains("nstack cannot be used"), "{said}");
+}
+
 /// Review of v1.9.45: a library that crashes when it begins to receive did so at every start of the
 /// camera, because only its loading was marked. Review of PR #165: or just after its first picture.
 #[test]

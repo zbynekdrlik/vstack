@@ -142,7 +142,8 @@ mod tests {
         let early = now + TRY_AGAIN - Duration::from_millis(1);
         assert_eq!(o.follow(true, early, none), None);
         // switched off and on: at once
-        assert_eq!(o.follow(false, early, none), None);
+        assert_eq!(o.follow(false, early, none), Some(Change::Off));
+        assert_eq!(o.follow(false, early, none), None, "said once");
         assert_eq!(
             o.follow(true, early, fails),
             Some(Change::Failed("no library"))

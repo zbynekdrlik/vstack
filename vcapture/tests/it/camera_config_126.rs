@@ -306,6 +306,29 @@ fn the_sender_follows_the_ndi_output() {
     assert_eq!(sent(), None);
 }
 
+/// Review of v2.3.0: switched off while a sender that fails was being opened, the camera went on saying
+/// that its library cannot be used.
+#[test]
+fn an_output_that_is_off_has_nothing_wrong_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = rig(dir.path().join("config.json"));
+    let library = r.api.ndi_library();
+    let mut output = NdiOutput::<Library>::new(None);
+    let switched_off_meanwhile = || {
+        library.open(|_| {
+            let mut c = r.api.running().config;
+            c.ndi.output = false;
+            assert_eq!(r.ask("PUT", "/api/config", None, &c.to_json()).0, 200);
+            Err::<Library, _>("no file")
+        })
+    };
+    let sender = r.api.follow_ndi_output(&mut output, switched_off_meanwhile);
+    assert_eq!(sender, None);
+    let never = || -> Result<Library, String> { panic!("it is off") };
+    assert_eq!(r.api.follow_ndi_output(&mut output, never), None);
+    assert_eq!(library.now(), (None, None));
+}
+
 const TRIAL: &str = "NDI_TRIAL";
 const TRIAL_FILE: &str = "NDI_TRIAL_FILE";
 

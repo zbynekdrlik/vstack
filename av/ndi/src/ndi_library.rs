@@ -242,6 +242,30 @@ mod tests {
         assert_eq!(said, once.repeat(2));
     }
 
+    /// Review of 2.3.0: a program whose library gives no sender opens it again every 2 s, and each time the
+    /// journal had where it lies and that it was loaded.
+    #[test]
+    fn where_a_library_lies_is_said_once() {
+        let dir = tempfile::tempdir().unwrap();
+        stand_in(&dir.path().join("libnstack.so"));
+        let out = tempfile::NamedTempFile::new().unwrap();
+        let to = out.reopen().unwrap();
+        let journal = tracing_subscriber::fmt()
+            .with_env_filter("av_ndi=info")
+            .with_writer(move || to.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(journal, || {
+            for _ in 0..3 {
+                let folder = dir.path().to_str().map(String::from);
+                NdiLib::open_from(NdiLibrary::Nstack, |_| folder.clone()).unwrap();
+            }
+        });
+        let said = std::fs::read_to_string(out.path()).unwrap();
+        assert_eq!(said.lines().count(), 1, "{said}");
+        let file = dir.path().join("libnstack.so");
+        assert!(said.contains(&format!("nstack is {}", file.display())));
+    }
+
     /// Review of 1.9.41: a file for another system, or one that needs something this box lacks, was
     /// told to be missing.
     #[test]
