@@ -165,12 +165,13 @@ pub fn camera_fifo(
     }
     let apart = !encoder.is_empty()
         && workers.is_some_and(|w| w.iter().all(|core| !encoder.contains(core)));
-    if !apart {
-        tracing::info!(
-            "jxs send: the encoder (cores {encoder:?} at most) stays SCHED_OTHER, the kernel's copy workers run on {workers:?} (vstack#182)"
-        );
+    if apart {
+        return Ok(Some(crate::affinity::JXS_ENCODER_FIFO_PRIORITY));
     }
-    Ok(apart.then_some(crate::affinity::JXS_ENCODER_FIFO_PRIORITY))
+    tracing::info!(
+        "jxs send: the encoder (cores {encoder:?} at most) stays SCHED_OTHER, the kernel's copy workers run on {workers:?} (vstack#182)"
+    );
+    Ok(None)
 }
 
 /// The cambox's send pacing override (issue 1387): unset / blank / `0` = AUTOMATIC, the default
