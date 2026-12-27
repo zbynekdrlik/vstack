@@ -12,10 +12,14 @@
 //!
 //! So `run_paint_only` raises every painter thread to [`PAINTER_NICE`] before it spawns anything:
 //! the painter is the measurement instrument and runs only in TEST mode (EVENT disables it), so it
-//! takes precedence over camera-box's encoder, never over camera-box's FIFO capture threads.
+//! takes precedence over camera-box, never over camera-box's FIFO capture threads.
+//!
+//! Since vstack#182 the encoder itself runs at SCHED_FIFO 5, ahead of every nice. The paint thread
+//! stays ahead of it ([`PAINTER_FIFO_PRIORITY`]); the marker's sound waits up to one encode (~13
+//! ms) and has 170 ms queued at the card.
 
-/// The nice every `--paint-only` thread runs at: below camera-box's unit `Nice=` so the JPEG XS
-/// encoder threads (which inherit the unit's nice) never starve the painter.
+/// The nice every `--paint-only` thread runs at: below camera-box's unit `Nice=`, which all its
+/// threads without a realtime priority inherit.
 pub const PAINTER_NICE: i32 = -15;
 
 /// camera-box's unit `Nice=` (`systemd/camera-box.service` and the setup-device STEP 7 heredoc,
@@ -99,12 +103,12 @@ pub fn raise_painter_priority() {
     if refused == 0 && set > 0 {
         tracing::info!(
             "#1387 painter priority: {set} thread(s) at nice {PAINTER_NICE}, below camera-box's \
-             unit nice {CAMERA_BOX_UNIT_NICE}, so the JPEG XS encoder never starves the 60 Hz paint"
+             unit nice {CAMERA_BOX_UNIT_NICE}, so its ordinary threads never starve the painter"
         );
     } else {
         tracing::warn!(
             "#1387 painter priority: nice {PAINTER_NICE} refused on {refused} of {} thread(s) (needs \
-             CAP_SYS_NICE / root) -- the painter may miss vsync beside camera-box's JPEG XS encoder",
+             CAP_SYS_NICE / root) -- the painter may fall behind beside camera-box",
             set + refused
         );
     }

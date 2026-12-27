@@ -167,7 +167,7 @@ pub fn camera_fifo(
         && workers.is_some_and(|w| w.iter().all(|core| !encoder.contains(core)));
     if !apart {
         tracing::info!(
-            "jxs send: the encoder on cores {encoder:?} stays SCHED_OTHER, the kernel's copy workers run on {workers:?} (vstack#182)"
+            "jxs send: the encoder (cores {encoder:?} at most) stays SCHED_OTHER, the kernel's copy workers run on {workers:?} (vstack#182)"
         );
     }
     Ok(apart.then_some(crate::affinity::JXS_ENCODER_FIFO_PRIORITY))
@@ -671,7 +671,7 @@ mod tests {
     }
 
     #[test]
-    fn the_encoder_fifo_is_opt_in_and_stays_below_the_capture() {
+    fn a_named_fifo_priority_stays_below_the_capture() {
         assert_eq!(parse_fifo_prio(None), Ok(None));
         assert_eq!(parse_fifo_prio(Some("")), Ok(None));
         assert_eq!(parse_fifo_prio(Some("0")), Ok(None));

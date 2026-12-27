@@ -1280,7 +1280,7 @@ fn run_capture_loop(
                     || {
                         let (general, capture, _) = camera_box::affinity::off_capture_split();
                         // vstack#97: the capture core at FIFO 45, never FIFO on the general
-                        // cores, where the JPEG XS threads run SCHED_OTHER
+                        // cores, where the JPEG XS threads run (FIFO 5, vstack#182)
                         let pinned = match camera_box::ndi_send_thread::ndi_send_cores(capture) {
                             Some(cores) if camera_box::affinity::pin_current_thread_to(&cores) => {
                                 tracing::info!(

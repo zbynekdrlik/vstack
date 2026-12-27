@@ -420,9 +420,9 @@ pub struct EnvSettings {
 
 impl EnvSettings {
     /// The settings `env` names, a refused value logged (its default is named in the line).
-    /// `encoder` are the cores the link's threads may run on, `workers` those of the kernel's
-    /// unbound workers (`None` = unknown): the two decide the encoder's own priority
-    /// ([`camera_fifo`]).
+    /// `encoder` are the cores the link's threads may run on ([`CORES_ENV`] can only narrow them),
+    /// `workers` those of the kernel's unbound workers (`None` = unknown): the two decide the
+    /// encoder's own priority ([`camera_fifo`]).
     pub fn from_box(
         env: impl Fn(&str) -> Option<String>,
         encoder: &[usize],
