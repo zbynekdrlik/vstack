@@ -519,16 +519,16 @@ mod tests {
     /// file that cannot be written shows which came first.
     #[test]
     fn no_mark_is_written_once_the_process_ends() {
-        let dir = tempfile::tempdir().unwrap();
-        let mark = StartMark::new(End::Monitor, dir.path().join("missing/mark"));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mark = StartMark::new(End::Monitor, file.path().join("mark"));
         take_back();
         assert_eq!(mark.put("ours", false).unwrap_err(), "the program ends");
     }
 
     #[test]
     fn two_starts_at_once_have_no_mark_that_cannot_be_written() {
-        let dir = tempfile::tempdir().unwrap();
-        let mark = StartMark::new(End::Monitor, dir.path().join("missing/mark"));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mark = StartMark::new(End::Monitor, file.path().join("mark"));
         let started = || {
             (0..20_000)
                 .filter(|_| mark.put("ours", false).is_ok())
