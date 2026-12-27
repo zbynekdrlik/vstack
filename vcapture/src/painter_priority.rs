@@ -147,4 +147,21 @@ mod tests {
         assert_eq!(parse_task_nice("garbage"), None);
         assert_eq!(parse_task_nice("1 (x) S 1"), None);
     }
+
+    /// A box may refuse the nice (no CAP_SYS_NICE): the log says which of the two it was.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_log_says_whether_the_painter_got_its_nice() {
+        let out = tempfile::NamedTempFile::new().unwrap();
+        let to = out.reopen().unwrap();
+        let journal = tracing_subscriber::fmt()
+            .with_writer(move || to.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(journal, raise_painter_priority);
+        let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+        let got_it = parse_task_nice(&stat) == Some(PAINTER_NICE);
+        let log = std::fs::read_to_string(out.path()).unwrap();
+        assert_eq!(log.contains("thread(s) at nice -15"), got_it, "{log}");
+        assert_eq!(log.contains("nice -15 refused on"), !got_it, "{log}");
+    }
 }
