@@ -559,6 +559,7 @@ mod tests {
         c.stopped();
         assert_eq!(c.open(there), Ok(Nstack));
         // no mark, no start: the camera could not get out of one that hangs
+        std::fs::write(dir.path().join("no"), "a file").unwrap();
         let c = NdiLibraryChoice::new(End::Monitor, Nstack, dir.path().join("no/folder"));
         assert_eq!(c.open(there), Ok(Sdk));
         let why = c.now().1.unwrap();

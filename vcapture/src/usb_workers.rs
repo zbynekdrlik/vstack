@@ -11,7 +11,8 @@
 //!
 //! The kernel starts and ends these workers as it needs them, and has no setting for their policy,
 //! so a thread looks for new ones. FIFO 1 is below the realtime threads of the capture, the
-//! painter and dsync (`CAMERA_BOX_JXS_FIFO_PRIO=1`, off by default, would make the encoder equal).
+//! painter, dsync and the JPEG XS encoder, which takes its FIFO only where these workers run on
+//! other cores (vstack#182, `jxs_send::camera_fifo`).
 //!
 //! The pool is the kernel's for all its unbound high-priority work (display flips too), not only
 //! uvcvideo's; that work already ran ahead of ordinary tasks at nice -20.
@@ -28,6 +29,7 @@ const LOOK_EVERY: Duration = Duration::from_secs(5);
 
 /// The realtime priority the workers get: the lowest there is.
 pub const WORKER_FIFO_PRIORITY: i32 = 1;
+const _: () = assert!(WORKER_FIFO_PRIORITY < crate::affinity::JXS_ENCODER_FIFO_PRIORITY);
 
 /// The worker's pid when `stat` (`/proc/<pid>/stat`) is an unbound nice -20 kernel worker that
 /// still has the ordinary policy.

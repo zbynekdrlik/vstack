@@ -203,12 +203,22 @@ paths:
     beside the NDI SDK's `ndis:*` threads and dropped 14 % of the NDI frames (1.9.14); on the
     general cores SCHED_OTHER still dropped ~6 %. Live tests on cam6 18.12.2026 (vstack#97).
     Never on the general cores at FIFO:
-    there the JPEG XS encoders (`jxe-*`) and the packet thread `jxs-send` run SCHED_OTHER (FIFO
-    only with `CAMERA_BOX_JXS_FIFO_PRIO`), and 1.9.12's `ndi-send` at FIFO 60 on cores 0,1
+    there the JPEG XS encoders (`jxe-*`) and the packet thread `jxs-send` run, at FIFO 5 since
+    2.4.2 (next point), and 1.9.12's `ndi-send` at FIFO 60 on cores 0,1
     preempted them: cam6/cam7 lost slices at strih-pp from its restart (vstack#97 regression).
     Before giving a new thread FIFO, read `ps -L -o tid,psr,cls,rtprio,pcpu,comm` on a camera.
+  - **The encoder runs at SCHED_FIFO 5 (vstack#182, `jxs_send::camera_fifo`).** Nice -10 was not
+    enough: a thread of the monitor (nice 9) that already runs keeps the core until its slice ends,
+    and that made the slowest pictures on cam5 28-58 ms long, 19 without a monitor.
+    - A camera takes it by itself only where the kernel's copy workers run on other cores
+      (`/sys/devices/virtual/workqueue/cpumask`, 4 on every camera since camera-box#1639). Else it
+      stays SCHED_OTHER and the log says so. `CAMERA_BOX_JXS_FIFO_PRIO=off` switches it off.
+    - An encode is ~13 ms long, so a new thread on cores 0,1 that must not wait that long needs
+      FIFO above 5, as the intercom's sound (10) and dsync (50) have.
+    - Compare `encode_ms` only between lines with the same `bpp=`; a loss at the receiver steps it
+      from 8 to 4 in seconds.
   - Reading a live PP camera costs its JPEG XS.
-    - A `journalctl` over hours of journal runs on cores 0,1 next to the SCHED_OTHER encoders.
+    - A `journalctl` over hours of journal runs on cores 0,1 next to the encoders (SCHED_OTHER before 2.4.2).
     - Example: one fleet call at 02:06:47 on 19.12. read 5 h three times. That window showed
       `encode_ms` max 171, `dropped_busy` 9 and 52 lost slices at strih-pp (vstack#97).
     - Read `--since` a few minutes, or video.json.

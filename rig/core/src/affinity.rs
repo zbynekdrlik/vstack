@@ -192,6 +192,30 @@ pub fn smp_affinity_mask_hex(cores: &[usize]) -> String {
     }
 }
 
+/// The cores of a kernel CPU mask (`4`, `ff`, `100,00000000`: hex, a comma between groups of 32,
+/// the highest first). `None`: no mask, or one that names no core.
+pub fn parse_cpu_mask(mask: &str) -> Option<Vec<usize>> {
+    let mut cores = Vec::new();
+    for (group, bits) in mask.trim().rsplit(',').enumerate() {
+        let bits = u32::from_str_radix(bits, 16).ok()?;
+        cores.extend(
+            (0..32)
+                .filter(|b| bits >> b & 1 == 1)
+                .map(|b| group * 32 + b),
+        );
+    }
+    (!cores.is_empty()).then_some(cores)
+}
+
+/// Where the kernel's unbound workers may run, those that copy a USB capture card's pictures too
+/// (vstack#119).
+const UNBOUND_WORKERS: &str = "/sys/devices/virtual/workqueue/cpumask";
+
+/// The cores of the kernel's unbound workers, `None` when the kernel does not say.
+pub fn unbound_worker_cores() -> Option<Vec<usize>> {
+    parse_cpu_mask(&std::fs::read_to_string(UNBOUND_WORKERS).ok()?)
+}
+
 /// Normalise a `/proc/irq/<n>/smp_affinity` mask string for comparison: drop the
 /// comma CPU-group separators, lowercase, and strip leading zeros — so the
 /// kernel's zero-padded / comma-grouped rendering (`"00000008"` or
@@ -569,9 +593,12 @@ pub fn set_current_thread_realtime(role: RtThreadRole) {
     }
 }
 
-/// The SCHED_FIFO priority the JPEG XS encoder threads may run at (issue 1387): below the
-/// capture + emit hot path ([`CAPTURE_FIFO_PRIORITY`]), so the grab always preempts an encode.
-pub const JXS_ENCODER_FIFO_PRIORITY: i32 = 50;
+/// The SCHED_FIFO priority a camera's JPEG XS encoder and packet thread take (vstack#182). An
+/// encode is about 13 ms long, so everything else that is realtime on a camera runs ahead of it:
+/// the capture + emit hot path ([`CAPTURE_FIFO_PRIORITY`]), dsync (50), the painter (40) and the
+/// intercom's sound (10). Behind it are the kernel's copy workers (1, on another core) and all
+/// ordinary tasks: the operator monitor and the box's own jobs.
+pub const JXS_ENCODER_FIFO_PRIORITY: i32 = 5;
 const _: () = assert!(JXS_ENCODER_FIFO_PRIORITY < CAPTURE_FIFO_PRIORITY);
 
 /// Raise the CURRENT thread to SCHED_FIFO `prio` WITHOUT `SCHED_RESET_ON_FORK`, so the threads it
@@ -1266,6 +1293,30 @@ LOC:    1000000    1000000    1000000    1000000   Local timer interrupts
     fn smp_affinity_mask_hex_puts_a_core_above_31_in_its_own_group() {
         assert_eq!(smp_affinity_mask_hex(&[40]), "100,00000000");
         assert_eq!(smp_affinity_mask_hex(&[0, 33]), "2,00000001");
+    }
+
+    #[test]
+    fn a_cpu_mask_names_its_cores() {
+        assert_eq!(parse_cpu_mask("4\n"), Some(vec![2]));
+        assert_eq!(parse_cpu_mask("7"), Some(vec![0, 1, 2]));
+        assert_eq!(parse_cpu_mask("80000001"), Some(vec![0, 31]));
+        assert_eq!(parse_cpu_mask("100,00000000"), Some(vec![40]));
+        assert_eq!(parse_cpu_mask("1,00000000,00000002"), Some(vec![1, 64]));
+        for none in ["", "0", "00000000,00000000", "x", "4,", "100000000"] {
+            assert_eq!(parse_cpu_mask(none), None, "{none:?}");
+        }
+    }
+
+    #[test]
+    fn the_unbound_workers_cores_are_the_kernels() {
+        let mask = std::fs::read_to_string("/sys/devices/virtual/workqueue/cpumask").unwrap();
+        let named: u32 = mask
+            .chars()
+            .filter_map(|c| c.to_digit(16))
+            .map(u32::count_ones)
+            .sum();
+        assert!(named > 1, "needs a box with more than one core: {mask}");
+        assert_eq!(unbound_worker_cores().unwrap().len(), named as usize);
     }
 
     #[test]

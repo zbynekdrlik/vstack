@@ -337,7 +337,9 @@ impl StartMark {
                 let written = if ends() {
                     Ok(())
                 } else {
-                    std::fs::write(&self.file, name)
+                    // a new box has no folder for its state yet (vstack#184)
+                    let folder = self.file.parent().map_or(Ok(()), std::fs::create_dir_all);
+                    folder.and_then(|()| std::fs::write(&self.file, name))
                 };
                 if let Err(e) = written {
                     STANDING[end].store(null_mut(), Ordering::SeqCst);
@@ -412,6 +414,16 @@ mod tests {
 
     /// Review of PR #165: the end of the thread took the mark down, so the next process began the same
     /// again. And what it leaves is no other thread's to take back.
+    /// vstack#184: three new cameras in Poprad had no settings folder, so nstack did not start there.
+    #[test]
+    fn the_first_mark_of_a_new_box_makes_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = StartMark::new(End::Monitor, dir.path().join("state/vcapture/mark"));
+        mark.run("ours", || assert!(dir_has(&mark, "ours")))
+            .unwrap();
+        assert!(!mark.file.exists());
+    }
+
     #[test]
     fn a_panic_under_a_mark_leaves_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -519,16 +531,16 @@ mod tests {
     /// file that cannot be written shows which came first.
     #[test]
     fn no_mark_is_written_once_the_process_ends() {
-        let dir = tempfile::tempdir().unwrap();
-        let mark = StartMark::new(End::Monitor, dir.path().join("missing/mark"));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mark = StartMark::new(End::Monitor, file.path().join("mark"));
         take_back();
         assert_eq!(mark.put("ours", false).unwrap_err(), "the program ends");
     }
 
     #[test]
     fn two_starts_at_once_have_no_mark_that_cannot_be_written() {
-        let dir = tempfile::tempdir().unwrap();
-        let mark = StartMark::new(End::Monitor, dir.path().join("missing/mark"));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mark = StartMark::new(End::Monitor, file.path().join("mark"));
         let started = || {
             (0..20_000)
                 .filter(|_| mark.put("ours", false).is_ok())

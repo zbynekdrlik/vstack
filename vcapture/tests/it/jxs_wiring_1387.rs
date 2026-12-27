@@ -296,8 +296,8 @@ fn the_codec_is_an_optional_linux_dependency_behind_the_jxs_feature() {
 /// Live 31.10.2026 (cam5 `ps -L`, verify-device `(ah)` on cam2/3/5): upstream
 /// `svt_jxs_create_thread` raised every worker it created to SCHED_FIFO 99 whenever the process
 /// ran as root, so the cambox encoder ran ABOVE the capture thread (FIFO 90). The one local patch:
-/// a worker keeps its creator's scheduling (SCHED_OTHER, or the opt-in `CAMERA_BOX_JXS_FIFO_PRIO`
-/// the feeder takes before it opens a session).
+/// a worker keeps its creator's scheduling (SCHED_OTHER, or the link's own FIFO, far below the
+/// capture's, which the feeder takes before it opens a session).
 #[test]
 fn the_vendored_codec_never_raises_its_workers_to_a_realtime_policy() {
     let t = vstack::read("vendor/svt-jpeg-xs/Source/Lib/Common/Codec/Threads/SvtThreads.c");

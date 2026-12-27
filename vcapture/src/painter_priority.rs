@@ -12,10 +12,14 @@
 //!
 //! So `run_paint_only` raises every painter thread to [`PAINTER_NICE`] before it spawns anything:
 //! the painter is the measurement instrument and runs only in TEST mode (EVENT disables it), so it
-//! takes precedence over camera-box's encoder, never over camera-box's FIFO capture threads.
+//! takes precedence over camera-box, never over camera-box's FIFO capture threads.
+//!
+//! Since vstack#182 the encoder itself runs at SCHED_FIFO 5, ahead of every nice. The paint thread
+//! stays ahead of it ([`PAINTER_FIFO_PRIORITY`]); the marker's sound waits up to one encode (~13
+//! ms) and has 170 ms queued at the card.
 
-/// The nice every `--paint-only` thread runs at: below camera-box's unit `Nice=` so the JPEG XS
-/// encoder threads (which inherit the unit's nice) never starve the painter.
+/// The nice every `--paint-only` thread runs at: below camera-box's unit `Nice=`, which all its
+/// threads without a realtime priority inherit.
 pub const PAINTER_NICE: i32 = -15;
 
 /// camera-box's unit `Nice=` (`systemd/camera-box.service` and the setup-device STEP 7 heredoc,
@@ -24,13 +28,13 @@ pub const CAMERA_BOX_UNIT_NICE: i32 = -10;
 const _: () = assert!(PAINTER_NICE < CAMERA_BOX_UNIT_NICE);
 const _: () = assert!(PAINTER_NICE >= -20 && PAINTER_NICE <= 19);
 
-/// The SCHED_FIFO priority of the paint thread: under the opt-in JPEG XS encoder FIFO and the
-/// capture thread, over everything SCHED_OTHER. Nice alone was not enough: the E2E run
+/// The SCHED_FIFO priority of the paint thread: under the capture thread, over the JPEG XS
+/// encoder and everything SCHED_OTHER. Nice alone was not enough: the E2E run
 /// 41336635338 painted 54 fps at nice -15 beside the burn camera-box, 10 % of the vsyncs missed.
 /// The paint thread blocks on every vsync, so it cannot take a core.
 pub const PAINTER_FIFO_PRIORITY: i32 = 40;
 #[cfg(target_os = "linux")]
-const _: () = assert!(PAINTER_FIFO_PRIORITY < crate::affinity::JXS_ENCODER_FIFO_PRIORITY);
+const _: () = assert!(PAINTER_FIFO_PRIORITY > crate::affinity::JXS_ENCODER_FIFO_PRIORITY);
 
 /// The nice value of one thread from its `/proc/<pid>/task/<tid>/stat` line (field 19, counted
 /// after the `(comm)` field, which may itself hold spaces and parentheses).
@@ -99,12 +103,12 @@ pub fn raise_painter_priority() {
     if refused == 0 && set > 0 {
         tracing::info!(
             "#1387 painter priority: {set} thread(s) at nice {PAINTER_NICE}, below camera-box's \
-             unit nice {CAMERA_BOX_UNIT_NICE}, so the JPEG XS encoder never starves the 60 Hz paint"
+             unit nice {CAMERA_BOX_UNIT_NICE}, so its ordinary threads never starve the painter"
         );
     } else {
         tracing::warn!(
             "#1387 painter priority: nice {PAINTER_NICE} refused on {refused} of {} thread(s) (needs \
-             CAP_SYS_NICE / root) -- the painter may miss vsync beside camera-box's JPEG XS encoder",
+             CAP_SYS_NICE / root) -- the painter may fall behind beside camera-box",
             set + refused
         );
     }
@@ -142,5 +146,22 @@ mod tests {
         );
         assert_eq!(parse_task_nice("garbage"), None);
         assert_eq!(parse_task_nice("1 (x) S 1"), None);
+    }
+
+    /// A box may refuse the nice (no CAP_SYS_NICE): the log says which of the two it was.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_log_says_whether_the_painter_got_its_nice() {
+        let out = tempfile::NamedTempFile::new().unwrap();
+        let to = out.reopen().unwrap();
+        let journal = tracing_subscriber::fmt()
+            .with_writer(move || to.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(journal, raise_painter_priority);
+        let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+        let got_it = parse_task_nice(&stat) == Some(PAINTER_NICE);
+        let log = std::fs::read_to_string(out.path()).unwrap();
+        assert_eq!(log.contains("thread(s) at nice -15"), got_it, "{log}");
+        assert_eq!(log.contains("nice -15 refused on"), !got_it, "{log}");
     }
 }
