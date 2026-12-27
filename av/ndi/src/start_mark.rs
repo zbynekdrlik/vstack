@@ -412,6 +412,16 @@ mod tests {
 
     /// Review of PR #165: the end of the thread took the mark down, so the next process began the same
     /// again. And what it leaves is no other thread's to take back.
+    /// vstack#184: three new cameras in Poprad had no settings folder, so nstack did not start there.
+    #[test]
+    fn the_first_mark_of_a_new_box_makes_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = StartMark::new(End::Monitor, dir.path().join("state/vcapture/mark"));
+        mark.run("ours", || assert!(dir_has(&mark, "ours")))
+            .unwrap();
+        assert!(!mark.file.exists());
+    }
+
     #[test]
     fn a_panic_under_a_mark_leaves_it() {
         let dir = tempfile::tempdir().unwrap();
