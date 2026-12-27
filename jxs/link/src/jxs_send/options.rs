@@ -149,6 +149,16 @@ pub fn parse_fifo_prio(value: Option<&str>) -> Result<Option<i32>, String> {
     }
 }
 
+/// The camera's SCHED_FIFO priority for its encoder from [`FIFO_ENV`] as [`parse_fifo_prio`]
+/// takes it.
+pub fn camera_fifo(
+    value: Option<&str>,
+    _encoder: &[usize],
+    _workers: Option<&[usize]>,
+) -> Result<Option<i32>, String> {
+    parse_fifo_prio(value)
+}
+
 /// The cambox's send pacing override (issue 1387): unset / blank / `0` = AUTOMATIC, the default
 /// (`jxs_link::pace_auto`: when the receiver's link is slower than this one, each frame spread over
 /// 80 % of its interval, never over 90 % of that link (vstack #18, #23), else line rate -- a 1 GbE cambox
@@ -582,6 +592,67 @@ mod tests {
             pace_text(900).contains("paced at 900 Mb/s"),
             "{}",
             pace_text(900)
+        );
+    }
+
+    /// vstack#182: nice -10 let a monitor's threads (nice 9) hold the encoder's cores for a slice
+    /// at a time, so the slowest pictures took 28-58 ms. FIFO ends that, but it also runs ahead of
+    /// the kernel workers that copy the capture card's pictures (vstack#119), so a camera takes it
+    /// by itself only where they run elsewhere.
+    #[test]
+    fn a_cameras_encoder_runs_ahead_of_the_box_where_the_copy_workers_do_not_share_its_cores() {
+        let own = Ok(Some(crate::affinity::JXS_ENCODER_FIFO_PRIORITY));
+        assert_eq!(camera_fifo(None, &[0, 1], Some(&[2])), own);
+        assert_eq!(camera_fifo(Some(" "), &[0, 1], Some(&[2, 3])), own);
+        for (encoder, workers, why) in [
+            (
+                &[0, 1][..],
+                Some(&[0, 1, 2][..]),
+                "the workers share both cores",
+            ),
+            (&[0, 1], Some(&[1, 2]), "the workers share one core"),
+            (&[0, 1], None, "where the workers run is unknown"),
+            (&[], Some(&[2]), "the encoder's cores are unknown"),
+        ] {
+            assert_eq!(camera_fifo(None, encoder, workers), Ok(None), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_named_priority_goes_before_the_cameras_own() {
+        for (clear, workers) in [(true, &[2][..]), (false, &[0, 1, 2])] {
+            for off in ["0", "off"] {
+                assert_eq!(camera_fifo(Some(off), &[0, 1], Some(workers)), Ok(None));
+            }
+            assert_eq!(
+                camera_fifo(Some("7"), &[0, 1], Some(workers)),
+                Ok(Some(7)),
+                "clear={clear}"
+            );
+            assert!(camera_fifo(Some("90"), &[0, 1], Some(workers)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_cameras_link_starts_with_the_priority_its_box_allows() {
+        let fifo = |env: Option<&str>, workers: &[usize]| {
+            crate::jxs_send::EnvSettings::from_box(
+                |k| env.filter(|_| k == FIFO_ENV).map(str::to_string),
+                &[0, 1],
+                Some(workers),
+            )
+            .options
+            .unwrap()
+            .fifo
+        };
+        let own = Some(crate::affinity::JXS_ENCODER_FIFO_PRIORITY);
+        assert_eq!(fifo(None, &[2]), own);
+        assert_eq!(fifo(None, &[0, 1, 2]), None);
+        assert_eq!(fifo(Some("off"), &[2]), None);
+        assert_eq!(
+            fifo(Some("x"), &[2]),
+            None,
+            "a refused value is no priority"
         );
     }
 

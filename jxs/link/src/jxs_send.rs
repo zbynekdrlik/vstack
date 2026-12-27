@@ -419,33 +419,15 @@ pub struct EnvSettings {
 }
 
 impl EnvSettings {
-    /// The options of a link with the config's `bpp_max` and `resend_hold_ms` for frames of size
-    /// `picture`. `Err`: a refused datagram size, which the receiver may not run, so every frame
-    /// would be lost; the link stays off rather than guess one (vstack#58).
-    pub fn options_for(
-        &self,
-        bpp_max: u32,
-        resend_hold_ms: u32,
-        picture: (u32, u32),
-    ) -> Result<SenderOptions, String> {
-        let own = self.options.clone()?;
-        Ok(SenderOptions {
-            bpp: own.bpp.with_max(bpp_max),
-            ..own
-        }
-        .with_resend(resend_hold_ms, self.resend_cap)
-        .with_picture(picture.0, picture.1))
-    }
-}
-
-/// Entry point for the capture loop.
-pub struct JxsSender;
-
-impl JxsSender {
-    /// The box's own settings from the environment, a refused value logged (its default is
-    /// named in the line).
-    pub fn env_settings() -> EnvSettings {
-        let env = |k: &str| std::env::var(k).ok();
+    /// The settings `env` names, a refused value logged (its default is named in the line).
+    /// `encoder` are the cores the link's threads may run on, `workers` those of the kernel's
+    /// unbound workers (`None` = unknown): the two decide the encoder's own priority
+    /// ([`camera_fifo`]).
+    pub fn from_box(
+        env: impl Fn(&str) -> Option<String>,
+        encoder: &[usize],
+        workers: Option<&[usize]>,
+    ) -> EnvSettings {
         let (bpp, warnings) = parse_bpp_mode(
             env(BPP_ENV).as_deref(),
             env(BPP_MIN_ENV).as_deref(),
@@ -454,7 +436,7 @@ impl JxsSender {
         for w in warnings {
             tracing::warn!("jxs send: {w} (issue 1387)");
         }
-        let fifo = parse_fifo_prio(env(FIFO_ENV).as_deref()).unwrap_or_else(|e| {
+        let fifo = camera_fifo(env(FIFO_ENV).as_deref(), encoder, workers).unwrap_or_else(|e| {
             tracing::warn!("jxs send: {e} -- the encoder stays SCHED_OTHER (issue 1387)");
             None
         });
@@ -481,6 +463,39 @@ impl JxsSender {
             resend_hold_ms,
             resend_cap,
         }
+    }
+
+    /// The options of a link with the config's `bpp_max` and `resend_hold_ms` for frames of size
+    /// `picture`. `Err`: a refused datagram size, which the receiver may not run, so every frame
+    /// would be lost; the link stays off rather than guess one (vstack#58).
+    pub fn options_for(
+        &self,
+        bpp_max: u32,
+        resend_hold_ms: u32,
+        picture: (u32, u32),
+    ) -> Result<SenderOptions, String> {
+        let own = self.options.clone()?;
+        Ok(SenderOptions {
+            bpp: own.bpp.with_max(bpp_max),
+            ..own
+        }
+        .with_resend(resend_hold_ms, self.resend_cap)
+        .with_picture(picture.0, picture.1))
+    }
+}
+
+/// Entry point for the capture loop.
+pub struct JxsSender;
+
+impl JxsSender {
+    /// The box's own settings from the environment ([`EnvSettings::from_box`]).
+    pub fn env_settings() -> EnvSettings {
+        let (encoder, _, _) = crate::affinity::off_capture_split();
+        EnvSettings::from_box(
+            |k| std::env::var(k).ok(),
+            &encoder,
+            crate::affinity::unbound_worker_cores().as_deref(),
+        )
     }
 
     /// Start the camera's link to `target` (`host:port`; `None` / blank = `None`, nothing
