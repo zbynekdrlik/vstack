@@ -593,9 +593,12 @@ pub fn set_current_thread_realtime(role: RtThreadRole) {
     }
 }
 
-/// The SCHED_FIFO priority the JPEG XS encoder threads may run at (issue 1387): below the
-/// capture + emit hot path ([`CAPTURE_FIFO_PRIORITY`]), so the grab always preempts an encode.
-pub const JXS_ENCODER_FIFO_PRIORITY: i32 = 50;
+/// The SCHED_FIFO priority a camera's JPEG XS encoder and packet thread take (vstack#182). An
+/// encode is about 13 ms long, so everything else that is realtime on a camera runs ahead of it:
+/// the capture + emit hot path ([`CAPTURE_FIFO_PRIORITY`]), dsync (50), the painter (40) and the
+/// intercom's sound (10). Behind it are the kernel's copy workers (1, on another core) and all
+/// ordinary tasks: the operator monitor and the box's own jobs.
+pub const JXS_ENCODER_FIFO_PRIORITY: i32 = 5;
 const _: () = assert!(JXS_ENCODER_FIFO_PRIORITY < CAPTURE_FIFO_PRIORITY);
 
 /// Raise the CURRENT thread to SCHED_FIFO `prio` WITHOUT `SCHED_RESET_ON_FORK`, so the threads it

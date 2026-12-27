@@ -367,7 +367,7 @@ pub(super) fn spawn(
         .then_some(h)
 }
 
-/// The opt-in SCHED_FIFO (`CAMERA_BOX_JXS_FIFO_PRIO`) for the calling sender thread. Both sender
+/// The link's SCHED_FIFO ([`SenderOptions::fifo`]) for the calling sender thread. Both sender
 /// threads take it: an encoder at FIFO beside a SCHED_OTHER packet thread on the same cores would
 /// delay the slices of the frame before it. `inherited`: only the feeder, whose session open
 /// creates the library threads, passes FIFO on to its children; `jxs-send` uses reset-on-fork.

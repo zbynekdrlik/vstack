@@ -24,13 +24,13 @@ pub const CAMERA_BOX_UNIT_NICE: i32 = -10;
 const _: () = assert!(PAINTER_NICE < CAMERA_BOX_UNIT_NICE);
 const _: () = assert!(PAINTER_NICE >= -20 && PAINTER_NICE <= 19);
 
-/// The SCHED_FIFO priority of the paint thread: under the opt-in JPEG XS encoder FIFO and the
-/// capture thread, over everything SCHED_OTHER. Nice alone was not enough: the E2E run
+/// The SCHED_FIFO priority of the paint thread: under the capture thread, over the JPEG XS
+/// encoder and everything SCHED_OTHER. Nice alone was not enough: the E2E run
 /// 41336635338 painted 54 fps at nice -15 beside the burn camera-box, 10 % of the vsyncs missed.
 /// The paint thread blocks on every vsync, so it cannot take a core.
 pub const PAINTER_FIFO_PRIORITY: i32 = 40;
 #[cfg(target_os = "linux")]
-const _: () = assert!(PAINTER_FIFO_PRIORITY < crate::affinity::JXS_ENCODER_FIFO_PRIORITY);
+const _: () = assert!(PAINTER_FIFO_PRIORITY > crate::affinity::JXS_ENCODER_FIFO_PRIORITY);
 
 /// The nice value of one thread from its `/proc/<pid>/task/<tid>/stat` line (field 19, counted
 /// after the `(comm)` field, which may itself hold spaces and parentheses).

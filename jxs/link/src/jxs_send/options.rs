@@ -34,8 +34,9 @@ pub const BPP_MAX_ENV: &str = "CAMERA_BOX_JXS_BPP_MAX";
 /// 30 fps, the owner's budget on the 1 GbE cambox link).
 pub const DEFAULT_AUTO_MIN_BPP: u32 = 4;
 pub const DEFAULT_AUTO_MAX_BPP: u32 = 8;
-/// Opt-in SCHED_FIFO priority for the encoder threads (unset = SCHED_OTHER, like every other
-/// auxiliary thread). Must stay below the capture's [`crate::affinity::CAPTURE_FIFO_PRIORITY`].
+/// The SCHED_FIFO priority of the encoder threads, `off` = SCHED_OTHER; unset = the camera's own
+/// choice ([`camera_fifo`]). Must stay below the capture's
+/// [`crate::affinity::CAPTURE_FIFO_PRIORITY`].
 pub const FIFO_ENV: &str = "CAMERA_BOX_JXS_FIFO_PRIO";
 
 /// How the sender picks its bpp.
@@ -130,7 +131,7 @@ pub fn parse_bpp_mode(
     (BppMode::Auto { min: lo, max: hi }, warnings)
 }
 
-/// The encoder's SCHED_FIFO priority from [`FIFO_ENV`]: unset / blank / `0` / `off` = `None`
+/// A SCHED_FIFO priority as [`FIFO_ENV`] names it: unset / blank / `0` / `off` = `None`
 /// (SCHED_OTHER); a whole number 1 .. capture priority - 1 is taken; anything else is refused.
 pub fn parse_fifo_prio(value: Option<&str>) -> Result<Option<i32>, String> {
     let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
@@ -149,14 +150,27 @@ pub fn parse_fifo_prio(value: Option<&str>) -> Result<Option<i32>, String> {
     }
 }
 
-/// The camera's SCHED_FIFO priority for its encoder from [`FIFO_ENV`] as [`parse_fifo_prio`]
-/// takes it.
+/// The SCHED_FIFO priority of a camera's encoder and packet thread (vstack#182): what
+/// [`FIFO_ENV`] names (also `off`), else [`crate::affinity::JXS_ENCODER_FIFO_PRIORITY`] where the
+/// kernel's unbound `workers` share no core with the `encoder`. Those workers copy the capture
+/// card's pictures at a lower priority (vstack#119): beside them, or when it is not known where
+/// either runs, the encoder stays SCHED_OTHER.
 pub fn camera_fifo(
     value: Option<&str>,
-    _encoder: &[usize],
-    _workers: Option<&[usize]>,
+    encoder: &[usize],
+    workers: Option<&[usize]>,
 ) -> Result<Option<i32>, String> {
-    parse_fifo_prio(value)
+    if value.is_some_and(|v| !v.trim().is_empty()) {
+        return parse_fifo_prio(value);
+    }
+    let apart = !encoder.is_empty()
+        && workers.is_some_and(|w| w.iter().all(|core| !encoder.contains(core)));
+    if !apart {
+        tracing::info!(
+            "jxs send: the encoder on cores {encoder:?} stays SCHED_OTHER, the kernel's copy workers run on {workers:?} (vstack#182)"
+        );
+    }
+    Ok(apart.then_some(crate::affinity::JXS_ENCODER_FIFO_PRIORITY))
 }
 
 /// The cambox's send pacing override (issue 1387): unset / blank / `0` = AUTOMATIC, the default
