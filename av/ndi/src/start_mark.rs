@@ -337,7 +337,9 @@ impl StartMark {
                 let written = if ends() {
                     Ok(())
                 } else {
-                    std::fs::write(&self.file, name)
+                    // a new box has no folder for its state yet (vstack#184)
+                    let folder = self.file.parent().map_or(Ok(()), std::fs::create_dir_all);
+                    folder.and_then(|()| std::fs::write(&self.file, name))
                 };
                 if let Err(e) = written {
                     STANDING[end].store(null_mut(), Ordering::SeqCst);
