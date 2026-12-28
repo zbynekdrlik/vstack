@@ -137,6 +137,8 @@ mod qpsk_marker_scan_1381;
 #[cfg(feature = "probe")]
 mod qpsk_probe_channels_1367;
 #[cfg(feature = "probe")]
+mod recording_codes_187;
+#[cfg(feature = "probe")]
 mod recording_decode;
 #[cfg(feature = "probe")]
 mod recording_latency_decode;

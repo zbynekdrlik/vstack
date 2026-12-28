@@ -9,16 +9,14 @@ use image::GrayImage;
 // vstack#150 — the square of a code and the passes that read it are `burn-geom`'s, at their old
 // paths here.
 pub(crate) use burn_geom::code::render_payload_qr;
-pub(crate) use burn_geom::code_read::{
-    binarize_otsu, merge_payloads, plain_and_otsu_reads, rqrr_decode_all_catch,
-};
+pub(crate) use burn_geom::code_read::{binarize_otsu, merge_payloads, rqrr_decode_all_catch};
 pub use burn_geom::code_read::{decode_qr_luma_all, decode_qr_luma_all_reads, otsu_threshold};
 
 // issue 1374 — the recording decode core (the fast-then-robust family, the #202 tiles, the #754
 // top band, the issue-1367 echo-gated core) lives in `recording_decode`. Re-exported here so every
 // existing `qr::` call path keeps compiling unchanged.
 pub use crate::probe::recording_decode::{
-    decode_path_counts, decode_qr_luma_all_fast_then_robust,
+    decode_path_counts, decode_qr_luma_all_by_known_codes, decode_qr_luma_all_fast_then_robust,
     decode_qr_luma_all_fast_then_robust_gated, decode_qr_luma_all_fast_then_robust_grouped,
     decode_qr_luma_all_fast_then_robust_grouped_optical,
     decode_qr_luma_all_fast_then_robust_grouped_pathed,

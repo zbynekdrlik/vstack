@@ -12,8 +12,9 @@ use crate::probe::burn_echo::{self, LocatedPayload, NodeBurnGate};
 use crate::probe::payload::Payload;
 use crate::probe::qr::{
     binarize_otsu, decode_qr_luma_all, decode_qr_luma_all_reads, merge_payloads,
-    plain_and_otsu_reads, rqrr_decode_all_catch, OPTICAL_TOP_BAND_FRAC,
+    rqrr_decode_all_catch, OPTICAL_TOP_BAND_FRAC,
 };
+use crate::probe::recording_codes::carries;
 use image::GrayImage;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -36,9 +37,10 @@ pub enum DecodePath {
 
 /// #207 — process-wide counters of the decode-path split, for the verdict LOG only (so it
 /// shows fast ≫ robust = the speedup is real). They accumulate across all recordings in one
-/// run. NOT used by tests (those assert the per-call [`DecodePath`] instead — globals race
-/// against concurrent tests). `fast` = plain pass already had every expected burn; `robust` =
-/// a burn was missing so the tiles ran.
+/// run. A test of one picture asserts the per-call [`DecodePath`] instead. One of a whole recording
+/// (vstack#187) asserts these, which needs a process of its own: nextest gives every test one, a
+/// plain `cargo test` does not. `fast` = plain pass already had every expected code; `robust` = one
+/// was missing so the tiles ran.
 static FAST_PATH_FRAMES: AtomicU64 = AtomicU64::new(0);
 static ROBUST_FALLBACK_FRAMES: AtomicU64 = AtomicU64::new(0);
 
@@ -376,17 +378,39 @@ pub fn decode_qr_luma_all_fast_then_robust_grouped_optical(
     any_of_burn_run_ids: &[u32],
     min_distinct_optical: Option<(u32, usize)>,
 ) -> Vec<Payload> {
-    let (out, path) = decode_qr_luma_all_fast_then_robust_grouped_pathed_optical(
+    decode_qr_luma_all_by_known_codes(
         img,
         mandatory_burn_run_ids,
         any_of_burn_run_ids,
         min_distinct_optical,
+        &[],
+    )
+}
+
+/// vstack#187 — [`decode_qr_luma_all_fast_then_robust_grouped_optical`] for a recording whose
+/// pictures are known to carry the codes `known` (per run, how many different numbers): a picture
+/// takes the fast path only when it shows all of them, instead of one of the any-of group. An
+/// empty list leaves the request as it is.
+pub fn decode_qr_luma_all_by_known_codes(
+    img: GrayImage,
+    mandatory_burn_run_ids: &[u32],
+    any_of_burn_run_ids: &[u32],
+    min_distinct_optical: Option<(u32, usize)>,
+    known: &[(u32, usize)],
+) -> Vec<Payload> {
+    let d = decode_qr_luma_all_fast_then_robust_gated(
+        img,
+        mandatory_burn_run_ids,
+        any_of_burn_run_ids,
+        min_distinct_optical,
+        known,
+        NodeBurnGate::OwnSlot,
     );
-    match path {
+    match d.path {
         DecodePath::Fast => FAST_PATH_FRAMES.fetch_add(1, Ordering::Relaxed),
         DecodePath::Robust => ROBUST_FALLBACK_FRAMES.fetch_add(1, Ordering::Relaxed),
     };
-    out
+    d.payloads
 }
 
 /// [`decode_qr_luma_all_fast_then_robust`] that ALSO returns which [`DecodePath`] it took.
@@ -407,6 +431,7 @@ pub fn decode_qr_luma_all_fast_then_robust_pathed(
         expected_burn_run_ids,
         &[],
         None,
+        &[],
         NodeBurnGate::Off,
     );
     (d.payloads, d.path)
@@ -467,9 +492,10 @@ pub fn decode_qr_luma_all_fast_then_robust_grouped_pathed(
 /// recordings matched a REAL painted tick exactly — zero hallucinated/misread values — so this
 /// is a decode-COVERAGE gap, never a decoder-correctness bug; see #707's own issue thread).
 ///
-/// issue 1367: this is the decode behind every recording analysis (`recording::analyze_recording*`:
-/// strih, stream, imag, cg, the cam1 grab), so it runs the node-burn echo gate
-/// ([`NodeBurnGate::OwnSlot`], see [`crate::probe::burn_echo`]).
+/// issue 1367: it runs the node-burn echo gate ([`NodeBurnGate::OwnSlot`], see
+/// [`crate::probe::burn_echo`]), as every recording analysis does (strih, stream, imag, cg, the
+/// cam1 grab: [`decode_qr_luma_all_by_known_codes`]). It is that decode for a recording of which
+/// nothing is known.
 pub fn decode_qr_luma_all_fast_then_robust_grouped_pathed_optical(
     img: GrayImage,
     mandatory_burn_run_ids: &[u32],
@@ -481,6 +507,7 @@ pub fn decode_qr_luma_all_fast_then_robust_grouped_pathed_optical(
         mandatory_burn_run_ids,
         any_of_burn_run_ids,
         min_distinct_optical,
+        &[],
         NodeBurnGate::OwnSlot,
     );
     (d.payloads, d.path)
@@ -492,22 +519,45 @@ pub fn decode_qr_luma_all_fast_then_robust_grouped_pathed_optical(
 /// read outside its own slot is dropped as an echo before it merges. An echo therefore never
 /// satisfies the optical-short check, the fast-path gate or the missing-burn list. Under
 /// [`NodeBurnGate::Off`] the result is byte-identical to the pre-issue-1367 decode.
+///
+/// vstack#187: `known` is what every picture of this recording carries
+/// ([`crate::probe::recording_codes`]). The gate asks for it instead of the any-of group; the
+/// robust read looks for that group all the same. With such a list the plain pass alone may show
+/// that nothing is left to find, and then the Otsu pass, which takes as long as the plain one, is
+/// not made. An empty list changes nothing.
 pub fn decode_qr_luma_all_fast_then_robust_gated(
     img: GrayImage,
     mandatory_burn_run_ids: &[u32],
     any_of_burn_run_ids: &[u32],
     min_distinct_optical: Option<(u32, usize)>,
+    known: &[(u32, usize)],
     gate: NodeBurnGate,
 ) -> burn_echo::FrameDecode {
     let (w, h) = (img.width(), img.height());
+    let any_of_asked = if known.is_empty() {
+        any_of_burn_run_ids
+    } else {
+        &[]
+    };
+    let short = |payloads: &[Payload]| {
+        !(fast_path_gate_satisfied(
+            payloads,
+            mandatory_burn_run_ids,
+            any_of_asked,
+            min_distinct_optical,
+        ) && carries(payloads, known))
+    };
     // The full-frame pass (plain, then Otsu), gated read by read before anything merges: under
     // `Off` this is exactly `decode_qr_luma_all` (the plain reads as they came, Otsu merged
     // keep-first).
-    let (plain, otsu) = plain_and_otsu_reads(img.clone());
+    let plain = rqrr_decode_all_catch(img.clone());
     let (mut out, plain_echoes) = burn_echo::split_node_burn_echoes(plain, w, h, gate);
     let mut echoes = Vec::new();
     merge_payloads(&mut echoes, plain_echoes);
-    burn_echo::admit_reads(&mut out, &mut echoes, otsu, w, h, gate);
+    if known.is_empty() || short(&out) {
+        let otsu = rqrr_decode_all_catch(binarize_otsu(&img));
+        burn_echo::admit_reads(&mut out, &mut echoes, otsu, w, h, gate);
+    }
 
     // #754: the SOFT optical dual-QR (top band) is missed by the full-frame plain pass on late
     // #751-sweep frames (rqrr locates the grid but the full-frame perspective/threshold decode
@@ -523,15 +573,9 @@ pub fn decode_qr_luma_all_fast_then_robust_gated(
         burn_echo::admit_reads(&mut out, &mut echoes, top_band_reads(&img), w, h, gate);
     }
 
-    let path = if fast_path_gate_satisfied(
-        &out,
-        mandatory_burn_run_ids,
-        any_of_burn_run_ids,
-        min_distinct_optical,
-    ) {
-        DecodePath::Fast
-    } else {
-        // Robust fallback: a mandatory burn is missing, NONE of the any-of group decoded, or
+    let path = if short(&out) {
+        // Robust fallback: a mandatory burn is missing, NONE of the any-of group decoded (when
+        // nothing is known), a known code is missing (vstack#187), or
         // (#707) the dual-QR optical read is STILL short after the #754 top-band recovery — give
         // rqrr the tiled+upscaled look (#202) that recovers reads the full-frame pass
         // intermittently misses.
@@ -554,6 +598,8 @@ pub fn decode_qr_luma_all_fast_then_robust_gated(
             &mut out,
         );
         DecodePath::Robust
+    } else {
+        DecodePath::Fast
     };
     if gate == NodeBurnGate::OwnSlot {
         burn_echo::record_frame_echoes(&echoes);
