@@ -37,9 +37,10 @@ pub enum DecodePath {
 
 /// #207 — process-wide counters of the decode-path split, for the verdict LOG only (so it
 /// shows fast ≫ robust = the speedup is real). They accumulate across all recordings in one
-/// run. NOT used by tests (those assert the per-call [`DecodePath`] instead — globals race
-/// against concurrent tests). `fast` = plain pass already had every expected burn; `robust` =
-/// a burn was missing so the tiles ran.
+/// run. A test of one picture asserts the per-call [`DecodePath`] instead. One of a whole recording
+/// (vstack#187) asserts these, which needs a process of its own: nextest gives every test one, a
+/// plain `cargo test` does not. `fast` = plain pass already had every expected code; `robust` = one
+/// was missing so the tiles ran.
 static FAST_PATH_FRAMES: AtomicU64 = AtomicU64::new(0);
 static ROBUST_FALLBACK_FRAMES: AtomicU64 = AtomicU64::new(0);
 
@@ -388,7 +389,8 @@ pub fn decode_qr_luma_all_fast_then_robust_grouped_optical(
 
 /// vstack#187 — [`decode_qr_luma_all_fast_then_robust_grouped_optical`] for a recording whose
 /// pictures are known to carry the codes `known` (per run, how many different numbers): a picture
-/// takes the fast path only when it shows all of them too.
+/// takes the fast path only when it shows all of them, instead of one of the any-of group. An
+/// empty list leaves the request as it is.
 pub fn decode_qr_luma_all_by_known_codes(
     img: GrayImage,
     mandatory_burn_run_ids: &[u32],
@@ -572,8 +574,8 @@ pub fn decode_qr_luma_all_fast_then_robust_gated(
     }
 
     let path = if short(&out) {
-        // Robust fallback: a mandatory burn is missing, NONE of the any-of group decoded, a known
-        // code is missing (vstack#187), or
+        // Robust fallback: a mandatory burn is missing, NONE of the any-of group decoded (when
+        // nothing is known), a known code is missing (vstack#187), or
         // (#707) the dual-QR optical read is STILL short after the #754 top-band recovery — give
         // rqrr the tiled+upscaled look (#202) that recovers reads the full-frame pass
         // intermittently misses.

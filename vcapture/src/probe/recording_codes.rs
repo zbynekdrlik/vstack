@@ -12,8 +12,8 @@
 //! a camera's burn, or not the painter's pair (a black start tells nothing). When a later picture
 //! shows more than the first ones, they were not typical, and the rest is read again as asked. So
 //! that this does not hang on the plain read, which can miss just that, every hundredth picture is
-//! read as asked too. What stays unseen is a camera's burn on fewer than a hundred pictures in a
-//! row that the plain read misses on each of them.
+//! read as asked too. What stays unseen is a camera's burn, or another code that is not on the
+//! list, on fewer than a hundred pictures in a row that the plain read misses on each of them.
 
 use crate::probe::burn_echo::{burn_echo_rejection_count, set_burn_echo_rejection_count};
 use crate::probe::payload::Payload;
@@ -95,7 +95,8 @@ fn shows_more(picture: &[Payload], known: &[(u32, usize)], cameras: &[u32]) -> b
 }
 
 /// [`crate::probe::recording::analyze_recording_with_grouped_burns_optical`] for a recording that
-/// may or may not carry one of the `cameras`' burns (see the module doc).
+/// may or may not carry one of the `cameras`' burns (see the module doc). When the rest is read
+/// again, the counts of paths and of recovered slots for the log hold both reads.
 pub fn analyze_recording_by_its_codes(
     path: &Path,
     mandatory_burns: &[u32],
