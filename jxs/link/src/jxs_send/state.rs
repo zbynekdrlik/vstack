@@ -133,7 +133,9 @@ mod tests {
         const T0: i64 = 17_617_300_000_000_000;
         let at = |k: i64| T0 + k * 10_000_000 / JXS_FPS as i64;
         let slot_of = |tc: u64| (0..slots).find(|k| at(*k) as u64 == tc).expect("a slot");
-        let any = "127.0.0.1:0";
+        // an address of its own: another program on the machine that still sends to a port it had on
+        // 127.0.0.1 (seen on dev1) would count as malformed here
+        let any = "127.1.85.1:0";
         let mut rx = JxsReceiver::bind(ReceiverConfig::new(any.parse().unwrap())).unwrap();
         let (up, down) = (UdpSocket::bind(any).unwrap(), UdpSocket::bind(any).unwrap());
         down.connect(rx.local_addr().unwrap()).unwrap();
