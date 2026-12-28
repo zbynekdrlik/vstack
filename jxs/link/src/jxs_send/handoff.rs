@@ -665,7 +665,7 @@ fn send(
     // waited for this thread, or behind the frame before it, not for its own encode)
     let mut free_since = Instant::now();
     // vstack#185: how many pictures left, said behind each one to a receiver that asks for it
-    let mut state = StateSender::new(crate::jxs_recv::realtime_100ns());
+    let mut state = StateSender::default();
     loop {
         if last_status.elapsed() >= STATUS_PERIOD {
             stats.drain_into(&mut window);
@@ -710,7 +710,7 @@ fn send(
             monotonic_ns(),
         );
         if let Some(r) = report.as_ref() {
-            state.on_report(r);
+            state.on_report(r, monotonic_ms());
         }
         bpp.poll_report(report, &stats);
         let job = match job_rx.recv_timeout(job_wait) {
@@ -963,7 +963,7 @@ fn send(
         if frame.first.is_some() {
             let signal = signal_of(stats.signal.load(Ordering::Relaxed));
             let timecode = timecode.max(0) as u64;
-            if let Some(s) = state.picture_sent(camera_id, timecode, signal) {
+            if let Some(s) = state.picture_sent(camera_id, timecode, signal, monotonic_ms()) {
                 frame.errors += socket.send_slice(&s);
             }
         }

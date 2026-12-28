@@ -7,11 +7,12 @@
 //! after each picture the sender says how many it has sent since its start. Two such states tell
 //! the pictures between them apart: `sent - came` were lost on the way, every other 30 fps slot
 //! was left out by the sender. They are running totals, so a lost state costs nothing: the next
-//! one covers its pictures too, over a gap of any length.
+//! one covers its pictures too, over a gap of any length. The slots are [`super::JXS_FPS`] ones, as
+//! in `frames_skipped`: a sender at a lower rate would seem to leave some out over a longer gap.
 //!
 //! # The datagram
 //!
-//! 20 bytes, behind the last datagram of a picture, little-endian:
+//! 24 bytes, behind the last datagram of a picture, little-endian:
 //!
 //! | bytes | field | meaning |
 //! |---|---|---|
@@ -19,9 +20,9 @@
 //! | 1 | version | [`STATE_VERSION`] (1) |
 //! | 2 | camera id | as in the slice header |
 //! | 3 | signal | 0 = not known, 1 = the camera gives a picture, 2 = it gives none (the box sends its card's black in its place) |
-//! | 4..8 | run | another number after each start of the sender |
-//! | 8..16 | timecode | the last picture sent (100 ns since the Unix epoch) |
-//! | 16..20 | sent | pictures sent since that start (wraps) |
+//! | 4..8 | sent | pictures sent since the sender started (wraps) |
+//! | 8..16 | first | timecode of the first of them (100 ns since the Unix epoch): another one = the sender started anew |
+//! | 16..24 | timecode | the last of them |
 //!
 //! It goes only to a receiver whose report asks for it
 //! ([`super::ReceiverReport::reads_state`]): an older receiver would count each one as malformed.
@@ -33,7 +34,7 @@ pub const STATE_MAGIC: u8 = 0x53;
 /// The state format version.
 pub const STATE_VERSION: u8 = 1;
 /// A state is exactly this long.
-pub const STATE_LEN: usize = 20;
+pub const STATE_LEN: usize = 24;
 /// So many pictures came with no state (3 s): the sender does not say it any more, as after an
 /// older version was started on the box.
 const FORGET_AFTER: usize = 90;
@@ -44,9 +45,11 @@ pub struct SenderState {
     pub camera_id: u8,
     /// Whether the camera gives a picture (`None` = the sender does not know).
     pub signal: Option<bool>,
-    pub run: u32,
-    pub timecode_100ns: u64,
+    /// Pictures sent since the sender started.
     pub sent: u32,
+    /// The first and the last of them.
+    pub first_100ns: u64,
+    pub timecode_100ns: u64,
 }
 
 impl SenderState {
@@ -56,9 +59,9 @@ impl SenderState {
         b[1] = STATE_VERSION;
         b[2] = self.camera_id;
         b[3] = signal_code(self.signal);
-        b[4..8].copy_from_slice(&self.run.to_le_bytes());
-        b[8..16].copy_from_slice(&self.timecode_100ns.to_le_bytes());
-        b[16..20].copy_from_slice(&self.sent.to_le_bytes());
+        b[4..8].copy_from_slice(&self.sent.to_le_bytes());
+        b[8..16].copy_from_slice(&self.first_100ns.to_le_bytes());
+        b[16..24].copy_from_slice(&self.timecode_100ns.to_le_bytes());
         b
     }
 
@@ -68,15 +71,17 @@ impl SenderState {
         if b[0] != STATE_MAGIC || b[1] != STATE_VERSION {
             return None;
         }
-        let u32_at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
-        let mut tc = [0u8; 8];
-        tc.copy_from_slice(&b[8..16]);
+        let u64_at = |i: usize| {
+            let mut v = [0u8; 8];
+            v.copy_from_slice(&b[i..i + 8]);
+            u64::from_le_bytes(v)
+        };
         Some(Self {
             camera_id: b[2],
             signal: signal_of(b[3]),
-            run: u32_at(4),
-            timecode_100ns: u64::from_le_bytes(tc),
-            sent: u32_at(16),
+            sent: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            first_100ns: u64_at(8),
+            timecode_100ns: u64_at(16),
         })
     }
 }
@@ -157,7 +162,7 @@ impl Told {
         };
         if s.timecode_100ns <= newest.timecode_100ns {
             // overtaken on the way; or a sender started anew on a clock that was set back
-            if s.run != newest.run {
+            if s.first_100ns != newest.first_100ns {
                 self.start_over();
                 self.on_state(s);
             }
@@ -173,19 +178,24 @@ impl Told {
         let Some(from) = self.counted.replace(s) else {
             return;
         };
-        // a sender that started since counts from 0 again: the slots before its start are its own
-        let sent = if s.run == from.run {
-            s.sent.wrapping_sub(from.sent)
-        } else {
-            s.sent
+        let came = |since: u64| {
+            let slots = since..=s.timecode_100ns;
+            self.came.iter().filter(|t| slots.contains(t)).count() as u64
         };
-        let all = self.came.len();
+        let all = came(0);
+        // a sender that started since counts from 0 again, and only its own pictures are among those:
+        // the slots before its start were left out
+        let (sent, its_own) = if s.first_100ns == from.first_100ns {
+            (s.sent.wrapping_sub(from.sent), all)
+        } else {
+            (s.sent, came(s.first_100ns))
+        };
+        // the slots nothing came for: never more than those are told, whatever the sender's clock did
+        let empty = intervals(from.timecode_100ns, s.timecode_100ns).saturating_sub(all);
+        let lost = u64::from(sent).saturating_sub(its_own).min(empty);
         self.came.retain(|t| *t > s.timecode_100ns);
-        let came = (all - self.came.len()) as u64;
-        let lost = u64::from(sent).saturating_sub(came);
         self.lost += lost;
-        self.left_out +=
-            intervals(from.timecode_100ns, s.timecode_100ns).saturating_sub(came + lost);
+        self.left_out += empty - lost;
     }
 
     /// Forget the states, not the counts: another sender, or a stream that starts over.
@@ -214,26 +224,27 @@ mod tests {
         17_617_300_000_000_000 + k * 10_000_000 / super::super::JXS_FPS
     }
 
-    fn state(run: u32, k: u64, sent: u32) -> SenderState {
+    /// The state behind slot `k` of a sender whose first picture was in slot `first`.
+    fn state(first: u64, k: u64, sent: u32) -> SenderState {
         SenderState {
             camera_id: 3,
             signal: Some(true),
-            run,
-            timecode_100ns: tc(k),
             sent,
+            first_100ns: tc(first),
+            timecode_100ns: tc(k),
         }
     }
 
     /// One sender's pictures as they reach the receiver: `(slot, it came, its state came)`; a slot
     /// not named was left out.
-    fn run(told: &mut Told, run: u32, sent: &mut u32, pictures: &[(u64, bool, bool)]) {
+    fn run(told: &mut Told, first: u64, sent: &mut u32, pictures: &[(u64, bool, bool)]) {
         for (k, picture, says) in pictures {
             *sent = sent.wrapping_add(1);
             if *picture {
                 told.came(tc(*k));
             }
             if *says {
-                told.on_state(state(run, *k, *sent));
+                told.on_state(state(first, *k, *sent));
             }
         }
     }
@@ -253,26 +264,30 @@ mod tests {
             let s = SenderState {
                 camera_id: 5,
                 signal,
-                run: 0x0102_0304,
-                timecode_100ns: 0x0005_0607_0809_0A0B,
                 sent: 0xF0E0_D0C0,
+                first_100ns: 0x0105_0607_0809_0A0B,
+                timecode_100ns: 0x0215_1617_1819_1A1B,
             };
             assert_eq!(SenderState::decode(&s.encode()), Some(s));
         }
         let b = SenderState {
             signal: Some(false),
-            ..state(0x0102_0304, 0, 0x0A0B_0C0D)
+            ..state(0, 7, 0x0A0B_0C0D)
         }
         .encode();
-        assert_eq!(b[..8], [0x53, 1, 3, 2, 4, 3, 2, 1], "the layout is fixed");
+        assert_eq!(
+            b[..8],
+            [0x53, 1, 3, 2, 0x0D, 0x0C, 0x0B, 0x0A],
+            "the layout is fixed"
+        );
         assert_eq!(b[8..16], tc(0).to_le_bytes());
-        assert_eq!(b[16..], [0x0D, 0x0C, 0x0B, 0x0A]);
+        assert_eq!(b[16..], tc(7).to_le_bytes());
     }
 
     #[test]
     fn what_is_no_state_is_refused_and_an_unknown_signal_is_not_known() {
-        let good = state(1, 0, 1).encode();
-        assert_eq!(SenderState::decode(&good[..19]), None);
+        let good = state(0, 0, 1).encode();
+        assert_eq!(SenderState::decode(&good[..23]), None);
         assert_eq!(SenderState::decode(&[good.as_slice(), &[0]].concat()), None);
         let mut b = good;
         b[0] = super::super::MAGIC;
@@ -289,11 +304,11 @@ mod tests {
     #[test]
     fn a_picture_the_sender_left_out_is_no_loss() {
         let (mut t, mut sent) = (Told::default(), 0);
-        run(&mut t, 1, &mut sent, &whole(0..5));
+        run(&mut t, 0, &mut sent, &whole(0..5));
         // slots 5 and 6 never left the box
-        run(&mut t, 1, &mut sent, &whole(7..9));
+        run(&mut t, 0, &mut sent, &whole(7..9));
         assert_eq!(counts(&t), (2, 0));
-        run(&mut t, 1, &mut sent, &whole(9..100));
+        run(&mut t, 0, &mut sent, &whole(9..100));
         assert_eq!(counts(&t), (2, 0));
     }
 
@@ -301,9 +316,9 @@ mod tests {
     fn a_picture_lost_whole_is_a_loss_with_its_state_or_without() {
         for its_state_came in [true, false] {
             let (mut t, mut sent) = (Told::default(), 0);
-            run(&mut t, 1, &mut sent, &whole(0..5));
-            run(&mut t, 1, &mut sent, &[(5, false, its_state_came)]);
-            run(&mut t, 1, &mut sent, &whole(6..8));
+            run(&mut t, 0, &mut sent, &whole(0..5));
+            run(&mut t, 0, &mut sent, &[(5, false, its_state_came)]);
+            run(&mut t, 0, &mut sent, &whole(6..8));
             assert_eq!(counts(&t), (0, 1), "its state came: {its_state_came}");
         }
     }
@@ -312,14 +327,14 @@ mod tests {
     #[test]
     fn one_gap_may_hold_both() {
         let (mut t, mut sent) = (Told::default(), 0);
-        run(&mut t, 1, &mut sent, &whole(0..5));
+        run(&mut t, 0, &mut sent, &whole(0..5));
         run(
             &mut t,
             1,
             &mut sent,
             &[(6, false, false), (7, false, false)],
         );
-        run(&mut t, 1, &mut sent, &whole(9..11));
+        run(&mut t, 0, &mut sent, &whole(9..11));
         assert_eq!(counts(&t), (2, 2));
     }
 
@@ -327,87 +342,99 @@ mod tests {
     #[test]
     fn a_gap_is_told_one_picture_after_it() {
         let (mut t, mut sent) = (Told::default(), 0);
-        run(&mut t, 1, &mut sent, &whole(0..5));
-        run(&mut t, 1, &mut sent, &[(5, false, true), (6, false, true)]);
+        run(&mut t, 0, &mut sent, &whole(0..5));
+        run(&mut t, 0, &mut sent, &[(5, false, true), (6, false, true)]);
         assert_eq!(counts(&t), (0, 0), "no newer picture came yet");
-        run(&mut t, 1, &mut sent, &whole(7..8));
+        run(&mut t, 0, &mut sent, &whole(7..8));
         assert_eq!(counts(&t), (0, 2));
-        run(&mut t, 1, &mut sent, &whole(9..10));
+        run(&mut t, 0, &mut sent, &whole(9..10));
         assert_eq!(counts(&t), (0, 2), "slot 8 is not counted yet");
-        run(&mut t, 1, &mut sent, &whole(10..11));
+        run(&mut t, 0, &mut sent, &whole(10..11));
         assert_eq!(counts(&t), (1, 2));
     }
 
     #[test]
     fn lost_states_cost_nothing_and_a_long_outage_is_told() {
         let (mut t, mut sent) = (Told::default(), 0);
-        run(&mut t, 1, &mut sent, &whole(0..5));
+        run(&mut t, 0, &mut sent, &whole(0..5));
         // 40 pictures without their states, slot 20 left out among them
         let silent: Vec<_> = (5..45)
             .filter(|k| *k != 20)
             .map(|k| (k, true, false))
             .collect();
-        run(&mut t, 1, &mut sent, &silent);
+        run(&mut t, 0, &mut sent, &silent);
         // the network is gone for 75 s, the sender leaves out 3 of them
         let gone: Vec<_> = (48..2295).map(|k| (k, false, false)).collect();
-        run(&mut t, 1, &mut sent, &gone);
-        run(&mut t, 1, &mut sent, &whole(2295..2297));
+        run(&mut t, 0, &mut sent, &gone);
+        run(&mut t, 0, &mut sent, &whole(2295..2297));
         assert_eq!(counts(&t), (1 + 3, 2247));
     }
 
     /// The box was started anew (a power cut): what it did not send is not lost on the way, what
-    /// it lost since its start is.
+    /// it lost since its start is, also when the last picture before the cut was not counted yet.
     #[test]
     fn a_new_start_of_the_sender_counts_from_its_own_zero() {
-        let (mut t, mut sent) = (Told::default(), 1000);
-        run(&mut t, 1, &mut sent, &whole(0..5));
-        let mut again = 0;
-        run(
-            &mut t,
-            2,
-            &mut again,
-            &[(905, true, false), (906, false, false)],
-        );
-        run(&mut t, 2, &mut again, &whole(907..909));
-        assert_eq!(counts(&t), (900, 1));
-        run(&mut t, 2, &mut again, &whole(909..920));
-        assert_eq!(counts(&t), (900, 1));
+        for last_state_came in [true, false] {
+            let (mut t, mut sent) = (Told::default(), 1000);
+            run(&mut t, 0, &mut sent, &whole(0..4));
+            run(&mut t, 0, &mut sent, &[(4, true, last_state_came)]);
+            let mut again = 0;
+            // its first states do not come: it sends none before the receiver's report
+            let first = [(905, true, false), (906, false, false), (907, true, false)];
+            run(&mut t, 905, &mut again, &first);
+            run(&mut t, 905, &mut again, &whole(908..910));
+            assert_eq!(counts(&t), (900, 1), "{last_state_came}");
+            run(&mut t, 905, &mut again, &whole(910..920));
+            assert_eq!(counts(&t), (900, 1), "{last_state_came}");
+        }
     }
 
     #[test]
     fn a_new_start_on_a_clock_set_back_starts_over() {
         let (mut t, mut sent) = (Told::default(), 0);
-        run(&mut t, 1, &mut sent, &whole(100..105));
-        let mut again = 0;
-        t.on_state(state(2, 50, 1));
-        assert_eq!(t.newest, Some(state(2, 50, 1)));
+        run(&mut t, 100, &mut sent, &whole(100..105));
+        t.on_state(state(50, 50, 1));
+        assert_eq!(t.newest, Some(state(50, 50, 1)));
         assert!(t.came.is_empty());
-        again += 1;
-        run(&mut t, 2, &mut again, &whole(51..53));
+        run(&mut t, 50, &mut 1, &whole(51..53));
         assert_eq!(counts(&t), (0, 0));
+    }
+
+    /// A clock set back by about one slot: the assembler drops the picture as stale and sees no gap,
+    /// so there is none to tell.
+    #[test]
+    fn never_more_is_told_than_there_are_empty_slots() {
+        let (mut t, mut sent) = (Told::default(), 0);
+        run(&mut t, 0, &mut sent, &whole(0..5));
+        run(&mut t, 0, &mut sent, &[(4, false, true)]);
+        run(&mut t, 0, &mut sent, &whole(5..8));
+        assert_eq!(counts(&t), (0, 0));
+        run(&mut t, 0, &mut sent, &[(8, false, true)]);
+        run(&mut t, 0, &mut sent, &whole(9..11));
+        assert_eq!(counts(&t), (0, 1));
     }
 
     #[test]
     fn the_count_of_sent_pictures_wraps() {
         let (mut t, mut sent) = (Told::default(), u32::MAX - 2);
-        run(&mut t, 1, &mut sent, &whole(0..5));
+        run(&mut t, 0, &mut sent, &whole(0..5));
         assert_eq!(sent, 2);
-        run(&mut t, 1, &mut sent, &[(5, false, true)]);
-        run(&mut t, 1, &mut sent, &whole(6..8));
+        run(&mut t, 0, &mut sent, &[(5, false, true)]);
+        run(&mut t, 0, &mut sent, &whole(6..8));
         assert_eq!(counts(&t), (0, 1));
     }
 
     #[test]
     fn a_state_that_was_overtaken_changes_nothing() {
         let (mut t, mut sent) = (Told::default(), 0);
-        run(&mut t, 1, &mut sent, &whole(0..5));
+        run(&mut t, 0, &mut sent, &whole(0..5));
         // the picture of slot 5 comes before the state of slot 4 is repeated, then slot 5's
         t.came(tc(5));
-        t.on_state(state(1, 4, 5));
-        t.on_state(state(1, 2, 3));
-        assert_eq!(t.newest, Some(state(1, 4, 5)));
-        t.on_state(state(1, 5, 6));
-        run(&mut t, 1, &mut 6, &whole(6..9));
+        t.on_state(state(0, 4, 5));
+        t.on_state(state(0, 2, 3));
+        assert_eq!(t.newest, Some(state(0, 4, 5)));
+        t.on_state(state(0, 5, 6));
+        run(&mut t, 0, &mut 6, &whole(6..9));
         assert_eq!(counts(&t), (0, 0));
     }
 
@@ -415,14 +442,14 @@ mod tests {
     #[test]
     fn a_picture_that_comes_after_it_was_counted_changes_nothing() {
         let (mut t, mut sent) = (Told::default(), 0);
-        run(&mut t, 1, &mut sent, &whole(0..5));
-        run(&mut t, 1, &mut sent, &[(5, false, true)]);
-        run(&mut t, 1, &mut sent, &whole(6..8));
+        run(&mut t, 0, &mut sent, &whole(0..5));
+        run(&mut t, 0, &mut sent, &[(5, false, true)]);
+        run(&mut t, 0, &mut sent, &whole(6..8));
         assert_eq!(counts(&t), (0, 1));
         t.came(tc(5));
         t.came(tc(6));
-        run(&mut t, 1, &mut sent, &[(8, false, true)]);
-        run(&mut t, 1, &mut sent, &whole(9..11));
+        run(&mut t, 0, &mut sent, &[(8, false, true)]);
+        run(&mut t, 0, &mut sent, &whole(9..11));
         assert_eq!(counts(&t), (0, 2));
     }
 
@@ -440,8 +467,8 @@ mod tests {
             "nothing is kept for a sender that is silent"
         );
         let mut sent = 0;
-        run(&mut t, 1, &mut sent, &whole(200..203));
-        run(&mut t, 1, &mut sent, &whole(204..206));
+        run(&mut t, 0, &mut sent, &whole(200..203));
+        run(&mut t, 0, &mut sent, &whole(204..206));
         assert_eq!(counts(&t), (1, 0));
         // slot 205 came after the last state that is counted, 89 more make 90
         for k in 206..295 {
@@ -451,7 +478,7 @@ mod tests {
         assert_eq!(counts(&t), (1, 0), "90 pictures: still said");
         t.came(tc(295));
         assert_eq!(t.says(), None, "an older version runs on the box now");
-        t.on_state(state(7, 300, 1));
+        t.on_state(state(300, 300, 1));
         assert_eq!(counts(&t), (1, 0));
     }
 
@@ -466,7 +493,7 @@ mod tests {
         ] {
             t.on_state(SenderState {
                 signal,
-                ..state(1, k, k as u32)
+                ..state(0, k, k as u32)
             });
             assert_eq!(t.says().unwrap().signal, signal);
         }

@@ -571,10 +571,11 @@ pub struct HoldStats {
     /// whole on the way. [`Self::sender`] tells them apart.
     pub frames_skipped: u64,
     /// vstack#185: which of them the sender left out itself, and whether its camera has a signal.
-    /// `None` = the sender does not say it (a version before 2.5.0, a receiver that sends no
-    /// reports, or up to a second after the start). A gap is told one frame after it is counted in
-    /// [`Self::frames_skipped`], so what is counted there and not here is not known (yet), never a
-    /// loss for sure.
+    /// `None` = the sender does not say it: a version before 2.5.0, a receiver that sends no
+    /// reports, the first second or so after the start, a new [`JxsReceiver::set_sender`] or a
+    /// sender's clock set back, or 3 s of frames without a word of it. A gap is told one frame after
+    /// it is counted in [`Self::frames_skipped`], and one that such a start cuts off never is: what
+    /// is counted there and not here is not known (yet), never a loss for sure.
     pub sender: Option<jxs_link::SenderSays>,
 }
 
@@ -2884,5 +2885,92 @@ mod tests {
         assert_eq!(skipped(&first), 2, "{first:?}");
         assert_eq!(skipped(&second), 2, "{second:?}");
         assert_eq!(rx.take_hold_stats().frames_skipped, 4);
+    }
+
+    /// vstack#185: each window splits its own skipped frames by the sender's word, and only the taken
+    /// camera's word counts.
+    #[test]
+    fn each_window_tells_its_own_frames_left_out_from_those_lost() {
+        let mut cfg = ReceiverConfig::new("127.0.0.1:0".parse().unwrap());
+        cfg.window = Duration::from_millis(60);
+        let mut rx = JxsReceiver::bind(cfg).unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.connect(rx.local_addr().unwrap()).unwrap();
+        let at = |k: u64| 1_000_000_000 + k * 10_000_000 / jxs_link::JXS_FPS;
+        let state = |camera_id: u8, k: u64, sent: u32| {
+            jxs_link::SenderState {
+                camera_id,
+                signal: Some(camera_id == 5),
+                sent,
+                first_100ns: at(0),
+                timecode_100ns: at(k),
+            }
+            .encode()
+        };
+        // the picture of slot `k`, the sender's `sent`th, and its state
+        let send = |k: u64, sent: u32| {
+            let header = PacketHeader {
+                camera_id: 5,
+                timecode_100ns: at(k),
+                slice_index: 0,
+                slice_count: 1,
+                offset: 0,
+                slice_len: 0,
+            };
+            let mut buf = Vec::new();
+            jxs_link::build_slice_datagrams(header, &[7u8; 50], &mut buf).unwrap();
+            tx.send(&buf).unwrap();
+            tx.send(&state(5, k, sent)).unwrap();
+        };
+        let window = |rx: &mut JxsReceiver| {
+            let start = Instant::now();
+            let mut sums = [0u64; 5];
+            let mut signal = String::new();
+            while start.elapsed() < Duration::from_millis(150) {
+                let _ = rx.poll(Duration::from_millis(5));
+                let Some(line) = rx.take_window_line() else {
+                    continue;
+                };
+                let field = |name: &str| {
+                    let v = line.split(&format!(" {name}=")).nth(1).unwrap();
+                    v.split(' ').next().unwrap().to_string()
+                };
+                let names = [
+                    "left_out",
+                    "lost_whole",
+                    "frames_skipped",
+                    "foreign",
+                    "malformed",
+                ];
+                for (sum, name) in sums.iter_mut().zip(names) {
+                    *sum += field(name).parse::<u64>().unwrap_or(0);
+                }
+                signal = field("signal");
+            }
+            (sums, signal)
+        };
+        // before the first picture there is no camera it could be about
+        tx.send(&state(6, 0, 1)).unwrap();
+        assert_eq!(window(&mut rx), ([0; 5], "-".to_string()));
+        // slot 2 left out, slot 4 lost
+        for (k, sent) in [(0, 1), (1, 2), (3, 3), (5, 5), (6, 6)] {
+            send(k, sent);
+        }
+        assert_eq!(window(&mut rx), ([1, 1, 2, 0, 0], "yes".to_string()));
+        // slots 8 and 9 left out; another camera's word and a cut one change nothing
+        send(7, 7);
+        send(10, 8);
+        tx.send(&state(6, 11, 90)).unwrap();
+        tx.send(&state(5, 11, 90)[..20]).unwrap();
+        send(11, 9);
+        assert_eq!(window(&mut rx), ([2, 0, 2, 1, 1], "yes".to_string()));
+        assert_eq!(
+            rx.take_hold_stats().sender,
+            Some(jxs_link::SenderSays {
+                left_out: 3,
+                lost: 1,
+                signal: Some(true),
+            })
+        );
     }
 }

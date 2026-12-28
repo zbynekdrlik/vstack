@@ -38,7 +38,7 @@
 //! **FEC parity datagrams** (issue 1387 item 3) share this header with the magic `0x46` (`'F'`);
 //! their layout and rule are in [`fec`]. One follows every 12 datagrams of a slice.
 //!
-//! **The sender's state** (`0x53`, `'S'`, vstack#185): 20 bytes behind each picture, only for a
+//! **The sender's state** (`0x53`, `'S'`, vstack#185): 24 bytes behind each picture, only for a
 //! receiver whose report asks for it; its layout is in [`sender_state`].
 //!
 //! # The receiver report (the back channel for the automatic bpp, `crate::jxs_auto_bpp`, and the

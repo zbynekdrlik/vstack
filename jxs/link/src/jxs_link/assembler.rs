@@ -931,6 +931,39 @@ mod tests {
         assert_eq!(r.done.len(), 2);
     }
 
+    /// vstack#185: the sender's states end with its clock's step, or its later ones would all look
+    /// overtaken until the clock is there again; the counts go on.
+    #[test]
+    fn a_clock_step_back_starts_the_senders_account_over() {
+        let (mut a, mut r) = (FrameAssembler::new(), Rec::default());
+        let step = 10_000_000 / super::super::JXS_FPS;
+        let mut sent = 0;
+        let mut picture = |a: &mut FrameAssembler, tc: u64| {
+            sent += 1;
+            push(a, &frame(tc, &[20])[0][0], 0, &mut r);
+            a.on_sender_state(SenderState {
+                camera_id: 5,
+                signal: Some(true),
+                sent,
+                first_100ns: 900_000_000,
+                timecode_100ns: tc,
+            });
+            a.sender_says().map(|s| (s.left_out, s.lost))
+        };
+        for k in [0, 1, 3, 4] {
+            picture(&mut a, 900_000_000 + k * step);
+        }
+        assert_eq!(a.sender_says().map(|s| s.left_out), Some(1));
+        // 10 s back; its first picture comes without its state
+        let back = |k: u64| 800_000_000 + k * step;
+        push(&mut a, &frame(back(0), &[20])[0][0], 0, &mut Rec::default());
+        assert_eq!(a.sender_says(), None);
+        assert_eq!(picture(&mut a, back(1)), Some((1, 0)));
+        assert_eq!(picture(&mut a, back(3)), Some((1, 0)));
+        assert_eq!(picture(&mut a, back(4)), Some((2, 0)));
+        assert_eq!(a.frames_skipped(), 2);
+    }
+
     #[test]
     fn a_resync_finishes_a_partly_handed_on_frame_first() {
         let (mut a, mut r) = (FrameAssembler::new(), Rec::default());

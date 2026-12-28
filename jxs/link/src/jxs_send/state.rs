@@ -5,27 +5,24 @@
 use crate::jxs_link::sender_state::{SenderState, STATE_LEN};
 use crate::jxs_link::ReceiverReport;
 
+/// A receiver that sent no report for so long is gone (it sends one a second): what listens there
+/// next may be an older one, which gets no state before it asks for it.
+const ASKED_FOR_MS: u64 = 3_000;
+
 /// What one packet thread has sent, and whether its receiver wants to hear it.
+#[derive(Default)]
 pub(super) struct StateSender {
-    run: u32,
     sent: u32,
-    asked: bool,
+    /// The timecode of the first picture sent.
+    first_100ns: Option<u64>,
+    /// When the receiver asked for the state last (the monotonic clock).
+    asked_ms: Option<u64>,
 }
 
 impl StateSender {
-    /// A sender that starts now. `now_100ns` (the wall clock) names this start: two starts within
-    /// one 100 ns or a multiple of 7 minutes apart to that 100 ns would look like one.
-    pub(super) fn new(now_100ns: i64) -> Self {
-        Self {
-            run: now_100ns as u32,
-            sent: 0,
-            asked: false,
-        }
-    }
-
     /// The receiver's report says whether it reads the state (an older one does not).
-    pub(super) fn on_report(&mut self, r: &ReceiverReport) {
-        self.asked = r.reads_state;
+    pub(super) fn on_report(&mut self, r: &ReceiverReport, now_ms: u64) {
+        self.asked_ms = r.reads_state.then_some(now_ms);
     }
 
     /// A picture of which something went on the wire: the state to send behind it, if asked for.
@@ -34,15 +31,18 @@ impl StateSender {
         camera_id: u8,
         timecode_100ns: u64,
         signal: Option<bool>,
+        now_ms: u64,
     ) -> Option<[u8; STATE_LEN]> {
         self.sent = self.sent.wrapping_add(1);
-        self.asked.then(|| {
+        let first_100ns = *self.first_100ns.get_or_insert(timecode_100ns);
+        let asked_ms = self.asked_ms?;
+        (now_ms.saturating_sub(asked_ms) < ASKED_FOR_MS).then(|| {
             SenderState {
                 camera_id,
                 signal,
-                run: self.run,
-                timecode_100ns,
                 sent: self.sent,
+                first_100ns,
+                timecode_100ns,
             }
             .encode()
         })
@@ -69,32 +69,43 @@ mod tests {
     /// An old receiver gets the bytes it always got; every picture counts all the same.
     #[test]
     fn only_a_receiver_that_asks_gets_the_state() {
-        let mut s = StateSender::new(17_617_300_000_000_123);
-        assert_eq!(s.picture_sent(3, 100, None), None);
-        s.on_report(&report(false));
-        assert_eq!(s.picture_sent(3, 200, Some(true)), None);
-        s.on_report(&report(true));
+        let mut s = StateSender::default();
+        assert_eq!(s.picture_sent(3, 100, None, 0), None);
+        s.on_report(&report(false), 1_000);
+        assert_eq!(s.picture_sent(3, 200, Some(true), 1_000), None);
+        s.on_report(&report(true), 2_000);
         let state = |timecode_100ns, sent, signal| {
-            SenderState {
+            let s = SenderState {
                 camera_id: 3,
                 signal,
-                run: 17_617_300_000_000_123i64 as u32,
-                timecode_100ns,
                 sent,
-            }
-            .encode()
+                first_100ns: 100,
+                timecode_100ns,
+            };
+            Some(s.encode())
         };
         assert_eq!(
-            s.picture_sent(3, 300, Some(false)),
-            Some(state(300, 3, Some(false)))
+            s.picture_sent(3, 300, Some(false), 2_000),
+            state(300, 3, Some(false))
         );
-        assert_eq!(s.picture_sent(3, 400, None), Some(state(400, 4, None)));
+        assert_eq!(s.picture_sent(3, 400, None, 2_040), state(400, 4, None));
         // another, older receiver in its place
-        s.on_report(&report(false));
-        assert_eq!(s.picture_sent(3, 500, None), None);
+        s.on_report(&report(false), 3_000);
+        assert_eq!(s.picture_sent(3, 500, None, 3_000), None);
         s.sent = u32::MAX;
-        s.on_report(&report(true));
-        assert_eq!(s.picture_sent(3, 600, None), Some(state(600, 0, None)));
+        s.on_report(&report(true), 4_000);
+        assert_eq!(s.picture_sent(3, 600, None, 4_000), state(600, 0, None));
+    }
+
+    /// An older receiver may take the place of one that went: it reports only once it has pictures.
+    #[test]
+    fn a_receiver_that_went_quiet_gets_no_state() {
+        let mut s = StateSender::default();
+        s.on_report(&report(true), 5_000);
+        assert!(s.picture_sent(3, 100, None, 7_999).is_some());
+        assert!(s.picture_sent(3, 200, None, 8_000).is_none());
+        s.on_report(&report(true), 8_100);
+        assert!(s.picture_sent(3, 300, None, 8_100).is_some());
     }
 
     /// What came of one run of the whole link.
