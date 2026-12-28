@@ -67,8 +67,9 @@ pub struct RecvWindow {
     pub max_missing_dgrams: u32,
     /// vstack#38: frames of which no datagram came (a whole frame lost, or skipped by the sender).
     pub frames_skipped: u64,
-    /// vstack#185: which of those the sender left out and which were lost on the way,
-    /// and its camera's signal (`None` = the sender does not say it).
+    /// vstack#185: which of those the sender left out and which were lost on the way, and its camera's
+    /// signal (`None` = the sender does not say it). The word on a frame skipped at the window's end
+    /// may come in the next one.
     pub sender: Option<super::SenderSays>,
     /// vstack#38: what the hold did in the window (`None` = no hold on this receiver).
     pub hold: Option<HoldWindow>,

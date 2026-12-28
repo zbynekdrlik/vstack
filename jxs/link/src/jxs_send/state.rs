@@ -6,7 +6,7 @@ use crate::jxs_link::sender_state::{SenderState, STATE_LEN};
 use crate::jxs_link::ReceiverReport;
 
 /// A receiver that sent no report for so long is gone (it sends one a second): what listens there
-/// next may be an older one, which gets no state before it asks for it.
+/// next may be an older one, which would count each state as malformed until its own first report.
 const ASKED_FOR_MS: u64 = 3_000;
 
 /// What one packet thread has sent, and whether its receiver wants to hear it.

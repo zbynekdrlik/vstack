@@ -438,7 +438,10 @@ impl FrameAssembler {
 
     /// The sender's state after one of its pictures (vstack#185).
     pub fn on_sender_state(&mut self, s: SenderState) {
-        self.told.on_state(s);
+        // before the first picture there is no gap it could tell
+        if self.newest_claimed.is_some() {
+            self.told.on_state(s);
+        }
     }
 
     /// Which of the skipped frames the sender left out itself, and whether its camera has a signal
@@ -929,6 +932,28 @@ mod tests {
         let back = frame(100_000_000 - RESYNC_BACKWARD_100NS - 1, &[20]);
         assert_eq!(push(&mut a, &back[0][0], 0, &mut r), PushOutcome::Resync);
         assert_eq!(r.done.len(), 2);
+    }
+
+    /// vstack#185: a receiver that opens (or starts over) between a picture and its state counts no
+    /// gap before its own first picture, so the state may tell none there.
+    #[test]
+    fn a_state_before_the_first_picture_is_not_taken() {
+        let (mut a, mut r) = (FrameAssembler::new(), Rec::default());
+        let tc = |k: u64| 900_000_000 + k * 10_000_000 / super::super::JXS_FPS;
+        let state = |k: u64, sent: u32| SenderState {
+            camera_id: 5,
+            signal: None,
+            sent,
+            first_100ns: tc(0),
+            timecode_100ns: tc(k),
+        };
+        a.on_sender_state(state(0, 1));
+        assert_eq!(a.sender_says(), None);
+        // slot 1 is lost
+        push(&mut a, &frame(tc(2), &[20])[0][0], 0, &mut r);
+        a.on_sender_state(state(2, 3));
+        assert_eq!(a.sender_says(), Some(SenderSays::default()));
+        assert_eq!(a.frames_skipped(), 0);
     }
 
     /// vstack#185: the sender's states end with its clock's step, or its later ones would all look

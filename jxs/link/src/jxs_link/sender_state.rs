@@ -7,8 +7,8 @@
 //! after each picture the sender says how many it has sent since its start. Two such states tell
 //! the pictures between them apart: `sent - came` were lost on the way, every other 30 fps slot
 //! was left out by the sender. They are running totals, so a lost state costs nothing: the next
-//! one covers its pictures too, over a gap of any length. The slots are [`super::JXS_FPS`] ones, as
-//! in `frames_skipped`: a sender at a lower rate would seem to leave some out over a longer gap.
+//! one covers its pictures too, over a gap of any length. The slots are [`super::JXS_FPS`] ones: a
+//! sender at a lower rate would seem to leave some out wherever a state is missing.
 //!
 //! # The datagram
 //!
