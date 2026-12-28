@@ -33,6 +33,7 @@
 //! hold mode; the slot count bounds the frames held. `R` never changes while running.
 
 use super::resend::{ResendRequest, Want};
+use super::sender_state::{intervals, SenderSays, SenderState, Told};
 use super::{DatagramSize, PacketHeader};
 
 /// A timecode this far BEHIND the last finished frame is a clock step back (the nightly
@@ -260,6 +261,8 @@ pub struct FrameAssembler {
     /// datagram came (vstack#38: a burst that takes a whole frame).
     newest_claimed: Option<u64>,
     frames_skipped: u64,
+    /// vstack#185: which of those the sender left out, by its own word.
+    told: Told,
     hold: Option<HoldConfig>,
     /// Hold mode: the monotonic time of the newest push or tick.
     now_ns: u64,
@@ -273,6 +276,7 @@ impl Default for FrameAssembler {
             last_done: None,
             newest_claimed: None,
             frames_skipped: 0,
+            told: Told::default(),
             hold: None,
             now_ns: 0,
             counts: HoldCounts::default(),
@@ -422,13 +426,25 @@ impl FrameAssembler {
         self.deliver(sink);
         self.last_done = None;
         self.newest_claimed = None;
+        self.told.start_over();
     }
 
     /// Frames of which no datagram came, since the assembler was made: a claimed timecode more
     /// than one 30 fps interval past the newest one before it. A sender's own skipped frame
-    /// (`dropped_busy`) counts too: the receiver cannot tell it from a frame lost whole.
+    /// (`dropped_busy`) counts too: [`Self::sender_says`] tells it from a frame lost whole.
     pub fn frames_skipped(&self) -> u64 {
         self.frames_skipped
+    }
+
+    /// The sender's state after one of its pictures (vstack#185).
+    pub fn on_sender_state(&mut self, s: SenderState) {
+        self.told.on_state(s);
+    }
+
+    /// Which of the skipped frames the sender left out itself, and whether its camera has a signal
+    /// (vstack#185; `None` = the sender does not say it).
+    pub fn sender_says(&self) -> Option<SenderSays> {
+        self.told.says()
     }
 
     /// Take one datagram's payload (the bytes after the header) received at `arrival` (any
@@ -568,11 +584,9 @@ impl FrameAssembler {
         let joined = self.last_done.is_none() && !self.slots.iter().any(|s| s.active);
         let tc = h.timecode_100ns;
         if let Some(prev) = self.newest_claimed {
-            // whole intervals to the newest frame before (rounded: a timecode jitters)
-            let step = 10_000_000 / super::JXS_FPS;
-            let intervals = (tc.saturating_sub(prev) + step / 2) / step;
-            self.frames_skipped += intervals.saturating_sub(1);
+            self.frames_skipped += intervals(prev, tc).saturating_sub(1);
         }
+        self.told.came(tc);
         self.newest_claimed = Some(self.newest_claimed.map_or(tc, |p| p.max(tc)));
         if let Some(free) = self.slots.iter().position(|s| !s.active) {
             self.slots[free].claim(h, arrival, now);

@@ -43,6 +43,8 @@ impl BurnJxsOffer {
             yuyv: info.fourcc.str().map(|f| f == "YUYV").unwrap_or(false),
             timecode_100ns: self.timecode_100ns,
             emit_fps: self.emit_fps,
+            // the burn thread does not judge the picture
+            signal: None,
             capture_realtime_100ns: self.capture_realtime_100ns,
         }
     }

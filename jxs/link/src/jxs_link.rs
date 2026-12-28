@@ -38,6 +38,9 @@
 //! **FEC parity datagrams** (issue 1387 item 3) share this header with the magic `0x46` (`'F'`);
 //! their layout and rule are in [`fec`]. One follows every 12 datagrams of a slice.
 //!
+//! **The sender's state** (`0x53`, `'S'`, vstack#185): 20 bytes behind each picture, only for a
+//! receiver whose report asks for it; its layout is in [`sender_state`].
+//!
 //! # The receiver report (the back channel for the automatic bpp, `crate::jxs_auto_bpp`, and the
 //! pace, `pace_auto`)
 //!
@@ -62,7 +65,8 @@
 //! | 40..44 | delay spread | u32 us: p90 - p10 of those delays (diagnostic), `u32::MAX` = none |
 //! | 44..48 | arrival span p50 | first -> last datagram of a whole frame, us, `u32::MAX` = none |
 //! | 48..52 | FEC repaired | datagrams rebuilt by the forward error correction in the period |
-//! | 52..56 | reserved | 0 |
+//! | 52 | flags | bit 0: this receiver reads the sender's state ([`sender_state`], vstack#185) |
+//! | 53..56 | reserved | 0 |
 //!
 //! The delay fields feed the sender's delay-based congestion control (`crate::jxs_congestion`):
 //! the SENDER subtracts its own first-send delay of the same frames (on a cambox that holds the
@@ -91,6 +95,7 @@ pub mod png;
 pub mod recv_stats;
 pub mod report;
 pub mod resend;
+pub mod sender_state;
 
 pub use assembler::{FrameAssembler, FrameReport, HoldConfig, HoldCounts, PushOutcome, SliceSink};
 pub use datagram::{
@@ -103,6 +108,7 @@ pub use report::{
     ReceiverReport, ReportError, ReportWindow, NOT_MEASURED, NO_DECODE_TIME, REPORT_LEN,
     REPORT_PERIOD_MS, REPORT_V1_LEN, REPORT_VERSION,
 };
+pub use sender_state::{SenderSays, SenderState};
 
 /// Datagram magic byte (`'J'`).
 pub const MAGIC: u8 = 0x4A;

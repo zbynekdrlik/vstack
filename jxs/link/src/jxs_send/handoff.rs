@@ -4,10 +4,12 @@
 use super::control::BppControl;
 use super::probe;
 use super::sessions::{retire, run_opener, Ask, Opened, Output, Sessions};
+use super::state::StateSender;
 use super::{
     encoder_wedged, jxs_link, monotonic_ms, monotonic_ns, JxsFrame, JxsSocket, Offered, PacedQueue,
     SenderOptions, SliceSent, Stats, FRAMES_IN_FLIGHT, MAX_BPP, STATUS_PERIOD, WEDGE_CHECK_PERIOD,
 };
+use crate::jxs_link::sender_state::{signal_code, signal_of};
 use crate::jxs_link::{PacketHeader, SendWindow, SlowFrame};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
@@ -90,7 +92,11 @@ impl JxsHandoff {
             mut timecode_100ns,
             capture_realtime_100ns,
             emit_fps,
+            signal,
         } = *frame;
+        self.stats
+            .signal
+            .store(signal_code(signal), Ordering::Relaxed);
         // the frame's own stamp: the hand-off age below is about the frame's own slot, also for
         // a fill that goes out stamped on the slot before it
         let own_timecode_100ns = timecode_100ns;
@@ -658,6 +664,8 @@ fn send(
     // when this thread was last done with a frame (vstack#97: a frame submitted before that
     // waited for this thread, or behind the frame before it, not for its own encode)
     let mut free_since = Instant::now();
+    // vstack#185: how many pictures left, said behind each one to a receiver that asks for it
+    let mut state = StateSender::new(crate::jxs_recv::realtime_100ns());
     loop {
         if last_status.elapsed() >= STATUS_PERIOD {
             stats.drain_into(&mut window);
@@ -701,6 +709,9 @@ fn send(
             pace.as_mut(),
             monotonic_ns(),
         );
+        if let Some(r) = report.as_ref() {
+            state.on_report(r);
+        }
         bpp.poll_report(report, &stats);
         let job = match job_rx.recv_timeout(job_wait) {
             Ok(j) => j,
@@ -946,6 +957,14 @@ fn send(
                 for pic in out.abandon() {
                     let _ = free_tx.try_send(pic);
                 }
+            }
+        }
+        // the whole frame is on the wire: a frame the encoder gave nothing of is left out
+        if frame.first.is_some() {
+            let signal = signal_of(stats.signal.load(Ordering::Relaxed));
+            let timecode = timecode.max(0) as u64;
+            if let Some(s) = state.picture_sent(camera_id, timecode, signal) {
+                frame.errors += socket.send_slice(&s);
             }
         }
         free_since = Instant::now();

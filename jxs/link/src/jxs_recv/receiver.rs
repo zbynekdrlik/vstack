@@ -548,8 +548,9 @@ struct RecvCore {
     /// [`JxsReceiver::take_hold_stats`] (vstack#38).
     requests_total: u64,
     max_missing_take: u32,
-    /// The assembler's skipped frames at the window's start.
+    /// The assembler's skipped frames at the window's start, and the sender's word on them.
     skipped_start: u64,
+    says_start: jxs_link::SenderSays,
     /// A datagram was received: the hold can no longer change ([`JxsReceiver::set_hold_ms`]).
     started: bool,
     /// The sender epoch the report and the meter take frames of (see [`Feed::epoch`]).
@@ -566,8 +567,15 @@ pub struct HoldStats {
     pub requests_sent: u64,
     /// The most datagrams one frame missed since the last take (also without a hold).
     pub max_missing_dgrams: u32,
-    /// Frames of which no datagram came, since the receiver opened.
+    /// Frames of which no datagram came, since the receiver opened: left out by the sender or lost
+    /// whole on the way. [`Self::sender`] tells them apart.
     pub frames_skipped: u64,
+    /// vstack#185: which of them the sender left out itself, and whether its camera has a signal.
+    /// `None` = the sender does not say it (a version before 2.5.0, a receiver that sends no
+    /// reports, or up to a second after the start). A gap is told one frame after it is counted in
+    /// [`Self::frames_skipped`], so what is counted there and not here is not known (yet), never a
+    /// loss for sure.
+    pub sender: Option<jxs_link::SenderSays>,
 }
 
 // The strih OBS source opens the receiver on one thread and polls it on another (jxs/recv-ffi's
@@ -716,6 +724,17 @@ impl RecvCore {
                     }
                 }
                 window.malformed += 1;
+                return;
+            }
+            if d.first() == Some(&jxs_link::sender_state::STATE_MAGIC) {
+                // vstack#185: the sender's word about its own pictures; it is no slice datagram.
+                // Before the first picture there is no camera taken it could be about.
+                match (jxs_link::SenderState::decode(d), *camera) {
+                    (Some(s), Some(k)) if s.camera_id == k => assembler.on_sender_state(s),
+                    (Some(_), Some(_)) => window.foreign += 1,
+                    (Some(_), None) => {}
+                    (None, _) => window.malformed += 1,
+                }
                 return;
             }
             *started = true;
@@ -978,6 +997,14 @@ impl RecvCore {
         }
         let skipped = self.assembler.frames_skipped();
         self.window.frames_skipped = skipped - std::mem::replace(&mut self.skipped_start, skipped);
+        self.window.sender = self.assembler.sender_says().map(|s| {
+            let from = std::mem::replace(&mut self.says_start, s);
+            jxs_link::SenderSays {
+                left_out: s.left_out - from.left_out,
+                lost: s.lost - from.lost,
+                signal: s.signal,
+            }
+        });
         if self.assembler.hold().is_some() {
             let now = self.assembler.hold_counts();
             self.window.hold = Some(jxs_link::recv_stats::HoldWindow::between(
@@ -1073,6 +1100,7 @@ impl JxsReceiver {
             requests_total: 0,
             max_missing_take: 0,
             skipped_start: 0,
+            says_start: jxs_link::SenderSays::default(),
             started: false,
             epoch: 0,
         };
@@ -1120,6 +1148,7 @@ impl JxsReceiver {
             requests_sent: c.requests_total,
             max_missing_dgrams: std::mem::take(&mut c.max_missing_take),
             frames_skipped: c.assembler.frames_skipped(),
+            sender: c.assembler.sender_says(),
         }
     }
 

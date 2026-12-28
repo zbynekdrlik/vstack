@@ -30,6 +30,38 @@ pub fn is_black(p99: u8) -> bool {
     p99 < BLACK_P99_BAR
 }
 
+/// Whether a picture with this 99th luma percentile is the card's own, sent while the camera gives
+/// no signal (vstack#185). The SNV cards send every pixel at 0, the Cam Link 4K a small white text
+/// on 0 (cam1, cam4, cam6, cam7 on 28.12.2026: 99.6 % of the samples at 0). A camera's black is 16
+/// on a limited-range path, so [`is_black`] takes a dark scene too and this one does not. In the 1
+/// to 4 s at each end of an outage the SNV cards send a flat 16, which stays a picture here.
+pub fn is_no_signal(p99: u8) -> bool {
+    p99 == 0
+}
+
+/// Whether the camera gives a picture, as the sampled pictures tell it (vstack#185).
+#[derive(Debug, Default)]
+pub struct CameraSignal(Option<bool>);
+
+impl CameraSignal {
+    /// `None` = no picture could be sampled (none yet, or a format without luma samples).
+    pub fn known(&self) -> Option<bool> {
+        self.0
+    }
+
+    /// The next sampled picture's levels. Returns what to log when the signal came or went.
+    pub fn sampled(&mut self, levels: Option<LumaLevels>) -> Option<&'static str> {
+        let now = levels.map(|l| !is_no_signal(l.p99));
+        if std::mem::replace(&mut self.0, now) == now {
+            return None;
+        }
+        now.map(|signal| match signal {
+            true => "the camera gives a picture",
+            false => "no signal from the camera: the card sends its own black picture",
+        })
+    }
+}
+
 /// The luma levels of one sampled frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LumaLevels {
@@ -142,6 +174,51 @@ mod tests {
         assert!((l.below_black_pct - 6.25).abs() < 1.0, "{l:?}");
         assert!((l.above_white_pct - 7.81).abs() < 1.0, "{l:?}");
         assert!(l.p1 < 16 && l.p99 > 235, "{l:?}");
+    }
+
+    /// The two no-signal pictures of our cards, and what is none: a camera in the dark, the flat
+    /// video black at the ends of an outage, a picture.
+    #[test]
+    fn the_cards_own_picture_is_no_signal_and_a_dark_scene_is_one() {
+        let (w, h) = (1920usize, 1080usize);
+        let no_signal = |f: &[u8]| is_no_signal(luma_levels(f, w, h, w * 2).expect("sampled").p99);
+        let flat = |luma: u8| {
+            let mut f = vec![127u8; w * 2 * h];
+            f.iter_mut().step_by(2).for_each(|y| *y = luma);
+            f
+        };
+        assert!(no_signal(&flat(0)), "the SNV card");
+        let mut text = flat(0);
+        // a white text over 4 of 1080 rows: 0.4 % of the picture
+        text[w * 2 * 500..w * 2 * 504]
+            .iter_mut()
+            .step_by(2)
+            .for_each(|y| *y = 255);
+        assert!(no_signal(&text), "the Cam Link 4K");
+        assert!(!no_signal(&flat(1)));
+        assert!(!no_signal(&flat(16)), "video black");
+        assert!(
+            !no_signal(&ramp(w, h, 14, 18)),
+            "a camera with its lens covered"
+        );
+        assert!(!no_signal(&ramp(w, h, 16, 235)));
+    }
+
+    #[test]
+    fn the_signal_is_told_when_it_comes_and_goes() {
+        let levels = |p99: u8| {
+            let f: Vec<u8> = (0..64 * 32).flat_map(|_| [p99, 128]).collect();
+            luma_levels(&f, 64, 32, 128)
+        };
+        let mut s = CameraSignal::default();
+        assert_eq!((s.sampled(None), s.known()), (None, None));
+        assert!(s.sampled(levels(90)).unwrap().contains("gives a picture"));
+        assert_eq!(s.known(), Some(true));
+        assert_eq!((s.sampled(levels(16)), s.known()), (None, Some(true)));
+        assert!(s.sampled(levels(0)).unwrap().contains("no signal"));
+        assert_eq!((s.sampled(levels(0)), s.known()), (None, Some(false)));
+        assert!(s.sampled(levels(90)).is_some());
+        assert_eq!((s.sampled(None), s.known()), (None, None));
     }
 
     #[test]

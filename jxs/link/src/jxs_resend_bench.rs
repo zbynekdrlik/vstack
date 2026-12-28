@@ -320,6 +320,7 @@ pub fn run(s: Scenario, frames: usize) -> Result<Outcome, String> {
             timecode_100ns: tc0 + k * 10_000_000 / jxs_link::JXS_FPS as i64,
             capture_realtime_100ns: 0,
             emit_fps: jxs_link::JXS_FPS as u32,
+            signal: None,
         });
         if let Some((_, win)) = tx.take_window() {
             windows.push(win);

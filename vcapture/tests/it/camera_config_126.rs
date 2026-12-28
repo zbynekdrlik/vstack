@@ -960,6 +960,7 @@ fn a_put_moves_the_running_picture_to_the_new_receiver() {
                 timecode_100ns: 17_618_456_000_000_000 + k * 10_000_000 / 30,
                 capture_realtime_100ns: 0,
                 emit_fps: 30,
+                signal: None,
             });
             feed.poll(|window| counters.note_jxs_poll(window));
             k += 1;
