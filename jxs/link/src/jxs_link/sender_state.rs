@@ -481,11 +481,12 @@ mod tests {
     #[test]
     fn the_signal_is_the_newest_states() {
         let mut t = Told::default();
+        // from the first state on
         for (k, signal) in [
-            (0, None),
-            (1, Some(true)),
-            (2, Some(false)),
-            (3, Some(true)),
+            (0, Some(false)),
+            (1, None),
+            (2, Some(true)),
+            (3, Some(false)),
         ] {
             t.on_state(SenderState {
                 signal,

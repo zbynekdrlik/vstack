@@ -964,7 +964,7 @@ fn send(
             let signal = signal_of(stats.signal.load(Ordering::Relaxed));
             let timecode = timecode.max(0) as u64;
             if let Some(s) = state.picture_sent(camera_id, timecode, signal, monotonic_ms()) {
-                frame.errors += socket.send_slice(&s);
+                frame.add(socket.send_slice_paced(&s, None));
             }
         }
         free_since = Instant::now();
