@@ -24,6 +24,9 @@ pub mod obs_log_audit;
 pub mod payload;
 pub mod qr;
 pub mod recording;
+// vstack#187 — what the pictures of a recording carry, learned from its first ones: the fast read
+// waits for that, and not for a camera's burn no camera makes.
+pub mod recording_codes;
 // issue 1374 — the recording decode core (fast-then-robust gate, #202 tiles, #754 top band, the
 // issue-1367 echo-gated core), split out of `qr`, which keeps the QR primitives and re-exports it.
 pub mod recording_decode;

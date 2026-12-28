@@ -366,7 +366,7 @@ fn parallel_decode_preserves_capture_order_and_decodes_every_frame() {
     // refill it at least once — the backpressure/reorder path is genuinely
     // exercised), without paying for dozens of needless frames.
     let n: u64 = 16;
-    let frames = decode_stream_parallel(4, &[], &[], None, |emit| {
+    let frames = decode_stream_parallel(4, &[], &[], None, &[], |emit| {
         for i in 0..n {
             // left = even tick 2i, right = odd tick 2i+1 → tick = 2i+1, unique
             // per frame so an order bug is detectable.
@@ -406,7 +406,7 @@ fn parallel_decode_matches_single_threaded_result_exactly() {
     // path — the comparison is purely about ordering/parallelism, not the decode
     // path.
     for w in [1usize, 4] {
-        let par = decode_stream_parallel(w, &[], &[], None, |emit| {
+        let par = decode_stream_parallel(w, &[], &[], None, &[], |emit| {
             for i in 0..n {
                 emit(i, make(i));
             }
@@ -428,7 +428,7 @@ fn parallel_decode_propagates_producer_error() {
     // short read — otherwise a truncated decode could be read as "0 loss". The
     // burn set is irrelevant to error propagation; `&[]` keeps the one decoded
     // frame on the cheap fast path (see the module note above).
-    let r = decode_stream_parallel(4, &[], &[], None, |emit| {
+    let r = decode_stream_parallel(4, &[], &[], None, &[], |emit| {
         emit(0, dual_qr_luma(0, 1));
         anyhow::bail!("simulated ffmpeg failure");
     });

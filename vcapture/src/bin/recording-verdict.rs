@@ -47,9 +47,10 @@ use camera_box::probe::burn_contiguity::{
     BurnRate, InWindowMissingKind, NodeContiguity, RecordedBurnFrame,
 };
 use camera_box::probe::recording::{
-    analyze_recording_with_burns, analyze_recording_with_grouped_burns_optical, extract_frames_png,
-    select_frames_to_extract, RecordingFrame, DEFAULT_MAX_PIXEL_PROOF,
+    analyze_recording_with_burns, extract_frames_png, select_frames_to_extract, RecordingFrame,
+    DEFAULT_MAX_PIXEL_PROOF,
 };
+use camera_box::probe::recording_codes::analyze_recording_by_its_codes;
 use camera_box::probe::recording_latency::{
     burn_id_ts_with_frame_index_in, burn_ids_in, burn_ids_with_frame_index_in, cam2_cam1_samples,
     cam2_cam1_samples_from_burn, cam2_cam1_samples_from_flip, cam_strih_samples,
@@ -234,7 +235,8 @@ struct Args {
     /// (the per-box partial's `expected_burns` + the merge consistency check). The harness passes it
     /// to the strih/stream `--extract-partial` calls AND the merge only when `CG_CHAIN=1`, so a
     /// normal run's burn sets stay byte-identical. The decode itself needs no change: a CG-window
-    /// frame carries no camera-under-test burn, so it always takes the robust bottom-band tiling.
+    /// frame carries neither a camera-under-test burn nor the painter's codes, so it always takes
+    /// the robust bottom-band tiling.
     #[arg(long)]
     cg_chain_burns: bool,
     /// Issue 1302 slice 2: the CG window record the harness wrote (`cg-window-<RUN_ID>.json`,
@@ -2986,9 +2988,10 @@ fn decode_for(path: Option<&Path>, expected_node_burns: &[u32]) -> Result<Option
 
 /// #632 gap 1 — [`decode_for`] with the #207 fast-path gate split into MANDATORY (always
 /// required) + ANY-OF (whichever ONE of [`CAMERA_UNDER_TEST_NODES`] is actually deployed this
-/// run) groups — see [`analyze_recording_with_grouped_burns_optical`]. Used for the fused strih/stream
+/// run) groups. Used for the fused strih/stream
 /// decode in `main()` so a cam3/cam4/cam5/cam6/cam2-deployed run gets the same #207 fast path a
-/// cam1-deployed run always could.
+/// cam1-deployed run always could, and a run in which no camera burns its number gets it too
+/// (vstack#187, [`analyze_recording_by_its_codes`]).
 fn decode_for_grouped(
     path: Option<&Path>,
     mandatory_burns: &[u32],
@@ -2998,13 +3001,9 @@ fn decode_for_grouped(
     let Some(path) = path else {
         return Ok(None);
     };
-    let frames = analyze_recording_with_grouped_burns_optical(
-        path,
-        mandatory_burns,
-        any_of_burns,
-        min_distinct_optical,
-    )
-    .with_context(|| format!("analyze recording {}", path.display()))?;
+    let frames =
+        analyze_recording_by_its_codes(path, mandatory_burns, any_of_burns, min_distinct_optical)
+            .with_context(|| format!("analyze recording {}", path.display()))?;
     Ok(Some(DecodedRec {
         frames,
         rec_path: Some(path.to_path_buf()),
@@ -8164,7 +8163,7 @@ fn cg_window_or_warn(path: &Path) -> Option<camera_box::cg_chain_gate::CgWindow>
 /// `--merge-partials` consistency check (run_merge warns when a loaded partial's
 /// `expected_burns` disagree with this) AND for the partial's recorded metadata; #632 gap 1 split
 /// the ACTUAL `--extract-partial` #207 fast-path decode into a separate mandatory/any-of call
-/// (`analyze_recording_with_grouped_burns`, see [`extract_partial`]) rather than reusing this
+/// ([`analyze_recording_by_its_codes`], see [`extract_partial`]) rather than reusing this
 /// flat list directly — a flat list containing ALL SIX camera ids as one AND-gate would be
 /// permanently unsatisfiable (only one camera is ever deployed per run).
 fn args_expected_burns_for(box_name: &str, args: &Args) -> Option<Vec<u32>> {
@@ -8295,6 +8294,8 @@ fn extract_partial(args: &Args, box_name: &str) -> Result<()> {
     // deployed this run — mutually exclusive, so "at least one" unlocks the fast path exactly
     // like the historically-hardcoded cam1-only check did for cam1 specifically). imag has no
     // camera-under-test any-of group, so it keeps the plain mandatory-only decode unchanged.
+    // vstack#187: a recording whose first pictures show no camera's burn does not wait for one; its
+    // pictures are asked for everything those first ones carry instead.
     //
     // #707: strih AND stream ALSO carry the cam2 dual-QR Vernier optical read baked into their
     // recorded pixels (whichever cambox is on program at that instant), so both now ALSO require
@@ -8304,13 +8305,13 @@ fn extract_partial(args: &Args, box_name: &str) -> Result<()> {
     // which case this is byte-for-byte the pre-#707 gate.
     let min_distinct_optical = args.cam2_pin().map(|run_id| (run_id, 2));
     let frames = match box_name {
-        "strih" => analyze_recording_with_grouped_burns_optical(
+        "strih" => analyze_recording_by_its_codes(
             rec_path,
             &[args.burn_strih_run_id],
             &camera_under_test_burn_ids(args),
             min_distinct_optical,
         ),
-        "stream" => analyze_recording_with_grouped_burns_optical(
+        "stream" => analyze_recording_by_its_codes(
             rec_path,
             &[args.burn_strih_run_id, args.burn_stream_run_id],
             &camera_under_test_burn_ids(args),
@@ -15050,7 +15051,7 @@ mod tests {
     /// same + stream; unknown → None. A mismatch between a partial's recorded expected_burns and
     /// this mapping is what run_merge warns on (a manual --burn-* mismatch between extract and
     /// merge that could misverdict). Note: the ACTUAL `--extract-partial` decode call uses the
-    /// mandatory/any-of split (`analyze_recording_with_grouped_burns`) rather than this flat
+    /// mandatory/any-of split (`analyze_recording_by_its_codes`) rather than this flat
     /// list directly — see `extract_partial`.
     #[test]
     fn args_expected_burns_for_maps_box_to_its_burns() {

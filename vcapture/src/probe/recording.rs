@@ -30,7 +30,7 @@
 
 use crate::probe::payload::Payload;
 use crate::probe::qr::{
-    decode_qr_luma_all_fast_then_robust, decode_qr_luma_all_fast_then_robust_grouped_optical,
+    decode_qr_luma_all_by_known_codes, decode_qr_luma_all_fast_then_robust,
     decode_qr_luma_all_robust,
 };
 use anyhow::{Context, Result};
@@ -313,11 +313,33 @@ pub fn decode_recording_frame_with_grouped_burns_optical(
     any_of_burns: &[u32],
     min_distinct_optical: Option<(u32, usize)>,
 ) -> RecordingFrame {
-    let payloads = decode_qr_luma_all_fast_then_robust_grouped_optical(
+    decode_recording_frame_by_known_codes(
+        frame_index,
         luma,
         mandatory_burns,
         any_of_burns,
         min_distinct_optical,
+        &[],
+    )
+}
+
+/// vstack#187 — [`decode_recording_frame_with_grouped_burns_optical`] for a recording whose
+/// pictures are known to carry the codes `known` (see
+/// [`crate::probe::qr::decode_qr_luma_all_by_known_codes`]).
+fn decode_recording_frame_by_known_codes(
+    frame_index: u64,
+    luma: GrayImage,
+    mandatory_burns: &[u32],
+    any_of_burns: &[u32],
+    min_distinct_optical: Option<(u32, usize)>,
+    known: &[(u32, usize)],
+) -> RecordingFrame {
+    let payloads = decode_qr_luma_all_by_known_codes(
+        luma,
+        mandatory_burns,
+        any_of_burns,
+        min_distinct_optical,
+        known,
     );
     // Same tick derivation as decode_recording_frame_with_burns (node burns excluded).
     let tick = payloads
@@ -532,6 +554,7 @@ fn decode_stream_parallel(
     mandatory_burns: &[u32],
     any_of_burns: &[u32],
     min_distinct_optical: Option<(u32, usize)>,
+    known: &[(u32, usize)],
     produce: impl FnOnce(&mut dyn FnMut(u64, GrayImage) -> bool) -> Result<u64>,
 ) -> Result<Vec<RecordingFrame>> {
     let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<(u64, GrayImage)>(workers * 2);
@@ -542,6 +565,7 @@ fn decode_stream_parallel(
     // independent groups (mandatory / any-of) — see `decode_recording_frame_with_grouped_burns`.
     let mandatory_burns: Arc<[u32]> = Arc::from(mandatory_burns);
     let any_of_burns: Arc<[u32]> = Arc::from(any_of_burns);
+    let known: Arc<[(u32, usize)]> = Arc::from(known);
 
     let mut handles = Vec::with_capacity(workers);
     for _ in 0..workers {
@@ -549,6 +573,7 @@ fn decode_stream_parallel(
         let res_tx = res_tx.clone();
         let mandatory_burns = mandatory_burns.clone();
         let any_of_burns = any_of_burns.clone();
+        let known = known.clone();
         handles.push(std::thread::spawn(move || loop {
             // Lock only to pull the next job; release before the heavy decode so
             // workers don't serialise on the mutex (the #160 pattern).
@@ -559,12 +584,13 @@ fn decode_stream_parallel(
             let Ok((idx, luma)) = job else { break };
             // `min_distinct_optical` is `Option<(u32, usize)>` (Copy) — captured by the `move`
             // closure once per worker thread, same as the #707 gate's other parameters.
-            let f = decode_recording_frame_with_grouped_burns_optical(
+            let f = decode_recording_frame_by_known_codes(
                 idx,
                 luma,
                 &mandatory_burns,
                 &any_of_burns,
                 min_distinct_optical,
+                &known,
             );
             tracing::debug!(
                 frame = f.frame_index, decoded = f.payloads.len(), tick = ?f.tick,
@@ -753,10 +779,12 @@ pub fn analyze_recording_with_grouped_burns_optical(
 ) -> Result<Vec<RecordingFrame>> {
     analyze_frames(
         path,
-        mandatory_burns,
-        any_of_burns,
-        min_distinct_optical,
-        None,
+        Analysis {
+            mandatory_burns,
+            any_of_burns,
+            min_distinct_optical,
+            ..Default::default()
+        },
     )
 }
 
@@ -772,22 +800,41 @@ pub fn analyze_recording_head(
 ) -> Result<Vec<RecordingFrame>> {
     analyze_frames(
         path,
-        mandatory_burns,
-        &[],
-        min_distinct_optical,
-        Some(max_frames),
+        Analysis {
+            mandatory_burns,
+            min_distinct_optical,
+            max_frames: Some(max_frames),
+            ..Default::default()
+        },
     )
 }
 
-/// The recording analysis behind [`analyze_recording_with_grouped_burns_optical`] (`max_frames =
-/// None`, the whole recording) and [`analyze_recording_head`].
-fn analyze_frames(
-    path: &Path,
-    mandatory_burns: &[u32],
-    any_of_burns: &[u32],
-    min_distinct_optical: Option<(u32, usize)>,
-    max_frames: Option<u64>,
-) -> Result<Vec<RecordingFrame>> {
+/// Which pictures one analysis of a recording reads, and what the #207 gate asks of each.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Analysis<'a> {
+    pub mandatory_burns: &'a [u32],
+    pub any_of_burns: &'a [u32],
+    pub min_distinct_optical: Option<(u32, usize)>,
+    /// What every picture is known to carry ([`crate::probe::recording_codes`]).
+    pub known: &'a [(u32, usize)],
+    /// The pictures before this one are not read.
+    pub skip: u64,
+    /// ffmpeg is stopped after this many pictures; `None` reads to the end.
+    pub max_frames: Option<u64>,
+}
+
+/// The recording analysis behind [`analyze_recording_with_grouped_burns_optical`] (the whole
+/// recording), [`analyze_recording_head`] and
+/// [`crate::probe::recording_codes::analyze_recording_by_its_codes`].
+pub(crate) fn analyze_frames(path: &Path, what: Analysis) -> Result<Vec<RecordingFrame>> {
+    let Analysis {
+        mandatory_burns,
+        any_of_burns,
+        min_distinct_optical,
+        known,
+        skip,
+        max_frames,
+    } = what;
     let (width, height) = probe_dimensions(path)?;
     let workers = decode_workers(width, height);
     // issue 1404: the counters are process-global and the --av-sync painter head adds its frames
@@ -796,7 +843,7 @@ fn analyze_frames(
     tracing::info!(
         file = %path.display(), width, height, workers,
         mandatory_burns = ?mandatory_burns, any_of_burns = ?any_of_burns,
-        min_distinct_optical = ?min_distinct_optical, max_frames = ?max_frames,
+        min_distinct_optical = ?min_distinct_optical, ?known, skip, max_frames = ?max_frames,
         avail_mb = available_mem_bytes().map(|b| b / 1_048_576),
         "recording analysis start (parallel decode, #187 memory-bounded worker pool, #207 fast-then-robust)"
     );
@@ -813,6 +860,7 @@ fn analyze_frames(
         mandatory_burns,
         any_of_burns,
         min_distinct_optical,
+        known,
         |emit| {
             let read = read_frames(path, width, height, |idx, luma| {
                 // issue 1404: a head analysis stops ffmpeg at the first frame past the head
@@ -822,10 +870,12 @@ fn analyze_frames(
                 if idx > 0 && idx % PROGRESS_EVERY == 0 {
                     tracing::info!(file = %path.display(), frames_read = idx, "recording decode progress");
                 }
-                emit(idx, luma)
+                idx < skip || emit(idx, luma)
             })?;
             // read_frames also counts the frame it stopped at, which the head never decoded
-            Ok(max_frames.map_or(read, |max| read.min(max)))
+            Ok(max_frames
+                .map_or(read, |max| read.min(max))
+                .saturating_sub(skip))
         },
     )?;
     let decoded: usize = frames.iter().filter(|f| !f.payloads.is_empty()).count();

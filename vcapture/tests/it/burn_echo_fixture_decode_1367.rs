@@ -232,6 +232,7 @@ fn the_gate_reports_the_echoes_it_rejected_and_off_keeps_them_1367() {
                 &[BURN_RUN_ID_STRIH],
                 &CAMERA_IDS,
                 optical,
+                &[],
                 NodeBurnGate::OwnSlot,
             );
             for echo in case.echoes {
@@ -254,6 +255,7 @@ fn the_gate_reports_the_echoes_it_rejected_and_off_keeps_them_1367() {
                 &[BURN_RUN_ID_STRIH],
                 &CAMERA_IDS,
                 optical,
+                &[],
                 NodeBurnGate::Off,
             );
             assert!(
