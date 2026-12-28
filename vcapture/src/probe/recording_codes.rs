@@ -10,8 +10,12 @@
 //! So the first [`HEAD_PICTURES`] are read as the caller asked, and the others are asked for what
 //! the best of them carries. The caller's own request stands for the whole recording when they show
 //! a camera's burn, or not the painter's pair (a black start tells nothing). When a later picture
-//! shows more than the first ones, they were not typical, and the rest is read again as asked.
+//! shows more than the first ones, they were not typical, and the rest is read again as asked. So
+//! that this does not hang on the plain read, which can miss just that, every hundredth picture is
+//! read as asked too. What stays unseen is a camera's burn on fewer than a hundred pictures in a
+//! row that the plain read misses on each of them.
 
+use crate::probe::burn_echo::{burn_echo_rejection_count, set_burn_echo_rejection_count};
 use crate::probe::payload::Payload;
 use crate::probe::recording::{analyze_frames, Analysis, RecordingFrame, NODE_BURN_RUN_IDS};
 use anyhow::Result;
@@ -22,8 +26,12 @@ use std::path::Path;
 /// about one picture in a thousand, so the best of ten shows them all; more of them cost time.
 const HEAD_PICTURES: u64 = 10;
 
+/// Every so many pictures one is read as the caller asked, whatever is known.
+const AS_ASKED_EVERY: u64 = 100;
+
 /// The painter paints its codes and its small marks in pairs, and a burn is one code. A picture
-/// with more of one run is two pictures in one (a cut, a multiview) and asks for no more than this.
+/// with more of one run is two pictures in one (a cut, a multiview) and asks for no more than this:
+/// codes are counted wherever they are, as the #707 gate counts the painter's.
 const PAIR: usize = 2;
 
 /// How many different numbers of each run a picture shows, up to a [`PAIR`].
@@ -63,6 +71,16 @@ fn known_codes<'a>(
     best.iter().any(painter).then(|| best.into_iter().collect())
 }
 
+/// What picture number `index` is asked for of the list `known`: nothing (so the caller's request
+/// stands) on every hundredth.
+pub(crate) fn asked_of(index: u64, known: &[(u32, usize)]) -> &[(u32, usize)] {
+    if index.is_multiple_of(AS_ASKED_EVERY) {
+        &[]
+    } else {
+        known
+    }
+}
+
 /// Does `picture` show everything on the list `known`? An empty list asks for nothing.
 pub(crate) fn carries(picture: &[Payload], known: &[(u32, usize)]) -> bool {
     let shown = runs(picture);
@@ -77,8 +95,7 @@ fn shows_more(picture: &[Payload], known: &[(u32, usize)], cameras: &[u32]) -> b
 }
 
 /// [`crate::probe::recording::analyze_recording_with_grouped_burns_optical`] for a recording that
-/// may or may not carry one of the `cameras`' burns (see the module doc). When the rest is read
-/// again, the process-wide counts for the log (paths, echoes) hold both reads.
+/// may or may not carry one of the `cameras`' burns (see the module doc).
 pub fn analyze_recording_by_its_codes(
     path: &Path,
     mandatory_burns: &[u32],
@@ -114,10 +131,10 @@ fn read_by_the_first(path: &Path, asked: Analysis, head: u64) -> Result<Vec<Reco
         frames.extend(analyze_frames(path, rest)?);
         return Ok(frames);
     };
+    let echoes = burn_echo_rejection_count();
     let by_codes = analyze_frames(
         path,
         Analysis {
-            any_of_burns: &[],
             known: &known,
             ..rest
         },
@@ -132,6 +149,7 @@ fn read_by_the_first(path: &Path, asked: Analysis, head: u64) -> Result<Vec<Reco
                 file = %path.display(), picture = more.frame_index, shown = ?runs(&more.payloads),
                 ?known, "a later picture shows more than the first ones: the rest is read again (vstack#187)"
             );
+            set_burn_echo_rejection_count(echoes);
             analyze_frames(path, rest)?
         }
     });
@@ -145,8 +163,9 @@ mod tests {
     use crate::probe::burn_echo::NodeBurnGate;
     use crate::probe::qr::{decode_qr_luma_all_fast_then_robust_gated, DecodePath};
     use crate::probe::recording_latency::{
-        AUX_TICK_RUN_ID as MARK, BURN_RUN_ID_CAM1 as CAM1, BURN_RUN_ID_CAM3 as CAM3,
-        BURN_RUN_ID_CAM5 as CAM5, BURN_RUN_ID_CG as CG, BURN_RUN_ID_STRIH as STRIH,
+        AUX_TICK_RUN_ID as MARK, BURN_RUN_ID_CAM1 as CAM1, BURN_RUN_ID_CAM2 as CAM2,
+        BURN_RUN_ID_CAM3 as CAM3, BURN_RUN_ID_CAM5 as CAM5, BURN_RUN_ID_CG as CG,
+        BURN_RUN_ID_STRIH as STRIH,
     };
     use image::GrayImage;
     use std::io::Write;
@@ -238,6 +257,15 @@ mod tests {
     }
 
     #[test]
+    fn every_hundredth_picture_is_read_as_the_caller_asked_187() {
+        let as_asked: Vec<u64> = (0..=300)
+            .filter(|&i| asked_of(i, &list()).is_empty())
+            .collect();
+        assert_eq!(as_asked, [0, 100, 200, 300]);
+        assert_eq!(asked_of(99, &list()), list());
+    }
+
+    #[test]
     fn a_later_picture_that_shows_more_is_seen_187() {
         let more = |codes: &[(u32, u32)]| shows_more(&picture(codes), &list(), &CAMERAS);
         assert!(!more(&whole(50)));
@@ -310,6 +338,26 @@ mod tests {
         assert_eq!((shown[&STRIH], shown[&OLDER]), (1, 2), "{shown:?}");
     }
 
+    #[test]
+    fn a_cameras_burn_is_still_looked_for_where_a_known_code_is_missing_187() {
+        // issue 1370's picture: only the look at the burn's own place reads cam1's number
+        let img = real("burn-reframed-1370", "strih-68573319-frame-355.png");
+        let missing = [(STRIH, 1), (OLDER, 2)];
+        for (cameras, burn) in [(&[CAM1][..], Some(1)), (&[], None)] {
+            let gate = NodeBurnGate::OwnSlot;
+            let d = decode_qr_luma_all_fast_then_robust_gated(
+                img.clone(),
+                &[STRIH],
+                cameras,
+                None,
+                &missing,
+                gate,
+            );
+            assert_eq!(d.path, DecodePath::Robust);
+            assert_eq!(runs(&d.payloads).get(&CAM1).copied(), burn, "{cameras:?}");
+        }
+    }
+
     /// A recording of these pictures, without loss.
     fn recording(pictures: &[&GrayImage]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("scratch dir");
@@ -332,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn a_camera_that_burns_only_later_loses_nothing_187() {
+    fn a_recording_whose_cameras_burn_only_later_is_read_again_as_asked_187() {
         let burned = real("burn-unreadable", "cam1-frame-4051.png");
         // the same picture as a camera without a burn makes it
         let mut bare = burned.clone();
@@ -342,16 +390,17 @@ mod tests {
                 bare.put_pixel(x, y, image::Luma([255]));
             }
         }
-        let other = real("tear-781", "stream-2099068429-frame-1399.png");
+        // another camera's, with an echo of its burn on a screen it films
+        let filmed = real("burn-echo-1367", "strih-386740541-frame-7790.png");
         // the fast read of the second picture alone would lose its camera's number
         let (path, shown) = read(&burned, &[(STRIH, 1), (OLDER, 2)]);
         assert_eq!((path, shown.get(&CAM1)), (DecodePath::Fast, None));
 
-        let dir = recording(&[&bare, &burned, &other]);
+        let dir = recording(&[&bare, &burned, &filmed]);
         let file = dir.path().join("recording.mkv");
         let asked = Analysis {
             mandatory_burns: &[STRIH],
-            any_of_burns: &[CAM1, CAM3],
+            any_of_burns: &[CAM1, CAM2],
             ..Default::default()
         };
         let as_asked = analyze_frames(&file, asked).expect("the recording as asked");
@@ -359,20 +408,25 @@ mod tests {
             .iter()
             .map(|f| {
                 let seen = runs(&f.payloads);
-                [CAM1, CAM3]
+                [CAM1, CAM2]
                     .into_iter()
                     .filter(|c| seen.contains_key(c))
                     .collect()
             })
             .collect();
-        assert_eq!(cameras, [vec![], vec![CAM1], vec![CAM3]]);
-        // told by a first picture without a camera's burn, and by one with it
-        for head in [1, 2] {
+        assert_eq!(cameras, [vec![], vec![CAM1], vec![CAM2]]);
+        let echoes = burn_echo_rejection_count();
+        assert!(echoes > 0, "the third picture's echo");
+        // told by a first picture without a camera's burn, by one with it, and by the whole of a
+        // recording that is shorter than the start it is asked for
+        for head in [1, 2, 10] {
+            set_burn_echo_rejection_count(0);
             assert_eq!(
                 read_by_the_first(&file, asked, head).expect("the recording by its codes"),
                 as_asked,
                 "after {head} pictures"
             );
+            assert_eq!(burn_echo_rejection_count(), echoes, "after {head} pictures");
         }
     }
 }

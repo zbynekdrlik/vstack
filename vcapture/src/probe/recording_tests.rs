@@ -422,6 +422,34 @@ fn parallel_decode_matches_single_threaded_result_exactly() {
     }
 }
 
+/// vstack#187: a picture of a recording that is known to carry the painter's pair and the strih's
+/// burn. Its camera's burn is one the plain pass misses, so it is there only when it is looked for.
+#[test]
+fn the_pool_reads_every_hundredth_picture_as_the_caller_asked_187() {
+    use crate::probe::recording_latency::{BURN_RUN_ID_CAM1, BURN_RUN_ID_STRIH};
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/burn-unreadable/cam1-frame-4051.png"
+    );
+    let picture = image::open(path).expect(path).to_luma8();
+    let known = [(BURN_RUN_ID_STRIH, 1), (136_141_133, 2)];
+    let cameras = [BURN_RUN_ID_CAM1];
+    let frames = decode_stream_parallel(2, &[], &cameras, None, &known, |emit| {
+        emit(100, picture.clone());
+        emit(101, picture.clone());
+        Ok(2)
+    })
+    .expect("both pictures");
+    let burned: Vec<(u64, bool)> = frames
+        .iter()
+        .map(|f| {
+            let burn = f.payloads.iter().any(|p| p.run_id == BURN_RUN_ID_CAM1);
+            (f.frame_index, burn)
+        })
+        .collect();
+    assert_eq!(burned, [(100, true), (101, false)]);
+}
+
 #[test]
 fn parallel_decode_propagates_producer_error() {
     // A producer (ffmpeg/ffprobe) error must surface as an Err, not a silent

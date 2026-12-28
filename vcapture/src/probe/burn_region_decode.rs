@@ -1,7 +1,7 @@
 //! issue 1370 — the BURN-ISOLATED recovery pass of the recording decode.
 //!
 //! After the plain full-frame pass and the #202 bottom tiles
-//! (`qr::decode_qr_luma_all_fast_then_robust_grouped_pathed_optical`), every EXPECTED node burn
+//! (`qr::decode_qr_luma_all_fast_then_robust_gated`), every EXPECTED node burn
 //! that is still missing is decoded from a crop of ITS OWN known overlay slot
 //! ([`crate::burn_regions`], the `burn_geom` table) and nothing else.
 //!

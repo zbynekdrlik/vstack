@@ -16,7 +16,7 @@
 //! echo that carries the current id cannot shadow the in-slot read. The optical dual-QR, the aux
 //! marks and every other unslotted payload pass untouched.
 //!
-//! Every recording analysis runs it (`qr::decode_qr_luma_all_fast_then_robust_grouped_pathed_optical`
+//! Every recording analysis runs it (`qr::decode_qr_luma_all_by_known_codes`
 //! behind `probe::recording::analyze_recording*`: strih, stream, imag, cg, the cam1 grab, the
 //! A/V and forensic tools), after every pass: the full frame, the #754 top band, the #202 tiles
 //! and the issue-1370 slot crops. Only the per-frame helpers
@@ -26,7 +26,8 @@
 //!
 //! The rejected echoes are counted per process ([`burn_echo_rejection_count`]): distinct echo
 //! payloads per frame, summed. The extract carries the count in its partial and the verdict reports
-//! it (`burn_echoes_rejected`, report-only).
+//! it (`burn_echoes_rejected`, report-only). A picture that is complete after the first look gets no
+//! further one, so an echo only those would read is not counted.
 
 use crate::burn_regions::node_burn_in_own_slot;
 use crate::probe::payload::Payload;
@@ -129,6 +130,11 @@ static BURN_ECHOES_REJECTED: AtomicU64 = AtomicU64::new(0);
 /// Node-burn echoes rejected since process start (see the module doc).
 pub fn burn_echo_rejection_count() -> u64 {
     BURN_ECHOES_REJECTED.load(Ordering::Relaxed)
+}
+
+/// Set the count back to `count`: the reads since then were thrown away and are made again.
+pub(crate) fn set_burn_echo_rejection_count(count: u64) {
+    BURN_ECHOES_REJECTED.store(count, Ordering::Relaxed);
 }
 
 /// Add one frame's distinct rejected echoes to the process-wide count and log them.

@@ -263,7 +263,7 @@ pub fn decode_qr_luma_all(img: GrayImage) -> Vec<Payload> {
 
 /// The two passes of [`decode_qr_luma_all`] (plain, then Otsu-binarized), each read with its
 /// grid centre in `img` pixels and nothing merged yet.
-pub fn plain_and_otsu_reads(img: GrayImage) -> (Vec<LocatedPayload>, Vec<LocatedPayload>) {
+fn plain_and_otsu_reads(img: GrayImage) -> (Vec<LocatedPayload>, Vec<LocatedPayload>) {
     let otsu = binarize_otsu(&img);
     (rqrr_decode_all_catch(img), rqrr_decode_all_catch(otsu))
 }

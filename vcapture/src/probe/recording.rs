@@ -33,6 +33,7 @@ use crate::probe::qr::{
     decode_qr_luma_all_by_known_codes, decode_qr_luma_all_fast_then_robust,
     decode_qr_luma_all_robust,
 };
+use crate::probe::recording_codes::asked_of;
 use anyhow::{Context, Result};
 use image::GrayImage;
 use serde::{Deserialize, Serialize};
@@ -590,7 +591,7 @@ fn decode_stream_parallel(
                 &mandatory_burns,
                 &any_of_burns,
                 min_distinct_optical,
-                &known,
+                asked_of(idx, &known),
             );
             tracing::debug!(
                 frame = f.frame_index, decoded = f.payloads.len(), tick = ?f.tick,

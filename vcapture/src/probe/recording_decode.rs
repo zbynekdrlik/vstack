@@ -490,9 +490,10 @@ pub fn decode_qr_luma_all_fast_then_robust_grouped_pathed(
 /// recordings matched a REAL painted tick exactly — zero hallucinated/misread values — so this
 /// is a decode-COVERAGE gap, never a decoder-correctness bug; see #707's own issue thread).
 ///
-/// issue 1367: this is the decode behind every recording analysis (`recording::analyze_recording*`:
-/// strih, stream, imag, cg, the cam1 grab), so it runs the node-burn echo gate
-/// ([`NodeBurnGate::OwnSlot`], see [`crate::probe::burn_echo`]).
+/// issue 1367: it runs the node-burn echo gate ([`NodeBurnGate::OwnSlot`], see
+/// [`crate::probe::burn_echo`]), as every recording analysis does (strih, stream, imag, cg, the
+/// cam1 grab: [`decode_qr_luma_all_by_known_codes`]). It is that decode for a recording of which
+/// nothing is known.
 pub fn decode_qr_luma_all_fast_then_robust_grouped_pathed_optical(
     img: GrayImage,
     mandatory_burn_run_ids: &[u32],
@@ -518,9 +519,10 @@ pub fn decode_qr_luma_all_fast_then_robust_grouped_pathed_optical(
 /// [`NodeBurnGate::Off`] the result is byte-identical to the pre-issue-1367 decode.
 ///
 /// vstack#187: `known` is what every picture of this recording carries
-/// ([`crate::probe::recording_codes`]), one more thing the gate asks for. With such a list the
-/// plain pass alone may show that nothing is left to find, and then the Otsu pass, as long as the
-/// plain one, is not made. An empty list asks for nothing and leaves both passes as they were.
+/// ([`crate::probe::recording_codes`]). The gate asks for it instead of the any-of group; the
+/// robust read looks for that group all the same. With such a list the plain pass alone may show
+/// that nothing is left to find, and then the Otsu pass, which takes as long as the plain one, is
+/// not made. An empty list changes nothing.
 pub fn decode_qr_luma_all_fast_then_robust_gated(
     img: GrayImage,
     mandatory_burn_run_ids: &[u32],
@@ -530,11 +532,16 @@ pub fn decode_qr_luma_all_fast_then_robust_gated(
     gate: NodeBurnGate,
 ) -> burn_echo::FrameDecode {
     let (w, h) = (img.width(), img.height());
+    let any_of_asked = if known.is_empty() {
+        any_of_burn_run_ids
+    } else {
+        &[]
+    };
     let short = |payloads: &[Payload]| {
         !(fast_path_gate_satisfied(
             payloads,
             mandatory_burn_run_ids,
-            any_of_burn_run_ids,
+            any_of_asked,
             min_distinct_optical,
         ) && carries(payloads, known))
     };
