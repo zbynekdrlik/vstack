@@ -129,9 +129,8 @@ pub(super) fn intervals(from: u64, to: u64) -> u64 {
 pub(super) struct Told {
     /// The state the counts below reach up to.
     counted: Option<SenderState>,
-    /// The newest state. It is counted once a newer picture and a newer state came: until then the
-    /// assembler has not seen the gap before that picture.
-    newest: Option<SenderState>,
+    /// The newest state's.
+    signal: Option<bool>,
     /// The timecodes of the pictures that came after `counted`.
     came: VecDeque<u64>,
     left_out: u64,
@@ -156,28 +155,25 @@ impl Told {
 
     /// The sender's next state.
     pub(super) fn on_state(&mut self, s: SenderState) {
-        let Some(newest) = self.newest else {
-            (self.counted, self.newest) = (Some(s), Some(s));
-            return;
-        };
-        if s.timecode_100ns <= newest.timecode_100ns {
+        let counted = *self.counted.get_or_insert(s);
+        if s.timecode_100ns < counted.timecode_100ns {
             // overtaken on the way; or a sender started anew on a clock that was set back
-            if s.first_100ns != newest.first_100ns {
+            if s.first_100ns != counted.first_100ns {
                 self.start_over();
                 self.on_state(s);
             }
             return;
         }
-        if self.came.iter().any(|t| *t > newest.timecode_100ns) {
-            self.count_up_to(newest);
+        self.signal = s.signal;
+        // the assembler has seen every gap up to the newest picture that came. A state whose own
+        // picture did not come is left to the next one, which covers it.
+        if self.came.iter().any(|t| *t >= s.timecode_100ns) {
+            self.count(counted, s);
         }
-        self.newest = Some(s);
     }
 
-    fn count_up_to(&mut self, s: SenderState) {
-        let Some(from) = self.counted.replace(s) else {
-            return;
-        };
+    /// Count the slots after `from` up to `s`.
+    fn count(&mut self, from: SenderState, s: SenderState) {
         let came = |since: u64| {
             let slots = since..=s.timecode_100ns;
             self.came.iter().filter(|t| slots.contains(t)).count() as u64
@@ -193,23 +189,24 @@ impl Told {
         // the slots nothing came for: never more than those are told, whatever the sender's clock did
         let empty = intervals(from.timecode_100ns, s.timecode_100ns).saturating_sub(all);
         let lost = u64::from(sent).saturating_sub(its_own).min(empty);
-        self.came.retain(|t| *t > s.timecode_100ns);
         self.lost += lost;
         self.left_out += empty - lost;
+        self.counted = Some(s);
+        self.came.retain(|t| *t > s.timecode_100ns);
     }
 
     /// Forget the states, not the counts: another sender, or a stream that starts over.
     pub(super) fn start_over(&mut self) {
-        (self.counted, self.newest) = (None, None);
+        self.counted = None;
         self.came.clear();
     }
 
     /// `None` = the sender does not say it.
     pub(super) fn says(&self) -> Option<SenderSays> {
-        self.newest.map(|s| SenderSays {
+        self.counted.map(|_| SenderSays {
             left_out: self.left_out,
             lost: self.lost,
-            signal: s.signal,
+            signal: self.signal,
         })
     }
 }
@@ -338,18 +335,18 @@ mod tests {
         assert_eq!(counts(&t), (2, 2));
     }
 
-    /// A gap is told once the picture after it is counted: never more than the assembler has seen.
+    /// A gap is told with the picture that shows it: never more than the assembler has seen.
     #[test]
-    fn a_gap_is_told_one_picture_after_it() {
+    fn a_gap_is_told_with_the_picture_after_it() {
         let (mut t, mut sent) = (Told::default(), 0);
         run(&mut t, 0, &mut sent, &whole(0..5));
         run(&mut t, 0, &mut sent, &[(5, false, true), (6, false, true)]);
         assert_eq!(counts(&t), (0, 0), "no newer picture came yet");
         run(&mut t, 0, &mut sent, &whole(7..8));
         assert_eq!(counts(&t), (0, 2));
-        run(&mut t, 0, &mut sent, &whole(9..10));
-        assert_eq!(counts(&t), (0, 2), "slot 8 is not counted yet");
-        run(&mut t, 0, &mut sent, &whole(10..11));
+        run(&mut t, 0, &mut sent, &[(9, true, false)]);
+        assert_eq!(counts(&t), (0, 2), "its state is on the way");
+        t.on_state(state(0, 9, sent));
         assert_eq!(counts(&t), (1, 2));
     }
 
@@ -394,7 +391,7 @@ mod tests {
         let (mut t, mut sent) = (Told::default(), 0);
         run(&mut t, 100, &mut sent, &whole(100..105));
         t.on_state(state(50, 50, 1));
-        assert_eq!(t.newest, Some(state(50, 50, 1)));
+        assert_eq!(t.counted, Some(state(50, 50, 1)));
         assert!(t.came.is_empty());
         run(&mut t, 50, &mut 1, &whole(51..53));
         assert_eq!(counts(&t), (0, 0));
@@ -432,7 +429,7 @@ mod tests {
         t.came(tc(5));
         t.on_state(state(0, 4, 5));
         t.on_state(state(0, 2, 3));
-        assert_eq!(t.newest, Some(state(0, 4, 5)));
+        assert_eq!(t.counted, Some(state(0, 4, 5)));
         t.on_state(state(0, 5, 6));
         run(&mut t, 0, &mut 6, &whole(6..9));
         assert_eq!(counts(&t), (0, 0));
@@ -470,13 +467,12 @@ mod tests {
         run(&mut t, 0, &mut sent, &whole(200..203));
         run(&mut t, 0, &mut sent, &whole(204..206));
         assert_eq!(counts(&t), (1, 0));
-        // slot 205 came after the last state that is counted, 89 more make 90
-        for k in 206..295 {
+        for k in 206..296 {
             t.came(tc(k));
             t.came(tc(k));
         }
         assert_eq!(counts(&t), (1, 0), "90 pictures: still said");
-        t.came(tc(295));
+        t.came(tc(296));
         assert_eq!(t.says(), None, "an older version runs on the box now");
         t.on_state(state(300, 300, 1));
         assert_eq!(counts(&t), (1, 0));

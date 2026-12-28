@@ -959,7 +959,7 @@ mod tests {
         push(&mut a, &frame(back(0), &[20])[0][0], 0, &mut Rec::default());
         assert_eq!(a.sender_says(), None);
         assert_eq!(picture(&mut a, back(1)), Some((1, 0)));
-        assert_eq!(picture(&mut a, back(3)), Some((1, 0)));
+        assert_eq!(picture(&mut a, back(3)), Some((2, 0)));
         assert_eq!(picture(&mut a, back(4)), Some((2, 0)));
         assert_eq!(a.frames_skipped(), 2);
     }

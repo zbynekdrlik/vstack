@@ -573,9 +573,10 @@ pub struct HoldStats {
     /// vstack#185: which of them the sender left out itself, and whether its camera has a signal.
     /// `None` = the sender does not say it: a version before 2.5.0, a receiver that sends no
     /// reports, the first second or so after the start, a new [`JxsReceiver::set_sender`] or a
-    /// sender's clock set back, or 3 s of frames without a word of it. A gap is told one frame after
-    /// it is counted in [`Self::frames_skipped`], and one that such a start cuts off never is: what
-    /// is counted there and not here is not known (yet), never a loss for sure.
+    /// sender's clock set back, or 3 s of frames without a word of it. A gap is told a moment
+    /// after it is counted in [`Self::frames_skipped`], with the sender's word behind that frame, and
+    /// one that such a start cuts off never is: what is counted there and not here is not known
+    /// (yet), never a loss for sure.
     pub sender: Option<jxs_link::SenderSays>,
 }
 
@@ -2389,7 +2390,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains(" foreign_sender=6 jumbo_dgrams=0 probes=0 (issue 1387)")),
+                .any(|l| l.contains(" foreign_sender=6 jumbo_dgrams=0 probes=0 left_out=- ")),
             "{lines:?}"
         );
         for d in frame(2_000) {
