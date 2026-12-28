@@ -51,7 +51,13 @@ pub struct ReceiverReport {
     pub span_p50_us: Option<u32>,
     /// Version 2: datagrams the forward error correction rebuilt in the period.
     pub fec_repaired: u32,
+    /// Version 2: this receiver reads the sender's state ([`super::sender_state`], vstack#185). A
+    /// receiver older than that sent 0 here, and gets none.
+    pub reads_state: bool,
 }
+
+/// The flag byte's bit of [`ReceiverReport::reads_state`].
+const READS_STATE: u8 = 1;
 
 /// Why a datagram is not a report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +96,7 @@ impl ReceiverReport {
         b[40..44].copy_from_slice(&opt_us(self.delay_spread_us).to_le_bytes());
         b[44..48].copy_from_slice(&opt_us(self.span_p50_us).to_le_bytes());
         b[48..52].copy_from_slice(&self.fec_repaired.to_le_bytes());
+        b[52] = if self.reads_state { READS_STATE } else { 0 };
         Ok(b)
     }
 
@@ -127,6 +134,7 @@ impl ReceiverReport {
             r.delay_spread_us = measured(u32_at(40));
             r.span_p50_us = measured(u32_at(44));
             r.fec_repaired = u32_at(48);
+            r.reads_state = b[52] & READS_STATE != 0;
         }
         Ok(r)
     }
@@ -188,6 +196,7 @@ impl ReportWindow {
             decode_p99_us: p99,
             last_timecode_100ns: self.last_tc,
             fec_repaired: self.fec_repaired,
+            reads_state: true,
             ..ReceiverReport::default()
         };
         self.fec_repaired = 0;
@@ -220,6 +229,7 @@ mod tests {
             delay_spread_us: Some(900),
             span_p50_us: Some(18_000),
             fec_repaired: 7,
+            reads_state: true,
         }
     }
 
@@ -236,7 +246,7 @@ mod tests {
         assert_eq!(&b[40..44], &900u32.to_le_bytes());
         assert_eq!(&b[44..48], &18_000u32.to_le_bytes());
         assert_eq!(&b[48..52], &7u32.to_le_bytes());
-        assert_eq!(&b[52..56], &[0; 4], "reserved");
+        assert_eq!(&b[52..56], &[1, 0, 0, 0], "the flag, then reserved");
         assert_eq!(ReceiverReport::decode(&b), Ok(r));
         // not measured = u32::MAX on the wire
         let n = ReceiverReport {
@@ -251,6 +261,25 @@ mod tests {
         assert_eq!(&n[40..48], &[0xFF; 8]);
         let back = ReceiverReport::decode(&n).unwrap();
         assert_eq!((back.delay_mean_us, back.delay_spread_us), (None, None));
+    }
+
+    /// vstack#185: a receiver older than the sender's state sent four zeros there and asks for
+    /// nothing; bits this version does not know are no question of it.
+    #[test]
+    fn a_receiver_asks_for_the_senders_state_with_one_bit() {
+        let quiet = ReceiverReport {
+            reads_state: false,
+            ..sample()
+        };
+        let mut b = quiet.encode().unwrap();
+        assert_eq!(&b[52..56], &[0; 4], "as every older receiver sent it");
+        assert_eq!(ReceiverReport::decode(&b), Ok(quiet));
+        b[52] = 0xFE;
+        assert_eq!(ReceiverReport::decode(&b), Ok(quiet));
+        b[52] = 0xFF;
+        assert_eq!(ReceiverReport::decode(&b), Ok(sample()));
+        let taken = ReportWindow::default().take(5, 0);
+        assert!(taken.reads_state, "this receiver reads it");
     }
 
     /// A receiver not yet upgraded sends the 32-byte version 1: still read, its version-2 fields
@@ -271,6 +300,7 @@ mod tests {
                 delay_spread_us: None,
                 span_p50_us: None,
                 fec_repaired: 0,
+                reads_state: false,
                 ..r
             }
         );

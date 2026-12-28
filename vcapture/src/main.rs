@@ -993,6 +993,9 @@ fn run_capture_loop(
         // Issue 1430 -- the raw luma levels sampled on the same frame as `last_chroma`.
         let mut last_luma: Option<camera_box::luma_levels::LumaLevels> = None;
         let mut chroma_frame_ctr: u32 = 0;
+        // vstack#185 -- whether the camera gives a picture, from the same samples (`None` until the
+        // first one): the receiver of the JPEG XS link hears it.
+        let mut camera_signal = camera_box::luma_levels::CameraSignal::default();
 
         // #656 — capture-delivery-rate health: consecutive-breach counter for the pure
         // `capture_rate_health` decision, checked against the device's NEGOTIATED capture rate
@@ -1465,6 +1468,9 @@ fn run_capture_loop(
                         info.height as usize,
                         info.stride as usize,
                     );
+                    if let Some(now) = camera_signal.sampled(last_luma) {
+                        tracing::info!("{now} (vstack#185)");
+                    }
                 }
 
                 // #707 — did THIS frame's blocking V4L2 dequeue itself stall? Checked on EVERY
@@ -1768,6 +1774,7 @@ fn run_capture_loop(
                         yuyv: info.fourcc.str().map(|f| f == "YUYV").unwrap_or(false),
                         timecode_100ns: capture_timecode_100ns,
                         emit_fps: send_fps,
+                        signal: camera_signal.known(),
                         // the RAW capture instant (never the tracker's slot middle the timecode
                         // is floored from while locked), for the handoff diagnostics' split
                         capture_realtime_100ns: camera_box::genlock_stamp::capture_realtime_100ns(

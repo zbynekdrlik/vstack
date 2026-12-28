@@ -178,6 +178,7 @@ mod tests {
             timecode_100ns: 1_764_460_800 * 10_000_000,
             capture_realtime_100ns: 0,
             emit_fps: 30,
+            signal: None,
         });
         let mut buf = [0u8; 65536];
         let n = target.recv(&mut buf).expect("a datagram of the picture");

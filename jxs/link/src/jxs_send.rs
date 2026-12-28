@@ -37,7 +37,7 @@
 //! The codec needs the `jxs` cargo feature (CI's deployed `camera-box-linux-amd64` carries it).
 //! A build without it logs one ERROR when the target is set and stays off.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use crate::jxs_link;
 
@@ -183,6 +183,8 @@ struct Stats {
     last_taken_100ns: AtomicI64,
     /// Frames sent on a 30 fps slot the capture skipped, since the last status line.
     slot_fills: AtomicU64,
+    /// [`JxsFrame::signal`] of the newest frame offered, as `sender_state::signal_code` (vstack#185).
+    signal: AtomicU8,
 }
 
 #[cfg_attr(not(feature = "jxs"), allow(dead_code))]
@@ -403,6 +405,9 @@ pub struct JxsFrame<'a> {
     pub capture_realtime_100ns: i64,
     /// The NDI emit rate (0 = genlock off): selects the [`jxs_link::JXS_FPS`] frames.
     pub emit_fps: u32,
+    /// Whether the camera gives a picture, or this one is the card's own in its place (vstack#185;
+    /// `None` = not known). The receiver hears it (`jxs_link::SenderSays`).
+    pub signal: Option<bool>,
 }
 
 /// What a camera's environment sets for its link ([`JxsSender::env_settings`]): the values it
@@ -794,6 +799,8 @@ mod probe;
 mod resend;
 #[cfg(feature = "jxs")]
 mod sessions;
+#[cfg(feature = "jxs")]
+mod state;
 // vstack#58: the jumbo probe, its answers and the size switches
 #[cfg(feature = "jxs")]
 mod jumbo;
@@ -951,6 +958,7 @@ mod tests {
             timecode_100ns,
             capture_realtime_100ns: 0,
             emit_fps: 60,
+            signal: None,
         }
     }
 

@@ -100,6 +100,7 @@ fn many_rounds_leave_no_thread_and_no_descriptor() {
                         timecode_100ns: 0,
                         capture_realtime_100ns: 0,
                         emit_fps: 30,
+                        signal: None,
                     });
                     sent.fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(Duration::from_millis(5));

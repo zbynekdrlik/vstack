@@ -67,6 +67,10 @@ pub struct RecvWindow {
     pub max_missing_dgrams: u32,
     /// vstack#38: frames of which no datagram came (a whole frame lost, or skipped by the sender).
     pub frames_skipped: u64,
+    /// vstack#185: which of those the sender left out and which were lost on the way, and its camera's
+    /// signal (`None` = the sender does not say it). The word on a frame skipped at the window's end
+    /// may come in the next one.
+    pub sender: Option<super::SenderSays>,
     /// vstack#38: what the hold did in the window (`None` = no hold on this receiver).
     pub hold: Option<HoldWindow>,
     /// Sender timecode -> frame decoded here, ms (both on the dantesync wall clock).
@@ -135,7 +139,7 @@ impl RecvWindow {
             "jxs recv: fps={fps:.2} frames={} concealed={} lost_slices={} undecodable={} datagrams={} mbps={mbps:.1} \
              latency_ms_p50/p99/max={}/{}/{} first_arrival_ms_p50/max={}/{} spread_ms_p50/max={}/{} \
              dup={} stale={} malformed={} resyncs={} foreign={} reports={} fec_repaired={} fec_malformed={} \
-             max_missing_dgrams={} frames_skipped={} {} foreign_sender={} jumbo_dgrams={} probes={} (issue 1387)",
+             max_missing_dgrams={} frames_skipped={} {} foreign_sender={} jumbo_dgrams={} probes={} {} (issue 1387)",
             self.frames,
             self.concealed_frames,
             self.lost_slices,
@@ -174,6 +178,19 @@ impl RecvWindow {
             self.foreign_sender,
             self.jumbo_dgrams,
             self.probes,
+            match self.sender {
+                Some(s) => format!(
+                    "left_out={} lost_whole={} signal={}",
+                    s.left_out,
+                    s.lost,
+                    match s.signal {
+                        Some(true) => "yes",
+                        Some(false) => "no",
+                        None => "-",
+                    }
+                ),
+                None => "left_out=- lost_whole=- signal=-".to_string(),
+            },
         )
     }
 }
@@ -234,10 +251,25 @@ mod tests {
         );
         assert!(
             line.ends_with(
-                " reports=0 fec_repaired=0 fec_malformed=0 max_missing_dgrams=0 frames_skipped=0 asked_dgrams=- asked_slices=- asked_again=- recovered=- too_late=- requests_sent=- foreign_sender=0 jumbo_dgrams=0 probes=0 (issue 1387)"
+                " reports=0 fec_repaired=0 fec_malformed=0 max_missing_dgrams=0 frames_skipped=0 asked_dgrams=- asked_slices=- asked_again=- recovered=- too_late=- requests_sent=- foreign_sender=0 jumbo_dgrams=0 probes=0 left_out=- lost_whole=- signal=- (issue 1387)"
             ),
             "{line}"
         );
+        // vstack#185: what the sender says of the frames that did not come
+        for (signal, word) in [(Some(true), "yes"), (Some(false), "no"), (None, "-")] {
+            w.sender = Some(super::super::SenderSays {
+                left_out: 3,
+                lost: 2,
+                signal,
+            });
+            let line = w.status_line(1.0);
+            assert!(
+                line.ends_with(&format!(
+                    " probes=0 left_out=3 lost_whole=2 signal={word} (issue 1387)"
+                )),
+                "{line}"
+            );
+        }
         let cap = w.latency_ms.capacity();
         w.reset();
         assert_eq!(w.frames, 0);

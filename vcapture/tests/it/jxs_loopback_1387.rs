@@ -84,6 +84,7 @@ fn a_frame_crosses_loopback_and_decodes_back_within_the_psnr_bound() {
         timecode_100ns: timecode,
         capture_realtime_100ns: 0,
         emit_fps: 60,
+        signal: None,
     });
 
     let mut assembler = FrameAssembler::new();
@@ -159,6 +160,7 @@ fn a_stream_of_frames_keeps_two_in_flight_and_every_frame_decodes_in_order() {
                 timecode_100ns: base + 2 * k as i64 * 10_000_000 / 60,
                 capture_realtime_100ns: 0,
                 emit_fps: 60,
+                signal: None,
             });
             // the odd slot after it never goes (and is no drop)
             tx.offer(&JxsFrame {
@@ -170,6 +172,7 @@ fn a_stream_of_frames_keeps_two_in_flight_and_every_frame_decodes_in_order() {
                 timecode_100ns: base + (2 * k as i64 + 1) * 10_000_000 / 60,
                 capture_realtime_100ns: 0,
                 emit_fps: 60,
+                signal: None,
             });
         }
         let until = Instant::now() + Duration::from_millis(150);

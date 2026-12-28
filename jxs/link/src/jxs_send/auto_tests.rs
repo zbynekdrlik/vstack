@@ -25,6 +25,7 @@ fn the_handoff_age_is_measured_on_the_wall_clock_at_the_hand_off() {
             timecode_100ns: now - age_ms * 10_000,
             capture_realtime_100ns: now - (age_ms - 5) * 10_000,
             emit_fps: 30,
+            signal: None,
         });
     }
     assert_eq!(h.dropped_busy(), 1, "the third frame found no free picture");
@@ -65,6 +66,7 @@ fn the_handoff_age_is_measured_on_the_wall_clock_at_the_hand_off() {
         timecode_100ns: now,
         capture_realtime_100ns: 0,
         emit_fps: 30,
+        signal: None,
     });
     h.stats.drain_into(&mut again);
     assert_eq!((again.handoff_age.count, again.capture_age.count), (1, 0));
@@ -214,6 +216,7 @@ fn climb_and_fall_without_losing_a_frame(stall: std::time::Duration) {
                 timecode_100ns: tc,
                 capture_realtime_100ns: 0,
                 emit_fps: 30,
+                signal: None,
             });
             handed.push(tc as u64);
             k += 1;
@@ -328,6 +331,7 @@ fn the_sender_paces_to_the_link_the_receivers_report_names() {
                 timecode_100ns: t0 + k * 10_000_000 / 30,
                 capture_realtime_100ns: 0,
                 emit_fps: 30,
+                signal: None,
             });
             k += 1;
             next_frame += Duration::from_millis(33);
@@ -396,6 +400,7 @@ fn the_window_reads_the_waits_and_the_lateness_the_packet_thread_gives_the_pace(
             timecode_100ns: tc(k),
             capture_realtime_100ns: 0,
             emit_fps: 30,
+            signal: None,
         })
     };
     let start = Instant::now();
@@ -531,6 +536,7 @@ fn a_frame_waiting_for_the_paced_sends_of_the_one_before_is_no_encoder_load() {
                     timecode_100ns: t0 + k * 10_000_000 / 30,
                     capture_realtime_100ns: 0,
                     emit_fps: 30,
+                    signal: None,
                 });
                 k += 1;
             }
@@ -601,6 +607,7 @@ fn the_receivers_report_counts_the_decoded_frames_and_their_decode_time() {
                 timecode_100ns: crate::jxs_recv::realtime_100ns(),
                 capture_realtime_100ns: 0,
                 emit_fps: 30,
+                signal: None,
             });
             next_frame += Duration::from_millis(33);
         }

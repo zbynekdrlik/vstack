@@ -33,6 +33,7 @@
 //! hold mode; the slot count bounds the frames held. `R` never changes while running.
 
 use super::resend::{ResendRequest, Want};
+use super::sender_state::{intervals, SenderSays, SenderState, Told};
 use super::{DatagramSize, PacketHeader};
 
 /// A timecode this far BEHIND the last finished frame is a clock step back (the nightly
@@ -260,6 +261,8 @@ pub struct FrameAssembler {
     /// datagram came (vstack#38: a burst that takes a whole frame).
     newest_claimed: Option<u64>,
     frames_skipped: u64,
+    /// vstack#185: which of those the sender left out, by its own word.
+    told: Told,
     hold: Option<HoldConfig>,
     /// Hold mode: the monotonic time of the newest push or tick.
     now_ns: u64,
@@ -273,6 +276,7 @@ impl Default for FrameAssembler {
             last_done: None,
             newest_claimed: None,
             frames_skipped: 0,
+            told: Told::default(),
             hold: None,
             now_ns: 0,
             counts: HoldCounts::default(),
@@ -422,13 +426,28 @@ impl FrameAssembler {
         self.deliver(sink);
         self.last_done = None;
         self.newest_claimed = None;
+        self.told.start_over();
     }
 
     /// Frames of which no datagram came, since the assembler was made: a claimed timecode more
     /// than one 30 fps interval past the newest one before it. A sender's own skipped frame
-    /// (`dropped_busy`) counts too: the receiver cannot tell it from a frame lost whole.
+    /// (`dropped_busy`) counts too: [`Self::sender_says`] tells it from a frame lost whole.
     pub fn frames_skipped(&self) -> u64 {
         self.frames_skipped
+    }
+
+    /// The sender's state after one of its pictures (vstack#185).
+    pub fn on_sender_state(&mut self, s: SenderState) {
+        // before the first picture there is no gap it could tell
+        if self.newest_claimed.is_some() {
+            self.told.on_state(s);
+        }
+    }
+
+    /// Which of the skipped frames the sender left out itself, and whether its camera has a signal
+    /// (vstack#185; `None` = the sender does not say it).
+    pub fn sender_says(&self) -> Option<SenderSays> {
+        self.told.says()
     }
 
     /// Take one datagram's payload (the bytes after the header) received at `arrival` (any
@@ -568,11 +587,9 @@ impl FrameAssembler {
         let joined = self.last_done.is_none() && !self.slots.iter().any(|s| s.active);
         let tc = h.timecode_100ns;
         if let Some(prev) = self.newest_claimed {
-            // whole intervals to the newest frame before (rounded: a timecode jitters)
-            let step = 10_000_000 / super::JXS_FPS;
-            let intervals = (tc.saturating_sub(prev) + step / 2) / step;
-            self.frames_skipped += intervals.saturating_sub(1);
+            self.frames_skipped += intervals(prev, tc).saturating_sub(1);
         }
+        self.told.came(tc);
         self.newest_claimed = Some(self.newest_claimed.map_or(tc, |p| p.max(tc)));
         if let Some(free) = self.slots.iter().position(|s| !s.active) {
             self.slots[free].claim(h, arrival, now);
@@ -915,6 +932,61 @@ mod tests {
         let back = frame(100_000_000 - RESYNC_BACKWARD_100NS - 1, &[20]);
         assert_eq!(push(&mut a, &back[0][0], 0, &mut r), PushOutcome::Resync);
         assert_eq!(r.done.len(), 2);
+    }
+
+    /// vstack#185: a receiver that opens (or starts over) between a picture and its state counts no
+    /// gap before its own first picture, so the state may tell none there.
+    #[test]
+    fn a_state_before_the_first_picture_is_not_taken() {
+        let (mut a, mut r) = (FrameAssembler::new(), Rec::default());
+        let tc = |k: u64| 900_000_000 + k * 10_000_000 / super::super::JXS_FPS;
+        let state = |k: u64, sent: u32| SenderState {
+            camera_id: 5,
+            signal: None,
+            sent,
+            first_100ns: tc(0),
+            timecode_100ns: tc(k),
+        };
+        a.on_sender_state(state(0, 1));
+        assert_eq!(a.sender_says(), None);
+        // slot 1 is lost
+        push(&mut a, &frame(tc(2), &[20])[0][0], 0, &mut r);
+        a.on_sender_state(state(2, 3));
+        assert_eq!(a.sender_says(), Some(SenderSays::default()));
+        assert_eq!(a.frames_skipped(), 0);
+    }
+
+    /// vstack#185: the sender's states end with its clock's step, or its later ones would all look
+    /// overtaken until the clock is there again; the counts go on.
+    #[test]
+    fn a_clock_step_back_starts_the_senders_account_over() {
+        let (mut a, mut r) = (FrameAssembler::new(), Rec::default());
+        let step = 10_000_000 / super::super::JXS_FPS;
+        let mut sent = 0;
+        let mut picture = |a: &mut FrameAssembler, tc: u64| {
+            sent += 1;
+            push(a, &frame(tc, &[20])[0][0], 0, &mut r);
+            a.on_sender_state(SenderState {
+                camera_id: 5,
+                signal: Some(true),
+                sent,
+                first_100ns: 900_000_000,
+                timecode_100ns: tc,
+            });
+            a.sender_says().map(|s| (s.left_out, s.lost))
+        };
+        for k in [0, 1, 3, 4] {
+            picture(&mut a, 900_000_000 + k * step);
+        }
+        assert_eq!(a.sender_says().map(|s| s.left_out), Some(1));
+        // 10 s back; its first picture comes without its state
+        let back = |k: u64| 800_000_000 + k * step;
+        push(&mut a, &frame(back(0), &[20])[0][0], 0, &mut Rec::default());
+        assert_eq!(a.sender_says(), None);
+        assert_eq!(picture(&mut a, back(1)), Some((1, 0)));
+        assert_eq!(picture(&mut a, back(3)), Some((2, 0)));
+        assert_eq!(picture(&mut a, back(4)), Some((2, 0)));
+        assert_eq!(a.frames_skipped(), 2);
     }
 
     #[test]
