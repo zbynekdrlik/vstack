@@ -340,11 +340,11 @@ mod tests {
 
     #[test]
     fn a_picture_the_second_pass_completes_stays_on_the_fast_way_187() {
-        // the plain pass alone misses codes here, the Otsu pass reads them all
-        let img = real("burn-unreadable", "cam1-frame-225.png");
-        let (path, shown) = read(&img, &[(STRIH, 1), (OLDER, 2)]);
+        // the plain pass misses this camera's burn and nothing else, the Otsu pass reads it
+        let img = real("burn-unreadable", "cam1-frame-4051.png");
+        let (path, shown) = read(&img, &[(CAM1, 1), (STRIH, 1), (OLDER, 2)]);
         assert_eq!(path, DecodePath::Fast);
-        assert_eq!((shown[&STRIH], shown[&OLDER]), (1, 2), "{shown:?}");
+        assert_eq!(shown, BTreeMap::from([(CAM1, 1), (STRIH, 1), (OLDER, 2)]));
     }
 
     #[test]
