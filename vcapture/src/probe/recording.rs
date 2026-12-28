@@ -784,7 +784,9 @@ pub fn analyze_recording_with_grouped_burns_optical(
             mandatory_burns,
             any_of_burns,
             min_distinct_optical,
-            ..Default::default()
+            known: &[],
+            skip: 0,
+            max_frames: None,
         },
     )
 }
@@ -803,15 +805,17 @@ pub fn analyze_recording_head(
         path,
         Analysis {
             mandatory_burns,
+            any_of_burns: &[],
             min_distinct_optical,
+            known: &[],
+            skip: 0,
             max_frames: Some(max_frames),
-            ..Default::default()
         },
     )
 }
 
 /// Which pictures one analysis of a recording reads, and what the #207 gate asks of each.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Analysis<'a> {
     pub mandatory_burns: &'a [u32],
     pub any_of_burns: &'a [u32],

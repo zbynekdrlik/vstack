@@ -169,6 +169,14 @@ mod tests {
     }
 
     #[test]
+    fn the_count_goes_back_to_where_it_was_187() {
+        for count in [5, 0] {
+            set_burn_echo_rejection_count(count);
+            assert_eq!(burn_echo_rejection_count(), count);
+        }
+    }
+
+    #[test]
     fn a_crop_read_maps_back_through_offset_and_scale_1367() {
         // A #202 tile: cropped at (0, 594), upscaled from 800x486 to 1280x777 (1/1.6 each way).
         let r = at(p(911_002, 1), 300.0, 480.0).in_frame(0, 594, 800.0 / 1280.0, 486.0 / 777.0);

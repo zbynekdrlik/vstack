@@ -18242,6 +18242,33 @@ mod tests {
     }
 
     #[test]
+    fn a_fused_recording_is_read_whole_and_a_missing_one_not_at_all_187() {
+        use super::decode_for_grouped;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("strih.mkv");
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=320x240:r=30",
+            ])
+            .args(["-frames:v", "2", "-c:v", "ffv1"])
+            .arg(&file)
+            .status()
+            .expect("ffmpeg");
+        assert!(made.success());
+        let read = |path| decode_for_grouped(path, &[super::BURN_RUN_ID_STRIH], &[], None).unwrap();
+        let strih = read(Some(&file)).expect("the strih's recording");
+        let pictures: Vec<u64> = strih.frames.iter().map(|f| f.frame_index).collect();
+        assert_eq!(pictures, [0, 1]);
+        assert_eq!(strih.rec_path.as_deref(), Some(file.as_path()));
+        assert!(read(None).is_none());
+    }
+
+    #[test]
     fn run_merge_accepts_an_imag_partial_461() {
         use super::run_merge;
         use camera_box::probe::recording_partial::RecordingPartial;

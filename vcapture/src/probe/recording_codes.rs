@@ -106,7 +106,9 @@ pub fn analyze_recording_by_its_codes(
         mandatory_burns,
         any_of_burns: cameras,
         min_distinct_optical,
-        ..Default::default()
+        known: &[],
+        skip: 0,
+        max_frames: None,
     };
     read_by_the_first(path, asked, HEAD_PICTURES)
 }
@@ -161,7 +163,13 @@ mod tests {
     use super::*;
     use crate::burn_regions::{slot_rect, BurnSlot};
     use crate::probe::burn_echo::NodeBurnGate;
-    use crate::probe::qr::{decode_qr_luma_all_fast_then_robust_gated, DecodePath};
+    use crate::probe::qr::{
+        decode_path_counts, decode_qr_luma_all_fast_then_robust_gated,
+        decode_qr_luma_all_fast_then_robust_grouped_optical, render_payload_qr, DecodePath,
+    };
+    use crate::probe::recording::{
+        analyze_recording_head, analyze_recording_with_grouped_burns_optical,
+    };
     use crate::probe::recording_latency::{
         AUX_TICK_RUN_ID as MARK, BURN_RUN_ID_CAM1 as CAM1, BURN_RUN_ID_CAM2 as CAM2,
         BURN_RUN_ID_CAM3 as CAM3, BURN_RUN_ID_CAM5 as CAM5, BURN_RUN_ID_CG as CG,
@@ -401,7 +409,10 @@ mod tests {
         let asked = Analysis {
             mandatory_burns: &[STRIH],
             any_of_burns: &[CAM1, CAM2],
-            ..Default::default()
+            min_distinct_optical: None,
+            known: &[],
+            skip: 0,
+            max_frames: None,
         };
         let as_asked = analyze_frames(&file, asked).expect("the recording as asked");
         let cameras: Vec<Vec<u32>> = as_asked
@@ -421,12 +432,63 @@ mod tests {
         // recording that is shorter than the start it is asked for
         for head in [1, 2, 10] {
             set_burn_echo_rejection_count(0);
-            assert_eq!(
-                read_by_the_first(&file, asked, head).expect("the recording by its codes"),
-                as_asked,
-                "after {head} pictures"
-            );
+            let by_codes = read_by_the_first(&file, asked, head).expect("by its codes");
+            assert_eq!(by_codes, as_asked, "after {head} pictures");
             assert_eq!(burn_echo_rejection_count(), echoes, "after {head} pictures");
         }
+    }
+
+    /// A small picture with these numbers of the painter, side by side.
+    fn painted(numbers: &[u32]) -> GrayImage {
+        let mut img = GrayImage::from_pixel(480, 240, image::Luma([255]));
+        for (x, &frame_id) in [20, 260].into_iter().zip(numbers) {
+            let payload = Payload {
+                run_id: OLDER,
+                frame_id,
+                gen_ts_ns: 1,
+            };
+            image::imageops::replace(&mut img, &render_payload_qr(&payload, 200), x, 20);
+        }
+        img
+    }
+
+    fn ticks(frames: Result<Vec<RecordingFrame>>) -> Vec<(u64, Option<u32>)> {
+        let frames = frames.expect("a read recording");
+        frames.iter().map(|f| (f.frame_index, f.tick)).collect()
+    }
+
+    #[test]
+    fn every_way_into_a_recording_reads_its_pictures_187() {
+        let (first, second) = (painted(&[7]), painted(&[8]));
+        let alone =
+            decode_qr_luma_all_fast_then_robust_grouped_optical(first.clone(), &[], &[], None);
+        assert_eq!(runs(&alone), BTreeMap::from([(OLDER, 1)]));
+
+        let dir = recording(&[&first, &second]);
+        let file = dir.path().join("recording.mkv");
+        let both = [(0, Some(7)), (1, Some(8))];
+        let by_codes = analyze_recording_by_its_codes(&file, &[], &[], None);
+        assert_eq!(ticks(by_codes), both);
+        let grouped = analyze_recording_with_grouped_burns_optical(&file, &[], &[], None);
+        assert_eq!(ticks(grouped), both);
+        let head = analyze_recording_head(&file, 1, &[], None);
+        assert_eq!(ticks(head), both[..1]);
+    }
+
+    #[test]
+    fn only_the_first_pictures_wait_for_a_camera_that_does_not_burn_187() {
+        let pictures = [[7, 8], [9, 10], [11, 12]].map(|n| painted(&n));
+        let dir = recording(&pictures.each_ref());
+        let asked = Analysis {
+            mandatory_burns: &[],
+            any_of_burns: &CAMERAS,
+            min_distinct_optical: None,
+            known: &[],
+            skip: 0,
+            max_frames: None,
+        };
+        let frames = read_by_the_first(&dir.path().join("recording.mkv"), asked, 1);
+        assert_eq!(ticks(frames), [(0, Some(8)), (1, Some(10)), (2, Some(12))]);
+        assert_eq!(decode_path_counts(), (2, 1), "(fast, robust)");
     }
 }
