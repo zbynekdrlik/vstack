@@ -20,8 +20,8 @@ pub const WRONG_FOR: Duration = Duration::from_secs(60);
 /// The fault in one sentence, for the status and the log.
 pub fn sentence(fps: f64) -> String {
     format!(
-        "the camera's pictures come at {fps:.1} a second, the rig needs 59.94 or 60: check the \
-         rate set in the camera"
+        "the camera's pictures come at {fps:.1} a second, the rig needs 59.94 or 60: the camera is \
+         set to another rate, or its card loses or doubles pictures"
     )
 }
 
@@ -30,7 +30,7 @@ pub fn sentence(fps: f64) -> String {
 pub struct CameraRate(Duration);
 
 impl CameraRate {
-    /// Whether the camera is set to a rate that the rig cannot use.
+    /// Whether the pictures come at a rate that the rig cannot use.
     pub fn wrong(&self) -> bool {
         self.0 >= WRONG_FOR
     }

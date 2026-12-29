@@ -382,23 +382,18 @@ mod hw {
             card.acquire_master_lock()
                 .context("acquire DRM master (is another compositor holding the CRTC?)")?;
 
-            // Detaching fbcon keeps the kernel's console off the CRTC. Best effort: if there is
-            // no fbcon (already detached / headless) this is a no-op. Only once the card is ours
-            // (vstack#189): a card that another program holds is asked for again and again, and
-            // the console must not go off and on each time.
-            let detached_fbcon = super::fbcon::detach().unwrap_or(false);
-
             // `Self`, and so its `Drop` cleanup, exists only once everything worked. A failure
             // from here on (e.g. no canvas-matching mode) has to give back what was taken, in
             // Drop's order, or the live HDMI console stays orphaned while the caller "falls back
             // to fbdev". (Closing the card alone does NOT drop master cleanly on all kernels.)
+            let mut detached_fbcon = false;
             Self::build(
                 card,
                 fb_device,
                 canvas_w,
                 canvas_h,
                 mode_refresh_mhz,
-                detached_fbcon,
+                &mut detached_fbcon,
             )
             .map_err(|(card, e)| {
                 if let Err(re) = card.release_master_lock() {
@@ -419,7 +414,8 @@ mod hw {
             })
         }
 
-        /// The CRTC/mode/buffer setup. On error returns the `Card` back so the
+        /// The CRTC/mode/buffer setup; `detached_fbcon` = whether it took the console off, which
+        /// the caller puts back on an error. On error returns the `Card` back so the
         /// caller can release master (we can't run `?` and still hand the card
         /// back, so map each step's error to `(card, err)`).
         fn build(
@@ -428,7 +424,7 @@ mod hw {
             canvas_w: u32,
             canvas_h: u32,
             mode_refresh_mhz: u32,
-            detached_fbcon: bool,
+            detached_fbcon: &mut bool,
         ) -> std::result::Result<Self, (Card, anyhow::Error)> {
             macro_rules! tryc {
                 ($e:expr) => {
@@ -499,6 +495,12 @@ mod hw {
                 }
             };
 
+            // Detaching fbcon keeps the kernel's console off the CRTC. Best effort: if there is
+            // no fbcon (already detached / headless) this is a no-op. Only here, when nothing but
+            // the scanout is left (vstack#189): the cards are asked again every second, and the
+            // console must not go off and on each time.
+            *detached_fbcon = super::fbcon::detach().unwrap_or(false);
+
             // Initial scanout: BO 0.
             if let Err(e) = card
                 .set_crtc(crtc, Some(slot0.fb), (0, 0), &[connector], Some(mode))
@@ -539,7 +541,7 @@ mod hw {
                 stale: Stale::default(),
                 front: 0,
                 phase_locked,
-                detached_fbcon,
+                detached_fbcon: *detached_fbcon,
                 held_master: true,
                 fb_device: fb_device.to_string(),
             })

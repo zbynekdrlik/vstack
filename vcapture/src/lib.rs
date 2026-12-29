@@ -60,7 +60,7 @@ pub mod ndi_display;
 #[cfg(target_os = "linux")]
 pub mod operator_screen;
 
-// #464 — the pure Auto-fallback PRESENTER decision (`resolve_presenter_kind`), extracted out of
+// #464, vstack#189 — which presenter the test painter gets and which graphics card, without
 // `probe::presenter::open_presenter`'s hardware I/O. No probe deps, so it unit-tests Tier-0;
 // `probe::presenter` re-exports `PresenterKind` from here so every existing
 // `probe::presenter::PresenterKind` reference keeps compiling unchanged.

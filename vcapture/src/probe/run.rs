@@ -562,6 +562,11 @@ pub fn run_paint_only(cfg: &RunConfig) -> Result<u64> {
             .with_context(|| format!("write painter log {path}"))?;
         tracing::info!(path = %path, ticks = emitted_vec.len(), "painter log written");
     }
+    // vstack#189: the card was another program's for the whole run. A stop meanwhile is no fault.
+    anyhow::ensure!(
+        painted > 0 || crate::shutdown::is_shutdown_requested(),
+        "the run is over and no picture was painted"
+    );
     Ok(painted)
 }
 

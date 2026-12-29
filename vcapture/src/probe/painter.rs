@@ -260,6 +260,24 @@ fn paint_one_frame(
     Ok((logical_id, gen_ts_ns, flip_ts_ns))
 }
 
+/// Wait `pause` for a graphics card that another program holds (vstack#189): the wedge watchdog
+/// hears that this is no wedge. Returns whether the run goes on.
+fn wait_for_card(
+    heartbeat: &AtomicU64,
+    start: Instant,
+    stop: &AtomicBool,
+    pause: Duration,
+) -> bool {
+    let alive = || heartbeat.store(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    alive();
+    std::thread::sleep(pause);
+    alive();
+    crate::shutdown::painter_should_continue(
+        stop.load(Ordering::Relaxed),
+        crate::shutdown::is_shutdown_requested(),
+    )
+}
+
 /// Paint until `stop` is set; returns how many frames were painted. With `emitted`, records
 /// `(frame_id, gen_ts_ns, flip_ts_ns)` of every one: 24 bytes a frame, ~124 MB a day, so only a
 /// run that reads the list passes it (vstack#95; the permanent painter unit runs for months).
@@ -276,10 +294,11 @@ fn paint_one_frame(
 ///
 /// `heartbeat` is #936's painter-wedge watchdog progress marker (see
 /// `crate::painter_wedge`'s module doc): stamped with the monotonic elapsed-since-`start` ns
-/// immediately after every successful `paint_one_frame()` call, unconditional on `dual_qr`/
-/// `audio_marker` — a SEPARATE watchdog thread (spawned by the caller, `probe::run`) polls it and
-/// forces the process to exit loudly the moment it goes stale, because a genuine DRM/KMS kernel
-/// hang can leave this whole thread parked in an uninterruptible wait that no signal can preempt.
+/// immediately after every successful `paint_one_frame()` call and in the wait for a card that
+/// another program holds, unconditional on `dual_qr`/`audio_marker` — a SEPARATE watchdog thread
+/// (spawned by the caller, `probe::run`) polls it and forces the process to exit loudly the moment
+/// it goes stale, because a genuine DRM/KMS kernel hang can leave this whole thread parked in an
+/// uninterruptible wait that no signal can preempt.
 pub fn run_painter(
     params: PaintParams,
     start: Instant,
@@ -303,16 +322,7 @@ pub fn run_painter(
         params.canvas_w,
         params.canvas_h,
         params.mode_refresh_mhz,
-        // vstack#189: the graphics card is another program's: no wedge, and the run may end meanwhile
-        &mut || {
-            heartbeat.store(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            std::thread::sleep(CARD_ASK_AGAIN);
-            heartbeat.store(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            crate::shutdown::painter_should_continue(
-                stop.load(Ordering::Relaxed),
-                crate::shutdown::is_shutdown_requested(),
-            )
-        },
+        &mut || wait_for_card(&heartbeat, start, &stop, CARD_ASK_AGAIN),
     )?
     else {
         tracing::info!("painter: the run ended before the graphics card was free, nothing painted");
@@ -432,10 +442,22 @@ pub fn run_painter(
 
 #[cfg(test)]
 mod tests {
-    use super::{paint_one_frame, vernier_ids, PaintParams, PaintState};
+    use super::{paint_one_frame, vernier_ids, wait_for_card, PaintParams, PaintState};
     use crate::probe::presenter::{Presenter, PresenterKind};
     use anyhow::Result;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, Instant};
+
+    /// vstack#189: the watchdog ends the program after 3 s without a sign of life.
+    #[test]
+    fn the_wait_for_a_card_is_no_wedge_and_ends_with_the_run() {
+        let (heartbeat, stop) = (AtomicU64::new(0), AtomicBool::new(false));
+        let (start, pause) = (Instant::now(), Duration::from_millis(20));
+        assert!(wait_for_card(&heartbeat, start, &stop, pause));
+        assert!(heartbeat.load(Ordering::Relaxed) >= pause.as_nanos() as u64);
+        stop.store(true, Ordering::Relaxed);
+        assert!(!wait_for_card(&heartbeat, start, &stop, pause));
+    }
 
     /// A fake presenter whose `present()` SLEEPS — modelling the KMS vblank-wait. The frame
     /// is "on screen" only when present() returns, so a correctly-ordered painter stamps
