@@ -419,7 +419,12 @@ fn a_library_that_ends_the_program_at_its_first_receiver_is_found_out_too() {
 fn a_library_that_works_is_not_blamed_for_what_comes_later() {
     let test = "library::a_library_that_works_is_not_blamed_for_what_comes_later";
     let Some(there) = rig(test) else { return };
+    there.put("away");
     let mut program = there.start("nstack");
+    program.says("is in the network over NDI");
+    there.until_it_is_trusted();
+    // Its first picture is a trial of its own.
+    there.take("away");
     let picture = program.sends("nstack", "picture");
     there.until_it_is_trusted();
     assert!(ago(&picture[4]) >= 3.0, "it was on trial for too short");
