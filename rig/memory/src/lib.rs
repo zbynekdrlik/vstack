@@ -2,12 +2,14 @@
 //! Without it the kernel puts parts of it on the disk when another program takes a lot, and a picture
 //! that needs them waits for the disk: on 27.12.2026 up to two seconds (vswitcher#80).
 //!
-//! A program calls [`keep`] once, before anything else in `main`. The computer has to allow it:
+//! A program calls [`keep`] once in `main`, first thing after its log is set up: the log says whether it
+//! could. The computer has to allow it:
 //!
 //! - `LimitMEMLOCK=infinity` in the unit of the program. A unit of a user cannot have more than its
 //!   `user@.service`, so that one needs it too: `[Service]` and `LimitMEMLOCK=infinity` in
-//!   `/etc/systemd/system/user@.service.d/`, from the next start of the computer or of
-//!   `user@UID.service` on. With any other limit nothing is kept.
+//!   `/etc/systemd/system/user@.service.d/`. That holds from the next start of the computer on, or
+//!   after `systemctl daemon-reload` from that of `user@UID.service`. With any other limit nothing is
+//!   kept.
 //! - `MemorySwapMax=0` in the unit of the program, for what it does before that and where the limit is
 //!   not lifted. By itself that is not enough: the code of the program is not swapped but read again
 //!   from its file.
