@@ -152,8 +152,19 @@ fn write(
     busy.with(|| file.make_sure())
 }
 
+impl Later {
+    /// Why the thread writes no more.
+    fn failure(&self) -> Option<io::Error> {
+        let (kind, why) = self.failed.get()?;
+        Some(io::Error::new(*kind, why.as_str()))
+    }
+}
+
 impl Write for Later {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Some(why) = self.failure() {
+            return Err(why);
+        }
         let room = PIECE - self.piece.bytes.len();
         let bytes = &bytes[..bytes.len().min(room)];
         self.piece.bytes.extend(bytes);
@@ -174,9 +185,9 @@ impl Write for Later {
             bytes: Vec::new(),
         };
         let sent = self.pieces.send(mem::replace(&mut self.piece, next));
-        sent.map_err(|_| match self.failed.get() {
-            Some((kind, why)) => io::Error::new(*kind, why.as_str()),
-            None => io::Error::other("the thread of the disk is gone"),
+        sent.map_err(|_| {
+            let gone = || io::Error::other("the thread of the disk is gone");
+            self.failure().unwrap_or_else(gone)
         })
     }
 }
