@@ -5,12 +5,12 @@
 //!
 //! Selecting the presenter at runtime keeps the harness working everywhere it
 //! did before: KMS needs DRM master (which detaches the live console) and a
-//! `/dev/dri/card*` it can drive; where that is unavailable the painter falls
-//! back to fbdev with no behaviour change.
+//! `/dev/dri/card*` it can drive. A card that another program holds is waited for
+//! (vstack#189); where there is no usable card the painter falls back to fbdev.
 
 use crate::colour_scale::Rect;
 use crate::probe::fb::VsyncFb;
-use anyhow::Result;
+use anyhow::{bail, Result};
 
 // #464: `PresenterKind` (+ its `parse`) and the pure Auto-fallback decision
 // `resolve_presenter_kind` now live at the crate root (`crate::presenter_kind`) — a Tier-0
@@ -93,6 +93,10 @@ fn beside(drm_device: &str) -> Vec<String> {
 /// capture rate; #1179 overrides it, e.g. 100_000 for the 2560x1080@100
 /// experiment: the mode-SELECTION target only, never the phase-lock reference).
 ///
+/// Both `Auto` and `Kms` ask every card there is, and wait for one that another program holds
+/// ([`take_card`](crate::presenter_kind::take_card)). When no card can be used `Kms` is an error and
+/// `Auto` falls back to fbdev; the log says which path it landed on.
+///
 /// `wait` waits a moment and says whether to go on; `None` = it said no.
 #[cfg(target_os = "linux")]
 pub fn open_presenter(
@@ -108,36 +112,49 @@ pub fn open_presenter(
     use crate::probe::kms::KmsPresenter;
     // #660: `fb_device` is passed to the KMS path too, so its `Drop` can blank that device before
     // it releases DRM master (see `crate::fb_blank`). KMS itself never reads or writes it.
-    let mut open =
+    let open =
         |card: &str| KmsPresenter::open(card, fb_device, canvas_w, canvas_h, mode_refresh_mhz);
-    match kind {
-        PresenterKind::Fbdev => Ok(Some(Box::new(VsyncFb::open(fb_device)?))),
-        PresenterKind::Kms => Ok(Some(Box::new(open(drm_device)?))),
-        PresenterKind::Auto => {
-            match take_card(drm_device, || beside(drm_device), open, |_| wait()) {
-                CardSearch::Taken { presenter, card } => {
-                    // #854: `/dev/dri/cardN` numbering is no stable ABI (cam2: card1 on
-                    // 2026-07-04, card0 by 2026-07-28, after a kernel update)
-                    if card != drm_device {
-                        tracing::warn!(
-                            "presenter: configured DRM device {drm_device} unavailable, found a \
-                             working KMS device at {card} instead -- /dev/dri card numbering has \
-                             likely shifted (#854); update --drm-device to stop relying on this \
-                             fallback"
-                        );
-                    }
-                    tracing::info!("presenter: using DRM/KMS page-flip ({card})");
-                    Ok(Some(Box::new(presenter)))
-                }
-                CardSearch::Refused(why) => {
-                    tracing::warn!(
-                        "presenter: DRM/KMS unavailable ({why}), falling back to fbdev ({fb_device})"
-                    );
-                    Ok(Some(Box::new(VsyncFb::open(fb_device)?)))
-                }
-                CardSearch::Stopped => Ok(None),
+    if kind == PresenterKind::Fbdev {
+        return Ok(Some(Box::new(VsyncFb::open(fb_device)?)));
+    }
+    let search = take_card(
+        drm_device,
+        || beside(drm_device),
+        open,
+        |news| {
+            if let Some(cards) = news {
+                tracing::warn!(
+                    "presenter: another program holds the graphics card ({cards}); no picture \
+                     until it is free, waiting for it (vstack#189)"
+                );
             }
+            wait()
+        },
+    );
+    match search {
+        CardSearch::Taken { presenter, card } => {
+            // #854: `/dev/dri/cardN` numbering is no stable ABI (cam2: card1 on 2026-07-04, card0
+            // by 2026-07-28, after a kernel update)
+            if card != drm_device {
+                tracing::warn!(
+                    "presenter: configured DRM device {drm_device} unavailable, found a working KMS \
+                     device at {card} instead -- /dev/dri card numbering has likely shifted (#854); \
+                     update --drm-device to stop relying on this fallback"
+                );
+            }
+            tracing::info!("presenter: using DRM/KMS page-flip ({card})");
+            Ok(Some(Box::new(presenter)))
         }
+        CardSearch::Refused(why) => match resolve_presenter_kind(kind, false).kind {
+            PresenterKind::Kms => bail!("presenter: no graphics card can be used ({why})"),
+            _ => {
+                tracing::warn!(
+                    "presenter: DRM/KMS unavailable ({why}), falling back to fbdev ({fb_device})"
+                );
+                Ok(Some(Box::new(VsyncFb::open(fb_device)?)))
+            }
+        },
+        CardSearch::Stopped => Ok(None),
     }
 }
 
@@ -153,7 +170,7 @@ pub fn open_presenter(
     _wait: &mut dyn FnMut() -> bool,
 ) -> Result<Option<Box<dyn Presenter>>> {
     match kind {
-        PresenterKind::Kms => anyhow::bail!("DRM/KMS presenter is Linux-only"),
+        PresenterKind::Kms => bail!("DRM/KMS presenter is Linux-only"),
         _ => Ok(Some(Box::new(VsyncFb::open(fb_device)?))),
     }
 }

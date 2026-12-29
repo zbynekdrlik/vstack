@@ -26,6 +26,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// vstack#189: how long after a refusal a graphics card that another program holds is asked for
+/// again. Well below the wedge watchdog's limit, which runs during the wait too.
+const CARD_ASK_AGAIN: Duration = Duration::from_secs(1);
+const _: () =
+    assert!(CARD_ASK_AGAIN.as_secs() * 2 < crate::painter_wedge::PAINTER_WEDGE_THRESHOLD_S as u64);
+
 /// #68: the strictly-next wall-clock frame boundary at or after `now_ns`, for a
 /// frame period of `period_ns`. Pure pacing math (mirrors vstack:av/ndi/src/ndi.rs's genlock
 /// `next_boundary_100ns`): the painter must advance ids on the SAME absolute
@@ -297,9 +303,19 @@ pub fn run_painter(
         params.canvas_w,
         params.canvas_h,
         params.mode_refresh_mhz,
-        &mut || false,
+        // vstack#189: the graphics card is another program's: no wedge, and the run may end meanwhile
+        &mut || {
+            heartbeat.store(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            std::thread::sleep(CARD_ASK_AGAIN);
+            heartbeat.store(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            crate::shutdown::painter_should_continue(
+                stop.load(Ordering::Relaxed),
+                crate::shutdown::is_shutdown_requested(),
+            )
+        },
     )?
     else {
+        tracing::info!("painter: the run ended before the graphics card was free, nothing painted");
         return Ok(0);
     };
     // #936 review follow-up: seed the heartbeat the INSTANT open_presenter() succeeds, before the

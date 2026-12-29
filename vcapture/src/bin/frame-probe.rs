@@ -19,13 +19,14 @@ struct Args {
     /// Framebuffer device (HDMI out, fbdev presenter fallback)
     #[arg(long, default_value = "/dev/fb0")]
     fb_device: String,
-    /// DRM card device for the KMS page-flip presenter (#79). The tear-free 1:1
-    /// vblank-locked path; falls back to the fbdev framebuffer when KMS can't
-    /// take DRM master (see --presenter).
+    /// DRM card device for the KMS page-flip presenter (#79), the tear-free 1:1
+    /// vblank-locked path. The first one asked; the others beside it follow.
     #[arg(long, default_value = "/dev/dri/card1")]
     drm_device: String,
-    /// Presenter: auto (KMS page-flip, fall back to fbdev) | kms (force DRM,
-    /// tear-free 1:1) | fbdev (force the #68 single-buffer vsync-gated write).
+    /// Presenter: auto (KMS page-flip, fall back to fbdev when no card can be
+    /// used) | kms (DRM or an error, tear-free 1:1) | fbdev (force the #68
+    /// single-buffer vsync-gated write). auto and kms wait for a card that
+    /// another program holds, for as long as it does (vstack#189).
     /// KMS paces the painter on the HDMI vblank (one id per flip, 60fps 1:1) so
     /// --paint-fps is ignored under kms/auto-on-kms.
     #[arg(long, default_value = "auto")]

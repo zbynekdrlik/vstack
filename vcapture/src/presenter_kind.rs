@@ -30,9 +30,11 @@ use anyhow::Result;
 /// reference keeps compiling unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresenterKind {
-    /// Try KMS first; fall back to fbdev if DRM master can't be taken (#79).
+    /// KMS, waiting for a card that another program holds (vstack#189); fbdev when no card can be
+    /// used at all (#79).
     Auto,
-    /// Force the DRM/KMS page-flip presenter (error if it can't be opened).
+    /// Force the DRM/KMS page-flip presenter: found and waited for as in `Auto`, an error when no
+    /// card can be used.
     Kms,
     /// Force the fbdev `/dev/fb0` presenter (the #68 path).
     Fbdev,
@@ -145,7 +147,11 @@ pub struct RefusedCards(Vec<(String, anyhow::Error)>);
 impl RefusedCards {
     /// Whether another program holds one of them: it is free again once that program ends.
     pub fn busy(&self) -> bool {
-        false
+        self.0.iter().any(|(_, why)| {
+            why.chain()
+                .filter_map(|e| e.downcast_ref::<std::io::Error>())
+                .any(|e| e.kind() == std::io::ErrorKind::ResourceBusy)
+        })
     }
 }
 
@@ -170,36 +176,43 @@ pub enum CardSearch<P> {
     Stopped,
 }
 
-/// Take a graphics card for the picture (vstack#189): the `configured` one, else one of those
-/// `beside` it.
+/// Take a graphics card for the picture: the `configured` one, else one of those `beside` it, by
+/// number.
+///
+/// While another program holds one of them they are asked again after each `wait`, for as long as it
+/// takes (vstack#189: a film held cam2's card for hours, and a painter that had gone over to
+/// `/dev/fb0` meanwhile wrote into the shown picture for good after it). Nothing is lost by it:
+/// the monitor shows what the program with the card draws, never `/dev/fb0`.
+///
+/// `wait` waits a moment and says whether to go on. It gets the cards' errors when they are new.
 pub fn take_card<P>(
     configured: &str,
     beside: impl Fn() -> Vec<String>,
     mut open: impl FnMut(&str) -> Result<P>,
     mut wait: impl FnMut(Option<&RefusedCards>) -> bool,
 ) -> CardSearch<P> {
-    let first = match open(configured) {
-        Ok(presenter) => {
-            return CardSearch::Taken {
-                presenter,
-                card: configured.to_string(),
+    let mut said = None;
+    loop {
+        let mut others = order_drm_card_candidates(&beside());
+        others.retain(|card| card != configured);
+        let mut refused = Vec::new();
+        for card in std::iter::once(configured.to_string()).chain(others) {
+            match open(&card) {
+                Ok(presenter) => return CardSearch::Taken { presenter, card },
+                Err(why) => refused.push((card, why)),
             }
         }
-        Err(e) => e,
-    };
-    for card in order_drm_card_candidates(&beside()) {
-        if card == configured {
-            continue;
+        let refused = RefusedCards(refused);
+        if !refused.busy() {
+            return CardSearch::Refused(refused);
         }
-        if let Ok(presenter) = open(&card) {
-            return CardSearch::Taken { presenter, card };
+        let why = Some(refused.to_string());
+        let news = (said != why).then_some(&refused);
+        if !wait(news) {
+            return CardSearch::Stopped;
         }
+        said = why;
     }
-    let refused = RefusedCards(vec![(configured.to_string(), first)]);
-    if refused.busy() && !wait(Some(&refused)) {
-        return CardSearch::Stopped;
-    }
-    CardSearch::Refused(refused)
 }
 
 #[cfg(test)]
