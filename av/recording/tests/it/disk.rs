@@ -144,13 +144,20 @@ fn a_disk_that_stands_for_seconds_stops_nobody() {
     assert_eq!(times(&is, 0).len(), 3 * RATE);
 }
 
-/// Puts in pictures until the film, which has so many seconds, says why it does not go on.
+/// Puts in pictures until the film, which has so many seconds, says why it does not go on. It says so
+/// for each one after that, too.
 fn failure(mut film: Film, seconds: usize) -> io::Error {
     let until = Instant::now() + LIMIT;
     for n in seconds.. {
         match second(&mut film, n) {
             Ok(()) => assert!(Instant::now() < until, "it is never told"),
-            Err(Error::Disk(why)) => return why,
+            Err(Error::Disk(why)) => {
+                for n in (n + 1) * RATE..(n + 2) * RATE {
+                    let again = film.picture(time(n), false, H264.unit(1).0);
+                    assert_eq!(again.unwrap_err().to_string(), why.to_string());
+                }
+                return why;
+            }
             Err(other) => panic!("{other}"),
         }
     }
