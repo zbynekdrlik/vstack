@@ -346,11 +346,12 @@ async fn answer(State(web): State<Web>, Path(page): Path<String>) -> Response {
              document.body.style.background = heard > 0.9 && heard % 1 < 0.1 ? 'blue' : 'red'; \
              requestAnimationFrame(draw) })()",
         ),
-        // It goes to another page, which goes back to it. It can come back as it was, still playing.
+        // It goes to another page, which goes back to it. It turns blue when it came back as it was, still
+        // playing, and was not loaded again.
         ("returns", _) => plays(
-            "left.value = 0.5; right.value = 0.125; addEventListener('pageshow', () => { \
-             if (sessionStorage.went) document.body.style.background = 'blue'; \
-             else setTimeout(() => { sessionStorage.went = 1; location = 'back' }, 500) })",
+            "left.value = 0.5; right.value = 0.125; addEventListener('pageshow', it => { \
+             if (it.persisted) document.body.style.background = 'blue'; \
+             else setTimeout(() => location = 'back', 500) })",
         ),
         ("back", _) => script("setTimeout(() => history.back(), 500)"),
         // A sound of 30 ms every 3 seconds.

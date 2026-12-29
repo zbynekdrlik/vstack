@@ -15,7 +15,7 @@ How to use it is in the documentation of the two crates (`av/web/src/lib.rs`,
 - **Every version bump has a third place:** `version` in `av/web/chromium/Cargo.toml`, then there
   `cargo update -p web-chromium -p web-source -p rig-core --offline`.
 - **What `Pages` decides goes into `web-source`,** where it is tested without a browser and under the
-  mutation tests. What `web-chromium` does is shown by its browser test, about 105 s, most of them waiting.
+  mutation tests. What `web-chromium` does is shown by its browser test, about two minutes, most of them waiting.
 - **`cef` is pinned to one version,** because another one is another Chromium. The applications have to
   name the same.
 - **`Ticks::now()` counts in 100 ns and `grid_ns` in ns.** Chromium's header says that the time of a sound
