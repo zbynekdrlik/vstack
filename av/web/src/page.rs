@@ -644,6 +644,41 @@ mod tests {
     }
 
     #[test]
+    fn a_new_page_is_shown_also_when_no_sound_works() {
+        // The first one, a reload that somebody wants, and one because its server was away.
+        let mut t = Test::new();
+        t.want("http://a/", 0);
+        assert_eq!(t.opens().0, Tab(1));
+        let mute = |t: &mut Test, tab| t.page.mute(tab, "its sound broke", t.now);
+        mute(&mut t, Tab(1));
+        t.loads(Tab(1));
+        assert_eq!(t.step(), Some(Order::DrawAgain(Tab(1))));
+
+        t.want("http://a/", 1);
+        assert_eq!(t.opens().0, Tab(2));
+        mute(&mut t, Tab(2));
+        t.loads(Tab(2));
+        t.wait(SETTLED);
+        assert_eq!(t.step(), Some(Order::DrawAgain(Tab(2))));
+
+        // It is tried again for the sound. One that has none either is no better than what is shown.
+        t.wait(SOON - SETTLED);
+        assert_eq!(t.opens().0, Tab(3));
+        mute(&mut t, Tab(3));
+        assert!(!t.page.has(Tab(3)) && t.shown() == Some(Tab(2)));
+
+        for is_there in [false, false, true] {
+            t.page.tried("http://a/", is_there);
+        }
+        t.wait(LATER);
+        assert_eq!(t.opens().0, Tab(4));
+        mute(&mut t, Tab(4));
+        t.loads(Tab(4));
+        t.wait(SETTLED);
+        assert_eq!(t.step(), Some(Order::DrawAgain(Tab(4))));
+    }
+
+    #[test]
     fn a_page_whose_loading_never_ends_is_shown() {
         let mut t = Test::new();
         t.want("http://a/", 0);
