@@ -168,6 +168,23 @@ fn sound_that_comes_at_another_time_is_not_left_out_and_not_sent_twice() {
     assert!(is_whole(&bench.shows("Program", Some("program"), 5)));
 }
 
+/// The furthest that a slot's sound can be put off, and back.
+#[test]
+fn sound_that_comes_much_later_or_sooner_is_not_left_out_and_not_sent_twice() {
+    let bench = Bench::open();
+    bench.air.set(|sky| sky.receivers = 1);
+    bench.turn("program", true);
+    bench.shows("Program", Some("program"), 5);
+    for after in [1950, 0] {
+        bench.air.set(|sky| sky.sound_after_ms = after);
+        // It is well over the two seconds until there is sound again.
+        let (_, before) = bench.air.sky().count("Program");
+        let is_so = |sky: &Sky| sky.count("Program").1 >= before + 40;
+        bench.air.wait("the sound of then", is_so);
+    }
+    assert!(is_whole(&bench.shows("Program", Some("program"), 5)));
+}
+
 #[test]
 fn black_goes_out_when_no_picture_comes_and_the_sound_goes_on() {
     let bench = Bench::open();
