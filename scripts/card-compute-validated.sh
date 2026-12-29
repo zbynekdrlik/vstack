@@ -3,13 +3,14 @@
 # missing barrier, a wrong layout and a feature that was not turned on. The layer names each of them,
 # but only prints it: the tests pass all the same, and this script reads what was printed.
 #
-# It takes the layer the loader finds (Ubuntu's `vulkan-validationlayers`); another one with
-# VK_LAYER_PATH and LD_LIBRARY_PATH, see .claude/rules/card-compute.md.
+# It takes the layer the loader finds. That of Ubuntu 24.04 (`vulkan-validationlayers` 1.3.275), which CI
+# has, misses a barrier between two shaders; a newer one is taken with VK_LAYER_PATH and
+# LD_LIBRARY_PATH, see .claude/rules/card-compute.md.
 set -euo pipefail
 
 # Two tests break a rule on purpose, once each: `two_writes_without_a_barrier_between_them` and
-# `a_card_is_asked_for_every_wanted_feature`. Hearing exactly this proves that the layer is there, that
-# it looks for missing barriers, and that there is no other fault.
+# `a_card_is_asked_for_every_wanted_feature`. Hearing exactly this proves that the layer is there and
+# looks for missing barriers, and that it has found no other fault.
 expected="1 SYNC-HAZARD-WRITE-AFTER-WRITE
 1 VUID-VkPhysicalDeviceMeshShaderFeaturesEXT-primitiveFragmentShadingRateMeshShader-07033"
 

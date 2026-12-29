@@ -61,10 +61,14 @@ impl Card {
     ///
     /// # Safety
     ///
-    /// What is wanted fits together, because Vulkan does not check it:
+    /// What is wanted fits together as Vulkan asks for it at `vkCreateDevice`, because nobody checks
+    /// it:
     ///
     /// - With an extension come those that it needs, and with a feature its extension and the
     ///   features that it needs.
+    /// - The structures of Vulkan 1.1, 1.2 and 1.3 are always there. So an extension that became
+    ///   part of one of these versions needs its feature turned on in them, such as
+    ///   `VK_KHR_draw_indirect_count` with `draw_indirect_count`.
     /// - [`Features::more`] has only structures of features, each kind once, and none whose
     ///   features the other four have. No structure leads to another one (`p_next`).
     pub unsafe fn open(
@@ -338,6 +342,8 @@ impl Drop for Card {
         // the queues any more. The semaphores go, then the device, then the instance, each once,
         // and none before the card is done or lost.
         unsafe {
+            // The signals of the last submission can still be on their way. No test shows it: they
+            // take no time that one could wait for.
             let _ = self.device.device_wait_idle();
             for lane in &self.lanes {
                 self.device.destroy_semaphore(lane.timeline, None);

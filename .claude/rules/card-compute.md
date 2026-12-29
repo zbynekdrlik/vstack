@@ -18,11 +18,14 @@ show.
   29.12.2026). The validation layer names each of these. After a change run
   `scripts/card-compute-validated.sh`; CI does too. The missing `shaderStorageImageExtendedFormats` was
   the one thing that neither noticed.
-- **The layer of Ubuntu 24.04 (1.3.275) does not follow a timeline semaphore that the processor waits
+- **CI's layer (Ubuntu 24.04's 1.3.275) misses a barrier between two shaders** that work on the same
+  buffer; it does see one between a shader and a copy. 1.4.357 sees both (tried 29.12.2026). So after a
+  change of `Job`, `Pass` or a test with two passes, run the script by hand with 1.4.357 too: unpacked as
+  `.claude/rules/card-encode.md` says, the script takes it from `VK_LAYER_PATH` and `LD_LIBRARY_PATH`.
+- **The layer of Ubuntu 24.04 also does not follow a timeline semaphore that the processor waits
   for:** a second job on the same images is a `SYNC-HAZARD-WRITE-AFTER-WRITE` to it. That is why
   `common::run` in the tests also calls `device_wait_idle`. A new test that hands in two jobs either
-  does the same or is judged by 1.4.357, unpacked as `.claude/rules/card-encode.md` says; the script
-  takes it from `VK_LAYER_PATH` and `LD_LIBRARY_PATH`.
+  does the same or is judged by 1.4.357.
 - **The script wants to hear of exactly two faults,** which two tests make on purpose. One of them is a
   missing barrier: a layer that does not look for hazards would otherwise pass everything.
 - **A test must not end while a thread still closes a card:** 5 of 150 runs crashed in the driver at the
