@@ -758,7 +758,8 @@ mod tests {
 
     #[test]
     fn with_nothing_in_its_place_a_missing_library_is_told_and_tried_again() {
-        [End::Sender, End::Outputs].map(told_and_tried_again);
+        told_and_tried_again(End::Sender);
+        told_and_tried_again(End::Outputs);
     }
 
     fn told_and_tried_again(end: End) {

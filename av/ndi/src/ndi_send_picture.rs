@@ -41,12 +41,14 @@ impl PictureForm {
             && (1..=MAX_VIDEO_HEIGHT as u32).contains(&height)
             && width.is_multiple_of(2)
             && (!rows_in_pairs || height.is_multiple_of(2));
-        let rows = if rows_in_pairs {
-            height / 2 * 3
-        } else {
-            height
-        };
-        fits.then(|| self.stride(width) as usize * rows as usize)
+        fits.then(|| {
+            let rows = if rows_in_pairs {
+                height / 2 * 3
+            } else {
+                height
+            };
+            self.stride(width) as usize * rows as usize
+        })
     }
 }
 
