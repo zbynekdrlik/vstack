@@ -150,12 +150,10 @@ fn aac_has_its_own_times() {
         let said = keys.map(|key| sound[key].clone());
         assert_eq!(json!(said), json!(["aac", "LC", "48000", 2]));
         // What begins before the picture is left out.
-        let ms = |n| (Aac::time(n, from) + 500_000) / 1_000_000;
+        let ms = |n| Aac::time(n, from) / 1_000_000;
         let expected: Vec<_> = (first..aac.packets.len()).map(ms).collect();
         assert_eq!(times(&is, 1), expected);
-        let expected: Vec<_> = (0..LENGTH)
-            .map(|n| (time(n) + 500_000) / 1_000_000)
-            .collect();
+        let expected: Vec<_> = (0..LENGTH).map(|n| time(n) / 1_000_000).collect();
         assert_eq!(times(&is, 0), expected);
 
         // The same sound as without a file. In the first packet a decoder misses the one before.
@@ -184,7 +182,7 @@ fn a_hole_stays_a_hole() {
     }
     film.end().unwrap();
     let is = probe(&path);
-    let expected: Vec<_> = there.map(|n| (time(n) + 500_000) / 1_000_000).collect();
+    let expected: Vec<_> = there.map(|n| time(n) / 1_000_000).collect();
     assert_eq!(times(&is, 0), expected);
     assert_eq!(times(&is, 1), expected);
     assert_eq!(is["format"]["duration"], "41.500000");
@@ -210,6 +208,34 @@ fn the_file_is_as_long_as_what_is_in_it() {
     assert_eq!(long(H264.head(Sound::Pcm), sound), "0.100000");
     let sound = Some((SECOND / 2, aac().packets[1].clone()));
     assert_eq!(long(H264.head(Aac::sound()), sound), "0.521000");
+}
+
+/// vswitcher's lists of cuts have the time of a picture as whole ms, the rest cut off. A file with
+/// the nearest ms would give one picture too many.
+#[test]
+fn a_part_by_the_times_of_a_list_has_its_pictures() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("film.mkv");
+    let mut film = begin(&path, &H264.head(Sound::Pcm), &H264);
+    for n in 0..LENGTH {
+        let (data, is_key) = H264.unit(n);
+        film.picture(time(n), is_key, data).unwrap();
+    }
+    film.end().unwrap();
+    let seen = |part: &str| {
+        let how = format!("{part}-map 0:v -fps_mode passthrough -f framemd5");
+        let sums = String::from_utf8(decode(&path, &how)).unwrap();
+        let sums = sums.lines().filter(|line| !line.starts_with('#'));
+        let sum = |line: &str| line.rsplit(' ').next().unwrap().to_owned();
+        sums.map(sum).collect::<Vec<_>>()
+    };
+    let whole = seen("");
+    assert_eq!(whole.len(), LENGTH);
+    for part in [15..25, 20..33, 23..33] {
+        let [from, to] = [part.start, part.end].map(|n| (n * 1000 / RATE) as f64 / 1000.0);
+        let there = seen(&format!("-ss {from:.3} -to {to:.3} "));
+        assert_eq!(there, whole[part], "{from} to {to}");
+    }
 }
 
 /// A player finds a place in the middle by the index at the end.
@@ -323,7 +349,7 @@ fn a_time_that_goes_back_is_refused() {
     film.sound(SECOND / 2, sound()).unwrap();
     refused(film.picture(SECOND / 2, false, later));
     refused(film.sound(SECOND / 4, sound()));
-    // Both go on where they were, also when a time is rounded to the one before.
+    // Both go on where they were, also when both are in the same ms.
     film.sound(SECOND / 2 + 1, sound()).unwrap();
     film.picture(2 * SECOND, false, later).unwrap();
     film.end().unwrap();
