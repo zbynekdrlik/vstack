@@ -68,7 +68,8 @@ struct Shown {
 impl Shown {
     /// Waits for the next picture. After a failure it rests.
     fn next(&mut self, show: &str, within: Duration) -> anyhow::Result<Option<SentPicture<'_>>> {
-        if self.rest.is_some_and(|rest| rest > Instant::now()) {
+        let left = |rest: Instant| rest.saturating_duration_since(Instant::now());
+        if self.rest.is_some_and(|rest| !left(rest).is_zero()) {
             sleep(within);
             return Ok(None);
         }

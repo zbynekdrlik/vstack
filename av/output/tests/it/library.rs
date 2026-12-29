@@ -35,10 +35,12 @@ fn rig(test: &'static str) -> Option<Rig> {
     let folder = tempfile::tempdir().unwrap();
     let mut code = String::from(
         r#"
+        #include <arpa/inet.h>
         #include <pthread.h>
         #include <signal.h>
         #include <stdint.h>
         #include <stdio.h>
+        #include <stdlib.h>
         #include <string.h>
         #include <unistd.h>
         #define IS(name) (OURS && access(HERE "/" name, F_OK) == 0)
@@ -54,7 +56,19 @@ fn rig(test: &'static str) -> Option<Rig> {
             int64_t timecode; uint8_t *data; int stride;
         } picture;
         typedef struct { int rate, channels, samples; int64_t timecode; } sound;
-        void *NDIlib_send_create(settings *s) { return IS("none") ? 0 : strdup(s->name); }
+        typedef struct { char *name; int ear; } sender;
+        void *NDIlib_send_create(settings *s) {
+            if (IS("none")) return 0;
+            struct sockaddr_in at = { AF_INET, 0, { htonl(INADDR_LOOPBACK) } };
+            sender *made = malloc(sizeof *made);
+            *made = (sender){ strdup(s->name), socket(AF_INET, SOCK_STREAM, 0) };
+            int port = 5961;
+            do at.sin_port = htons(port++);
+            while (port < 6960 && bind(made->ear, (struct sockaddr *)&at, sizeof at));
+            listen(made->ear, 5);
+            SAY("port %s %d\n", made->name, port - 1);
+            return made;
+        }
         static void *end(void *nothing) {
             sleep(1);
             kill(getpid(), SIGKILL);
@@ -67,16 +81,16 @@ fn rig(test: &'static str) -> Option<Rig> {
             return 1;
         }
         int NDIlib_send_get_no_connections(void *s, uint32_t ms) { return !IS("away"); }
-        void NDIlib_send_destroy(char *name) { SAY("end %s\n", name); }
-        void NDIlib_send_send_video_v2(char *name, picture *p) {
+        void NDIlib_send_destroy(sender *s) { SAY("end %s\n", s->name); close(s->ear); }
+        void NDIlib_send_send_video_v2(sender *s, picture *p) {
             if (IS("picture")) kill(getpid(), SIGKILL);
             while (IS("stuck")) usleep(5000);
-            SAY("picture %s %dx%d %d %.4s %d/%d %ld\n", name, p->width, p->height, p->stride,
+            SAY("picture %s %dx%d %d %.4s %d/%d %ld\n", s->name, p->width, p->height, p->stride,
                 (char *)&p->fourcc, p->rate_n, p->rate_d, (long)p->timecode);
         }
-        void NDIlib_send_send_audio_v3(char *name, sound *s) {
+        void NDIlib_send_send_audio_v3(sender *from, sound *s) {
             if (IS("sound")) kill(getpid(), SIGKILL);
-            SAY("sound %s %d %d %d %ld\n", name, s->rate, s->channels, s->samples, (long)s->timecode);
+            SAY("sound %s %d %d %d %ld\n", from->name, s->rate, s->channels, s->samples, (long)s->timecode);
         }
         "#,
     );
@@ -307,6 +321,8 @@ fn pictures_and_sound_go_out_through_the_library_that_was_chosen() {
         assert_eq!(sound[..3], ["48000", "2", "1600"]);
         assert!(is_now(&sound[3]), "{sound:?}");
         assert_eq!(there.is_marked(), library == "nstack", "it is on trial");
+        let port = &program.sends(library, "port")[0];
+        program.says(&format!("the program is on port {port}"));
 
         assert!(program.stopped().success());
         assert!(!there.is_marked(), "an end is not its fault");

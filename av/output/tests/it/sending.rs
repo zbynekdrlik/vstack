@@ -1,14 +1,15 @@
 //! What goes out, and what is told of it.
 
+use std::collections::BTreeMap;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use ndi_output::{PictureForm, Slot};
+use ndi_output::{Outputs, PictureForm, Slot, Told};
 use rig_core::slots::Ticks;
 
-use crate::bench::{in_place, is_whole, lost, well, Bench, STILL};
+use crate::bench::{in_place, is_whole, lost, outputs, wanted, well, Bench, STILL};
 use crate::log::Log;
-use crate::network::{grid, Pretend, Sent, Sky};
+use crate::network::{grid, Pretend, Sent, Sky, LIMIT};
 
 const DARK: &str = "no picture comes";
 
@@ -417,6 +418,42 @@ fn the_log_says_every_change_once() {
     for (told, expected) in told.iter().zip(expected) {
         assert!(told.ends_with(expected), "{told}");
     }
+}
+
+/// Only `follow` lets it begin anew.
+#[test]
+fn what_broke_is_told_until_it_begins_anew() {
+    let air = Pretend::default();
+    let mut outputs = outputs(&air);
+    let wanted = BTreeMap::from([("program".into(), wanted("program", "Program", true))]);
+    let until = |outputs: &mut Outputs, told: Told| {
+        let end = Instant::now() + LIMIT;
+        while outputs.report()["program"] != told {
+            assert!(Instant::now() < end, "{told:?} is not told");
+            sleep(Duration::from_millis(5));
+        }
+    };
+    outputs.follow(&wanted);
+    air.wait("its start", |sky| sky.names == ["Program"]);
+    air.set(|sky| sky.panics = true);
+    until(&mut outputs, lost(0, "it broke and begins anew"));
+    outputs.follow(&wanted);
+    until(&mut outputs, well(0));
+}
+
+#[test]
+fn the_end_waits_for_one_that_was_leaving_already() {
+    let air = Pretend::default();
+    let mut outputs = outputs(&air);
+    let wanted = [("program".into(), wanted("program", "Program", true))];
+    outputs.follow(&wanted.into());
+    air.wait("its start", |sky| sky.names == ["Program"]);
+    air.set(|sky| sky.is_slow = Some("Program"));
+    for _ in 0..2 {
+        outputs.follow(&BTreeMap::new());
+    }
+    outputs.end(Instant::now() + LIMIT);
+    assert!(air.sky().names.is_empty());
 }
 
 /// Neither where it goes to nor where it comes from.

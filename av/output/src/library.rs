@@ -278,3 +278,22 @@ impl SoundSender for Voice {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The program may end right after that.
+    #[test]
+    fn the_trial_of_the_start_is_over_when_it_is_dropped() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("mark");
+        let mark = the_mark(End::Sender, file.clone());
+        for _ in 0..20 {
+            let began = Began::new(Ours(mark).on_trial().unwrap());
+            assert!(file.exists());
+            drop(began);
+            assert!(!file.exists());
+        }
+    }
+}

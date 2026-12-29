@@ -211,10 +211,15 @@ mod tests {
         let is_gone = Arc::new(AtomicBool::new(false));
         let slow = Slow(began, Arc::clone(&is_gone));
         let voice = Voice::start("a name", grid(), Box::new(Late(0)), Box::new(slow)).unwrap();
-        begins.recv().unwrap();
+        let limit = Duration::from_secs(10);
+        begins.recv_timeout(limit).unwrap();
         assert!(!voice.has_ended());
-        drop(voice);
-        assert!(is_gone.load(Ordering::Relaxed));
+        let (ended, end) = channel();
+        thread::spawn(move || {
+            drop(voice);
+            ended.send(is_gone.load(Ordering::Relaxed))
+        });
+        assert_eq!(end.recv_timeout(limit), Ok(true));
     }
 
     #[test]

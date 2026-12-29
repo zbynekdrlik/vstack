@@ -44,6 +44,25 @@ pub const STILL: Told = Told {
     how: How::Still,
 };
 
+/// The outputs over the pretended network, on the ports of [`KNOWN`]. None is wanted yet.
+pub fn outputs(air: &Pretend) -> Outputs {
+    Outputs::new(
+        Arc::new(air.clone()),
+        Arc::new(air.clone()),
+        30.try_into().unwrap(),
+        &KNOWN.map(|(id, ..)| id),
+    )
+}
+
+pub fn wanted(id: &str, name: &str, on: bool) -> Wanted {
+    Wanted {
+        name: name.into(),
+        show: id.into(),
+        on,
+        may_be_dark: false,
+    }
+}
+
 impl Bench {
     /// All outputs are off.
     pub fn open() -> Self {
@@ -56,23 +75,10 @@ impl Bench {
     }
 
     fn open_with(air: Pretend, on: bool) -> Self {
-        let all = KNOWN.map(|(id, name, _)| {
-            let wanted = Wanted {
-                name: name.into(),
-                show: id.into(),
-                on,
-                may_be_dark: false,
-            };
-            (id.to_owned(), wanted)
-        });
+        let all = KNOWN.map(|(id, name, _)| (id.to_owned(), wanted(id, name, on)));
         let wanted = Arc::new(Mutex::new(Wishes::from(all)));
         let (told, ends) = (Arc::<Mutex<_>>::default(), Arc::<Mutex<bool>>::default());
-        let mut outputs = Outputs::new(
-            Arc::new(air.clone()),
-            Arc::new(air.clone()),
-            30.try_into().unwrap(),
-            &KNOWN.map(|(id, ..)| id),
-        );
+        let mut outputs = outputs(&air);
         let program = std::thread::spawn({
             let (wanted, told, ends) = (wanted.clone(), told.clone(), ends.clone());
             move || {
