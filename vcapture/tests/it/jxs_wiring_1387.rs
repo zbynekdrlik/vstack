@@ -250,7 +250,7 @@ fn the_mutation_run_builds_the_codec_paths() {
     let rest = &ci[start..];
     let run = rest
         .lines()
-        .find(|l| l.contains("run: cargo mutants --in-diff"))
+        .find(|l| l.contains("cargo mutants --in-diff"))
         .expect("the mutants run");
     assert!(run.contains(" --all-features "), "{run}");
 }
