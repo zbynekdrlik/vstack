@@ -10,9 +10,10 @@ paths:
 
 - `cargo mutants --shard k/n` counts from 0: k runs 0..n-1, and `n/n` exits 1.
 - The diff gate runs 8 shards (`mutants-shard`, 4 until vstack#91), `--sharding round-robin` since vstack#97 (the default slice put a change's cambox mutants, ~60 s each on CI, all in one shard past its 20 min cap), and one gathering job named `Mutation Testing (diff)`,
-  the required check. Before a large move, run the gate locally on the batch diff: a moved module
-  often has mutants only camera-box's parity tests (which stay there) killed. Kill them with unit
-  tests in vstack, or split the batch across tags. Never lower the cap.
+  the required check. A moved module often has mutants that only a test of the app it came from killed
+  (vstack#192: `Track::silence`): look for each public function's own test before the push. A hook refuses
+  a local run of the whole gate; one function goes with `cargo mutants -f <file> --re <function>`. Kill
+  what is left with unit tests in vstack, or split the batch across tags. Never lower the cap.
 - CI pins `cargo-mutants@27.1.0`. Run the same version locally (`~/.local/bin/cargo-mutants`,
   the release tarball): 25.x lacks mutant kinds such as "delete field … from struct expression",
   so an older local run passes what CI fails. Bump the pin and the local copy together.
