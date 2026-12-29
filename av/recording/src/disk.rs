@@ -12,9 +12,11 @@ use tracing::warn;
 
 /// How much is written to the disk at once.
 const PIECE: usize = 1_000_000;
-/// How many pieces of a file can wait for the disk. It is some seconds at 100 Mb/s.
+/// How many pieces of a file can wait for the disk. A second of a film has one for each MB, one for
+/// the rest and a small one for the size of its block.
 const WAITING: usize = 64;
-/// How often what was written is made sure of. A power failure takes no more than that and a piece.
+/// How often what was written is made sure of. A power failure takes no more than that and the block
+/// that is not closed yet.
 const SURE: Duration = Duration::from_secs(1);
 /// A disk that takes longer for that is worth a line in the log.
 const SLOW: Duration = Duration::from_millis(500);
@@ -68,7 +70,9 @@ impl Busy {
     }
 }
 
-/// A file whose bytes a thread of its own writes. Nobody waits for the disk until some 64 MB do.
+/// A file whose bytes a thread of its own writes. While the disk stands, 64 pieces of at most 1 MB
+/// wait for it, and only then the caller does: with a [`Film`](crate::Film) after some 4 seconds at
+/// 100 Mb/s, 16 at 20 Mb/s and 30 at 8 Mb/s or less.
 pub struct Later {
     pieces: SyncSender<Piece>,
     failed: Arc<OnceLock<(ErrorKind, String)>>,
@@ -107,7 +111,8 @@ impl Later {
 }
 
 impl Writing {
-    /// Waits until everything is on the disk. To be called when the [`Later`] is gone.
+    /// Waits until everything is on the disk. First the [`Later`] has to go, with
+    /// [`Film::end`](crate::Film::end) or by dropping the film: as long as it is there this waits.
     pub fn end(self) -> io::Result<()> {
         let ended = self.0.join();
         ended.unwrap_or_else(|_| Err(io::Error::other("the thread of the disk is gone")))
@@ -198,6 +203,36 @@ mod tests {
         drop(later);
         writing.end().unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"01ab4c678de");
+    }
+
+    /// Keeps the length of what it gets.
+    struct Lengths(Arc<Mutex<Vec<usize>>>);
+
+    impl Target for Lengths {
+        fn put(&self, bytes: &[u8], _: u64) -> io::Result<()> {
+            self.0.lock().unwrap().push(bytes.len());
+            Ok(())
+        }
+
+        fn make_sure(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The pieces that can wait are counted, so half a piece would be half of the time.
+    #[test]
+    fn a_piece_is_full_before_it_goes() {
+        let lengths = Arc::<Mutex<Vec<usize>>>::default();
+        let target = Box::new(Lengths(Arc::clone(&lengths)));
+        let (mut later, writing) = Later::new(target, Arc::default()).unwrap();
+        for _ in 0..4 {
+            later.write_all(&[1; 600_000]).unwrap();
+            // To ask where it is changes nothing.
+            later.stream_position().unwrap();
+        }
+        drop(later);
+        writing.end().unwrap();
+        assert_eq!(*lengths.lock().unwrap(), [PIECE, PIECE, 400_000]);
     }
 
     /// Counts how often somebody made sure of it.
