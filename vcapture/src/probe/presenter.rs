@@ -189,9 +189,11 @@ mod tests {
     #[test]
     fn kms_asks_every_card_and_ends_with_their_errors() {
         let why = refused(PresenterKind::Kms);
-        for card in ["DIR/card0: ", "DIR/card1: ", "DIR/card2: "] {
-            assert_eq!(why.matches(card).count(), 1, "{card} in {why}");
-        }
+        // the configured one first, then the others by number
+        let (_, cards) = why.split_once('(').expect("the cards");
+        let named: Vec<_> = cards.split("; ").map(|c| c.split(": ").next()).collect();
+        let all = ["DIR/card1", "DIR/card0", "DIR/card2"].map(Some);
+        assert_eq!(named, all, "{why}");
         assert!(!why.contains("fb0"), "{why}");
     }
 
