@@ -1,0 +1,19 @@
+[package]
+name = "grid-source"
+version.workspace = true
+edition.workspace = true
+description = "One source of pictures on the genlock grid: a thread that receives it, opens the receiver again by itself, gives the picture of a slot and counts what was lost, not sent and left out (vstack#192, from vswitcher)"
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1"
+camera-box-jxs = { path = "../link", features = ["jxs"] }
+rig-core = { path = "../../rig/core" }
+tracing = "0.1"
+
+[dev-dependencies]
+tracing-subscriber = "0.3"

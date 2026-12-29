@@ -106,6 +106,8 @@ jobs:
         run: cargo nextest run --locked -p camera-box-jxs
       - name: Run tests (camera-box-jxs, codec)
         run: cargo nextest run --locked -p camera-box-jxs --all-features
+      - name: Run tests (grid-source)
+        run: cargo nextest run --locked -p grid-source
       # The C ABI pinned against its header by the C compiler, the static library linked into a
       # -z defs shared object, and the real-codec loopback through it.
       - name: Run tests (jxs-recv-ffi)

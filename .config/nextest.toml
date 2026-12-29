@@ -205,3 +205,9 @@ not test(/jxs_resend_bench::/) & not (
   | (binary_id(vcapture::it) & test(=tear_detect_torn_fixture_1196::real_torn_frame_is_detected_via_the_aux_cross_band_1196))
 )
 '''
+
+# vstack#192: grid-source's tests over a real sender take a minute at 2 threads. They go last, so a mutant that a
+# quick test catches does not wait for them.
+[[profile.mutants.overrides]]
+filter = 'package(grid-source) & test(/^source::/)'
+priority = -100
