@@ -78,7 +78,7 @@ fn speak(
     loop {
         let mut wait = LONG;
         if let Some(newest) = newest(&grid, &*sound, Ticks::now()) {
-            let due = due(next, newest, MOST * grid.rate());
+            let due = due(next, newest, grid.rate());
             for slot in due.clone().map(Slot) {
                 let planes = planes(&sound.of(slot)?);
                 sender.sound(&SentSound {
@@ -112,11 +112,11 @@ fn newest(grid: &Grid, sound: &dyn Sound, now: u64) -> Option<Slot> {
 }
 
 /// The slots whose sound is to be sent, from the `next` one to the `newest`. There is none while the
-/// `next` one is still to come, as after its sound was put off. When the two are more than `most`
-/// slots from each other, the computer was held up or its clock was set, and it begins anew with the
+/// `next` one is still to come, as after its sound was put off. When the two are more than [`MOST`]
+/// seconds from each other, the computer was held up or its clock was set, and it begins anew with the
 /// newest.
-fn due(next: Option<Slot>, newest: Slot, most: u64) -> Range<u64> {
-    let near = |next: &Slot| next.0.abs_diff(newest.0) <= most;
+fn due(next: Option<Slot>, newest: Slot, rate: u64) -> Range<u64> {
+    let near = |next: &Slot| next.0.abs_diff(newest.0) <= MOST * rate;
     let next = next.filter(near).unwrap_or(newest).0;
     next..next.max(newest.0 + 1)
 }
@@ -158,10 +158,11 @@ mod tests {
         assert_eq!(due(Some(100), 100), 100..101);
         assert_eq!(due(Some(98), 100), 98..101);
         assert_eq!(due(Some(101), 100), 101..101, "not twice");
-        assert_eq!(due(Some(130), 100), 130..130, "it comes later");
-        assert_eq!(due(Some(131), 100), 100..101, "the clock was set back");
-        assert_eq!(due(Some(70), 100), 70..101);
-        assert_eq!(due(Some(69), 100), 100..101, "it was held up");
+        // Three seconds are 90 slots.
+        assert_eq!(due(Some(190), 100), 190..190, "it comes later");
+        assert_eq!(due(Some(191), 100), 100..101, "the clock was set back");
+        assert_eq!(due(Some(10), 100), 10..101);
+        assert_eq!(due(Some(9), 100), 100..101, "it was held up");
     }
 
     #[test]
