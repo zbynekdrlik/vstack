@@ -1,9 +1,11 @@
-//! vstack#200: an output of this crate over the real nstack, and a receiver of `av-ndi` that takes it. The
+//! vstack#200: an output of this crate over the real library, and a receiver of `av-ndi` that takes it. The
 //! pictures are 1080p30 in NV12, and each is as bright as its slot says; the sound says its slot too. After
 //! a third of the time the pictures stop for three seconds. It checks that everything comes with its own
 //! time, that black takes the place of the pictures and that the sound goes on.
 //!
-//! `NSTACK_DIR=<folder> cargo run --release -p ndi-output --example ndi_output -- [secs]`
+//! Both ends can be nstack, as by default, or the closed library.
+//!
+//! `NSTACK_DIR=<folder> cargo run --release -p ndi-output --example ndi_output -- [secs] [sends] [receives]`
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -138,7 +140,16 @@ fn main() -> anyhow::Result<()> {
     let folder = tempfile::tempdir()?;
     let test = Test::default();
     let is_dark = Arc::clone(&test.is_dark);
-    let ndi = Ndi::only_nstack(folder.path().join("mark"));
+    let library = |n| match std::env::args().nth(n).as_deref() {
+        None | Some("nstack") => Ok(NdiLibrary::Nstack),
+        Some("sdk") => Ok(NdiLibrary::Sdk),
+        Some(other) => Err(anyhow::anyhow!("{other}: sdk or nstack")),
+    };
+    let mark = folder.path().join("mark");
+    let ndi = match library(2)? {
+        NdiLibrary::Nstack => Ndi::only_nstack(mark),
+        NdiLibrary::Sdk => Ndi::open(NdiLibrary::Sdk, mark),
+    };
     let mut outputs = Outputs::new(Arc::new(test), Arc::new(ndi), 30.try_into()?, &["test"]);
     let wanted = Wanted {
         name: NAME.into(),
@@ -151,7 +162,7 @@ fn main() -> anyhow::Result<()> {
 
     let options = RecvOptions {
         color: RecvColor::UyvyBgra,
-        library: NdiLibrary::Nstack,
+        library: library(3)?,
         ..RecvOptions::default()
     };
     let mut receiver = NdiReceiver::connect_with_options(10, NAME, options, |sources, _| {
