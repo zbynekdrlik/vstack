@@ -1,6 +1,6 @@
 //! Chromium without a window, through CEF, that draws and plays web pages (vstack#198). `web-source` has
-//! the rules, this crate does what they say. It comes from vswitcher's `vs-pages`; vswitcher and streamer
-//! use it.
+//! the rules, this crate does what they say. It comes from vswitcher's `vs-pages` and is made for
+//! vswitcher and streamer.
 //!
 //! It needs a process of its own, so that a page that hangs or crashes touches nothing else, and there
 //! the first thread:
@@ -50,7 +50,8 @@
 //! **This Chromium plays no H.264 and no AAC**, so no `mp4`: it comes without the codecs that need a
 //! licence. `webm`, Opus, Vorbis and `mp3` play.
 //!
-//! Everything here runs on Chromium's main thread, but for the clock, the sound and the wait for the end.
+//! Everything here runs on Chromium's main thread, but for the clock, the sound, the look for the servers of
+//! the pages and the wait for the end.
 
 #![cfg(target_os = "linux")]
 #![deny(clippy::undocumented_unsafe_blocks)]
@@ -138,8 +139,11 @@ impl Wishes {
 ///
 /// - The time is on the clock of the slots, as `grid_ns` of a picture. The sound is there some 20 ms after
 ///   its time. What a page draws together with a sound has the same time within one picture (33 ms).
-/// - Only the tab that is shown is heard. While a page is silent, nothing comes; Chromium stops 2 s after
-///   the last sound and begins again by itself.
+/// - Both clocks are read for each call, so the times are 10 ms apart but for some 50 µs. Put the samples one
+///   after another, and use the time to begin and to notice that something is missing.
+/// - A page is heard as long as it is shown, also while it is silent. When its tab changes (it is loaded
+///   again, or another address is wanted), the sound of the new one follows with a hole or a step in time.
+///   One that is not shown yet is not heard. A last call can come just after [`Wall::keep_only`].
 /// - It comes on a thread for sound of Chromium, which has to go on: only take the samples there.
 pub type Ear = Box<dyn FnMut(&str, i64, &[[f32; 2]]) + Send>;
 
@@ -180,6 +184,9 @@ pub fn helper() -> Option<ExitCode> {
 
 /// Draws the pages that are wanted until something goes wrong for good, and plays them when there is an ear.
 /// It needs the first thread of the process.
+///
+/// It takes SIGINT and SIGTERM over: the process ends at once, as without a handler. What an application
+/// has to do at its end it cannot do in this process.
 pub fn run(
     setup: &Setup,
     wishes: &Wishes,
@@ -373,7 +380,10 @@ impl Shared {
         let mut pages = held(&self.pages);
         if let Some(wanted) = wanted {
             pages.follow(wanted);
-            held(&self.wall).keep_only(&|name| pages.is_wanted(name));
+            drop(pages);
+            // The application may take its time there, and the sound needs the pages.
+            held(&self.wall).keep_only(&|name| held(&self.pages).is_wanted(name));
+            pages = held(&self.pages);
         }
         let are_too_silent = pages.are_too_silent();
         let orders = pages.step(Instant::now());

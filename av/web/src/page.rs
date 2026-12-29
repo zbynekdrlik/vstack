@@ -28,7 +28,7 @@ const TOO_SILENT: u32 = 3;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Wanted {
     pub address: String,
-    /// How large it is drawn, in percent.
+    /// How large it is drawn, in percent, within [`ZOOM`](crate::ZOOM).
     pub zoom: u32,
     /// Grows when somebody wants it to be loaded again.
     pub reloads: u32,
