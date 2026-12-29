@@ -102,6 +102,10 @@ jobs:
         run: cargo nextest run --locked -p card-compute
       - name: Run tests (card-compute, under Vulkan's validation layer)
         run: scripts/card-compute-validated.sh
+      - name: Install ffmpeg (static, sha256-checked)
+        run: scripts/install-ci-ffmpeg.sh
+      - name: Run tests (recording-file)
+        run: cargo nextest run --locked -p recording-file
       - name: Run tests (preview-layout)
         run: cargo nextest run --locked -p preview-layout
       - name: Run tests (vdisplay)
@@ -232,6 +236,9 @@ jobs:
           # the 16 MB receive buffer a JPEG XS receiver box sets (RECV_BUFFER_BYTES); the
           # runner's ~208 KB default loses loopback slices under load (vstack#51)
           sudo sysctl -w net.core.rmem_max=16777216
+      # recording-file makes its streams and reads its files with it (vstack#196)
+      - name: Install ffmpeg (static, sha256-checked)
+        run: scripts/install-ci-ffmpeg.sh
       - uses: taiki-e/install-action@cargo-llvm-cov
       - uses: taiki-e/install-action@cargo-nextest
       - uses: Swatinem/rust-cache@v2

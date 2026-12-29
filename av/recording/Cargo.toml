@@ -1,0 +1,27 @@
+[package]
+name = "recording-file"
+version.workspace = true
+edition.workspace = true
+description = "The file of a recording: Matroska with H.264 or H.265 and AAC or PCM, and the thread of the disk (vstack#196)"
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+# They make their streams with ffmpeg and read the files back with it. They fail without it.
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[dependencies]
+jiff = "1"
+oxideav-core = "0.3"
+# Young and written fast, so a new version is read and tried before it is taken (vstack#196).
+oxideav-mkv = "=0.0.15"
+rustix = { version = "1", features = ["fs"] }
+tracing = "0.1"
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"

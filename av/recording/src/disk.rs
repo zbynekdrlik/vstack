@@ -1,0 +1,270 @@
+//! The thread that writes a file, so that a disk that is busy for a moment stops nobody.
+
+use std::fs::File;
+use std::io::{self, BufWriter, ErrorKind, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use tracing::warn;
+
+/// How much is written to the disk at once.
+const PIECE: usize = 1_000_000;
+/// How many pieces of a file can wait for the disk. It is some seconds at 100 Mb/s.
+const WAITING: usize = 64;
+/// How often what was written is made sure of. A power failure takes no more than that and a piece.
+const SURE: Duration = Duration::from_secs(1);
+/// A disk that takes longer for that is worth a line in the log.
+const SLOW: Duration = Duration::from_millis(500);
+
+/// What the thread writes to. An application needs one of its own only for its tests: a disk that
+/// stands or breaks when the test wants it.
+pub trait Target {
+    fn put(&self, bytes: &[u8], at: u64) -> io::Result<()>;
+    /// Waits until everything is really there.
+    fn make_sure(&self) -> io::Result<()>;
+}
+
+/// A new file.
+pub type Begun = Box<dyn Target + Send>;
+
+impl Target for File {
+    fn put(&self, bytes: &[u8], at: u64) -> io::Result<()> {
+        self.write_all_at(bytes, at)
+    }
+
+    fn make_sure(&self) -> io::Result<()> {
+        self.sync_data()
+    }
+}
+
+struct Piece {
+    at: u64,
+    bytes: Vec<u8>,
+}
+
+/// Since when the disk works on one and the same thing.
+#[derive(Debug, Default)]
+pub struct Busy(Mutex<Option<Instant>>);
+
+impl Busy {
+    /// Whether the disk has worked on it for so long. A disk that has nothing to do has not.
+    pub fn is_for(&self, long: Duration) -> bool {
+        self.since().is_some_and(|since| since.elapsed() >= long)
+    }
+
+    /// Does something that waits for the disk. The thread of the file does so by itself.
+    pub fn with<T>(&self, work: impl FnOnce() -> T) -> T {
+        *self.since() = Some(Instant::now());
+        let done = work();
+        *self.since() = None;
+        done
+    }
+
+    fn since(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A file whose bytes a thread of its own writes. Nobody waits for the disk until some 64 MB do.
+pub struct Later {
+    pieces: SyncSender<Piece>,
+    failed: Arc<OnceLock<(ErrorKind, String)>>,
+    at: u64,
+    end: u64,
+}
+
+/// The thread that writes. It ends when the [`Later`] is gone and everything is on the disk.
+#[must_use = "only `end` says whether the file is on the disk"]
+pub struct Writing(JoinHandle<io::Result<()>>);
+
+impl Later {
+    /// Tells `busy` what the disk does.
+    pub fn new(file: Begun, busy: Arc<Busy>) -> io::Result<(BufWriter<Self>, Writing)> {
+        let (pieces, waiting) = sync_channel(WAITING);
+        let failed = Arc::new(OnceLock::new());
+        let thread = thread::Builder::new().name("disk".into()).spawn({
+            let failed = Arc::clone(&failed);
+            move || {
+                let written = write(&*file, &waiting, SURE, &busy);
+                if let Err(why) = &written {
+                    // Before the queue goes, so that whoever finds it gone finds the reason, too.
+                    let _ = failed.set((why.kind(), why.to_string()));
+                }
+                written
+            }
+        })?;
+        let later = Self {
+            pieces,
+            failed,
+            at: 0,
+            end: 0,
+        };
+        Ok((BufWriter::with_capacity(PIECE, later), Writing(thread)))
+    }
+}
+
+impl Writing {
+    /// Waits until everything is on the disk. To be called when the [`Later`] is gone.
+    pub fn end(self) -> io::Result<()> {
+        let ended = self.0.join();
+        ended.unwrap_or_else(|_| Err(io::Error::other("the thread of the disk is gone")))
+    }
+}
+
+/// Writes what comes, and makes sure of it at the end and `every` so often.
+fn write(
+    file: &dyn Target,
+    pieces: &Receiver<Piece>,
+    every: Duration,
+    busy: &Busy,
+) -> io::Result<()> {
+    let mut sure = Instant::now();
+    for Piece { at, bytes } in pieces {
+        busy.with(|| file.put(&bytes, at))?;
+        if sure.elapsed() >= every {
+            let start = Instant::now();
+            busy.with(|| file.make_sure())?;
+            let took = start.elapsed();
+            if (SLOW..).contains(&took) {
+                warn!("the disk took {} ms", took.as_millis());
+            }
+            sure = Instant::now();
+        }
+    }
+    busy.with(|| file.make_sure())
+}
+
+impl Write for Later {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let piece = Piece {
+            at: self.at,
+            bytes: bytes.to_vec(),
+        };
+        if self.pieces.send(piece).is_err() {
+            return Err(match self.failed.get() {
+                Some((kind, why)) => io::Error::new(*kind, why.as_str()),
+                None => io::Error::other("the thread of the disk is gone"),
+            });
+        }
+        self.at += bytes.len() as u64;
+        self.end = self.end.max(self.at);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for Later {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let at = match to {
+            SeekFrom::Start(at) => Some(at),
+            SeekFrom::End(by) => self.end.checked_add_signed(by),
+            SeekFrom::Current(by) => self.at.checked_add_signed(by),
+        };
+        self.at = at.ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+        Ok(self.at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn what_is_written_later_is_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let file = Box::new(File::create(&path).unwrap());
+        let (mut later, writing) = Later::new(file, Arc::default()).unwrap();
+        later.write_all(b"0123456789").unwrap();
+        assert_eq!(later.seek(SeekFrom::Start(2)).unwrap(), 2);
+        later.write_all(b"ab").unwrap();
+        assert_eq!(later.seek(SeekFrom::Current(1)).unwrap(), 5);
+        later.write_all(b"c").unwrap();
+        assert_eq!(later.seek(SeekFrom::End(-1)).unwrap(), 9);
+        later.write_all(b"de").unwrap();
+        assert_eq!(later.stream_position().unwrap(), 11);
+        let before = later.seek(SeekFrom::End(-12)).unwrap_err();
+        assert_eq!(before.kind(), ErrorKind::InvalidInput);
+        later.flush().unwrap();
+        drop(later);
+        writing.end().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"01ab4c678de");
+    }
+
+    /// Counts how often somebody made sure of it.
+    #[derive(Default)]
+    struct Counting(Cell<u32>);
+
+    impl Target for Counting {
+        fn put(&self, _: &[u8], _: u64) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn make_sure(&self) -> io::Result<()> {
+            self.0.set(self.0.get() + 1);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn what_was_written_is_made_sure_of_now_and_then() {
+        let times = |every| {
+            let (to, pieces) = sync_channel(WAITING);
+            for at in 0..5 {
+                to.send(Piece { at, bytes: vec![1] }).unwrap();
+            }
+            drop(to);
+            let target = Counting::default();
+            write(&target, &pieces, every, &Busy::default()).unwrap();
+            target.0.get()
+        };
+        assert_eq!(times(Duration::ZERO), 5 + 1);
+        assert_eq!(times(Duration::from_secs(3600)), 1, "only at the end");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_made_sure_of_says_so() {
+        let device = File::options().write(true).open("/dev/full").unwrap();
+        let why = device.make_sure().unwrap_err();
+        assert_eq!(why.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn the_disk_is_busy_as_long_as_it_works_on_one_thing() {
+        let busy = Busy::default();
+        assert!(!busy.is_for(Duration::ZERO));
+        busy.with(|| {
+            assert!(busy.is_for(Duration::ZERO));
+            assert!(!busy.is_for(Duration::from_secs(60)));
+        });
+        assert!(!busy.is_for(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_thread_that_panics_is_an_error() {
+        struct Panics;
+        impl Target for Panics {
+            fn put(&self, _: &[u8], _: u64) -> io::Result<()> {
+                panic!("a test wants it");
+            }
+
+            fn make_sure(&self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (mut later, writing) = Later::new(Box::new(Panics), Arc::default()).unwrap();
+        later.write_all(b"x").unwrap();
+        drop(later);
+        let why = writing.end().unwrap_err();
+        assert_eq!(why.to_string(), "the thread of the disk is gone");
+    }
+}
