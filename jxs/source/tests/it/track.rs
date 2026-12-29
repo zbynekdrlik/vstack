@@ -155,6 +155,20 @@ fn half_a_second_without_a_picture_is_a_lost_camera() {
 }
 
 #[test]
+fn the_silence_is_counted_from_the_last_new_picture() {
+    let mut rig = Rig::new();
+    rig.silent(3);
+    assert_eq!(rig.track.silence(), 0, "none has come yet");
+    rig.good(10);
+    assert_eq!(rig.track.silence(), 0);
+    // Two more pictures wait for their slots.
+    rig.silent(2 + 5);
+    assert_eq!(rig.track.silence(), 5);
+    rig.good(3);
+    assert_eq!(rig.track.silence(), 0, "it is here again");
+}
+
+#[test]
 fn a_camera_that_returns_is_well_at_once() {
     let mut rig = Rig::new();
     rig.good(40);
