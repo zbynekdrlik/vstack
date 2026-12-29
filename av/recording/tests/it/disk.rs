@@ -154,7 +154,7 @@ fn failure(mut film: Film, seconds: usize) -> io::Error {
             Err(Error::Disk(why)) => {
                 for n in (n + 1) * RATE..(n + 2) * RATE {
                     let again = film.picture(time(n), false, H264.unit(1).0);
-                    assert_eq!(again.unwrap_err().to_string(), why.to_string());
+                    assert_eq!(again.unwrap_err().to_string(), format!("the disk: {why}"));
                 }
                 return why;
             }
