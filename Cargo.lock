@@ -1109,6 +1109,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
+name = "grid-source"
+version = "2.7.0"
+dependencies = [
+ "anyhow",
+ "camera-box-jxs",
+ "rig-core",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
