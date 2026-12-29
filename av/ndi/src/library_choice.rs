@@ -91,8 +91,8 @@ impl NdiLibraryChoice {
     }
 
     /// [`Self::under`] for a program that has nstack and nothing to take its place. One that failed is
-    /// tried again each time. One that ended the program is left alone until [`Self::want`]; where the
-    /// receivers are all there is, until the program has run for [`AGAIN_AFTER`].
+    /// tried again each time. One that ended the program is left alone until [`Self::want`]; for
+    /// [`End::Screens`] and [`End::Outputs`], until the program has run for [`AGAIN_AFTER`].
     pub fn only_nstack(mark: Arc<StartMark>) -> Self {
         Self::with(mark, Library::Nstack, None)
     }

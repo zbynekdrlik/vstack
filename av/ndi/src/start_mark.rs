@@ -60,10 +60,15 @@ impl End {
         }
     }
 
-    /// Whether the program is nothing without it, so that a hang or a panic there ends the program too:
-    /// vdisplay has nothing to show, a camera goes on without its monitor.
-    pub fn is_all_there_is(self) -> bool {
+    /// Whether the program is nothing without it: vdisplay has nothing to show, a camera goes on without
+    /// its monitor.
+    pub(crate) fn is_all_there_is(self) -> bool {
         matches!(self, Self::Screens | Self::Outputs)
+    }
+
+    /// Whether the program ends when a thread of it panics. The outputs begin anew.
+    fn ends_with_a_panic(self) -> bool {
+        self == Self::Screens
     }
 
     /// Whether it sends. What only receives has more to come through than its start.
@@ -241,7 +246,7 @@ impl Drop for Standing<'_> {
             starts.remove(this);
         }
         let standing = &STANDING[self.mark.end as usize];
-        if std::thread::panicking() && self.mark.end.is_all_there_is() {
+        if std::thread::panicking() && self.mark.end.ends_with_a_panic() {
             standing.store(null_mut(), Ordering::SeqCst);
         } else if starts.is_empty() {
             // the file first: a stop in between finds nothing to take back, not a mark that stays

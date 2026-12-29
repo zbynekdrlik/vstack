@@ -1831,7 +1831,6 @@ dependencies = [
  "anyhow",
  "av-capture",
  "av-ndi",
- "libc",
  "rig-core",
  "tempfile",
  "tracing",
