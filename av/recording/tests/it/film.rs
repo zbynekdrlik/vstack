@@ -185,7 +185,8 @@ fn a_hole_stays_a_hole() {
     let expected: Vec<_> = there.map(|n| time(n) / 1_000_000).collect();
     assert_eq!(times(&is, 0), expected);
     assert_eq!(times(&is, 1), expected);
-    assert_eq!(is["format"]["duration"], "41.500000");
+    // The last picture is at 41,466.67 ms, and the file cuts its time and its length.
+    assert_eq!(is["format"]["duration"], "41.499000");
 }
 
 #[test]
