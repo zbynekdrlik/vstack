@@ -448,6 +448,25 @@ mod tests {
         );
     }
 
+    /// The film is over and the monitor is not back yet, or the card fails once: the card was there,
+    /// so it is asked on. `/dev/fb0` now would be for good.
+    #[test]
+    fn a_card_that_was_busy_is_asked_on_whatever_it_says_then() {
+        let mut errors = vec![missing(), missing(), busy(), missing(), busy()];
+        let mut waits = 0;
+        let got = take_card(
+            "/dev/dri/card0",
+            Vec::new,
+            |_| errors.pop().map_or(Ok("the picture"), Err),
+            |_| {
+                waits += 1;
+                true
+            },
+        );
+        assert!(matches!(got, CardSearch::Taken { .. }), "{got:?}");
+        assert_eq!(waits, 5);
+    }
+
     /// Asked once a second for hours, the errors are said when they are new.
     #[test]
     fn the_errors_are_said_once_and_again_when_they_change() {
