@@ -1825,6 +1825,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndi-output"
+version = "2.11.0"
+dependencies = [
+ "anyhow",
+ "av-capture",
+ "av-ndi",
+ "libc",
+ "rig-core",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ndk"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

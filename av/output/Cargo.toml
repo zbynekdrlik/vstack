@@ -1,0 +1,27 @@
+[package]
+name = "ndi-output"
+version.workspace = true
+edition.workspace = true
+description = "The outputs of a program over NDI: their place in the network, black, the sound beside the pictures, the trial of the library (vstack#200)"
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+# Those of the library compile a stand-in for it with cc, and run as a process of their own.
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[dependencies]
+anyhow = "1"
+av-capture = { path = "../capture" }
+av-ndi = { path = "../ndi" }
+rig-core = { path = "../../rig/core" }
+tracing = "0.1"
+
+[dev-dependencies]
+libc = "0.2"
+tempfile = "3"
+tracing-subscriber = "0.3"
