@@ -1,0 +1,33 @@
+[package]
+name = "web-chromium"
+version = "2.10.0"
+edition = "2021"
+description = "Chromium without a window that draws and plays the pages of `web-source`, in the process of the application (vstack#198, from vswitcher)"
+license = "MIT"
+publish = false
+
+# Its own workspace: building it downloads Chromium (hundreds of MB), and vstack's builds with all
+# features would do that in each CI job.
+[workspace]
+
+# Chromium wants the first thread of its process, so this test has no harness.
+[[test]]
+name = "chromium"
+harness = false
+
+[dependencies]
+anyhow = "1"
+# Its newest version is not taken by itself: with it comes another Chromium.
+cef = { version = "=158.1.1", default-features = false }
+rig-core = { path = "../../../rig/core" }
+rustix = { version = "1.1", features = ["time"] }
+sd-notify = "0.5"
+signal-hook = "0.4"
+tracing = "0.1"
+web-source = { path = ".." }
+
+[dev-dependencies]
+axum = "0.8"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tracing-subscriber = "0.3"

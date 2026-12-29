@@ -11,6 +11,7 @@ Shared video libraries. Start with `docs/HANDOVER.md`.
 - card encode: H.264 and H.265 written on the graphics card (av/encode, vstack#131), its tests and measurements on a real card → `.claude/rules/card-encode.md` (auto-loads on its `paths:`)
 - card compute: compute shaders on the graphics card (av/compute, vstack#194), its tests under the validation layer → `.claude/rules/card-compute.md` (auto-loads on its `paths:`)
 - recording file: Matroska with H.264/H.265 and AAC/PCM, the thread of the disk (av/recording, vstack#196) → `.claude/rules/recording-file.md` (auto-loads on its `paths:`)
+- web pages: Chromium as a source of picture and sound (av/web, a workspace of its own in av/web/chromium, vstack#198) → `.claude/rules/web-pages.md` (auto-loads on its `paths:`)
 - NDI SDK FFI (av-ndi) → `.claude/rules/av-ndi.md` (auto-loads on its `paths:`)
 - vdisplay service (NDI → HDMI + ALSA) → `.claude/rules/vdisplay.md` (auto-loads on its `paths:`)
 - vcapture: the camera capture program and its probe tools (vstack#72, was camera-box's cambox) → `.claude/rules/vcapture.md` (auto-loads on its `paths:`)

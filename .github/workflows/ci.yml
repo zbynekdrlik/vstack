@@ -292,6 +292,56 @@ jobs:
           --ignore-filename-regex '(^|/)(av|jxs|rig|display)/[^/]+/(src|tests|benches|examples)/|vcapture/src/probe/(painter|reader|run|fb|kms|multi_reader|colour_sample)\.rs|vcapture/src/card_pages\.rs|vcapture/src/bin/(frame-probe|recording-probe|recording-verdict|jxs-recv-probe)\.rs'
           --fail-under-lines 90
 
+  # Outside of the workspace, because it downloads Chromium (vstack#198).
+  web-chromium:
+    name: Web pages with the real Chromium
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CEF_PATH: /home/runner/cef
+    defaults:
+      run:
+        working-directory: av/web/chromium
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+      # What the bridge to Chromium is built with, and what Chromium itself needs.
+      - name: Install dependencies
+        working-directory: .
+        run: |
+          sudo scripts/ci-apt-update.sh
+          sudo apt-get install -y nasm cmake ninja-build libvulkan1 mesa-vulkan-drivers \
+            libasound2t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 libgbm1 libnss3 \
+            libpango-1.0-0 libcairo2 libxcomposite1 libxdamage1 libxfixes3 libxkbcommon0 libxrandr2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: web-chromium
+          workspaces: av/web/chromium -> target
+      - name: Which Chromium
+        id: cef
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^cef = .*"=\([0-9.]*\)".*/\1/p' Cargo.toml)"
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.CEF_PATH }}
+          key: cef-${{ runner.os }}-${{ steps.cef.outputs.version }}
+      # Its build puts the files of Chromium beside the programs. The cache keeps that it was built, but
+      # not them.
+      - name: Put the files of Chromium there again
+        run: cargo clean -p cef-dll-sys
+      - name: Check formatting
+        run: cargo fmt -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Chromium draws and plays pages
+        run: cargo test --locked
+
   mutants-shard:
     name: Mutation Testing (diff) shard ${{ matrix.shard }} of 0-7
     # Issue 6: camera-box no longer mutates these crates; vstack does, on the lines a change
@@ -419,6 +469,19 @@ jobs:
           for crate in vdisplay-ui vdisplay-config; do
             got="$(awk -v n="$crate" '$0 == "name = \"" n "\"" { getline; gsub(/version = |"/, ""); print }' display/vdisplay-ui/Cargo.lock)"
             [ "$got" = "$ver" ] || { echo "::error::display/vdisplay-ui/Cargo.lock has ${crate} ${got:-<none>}, the workspace ${ver}: run cargo update -p vdisplay-ui -p vdisplay-config --offline in display/vdisplay-ui"; bad=1; }
+          done
+          exit "$bad"
+      # web-chromium too is its own workspace, with its own lock (vstack#198).
+      - name: web-chromium's manifest and lock carry the workspace version
+        run: |
+          set -euo pipefail
+          ver="$(scripts/release-version.sh read Cargo.toml)"
+          own="$(sed -n 's/^version = "\(.*\)"$/\1/p' av/web/chromium/Cargo.toml | head -1)"
+          bad=0
+          [ "$own" = "$ver" ] || { echo "::error::av/web/chromium/Cargo.toml is ${own}, the workspace ${ver}"; bad=1; }
+          for crate in web-chromium web-source rig-core; do
+            got="$(awk -v n="$crate" '$0 == "name = \"" n "\"" { getline; gsub(/version = |"/, ""); print }' av/web/chromium/Cargo.lock)"
+            [ "$got" = "$ver" ] || { echo "::error::av/web/chromium/Cargo.lock has ${crate} ${got:-<none>}, the workspace ${ver}: run cargo update -p web-chromium -p web-source -p rig-core --offline in av/web/chromium"; bad=1; }
           done
           exit "$bad"
 
@@ -567,7 +630,7 @@ jobs:
     # Apps pin vstack by this tag. Idempotent on a re-run; a tag never moves to another commit.
     # A main commit whose version already has a tag on another commit fails red on purpose: the
     # dev version-check should have caught the missing bump.
-    needs: [lint, test, page-e2e, coverage, mutants, fresh-deps, version-rules, cambox-test, cambox-coverage, cambox-build, cambox-windows]
+    needs: [lint, test, page-e2e, web-chromium, coverage, mutants, fresh-deps, version-rules, cambox-test, cambox-coverage, cambox-build, cambox-windows]
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
