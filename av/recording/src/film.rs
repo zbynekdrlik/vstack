@@ -71,8 +71,8 @@ pub struct Head {
 
 /// A file that is being written.
 ///
-/// All times are in ns from its first picture on, which is at 0. The file has them in whole ms, the
-/// nearest ones.
+/// All times are in ns from its first picture on, which is at 0. The file has them in whole ms and
+/// the rest is cut off, not rounded: vswitcher's lists of cuts say the same times.
 /// Pictures come in their order, and so does the sound: an earlier one is an error. Which of the two
 /// comes first does not matter within some seconds. Where nothing comes, the file has a hole of that
 /// length.
@@ -201,15 +201,14 @@ impl Film {
         is_key: bool,
         data: Vec<u8>,
     ) -> Result<(), Error> {
-        // The library would cut the rest of a ms, and one ns too few would be a whole ms.
-        let at = (at + MS / 2).div_euclid(MS);
+        let ms = at.div_euclid(MS);
         let last = &mut self.last[stream as usize];
-        if at < *last {
+        if ms < *last {
             let what = "a picture or sound is earlier than the one before it or than the beginning";
             return Err(Error::Wrong(what));
         }
-        *last = at;
-        let mut packet = Packet::new(stream, NS, data).with_pts(at * MS);
+        *last = ms;
+        let mut packet = Packet::new(stream, NS, data).with_pts(at);
         packet.duration = Some(length);
         packet.flags.keyframe = is_key;
         Ok(self.muxer.write_packet(&packet)?)
