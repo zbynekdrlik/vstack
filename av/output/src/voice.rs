@@ -75,7 +75,8 @@ fn speak(
     loop {
         let mut wait = LONG;
         if let Some(newest) = newest(&grid, &*sound, Ticks::now()) {
-            let due = due(next, newest, grid.rate());
+            // It can be put off by as much at once.
+            let due = due(next, newest, LATEST * grid.rate() + 1);
             for slot in due.clone().map(Slot) {
                 let planes = planes(&sound.of(slot)?);
                 sender.sound(&SentSound {
