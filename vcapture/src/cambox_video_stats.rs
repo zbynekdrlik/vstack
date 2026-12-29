@@ -45,7 +45,7 @@
 //! genlock grid and for the first minute after the phase fit (re-)seeds. A loss gate reads
 //! `capture_lost_pictures`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use av_ndi::library::NdiLibrary as Library;
@@ -338,6 +338,7 @@ pub struct CamboxVideoCounters {
     capture_fps_milli: AtomicU64,
     window_fps_milli: AtomicU64,
     window_luma_p99: AtomicU64,
+    camera_rate_wrong: AtomicBool,
     window_at_ms: AtomicU64,
     /// vstack#91: the status judges the NEWEST windows on a monotonic clock (ms since `origin`),
     /// never the run's totals or the wall clock (a stepped clock must not move the verdict).
@@ -403,6 +404,7 @@ impl Default for CamboxVideoCounters {
             capture_fps_milli: AtomicU64::new(NONE),
             window_fps_milli: AtomicU64::new(NONE),
             window_luma_p99: AtomicU64::new(NONE),
+            camera_rate_wrong: AtomicBool::new(false),
             window_at_ms: AtomicU64::new(NONE),
             origin: std::time::Instant::now(),
             window_mono_ms: AtomicU64::new(NONE),
@@ -518,6 +520,12 @@ impl CamboxVideoCounters {
             (u64::from(fps_num) * 1000 + u64::from(fps_den) / 2) / u64::from(fps_den)
         };
         self.capture_fps_milli.store(fps, Ordering::Relaxed);
+    }
+
+    /// vstack#190: at each window, whether the camera's rate is one the rig cannot use
+    /// ([`crate::camera_rate::CameraRate::wrong`]).
+    pub fn note_camera_rate(&self, wrong: bool) {
+        self.camera_rate_wrong.store(wrong, Ordering::Relaxed);
     }
 
     /// Issue 1592: the newest finished report window's input (once per 5-s window, never per frame).
@@ -703,6 +711,7 @@ impl CamboxVideoCounters {
         ] {
             newest.store(NONE, Ordering::Relaxed);
         }
+        self.camera_rate_wrong.store(false, Ordering::Relaxed);
         self.source_rate_ppm_milli
             .store(PPM_NONE, Ordering::Relaxed);
         if let Some(tap) = self
@@ -773,6 +782,7 @@ impl CamboxVideoCounters {
             capture_fps_milli: opt(&self.capture_fps_milli),
             window_fps_milli: opt(&self.window_fps_milli),
             window_luma_p99: opt(&self.window_luma_p99),
+            camera_rate_wrong: self.camera_rate_wrong.load(Ordering::Relaxed),
             window_at_ms: opt(&self.window_at_ms),
             now_mono_ms: self.mono_ms(),
             window_mono_ms: opt(&self.window_mono_ms),
@@ -853,6 +863,8 @@ pub struct CounterSnapshot {
     pub window_fps_milli: Option<u64>,
     /// The newest report window's luma p99 (`None` before a window or a luma sample).
     pub window_luma_p99: Option<u64>,
+    /// vstack#190: for a minute the camera's pictures have come at a rate the rig cannot use.
+    pub camera_rate_wrong: bool,
     /// When the newest report window ended, unix milliseconds.
     pub window_at_ms: Option<u64>,
     /// vstack#91: when this snapshot was read, ms on the counters' monotonic clock (0 = when the

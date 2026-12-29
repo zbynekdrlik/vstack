@@ -56,7 +56,10 @@ paths:
   stepped wall clock would move the verdict (PR 92 review). bad = no 5-s window after
   `STATUS_GRACE_MS` (15 s), the newest window older than `WINDOW_STALE_MS` (15 s: the capture loop
   ends a window only when it gets frames), a black window (`luma_levels::is_black`), the rate below
-  `RATE_WARN` (50 %), the newest window captured frames and sent none to NDI; warn = starting, the
+  `RATE_WARN` (50 %), the camera's pictures outside 57-63 a second in every window for a minute
+  (`camera_rate`, vstack#190: a camera at 50 negotiates 50, so the check against the negotiated rate
+  passes it; the card's own picture without a signal is left out), the newest window captured frames
+  and sent none to NDI; warn = starting, the
   rate below `RATE_OK` (95 %: a source clock 119 ppm slow is fine) or no negotiated rate, a JPEG XS
   link not up after the grace, its newest window stale (> 15 s, windows every 5 s) or with 0 frames,
   an unreadable `/etc/mediabox/machine.json`. Inside the grace a slow rate or a window that sent
@@ -280,6 +283,7 @@ paths:
   - It takes over the outputs the kernel's console drives, in the console's modes (`video=` on the kernel's command line), and gives them back when the monitors change, on a failure and at the camera's off. `card_pages.rs` runs only on a card with a monitor.
   - Try a change to `card_pages.rs` in a virtual machine first: `cargo build --release -p vcapture --example operator_monitor`, then qemu (no kvm on dev1, it runs without) with the kernel of `apt-get download linux-image-$(uname -r)`, a busybox initrd with the `virtio-gpu` module, `-device virtio-gpu-pci,max_outputs=2` and `video=Virtual-2:1024x768@60e` for a second monitor. Take pictures of the monitors over QMP `screendump`, unplug with `echo off > /sys/class/drm/card0-Virtual-1/status`. A forced `status` is no real plug event. For one, let qemu change the outputs (`-vnc unix:…,display=g,head=1` and the desktop size a VNC client sets, 0x0 = unplugged), then `echo detect` into that connector's `status`, since virtio-gpu does not look by itself. Done so on 26.12.2026: shown on both, refused beside another master, unplugged and back, a second one plugged in while the picture ran, given back at the end, black after `kill -9`.
   - Refused (another master, no output): the picture goes to `/dev/fb0` as before, one WARN a reason, asked again every 10 s. video.json `display.presenter` says which: `kms` or `fbdev`.
+  - The test painter (`frame-probe`) waits instead, without an end (vstack#189): a film held cam2's card for hours, and `/dev/fb0` is not on the screen while another program is the card's master. Its line for that must hold neither `page-flip` nor `falling back to fbdev`: dcontroller and mediabox read the presenter from the log by those words.
   - `/dev/fb0` stays open in both cases, because camera-box's `rig-mode.sh` reads with `fuser` from it whether the preview runs.
 - **The card re-times when the kernel's USB copy workers wait for a CPU (vstack#95, vstack#119, 22.12.2026):**
   - `uvcvideo` copies the card's data in unbound kernel workers (`kworker/u*`, nice -20), and a USB request goes back to the card only after its copy. All vcapture's normal threads, dsync (FIFO 50) and the test painter (FIFO 40) run on CPUs 0-1, where these workers may run too.

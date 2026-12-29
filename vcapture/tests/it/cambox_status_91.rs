@@ -104,6 +104,29 @@ fn a_slow_capture_warns_and_a_far_slower_one_is_bad() {
     assert_eq!(at(0), Health::Bad);
 }
 
+/// vstack#190: a camera at 50 is captured without a fault, at the 50 that its card negotiated.
+#[test]
+fn a_camera_at_a_rate_the_rig_cannot_use_is_bad() {
+    let c = camera_box::cambox_video_stats::CamboxVideoCounters::default();
+    let seen = |wrong| {
+        c.note_camera_rate(wrong);
+        CounterSnapshot {
+            camera_rate_wrong: c.snapshot().camera_rate_wrong,
+            ..running(NOW)
+        }
+    };
+    assert_eq!(judge(&meta(None), &seen(false)), (Health::Ok, vec![]));
+    let mut at_50 = seen(true);
+    let (h, p) = judge(&meta(None), &at_50);
+    assert_eq!(h, Health::Bad);
+    assert_eq!(p, [camera_box::camera_rate::sentence(49.99)]);
+    // it stands beside the capture's own check
+    at_50.window_fps_milli = Some(40_000);
+    let (h, p) = judge(&meta(None), &at_50);
+    assert_eq!((h, p.len()), (Health::Bad, 2), "{p:?}");
+    assert_eq!(judge(&meta(None), &seen(false)).0, Health::Ok);
+}
+
 #[test]
 fn frames_captured_but_none_sent_to_ndi_is_bad() {
     let mut s = running(NOW);
