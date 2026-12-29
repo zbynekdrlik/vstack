@@ -261,21 +261,19 @@ fn paint_one_frame(
 }
 
 /// Wait `pause` for a graphics card that another program holds (vstack#189): the wedge watchdog
-/// hears that this is no wedge. Returns whether the run goes on.
+/// hears that this is no wedge. Returns whether the run goes on: no `stop`, no `shutdown` signal.
 fn wait_for_card(
     heartbeat: &AtomicU64,
     start: Instant,
-    stop: &AtomicBool,
     pause: Duration,
+    stop: &AtomicBool,
+    shutdown: impl Fn() -> bool,
 ) -> bool {
     let alive = || heartbeat.store(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
     alive();
     std::thread::sleep(pause);
     alive();
-    crate::shutdown::painter_should_continue(
-        stop.load(Ordering::Relaxed),
-        crate::shutdown::is_shutdown_requested(),
-    )
+    crate::shutdown::painter_should_continue(stop.load(Ordering::Relaxed), shutdown())
 }
 
 /// Paint until `stop` is set; returns how many frames were painted. With `emitted`, records
@@ -322,7 +320,10 @@ pub fn run_painter(
         params.canvas_w,
         params.canvas_h,
         params.mode_refresh_mhz,
-        &mut || wait_for_card(&heartbeat, start, &stop, CARD_ASK_AGAIN),
+        &mut || {
+            let shutdown = crate::shutdown::is_shutdown_requested;
+            wait_for_card(&heartbeat, start, CARD_ASK_AGAIN, &stop, shutdown)
+        },
     )?
     else {
         tracing::info!("painter: the run ended before the graphics card was free, nothing painted");
@@ -453,10 +454,12 @@ mod tests {
     fn the_wait_for_a_card_is_no_wedge_and_ends_with_the_run() {
         let (heartbeat, stop) = (AtomicU64::new(0), AtomicBool::new(false));
         let (start, pause) = (Instant::now(), Duration::from_millis(20));
-        assert!(wait_for_card(&heartbeat, start, &stop, pause));
+        let goes_on = |shutdown| wait_for_card(&heartbeat, start, pause, &stop, || shutdown);
+        assert!(goes_on(false));
         assert!(heartbeat.load(Ordering::Relaxed) >= pause.as_nanos() as u64);
+        assert!(!goes_on(true), "a TERM");
         stop.store(true, Ordering::Relaxed);
-        assert!(!wait_for_card(&heartbeat, start, &stop, pause));
+        assert!(!goes_on(false), "the run's end");
     }
 
     /// A fake presenter whose `present()` SLEEPS — modelling the KMS vblank-wait. The frame

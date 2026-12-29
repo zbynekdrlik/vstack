@@ -16,8 +16,8 @@ use anyhow::Result;
 /// reference keeps compiling unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresenterKind {
-    /// KMS, waiting for a card that another program holds (vstack#189); fbdev when no card can be
-    /// used at all (#79).
+    /// KMS, waiting for a card that another program holds and on until it shows the picture
+    /// (vstack#189); fbdev when no card can be used and none is held (#79).
     Auto,
     /// Force the DRM/KMS page-flip presenter: found and waited for as in `Auto`, an error when no
     /// card can be used.
@@ -95,9 +95,21 @@ impl RefusedCards {
     /// fbdev`: this one must hold neither.
     pub fn waiting_line(&self) -> String {
         format!(
-            "presenter: no graphics card is free ({self}); no picture until one is, waiting for \
-             it (vstack#189)"
+            "presenter: no graphics card can show the picture yet ({self}); waiting for one \
+             (vstack#189)"
         )
+    }
+
+    /// What the log says when `card` was taken instead of the `configured` one, whose own error is
+    /// among these (#854: the numbering has likely shifted).
+    pub fn other_card_line(&self, configured: &str, card: &str) -> Option<String> {
+        (card != configured).then(|| {
+            format!(
+                "presenter: configured DRM device {configured} unavailable, found a working KMS \
+                 device at {card} instead -- /dev/dri card numbering has likely shifted (#854); \
+                 update --drm-device to stop relying on this fallback ({self})"
+            )
+        })
     }
 }
 
@@ -383,6 +395,17 @@ mod tests {
         );
         assert!(matches!(got, CardSearch::Taken { .. }), "{got:?}");
         assert_eq!(waits, 5);
+    }
+
+    #[test]
+    fn another_card_than_the_configured_one_is_told_with_its_error() {
+        let refused = RefusedCards(vec![("/dev/dri/card1".to_string(), missing())]);
+        let line = refused.other_card_line("/dev/dri/card1", "/dev/dri/card0");
+        let line = line.expect("another card");
+        assert!(line.contains("found a working KMS device at /dev/dri/card0"));
+        assert!(line.contains(&refused.to_string()), "{line}");
+        let same = RefusedCards(Vec::new()).other_card_line("/dev/dri/card0", "/dev/dri/card0");
+        assert_eq!(same, None);
     }
 
     #[test]

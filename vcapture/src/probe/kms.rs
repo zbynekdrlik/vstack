@@ -35,8 +35,9 @@
 //! Taking DRM master detaches the live HDMI console and is not always possible.
 //! The [`crate::probe::painter`] selects the presenter at runtime via
 //! [`crate::probe::presenter::open_presenter`]: a card that another program
-//! holds is waited for (vstack#189); where no card can be used (no
-//! `/dev/dri/card*`, permissions, no fitting mode) it falls back to
+//! holds is waited for, and then until the picture can be shown (vstack#189);
+//! where no card can be used and none was held (no `/dev/dri/card*`,
+//! permissions, no fitting mode) it falls back to
 //! [`VsyncFb`](crate::probe::fb::VsyncFb) so the harness still runs everywhere
 //! it did before.
 //!

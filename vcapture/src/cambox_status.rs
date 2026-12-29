@@ -139,8 +139,8 @@ fn judge_window(meta: &NodeMeta, s: &CounterSnapshot, found: &mut Vec<(Health, S
         )),
         (None, _) => {}
     }
-    // the camera is at fault, not the capture: a camera at 50 is captured at the 50 its card
-    // negotiated (vstack#190)
+    // a camera at 50 is captured at the 50 its card negotiated, so the check above passes it
+    // (vstack#190)
     if let Some(got) = s.window_fps_milli.filter(|_| s.camera_rate_wrong) {
         found.push((
             Health::Bad,

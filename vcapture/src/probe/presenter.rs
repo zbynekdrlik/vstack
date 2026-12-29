@@ -5,8 +5,9 @@
 //!
 //! Selecting the presenter at runtime keeps the harness working everywhere it
 //! did before: KMS needs DRM master (which detaches the live console) and a
-//! `/dev/dri/card*` it can drive. A card that another program holds is waited for
-//! (vstack#189); where there is no usable card the painter falls back to fbdev.
+//! `/dev/dri/card*` it can drive. When another program holds a card, the painter
+//! waits until one shows the picture (vstack#189); where none can be used and none
+//! is held it falls back to fbdev.
 
 use crate::colour_scale::Rect;
 use crate::probe::fb::VsyncFb;
@@ -70,7 +71,6 @@ impl Presenter for VsyncFb {
 }
 
 /// The entries of `dir`, as full paths.
-#[cfg(target_os = "linux")]
 fn entries(dir: &str) -> Vec<String> {
     std::fs::read_dir(dir)
         .into_iter()
@@ -88,12 +88,12 @@ fn entries(dir: &str) -> Vec<String> {
 /// capture rate; #1179 overrides it, e.g. 100_000 for the 2560x1080@100
 /// experiment: the mode-SELECTION target only, never the phase-lock reference).
 ///
-/// Both `Auto` and `Kms` ask every card there is, and wait for one that another program holds
-/// ([`take_card`](crate::presenter_kind::take_card)). When no card can be used `Kms` is an error and
-/// `Auto` falls back to fbdev; the log says which path it landed on.
+/// Both `Auto` and `Kms` ask every card there is, and once another program holds one they wait until
+/// a card shows the picture ([`take_card`](crate::presenter_kind::take_card)). When no card can be
+/// used and none was held, `Kms` is an error and `Auto` falls back to fbdev; the log says which path
+/// it landed on.
 ///
 /// `wait` waits a moment and says whether to go on; `None` = it said no.
-#[cfg(target_os = "linux")]
 pub fn open_presenter(
     kind: PresenterKind,
     fb_device: &str,
@@ -108,7 +108,6 @@ pub fn open_presenter(
 }
 
 /// [`open_presenter`] with the directory in which the cards are; `mode` = width, height, mHz.
-#[cfg(target_os = "linux")]
 fn open_among(
     cards: &str,
     kind: PresenterKind,
@@ -142,14 +141,8 @@ fn open_among(
             card,
             refused,
         } => {
-            // #854: `/dev/dri/cardN` numbering is no stable ABI (cam2: card1 on 2026-07-04, card0
-            // by 2026-07-28, after a kernel update)
-            if card != drm_device {
-                tracing::warn!(
-                    "presenter: configured DRM device {drm_device} unavailable, found a working KMS \
-                     device at {card} instead -- /dev/dri card numbering has likely shifted (#854); \
-                     update --drm-device to stop relying on this fallback ({refused})"
-                );
+            if let Some(line) = refused.other_card_line(drm_device, &card) {
+                tracing::warn!("{line}");
             }
             tracing::info!("presenter: using DRM/KMS page-flip ({card})");
             Ok(Some(Box::new(presenter)))
@@ -167,24 +160,7 @@ fn open_among(
     }
 }
 
-/// Non-Linux builds have no DRM/KMS — only the fbdev presenter exists.
-#[cfg(not(target_os = "linux"))]
-pub fn open_presenter(
-    kind: PresenterKind,
-    fb_device: &str,
-    _drm_device: &str,
-    _canvas_w: u32,
-    _canvas_h: u32,
-    _mode_refresh_mhz: u32,
-    _wait: &mut dyn FnMut() -> bool,
-) -> Result<Option<Box<dyn Presenter>>> {
-    match kind {
-        PresenterKind::Kms => bail!("DRM/KMS presenter is Linux-only"),
-        _ => Ok(Some(Box::new(VsyncFb::open(fb_device)?))),
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -218,6 +194,16 @@ mod tests {
         let all = ["DIR/card1", "DIR/card0", "DIR/card2"].map(Some);
         assert_eq!(named, all, "{why}");
         assert!(!why.contains("fb0"), "{why}");
+    }
+
+    /// `fbdev` never asks a card.
+    #[test]
+    fn a_framebuffer_that_is_not_there_is_an_error() {
+        let mut wait = || panic!("no card is asked");
+        let fb = "/nonexistent/fb0";
+        let got = open_presenter(PresenterKind::Fbdev, fb, "", 64, 32, 60_000, &mut wait);
+        let why = got.err().expect("no framebuffer there");
+        assert!(format!("{why:#}").contains(fb), "{why:#}");
     }
 
     /// Without a card that can be used `auto` goes to the framebuffer, as before.

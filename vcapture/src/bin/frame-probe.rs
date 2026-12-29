@@ -25,8 +25,9 @@ struct Args {
     drm_device: String,
     /// Presenter: auto (KMS page-flip, fall back to fbdev when no card can be
     /// used) | kms (DRM or an error, tear-free 1:1) | fbdev (force the #68
-    /// single-buffer vsync-gated write). auto and kms wait for a card that
-    /// another program holds, for as long as it does (vstack#189).
+    /// single-buffer vsync-gated write). When another program holds a card,
+    /// auto and kms wait without an end until one shows the picture
+    /// (vstack#189); fbdev is the way past a held card that never can.
     /// KMS paces the painter on the HDMI vblank (one id per flip, 60fps 1:1) so
     /// --paint-fps is ignored under kms/auto-on-kms.
     #[arg(long, default_value = "auto")]
