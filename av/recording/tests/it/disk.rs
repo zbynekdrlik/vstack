@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use recording_file::{Begun, Busy, Error, Film, Folder, Later, Sound, Target, Writing};
+use recording_file::{Begun, Busy, Error, Film, Folder, Later, Target, Writing};
 use tempfile::tempdir;
 
 use crate::streams::{aac, look, probe, time, times, Aac, H264, RATE};
@@ -144,10 +144,10 @@ fn a_disk_that_stands_for_seconds_stops_nobody() {
     assert_eq!(times(&is, 0).len(), 3 * RATE);
 }
 
-/// Puts in pictures until the film says why it does not go on.
-fn failure(mut film: Film) -> io::Error {
+/// Puts in pictures until the film, which has so many seconds, says why it does not go on.
+fn failure(mut film: Film, seconds: usize) -> io::Error {
     let until = Instant::now() + LIMIT;
-    for n in 0.. {
+    for n in seconds.. {
         match second(&mut film, n) {
             Ok(()) => assert!(Instant::now() < until, "it is never told"),
             Err(Error::Disk(why)) => return why,
@@ -162,8 +162,8 @@ fn a_full_disk_is_told_as_such() {
     // Every write to it says that the disk is full.
     let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
     let (later, writing) = Later::new(Box::new(full), Arc::default()).unwrap();
-    let film = Film::begin(later, &H264.head(Sound::Pcm), H264.unit(0).0);
-    let why = failure(film.unwrap());
+    let film = Film::begin(later, &H264.head(Aac::sound()), H264.unit(0).0);
+    let why = failure(film.unwrap(), 0);
     assert_eq!(why.kind(), ErrorKind::StorageFull);
     assert!(why.to_string().contains("No space left"), "{why}");
     assert_eq!(writing.end().unwrap_err().kind(), ErrorKind::StorageFull);
@@ -184,7 +184,7 @@ fn a_disk_that_breaks_leaves_what_it_has() {
         thread::sleep(Duration::from_millis(10));
     }
     *Mutex::lock(&gate).unwrap() = true;
-    let why = failure(film);
+    let why = failure(film, 5);
     assert_eq!(why.kind(), ErrorKind::NotConnected);
     assert_eq!(why.to_string(), "the disk is broken");
     assert_eq!(writing.end().unwrap_err().kind(), ErrorKind::NotConnected);
