@@ -34,7 +34,8 @@
 //! ```
 //!
 //! When the disk fails, the next picture or sound that is put in says so, and [`Writing::end`] says it
-//! again. While it only stands, [`Busy`] tells for how long; nobody waits before some 64 MB do.
+//! again. While it only stands, [`Busy`] tells for how long; the film goes on for some seconds, see
+//! [`Later`].
 //!
 //! The application decides when a file begins and ends, how its name ends, what is deleted, and what
 //! happens after an error. It also keeps the sound that comes before its first picture does.

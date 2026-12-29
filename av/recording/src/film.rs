@@ -73,13 +73,16 @@ pub struct Head {
 ///
 /// All times are in ns from its first picture on, which is at 0. The file has them in whole ms, the
 /// nearest ones.
-/// Pictures come in their order, and so does the sound; which of the two comes first does not matter
-/// within some seconds. Where nothing comes, the file has a hole of that length.
+/// Pictures come in their order, and so does the sound: an earlier one is an error. Which of the two
+/// comes first does not matter within some seconds. Where nothing comes, the file has a hole of that
+/// length.
 pub struct Film {
     muxer: MkvMuxer,
     /// How long one picture is shown, in ns.
     length: i64,
     is_aac: bool,
+    /// Where the last picture and the last sound were put in, in ms.
+    last: [i64; 2],
 }
 
 impl Film {
@@ -132,6 +135,8 @@ impl Film {
 
         let mut muxer = MkvMuxer::new_matroska(Box::new(to), &streams)?;
         muxer.with_cluster_limits(BLOCK_MS, BLOCK_BYTES)?;
+        // Else a block of a picture that stands would wait in the library for the next ones.
+        muxer.with_output_buffer(0)?;
         let timing = MkvTrackTiming::from_frame_rate(f64::from(rate))?;
         muxer.set_track_timing(PICTURE as usize, timing)?;
         let is_aac = head.sound != Sound::Pcm;
@@ -155,6 +160,7 @@ impl Film {
             muxer,
             length: SECOND / i64::from(rate),
             is_aac,
+            last: [0; 2],
         })
     }
 
@@ -179,8 +185,10 @@ impl Film {
         }
         let samples = if self.is_aac {
             AAC_PACKET
-        } else {
+        } else if data.len().is_multiple_of(PCM_FRAME) {
             data.len() / PCM_FRAME
+        } else {
+            return Err(Error::Wrong("the sound has no whole samples"));
         };
         self.put(SOUND, at, long(samples), true, data)
     }
@@ -194,8 +202,14 @@ impl Film {
         data: Vec<u8>,
     ) -> Result<(), Error> {
         // The library would cut the rest of a ms, and one ns too few would be a whole ms.
-        let at = (at + MS / 2) / MS * MS;
-        let mut packet = Packet::new(stream, NS, data).with_pts(at);
+        let at = (at + MS / 2).div_euclid(MS);
+        let last = &mut self.last[stream as usize];
+        if at < *last {
+            let what = "a picture or sound is earlier than the one before it or than the beginning";
+            return Err(Error::Wrong(what));
+        }
+        *last = at;
+        let mut packet = Packet::new(stream, NS, data).with_pts(at * MS);
         packet.duration = Some(length);
         packet.flags.keyframe = is_key;
         Ok(self.muxer.write_packet(&packet)?)

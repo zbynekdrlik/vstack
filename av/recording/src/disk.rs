@@ -1,7 +1,8 @@
 //! The thread that writes a file, so that a disk that is busy for a moment stops nobody.
 
 use std::fs::File;
-use std::io::{self, BufWriter, ErrorKind, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
+use std::mem;
 use std::os::unix::fs::FileExt;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -42,9 +43,16 @@ impl Target for File {
     }
 }
 
+#[derive(Default)]
 struct Piece {
     at: u64,
     bytes: Vec<u8>,
+}
+
+impl Piece {
+    fn end(&self) -> u64 {
+        self.at + self.bytes.len() as u64
+    }
 }
 
 /// Since when the disk works on one and the same thing.
@@ -72,11 +80,13 @@ impl Busy {
 
 /// A file whose bytes a thread of its own writes. While the disk stands, 64 pieces of at most 1 MB
 /// wait for it, and only then the caller does: with a [`Film`](crate::Film) after some 4 seconds at
-/// 100 Mb/s, 16 at 20 Mb/s and 30 at 8 Mb/s or less.
+/// 120 Mb/s, 16 at 20 Mb/s and 30 at 2 Mb/s.
 pub struct Later {
     pieces: SyncSender<Piece>,
     failed: Arc<OnceLock<(ErrorKind, String)>>,
-    at: u64,
+    /// What is not full yet.
+    piece: Piece,
+    /// Where the file ends.
     end: u64,
 }
 
@@ -86,7 +96,7 @@ pub struct Writing(JoinHandle<io::Result<()>>);
 
 impl Later {
     /// Tells `busy` what the disk does.
-    pub fn new(file: Begun, busy: Arc<Busy>) -> io::Result<(BufWriter<Self>, Writing)> {
+    pub fn new(file: Begun, busy: Arc<Busy>) -> io::Result<(Self, Writing)> {
         let (pieces, waiting) = sync_channel(WAITING);
         let failed = Arc::new(OnceLock::new());
         let thread = thread::Builder::new().name("disk".into()).spawn({
@@ -103,10 +113,10 @@ impl Later {
         let later = Self {
             pieces,
             failed,
-            at: 0,
+            piece: Piece::default(),
             end: 0,
         };
-        Ok((BufWriter::with_capacity(PIECE, later), Writing(thread)))
+        Ok((later, Writing(thread)))
     }
 }
 
@@ -144,35 +154,54 @@ fn write(
 
 impl Write for Later {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let piece = Piece {
-            at: self.at,
-            bytes: bytes.to_vec(),
-        };
-        if self.pieces.send(piece).is_err() {
-            return Err(match self.failed.get() {
-                Some((kind, why)) => io::Error::new(*kind, why.as_str()),
-                None => io::Error::other("the thread of the disk is gone"),
-            });
+        let room = PIECE - self.piece.bytes.len();
+        let bytes = &bytes[..bytes.len().min(room)];
+        self.piece.bytes.extend(bytes);
+        self.end = self.end.max(self.piece.end());
+        if bytes.len() == room {
+            self.flush()?;
         }
-        self.at += bytes.len() as u64;
-        self.end = self.end.max(self.at);
         Ok(bytes.len())
     }
 
+    /// Gives the thread what it has. Nobody waits until that is on the disk.
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        if self.piece.bytes.is_empty() {
+            return Ok(());
+        }
+        let next = Piece {
+            at: self.piece.end(),
+            bytes: Vec::new(),
+        };
+        let sent = self.pieces.send(mem::replace(&mut self.piece, next));
+        sent.map_err(|_| match self.failed.get() {
+            Some((kind, why)) => io::Error::new(*kind, why.as_str()),
+            None => io::Error::other("the thread of the disk is gone"),
+        })
     }
 }
 
 impl Seek for Later {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let is = self.piece.end();
         let at = match to {
             SeekFrom::Start(at) => Some(at),
             SeekFrom::End(by) => self.end.checked_add_signed(by),
-            SeekFrom::Current(by) => self.at.checked_add_signed(by),
+            SeekFrom::Current(by) => is.checked_add_signed(by),
         };
-        self.at = at.ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
-        Ok(self.at)
+        let at = at.ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+        if at != is {
+            self.flush()?;
+            self.piece.at = at;
+        }
+        Ok(at)
+    }
+}
+
+impl Drop for Later {
+    fn drop(&mut self) {
+        // When this fails, the thread has the reason, and the end of `Writing` tells it.
+        let _ = self.flush();
     }
 }
 
