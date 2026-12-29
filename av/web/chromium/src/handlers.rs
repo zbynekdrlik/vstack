@@ -20,6 +20,12 @@ const SAMPLES: i32 = 48_000;
 const PACKET: i32 = 480;
 const SIDES: i32 = 2;
 
+/// Chromium gives the sound of a page only once it has noticed that it plays, and stops after 2 s of
+/// silence. So each sound after a silence came without its first 30 to 80 ms, and a short one not at all
+/// (29.12.2026). This value, too low to be heard (-66 dB), is added to the sound of each page, so that it
+/// always plays, and taken away again here. For Chromium all below -72 dB is silence.
+const HUM: f32 = 0.0005;
+
 wrap_app! {
     pub(super) struct Switches {
         switches: Vec<String>,
@@ -228,7 +234,7 @@ wrap_audio_handler! {
             }
             // SAFETY: each side has so many samples until this function ends.
             let [left, right] = [left, right].map(|it| unsafe { slice::from_raw_parts(it, count) });
-            let frames: Vec<_> = left.iter().zip(right).map(|(&l, &r)| [l, r]).collect();
+            let frames: Vec<_> = left.iter().zip(right).map(|(l, r)| [l - HUM, r - HUM]).collect();
             self.shared.hear(self.tab, Duration::from_millis(at_ms), &frames);
         }
 
@@ -242,6 +248,14 @@ wrap_audio_handler! {
             }
         }
     }
+}
+
+/// The script that lets a page hum.
+fn hum() -> String {
+    format!(
+        "(() => {{ const all = new AudioContext(); const hum = all.createConstantSource(); \
+         hum.offset.value = {HUM}; hum.connect(all.destination); hum.start() }})()"
+    )
 }
 
 fn size(width: i32, height: i32) -> Option<web_source::Size> {
@@ -290,13 +304,16 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _kind: TransitionType,
         ) {
-            if frame.is_none_or(|frame| frame.is_main() == 0) {
+            let Some(frame) = frame.filter(|frame| frame.is_main() == 1) else {
                 return;
-            }
+            };
             let host = browser.and_then(|browser| browser.host());
             let page = host.and_then(|host| host.visible_navigation_entry());
             let status = page.map_or(0, |page| page.http_status_code());
             held(&self.shared.pages).answered(self.tab, status, Instant::now());
+            if self.shared.ear.is_some() {
+                frame.execute_java_script(Some(&hum().as_str().into()), None, 0);
+            }
         }
 
         fn on_load_end(
