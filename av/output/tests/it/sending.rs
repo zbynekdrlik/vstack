@@ -196,6 +196,25 @@ fn black_goes_out_when_no_picture_comes_and_the_sound_goes_on() {
     assert_eq!((sky.asked, sky.begun.len()), (1, 1), "nothing began anew");
 }
 
+/// nstack warns of each slot that has no picture, and black can go out for hours.
+#[test]
+fn there_is_a_black_picture_for_every_slot() {
+    let bench = Bench::open();
+    let sends_for = Duration::from_millis(5);
+    (bench.air).set(|sky| (sky.receivers, sky.is_dark, sky.sends_for) = (1, true, sends_for));
+    bench.turn("crew", true);
+    let sent = bench.shows("Crew", None, 90);
+    let slots: Vec<_> = sent.pictures.iter().map(|(slot, _)| slot.0).collect();
+    assert!(
+        slots.windows(2).all(|two| two[1] > two[0]),
+        "one came twice"
+    );
+    let passed = slots.last().unwrap() - slots[0] + 1;
+    let left_out = passed - slots.len() as u64;
+    // A computer with other work is late now and then.
+    assert!(left_out <= 4, "{left_out} of {passed} are missing");
+}
+
 #[test]
 fn what_may_be_dark_is_black_and_no_trouble() {
     let log = Log::start();

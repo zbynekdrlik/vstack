@@ -31,6 +31,8 @@ pub struct Sky {
     pub is_dark: bool,
     /// The first picture comes only after so long.
     pub first_after: Duration,
+    /// The library takes so long for each picture.
+    pub sends_for: Duration,
     /// The next picture takes so long and then fails, as on a card that hangs.
     pub hangs: Option<Duration>,
     /// Every picture fails with this.
@@ -369,6 +371,7 @@ impl Sender for PretendSender {
             sent.pictures.push((slot_of(picture.timecode_100ns), shows));
             sent.form = picture.form;
         });
+        sleep(self.air.sky().sends_for);
         self.air.stand(&self.name);
         Ok(())
     }
