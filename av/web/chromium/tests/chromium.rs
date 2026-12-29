@@ -357,23 +357,18 @@ async fn answer(State(web): State<Web>, Path(page): Path<String>) -> Response {
     Html(html).into_response()
 }
 
-/// The processes that draw pages: the children of the zygote for them. Some computers show the arguments of
-/// the zygote for its children too, so what they say of themselves is no help.
-fn renderers() -> Vec<u32> {
+/// All processes of Chromium that run, with their parents and their command lines.
+fn processes() -> HashMap<u32, (u32, String)> {
     let own = std::process::id();
     let processes = std::fs::read_dir("/proc").unwrap().flatten();
     let numbers = processes.filter_map(|it| it.file_name().to_str()?.parse::<u32>().ok());
-    let all: HashMap<u32, (u32, String)> = numbers
+    let mut all: HashMap<u32, (u32, String)> = numbers
         .filter_map(|id| {
             let read = |file| std::fs::read_to_string(format!("/proc/{id}/{file}")).ok();
             let (line, status) = (read("cmdline")?, read("status")?);
             let parent = status.lines().find_map(|line| line.strip_prefix("PPid:"))?;
-            let line = if status.contains("State:\tZ") {
-                "".into()
-            } else {
-                line
-            };
-            Some((id, (parent.trim().parse().ok()?, line)))
+            let is_over = line.is_empty() || status.contains("State:\tZ");
+            (!is_over).then_some((id, (parent.trim().parse().ok()?, line)))
         })
         .collect();
     let is_ours = |mut id: u32| {
@@ -385,17 +380,27 @@ fn renderers() -> Vec<u32> {
         }
         false
     };
+    let ours: Vec<_> = all.keys().copied().filter(|&id| is_ours(id)).collect();
+    all.retain(|id, _| ours.contains(id));
+    all
+}
+
+/// The processes that draw pages: the children of the zygote for them. Some computers show the arguments of
+/// the zygote for its children too, so what they say of themselves is no help.
+fn renderers() -> Vec<u32> {
+    let all = processes();
     let is_for_pages = |id: &u32| {
         let line = all.get(id).map_or("", |(_, line)| line);
         line.contains("--type=zygote") && !line.contains("--no-zygote-sandbox")
     };
-    let drawing = all
-        .iter()
-        .filter(|(_, (parent, line))| !line.is_empty() && is_for_pages(parent));
-    drawing
-        .map(|(&id, _)| id)
-        .filter(|&id| is_ours(id))
-        .collect()
+    let drawing = all.iter().filter(|(_, (parent, _))| is_for_pages(parent));
+    drawing.map(|(&id, _)| id).collect()
+}
+
+fn kill(id: u32) {
+    let mut kill = std::process::Command::new("kill");
+    let killed = kill.args(["-9", &id.to_string()]).status().unwrap();
+    assert!(killed.success());
 }
 
 /// Whether the first thread of a process has work just now.
@@ -571,9 +576,7 @@ fn pages_do_what_is_wanted(application: &Application, wall: &Kept) {
     let asked = || shown.each_ref().map(|page| page.load(Ordering::Relaxed));
     let before = asked();
     for id in renderers() {
-        let mut kill = std::process::Command::new("kill");
-        let killed = kill.args(["-9", &id.to_string()]).status().unwrap();
-        assert!(killed.success());
+        kill(id);
     }
     sleep(Duration::from_millis(200));
     for source in ["bible", "camera-info", "ableset", "presenter"] {
@@ -718,6 +721,25 @@ fn pages_are_heard(application: &Application, wall: &Kept, ears: &Ears) {
     // 1440, but for how the edges of a sound swing.
     let is_whole = |samples: &usize| (1430..=1450).contains(samples);
     assert!(beeps.len() >= 3 && beeps.iter().all(is_whole), "{beeps:?}");
+
+    println!("The sound comes back when Chromium's process for it has died.");
+    set("pre", "other");
+    let is_heard = || {
+        let sound = ears.take("pre");
+        !sound.is_empty() && levels(&sound) == [[0.0625, 0.0625]]
+    };
+    wait("the other sound", is_heard);
+    let for_sound = processes()
+        .into_iter()
+        .find(|(_, (_, line))| line.contains("audio.mojom.AudioService"));
+    kill(for_sound.expect("a process for the sound").0);
+    wait("silence", || {
+        ears.take("pre");
+        sleep(Duration::from_millis(200));
+        !ears.has("pre")
+    });
+    let time = wait("the sound again", is_heard);
+    println!("it is back after {time:?}");
 
     application.close("pre");
     wait("the end of the page", || wall.get("pre").drawn == 0);
