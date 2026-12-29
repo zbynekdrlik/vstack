@@ -1,0 +1,18 @@
+[package]
+name = "web-source"
+version.workspace = true
+edition.workspace = true
+description = "Web pages as sources: which tab of a browser is loaded, shown and heard, and what is done when a page, its server or the graphics card fails (vstack#198, from vswitcher). `web-chromium` is the browser"
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1"
+tracing = "0.1"
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
