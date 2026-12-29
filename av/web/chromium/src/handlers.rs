@@ -234,7 +234,12 @@ wrap_audio_handler! {
 
         fn on_audio_stream_error(&self, _browser: Option<&mut Browser>, why: Option<&CefString>) {
             let why = why.map(ToString::to_string).unwrap_or_default();
-            warn!("the sound of tab {} broke: {why}", self.tab.0);
+            // This is also how the sound of a tab ends that is closed.
+            if held(&self.shared.pages).has(self.tab) {
+                warn!("the sound of tab {} broke: {why}", self.tab.0);
+            } else {
+                debug!("the sound of tab {} ended: {why}", self.tab.0);
+            }
         }
     }
 }

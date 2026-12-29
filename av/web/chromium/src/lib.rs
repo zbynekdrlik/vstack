@@ -117,6 +117,7 @@ pub struct Setup {
     /// The directory with the files of Chromium. Without it, it is the one of the program.
     pub files: Option<PathBuf>,
     /// Chromium draws on the processor. Otherwise it does so only after a start in which the card failed.
+    /// On the card it needs an X server too (`DISPLAY`).
     pub on_processor: bool,
     pub size: web_source::Size,
 }
