@@ -710,8 +710,10 @@ fn pages_are_heard(application: &Application, wall: &Kept, ears: &Ears) {
     let sound = ears.take("pre");
     let all = sound.iter().flat_map(|it| &it.frames);
     let is_loud: Vec<_> = all.map(|frame| frame[0] > 0.25).collect();
-    let beeps = is_loud.chunk_by(|a, b| a == b).filter(|beep| beep[0]);
-    let beeps: Vec<_> = beeps.map(<[bool]>::len).collect();
+    let parts: Vec<_> = is_loud.chunk_by(|a, b| a == b).collect();
+    // The first and the last one may be cut.
+    let beeps = parts[1..parts.len() - 1].iter().filter(|part| part[0]);
+    let beeps: Vec<_> = beeps.map(|beep| beep.len()).collect();
     println!("{beeps:?} samples");
     // 1440, but for how the edges of a sound swing.
     let is_whole = |samples: &usize| (1430..=1450).contains(samples);
