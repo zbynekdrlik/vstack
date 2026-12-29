@@ -14,6 +14,8 @@ From vswitcher `4f6597f` (vstack#192, for streamer): `slots` in `rig/core` (the 
 
 From vswitcher `b29175b1` (vstack#194, for streamer): `av/compute` (crate `card-compute`: opening a card, memory, images and passes on it, and lanes of work, vswitcher's `vs-gpu` without its pictures and mixing). The picture forms, the shaders and compiling them stay with the applications. Until vswitcher has taken it from the tag, a fault found in one of the two copies goes on vstack#194.
 
+From vswitcher `9c7e8d58` (vstack#196, for streamer): `av/recording` (crate `recording-file`: the Matroska file with H.264 or H.265 and AAC or PCM, the thread of the disk, the names and the room, vswitcher's `film.rs`, `h265.rs` and a part of `disk.rs` in `vs-media`). When a file begins and ends, the lists of cuts and what is deleted stay with the applications. Until vswitcher has taken it from the tag, a fault found in one of the two copies goes on vstack#196.
+
 The clock stays with dsync. No clock code goes here. `rig/core` carries the genlock grid authority that the OBS C code mirrors.
 
 Direction: vstack, then obs and the cambox app, then camera-box as orchestrator. A Rust editing app `vswitcher` built on vstack replaces the OBS fork later.
