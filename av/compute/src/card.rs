@@ -358,16 +358,28 @@ impl Drop for Card {
 mod tests {
     use super::*;
 
-    #[test]
-    fn lanes_that_share_a_queue_share_its_lock() {
-        // lavapipe has one queue.
+    /// The card on the processor, with three lanes. It has one queue family with one queue.
+    fn card() -> Card {
         let wants = |found: &Found| {
             let family = found.family(vk::QueueFlags::COMPUTE, vk::QueueFlags::empty())?;
             Some(Wants::lanes(family, [1.0, 1.0, 0.0]))
         };
         // SAFETY: lanes and nothing else.
         let card = unsafe { Card::open(c"card-compute's tests", &Choice::Software, wants) };
-        let card = card.expect("Vulkan on the processor (mesa-vulkan-drivers)");
+        card.expect("Vulkan on the processor (mesa-vulkan-drivers)")
+    }
+
+    #[test]
+    fn a_card_tells_the_family_of_its_lanes() {
+        let mut card = card();
+        // As on a card with several of them.
+        card.family = 2;
+        assert_eq!(card.family(), 2);
+    }
+
+    #[test]
+    fn lanes_that_share_a_queue_share_its_lock() {
+        let card = card();
         let [first, second, third] = &card.lanes[..] else {
             panic!("{card:?}");
         };

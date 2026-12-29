@@ -12,6 +12,8 @@ use crate::common::{card, computing, open, run, LIMIT};
 fn a_card_is_what_the_application_was_shown() {
     let mut shown = None;
     let card = open(&Choice::Software, |found| {
+        let compute = vk::QueueFlags::COMPUTE;
+        assert_eq!(found.family(compute, compute), None);
         let wants = computing(found, &[1.0]);
         let family = wants.as_ref().map(|wants| wants.family);
         let most = found.limits.max_compute_work_group_count;

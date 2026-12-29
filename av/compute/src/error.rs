@@ -114,6 +114,10 @@ mod tests {
     #[test]
     fn an_error_of_vulkan_names_its_source() {
         assert!(Error::Vulkan(vk::Result::ERROR_UNKNOWN).source().is_some());
+        // SAFETY: there is no such library, so nothing of it runs.
+        let missing = unsafe { ash::Entry::load_from("/there is no Vulkan here") };
+        let e = missing.err().expect("no library of this name");
+        assert!(Error::NoVulkan(e).source().is_some());
         assert!(Error::Late.source().is_none());
     }
 }
