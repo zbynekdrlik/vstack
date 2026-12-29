@@ -68,7 +68,7 @@ pub(crate) struct Page {
     /// So many tabs in a row drew nothing after a while.
     silent: u32,
     server: Server,
-    /// The server was away since the page that is shown was loaded.
+    /// Since the page that is shown was loaded, its server was away or its sound broke.
     is_old: bool,
 }
 
@@ -237,6 +237,19 @@ impl Page {
             } else {
                 warn!("{}: {why}, it is loaded again", self.name);
             }
+        }
+    }
+
+    /// The tab can play nothing any more. When it is shown, it stays until the page is loaded again behind it.
+    pub(crate) fn mute(&mut self, tab: Tab, why: &str, now: Instant) {
+        let Some(shown) = self.shown.as_ref().filter(|it| it.tab == tab) else {
+            return self.failed(tab, why, now);
+        };
+        self.is_old = true;
+        if now - shown.since < WORKS {
+            self.try_later(why, now);
+        } else {
+            warn!("{}: {why}, it is loaded again", self.name);
         }
     }
 
@@ -598,6 +611,36 @@ mod tests {
         assert!(!t.page.has(Tab(1)));
         t.wait(SOON);
         assert_eq!(t.opens().0, Tab(2));
+    }
+
+    #[test]
+    fn a_page_whose_sound_broke_stays_until_it_is_loaded_again() {
+        let mut t = Test::with_a_page();
+        t.wait(WORKS);
+        assert_eq!(t.step(), None);
+        t.page.mute(Tab(1), "its sound broke", t.now);
+        assert_eq!(t.opens(), (Tab(2), "http://a/".into()));
+        assert_eq!(t.shown(), Some(Tab(1)));
+        t.loads(Tab(2));
+        t.wait(SETTLED);
+        assert_eq!(t.step(), Some(Order::DrawAgain(Tab(2))));
+        assert_eq!((t.step(), t.shown()), (None, Some(Tab(2))));
+    }
+
+    #[test]
+    fn a_page_whose_sound_breaks_again_and_again_is_not_loaded_all_the_time() {
+        let mut t = Test::with_a_page();
+        t.page.mute(Tab(1), "its sound broke", t.now);
+        t.wait(SOON);
+        assert_eq!(t.opens().0, Tab(2));
+        // This time already before it is shown.
+        t.page.mute(Tab(2), "its sound broke", t.now);
+        assert!(!t.page.has(Tab(2)) && t.shown() == Some(Tab(1)));
+        t.wait(LATER);
+        assert_eq!(t.opens().0, Tab(3));
+        // One that is closed already has nothing to say.
+        t.page.mute(Tab(2), "its sound broke", t.now);
+        assert!(t.page.has(Tab(3)));
     }
 
     #[test]

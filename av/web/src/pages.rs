@@ -89,6 +89,11 @@ impl Pages {
         self.each(|page| page.failed(tab, why, now));
     }
 
+    /// The tab can play nothing any more. When it is shown, it stays until the page is loaded again behind it.
+    pub fn mute(&mut self, tab: Tab, why: &str, now: Instant) {
+        self.each(|page| page.mute(tab, why, now));
+    }
+
     /// The tab has drawn a picture. Gives the name and the address that it is shown for, if it is.
     pub fn drawn(&mut self, tab: Tab, now: Instant) -> Option<(String, String)> {
         let mut pages = self.pages.iter_mut();

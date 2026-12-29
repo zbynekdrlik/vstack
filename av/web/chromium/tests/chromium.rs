@@ -346,6 +346,13 @@ async fn answer(State(web): State<Web>, Path(page): Path<String>) -> Response {
              document.body.style.background = heard > 0.9 && heard % 1 < 0.1 ? 'blue' : 'red'; \
              requestAnimationFrame(draw) })()",
         ),
+        // It goes to another page, which goes back to it. It can come back as it was, still playing.
+        ("returns", _) => plays(
+            "left.value = 0.5; right.value = 0.125; addEventListener('pageshow', () => { \
+             if (sessionStorage.went) document.body.style.background = 'blue'; \
+             else setTimeout(() => { sessionStorage.went = 1; location = 'back' }, 500) })",
+        ),
+        ("back", _) => script("setTimeout(() => history.back(), 500)"),
         // A sound of 30 ms every 3 seconds.
         ("beeps", _) => plays(
             "document.body.style.background = 'lime'; \
@@ -721,6 +728,14 @@ fn pages_are_heard(application: &Application, wall: &Kept, ears: &Ears) {
     // 1440, but for how the edges of a sound swing.
     let is_whole = |samples: &usize| (1430..=1450).contains(samples);
     assert!(beeps.len() >= 3 && beeps.iter().all(is_whole), "{beeps:?}");
+
+    println!("What we add to a page is taken away, also when the browser went back to it.");
+    set("pre", "returns");
+    wait("the way back", || wall.get("pre").middle() == BLUE);
+    sleep(Duration::from_secs(1));
+    ears.take("pre");
+    sleep(Duration::from_secs(1));
+    assert_eq!(levels(&ears.take("pre")), [[0.5, 0.125]]);
 
     println!("The sound comes back when Chromium's process for it has died.");
     set("pre", "other");

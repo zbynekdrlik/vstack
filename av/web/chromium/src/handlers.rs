@@ -240,20 +240,21 @@ wrap_audio_handler! {
 
         fn on_audio_stream_error(&self, _browser: Option<&mut Browser>, why: Option<&CefString>) {
             let why = why.map(ToString::to_string).unwrap_or_default();
-            // This is also how the sound of a tab ends that is closed.
-            if held(&self.shared.pages).has(self.tab) {
-                warn!("the sound of tab {} broke: {why}", self.tab.0);
-            } else {
-                debug!("the sound of tab {} ended: {why}", self.tab.0);
-            }
+            debug!("the sound of tab {} ended: {why}", self.tab.0);
+            // This is also how the sound of a tab ends that is closed. `Pages` does not know that one any more.
+            // Any other gets no sound again, because Chromium waits for its silence, and it hums.
+            let why = format!("its sound broke ({why})");
+            held(&self.shared.pages).mute(self.tab, &why, Instant::now());
         }
     }
 }
 
-/// The script that lets a page hum.
+/// The script that lets a page hum. One to which the browser goes back can still hum from before.
 fn hum() -> String {
     format!(
-        "(() => {{ const all = new AudioContext(); const hum = all.createConstantSource(); \
+        "(() => {{ const hums = Symbol.for('web-chromium hums'); \
+         if (window[hums]) return; window[hums] = true; \
+         const all = new AudioContext(); const hum = all.createConstantSource(); \
          hum.offset.value = {HUM}; hum.connect(all.destination); hum.start() }})()"
     )
 }

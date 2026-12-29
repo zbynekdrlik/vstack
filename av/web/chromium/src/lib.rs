@@ -144,6 +144,8 @@ impl Wishes {
 /// - A page is heard as long as it is shown, also while it is silent. When its tab changes (it is loaded
 ///   again, or another address is wanted), the sound of the new one follows with a hole or a step in time.
 ///   One that is not shown yet is not heard. A last call can come just after [`Wall::keep_only`].
+/// - A page that may run no script (`Content-Security-Policy: sandbox`) is not heard while it is silent, and
+///   what it plays after that lacks its beginning.
 /// - It comes on a thread for sound of Chromium, which has to go on: only take the samples there.
 pub type Ear = Box<dyn FnMut(&str, i64, &[[f32; 2]]) + Send>;
 
