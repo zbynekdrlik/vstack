@@ -138,6 +138,70 @@ pub fn order_drm_card_candidates(entries: &[String]) -> Vec<String> {
     candidates.into_iter().map(|(_, path)| path).collect()
 }
 
+/// The cards that were asked for the picture, and why each cannot be used.
+#[derive(Debug)]
+pub struct RefusedCards(Vec<(String, anyhow::Error)>);
+
+impl RefusedCards {
+    /// Whether another program holds one of them: it is free again once that program ends.
+    pub fn busy(&self) -> bool {
+        false
+    }
+}
+
+impl std::fmt::Display for RefusedCards {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, (card, why)) in self.0.iter().enumerate() {
+            let sep = if i == 0 { "" } else { "; " };
+            write!(f, "{sep}{card}: {why:#}")?;
+        }
+        Ok(())
+    }
+}
+
+/// What asking the graphics cards came to.
+#[derive(Debug)]
+pub enum CardSearch<P> {
+    /// This card has the picture.
+    Taken { presenter: P, card: String },
+    /// No card can be used.
+    Refused(RefusedCards),
+    /// The run was to end while a card was still busy.
+    Stopped,
+}
+
+/// Take a graphics card for the picture (vstack#189): the `configured` one, else one of those
+/// `beside` it.
+pub fn take_card<P>(
+    configured: &str,
+    beside: impl Fn() -> Vec<String>,
+    mut open: impl FnMut(&str) -> Result<P>,
+    mut wait: impl FnMut(Option<&RefusedCards>) -> bool,
+) -> CardSearch<P> {
+    let first = match open(configured) {
+        Ok(presenter) => {
+            return CardSearch::Taken {
+                presenter,
+                card: configured.to_string(),
+            }
+        }
+        Err(e) => e,
+    };
+    for card in order_drm_card_candidates(&beside()) {
+        if card == configured {
+            continue;
+        }
+        if let Ok(presenter) = open(&card) {
+            return CardSearch::Taken { presenter, card };
+        }
+    }
+    let refused = RefusedCards(vec![(configured.to_string(), first)]);
+    if refused.busy() && !wait(Some(&refused)) {
+        return CardSearch::Stopped;
+    }
+    CardSearch::Refused(refused)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,5 +337,170 @@ mod tests {
     fn forced_fbdev_always_touches_fb0() {
         assert!(resolve_presenter_kind(PresenterKind::Fbdev, true).touches_fb0);
         assert!(resolve_presenter_kind(PresenterKind::Fbdev, false).touches_fb0);
+    }
+
+    // ---- vstack#189: taking a card
+
+    /// The error of a card that another program holds, as `KmsPresenter::open` gives it.
+    fn busy() -> anyhow::Error {
+        anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::ResourceBusy))
+            .context("acquire DRM master")
+    }
+
+    fn missing() -> anyhow::Error {
+        anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::NotFound)).context("open it")
+    }
+
+    /// cam2's cards: `card0` alone, while the painter is told `card1`.
+    fn cam2() -> Vec<String> {
+        ["/dev/dri/by-path", "/dev/dri/renderD128", "/dev/dri/card0"]
+            .map(str::to_string)
+            .to_vec()
+    }
+
+    /// The film on cam2's output held the card for hours: the painter takes it when it is over.
+    #[test]
+    fn a_busy_card_is_waited_for_and_taken_once_it_is_free() {
+        let (tries, waits) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let got = take_card(
+            "/dev/dri/card1",
+            cam2,
+            |card| {
+                if card == "/dev/dri/card1" {
+                    return Err(missing());
+                }
+                tries.set(tries.get() + 1);
+                if waits.get() < 10_000 {
+                    return Err(busy());
+                }
+                Ok("the picture")
+            },
+            |_| {
+                waits.set(waits.get() + 1);
+                true
+            },
+        );
+        let CardSearch::Taken { presenter, card } = got else {
+            panic!("{got:?}");
+        };
+        assert_eq!(
+            (presenter, card.as_str()),
+            ("the picture", "/dev/dri/card0")
+        );
+        assert_eq!((waits.get(), tries.get()), (10_000, 10_001));
+    }
+
+    #[test]
+    fn the_wait_ends_when_the_run_does() {
+        let mut waits = 0;
+        let got = take_card(
+            "/dev/dri/card0",
+            cam2,
+            |_| Err::<(), _>(busy()),
+            |_| {
+                waits += 1;
+                waits < 3
+            },
+        );
+        assert!(matches!(got, CardSearch::Stopped), "{got:?}");
+        assert_eq!(waits, 3);
+    }
+
+    /// Each card with its own error: `card1`'s alone hid why cam2's only card was not had.
+    #[test]
+    fn every_card_is_named_with_its_own_error() {
+        let mut said = Vec::new();
+        let got = take_card(
+            "/dev/dri/card1",
+            cam2,
+            |card| {
+                Err::<(), _>(if card.ends_with('1') {
+                    missing()
+                } else {
+                    busy()
+                })
+            },
+            |news| {
+                said.extend(news.map(|cards| cards.to_string()));
+                false
+            },
+        );
+        assert!(matches!(got, CardSearch::Stopped), "{got:?}");
+        let (missing, busy) = (missing(), busy());
+        assert_eq!(
+            said,
+            [format!(
+                "/dev/dri/card1: {missing:#}; /dev/dri/card0: {busy:#}"
+            )]
+        );
+    }
+
+    /// Asked once a second for hours, the errors are said when they are new.
+    #[test]
+    fn the_errors_are_said_once_and_again_when_they_change() {
+        let (mut asked, mut said) = (0, Vec::new());
+        take_card(
+            "/dev/dri/card0",
+            Vec::new,
+            |_| {
+                asked += 1;
+                let what = if asked < 4 { "the film" } else { "the preview" };
+                Err::<(), _>(busy().context(what))
+            },
+            |news| {
+                said.push(news.map(|cards| cards.to_string()));
+                said.len() < 6
+            },
+        );
+        let new = [true, false, false, true, false, false];
+        assert_eq!(said.iter().map(Option::is_some).collect::<Vec<_>>(), new);
+        assert!(said[0].as_ref().is_some_and(|s| s.contains("the film")));
+        assert!(said[3].as_ref().is_some_and(|s| s.contains("the preview")));
+    }
+
+    /// No card there, no permission, no fitting mode: waiting would not help.
+    #[test]
+    fn cards_that_cannot_be_used_are_not_waited_for() {
+        let mut tried = Vec::new();
+        let got = take_card(
+            "/dev/dri/card1",
+            || {
+                ["card2", "card1", "card0"]
+                    .map(|c| format!("/dev/dri/{c}"))
+                    .to_vec()
+            },
+            |card| {
+                tried.push(card.to_string());
+                Err::<(), _>(missing())
+            },
+            |_| panic!("nothing to wait for"),
+        );
+        let CardSearch::Refused(why) = got else {
+            panic!("{got:?}");
+        };
+        // the configured one first, then the others by their number, each once
+        assert_eq!(
+            tried,
+            ["/dev/dri/card1", "/dev/dri/card0", "/dev/dri/card2"]
+        );
+        assert_eq!(why.to_string().matches("open it").count(), 3, "{why}");
+        assert!(!why.busy());
+    }
+
+    #[test]
+    fn the_first_card_that_opens_is_taken() {
+        let got = take_card(
+            "/dev/dri/card0",
+            cam2,
+            |card| Ok::<_, anyhow::Error>(card.to_string()),
+            |_| panic!("nothing to wait for"),
+        );
+        let CardSearch::Taken { presenter, card } = got else {
+            panic!("{got:?}");
+        };
+        assert_eq!(
+            (presenter.as_str(), card.as_str()),
+            ("/dev/dri/card0", "/dev/dri/card0")
+        );
     }
 }

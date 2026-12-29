@@ -73,14 +73,27 @@ impl Presenter for VsyncFb {
     // tear-prone fallback, never the 1:1 lock.
 }
 
+/// The entries of the directory that `drm_device` is in, as full paths.
+#[cfg(target_os = "linux")]
+fn beside(drm_device: &str) -> Vec<String> {
+    let dir = std::path::Path::new(drm_device).parent();
+    dir.and_then(|dir| std::fs::read_dir(dir).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path().to_string_lossy().into_owned())
+        .collect()
+}
+
 /// Open a presenter per `kind` for the given `fb_device` (fbdev path) and
 /// `drm_device` (DRM card path). The KMS path drives the HDMI mode matching the
-/// painter's `canvas_w`×`canvas_h` (it cannot scan out a different size than the
-/// painter renders — driving a larger mode the painter can't fill is the live
+/// painter's `canvas_w`x`canvas_h` (it cannot scan out a different size than the
+/// painter renders: driving a larger mode the painter can't fill is the live
 /// cam2 bug this guards) AND running at `mode_refresh_mhz` (default 60_000 = the
-/// capture rate; #1179 overrides it, e.g. 100_000 for the 2560×1080@100
-/// experiment — the mode-SELECTION target only, never the phase-lock reference).
-/// `Auto` tries KMS then falls back to fbdev, logging which path it landed on.
+/// capture rate; #1179 overrides it, e.g. 100_000 for the 2560x1080@100
+/// experiment: the mode-SELECTION target only, never the phase-lock reference).
+///
+/// `wait` waits a moment and says whether to go on; `None` = it said no.
 #[cfg(target_os = "linux")]
 pub fn open_presenter(
     kind: PresenterKind,
@@ -89,95 +102,40 @@ pub fn open_presenter(
     canvas_w: u32,
     canvas_h: u32,
     mode_refresh_mhz: u32,
-) -> Result<Box<dyn Presenter>> {
+    wait: &mut dyn FnMut() -> bool,
+) -> Result<Option<Box<dyn Presenter>>> {
+    use crate::presenter_kind::{take_card, CardSearch};
     use crate::probe::kms::KmsPresenter;
+    // #660: `fb_device` is passed to the KMS path too, so its `Drop` can blank that device before
+    // it releases DRM master (see `crate::fb_blank`). KMS itself never reads or writes it.
+    let mut open =
+        |card: &str| KmsPresenter::open(card, fb_device, canvas_w, canvas_h, mode_refresh_mhz);
     match kind {
-        PresenterKind::Fbdev => Ok(Box::new(VsyncFb::open(fb_device)?)),
-        PresenterKind::Kms => Ok(Box::new(KmsPresenter::open(
-            drm_device,
-            fb_device,
-            canvas_w,
-            canvas_h,
-            mode_refresh_mhz,
-        )?)),
+        PresenterKind::Fbdev => Ok(Some(Box::new(VsyncFb::open(fb_device)?))),
+        PresenterKind::Kms => Ok(Some(Box::new(open(drm_device)?))),
         PresenterKind::Auto => {
-            // #464: the actual KMS-open ATTEMPT stays here (it's the I/O); which presenter is
-            // ACTUALLY in play — and whether it will ever touch /dev/fb0 — is decided by the
-            // single pure `resolve_presenter_kind`, the same fn scripts/rig-mode.sh's
-            // presenter-aware liveness gate documents its expectations against. Matched as a
-            // (decision, result) pair rather than `.expect()`/`.expect_err()` so this compiles
-            // without requiring `KmsPresenter`/its error to be `Debug`.
-            //
-            // #660: `fb_device` is passed through even on the KMS path so its `Drop` can blank
-            // that device before releasing DRM master — see `crate::fb_blank`. KMS itself still
-            // never reads/writes it during normal operation.
-            let mut kms_result =
-                KmsPresenter::open(drm_device, fb_device, canvas_w, canvas_h, mode_refresh_mhz);
-            let mut opened_device = drm_device.to_string();
-            // #854: `/dev/dri/cardN` numbering is NOT a stable ABI — a kernel/driver update or a
-            // reboot can renumber the i915 KMS device on a single-GPU box with no other change at
-            // all (confirmed live on cam2: card1 on 2026-07-04, card0 by 2026-07-28, no card1 node
-            // at all). Before giving up on the tear-free double-buffered KMS path and quietly
-            // falling back to the imperfect single-buffered fbdev presenter, try every OTHER
-            // `/dev/dri/cardN` present — `order_drm_card_candidates` (Tier-0 tested) decides which
-            // and in what order; only the directory read + the actual open attempts are I/O here.
-            if kms_result.is_err() {
-                if let Ok(read_dir) = std::fs::read_dir("/dev/dri") {
-                    let entries: Vec<String> = read_dir
-                        .filter_map(|e| e.ok())
-                        .map(|e| e.path().to_string_lossy().into_owned())
-                        .collect();
-                    for candidate in crate::presenter_kind::order_drm_card_candidates(&entries) {
-                        if candidate == opened_device {
-                            continue; // already tried above
-                        }
-                        match KmsPresenter::open(
-                            &candidate,
-                            fb_device,
-                            canvas_w,
-                            canvas_h,
-                            mode_refresh_mhz,
-                        ) {
-                            Ok(p) => {
-                                tracing::warn!(
-                                    "presenter: configured DRM device {} unavailable, found a \
-                                     working KMS device at {} instead -- /dev/dri card \
-                                     numbering has likely shifted (#854); update --drm-device \
-                                     to stop relying on this fallback",
-                                    opened_device,
-                                    candidate
-                                );
-                                kms_result = Ok(p);
-                                opened_device = candidate;
-                                break;
-                            }
-                            Err(_) => continue,
-                        }
+            match take_card(drm_device, || beside(drm_device), open, |_| wait()) {
+                CardSearch::Taken { presenter, card } => {
+                    // #854: `/dev/dri/cardN` numbering is no stable ABI (cam2: card1 on
+                    // 2026-07-04, card0 by 2026-07-28, after a kernel update)
+                    if card != drm_device {
+                        tracing::warn!(
+                            "presenter: configured DRM device {drm_device} unavailable, found a \
+                             working KMS device at {card} instead -- /dev/dri card numbering has \
+                             likely shifted (#854); update --drm-device to stop relying on this \
+                             fallback"
+                        );
                     }
+                    tracing::info!("presenter: using DRM/KMS page-flip ({card})");
+                    Ok(Some(Box::new(presenter)))
                 }
-            }
-            let resolved = resolve_presenter_kind(kind, kms_result.is_ok());
-            match (resolved.kind, kms_result) {
-                (PresenterKind::Kms, Ok(p)) => {
-                    tracing::info!("presenter: using DRM/KMS page-flip ({})", opened_device);
-                    Ok(Box::new(p))
-                }
-                (PresenterKind::Fbdev, Err(e)) => {
+                CardSearch::Refused(why) => {
                     tracing::warn!(
-                        "presenter: DRM/KMS unavailable ({:#}), falling back to fbdev ({})",
-                        e,
-                        fb_device
+                        "presenter: DRM/KMS unavailable ({why}), falling back to fbdev ({fb_device})"
                     );
-                    Ok(Box::new(VsyncFb::open(fb_device)?))
+                    Ok(Some(Box::new(VsyncFb::open(fb_device)?)))
                 }
-                // resolve_presenter_kind(Auto, kms_open_ok) always mirrors kms_result.is_ok()
-                // (locked by its own unit tests in src/presenter_kind.rs) — unreachable by
-                // construction.
-                _ => unreachable!(
-                    "resolve_presenter_kind({:?}, kms_open_ok) desynced from the actual KMS \
-                     open result",
-                    kind
-                ),
+                CardSearch::Stopped => Ok(None),
             }
         }
     }
@@ -192,13 +150,56 @@ pub fn open_presenter(
     _canvas_w: u32,
     _canvas_h: u32,
     _mode_refresh_mhz: u32,
-) -> Result<Box<dyn Presenter>> {
+    _wait: &mut dyn FnMut() -> bool,
+) -> Result<Option<Box<dyn Presenter>>> {
     match kind {
         PresenterKind::Kms => anyhow::bail!("DRM/KMS presenter is Linux-only"),
-        _ => Ok(Box::new(VsyncFb::open(fb_device)?)),
+        _ => Ok(Some(Box::new(VsyncFb::open(fb_device)?))),
     }
 }
 
 // #464: PresenterKind::parse + resolve_presenter_kind's unit tests moved to
 // src/presenter_kind.rs (Tier-0, default features) — see that module's tests for
 // parse_known_kinds / parse_rejects_unknown / the Auto-fallback resolution tests.
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// A directory with files in the place of cards: each opens, and none is one.
+    fn no_cards() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["card0", "card2", "fb0"] {
+            std::fs::write(dir.path().join(name), "").expect("file");
+        }
+        dir
+    }
+
+    fn refused(kind: PresenterKind) -> String {
+        let dir = no_cards();
+        let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let mut wait = || panic!("no card is busy");
+        match open_presenter(kind, &at("fb0"), &at("card1"), 64, 32, 60_000, &mut wait) {
+            Ok(_) => panic!("no card and no framebuffer here"),
+            Err(e) => format!("{e:#}").replace(&*dir.path().to_string_lossy(), "DIR"),
+        }
+    }
+
+    /// vstack#189: `kms` looks for the card as `auto` does, and ends with each card's own error.
+    #[test]
+    fn kms_asks_every_card_and_ends_with_their_errors() {
+        let why = refused(PresenterKind::Kms);
+        for card in ["DIR/card0: ", "DIR/card1: ", "DIR/card2: "] {
+            assert_eq!(why.matches(card).count(), 1, "{card} in {why}");
+        }
+        assert!(!why.contains("fb0"), "{why}");
+    }
+
+    /// Without a card that can be used `auto` goes to the framebuffer, as before.
+    #[test]
+    fn auto_ends_at_the_framebuffer() {
+        let why = refused(PresenterKind::Auto);
+        assert!(why.contains("fb0"), "{why}");
+        assert_eq!(why, refused(PresenterKind::Fbdev));
+    }
+}

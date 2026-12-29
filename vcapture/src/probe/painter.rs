@@ -290,14 +290,18 @@ pub fn run_painter(
     // Issue 1387: a missed vsync slows the 60 Hz marker index, so nothing SCHED_OTHER may delay it.
     crate::painter_priority::raise_paint_thread_fifo();
 
-    let mut presenter: Box<dyn Presenter> = open_presenter(
+    let Some(mut presenter) = open_presenter(
         params.presenter,
         &params.fb_device,
         &params.drm_device,
         params.canvas_w,
         params.canvas_h,
         params.mode_refresh_mhz,
-    )?;
+        &mut || false,
+    )?
+    else {
+        return Ok(0);
+    };
     // #936 review follow-up: seed the heartbeat the INSTANT open_presenter() succeeds, before the
     // paint loop even starts. open_presenter() (device open, acquire_master_lock, connector/mode
     // enumeration, the two make_slot() dumb-buffer allocations, the initial set_crtc) has NO inner
