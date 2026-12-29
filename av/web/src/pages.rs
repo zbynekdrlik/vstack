@@ -90,6 +90,7 @@ impl Pages {
     }
 
     /// The tab can play nothing any more. When it is shown, it stays until the page is loaded again behind it.
+    /// A page that has something new to show is shown also without its sound.
     pub fn mute(&mut self, tab: Tab, why: &str, now: Instant) {
         self.each(|page| page.mute(tab, why, now));
     }

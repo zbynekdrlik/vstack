@@ -68,8 +68,10 @@ pub(crate) struct Page {
     /// So many tabs in a row drew nothing after a while.
     silent: u32,
     server: Server,
-    /// Since the page that is shown was loaded, its server was away or its sound broke.
+    /// The server was away since the page that is shown was loaded.
     is_old: bool,
+    /// The sound of the page that is shown broke.
+    is_mute: bool,
 }
 
 struct Shown {
@@ -91,6 +93,7 @@ struct Next {
     /// The server has begun a good answer.
     answered: bool,
     loaded: Option<Instant>,
+    is_mute: bool,
 }
 
 impl Page {
@@ -106,6 +109,7 @@ impl Page {
             silent: 0,
             server: Server::default(),
             is_old: false,
+            is_mute: false,
         }
     }
 
@@ -121,7 +125,7 @@ impl Page {
         if self.wanted.as_ref().map(|it| &it.address) != address {
             self.shown = None;
             self.server = Server::default();
-            self.is_old = false;
+            (self.is_old, self.is_mute) = (false, false);
         }
         self.wanted = wanted;
         self.next = None;
@@ -242,10 +246,19 @@ impl Page {
 
     /// The tab can play nothing any more. When it is shown, it stays until the page is loaded again behind it.
     pub(crate) fn mute(&mut self, tab: Tab, why: &str, now: Instant) {
+        if let Some(next) = self.next.as_mut().filter(|it| it.tab == tab) {
+            let shown = self.shown.as_ref().filter(|it| it.of == next.of);
+            if shown.is_some() && !self.is_old {
+                // It was only for the sound.
+                return self.failed(tab, why, now);
+            }
+            next.is_mute = true;
+            return self.try_later(why, now);
+        }
         let Some(shown) = self.shown.as_ref().filter(|it| it.tab == tab) else {
-            return self.failed(tab, why, now);
+            return;
         };
-        self.is_old = true;
+        self.is_mute = true;
         if now - shown.since < WORKS {
             self.try_later(why, now);
         } else {
@@ -277,7 +290,7 @@ impl Page {
             }
         }
         let wanted = self.wanted.as_ref()?;
-        let is_good = |it: &&Shown| it.of == *wanted && !self.is_old;
+        let is_good = |it: &&Shown| it.of == *wanted && !self.is_old && !self.is_mute;
         if let Some(shown) = self.shown.as_ref().filter(is_good) {
             if now - shown.since >= WORKS {
                 self.failures = 0;
@@ -297,6 +310,7 @@ impl Page {
             started: false,
             answered: false,
             loaded: None,
+            is_mute: false,
         });
         Some(Order::Open {
             tab,
@@ -322,9 +336,11 @@ impl Page {
         } else if next.loaded.is_none_or(|loaded| now - loaded < settled) {
             return None;
         }
-        let Next { tab, of, .. } = self.next.take()?;
+        let Next {
+            tab, of, is_mute, ..
+        } = self.next.take()?;
         self.nothing_came = false;
-        self.is_old = false;
+        (self.is_old, self.is_mute) = (false, is_mute);
         info!("{} is shown from tab {}", self.name, tab.0);
         self.shown = Some(Shown {
             tab,
