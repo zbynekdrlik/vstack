@@ -54,10 +54,13 @@ impl Pass {
     ///
     /// # Safety
     ///
-    /// - `spirv` is a valid compute shader for Vulkan 1.3 whose entry is called `main`. Its bindings are
-    ///   those of `places`, all in group 0, its settings are not longer than `settings`, and it uses no
-    ///   feature that was not turned on.
-    /// - The buffers and images are of the card of `kit` and live for as long as the pass is recorded.
+    /// - `spirv` is a valid compute shader for Vulkan 1.3 whose entry is called `main`. Its bindings
+    ///   are those of `places`, all in group 0, its settings are not longer than `settings`, and it
+    ///   uses no feature that was not turned on.
+    /// - The buffers and images are of the card of `kit` and live for as long as the pass is
+    ///   recorded.
+    /// - The buffers were made with `STORAGE_BUFFER` and are not longer than
+    ///   `max_storage_buffer_range` of [`Card::limits`].
     pub unsafe fn new<B: Into<Bound> + Copy, const N: usize>(
         kit: &mut Kit,
         spirv: &[u8],
@@ -115,7 +118,8 @@ impl Pass {
     ///
     /// - The job is being recorded on the card this pass was made on, and its kit is there.
     /// - `settings` has the size that was given to `new`.
-    /// - The images of the place are in `GENERAL`, and what the shader reads was made visible for it.
+    /// - The images of the place are in `GENERAL`, and what the shader reads was made visible for
+    ///   it.
     /// - The card can do so many groups.
     pub unsafe fn record(&self, job: &Job, place: usize, settings: &[u8], groups: [u32; 2]) {
         let compute = vk::PipelineBindPoint::COMPUTE;

@@ -4,6 +4,7 @@
 
 mod common;
 
+mod fault;
 mod in_use;
 mod kit;
 mod lanes;

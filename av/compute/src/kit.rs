@@ -52,6 +52,20 @@ impl Image {
     };
 }
 
+/// What a buffer of a kit can be for: shaders and copies. More would need more than this crate asks
+/// Vulkan for, such as other memory or a list of video profiles.
+const OF_BUFFERS: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
+    vk::BufferUsageFlags::STORAGE_BUFFER.as_raw()
+        | vk::BufferUsageFlags::TRANSFER_SRC.as_raw()
+        | vk::BufferUsageFlags::TRANSFER_DST.as_raw(),
+);
+/// The same for an image.
+const OF_IMAGES: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+    vk::ImageUsageFlags::STORAGE.as_raw()
+        | vk::ImageUsageFlags::TRANSFER_SRC.as_raw()
+        | vk::ImageUsageFlags::TRANSFER_DST.as_raw(),
+);
+
 impl Kit {
     pub fn new(card: &Arc<Card>) -> Self {
         Self {
@@ -84,7 +98,8 @@ impl Kit {
         self.objects.push(object);
     }
 
-    /// Memory of the card itself.
+    /// Memory of the card itself, for shaders (`STORAGE_BUFFER`) or copies (`TRANSFER_SRC`,
+    /// `TRANSFER_DST`), as is all of a kit.
     pub fn card_buffer(
         &mut self,
         bytes: usize,
@@ -120,6 +135,12 @@ impl Kit {
         if bytes == 0 || usage.is_empty() {
             return Err(Error::Wrong("a buffer of nothing or for nothing"));
         }
+        if !OF_BUFFERS.contains(usage) {
+            return Err(Error::Wrong("a buffer that is not for shaders or copies"));
+        }
+        if bytes as u64 > self.card.longest_buffer {
+            return Err(Error::Unsupported("a buffer of this size"));
+        }
         let info = vk::BufferCreateInfo::default()
             .size(bytes as u64)
             .usage(usage)
@@ -140,8 +161,10 @@ impl Kit {
         needs: &vk::MemoryRequirements,
         place: Place,
     ) -> Result<vk::DeviceMemory, Error> {
-        let types = self.card.memory.memory_types_as_slice();
-        let kind = memory_type(types, needs.memory_type_bits, place).ok_or(Error::NoMemoryType)?;
+        if needs.size > self.card.most_memory {
+            return Err(Error::Unsupported("so much memory at once"));
+        }
+        let kind = memory_type(&self.card.memory, needs, place).ok_or(Error::NoMemoryType)?;
         let info = vk::MemoryAllocateInfo::default()
             .allocation_size(needs.size)
             .memory_type_index(kind);
@@ -151,9 +174,10 @@ impl Kit {
         Ok(memory)
     }
 
-    /// An image in the memory of the card, for shaders (`STORAGE`) and for what `besides` says.
-    /// `families` are the queue families that use it beside that of the lanes, such as the one
-    /// `card_encode` copies with; then nobody has to hand it over from one to the other.
+    /// An image in the memory of the card, for shaders (`STORAGE`) and for the copies that
+    /// `besides` says (`TRANSFER_SRC`, `TRANSFER_DST`). Its format is an ordinary one: colours, not
+    /// compressed. `families` are the queue families that use it beside that of the lanes, such as
+    /// the one `card_encode` copies with; then nobody has to hand it over from one to the other.
     pub fn image(
         &mut self,
         format: vk::Format,
@@ -161,6 +185,17 @@ impl Kit {
         besides: vk::ImageUsageFlags,
         families: &[u32],
     ) -> Result<Image, Error> {
+        if !OF_IMAGES.contains(besides) {
+            return Err(Error::Wrong("an image that is not for shaders or copies"));
+        }
+        if !ordinary(format) {
+            return Err(Error::Wrong("an image of depths or of several planes"));
+        }
+        if families.iter().any(|family| *family >= self.card.families) {
+            return Err(Error::Wrong(
+                "an image for a queue family that is not there",
+            ));
+        }
         let usage = vk::ImageUsageFlags::STORAGE | besides;
         self.check_image(format, extent, usage)?;
         let mut families: Vec<u32> = families
@@ -286,6 +321,16 @@ fn some(count: usize) -> Result<u32, Error> {
     count.ok_or(Error::Wrong("none or too many of them"))
 }
 
+/// Whether an image of this format has pixels of one plane that shaders could write. It leaves out
+/// depths, compressed blocks and what the extensions brought, such as several planes in one image.
+fn ordinary(format: vk::Format) -> bool {
+    let (first, last) = (
+        vk::Format::R4G4_UNORM_PACK8,
+        vk::Format::E5B9G9R9_UFLOAT_PACK32,
+    );
+    (first..=last).contains(&format)
+}
+
 /// How different queue families use an image. With only one, Vulkan does not look at the list.
 fn sharing(families: &[u32]) -> vk::SharingMode {
     match families {
@@ -336,6 +381,26 @@ mod tests {
     fn an_image_belongs_to_one_family_or_to_all_that_use_it() {
         assert_eq!(sharing(&[2]), vk::SharingMode::EXCLUSIVE);
         assert_eq!(sharing(&[0, 2]), vk::SharingMode::CONCURRENT);
+    }
+
+    #[test]
+    fn an_ordinary_format_has_colours_in_one_plane() {
+        for yes in [
+            vk::Format::R4G4_UNORM_PACK8,
+            vk::Format::R8_UNORM,
+            vk::Format::R8G8_UNORM,
+            vk::Format::E5B9G9R9_UFLOAT_PACK32,
+        ] {
+            assert!(ordinary(yes), "{yes:?}");
+        }
+        for no in [
+            vk::Format::UNDEFINED,
+            vk::Format::D16_UNORM,
+            vk::Format::BC1_RGB_UNORM_BLOCK,
+            vk::Format::G8_B8R8_2PLANE_420_UNORM,
+        ] {
+            assert!(!ordinary(no), "{no:?}");
+        }
     }
 
     #[test]

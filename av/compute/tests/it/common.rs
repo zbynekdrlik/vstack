@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use card_compute::ash::vk;
-use card_compute::{point, Card, Choice, Found, Job, Kit, Stamps, Wants};
+use card_compute::{point, Card, Choice, Error, Found, Job, Kit, Stamps, Wants};
 
 /// More than any work here takes on a busy machine.
 pub const LIMIT: Duration = Duration::from_secs(20);
@@ -15,9 +15,16 @@ pub fn computing(found: &Found, priorities: &[f32]) -> Option<Wants> {
     Some(Wants::lanes(family, priorities))
 }
 
+/// Opens a card for these tests.
+pub fn open(choice: &Choice, wants: impl FnMut(&Found) -> Option<Wants>) -> Result<Card, Error> {
+    // SAFETY: what the tests want fits together. The one that breaks a rule on purpose asks for a
+    // feature that the card lacks, and the card refuses to open.
+    unsafe { Card::open(c"card-compute's tests", choice, wants) }
+}
+
 pub fn card(lanes: usize) -> Arc<Card> {
     let wants = |found: &Found| computing(found, &vec![1.0; lanes]);
-    let card = Card::open(c"card-compute's tests", &Choice::Software, wants);
+    let card = open(&Choice::Software, wants);
     Arc::new(card.expect("Vulkan on the processor (mesa-vulkan-drivers)"))
 }
 

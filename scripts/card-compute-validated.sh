@@ -7,8 +7,11 @@
 # VK_LAYER_PATH and LD_LIBRARY_PATH, see .claude/rules/card-compute.md.
 set -euo pipefail
 
-# One test breaks this rule on purpose, so this message proves that the layer is there.
-expected=VUID-VkPhysicalDeviceMeshShaderFeaturesEXT-primitiveFragmentShadingRateMeshShader-07033
+# Two tests break a rule on purpose, once each: `two_writes_without_a_barrier_between_them` and
+# `a_card_is_asked_for_every_wanted_feature`. Hearing exactly this proves that the layer is there, that
+# it looks for missing barriers, and that there is no other fault.
+expected="1 SYNC-HAZARD-WRITE-AFTER-WRITE
+1 VUID-VkPhysicalDeviceMeshShaderFeaturesEXT-primitiveFragmentShadingRateMeshShader-07033"
 
 out="$(mktemp)"
 trap 'rm -f "$out"' EXIT
@@ -21,16 +24,12 @@ if ! VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
   exit 1
 fi
 
-said="$(grep -oE 'Validation Error: \[ [^]]+ \]' "$out" | sort | uniq -c || true)"
-echo "$said"
-if ! grep -qF "$expected" <<<"$said"; then
-  echo "::error::the validation layer said nothing at all: is it installed?"
-  exit 1
-fi
-if grep -vF "$expected" <<<"$said" >/dev/null; then
+said="$(sed -nE 's/.*Validation Error: \[ ([^] ]+) \].*/\1/p' "$out" | LC_ALL=C sort | uniq -c | sed -E 's/^ +//')"
+if [ "$said" != "$expected" ]; then
   cat "$out"
-  echo "::error::the validation layer found faults, see above"
+  printf 'The layer said:\n%s\nand should say only this:\n%s\n' "$said" "$expected"
+  echo "::error::the validation layer found faults, or not those that are there on purpose (is it installed?)"
   exit 1
 fi
 grep -F Summary "$out"
-echo "the validation layer found nothing"
+echo "the validation layer found nothing but the two faults that are there on purpose"

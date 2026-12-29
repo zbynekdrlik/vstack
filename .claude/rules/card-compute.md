@@ -23,6 +23,10 @@ show.
   `common::run` in the tests also calls `device_wait_idle`. A new test that hands in two jobs either
   does the same or is judged by 1.4.357, unpacked as `.claude/rules/card-encode.md` says; the script
   takes it from `VK_LAYER_PATH` and `LD_LIBRARY_PATH`.
+- **The script wants to hear of exactly two faults,** which two tests make on purpose. One of them is a
+  missing barrier: a layer that does not look for hazards would otherwise pass everything.
+- **A test must not end while a thread still closes a card:** 5 of 150 runs crashed in the driver at the
+  end of the process (29.12.2026). Wait until `Arc::strong_count` of the card is 1.
 - **Lavapipe accepts unknown feature structures without a word,** so a test for "the card refuses" has to
   ask for a feature it knows and lacks (`tests/it/open.rs` does).
 - **On a real card** (by hand, CI has none): `cargo nextest run -p card-encode --features vulkan --test card

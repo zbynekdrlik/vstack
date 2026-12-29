@@ -91,12 +91,15 @@ impl Stamps {
 }
 
 impl<'a> Job<'a> {
-    /// Begins to record, with the first of the time stamps.
+    /// Begins to record, with the first of the time stamps. What was in the commands is gone, also
+    /// what a job recorded that was dropped halfway.
     ///
     /// # Safety
     ///
     /// - The commands and the stamps are of this card, and their kit is there.
-    /// - The card does not use them, and nobody else records them.
+    /// - The card does not use them, and nobody else does until the job is submitted or dropped.
+    /// - No other thread records meanwhile what came out of the same call of
+    ///   [`Kit::command_buffers`](crate::Kit::command_buffers).
     pub unsafe fn begin(
         card: &'a Card,
         commands: vk::CommandBuffer,
@@ -109,8 +112,10 @@ impl<'a> Job<'a> {
         };
         let info = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        let nothing = vk::CommandBufferResetFlags::empty();
         // SAFETY: the pool of the commands allows a new beginning; the caller answers for the rest.
         unsafe {
+            card.device().reset_command_buffer(commands, nothing)?;
             card.device().begin_command_buffer(commands, &info)?;
             if let Some(Stamps { pool, first, count }) = stamps {
                 (card.device()).cmd_reset_query_pool(commands, pool, first, count);

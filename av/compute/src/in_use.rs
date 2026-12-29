@@ -29,7 +29,8 @@ impl<T: Send + 'static> InUse<T> {
 
     /// Gives everything back when the card is done with it. For a card that needs longer than
     /// `patience` a thread does the waiting: destroying what the card may still use is not allowed,
-    /// and waiting longer would hold up the one who lets go.
+    /// and waiting longer would hold up the one who lets go. A program that ends just when that
+    /// thread closes the card can crash in the driver.
     pub fn let_go(self, patience: Duration) {
         if self.card.finished(self.lane, patience) {
             drop(ManuallyDrop::into_inner(self.things));

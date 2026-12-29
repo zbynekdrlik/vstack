@@ -1,5 +1,5 @@
 //! Compute work on the graphics card, through Vulkan 1.3: opening a card, memory and images on it,
-//! compute shaders, and lanes of work that do not wait for each other. It knows nothing of pictures
+//! compute shaders, and lanes of work beside each other. It knows nothing of pictures
 //! or mixing. It was vswitcher's (vstack#194).
 //!
 //! **Opening.** [`Card::open`] shows the application each card that fits its [`Choice`], and the

@@ -27,12 +27,22 @@ impl Place {
     }
 }
 
-/// The kind of memory to take, out of those that `allowed` has a bit for.
-pub(crate) fn memory_type(types: &[vk::MemoryType], allowed: u32, place: Place) -> Option<u32> {
+/// The kind of memory to take for something with these needs. It has to come from a heap that is
+/// large enough, because Vulkan does not look at that.
+pub(crate) fn memory_type(
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    needs: &vk::MemoryRequirements,
+    place: Place,
+) -> Option<u32> {
+    let (types, heaps) = (
+        memory.memory_types_as_slice(),
+        memory.memory_heaps_as_slice(),
+    );
     let (wanted, unwanted) = place.flags();
     let with = |unwanted| {
         types.iter().enumerate().position(|(i, memory)| {
-            allowed & (1 << i) != 0
+            needs.memory_type_bits & (1 << i) != 0
+                && heaps[memory.heap_index as usize].size >= needs.size
                 && memory.property_flags.contains(wanted)
                 && !memory.property_flags.intersects(unwanted)
         })
@@ -46,7 +56,10 @@ pub(crate) fn memory_type(types: &[vk::MemoryType], allowed: u32, place: Place) 
 /// [`Kit`](crate::Kit) that made it, and is gone with it.
 #[derive(Debug)]
 pub struct Mapped {
-    start: NonNull<u8>,
+    /// The start of the whole memory.
+    whole: NonNull<u8>,
+    /// Where this piece begins in it.
+    first: usize,
     len: usize,
 }
 
@@ -61,7 +74,11 @@ impl Mapped {
     /// The memory from `start` on is `len` bytes long, holds something, and stays mapped for as
     /// long as anybody asks this value for its bytes. No other value leads there.
     pub(crate) unsafe fn new(start: NonNull<u8>, len: usize) -> Self {
-        Self { start, len }
+        Self {
+            whole: start,
+            first: 0,
+            len,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -78,8 +95,8 @@ impl Mapped {
         let count = self.len.checked_div(len).unwrap_or(0);
         (0..count)
             .map(|n| Self {
-                // SAFETY: the piece ends inside of the memory.
-                start: unsafe { self.start.add(n * len) },
+                whole: self.whole,
+                first: self.first + n * len,
                 len,
             })
             .collect()
@@ -90,9 +107,9 @@ impl Mapped {
     /// The kit this belongs to is there, and the card does not write here while the bytes are
     /// borrowed.
     pub unsafe fn bytes(&self) -> &[u8] {
-        // SAFETY: the memory is mapped for as long as the kit is there; the caller answers for the
-        // rest.
-        unsafe { std::slice::from_raw_parts(self.start.as_ptr(), self.len) }
+        // SAFETY: the memory is mapped for as long as the kit is there, and the piece ends inside
+        // of it; the caller answers for the rest.
+        unsafe { std::slice::from_raw_parts(self.whole.add(self.first).as_ptr(), self.len) }
     }
 
     /// # Safety
@@ -101,7 +118,7 @@ impl Mapped {
     /// are borrowed.
     pub unsafe fn bytes_mut(&mut self) -> &mut [u8] {
         // SAFETY: as in `bytes`, and `&mut self` keeps other borrows away.
-        unsafe { std::slice::from_raw_parts_mut(self.start.as_ptr(), self.len) }
+        unsafe { std::slice::from_raw_parts_mut(self.whole.add(self.first).as_ptr(), self.len) }
     }
 }
 
@@ -120,12 +137,27 @@ mod tests {
             kind(Flags::DEVICE_LOCAL),
             kind(system),
         ];
-        assert_eq!(memory_type(&types, 0b1111, Place::System), Some(3));
-        assert_eq!(memory_type(&types, 0b1111, Place::Card), Some(2));
+        let memory = vk::PhysicalDeviceMemoryProperties {
+            memory_type_count: types.len() as u32,
+            memory_types: std::array::from_fn(|i| types.get(i).copied().unwrap_or_default()),
+            memory_heap_count: 1,
+            memory_heaps: [vk::MemoryHeap::default().size(1000); vk::MAX_MEMORY_HEAPS],
+        };
+        let find = |bits, size, place| {
+            let needs = vk::MemoryRequirements::default()
+                .memory_type_bits(bits)
+                .size(size);
+            memory_type(&memory, &needs, place)
+        };
+        assert_eq!(find(0b1111, 1, Place::System), Some(3));
+        assert_eq!(find(0b1111, 1, Place::Card), Some(2));
         // The only memory there is, as on lavapipe.
-        assert_eq!(memory_type(&types, 0b0001, Place::System), Some(0));
-        assert_eq!(memory_type(&types, 0b0001, Place::Card), Some(0));
-        assert_eq!(memory_type(&types, 0b0010, Place::System), None);
+        assert_eq!(find(0b0001, 1, Place::System), Some(0));
+        assert_eq!(find(0b0001, 1, Place::Card), Some(0));
+        assert_eq!(find(0b0010, 1, Place::System), None);
+        // As much as the heap has, and more.
+        assert_eq!(find(0b1111, 1000, Place::Card), Some(2));
+        assert_eq!(find(0b1111, 1001, Place::Card), None);
     }
 
     /// Memory of the test's own in place of a card's.
@@ -144,6 +176,9 @@ mod tests {
             .map(|piece| unsafe { piece.bytes() })
             .collect();
         assert_eq!(read, [[0, 1, 2], [3, 4, 5]]);
+        let twice = mapped(&mut bytes).pieces(4).pop().unwrap().pieces(2);
+        // SAFETY: as above.
+        assert_eq!(unsafe { twice[1].bytes() }, [6, 7]);
         assert!(mapped(&mut [1, 2]).pieces(0).is_empty());
     }
 

@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use card_compute::ash::vk;
-use card_compute::{point, Bound, Card, Choice, Features, Image, Job, Kit, Pass, Wants, DRAWN};
+use card_compute::{
+    point, Bound, Card, Choice, Features, Found, Image, Job, Kit, Pass, Wants, DRAWN,
+};
 use card_encode::vulkan::{EncodeDevice, OwnPicture, Requirements};
 use card_encode::Settings;
 use card_share::vulkan::Plane;
@@ -52,7 +54,7 @@ const LANE: usize = 1;
 /// A card for two lanes that only compute, with everything that the encoder asks for.
 fn open() -> (Arc<Card>, u32) {
     let mut copies = 0;
-    let card = Card::open(c"card-encode's tests", &Choice::Best, |found| {
+    let wants = |found: &Found| {
         // SAFETY: the card belongs to the instance.
         let needs = unsafe { Requirements::of(found.instance, found.physical) }.ok()?;
         let family = found.family(vk::QueueFlags::COMPUTE, vk::QueueFlags::GRAPHICS)?;
@@ -69,7 +71,9 @@ fn open() -> (Arc<Card>, u32) {
             },
             ..Wants::lanes(family, [1.0, 0.5])
         })
-    });
+    };
+    // SAFETY: the extensions and features are those that `Requirements` names, each once.
+    let card = unsafe { Card::open(c"card-encode's tests", &Choice::Best, wants) };
     (
         Arc::new(card.expect("a card that computes and encodes")),
         copies,

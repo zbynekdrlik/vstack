@@ -6,14 +6,12 @@ use std::time::{Duration, Instant};
 use card_compute::ash::{self, vk};
 use card_compute::{Card, Choice, Error, Features, Kit, Wants};
 
-use crate::common::{card, computing, run, LIMIT};
-
-const NAME: &CStr = c"card-compute's tests";
+use crate::common::{card, computing, open, run, LIMIT};
 
 #[test]
 fn a_card_is_what_the_application_was_shown() {
     let mut shown = None;
-    let card = Card::open(NAME, &Choice::Software, |found| {
+    let card = open(&Choice::Software, |found| {
         let wants = computing(found, &[1.0]);
         let family = wants.as_ref().map(|wants| wants.family);
         let most = found.limits.max_compute_work_group_count;
@@ -39,7 +37,7 @@ fn a_card_is_what_the_application_was_shown() {
 #[test]
 fn a_card_nobody_wants_anything_of_is_not_opened() {
     let mut asked = 0;
-    let nothing = Card::open(NAME, &Choice::Software, |_| {
+    let nothing = open(&Choice::Software, |_| {
         asked += 1;
         None
     });
@@ -56,7 +54,7 @@ fn a_card_nobody_wants_anything_of_is_not_opened() {
 #[test]
 fn a_card_that_is_not_there_is_not_shown() {
     let another = Choice::Named("a card nobody makes".into());
-    let nothing = Card::open(NAME, &another, |found| panic!("shown {}", found.name));
+    let nothing = open(&another, |found| panic!("shown {}", found.name));
     assert!(matches!(nothing, Err(Error::NoCard { choice, .. }) if choice == another));
 }
 
@@ -66,7 +64,7 @@ fn extensions_are_turned_on() {
         ash::khr::push_descriptor::NAME,
         ash::ext::extended_dynamic_state::NAME,
     ];
-    let opened = Card::open(NAME, &Choice::Software, |found| {
+    let opened = open(&Choice::Software, |found| {
         assert!(found.has(&[]) && found.has(&wanted));
         assert!(!found.has(&[wanted[0], c"VK_nobody_has_this"]));
         // Twice, as two parts of an application would ask for them.
@@ -93,20 +91,22 @@ fn extensions_are_turned_on() {
 
 #[test]
 fn a_card_is_asked_for_every_wanted_feature() {
-    let open = |want: fn(&mut Features)| {
-        Card::open(NAME, &Choice::Software, |found| {
+    let with = |want: fn(&mut Features)| {
+        open(&Choice::Software, |found| {
             let mut wants = computing(found, &[1.0])?;
             want(&mut wants.features);
             Some(wants)
         })
     };
     // As `card_encode` needs it.
-    let there = open(|features| features.vulkan11.sampler_ycbcr_conversion = vk::TRUE);
+    let there = with(|features| features.vulkan11.sampler_ycbcr_conversion = vk::TRUE);
     assert!(there.is_ok(), "{there:?}");
     // What a processor has not, in each place where it can be asked for.
-    let missing: [fn(&mut Features); 3] = [
+    let missing: [fn(&mut Features); 5] = [
         |features| features.core.sparse_residency8_samples = vk::TRUE,
         |features| features.vulkan11.protected_memory = vk::TRUE,
+        |features| features.vulkan12.buffer_device_address_multi_device = vk::TRUE,
+        |features| features.vulkan13.texture_compression_astc_hdr = vk::TRUE,
         |features| {
             // The driver says nothing about those that it has never heard of. This one it knows.
             let mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
@@ -115,7 +115,7 @@ fn a_card_is_asked_for_every_wanted_feature() {
         },
     ];
     for (n, want) in missing.into_iter().enumerate() {
-        let refused = open(want);
+        let refused = with(want);
         let missing = vk::Result::ERROR_FEATURE_NOT_PRESENT;
         assert!(
             matches!(refused, Err(Error::Vulkan(e)) if e == missing),
@@ -126,7 +126,7 @@ fn a_card_is_asked_for_every_wanted_feature() {
 
 #[test]
 fn queues_for_others_must_be_there() {
-    let refused = Card::open(NAME, &Choice::Software, |found| {
+    let refused = open(&Choice::Software, |found| {
         let wants = computing(found, &[1.0])?;
         let all = found.families[wants.family as usize].queue_count;
         let others = vec![(wants.family, all)];

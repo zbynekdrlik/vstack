@@ -16,12 +16,21 @@ use crate::{Choice, Error};
 ///
 /// A lane is told by its number, from 0 in the order of [`Wants::lanes`]. A number that no lane has
 /// is a panic.
+///
+/// When the last holder drops it, it waits for what the card still has to do, without end when that
+/// hangs. [`InUse`](crate::InUse) leaves such a wait to a thread.
 pub struct Card {
     device: ash::Device,
     physical: vk::PhysicalDevice,
     name: String,
     family: u32,
     limits: vk::PhysicalDeviceLimits,
+    /// How many queue families the card has.
+    pub(crate) families: u32,
+    /// How long a buffer can be.
+    pub(crate) longest_buffer: u64,
+    /// How much memory it gives at once.
+    pub(crate) most_memory: u64,
     pub(crate) memory: vk::PhysicalDeviceMemoryProperties,
     pub(crate) clock: Option<Clock>,
     lanes: Vec<Lane>,
@@ -49,7 +58,16 @@ impl Card {
     /// Opens a card for the application with this name. `wants` is asked about the cards that fit
     /// the choice, the best one first, until it wants something of one. Cards older than Vulkan 1.3
     /// are left out.
-    pub fn open(
+    ///
+    /// # Safety
+    ///
+    /// What is wanted fits together, because Vulkan does not check it:
+    ///
+    /// - With an extension come those that it needs, and with a feature its extension and the
+    ///   features that it needs.
+    /// - [`Features::more`] has only structures of features, each kind once, and none whose
+    ///   features the other four have. No structure leads to another one (`p_next`).
+    pub unsafe fn open(
         application: &CStr,
         choice: &Choice,
         wants: impl FnMut(&Found) -> Option<Wants>,
@@ -64,14 +82,23 @@ impl Card {
         } = instance.find(choice, wants)?;
         let queues = Queues::plan(&wants, &families)?;
         let (extensions, family) = (wants.extensions, wants.family);
-        let device = device(&instance, physical, &queues, extensions, wants.features)?;
+        // SAFETY: the caller answers for what is wanted.
+        let device = unsafe { device(&instance, physical, &queues, extensions, wants.features)? };
         let lanes = lanes(&device, family, &queues.of_lanes).inspect_err(|_| {
             // SAFETY: nothing is left of what was made on the device, and nobody uses it after
             // this.
             unsafe { device.destroy_device(None) };
         })?;
-        // SAFETY: the card comes from this instance.
-        let memory = unsafe { (instance.handle).get_physical_device_memory_properties(physical) };
+        let mut of_memory = vk::PhysicalDeviceVulkan11Properties::default();
+        let mut of_buffers = vk::PhysicalDeviceVulkan13Properties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut of_memory)
+            .push_next(&mut of_buffers);
+        // SAFETY: the card comes from this instance, and knows Vulkan 1.3.
+        let memory = unsafe {
+            (instance.handle).get_physical_device_properties2(physical, &mut properties);
+            (instance.handle).get_physical_device_memory_properties(physical)
+        };
         let stamp_bits = families[family as usize].timestamp_valid_bits;
         let clock = Clock::new(stamp_bits, limits.timestamp_period);
         tracing::info!(card = name, ?queues, "the card is open");
@@ -81,6 +108,9 @@ impl Card {
             name,
             family,
             limits,
+            families: families.len() as u32,
+            longest_buffer: of_buffers.max_buffer_size,
+            most_memory: of_memory.max_memory_allocation_size,
             memory,
             clock,
             lanes,
@@ -122,7 +152,8 @@ impl Card {
 
     /// Hands recorded commands to the card and gives the number of the submission, from 1 in each
     /// lane. They start after `waits`, and when they and everything before them in the lane are
-    /// done, the card also does `signals`.
+    /// done, the card also does `signals`. These come last: that the submission is done does not
+    /// say yet that they are.
     ///
     /// # Safety
     ///
@@ -131,7 +162,7 @@ impl Card {
     /// - Everything they use lives and stays untouched until the submission is done, also what a
     ///   [`Kit`](crate::Kit) destroys when it is dropped.
     /// - The semaphores count up, are of this card, and the values to signal are higher than all
-    ///   before.
+    ///   before. One that is signalled lives until it has the value.
     pub unsafe fn submit(
         &self,
         lane: usize,
@@ -224,7 +255,11 @@ pub fn point(semaphore: vk::Semaphore, value: u64) -> vk::SemaphoreSubmitInfo<'s
 }
 
 /// The device with what the application wants and what this crate needs.
-fn device(
+///
+/// # Safety
+///
+/// As for [`Card::open`].
+unsafe fn device(
     instance: &Instance,
     physical: vk::PhysicalDevice,
     queues: &Queues,
@@ -256,7 +291,7 @@ fn device(
         info = info.push_next(&mut **more);
     }
     // SAFETY: the card comes from this instance and has these queues, and `info` lives through the
-    // call.
+    // call. The caller answers for the extensions and the features.
     Ok(unsafe { instance.handle.create_device(physical, &info, None)? })
 }
 
@@ -299,15 +334,38 @@ fn timeline(device: &ash::Device) -> Result<vk::Semaphore, Error> {
 
 impl Drop for Card {
     fn drop(&mut self) {
-        // SAFETY: every kit holds the card, so all that was made on it is gone, and whoever handed
-        // it work waited for the end of it first. The semaphores go, then the device, then the
-        // instance, each once.
+        // SAFETY: every kit holds the card, so all that was made on it is gone, and nobody else has
+        // the queues any more. The semaphores go, then the device, then the instance, each once,
+        // and none before the card is done or lost.
         unsafe {
+            let _ = self.device.device_wait_idle();
             for lane in &self.lanes {
                 self.device.destroy_semaphore(lane.timeline, None);
             }
             self.device.destroy_device(None);
             ManuallyDrop::drop(&mut self.instance);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lanes_that_share_a_queue_share_its_lock() {
+        // lavapipe has one queue.
+        let wants = |found: &Found| {
+            let family = found.family(vk::QueueFlags::COMPUTE, vk::QueueFlags::empty())?;
+            Some(Wants::lanes(family, [1.0, 1.0, 0.0]))
+        };
+        // SAFETY: lanes and nothing else.
+        let card = unsafe { Card::open(c"card-compute's tests", &Choice::Software, wants) };
+        let card = card.expect("Vulkan on the processor (mesa-vulkan-drivers)");
+        let [first, second, third] = &card.lanes[..] else {
+            panic!("{card:?}");
+        };
+        assert!(Arc::ptr_eq(&first.queue, &second.queue));
+        assert!(Arc::ptr_eq(&first.queue, &third.queue));
     }
 }

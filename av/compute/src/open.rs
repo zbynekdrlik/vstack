@@ -49,7 +49,9 @@ pub struct Wants {
     pub family: u32,
     /// The lanes of work, each with its priority from 0.0 to 1.0. The most important ones come
     /// first: when the family has fewer queues than there are lanes, the last queue is shared by
-    /// the rest, with the priority of the first of them.
+    /// the rest, with the priority of the first of them. On a shared queue the lanes are no longer
+    /// free of each other: work that waits for a semaphore holds up all that is handed in after it.
+    /// So it must not wait for something that a later piece of work brings.
     pub lanes: Vec<f32>,
     /// Queues for others on the same device, such as `card_encode`: a family and how many of it.
     /// They are the first ones of their family, have the priority 1.0, and no lane uses them.
@@ -72,9 +74,9 @@ impl Wants {
     }
 }
 
-/// What the application turns on. The card refuses to open when it lacks one. This crate turns on
-/// what it needs itself: `timelineSemaphore`, `synchronization2` and
-/// `shaderStorageImageExtendedFormats`.
+/// What the application turns on, see the conditions of [`Card::open`](crate::Card::open). The card
+/// refuses to open when it lacks one. This crate turns on what it needs itself:
+/// `timelineSemaphore`, `synchronization2` and `shaderStorageImageExtendedFormats`.
 #[derive(Default)]
 pub struct Features {
     pub core: vk::PhysicalDeviceFeatures,
@@ -115,12 +117,13 @@ impl Queues {
 
         let mut planned: Vec<(u32, Vec<f32>)> = Vec::new();
         for &(family, count) in &wants.others {
-            let priorities = of(&mut planned, family);
-            priorities.extend((0..count).map(|_| 1.0));
             let there = has(family).map_or(0, |family| family.queue_count);
-            if priorities.len() > there as usize {
+            let priorities = of(&mut planned, family);
+            let taken = priorities.len() + count as usize;
+            if taken > there as usize {
                 return Err(Error::Unsupported("too few queues for the others"));
             }
+            priorities.resize(taken, 1.0);
         }
         let priorities = of(&mut planned, wants.family);
         let first = priorities.len();

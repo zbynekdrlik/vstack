@@ -1,5 +1,5 @@
 use card_compute::ash::vk;
-use card_compute::{Error, Kit, DOWNLOADING, READING, UPLOADED};
+use card_compute::{Error, Job, Kit, DOWNLOADING, READING, UPLOADED};
 
 use crate::common::{card, run};
 
@@ -77,6 +77,46 @@ fn a_buffer_of_nothing_is_refused() {
 }
 
 #[test]
+fn a_buffer_is_for_shaders_and_copies() {
+    let card = card(1);
+    let mut kit = Kit::new(&card);
+    let shaders = vk::BufferUsageFlags::STORAGE_BUFFER;
+    assert!(kit.card_buffer(4, shaders | FROM | TO).is_ok());
+    let made = kit.len();
+    let address = vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+    for usage in [address, shaders | address] {
+        let refused = kit.card_buffer(4, usage);
+        assert!(matches!(refused, Err(Error::Wrong(_))), "{refused:?}");
+    }
+    assert_eq!(kit.len(), made);
+}
+
+#[test]
+fn a_buffer_is_not_longer_than_the_card_allows() {
+    let card = card(1);
+    let mut of_memory = vk::PhysicalDeviceVulkan11Properties::default();
+    let mut of_buffers = vk::PhysicalDeviceVulkan13Properties::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default()
+        .push_next(&mut of_memory)
+        .push_next(&mut of_buffers);
+    // SAFETY: the card belongs to the instance.
+    unsafe { (card.instance()).get_physical_device_properties2(card.physical(), &mut properties) };
+    let longest = of_buffers.max_buffer_size as usize;
+    let most = of_memory.max_memory_allocation_size as usize;
+    assert!(most < longest, "this card shows only one of the two limits");
+    let mut kit = Kit::new(&card);
+    let mut refused = |bytes| match kit.card_buffer(bytes, TO) {
+        Err(Error::Unsupported(what)) => Some(what),
+        other => other.map(|_| None).unwrap(),
+    };
+    assert_eq!(refused(longest + 1), Some("a buffer of this size"));
+    for bytes in [longest, most + 1] {
+        assert_eq!(refused(bytes), Some("so much memory at once"));
+    }
+    assert_eq!(refused(most), None);
+}
+
+#[test]
 fn an_image_the_card_has_not_is_refused() {
     let card = card(1);
     let mut kit = Kit::new(&card);
@@ -105,10 +145,34 @@ fn an_image_the_card_has_not_is_refused() {
         let refused = image(shared, 16, 9, besides);
         assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
     }
-    // Nothing is drawn as a depth in this format.
-    let depth = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
-    let refused = image(r8, 16, 9, depth);
-    assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
+    let of_two_planes = vk::Format::G8_B8R8_2PLANE_420_UNORM;
+    let refused = image(of_two_planes, 16, 8, nothing);
+    assert!(matches!(refused, Err(Error::Wrong(_))), "{refused:?}");
+    let copied = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+    assert!(image(r8, 16, 9, copied).is_ok());
+    let refused = image(r8, 16, 9, copied | vk::ImageUsageFlags::COLOR_ATTACHMENT);
+    assert!(matches!(refused, Err(Error::Wrong(_))), "{refused:?}");
+}
+
+#[test]
+fn an_image_is_for_families_that_are_there() {
+    let card = card(1);
+    let mut kit = Kit::new(&card);
+    // SAFETY: the card belongs to the instance.
+    let families =
+        unsafe { (card.instance()).get_physical_device_queue_family_properties(card.physical()) };
+    let extent = vk::Extent2D {
+        width: 16,
+        height: 9,
+    };
+    let mut image = |family| {
+        let nothing = vk::ImageUsageFlags::empty();
+        kit.image(vk::Format::R8_UNORM, extent, nothing, &[family])
+    };
+    let last = families.len() as u32 - 1;
+    assert!(image(last).is_ok());
+    let refused = image(last + 1);
+    assert!(matches!(refused, Err(Error::Wrong(_))), "{refused:?}");
 }
 
 #[test]
@@ -129,6 +193,27 @@ fn commands_and_stamps_are_as_many_as_asked_for() {
 }
 
 #[test]
+fn commands_begin_anew_after_a_job_that_was_dropped() {
+    let card = card(1);
+    let mut kit = Kit::new(&card);
+    let (buffer, bytes) = kit.system_buffer(4, TO).unwrap();
+    let commands = kit.command_buffers(1).unwrap()[0];
+    let whole = vk::WHOLE_SIZE;
+    // SAFETY: the kit outlives the work, which is waited for before the bytes are read.
+    unsafe {
+        {
+            let job = Job::begin(&card, commands, None).unwrap();
+            (card.device()).cmd_fill_buffer(job.commands(), buffer, 0, whole, 1);
+        }
+        run(&card, commands, None, |job| {
+            (card.device()).cmd_fill_buffer(job.commands(), buffer, 0, whole, 0x0202_0202);
+            job.barrier(UPLOADED, READING);
+        });
+        assert_eq!(bytes.bytes(), [2; 4]);
+    }
+}
+
+#[test]
 fn stamps_tell_the_times_between_them() {
     let card = card(1);
     let mut kit = Kit::new(&card);
@@ -137,19 +222,25 @@ fn stamps_tell_the_times_between_them() {
     let buffer = kit.card_buffer(64 << 20, TO).unwrap();
     for stamps in stamps {
         let stamps = stamps.expect("lavapipe has time stamps");
-        // SAFETY: the kit outlives the work, which is waited for before anything is used again.
-        let times: [_; 2] = unsafe {
-            run(&card, commands, Some(stamps), |job| {
-                job.stamp(1);
-                let whole = vk::WHOLE_SIZE;
-                (card.device()).cmd_fill_buffer(job.commands(), buffer, 0, whole, 7);
-                job.stamp(2);
-            });
-            assert!(matches!(stamps.read::<1>(&card), Err(Error::Wrong(_))));
-            assert!(matches!(stamps.read::<3>(&card), Err(Error::Wrong(_))));
-            stamps.read(&card).unwrap()
+        let fill = || {
+            // SAFETY: the kit outlives the work, which is waited for before anything is used again.
+            let times: [_; 2] = unsafe {
+                run(&card, commands, Some(stamps), |job| {
+                    job.stamp(1);
+                    let whole = vk::WHOLE_SIZE;
+                    (card.device()).cmd_fill_buffer(job.commands(), buffer, 0, whole, 7);
+                    job.stamp(2);
+                });
+                assert!(matches!(stamps.read::<1>(&card), Err(Error::Wrong(_))));
+                assert!(matches!(stamps.read::<3>(&card), Err(Error::Wrong(_))));
+                stamps.read(&card).unwrap()
+            };
+            times
         };
+        // A busy machine can stop the software card between any two stamps, but not each time.
+        let all: Vec<_> = (0..5).map(|_| fill()).collect();
+        let [nothing, filling] = [0, 1].map(|n| all.iter().map(|times| times[n]).min());
         // Filling 64 MB takes longer than nothing.
-        assert!(times[1] > times[0], "{times:?}");
+        assert!(filling > nothing, "{all:?}");
     }
 }

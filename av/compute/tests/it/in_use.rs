@@ -1,6 +1,7 @@
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use card_compute::{InUse, Kit};
 
@@ -39,6 +40,12 @@ fn a_card_that_hangs_keeps_what_it_uses() {
     // A thread waits for the card, and gives it back.
     drop(gate);
     given_back.recv_timeout(LIMIT).unwrap();
+    // The card too. A program that ends while a thread closes a card can crash in the driver.
+    let started = Instant::now();
+    while Arc::strong_count(&card) > 1 && started.elapsed() < LIMIT {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(Arc::strong_count(&card), 1);
 }
 
 #[test]
@@ -55,7 +62,7 @@ fn one_who_has_time_waits_for_the_card() {
     let gate = Gate::close(&card, 0);
     let (thing, given_back) = told();
     let in_use = InUse::new(&card, 0, thing);
-    let waiting = std::thread::spawn(move || in_use.give_back());
+    let waiting = thread::spawn(move || in_use.give_back());
     // Longer than one turn of the wait.
     assert!(given_back
         .recv_timeout(Duration::from_millis(1200))
