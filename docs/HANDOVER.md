@@ -18,6 +18,8 @@ From vswitcher `9c7e8d58` (vstack#196, for streamer): `av/recording` (crate `rec
 
 From vswitcher `9c7e8d58` (vstack#198, for streamer): `av/web` (crate `web-source`: which web pages are loaded, shown and heard, and what happens when a page, its server or the card fails) and `av/web/chromium` (crate `web-chromium`: Chromium without a window that does it, in a workspace of its own), vswitcher's `vs-pages` without its state and its card. The sound is new. The program around it, its packing and what is done with the pictures stay with the applications. Until vswitcher has taken it from the tag, a fault found in one of the two copies goes on vstack#198.
 
+From vswitcher `e02dfcd` (vstack#200, for streamer): `av/output` (crate `ndi-output`: the outputs of a program over NDI, with the order of their ports, black, the sound beside the pictures and the library with its trial), vswitcher's `ndi.rs` and `ndi/` in `vs-media` without its state, its tape and its delay. New are NV12, which goes out as it is, nstack with nothing in its place, and a black picture for each slot. What an output shows, how it is packed on the card and where the sound comes from stay with the applications. Until vswitcher has taken it from the tag, a fault found in one of the two copies goes on vstack#200.
+
 The clock stays with dsync. No clock code goes here. `rig/core` carries the genlock grid authority that the OBS C code mirrors.
 
 Direction: vstack, then obs and the cambox app, then camera-box as orchestrator. A Rust editing app `vswitcher` built on vstack replaces the OBS fork later.

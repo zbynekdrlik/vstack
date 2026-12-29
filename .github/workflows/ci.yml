@@ -106,6 +106,8 @@ jobs:
         run: scripts/install-ci-ffmpeg.sh
       - name: Run tests (recording-file)
         run: cargo nextest run --locked -p recording-file
+      - name: Run tests (ndi-output)
+        run: cargo nextest run --locked -p ndi-output
       - name: Run tests (preview-layout)
         run: cargo nextest run --locked -p preview-layout
       - name: Run tests (vdisplay)
