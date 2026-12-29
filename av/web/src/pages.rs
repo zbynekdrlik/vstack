@@ -242,6 +242,9 @@ mod tests {
         pages.mute(Tab(2), "its sound broke", now);
         // It waits a while, because the page is young.
         now += std::time::Duration::from_secs(2);
+        for tab in [Tab(1), Tab(2)] {
+            assert!(pages.drawn(tab, now).is_some());
+        }
         let again = opened(pages.step(now));
         assert_eq!(again, [(3, "http://pre/".into(), 100)]);
         assert_eq!(
