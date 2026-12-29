@@ -19,6 +19,9 @@ const SHORT: Duration = Duration::from_millis(1);
 const LONG: Duration = Duration::from_millis(100);
 /// How many seconds after its slot the sound may still be to come.
 const LATEST: u64 = 2;
+/// How many seconds of slots it goes after or waits for: as many as the sound can be put off by at once,
+/// and one more for a computer that is held up.
+const MOST: u64 = LATEST + 1;
 
 /// It ends when it is dropped.
 pub struct Voice {
@@ -75,8 +78,7 @@ fn speak(
     loop {
         let mut wait = LONG;
         if let Some(newest) = newest(&grid, &*sound, Ticks::now()) {
-            // It can be put off by as much at once.
-            let due = due(next, newest, LATEST * grid.rate() + 1);
+            let due = due(next, newest, MOST * grid.rate());
             for slot in due.clone().map(Slot) {
                 let planes = planes(&sound.of(slot)?);
                 sender.sound(&SentSound {

@@ -48,7 +48,9 @@ pub trait Pictures: Send {
     fn next(&mut self, within: Duration) -> anyhow::Result<Option<SentPicture<'_>>>;
 }
 
-/// The sound beside the pictures. Each slot's goes out once, when both the slot and it are there.
+/// The sound beside the pictures. Each slot's goes out once, when both the slot and it are there. What a
+/// computer that was held up owes goes out at once, and after its clock was set back it is silent until
+/// that time comes again. When that is more than three seconds, it goes on with the newest slot.
 pub trait Sound: Send {
     /// When all of the sound of this slot is there, in ns since 1970, at most two seconds after the slot
     /// began. It may change at any time, as with a delay that is set, and is asked for often.
