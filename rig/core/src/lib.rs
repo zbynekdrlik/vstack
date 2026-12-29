@@ -51,3 +51,6 @@ pub mod irq_offload;
 // The NDI blocking-send stall decision (camera-box #707), shared by the NDI sender and the capture
 // dequeue stall check.
 pub mod send_stall;
+// The grid by slot numbers and the clock that wakes a thread for each slot: vswitcher and streamer
+// (vstack#192).
+pub mod slots;
