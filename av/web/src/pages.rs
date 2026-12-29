@@ -229,6 +229,28 @@ mod tests {
     }
 
     #[test]
+    fn only_the_page_whose_sound_broke_is_loaded_again() {
+        let mut now = Instant::now();
+        let mut pages = Pages::default();
+        pages.follow(all(&[("post", "http://post/"), ("pre", "http://pre/")]));
+        assert_eq!(opened(pages.step(now)).len(), 2);
+        for tab in [Tab(1), Tab(2)] {
+            pages.answered(tab, 200, now);
+            pages.loaded(tab, now);
+        }
+        pages.step(now);
+        pages.mute(Tab(2), "its sound broke", now);
+        // It waits a while, because the page is young.
+        now += std::time::Duration::from_secs(2);
+        let again = opened(pages.step(now));
+        assert_eq!(again, [(3, "http://pre/".into(), 100)]);
+        assert_eq!(
+            [Tab(1), Tab(2)].map(|tab| pages.heard(tab)),
+            [Some("post"), Some("pre")]
+        );
+    }
+
+    #[test]
     fn one_page_of_a_silent_browser_is_enough() {
         let mut now = Instant::now();
         let mut pages = Pages::default();
