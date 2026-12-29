@@ -81,14 +81,17 @@ fn a_folder_a_disk_and_a_film_make_a_file() {
     assert_eq!(times(&is, 1).len(), RATE);
 }
 
-/// What a power failure would leave: all but the last seconds of a file that nobody ended.
+/// What a power failure would leave: all but the last second of a file that nobody ended, also of a
+/// picture that stands and takes next to nothing.
 #[test]
 fn a_file_that_is_still_written_plays() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("film.mkv");
     let (mut film, writing) = film(&path, &Arc::default(), &Arc::default());
-    for n in 0..5 {
-        second(&mut film, n).unwrap();
+    for n in 0..5 * RATE {
+        let (data, is_key) = H264.unit(n);
+        let data = if is_key { data } else { &data[..20] };
+        film.picture(time(n), is_key, data).unwrap();
     }
     let until = Instant::now() + LIMIT;
     loop {
@@ -127,10 +130,13 @@ fn a_disk_that_stands_for_seconds_stops_nobody() {
         film.end().unwrap();
     });
     let waited = is_done.recv_timeout(LIMIT);
-    let is_busy = busy.is_for(Duration::from_millis(1));
+    let until = Instant::now() + LIMIT;
+    while !busy.is_for(Duration::from_millis(1)) {
+        assert!(Instant::now() < until, "it does not tell that it stands");
+        thread::sleep(Duration::from_millis(1));
+    }
     drop(stands);
     waited.expect("it waits for the disk");
-    assert!(is_busy, "it does not tell that the disk stands");
     thread.join().unwrap();
     writing.end().unwrap();
     assert!(!busy.is_for(Duration::ZERO));

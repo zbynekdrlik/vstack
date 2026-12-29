@@ -227,6 +227,18 @@ fn a_player_can_jump() {
     let (is, complaints) = ask(&path, what);
     assert_eq!(complaints, "");
     assert_eq!(times(&is, 0), [7000], "the key picture before");
+
+    // It would also find it without the index, by reading everything up to there.
+    let all = fs::read(&path).unwrap();
+    let find = |id: [u8; 4]| all.windows(4).position(|bytes| bytes == id).unwrap();
+    let (segment, cues) = ([0x18, 0x53, 0x80, 0x67], [0x1c, 0x53, 0xbb, 0x6b]);
+    // The head names the index and says where it is: the ID, then 53 AC, 88 and eight bytes.
+    let place = &all[find(cues) + 4..][..11];
+    assert_eq!(place[..3], [0x53, 0xac, 0x88]);
+    let place = u64::from_be_bytes(place[3..].try_into().unwrap());
+    // It counts from behind the ID of the segment and its size.
+    let index = find(segment) + 12 + usize::try_from(place).unwrap();
+    assert_eq!(all[index..][..4], cues);
 }
 
 #[test]
@@ -286,4 +298,36 @@ fn what_nobody_could_play_is_refused() {
     // With lengths in place of the start codes.
     let error = film.picture(0, true, &[0, 0, 0, 2, 0x65, 1]).unwrap_err();
     assert!(error.to_string().contains("no start code"));
+    // Half of a sample.
+    let error = film.sound(0, vec![0; 9]).unwrap_err();
+    assert!(error.to_string().contains("samples"), "{error}");
+}
+
+/// An application whose clock jumps finds out at once, and not when somebody plays the file.
+#[test]
+fn a_time_that_goes_back_is_refused() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("film.mkv");
+    let mut film = begin(&path, &H264.head(Sound::Pcm), &H264);
+    let sound = || pcm(&[[0.0; 2]; 48]);
+    let (first, _) = H264.unit(0);
+    let (later, _) = H264.unit(1);
+    let refused = |result: Result<(), Error>| {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("earlier"), "{error}");
+    };
+    refused(film.picture(-SECOND, true, first));
+    film.picture(0, true, first).unwrap();
+    film.picture(SECOND, false, later).unwrap();
+    // The sound has times of its own.
+    film.sound(SECOND / 2, sound()).unwrap();
+    refused(film.picture(SECOND / 2, false, later));
+    refused(film.sound(SECOND / 4, sound()));
+    // Both go on where they were, also when a time is rounded to the one before.
+    film.sound(SECOND / 2 + 1, sound()).unwrap();
+    film.picture(2 * SECOND, false, later).unwrap();
+    film.end().unwrap();
+    let is = probe(&path);
+    assert_eq!(times(&is, 0), [0, 1000, 2000]);
+    assert_eq!(times(&is, 1), [500, 500]);
 }
