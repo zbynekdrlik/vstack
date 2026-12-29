@@ -12,6 +12,8 @@ The root `Cargo.toml` is the workspace; every crate inherits its one version. Ta
 
 From vswitcher `4f6597f` (vstack#192, for streamer): `slots` in `rig/core` (the grid by slot numbers and the clock that wakes a thread for each slot, vswitcher's `vs-grid`) and `jxs/source` (crate `grid-source`: one source on the grid with its receiver, its counts and the end of its thread, vswitcher's `track.rs`, `camera.rs`, `camera/jxs.rs`, `ending.rs`). NDI stays with vswitcher, which will hand it in as an `Origin`. Until vswitcher has taken both from the tag, a fault found in one of the two copies goes on vstack#192.
 
+From vswitcher `b29175b1` (vstack#194, for streamer): `av/compute` (crate `card-compute`: opening a card, memory, images and passes on it, and lanes of work, vswitcher's `vs-gpu` without its pictures and mixing). The picture forms, the shaders and compiling them stay with the applications. Until vswitcher has taken it from the tag, a fault found in one of the two copies goes on vstack#194.
+
 The clock stays with dsync. No clock code goes here. `rig/core` carries the genlock grid authority that the OBS C code mirrors.
 
 Direction: vstack, then obs and the cambox app, then camera-box as orchestrator. A Rust editing app `vswitcher` built on vstack replaces the OBS fork later.
