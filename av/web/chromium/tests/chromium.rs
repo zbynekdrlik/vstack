@@ -346,10 +346,11 @@ async fn answer(State(web): State<Web>, Path(page): Path<String>) -> Response {
              document.body.style.background = heard > 0.9 && heard % 1 < 0.1 ? 'blue' : 'red'; \
              requestAnimationFrame(draw) })()",
         ),
-        // It plays for a second, and again after five.
-        ("pauses", _) => plays(
-            "left.value = 0.5; right.value = 0.5; \
-             setTimeout(() => all.suspend(), 1000); setTimeout(() => all.resume(), 6000)",
+        // A sound of 30 ms every 3 seconds.
+        ("beeps", _) => plays(
+            "document.body.style.background = 'lime'; \
+             for (let at = 1; at < 100; at += 3) { for (const side of [left, right]) { \
+             side.setValueAtTime(0.5, at); side.setValueAtTime(0, at + 0.03) } }",
         ),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
@@ -701,22 +702,20 @@ fn pages_are_heard(application: &Application, wall: &Kept, ears: &Ears) {
         assert!((-100..=100).contains(&off), "{off} ms");
     }
 
-    println!("A page that was silent for a while is heard again, at the right time.");
-    set("pre", "pauses");
-    wait("the end of the sound", || {
-        let last = ears.0.lock().unwrap();
-        let last = last.get("pre").and_then(|it| it.last());
-        last.is_some_and(|it| clock_ns() - it.came_ns > 1_000_000_000)
-    });
+    println!("A short sound after a long silence is whole.");
+    set("pre", "beeps");
+    wait("the page", || wall.get("pre").middle() == GREEN);
     ears.take("pre");
-    plays("pre");
-    sleep(Duration::from_millis(500));
-    let again = ears.take("pre");
-    assert_eq!(levels(&again).last(), Some(&[0.5, 0.5]));
-    let late = again.iter().map(|it| it.came_ns - it.at_ns);
-    assert!(late
-        .clone()
-        .all(|it| (-20_000_000..500_000_000).contains(&it)));
+    sleep(Duration::from_secs(12));
+    let sound = ears.take("pre");
+    let all = sound.iter().flat_map(|it| &it.frames);
+    let is_loud: Vec<_> = all.map(|frame| frame[0] > 0.25).collect();
+    let beeps = is_loud.chunk_by(|a, b| a == b).filter(|beep| beep[0]);
+    let beeps: Vec<_> = beeps.map(<[bool]>::len).collect();
+    println!("{beeps:?} samples");
+    // 1440, but for how the edges of a sound swing.
+    let is_whole = |samples: &usize| (1430..=1450).contains(samples);
+    assert!(beeps.len() >= 3 && beeps.iter().all(is_whole), "{beeps:?}");
 
     application.close("pre");
     wait("the end of the page", || wall.get("pre").drawn == 0);
