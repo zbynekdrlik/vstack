@@ -52,4 +52,7 @@ pfash = { package = "pixelforge-ash", version = "0.38.1", features = ["loaded"],
 rustix = { version = "1.1", features = ["time"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+# Pictures drawn by a shader, written in WGSL, for the card's tests.
+card-compute = { path = "../compute" }
+naga = { version = "31", features = ["spv-out", "wgsl-in"] }
 tempfile = "3.9"

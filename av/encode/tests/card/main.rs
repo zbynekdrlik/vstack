@@ -3,11 +3,14 @@
 //! them; `.claude/rules/card-encode.md` says how to.
 #![cfg(target_os = "linux")]
 
+mod computed;
 mod decode;
 mod film;
 #[path = "../../../share/tests/card/gpu.rs"]
 mod gpu;
 mod scene;
+#[path = "../../../compute/tests/it/shader.rs"]
+mod shader;
 mod shared;
 #[path = "../stream/mod.rs"]
 mod stream;

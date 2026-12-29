@@ -1,0 +1,30 @@
+[package]
+name = "card-compute"
+version.workspace = true
+edition.workspace = true
+description = "Compute work on the graphics card: opening it, memory, passes, lanes of work (vstack#194)"
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+# On the software Vulkan (Ubuntu's mesa-vulkan-drivers). They fail without it.
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[dependencies]
+ash = { version = "0.38", default-features = false, features = ["debug", "loaded"] }
+tracing = "0.1"
+
+# The tests' shaders are in WGSL.
+[dev-dependencies]
+naga = { version = "31", features = ["spv-out", "wgsl-in"] }
+
+# Vulkan cannot be called without `unsafe`. Every block says why it is sound.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
