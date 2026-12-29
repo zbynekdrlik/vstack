@@ -32,6 +32,8 @@ pub enum End {
     Monitor,
     /// The receivers of vdisplay's screens.
     Screens,
+    /// The outputs of a program that has nothing else (vstack#200).
+    Outputs,
 }
 
 impl End {
@@ -41,6 +43,7 @@ impl End {
             Self::Sender => "NDI sender",
             Self::Monitor => "NDI display",
             Self::Screens => "input",
+            Self::Outputs => "NDI output",
         }
     }
 
@@ -50,21 +53,31 @@ impl End {
         match self {
             Self::Sender => "to try it again, switch the NDI output off and on".into(),
             Self::Monitor => "to try it again, switch the camera off and on".into(),
-            Self::Screens => format!(
+            Self::Screens | Self::Outputs => format!(
                 "it is tried again {} s after the start",
                 AGAIN_AFTER.as_secs()
             ),
         }
     }
 
-    /// Whether the program is nothing without it, so that a hang or a panic there ends the program too:
-    /// vdisplay has nothing to show, a camera goes on without its monitor.
+    /// Whether the program is nothing without it: vdisplay has nothing to show, a camera goes on without
+    /// its monitor.
     pub(crate) fn is_all_there_is(self) -> bool {
+        matches!(self, Self::Screens | Self::Outputs)
+    }
+
+    /// Whether the program ends when a thread of it panics. The outputs begin anew.
+    fn ends_with_a_panic(self) -> bool {
         self == Self::Screens
+    }
+
+    /// Whether it sends. What only receives has more to come through than its start.
+    pub(crate) fn sends(self) -> bool {
+        matches!(self, Self::Sender | Self::Outputs)
     }
 }
 
-const ENDS: usize = 3;
+const ENDS: usize = 4;
 
 /// The marks that stand now, by [`End`], for [`take_back`], which may not allocate.
 static STANDING: [AtomicPtr<c_char>; ENDS] = [const { AtomicPtr::new(null_mut()) }; ENDS];
@@ -233,7 +246,7 @@ impl Drop for Standing<'_> {
             starts.remove(this);
         }
         let standing = &STANDING[self.mark.end as usize];
-        if std::thread::panicking() && self.mark.end.is_all_there_is() {
+        if std::thread::panicking() && self.mark.end.ends_with_a_panic() {
             standing.store(null_mut(), Ordering::SeqCst);
         } else if starts.is_empty() {
             // the file first: a stop in between finds nothing to take back, not a mark that stays
@@ -408,8 +421,10 @@ mod tests {
 
     #[test]
     fn the_log_says_which_end_it_is() {
-        let names = [End::Sender, End::Monitor, End::Screens].map(End::name);
-        assert_eq!(names, ["NDI sender", "NDI display", "input"]);
+        let all = [End::Sender, End::Monitor, End::Screens, End::Outputs];
+        assert_eq!(all.len(), ENDS);
+        let names = all.map(End::name);
+        assert_eq!(names, ["NDI sender", "NDI display", "input", "NDI output"]);
     }
 
     /// Review of PR #165: the end of the thread took the mark down, so the next process began the same

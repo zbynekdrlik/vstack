@@ -13,6 +13,16 @@ fn sound(channels: u32, planes: &[f32]) -> SentSound<'_> {
     }
 }
 
+fn picture(form: PictureForm, width: u32, height: u32, pixels: &[u8]) -> SentPicture<'_> {
+    SentPicture {
+        form,
+        width,
+        height,
+        pixels,
+        timecode_100ns: 17_000_000_123,
+    }
+}
+
 #[test]
 fn sound_reaches_the_sdk_as_planes_with_the_callers_time() {
     let s = fake_sender(60, 1, false);
@@ -180,6 +190,71 @@ fn a_re_announce_waits_for_a_call_in_flight_and_the_handle_follows_it() {
             timeout_ms: 0,
         }]
     );
+}
+
+/// vstack#200: both libraries take these forms, and what they need not convert costs nobody anything.
+#[test]
+fn a_picture_reaches_the_library_as_it_is() {
+    let mut s = fake_sender(30, 1, false);
+    take_calls();
+    let (uyvy, nv12) = (pattern(16, 3, 1), pattern(12, 53, 7));
+    for (form, pixels) in [(PictureForm::Uyvy, &uyvy), (PictureForm::Nv12, &nv12)] {
+        s.send_picture(&picture(form, 4, 2, pixels)).unwrap();
+    }
+    let sent = sent_frames(&take_calls());
+    let seen = |s: &Sent| (s.fourcc, s.line_stride, s.timecode, (s.xres, s.yres));
+    assert_eq!(
+        sent.iter().map(seen).collect::<Vec<_>>(),
+        [
+            (NDILIBD_FOURCC_UYVY, 8, 17_000_000_123, (4, 2)),
+            (NDILIBD_FOURCC_NV12, 4, 17_000_000_123, (4, 2)),
+        ]
+    );
+    assert_eq!((&sent[0].data, &sent[1].data), (&uyvy, &nv12));
+    assert_eq!(s.frame_count(), 2);
+
+    *s.instance.exclusive() = ptr::null_mut();
+    s.send_picture(&picture(PictureForm::Uyvy, 4, 2, &uyvy))
+        .unwrap();
+    assert_eq!(take_calls(), [], "there is no sender");
+}
+
+/// The library reads what the size says.
+#[test]
+fn a_picture_of_a_wrong_length_never_reaches_the_library() {
+    let mut s = fake_sender(30, 1, false);
+    take_calls();
+    use PictureForm::{Nv12, Uyvy};
+    for (form, width, height, length) in [
+        (Uyvy, 4, 2, 15),
+        (Uyvy, 4, 2, 17),
+        (Uyvy, 0, 2, 0),
+        (Uyvy, 4, 0, 0),
+        (Uyvy, 3, 2, 12),
+        (Nv12, 4, 2, 16),
+        (Nv12, 4, 3, 18),
+        (Nv12, 4, 3, 12),
+    ] {
+        let pixels = vec![0; length];
+        let refused = s.send_picture(&picture(form, width, height, &pixels));
+        let why = refused.unwrap_err().to_string();
+        let what = format!("{length} bytes for {width}x{height} in {form:?}");
+        assert!(why.ends_with(&what), "{why}");
+    }
+    assert_eq!(take_calls(), []);
+}
+
+#[test]
+fn the_bytes_of_a_picture_follow_from_its_form_and_size() {
+    use PictureForm::{Nv12, Uyvy};
+    assert_eq!(Uyvy.bytes(1920, 1080), Some(1920 * 1080 * 2));
+    assert_eq!(Nv12.bytes(1920, 1080), Some(1920 * 1080 * 3 / 2));
+    assert_eq!(Uyvy.bytes(2, 1), Some(4));
+    assert_eq!(Uyvy.bytes(8192, 4320), Some(8192 * 4320 * 2));
+    for (width, height) in [(8194, 2), (2, 4322), (u32::MAX - 1, 2), (2, u32::MAX - 1)] {
+        assert_eq!(Uyvy.bytes(width, height), None);
+        assert_eq!(Nv12.bytes(width, height), None);
+    }
 }
 
 #[test]

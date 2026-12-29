@@ -53,6 +53,8 @@ jobs:
           NEXTEST_PROFILE: mutants
         run: |
           set -uo pipefail
+          # rig-memory's tests see the kept memory only without a limit (vstack#202).
+          sudo prlimit --memlock=unlimited:unlimited --pid $$ || exit 1
           cargo mutants --shard ${{ matrix.shard }}/8 --timeout 120 --jobs 2 --all-features -- --all-targets
           rc=$?
           case "$rc" in

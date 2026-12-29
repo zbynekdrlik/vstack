@@ -1,0 +1,16 @@
+[package]
+name = "rig-memory"
+version.workspace = true
+edition.workspace = true
+description = "Keeps the memory of a program in the memory of the computer, whatever other programs take (vstack#202)"
+license.workspace = true
+publish = false
+
+[dependencies]
+rustix = { version = "1.1", features = ["mm", "process"] }
+thiserror = "2"
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+tracing-subscriber = "0.3"

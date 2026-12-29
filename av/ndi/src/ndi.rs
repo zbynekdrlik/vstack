@@ -144,6 +144,7 @@ struct NDIlib_video_frame_v2_t {
 const NDILIBD_FOURCC_UYVY: u32 = u32::from_le_bytes(*b"UYVY");
 /// UYVY with a plane of alpha behind it.
 const NDILIBD_FOURCC_UYVA: u32 = u32::from_le_bytes(*b"UYVA");
+const NDILIBD_FOURCC_NV12: u32 = u32::from_le_bytes(*b"NV12");
 #[allow(dead_code)]
 const NDILIBD_FOURCC_BGRA: u32 = u32::from_le_bytes(*b"BGRA");
 #[allow(dead_code)]
@@ -609,6 +610,10 @@ mod send_port;
 mod send_handle;
 use send_handle::SendInstance;
 pub use send_handle::{NdiSendHandle, SentSound};
+
+#[path = "ndi_send_picture.rs"]
+mod send_picture;
+pub use send_picture::{PictureForm, SentPicture};
 
 pub struct NdiSender {
     // The library and the SDK's handle, shared with every `NdiSendHandle` (vstack#139).
@@ -1088,7 +1093,7 @@ impl NdiSender {
         let fourcc_str = fourcc.str()?;
 
         // Convert to UYVY, get stride
-        let (uyvy_ptr, uyvy_stride) = match fourcc_str {
+        let (pixels, stride) = match fourcc_str {
             "UYVY" => {
                 // Direct passthrough - no conversion needed!
                 (data.as_ptr(), stride)
@@ -1117,10 +1122,54 @@ impl NdiSender {
             }
         };
 
+        self.send_video(
+            NDILIBD_FOURCC_UYVY,
+            (width, height),
+            pixels,
+            stride,
+            timecode_100ns,
+        );
+        Ok(())
+    }
+
+    /// Sends a picture as it is, in a form that the library takes (vstack#200). It blocks until NDI
+    /// has taken it. While the sender is absent after a re-announce that failed the picture is left
+    /// out.
+    pub fn send_picture(&mut self, picture: &SentPicture) -> Result<()> {
+        picture.check()?;
+        let SentPicture {
+            form,
+            width,
+            height,
+            pixels,
+            timecode_100ns,
+        } = *picture;
+        if self.instance.shared().is_null() {
+            return Ok(());
+        }
+        self.send_video(
+            form.fourcc(),
+            (width, height),
+            pixels.as_ptr(),
+            form.stride(width),
+            timecode_100ns,
+        );
+        Ok(())
+    }
+
+    /// The caller has seen a sender, and `pixels` holds as many rows of `stride` as `fourcc` needs.
+    fn send_video(
+        &mut self,
+        fourcc: u32,
+        (width, height): (u32, u32),
+        pixels: *const u8,
+        stride: u32,
+        timecode_100ns: i64,
+    ) {
         let video_frame = NDIlib_video_frame_v2_t {
             xres: width as c_int,
             yres: height as c_int,
-            fourcc: NDILIBD_FOURCC_UYVY,
+            fourcc,
             frame_rate_n: self.frame_rate.numerator as c_int,
             frame_rate_d: self.frame_rate.denominator as c_int,
             picture_aspect_ratio: 0.0, // Use default
@@ -1129,8 +1178,8 @@ impl NdiSender {
             // wrapper above) — stamped verbatim so the async cam1-burn (#275b) preserves the
             // EMITTED frame's gate timecode.
             timecode: timecode_100ns,
-            p_data: uyvy_ptr,
-            line_stride_in_bytes: uyvy_stride as c_int,
+            p_data: pixels,
+            line_stride_in_bytes: stride as c_int,
             p_metadata: ptr::null(),
             timestamp: 0,
         };
@@ -1166,8 +1215,6 @@ impl NdiSender {
         if self.frame_count.is_multiple_of(300) {
             tracing::debug!("Sent {} frames", self.frame_count);
         }
-
-        Ok(())
     }
 
     /// Zero-copy send from FrameInfo (callback-compatible).

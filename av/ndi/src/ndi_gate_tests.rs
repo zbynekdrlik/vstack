@@ -228,7 +228,11 @@ unsafe extern "C" fn fake_send_destroy(sender: *mut c_void) {
 
 unsafe extern "C" fn fake_send_video(sender: *mut c_void, frame: *const NDIlib_video_frame_v2_t) {
     let f = unsafe { &*frame };
-    let len = (f.line_stride_in_bytes.max(0) * f.yres.max(0)) as usize;
+    let rows = match f.fourcc {
+        NDILIBD_FOURCC_NV12 => f.yres / 2 * 3,
+        _ => f.yres,
+    };
+    let len = (f.line_stride_in_bytes.max(0) * rows.max(0)) as usize;
     let data = if f.p_data.is_null() {
         Vec::new()
     } else {

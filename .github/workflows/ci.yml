@@ -84,6 +84,12 @@ jobs:
         run: cargo nextest run --locked -p svt-jpegxs-sys
       - name: Run tests (rig-core)
         run: cargo nextest run --locked -p rig-core --all-features
+      # Without a limit, as for a program that uses it. Under one its tests see only that nothing is kept.
+      - name: Run tests (rig-memory)
+        run: |
+          set -euo pipefail
+          sudo prlimit --memlock=unlimited:unlimited --pid $$
+          cargo nextest run --locked -p rig-memory
       - name: Run tests (qpsk-marker)
         run: cargo nextest run --locked -p qpsk-marker
       - name: Run tests (burn-geom)
@@ -106,6 +112,8 @@ jobs:
         run: scripts/install-ci-ffmpeg.sh
       - name: Run tests (recording-file)
         run: cargo nextest run --locked -p recording-file
+      - name: Run tests (ndi-output)
+        run: cargo nextest run --locked -p ndi-output
       - name: Run tests (preview-layout)
         run: cargo nextest run --locked -p preview-layout
       - name: Run tests (vdisplay)
@@ -252,6 +260,7 @@ jobs:
       # vendor/pixelforge is another author's code.
       - name: Coverage (fails under the threshold)
         run: >-
+          sudo prlimit --memlock=unlimited:unlimited --pid $$ &&
           cargo llvm-cov nextest --locked --workspace --exclude vcapture --all-features
           --ignore-filename-regex 'av/share/src/vulkan/(device|dmabuf|image|timeline|writer|reader)\.rs|av/encode/src/vulkan/(device|encoder|image|load)\.rs|vendor/pixelforge/'
           --fail-under-lines 93
@@ -402,7 +411,11 @@ jobs:
       - name: Mutation testing (fails on a missed mutant)
         env:
           NEXTEST_PROFILE: mutants
-        run: cargo mutants --in-diff "$RUNNER_TEMP/change.diff" --shard ${{ matrix.shard }}/8 --sharding round-robin --baseline=skip --timeout 240 --jobs 2 --all-features -- --all-targets
+        run: |
+          set -euo pipefail
+          # rig-memory's tests see the kept memory only without a limit (vstack#202).
+          sudo prlimit --memlock=unlimited:unlimited --pid $$
+          cargo mutants --in-diff "$RUNNER_TEMP/change.diff" --shard ${{ matrix.shard }}/8 --sharding round-robin --baseline=skip --timeout 240 --jobs 2 --all-features -- --all-targets
       - name: Upload the mutants report
         if: failure()
         uses: actions/upload-artifact@v4

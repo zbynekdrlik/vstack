@@ -80,3 +80,24 @@ fn only_what_took_too_long_leaves_its_mark() {
     }
     assert_eq!(unheard.wait().unwrap().code(), Some(EXIT_CODE));
 }
+
+/// vstack#200: a thread of vdisplay that panics ends the program, and an output begins anew.
+#[test]
+fn a_panic_leaves_the_mark_only_where_it_ends_the_program() {
+    let dir = tempfile::tempdir().unwrap();
+    for (end, stays) in [
+        (End::Sender, false),
+        (End::Monitor, false),
+        (End::Outputs, false),
+        (End::Screens, true),
+    ] {
+        let file = dir.path().join(format!("{end:?}"));
+        let mark = StartMark::new(end, file.clone());
+        let trial = std::thread::spawn(move || {
+            let _trial = mark.put("ours", false).unwrap();
+            panic!("what an application does wrong");
+        });
+        assert!(trial.join().is_err());
+        assert_eq!(file.exists(), stays, "{end:?}");
+    }
+}

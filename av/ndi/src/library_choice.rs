@@ -91,8 +91,8 @@ impl NdiLibraryChoice {
     }
 
     /// [`Self::under`] for a program that has nstack and nothing to take its place. One that failed is
-    /// tried again each time. One that ended the program is left alone until [`Self::want`]; where the
-    /// receivers are all there is, until the program has run for [`AGAIN_AFTER`].
+    /// tried again each time. One that ended the program is left alone until [`Self::want`]; for
+    /// [`End::Screens`] and [`End::Outputs`], until the program has run for [`AGAIN_AFTER`].
     pub fn only_nstack(mark: Arc<StartMark>) -> Self {
         Self::with(mark, Library::Nstack, None)
     }
@@ -166,7 +166,7 @@ impl NdiLibraryChoice {
             match self.marked(wanted, || open(wanted)) {
                 Ok(sender) => {
                     self.note(wanted, Some(wanted), None);
-                    if self.mark.end() == End::Sender {
+                    if self.mark.end().sends() {
                         // it has no trial to come through after this
                         self.works(&mut self.lock(), First::Picture);
                     }
@@ -758,7 +758,12 @@ mod tests {
 
     #[test]
     fn with_nothing_in_its_place_a_missing_library_is_told_and_tried_again() {
-        let (c, dir) = only(End::Sender);
+        told_and_tried_again(End::Sender);
+        told_and_tried_again(End::Outputs);
+    }
+
+    fn told_and_tried_again(end: End) {
+        let (c, dir) = only(end);
         let asked = RefCell::new(Vec::new());
         let open = |there: bool| {
             c.open(|library| {
@@ -822,6 +827,22 @@ mod tests {
         assert_eq!(c.for_search(load), Nstack);
         assert_eq!((c.now(), c.problem()), ((Some(Nstack), None), None));
         assert!(!dir.path().join("mark").exists());
+    }
+
+    /// vstack#200: nobody is there to switch the outputs of such a program off and on.
+    #[test]
+    fn with_nothing_in_its_place_the_outputs_that_are_all_there_is_come_back_by_themselves() {
+        let never = |_| -> Result<(), String> { panic!("not so soon") };
+        let (c, _dir) = ended(End::Outputs, AGAIN_AFTER - Duration::from_secs(5));
+        let why = c.open(never).unwrap_err();
+        assert!(why.contains("ended the program"), "{why}");
+        assert!(
+            why.ends_with("it is tried again 60 s after the start"),
+            "{why}"
+        );
+        let (c, _dir) = ended(End::Outputs, AGAIN_AFTER);
+        assert_eq!(c.open(there), Ok(Nstack));
+        assert_eq!((c.now(), c.problem()), ((Some(Nstack), None), None));
     }
 
     #[test]

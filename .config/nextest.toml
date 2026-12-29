@@ -29,6 +29,8 @@ test-threads = 2
 # vstack#119: build_id_1593's git test needs a git checkout, and cargo-mutants builds each mutant
 # in a copy without .git, where it always fails. A mutant no real test catches then counted as
 # caught (seen 21.12.2026: `replace run_power_button_loop with ()`). It still runs in `Test (cambox)`.
+# vstack#200: four tests of ndi-output wait 10 to 15 s each for what the tests in its src/ports.rs show in
+# two; the mutants of its ports are caught without them.
 default-filter = '''
 not test(/jxs_resend_bench::/) & not (
     (binary_id(vcapture::it) & test(=build_id_1593::a_git_checkout_build_names_its_own_commit_1593))
@@ -203,6 +205,10 @@ not test(/jxs_resend_bench::/) & not (
   | (binary_id(vcapture::it) & test(=recording_verdict::extract_png_writes_pixel_proof_and_flags_sharp_decoder_bug))
   | (binary_id(vcapture::it) & test(=tear_detect_torn_fixture_1196::real_healthy_frames_are_not_torn_1196))
   | (binary_id(vcapture::it) & test(=tear_detect_torn_fixture_1196::real_torn_frame_is_detected_via_the_aux_cross_band_1196))
+  | (binary_id(ndi-output::it) & test(=ports::after_a_long_failure_of_the_network_every_output_has_its_port))
+  | (binary_id(ndi-output::it) & test(=ports::an_output_that_cannot_come_into_the_network_does_not_hold_up_the_others))
+  | (binary_id(ndi-output::it) & test(=ports::an_output_that_never_gets_into_the_network_holds_up_the_others_only_once))
+  | (binary_id(ndi-output::it) & test(=sending::an_output_that_waits_for_one_that_stands_still_does_not_go_on_by_itself))
 )
 '''
 
@@ -210,4 +216,9 @@ not test(/jxs_resend_bench::/) & not (
 # quick test catches does not wait for them.
 [[profile.mutants.overrides]]
 filter = 'package(grid-source) & test(/^source::/)'
+priority = -100
+
+# vstack#200: ndi-output's tests over a library wait for its trial of 3 s, some twice.
+[[profile.mutants.overrides]]
+filter = 'binary_id(ndi-output::it) & test(/^library::/)'
 priority = -100
