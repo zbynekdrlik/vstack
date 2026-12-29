@@ -362,6 +362,19 @@ mod tests {
         }
     }
 
+    /// vstack#189: a run that waited for a busy card to its end painted nothing. That is no pass.
+    #[test]
+    fn a_run_that_painted_nothing_fails_in_both_modes() {
+        for mode in [PaintMode::Coverage, PaintMode::FullRate] {
+            assert!(
+                !analyze(input(mode, vec![], vec![])).verdict_pass,
+                "{mode:?}"
+            );
+        }
+        let seen = vec![obs(1, 0, 10_000_000)];
+        assert!(analyze(input(PaintMode::FullRate, vec![1], seen)).verdict_pass);
+    }
+
     #[test]
     fn healthy_coverage_passes() {
         let emitted = vec![0, 1, 2, 3, 4];
