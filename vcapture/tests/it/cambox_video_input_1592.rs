@@ -203,3 +203,24 @@ fn every_report_window_notes_its_input_once_inside_the_five_second_block() {
         "{args}"
     );
 }
+
+/// vstack#190: and judges the camera's rate by it, which a card's own picture has no part in.
+#[test]
+fn every_report_window_judges_the_cameras_rate_once() {
+    let s = main_rs();
+    let note = "video_counters.note_camera_rate(camera_rate.wrong());";
+    let judge = "camera_rate.window(cap_fps, elapsed, no_signal)";
+    let signal = "let no_signal = camera_signal.known() == Some(false);";
+    for call in [note, judge, signal] {
+        assert_eq!(s.matches(call).count(), 1, "{call}");
+    }
+    let at = |what: &str| s.find(what).unwrap();
+    let order = [
+        at("if elapsed.as_secs() >= 5 {"),
+        at(signal),
+        at(judge),
+        at(note),
+        at("video_counters.note_capture_input("),
+    ];
+    assert!(order.is_sorted(), "{order:?}");
+}

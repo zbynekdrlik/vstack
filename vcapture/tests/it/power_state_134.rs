@@ -392,6 +392,7 @@ fn off_clears_what_described_the_capture_and_keeps_the_totals() {
         c.note_capture_format(1920, 1080, 60, 1);
         c.note_capture_window(&window(dropped));
         c.note_capture_clock(4, Some(7.0));
+        c.note_camera_rate(true);
         c.note_frame_tap(&FrameTapWindow {
             listening: true,
             attached: true,
@@ -404,6 +405,7 @@ fn off_clears_what_described_the_capture_and_keeps_the_totals() {
     };
     let on = run(5);
     assert_eq!((on.capture_frames, on.capture_dropped), (300, 5));
+    assert!(on.camera_rate_wrong);
     std::thread::sleep(Duration::from_millis(5));
     c.note_capture_stopped();
     let off = c.snapshot();
@@ -420,6 +422,7 @@ fn off_clears_what_described_the_capture_and_keeps_the_totals() {
         (None, None, None)
     );
     assert_eq!(off.source_rate_ppm_milli, None);
+    assert!(!off.camera_rate_wrong);
     let tap = off.frame_tap.unwrap();
     assert_eq!(
         (tap.listening, tap.attached, tap.frames, tap.copy_us_max),

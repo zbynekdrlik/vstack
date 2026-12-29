@@ -298,6 +298,16 @@ pub fn serialize_painter_log(emitted: &[(u32, i64, i64)]) -> String {
     s
 }
 
+/// What a paint-only run that is over returns. One that painted nothing is a fault (vstack#189: the
+/// card was another program's all the time), unless it was `stopped` meanwhile.
+fn whole_run(painted: u64, stopped: bool) -> Result<u64> {
+    anyhow::ensure!(
+        painted > 0 || stopped,
+        "the run is over and no picture was painted"
+    );
+    Ok(painted)
+}
+
 /// Paint QR frames for `duration` without receiving/analyzing — used on the
 /// camera box in Phase 2, where the QR reaches NDI via camera-box's own
 /// capture→NDI path and the taps run elsewhere (dev1).
@@ -562,14 +572,21 @@ pub fn run_paint_only(cfg: &RunConfig) -> Result<u64> {
             .with_context(|| format!("write painter log {path}"))?;
         tracing::info!(path = %path, ticks = emitted_vec.len(), "painter log written");
     }
-    Ok(painted)
+    whole_run(painted, crate::shutdown::is_shutdown_requested())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{default_paint_fps, serialize_painter_log};
+    use super::{default_paint_fps, serialize_painter_log, whole_run};
     use crate::probe::analyzer::PaintMode;
     use crate::probe::presenter::PresenterKind;
+
+    #[test]
+    fn a_run_that_painted_nothing_is_a_fault_unless_it_was_stopped() {
+        assert!(whole_run(0, false).is_err());
+        assert_eq!(whole_run(0, true).unwrap(), 0);
+        assert_eq!(whole_run(7, false).unwrap(), 7);
+    }
 
     /// #290 HEADLINE: the rig `--paint-only --dual-qr` painter (presenter = `Auto`,
     /// the deployed cam2 path) must default to the FULL 60 fps capture rate, so it

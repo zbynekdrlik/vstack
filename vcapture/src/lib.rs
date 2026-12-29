@@ -60,7 +60,7 @@ pub mod ndi_display;
 #[cfg(target_os = "linux")]
 pub mod operator_screen;
 
-// #464 — the pure Auto-fallback PRESENTER decision (`resolve_presenter_kind`), extracted out of
+// #464, vstack#189 — which presenter the test painter gets and which graphics card, without
 // `probe::presenter::open_presenter`'s hardware I/O. No probe deps, so it unit-tests Tier-0;
 // `probe::presenter` re-exports `PresenterKind` from here so every existing
 // `probe::presenter::PresenterKind` reference keeps compiling unchanged.
@@ -851,6 +851,9 @@ pub mod lipsync_cross_check;
 // the limited 16-235 range), logged as `capture luma:` beside the `capture chroma:` line so a
 // full-range grabber read as limited range shows in the journal. Std-only.
 pub mod luma_levels;
+
+/// vstack#190: whether the camera is set to a rate that the rig can use.
+pub mod camera_rate;
 
 // #893 (2026-07-30) — the "at least one ACTIVE camera sits at the phase-sync floor" gate term.
 // No probe deps, so it unit-tests Tier-0; the `phase-sync-active-floor-gate` CLI binary

@@ -32,12 +32,14 @@
 //!
 //! ## Fallback
 //!
-//! Taking DRM master detaches the live HDMI console and is not always possible
-//! (no `/dev/dri/card*`, master held by Xorg/Wayland, permissions). The
-//! [`crate::probe::painter`] selects the presenter at runtime via
-//! [`crate::probe::presenter::open_presenter`]; if KMS cannot be brought up it
-//! falls back to [`VsyncFb`](crate::probe::fb::VsyncFb) so the harness still
-//! runs everywhere it did before.
+//! Taking DRM master detaches the live HDMI console and is not always possible.
+//! The [`crate::probe::painter`] selects the presenter at runtime via
+//! [`crate::probe::presenter::open_presenter`]: a card that another program
+//! holds is waited for, and then until the picture can be shown (vstack#189);
+//! where no card can be used and none was held (no `/dev/dri/card*`,
+//! permissions, no fitting mode) it falls back to
+//! [`VsyncFb`](crate::probe::fb::VsyncFb) so the harness still runs everywhere
+//! it did before.
 //!
 //! ## Testability
 //!
@@ -375,27 +377,32 @@ mod hw {
             canvas_h: u32,
             mode_refresh_mhz: u32,
         ) -> Result<Self> {
-            // Detaching fbcon frees the CRTC so DRM master can drive it. Best
-            // effort: if there is no fbcon (already detached / headless) this is
-            // a no-op. We record whether WE detached it so drop rebinds it.
-            let detached_fbcon = super::fbcon::detach().unwrap_or(false);
+            let card = Card::open(device)?;
 
-            // From here on any failure must UNDO the detach (and any master we
-            // grab), because `Self` — and thus its `Drop` cleanup — is only
-            // constructed on the success path. Without this, a failure after
-            // detach (the EXPECTED path in `Auto` mode: master held by a
-            // compositor, or no canvas-matching mode → the bail below) would
-            // leave the live HDMI console orphaned while the caller "falls back
-            // to fbdev". So run the fallible body, and on error rebind fbcon.
-            Self::open_inner(
-                device,
+            // Become DRM master so set_crtc / page_flip are permitted.
+            card.acquire_master_lock()
+                .context("acquire DRM master (is another compositor holding the CRTC?)")?;
+
+            // `Self`, and so its `Drop` cleanup, exists only once everything worked. A failure
+            // from here on (e.g. no canvas-matching mode) has to give back what was taken, in
+            // Drop's order, or the live HDMI console stays orphaned while the caller "falls back
+            // to fbdev". (Closing the card alone does NOT drop master cleanly on all kernels.)
+            let mut detached_fbcon = false;
+            Self::build(
+                card,
                 fb_device,
                 canvas_w,
                 canvas_h,
                 mode_refresh_mhz,
-                detached_fbcon,
+                &mut detached_fbcon,
             )
-            .inspect_err(|_| {
+            .map_err(|(card, e)| {
+                if let Err(re) = card.release_master_lock() {
+                    tracing::warn!(
+                        "KmsPresenter: release DRM master after failed open() failed: {:?}",
+                        re
+                    );
+                }
                 if detached_fbcon {
                     if let Err(e) = super::fbcon::attach() {
                         tracing::warn!(
@@ -404,71 +411,12 @@ mod hw {
                         );
                     }
                 }
+                e
             })
         }
 
-        /// The fallible body of [`open`](Self::open). Any DRM master it acquires
-        /// is released here on the error paths (so a failure after master-grab
-        /// does not leak the lock); fbcon rebind on error is handled by the
-        /// caller via `detached_fbcon`.
-        fn open_inner(
-            device: &str,
-            fb_device: &str,
-            canvas_w: u32,
-            canvas_h: u32,
-            mode_refresh_mhz: u32,
-            detached_fbcon: bool,
-        ) -> Result<Self> {
-            let card = Card::open(device)?;
-
-            // Become DRM master so set_crtc / page_flip are permitted.
-            card.acquire_master_lock()
-                .context("acquire DRM master (is another compositor holding the CRTC?)")?;
-            // Master is held now; every error path below must release it (the
-            // `Card` File close alone does NOT drop master cleanly on all
-            // kernels). `with_master` runs the rest and releases on Err.
-            Self::with_master(
-                card,
-                fb_device,
-                canvas_w,
-                canvas_h,
-                mode_refresh_mhz,
-                detached_fbcon,
-            )
-        }
-
-        /// Runs the post-master setup; releases the DRM master lock if any step
-        /// errors (so a partial open does not leave the lock held).
-        fn with_master(
-            card: Card,
-            fb_device: &str,
-            canvas_w: u32,
-            canvas_h: u32,
-            mode_refresh_mhz: u32,
-            detached_fbcon: bool,
-        ) -> Result<Self> {
-            match Self::build(
-                card,
-                fb_device,
-                canvas_w,
-                canvas_h,
-                mode_refresh_mhz,
-                detached_fbcon,
-            ) {
-                Ok(this) => Ok(this),
-                Err((card, e)) => {
-                    if let Err(re) = card.release_master_lock() {
-                        tracing::warn!(
-                            "KmsPresenter: release DRM master after failed open() failed: {:?}",
-                            re
-                        );
-                    }
-                    Err(e)
-                }
-            }
-        }
-
-        /// The CRTC/mode/buffer setup. On error returns the `Card` back so the
+        /// The CRTC/mode/buffer setup; `detached_fbcon` = whether it took the console off, which
+        /// the caller puts back on an error. On error returns the `Card` back so the
         /// caller can release master (we can't run `?` and still hand the card
         /// back, so map each step's error to `(card, err)`).
         fn build(
@@ -477,7 +425,7 @@ mod hw {
             canvas_w: u32,
             canvas_h: u32,
             mode_refresh_mhz: u32,
-            detached_fbcon: bool,
+            detached_fbcon: &mut bool,
         ) -> std::result::Result<Self, (Card, anyhow::Error)> {
             macro_rules! tryc {
                 ($e:expr) => {
@@ -548,6 +496,12 @@ mod hw {
                 }
             };
 
+            // Detaching fbcon keeps the kernel's console off the CRTC. Best effort: if there is
+            // no fbcon (already detached / headless) this is a no-op. Only here, when nothing but
+            // the scanout is left (vstack#189): the cards are asked again every second, and the
+            // console must not go off and on each time.
+            *detached_fbcon = super::fbcon::detach().unwrap_or(false);
+
             // Initial scanout: BO 0.
             if let Err(e) = card
                 .set_crtc(crtc, Some(slot0.fb), (0, 0), &[connector], Some(mode))
@@ -588,7 +542,7 @@ mod hw {
                 stale: Stale::default(),
                 front: 0,
                 phase_locked,
-                detached_fbcon,
+                detached_fbcon: *detached_fbcon,
                 held_master: true,
                 fb_device: fb_device.to_string(),
             })

@@ -291,14 +291,14 @@ pub fn analyze(input: AnalysisInput) -> AnalysisReport {
     }
     let latency = latency_stats(&lat_ms);
 
-    // A coverage PASS requires that we actually tested frames: an empty emitted
-    // set (e.g. settle window >= run duration) must FAIL, never pass vacuously.
-    let base_pass = match input.mode {
-        PaintMode::Coverage => {
-            !emitted_set.is_empty() && missing_ids.is_empty() && reorders.is_empty()
-        }
-        PaintMode::FullRate => reorders.is_empty(),
+    // A PASS requires that we actually tested frames: an empty emitted set (e.g. settle
+    // window >= run duration, or a card that was never free, vstack#189) must FAIL, never
+    // pass vacuously.
+    let nothing_lost = match input.mode {
+        PaintMode::Coverage => missing_ids.is_empty(),
+        PaintMode::FullRate => true, // report-only
     };
+    let base_pass = !emitted_set.is_empty() && nothing_lost && reorders.is_empty();
     // Latency/freeze hard gates apply to BOTH modes: full-rate loss is
     // report-only, but a latency or freeze regression there still fails the run.
     let verdict_pass = base_pass
@@ -360,6 +360,19 @@ mod tests {
             max_freeze_periods_gate,
             ..input(mode, emitted, observed)
         }
+    }
+
+    /// vstack#189: a run that waited for a busy card to its end painted nothing. That is no pass.
+    #[test]
+    fn a_run_that_painted_nothing_fails_in_both_modes() {
+        for mode in [PaintMode::Coverage, PaintMode::FullRate] {
+            assert!(
+                !analyze(input(mode, vec![], vec![])).verdict_pass,
+                "{mode:?}"
+            );
+        }
+        let seen = vec![obs(1, 0, 10_000_000)];
+        assert!(analyze(input(PaintMode::FullRate, vec![1], seen)).verdict_pass);
     }
 
     #[test]

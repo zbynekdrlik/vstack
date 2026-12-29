@@ -26,6 +26,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// vstack#189: how long after a refusal a graphics card that another program holds is asked for
+/// again. Well below the wedge watchdog's limit, which runs during the wait too.
+const CARD_ASK_AGAIN: Duration = Duration::from_secs(1);
+const _: () =
+    assert!(CARD_ASK_AGAIN.as_secs() * 2 < crate::painter_wedge::PAINTER_WEDGE_THRESHOLD_S as u64);
+
 /// #68: the strictly-next wall-clock frame boundary at or after `now_ns`, for a
 /// frame period of `period_ns`. Pure pacing math (mirrors vstack:av/ndi/src/ndi.rs's genlock
 /// `next_boundary_100ns`): the painter must advance ids on the SAME absolute
@@ -254,6 +260,22 @@ fn paint_one_frame(
     Ok((logical_id, gen_ts_ns, flip_ts_ns))
 }
 
+/// Wait `pause` for a graphics card that another program holds (vstack#189): the wedge watchdog
+/// hears that this is no wedge. Returns whether the run goes on: no `stop`, no `shutdown` signal.
+fn wait_for_card(
+    heartbeat: &AtomicU64,
+    start: Instant,
+    pause: Duration,
+    stop: &AtomicBool,
+    shutdown: impl Fn() -> bool,
+) -> bool {
+    let alive = || heartbeat.store(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    alive();
+    std::thread::sleep(pause);
+    alive();
+    crate::shutdown::painter_should_continue(stop.load(Ordering::Relaxed), shutdown())
+}
+
 /// Paint until `stop` is set; returns how many frames were painted. With `emitted`, records
 /// `(frame_id, gen_ts_ns, flip_ts_ns)` of every one: 24 bytes a frame, ~124 MB a day, so only a
 /// run that reads the list passes it (vstack#95; the permanent painter unit runs for months).
@@ -270,10 +292,11 @@ fn paint_one_frame(
 ///
 /// `heartbeat` is #936's painter-wedge watchdog progress marker (see
 /// `crate::painter_wedge`'s module doc): stamped with the monotonic elapsed-since-`start` ns
-/// immediately after every successful `paint_one_frame()` call, unconditional on `dual_qr`/
-/// `audio_marker` — a SEPARATE watchdog thread (spawned by the caller, `probe::run`) polls it and
-/// forces the process to exit loudly the moment it goes stale, because a genuine DRM/KMS kernel
-/// hang can leave this whole thread parked in an uninterruptible wait that no signal can preempt.
+/// immediately after every successful `paint_one_frame()` call and in the wait for a card that
+/// another program holds, unconditional on `dual_qr`/`audio_marker` — a SEPARATE watchdog thread
+/// (spawned by the caller, `probe::run`) polls it and forces the process to exit loudly the moment
+/// it goes stale, because a genuine DRM/KMS kernel hang can leave this whole thread parked in an
+/// uninterruptible wait that no signal can preempt.
 pub fn run_painter(
     params: PaintParams,
     start: Instant,
@@ -290,14 +313,22 @@ pub fn run_painter(
     // Issue 1387: a missed vsync slows the 60 Hz marker index, so nothing SCHED_OTHER may delay it.
     crate::painter_priority::raise_paint_thread_fifo();
 
-    let mut presenter: Box<dyn Presenter> = open_presenter(
+    let Some(mut presenter) = open_presenter(
         params.presenter,
         &params.fb_device,
         &params.drm_device,
         params.canvas_w,
         params.canvas_h,
         params.mode_refresh_mhz,
-    )?;
+        &mut || {
+            let shutdown = crate::shutdown::is_shutdown_requested;
+            wait_for_card(&heartbeat, start, CARD_ASK_AGAIN, &stop, shutdown)
+        },
+    )?
+    else {
+        tracing::info!("painter: the run ended before the graphics card was free, nothing painted");
+        return Ok(0);
+    };
     // #936 review follow-up: seed the heartbeat the INSTANT open_presenter() succeeds, before the
     // paint loop even starts. open_presenter() (device open, acquire_master_lock, connector/mode
     // enumeration, the two make_slot() dumb-buffer allocations, the initial set_crtc) has NO inner
@@ -412,10 +443,24 @@ pub fn run_painter(
 
 #[cfg(test)]
 mod tests {
-    use super::{paint_one_frame, vernier_ids, PaintParams, PaintState};
+    use super::{paint_one_frame, vernier_ids, wait_for_card, PaintParams, PaintState};
     use crate::probe::presenter::{Presenter, PresenterKind};
     use anyhow::Result;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, Instant};
+
+    /// vstack#189: the watchdog ends the program after 3 s without a sign of life.
+    #[test]
+    fn the_wait_for_a_card_is_no_wedge_and_ends_with_the_run() {
+        let (heartbeat, stop) = (AtomicU64::new(0), AtomicBool::new(false));
+        let (start, pause) = (Instant::now(), Duration::from_millis(20));
+        let goes_on = |shutdown| wait_for_card(&heartbeat, start, pause, &stop, || shutdown);
+        assert!(goes_on(false));
+        assert!(heartbeat.load(Ordering::Relaxed) >= pause.as_nanos() as u64);
+        assert!(!goes_on(true), "a TERM");
+        stop.store(true, Ordering::Relaxed);
+        assert!(!goes_on(false), "the run's end");
+    }
 
     /// A fake presenter whose `present()` SLEEPS — modelling the KMS vblank-wait. The frame
     /// is "on screen" only when present() returns, so a correctly-ordered painter stamps

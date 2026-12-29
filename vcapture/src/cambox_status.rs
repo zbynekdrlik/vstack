@@ -139,6 +139,14 @@ fn judge_window(meta: &NodeMeta, s: &CounterSnapshot, found: &mut Vec<(Health, S
         )),
         (None, _) => {}
     }
+    // a camera at 50 is captured at the 50 its card negotiated, so the check above passes it
+    // (vstack#190)
+    if let Some(got) = s.window_fps_milli.filter(|_| s.camera_rate_wrong) {
+        found.push((
+            Health::Bad,
+            crate::camera_rate::sentence(got as f64 / 1000.0),
+        ));
+    }
     if let Some(p99) = s.window_luma_p99 {
         if crate::luma_levels::is_black(p99.min(u64::from(u8::MAX)) as u8) {
             found.push((

@@ -1,25 +1,11 @@
-//! #464 — the pure Auto-fallback PRESENTER decision, extracted out of
-//! `probe::presenter::open_presenter`'s hardware I/O so it compiles + unit-tests on DEFAULT
-//! features (Tier-0) — the same crate-root pure-seam pattern as `vstack:av/ndi/src/reannounce.rs` /
-//! `src/colour_scale.rs` (see their doc comments for why these live at the crate root instead of
-//! inside the `probe` feature).
+//! Which presenter the test painter gets, and which graphics card (#464, #854, vstack#189).
 //!
-//! ## The bug this exists to prevent recurring (#464, confirmed live on cam2 2026-07-04)
+//! The decisions of `probe::presenter::open_presenter` without its hardware I/O, at the crate root so
+//! that they compile and are tested on default features (as `src/colour_scale.rs`).
 //!
-//! `scripts/rig-mode.sh` launches the QR painter with the default `--presenter auto` (no
-//! `--presenter` flag). On cam2's Intel i915 with a connected HDMI, `auto` acquires DRM master and
-//! runs the KMS page-flip presenter ([`crate::probe::kms::KmsPresenter`], via
-//! `probe::presenter::open_presenter`), which BY DESIGN never opens `/dev/fb0` — only the fbdev
-//! fallback ([`crate::probe::fb::VsyncFb`]) does. The rig's liveness gate checked ONLY
-//! `fuser -s /dev/fb0`, so a healthy, correctly-painting KMS run was reported as a FAILED painter
-//! (live evidence: `presenter: using DRM/KMS page-flip (/dev/dri/card1)` +
-//! `vblank-locked 1:1 60Hz` in the log, `/dev/dri/card1` held, `/dev/fb0` held by nobody, marker
-//! CSV growing — genuinely painting, reported FAIL).
-//!
-//! `resolve_presenter_kind` is the SINGLE SOURCE OF TRUTH both `open_presenter` (this crate) and
-//! `scripts/rig-mode.sh`'s presenter-aware liveness gate
-//! (`scripts/lib/presenter-liveness-check.sh`) answer "will this run ever touch `/dev/fb0`?" from
-//! — so the two can never drift apart again.
+//! The KMS presenter never opens `/dev/fb0`, only the fbdev one does: a check whether the painter
+//! lives must read from its log which of them runs (#464: a healthy KMS run was reported dead,
+//! because nobody held `/dev/fb0`).
 
 use anyhow::Result;
 
@@ -30,9 +16,11 @@ use anyhow::Result;
 /// reference keeps compiling unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresenterKind {
-    /// Try KMS first; fall back to fbdev if DRM master can't be taken (#79).
+    /// KMS, waiting for a card that another program holds and on until it shows the picture
+    /// (vstack#189); fbdev when no card can be used and none is held (#79).
     Auto,
-    /// Force the DRM/KMS page-flip presenter (error if it can't be opened).
+    /// Force the DRM/KMS page-flip presenter: found and waited for as in `Auto`, an error when no
+    /// card can be used.
     Kms,
     /// Force the fbdev `/dev/fb0` presenter (the #68 path).
     Fbdev,
@@ -60,53 +48,6 @@ impl PresenterKind {
     }
 }
 
-/// The outcome of resolving a requested [`PresenterKind`] against whether the KMS presenter could
-/// actually be opened.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResolvedPresenter {
-    /// The presenter that will actually run.
-    pub kind: PresenterKind,
-    /// Whether that presenter touches `/dev/fb0` — the exact fact #464's liveness gate got wrong
-    /// by assuming it was always true.
-    pub touches_fb0: bool,
-}
-
-/// Resolve `requested` against `kms_open_ok` (whether `KmsPresenter::open` succeeded) into the
-/// presenter that will ACTUALLY run plus whether it touches `/dev/fb0`. Pure — no I/O, no device
-/// access — so both `open_presenter` (fed the real KMS-open result) and a unit test (fed a
-/// synthetic bool) drive it identically.
-///
-/// `Kms`/`Fbdev` are forced choices — `kms_open_ok` is irrelevant to them (a forced `Kms` that
-/// fails to open is an error in `open_presenter`, never a fallback; a forced `Fbdev` never
-/// attempts KMS at all). Only `Auto` actually branches on `kms_open_ok` (#79/#464): a successful
-/// KMS open resolves to `Kms` (never touches `/dev/fb0` — the exact fact the #464 liveness gate
-/// got wrong), a failed one falls back to `Fbdev` (the unchanged #68 path, which DOES touch it).
-pub fn resolve_presenter_kind(requested: PresenterKind, kms_open_ok: bool) -> ResolvedPresenter {
-    match requested {
-        PresenterKind::Kms => ResolvedPresenter {
-            kind: PresenterKind::Kms,
-            touches_fb0: false,
-        },
-        PresenterKind::Fbdev => ResolvedPresenter {
-            kind: PresenterKind::Fbdev,
-            touches_fb0: true,
-        },
-        PresenterKind::Auto => {
-            if kms_open_ok {
-                ResolvedPresenter {
-                    kind: PresenterKind::Kms,
-                    touches_fb0: false,
-                }
-            } else {
-                ResolvedPresenter {
-                    kind: PresenterKind::Fbdev,
-                    touches_fb0: true,
-                }
-            }
-        }
-    }
-}
-
 /// Extract the numeric suffix from a `/dev/dri/cardN` path or bare basename, for ordering DRM
 /// device candidates deterministically. Returns `None` for anything that is not a bare `cardN`
 /// node (render nodes like `renderD128`, the `by-path` symlink directory, or any other entry) so
@@ -115,20 +56,14 @@ pub fn drm_card_index(entry: &str) -> Option<u32> {
     entry.rsplit('/').next()?.strip_prefix("card")?.parse().ok()
 }
 
-/// Order a list of `/dev/dri` directory entries (bare basenames or full paths) into the sequence
-/// of DRM card device candidates `open_presenter`'s Auto fallback should try, ascending by card
-/// number, after the configured/default device already failed to open.
+/// Order a list of `/dev/dri` directory entries (bare basenames or full paths) into the sequence in
+/// which [`take_card`] asks the cards beside the configured one: ascending by number, so the
+/// lowest-numbered, by convention the primary, comes first (`read_dir` has no order of its own).
 ///
-/// #854: `/dev/dri/cardN` numbering is NOT a stable ABI — it depends on module load order, which
-/// a kernel/driver update or a reboot can change even on a single-GPU box with no other change at
-/// all. cam2 enumerated its i915 KMS device as `card1` on 2026-07-04 (see the #464 doc comment
-/// above — its quoted live log line proves KMS was genuinely working then) and as `card0` by
-/// 2026-07-28, with NO `card1` node at all. Because `PresenterKind::Auto` treats a failed KMS
-/// open as an ordinary, silent fallback to the imperfect single-buffered fbdev presenter, this
-/// kind of renumbering degrades the tear-free double-buffered KMS guarantee permanently and
-/// invisibly — no error, no crash, just a quietly worse presenter from that reboot onward.
-/// Ascending order is deterministic (never raw `read_dir` order, which is unspecified) and tries
-/// the lowest-numbered — conventionally primary — card first.
+/// #854: `/dev/dri/cardN` numbering is NOT a stable ABI. It depends on the order in which modules
+/// load, which a kernel or driver update can change even on a box with one card. cam2's i915 was
+/// `card1` on 2026-07-04 and `card0` by 2026-07-28, with no `card1` at all: asking the configured
+/// one alone would leave the painter on fbdev from that reboot on.
 pub fn order_drm_card_candidates(entries: &[String]) -> Vec<String> {
     let mut candidates: Vec<(u32, String)> = entries
         .iter()
@@ -136,6 +71,119 @@ pub fn order_drm_card_candidates(entries: &[String]) -> Vec<String> {
         .collect();
     candidates.sort_by_key(|(n, _)| *n);
     candidates.into_iter().map(|(_, path)| path).collect()
+}
+
+/// The cards that were asked for the picture, and why each cannot be used.
+#[derive(Debug)]
+pub struct RefusedCards(Vec<(String, anyhow::Error)>);
+
+impl RefusedCards {
+    /// Whether another program holds one of them: it is free again once that program ends.
+    ///
+    /// Of a card that is held nothing else can be told, so one that could never show the picture
+    /// (a second card without a monitor) counts too: `--presenter fbdev` is the way past it.
+    pub fn busy(&self) -> bool {
+        self.0.iter().any(|(_, why)| {
+            why.chain()
+                .filter_map(|e| e.downcast_ref::<std::io::Error>())
+                .any(|e| e.kind() == std::io::ErrorKind::ResourceBusy)
+        })
+    }
+
+    /// What the log says while the painter waits for them. dcontroller and mediabox read from the
+    /// lines with `presenter: ` which presenter runs, by the words `page-flip` and `falling back to
+    /// fbdev`: this one must hold neither.
+    pub fn waiting_line(&self) -> String {
+        format!(
+            "presenter: no graphics card can show the picture yet ({self}); waiting for one \
+             (vstack#189)"
+        )
+    }
+
+    /// What the log says when `card` was taken instead of the `configured` one, whose own error is
+    /// among these (#854: the numbering has likely shifted).
+    pub fn other_card_line(&self, configured: &str, card: &str) -> Option<String> {
+        (card != configured).then(|| {
+            format!(
+                "presenter: configured DRM device {configured} unavailable, found a working KMS \
+                 device at {card} instead -- /dev/dri card numbering has likely shifted (#854); \
+                 update --drm-device to stop relying on this fallback ({self})"
+            )
+        })
+    }
+}
+
+impl std::fmt::Display for RefusedCards {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, (card, why)) in self.0.iter().enumerate() {
+            let sep = if i == 0 { "" } else { "; " };
+            write!(f, "{sep}{card}: {why:#}")?;
+        }
+        Ok(())
+    }
+}
+
+/// What asking the graphics cards came to.
+#[derive(Debug)]
+pub enum CardSearch<P> {
+    /// This card has the picture; those asked before it cannot have it.
+    Taken {
+        presenter: P,
+        card: String,
+        refused: RefusedCards,
+    },
+    /// No card can be used.
+    Refused(RefusedCards),
+    /// The run was to end while a card was still busy.
+    Stopped,
+}
+
+/// Take a graphics card for the picture: the `configured` one, else one of those `beside` it, by
+/// number.
+///
+/// While another program holds one of them they are asked again after each `wait`, for as long as it
+/// takes (vstack#189: a film held cam2's card for hours, and a painter that had gone over to
+/// `/dev/fb0` meanwhile wrote into the shown picture for good after it). Nothing is lost by it:
+/// the monitor shows what the program with the card draws, never `/dev/fb0`.
+///
+/// Once a card was busy they are asked on whatever they say then: the card is there, and one bad
+/// answer at the change-over (a monitor that is not back yet) must not end on `/dev/fb0` for good.
+///
+/// `wait` waits a moment and says whether to go on. It gets the cards' errors when they are new.
+pub fn take_card<P>(
+    configured: &str,
+    beside: impl Fn() -> Vec<String>,
+    mut open: impl FnMut(&str) -> Result<P>,
+    mut wait: impl FnMut(Option<&RefusedCards>) -> bool,
+) -> CardSearch<P> {
+    let (mut said, mut was_busy) = (None, false);
+    loop {
+        let mut others = order_drm_card_candidates(&beside());
+        others.retain(|card| card != configured);
+        let mut refused = RefusedCards(Vec::new());
+        for card in std::iter::once(configured.to_string()).chain(others) {
+            match open(&card) {
+                Ok(presenter) => {
+                    return CardSearch::Taken {
+                        presenter,
+                        card,
+                        refused,
+                    }
+                }
+                Err(why) => refused.0.push((card, why)),
+            }
+        }
+        was_busy |= refused.busy();
+        if !was_busy {
+            return CardSearch::Refused(refused);
+        }
+        let why = Some(refused.to_string());
+        let news = (said != why).then_some(&refused);
+        if !wait(news) {
+            return CardSearch::Stopped;
+        }
+        said = why;
+    }
 }
 
 #[cfg(test)]
@@ -224,54 +272,224 @@ mod tests {
         assert!(err.to_string().contains("unknown --presenter"), "{err}");
     }
 
-    /// #464 HEADLINE: Auto + a successful KMS open must resolve to Kms, and — the exact fact the
-    /// live bug got wrong — must NOT be reported as touching /dev/fb0 (KmsPresenter never opens
-    /// it).
+    // ---- vstack#189: taking a card
+
+    /// The error of a card that another program holds, as `KmsPresenter::open` gives it.
+    fn busy() -> anyhow::Error {
+        anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::ResourceBusy))
+            .context("acquire DRM master")
+    }
+
+    fn missing() -> anyhow::Error {
+        anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::NotFound)).context("open it")
+    }
+
+    /// cam2's cards: `card0` alone, while the painter is told `card1`.
+    fn cam2() -> Vec<String> {
+        ["/dev/dri/by-path", "/dev/dri/renderD128", "/dev/dri/card0"]
+            .map(str::to_string)
+            .to_vec()
+    }
+
+    /// The film on cam2's output held the card for hours: the painter takes it when it is over.
     #[test]
-    fn auto_with_kms_open_ok_resolves_to_kms_not_touching_fb0() {
-        let r = resolve_presenter_kind(PresenterKind::Auto, true);
+    fn a_busy_card_is_waited_for_and_taken_once_it_is_free() {
+        let (tries, waits) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let got = take_card(
+            "/dev/dri/card1",
+            cam2,
+            |card| {
+                if card == "/dev/dri/card1" {
+                    return Err(missing());
+                }
+                tries.set(tries.get() + 1);
+                if waits.get() < 10_000 {
+                    return Err(busy());
+                }
+                Ok("the picture")
+            },
+            |_| {
+                waits.set(waits.get() + 1);
+                true
+            },
+        );
+        let CardSearch::Taken {
+            presenter,
+            card,
+            refused,
+        } = got
+        else {
+            panic!("{got:?}");
+        };
+        // the configured card's own error stays to be told
         assert_eq!(
-            r.kind,
-            PresenterKind::Kms,
-            "#464: Auto + KMS-open-ok must resolve to Kms"
+            refused.to_string(),
+            format!("/dev/dri/card1: {:#}", missing())
         );
-        assert!(
-            !r.touches_fb0,
-            "#464: the KMS presenter never opens /dev/fb0 — a gate that assumes it does is \
-             exactly the #464 bug (painter alive but NOT writing /dev/fb0, falsely reported FAIL)"
-        );
-    }
-
-    /// Auto + a FAILED KMS open must fall back to Fbdev, which DOES touch /dev/fb0 (the #68 path,
-    /// unchanged behavior).
-    #[test]
-    fn auto_with_kms_open_failed_resolves_to_fbdev_touching_fb0() {
-        let r = resolve_presenter_kind(PresenterKind::Auto, false);
         assert_eq!(
-            r.kind,
-            PresenterKind::Fbdev,
-            "#464: Auto + KMS-open-failed must fall back to Fbdev"
+            (presenter, card.as_str()),
+            ("the picture", "/dev/dri/card0")
         );
+        assert_eq!((waits.get(), tries.get()), (10_000, 10_001));
+    }
+
+    #[test]
+    fn the_wait_ends_when_the_run_does() {
+        let mut waits = 0;
+        let got = take_card(
+            "/dev/dri/card0",
+            cam2,
+            |_| Err::<(), _>(busy()),
+            |_| {
+                waits += 1;
+                waits < 3
+            },
+        );
+        assert!(matches!(got, CardSearch::Stopped), "{got:?}");
+        assert_eq!(waits, 3);
+    }
+
+    /// Each card with its own error: `card1`'s alone hid why cam2's only card was not had.
+    #[test]
+    fn every_card_is_named_with_its_own_error() {
+        let mut said = Vec::new();
+        let got = take_card(
+            "/dev/dri/card1",
+            cam2,
+            |card| {
+                Err::<(), _>(if card.ends_with('1') {
+                    missing()
+                } else {
+                    busy()
+                })
+            },
+            |news| {
+                said.extend(news.map(|cards| cards.to_string()));
+                false
+            },
+        );
+        assert!(matches!(got, CardSearch::Stopped), "{got:?}");
+        let (missing, busy) = (missing(), busy());
+        assert_eq!(
+            said,
+            [format!(
+                "/dev/dri/card1: {missing:#}; /dev/dri/card0: {busy:#}"
+            )]
+        );
+    }
+
+    /// The film is over and the monitor is not back yet, or the card fails once: the card was there,
+    /// so it is asked on. `/dev/fb0` now would be for good.
+    #[test]
+    fn a_card_that_was_busy_is_asked_on_whatever_it_says_then() {
+        let mut errors = vec![missing(), missing(), busy(), missing(), busy()];
+        let mut waits = 0;
+        let got = take_card(
+            "/dev/dri/card0",
+            Vec::new,
+            |_| errors.pop().map_or(Ok("the picture"), Err),
+            |_| {
+                waits += 1;
+                true
+            },
+        );
+        assert!(matches!(got, CardSearch::Taken { .. }), "{got:?}");
+        assert_eq!(waits, 5);
+    }
+
+    #[test]
+    fn another_card_than_the_configured_one_is_told_with_its_error() {
+        let refused = RefusedCards(vec![("/dev/dri/card1".to_string(), missing())]);
+        let line = refused.other_card_line("/dev/dri/card1", "/dev/dri/card0");
+        let line = line.expect("another card");
+        assert!(line.contains("found a working KMS device at /dev/dri/card0"));
+        assert!(line.contains(&refused.to_string()), "{line}");
+        let same = RefusedCards(Vec::new()).other_card_line("/dev/dri/card0", "/dev/dri/card0");
+        assert_eq!(same, None);
+    }
+
+    #[test]
+    fn the_line_of_the_wait_names_no_presenter() {
+        let line = RefusedCards(vec![("/dev/dri/card0".to_string(), busy())]).waiting_line();
+        assert!(line.starts_with("presenter: "), "{line}");
         assert!(
-            r.touches_fb0,
-            "#464: the fbdev fallback DOES touch /dev/fb0 — unchanged #68 behavior"
+            line.contains("/dev/dri/card0: acquire DRM master"),
+            "{line}"
         );
+        for word in ["page-flip", "falling back to fbdev"] {
+            assert!(!line.contains(word), "{line}");
+        }
     }
 
-    /// A forced `--presenter kms` never touches fb0, regardless of the (irrelevant) kms_open_ok
-    /// input — when Kms is forced, `open_presenter` errors out instead of falling back, so there
-    /// is no fbdev path to consider.
+    /// Asked once a second for hours, the errors are said when they are new.
     #[test]
-    fn forced_kms_never_touches_fb0() {
-        assert!(!resolve_presenter_kind(PresenterKind::Kms, true).touches_fb0);
-        assert!(!resolve_presenter_kind(PresenterKind::Kms, false).touches_fb0);
+    fn the_errors_are_said_once_and_again_when_they_change() {
+        let (mut asked, mut said) = (0, Vec::new());
+        take_card(
+            "/dev/dri/card0",
+            Vec::new,
+            |_| {
+                asked += 1;
+                let what = if asked < 4 { "the film" } else { "the preview" };
+                Err::<(), _>(busy().context(what))
+            },
+            |news| {
+                said.push(news.map(|cards| cards.to_string()));
+                said.len() < 6
+            },
+        );
+        let new = [true, false, false, true, false, false];
+        assert_eq!(said.iter().map(Option::is_some).collect::<Vec<_>>(), new);
+        assert!(said[0].as_ref().is_some_and(|s| s.contains("the film")));
+        assert!(said[3].as_ref().is_some_and(|s| s.contains("the preview")));
     }
 
-    /// A forced `--presenter fbdev` always touches fb0, regardless of kms_open_ok (KMS is never
-    /// attempted on this path).
+    /// No card there, no permission, no fitting mode: waiting would not help.
     #[test]
-    fn forced_fbdev_always_touches_fb0() {
-        assert!(resolve_presenter_kind(PresenterKind::Fbdev, true).touches_fb0);
-        assert!(resolve_presenter_kind(PresenterKind::Fbdev, false).touches_fb0);
+    fn cards_that_cannot_be_used_are_not_waited_for() {
+        let mut tried = Vec::new();
+        let got = take_card(
+            "/dev/dri/card1",
+            || {
+                ["card2", "card1", "card0"]
+                    .map(|c| format!("/dev/dri/{c}"))
+                    .to_vec()
+            },
+            |card| {
+                tried.push(card.to_string());
+                Err::<(), _>(missing())
+            },
+            |_| panic!("nothing to wait for"),
+        );
+        let CardSearch::Refused(why) = got else {
+            panic!("{got:?}");
+        };
+        // the configured one first, then the others by their number, each once
+        assert_eq!(
+            tried,
+            ["/dev/dri/card1", "/dev/dri/card0", "/dev/dri/card2"]
+        );
+        assert_eq!(why.to_string().matches("open it").count(), 3, "{why}");
+        assert!(!why.busy());
+    }
+
+    #[test]
+    fn the_first_card_that_opens_is_taken() {
+        let got = take_card(
+            "/dev/dri/card0",
+            cam2,
+            |card| Ok::<_, anyhow::Error>(card.to_string()),
+            |_| panic!("nothing to wait for"),
+        );
+        let CardSearch::Taken {
+            presenter, card, ..
+        } = got
+        else {
+            panic!("{got:?}");
+        };
+        assert_eq!(
+            (presenter.as_str(), card.as_str()),
+            ("/dev/dri/card0", "/dev/dri/card0")
+        );
     }
 }

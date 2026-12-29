@@ -996,6 +996,8 @@ fn run_capture_loop(
         // vstack#185 -- whether the camera gives a picture, from the same samples (`None` until the
         // first one): the receiver of the JPEG XS link hears it.
         let mut camera_signal = camera_box::luma_levels::CameraSignal::default();
+        // vstack#190: whether the camera is set to a rate that the rig can use
+        let mut camera_rate = camera_box::camera_rate::CameraRate::default();
 
         // #656 — capture-delivery-rate health: consecutive-breach counter for the pure
         // `capture_rate_health` decision, checked against the device's NEGOTIATED capture rate
@@ -2143,6 +2145,17 @@ fn run_capture_loop(
                             picture_gaps.missing(),
                             capture_phase.source_rate_ppm(out_interval_ns),
                         );
+                        // vstack#190 -- a camera at 50 is captured without a fault: only its rate
+                        // tells.
+                        let no_signal = camera_signal.known() == Some(false);
+                        if let Some(now) = camera_rate.window(cap_fps, elapsed, no_signal) {
+                            if camera_rate.wrong() {
+                                tracing::warn!("{now} (vstack#190)");
+                            } else {
+                                tracing::info!("{now} (vstack#190)");
+                            }
+                        }
+                        video_counters.note_camera_rate(camera_rate.wrong());
                         video_counters.note_capture_input(
                             &camera_box::cambox_video_stats::InputWindow {
                                 fps: cap_fps,
