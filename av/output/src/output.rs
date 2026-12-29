@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure};
 use av_ndi::ndi::{PictureForm, SentPicture};
-use rig_core::slots::Ticks;
+use rig_core::slots::{Grid, Slot, Ticks};
 use tracing::{info, warn};
 
 use crate::ports::Berth;
@@ -309,9 +309,10 @@ impl Output {
         let Some(Open { sender, .. }) = &mut self.open else {
             return Ok(());
         };
-        // Black goes out as often as pictures do.
-        let slot = Duration::from_nanos(grid.slot_length() * 100);
-        let came = (self.shown).next(&self.wanted.show, if is_dark { slot } else { TURN });
+        let next = grid.slot_at(Ticks::now()).next();
+        // Black goes out for each slot when it begins, as pictures do.
+        let within = if is_dark { until(&grid, next) } else { TURN };
+        let came = (self.shown).next(&self.wanted.show, within);
         match came {
             Ok(Some(picture)) => {
                 sender.picture(&picture)?;
@@ -321,8 +322,9 @@ impl Output {
                 self.say("");
             }
             Ok(None) if is_dark => {
-                let now = grid.slot_at(Ticks::now());
-                sender.picture(&self.black.at(grid.start_of(now) as i64))?;
+                // The application may have waited by another clock.
+                sleep(until(&grid, next));
+                sender.picture(&self.black.at(grid.start_of(next) as i64))?;
             }
             Ok(None) => {}
             Err(why) => self.say(&format!("{why:#}")),
@@ -351,6 +353,13 @@ impl Drop for Output {
     fn drop(&mut self) {
         self.berth.leave(|| self.open = None);
     }
+}
+
+/// How long it is until a slot begins that is the next one.
+fn until(grid: &Grid, slot: Slot) -> Duration {
+    let left = grid.start_of(slot).saturating_sub(Ticks::now());
+    // Longer it is only when the clock was set.
+    Duration::from_nanos(left.min(grid.slot_length()) * 100)
 }
 
 /// What goes out when there is nothing to show.
