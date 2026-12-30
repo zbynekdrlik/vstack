@@ -304,7 +304,7 @@ paths:
     `fbdev` it cannot see a screen another DRM master took over. `drawing` with `presenter` `memory`:
     no monitor is there. `connected` without `drawing`: no picture comes (`state`, for example no interkom), or a fault
     (`last_error`). A monitor that is plugged in and dark is missing in `connectors`; when no other
-    one is lit and the card is refused, `last_error` names it.
+    one is lit and the card is refused, `last_error` names it, once a picture is to be shown.
   - An unknown sysfs layout reads `connected` once `/dev/fb0` is open.
 - **`all_cambox_av_sync.flip_corrected` (vstack#145, `av_flip_time`):** cam2's display is ~17 ppm fast and
   drives every camera's HDMI, so each picture waits 0 to 16.7 ms for its slot of the 60 Hz grid and
