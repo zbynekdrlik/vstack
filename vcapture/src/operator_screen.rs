@@ -180,8 +180,8 @@ impl<P: Pages + Display> OperatorScreen<P> {
     /// the same. An error: it is not on the monitor that is there.
     pub fn show(&mut self, parts: &[Part], now: Instant) -> Result<()> {
         // a list that cannot be read is no monitor less: the picture goes to the framebuffer
-        let dark = self.lit.as_ref().is_some_and(Vec::is_empty);
-        if dark || self.fb.is_err() {
+        let none = self.plugged.as_ref().is_some_and(Vec::is_empty);
+        if none || self.fb.is_err() {
             return self.show_in_memory(parts);
         }
         self.memory = None;
@@ -191,6 +191,10 @@ impl<P: Pages + Display> OperatorScreen<P> {
         let Some(card) = &mut self.card else {
             if let Ok(fb) = &mut self.fb {
                 fb.show(parts)?;
+            }
+            self.shown = None;
+            if let Some(why) = self.left_dark() {
+                anyhow::bail!(why);
             }
             self.shown = Some(ShownBy::Fbdev);
             return Ok(());
@@ -225,11 +229,24 @@ impl<P: Pages + Display> OperatorScreen<P> {
 
     /// Why the picture does not reach a monitor that is there.
     fn out_of_reach(&self) -> Option<String> {
-        let monitors = self.lit.as_ref().filter(|m| !m.is_empty())?;
+        let monitors = self.plugged.as_ref().filter(|m| !m.is_empty())?;
         let why = self.fb.as_ref().err()?;
         Some(format!(
             "the monitor on {} is there, the framebuffer is not: {why}",
             monitors.join(", ")
+        ))
+    }
+
+    /// Why no monitor shows the framebuffer: the kernel lit none of those that are there, and the
+    /// card, which would, is refused.
+    fn left_dark(&self) -> Option<String> {
+        if !self.lit.as_ref()?.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "the monitor on {} is dark: {}",
+            self.plugged.as_ref()?.join(", "),
+            self.refused.as_ref()?
         ))
     }
 
@@ -241,6 +258,7 @@ impl<P: Pages + Display> OperatorScreen<P> {
         let plugged = plugged_connectors(drm_class_dir);
         if self.plugged != plugged {
             self.let_go();
+            self.shown = None;
             self.ask_at = None;
             self.plugged = plugged;
         }
@@ -255,7 +273,7 @@ impl<P: Pages + Display> OperatorScreen<P> {
     /// Where the pictures go, once for each change.
     fn say_where(&mut self) {
         let fault = self.out_of_reach();
-        let to = match (&fault, &self.lit) {
+        let to = match (&fault, &self.plugged) {
             (Some(why), _) => why.clone(),
             (None, Some(m)) if m.is_empty() => {
                 "no monitor; the picture is drawn into memory (vstack#207)".to_string()

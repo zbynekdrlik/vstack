@@ -674,6 +674,8 @@ fn run_preview(mut preview: Preview, feed: Feed, running: &Arc<AtomicBool>, tap:
             }
             PreviewSource::Strih => {}
         }
+        // also while there is no library to search with, or no picture comes
+        preview.look(Instant::now());
         // #1362: resolve the preview source from the LAN on EVERY (re)connect — the preferred
         // name when it is announced, else the ONE `STRIH-<box> (interkom)` output (after the
         // whole find window), never a pick between two strih boxes. A strih swap/rename is
