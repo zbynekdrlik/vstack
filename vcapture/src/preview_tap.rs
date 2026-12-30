@@ -258,22 +258,18 @@ impl PreviewTap {
         OfferResult::Stored
     }
 
-    /// Display thread: copy the newest frame into `out` when it is newer than `out.seq`.
-    /// Returns whether `out` changed.
+    /// Display thread: take the newest frame into `out` when it is newer than `out.seq`. Returns
+    /// whether `out` changed. The two change places, nothing is copied: the slot is left with the
+    /// older frame, whose memory the next offer fills.
     pub fn take_newer(&self, out: &mut TapFrame) -> bool {
-        let slot = match self.slot.lock() {
+        let mut slot = match self.slot.lock() {
             Ok(s) => s,
             Err(p) => p.into_inner(),
         };
-        if slot.seq == 0 || slot.seq == out.seq {
+        if slot.seq <= out.seq {
             return false;
         }
-        out.data.clear();
-        out.data.extend_from_slice(&slot.data);
-        out.width = slot.width;
-        out.height = slot.height;
-        out.fourcc = slot.fourcc;
-        out.seq = slot.seq;
+        std::mem::swap(&mut *slot, out);
         true
     }
 
@@ -285,17 +281,6 @@ impl PreviewTap {
             self.malformed.load(Ordering::Relaxed),
         )
     }
-}
-
-/// YUYV (Y0 U Y1 V) to UYVY (U Y0 V Y1), byte pairs swapped; the display renders UYVY. A trailing
-/// odd byte is dropped.
-pub fn yuyv_to_uyvy(src: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(src.len() & !1);
-    for pair in src.as_chunks::<2>().0 {
-        out.push(pair[1]);
-        out.push(pair[0]);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -363,17 +348,6 @@ mod tests {
             }
         }
         v
-    }
-
-    #[test]
-    fn yuyv_becomes_uyvy_pair_by_pair() {
-        // Y0=10 U=20 Y1=30 V=40 -> U Y0 V Y1
-        assert_eq!(
-            yuyv_to_uyvy(&[10, 20, 30, 40, 11, 21]),
-            vec![20, 10, 40, 30, 21, 11]
-        );
-        assert_eq!(yuyv_to_uyvy(&[1, 2, 3]), vec![2, 1]);
-        assert!(yuyv_to_uyvy(&[]).is_empty());
     }
 
     /// vstack#119 (owner 21.12.2026): a double press moves on strih -> camera -> layout 3 -> strih.

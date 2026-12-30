@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use std::fs::{File, OpenOptions};
 use std::os::unix::io::AsRawFd;
 
-use crate::preview_layout::{Part, Rect};
+use crate::preview_layout::{draw_scaled, Part, Picture, Rect};
 
 // Framebuffer ioctl constants
 const FBIOGET_VSCREENINFO: libc::c_ulong = 0x4600;
@@ -252,7 +252,7 @@ fn to_bgra(data: &[u8], width: u32, height: u32, fourcc: u32) -> Vec<u8> {
     match &fourcc.to_le_bytes() {
         b"UYVY" => convert_uyvy_to_bgra(data, width, height),
         // issue 1501: the local camera preview hands the capture's YUYV frames.
-        b"YUYV" => convert_uyvy_to_bgra(&crate::preview_tap::yuyv_to_uyvy(data), width, height),
+        b"YUYV" => yuv_to_bgra(data, width, height, fourcc),
         b"BGRA" | b"BGRX" => data.to_vec(),
         b"RGBA" => convert_rgba_to_bgra(data),
         name => {
@@ -266,24 +266,30 @@ fn to_bgra(data: &[u8], width: u32, height: u32, fourcc: u32) -> Vec<u8> {
     }
 }
 
-/// Convert UYVY to BGRA for the monitor, with layout 3's conversion ([`preview_layout::bt709`])
-pub fn convert_uyvy_to_bgra(uyvy: &[u8], width: u32, height: u32) -> Vec<u8> {
-    let mut bgra = Vec::with_capacity((width * height * 4) as usize);
-
-    for y in 0..height as usize {
-        for x in (0..width as usize).step_by(2) {
-            let idx = (y * width as usize + x) * 2;
-            if idx + 3 >= uyvy.len() {
-                break;
-            }
-
-            let (u, y0, v, y1) = (uyvy[idx], uyvy[idx + 1], uyvy[idx + 2], uyvy[idx + 3]);
-            bgra.extend_from_slice(&preview_layout::bt709(y0, u, v));
-            bgra.extend_from_slice(&preview_layout::bt709(y1, u, v));
-        }
-    }
-
+/// A whole YUV picture as BGRA, the way layout 3 draws one (vstack#205).
+fn yuv_to_bgra(data: &[u8], width: u32, height: u32, fourcc: u32) -> Vec<u8> {
+    let picture = Picture {
+        data,
+        width,
+        height,
+        stride: width * 2,
+        fourcc,
+    };
+    let whole = Rect {
+        x: 0,
+        y: 0,
+        w: width,
+        h: height,
+    };
+    let stride = width as usize * 4;
+    let mut bgra = vec![0; stride * height as usize];
+    draw_scaled(&picture, whole, &mut bgra, stride, whole);
     bgra
+}
+
+/// Convert UYVY to BGRA for the monitor
+pub fn convert_uyvy_to_bgra(uyvy: &[u8], width: u32, height: u32) -> Vec<u8> {
+    yuv_to_bgra(uyvy, width, height, u32::from_le_bytes(*b"UYVY"))
 }
 
 /// Convert RGBA to BGRA (standalone version for testing)

@@ -11,12 +11,12 @@ use std::sync::Arc;
 use crate::capture_power::{sleep_as_long_as, sleep_while};
 use crate::display::{connected_connectors, FramebufferDisplay};
 use crate::display_status::{DisplayPhase, DisplayStatus};
-use crate::ndi::{HeldVideo, NdiFinder, ReceivedFrame, RecvOptions};
+use crate::ndi::{HeldVideo, NdiFinder, ReceivedFrame, RecvColor, RecvOptions};
 use crate::ndi_library_choice::{NdiLibraryChoice, Receiver};
 use crate::operator_screen::OperatorScreen;
 use crate::preview_layout::{
     draw_faces, draw_panels, draw_scaled, draw_tiles, faces_log_line, feed_change, fetch_faces,
-    fetch_panels, fresh_faces, panels_log_line, tile_due, tile_row_stride, write_error_due, Faces,
+    fetch_panels, fresh_faces, panels_log_line, tile_row_stride, tile_wait, write_error_due, Faces,
     FeedChange, Layout, Mailbox, PanelPoll, PanelUpdate, Picture, Rect, Screen, AUTOFOCUS_ADDR,
     FACES_EVERY,
 };
@@ -308,8 +308,10 @@ fn run_tile_feed(
             std::thread::sleep(Duration::from_millis(100));
             continue;
         }
+        // the pictures as they are decoded: no conversion of the whole picture (vstack#205)
         let mut receiver = match connect_preview_receiver(
             feed,
+            RecvColor::UyvyBgra,
             running,
             None,
             &mut last_resolution,
@@ -332,15 +334,12 @@ fn run_tile_feed(
         );
         let (mut last_frame, mut last_cut) = (Instant::now(), None);
         while wanted() {
+            // a picture nobody asks for is not decoded
+            std::thread::sleep(tile_wait(last_cut, Instant::now()));
+            let asked = Instant::now();
             match receiver.held(100) {
                 Ok(Some(v)) => {
-                    let now = Instant::now();
-                    last_frame = now;
-                    // a 60 fps interkom: every second picture (memory traffic, vstack#95)
-                    if !tile_due(last_cut, now) {
-                        continue;
-                    }
-                    last_cut = Some(now);
+                    (last_frame, last_cut) = (Instant::now(), Some(asked));
                     let picture = Picture {
                         data: v.data(),
                         width: v.width(),
@@ -589,6 +588,7 @@ fn render_camera_info(
 /// cleared (vstack#134).
 fn connect_preview_receiver<'a>(
     feed: &'a Feed,
+    color: RecvColor,
     running: &AtomicBool,
     status: Option<&DisplayStatus>,
     last_resolution: &mut Option<PreviewResolution>,
@@ -628,6 +628,7 @@ fn connect_preview_receiver<'a>(
         config.find_timeout_secs,
         &search_label,
         RecvOptions {
+            color,
             library,
             ..RecvOptions::default()
         },
@@ -806,6 +807,7 @@ pub fn run_display_loop(
         status.note_phase(DisplayPhase::Searching);
         let mut receiver = match connect_preview_receiver(
             &feed,
+            RecvColor::default(),
             &running,
             Some(&status),
             &mut last_resolution,
