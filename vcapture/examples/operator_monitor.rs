@@ -5,14 +5,13 @@
 
 #[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<()> {
-    use camera_box::display::{connected_connectors, FramebufferDisplay};
     use camera_box::operator_screen::OperatorScreen;
     use camera_box::preview_layout::{Part, Rect};
     use std::time::{Duration, Instant};
 
     tracing_subscriber::fmt().with_ansi(false).init();
     let seconds: u64 = std::env::args().nth(1).unwrap_or_default().parse()?;
-    let mut screen = OperatorScreen::new(FramebufferDisplay::open("/dev/fb0")?);
+    let mut screen = OperatorScreen::new("/dev/fb0");
     let (w, h) = screen.dimensions();
     let stride = w as usize * 4;
     let greys = [60, 200].map(|grey| vec![grey; stride * (h as usize - 2)]);
@@ -22,9 +21,9 @@ fn main() -> anyhow::Result<()> {
     while start.elapsed() < Duration::from_secs(seconds) {
         let begun = Instant::now();
         screen.look_at_monitors("/sys/class/drm");
-        if connected_connectors("/sys/class/drm").is_some_and(|m| m.is_empty()) {
-            std::thread::sleep(Duration::from_millis(100));
-            continue;
+        if (w, h) != screen.dimensions() {
+            println!("the monitor is another size: {:?}", screen.dimensions());
+            break;
         }
         let row = |y| Part::Black(Rect { x: 0, y, w, h: 1 });
         let to = Rect {

@@ -858,24 +858,6 @@ impl<'a> Part<'a> {
     }
 }
 
-/// What layout 3's feeds (tiles, faces, panels) do after a look at the monitor: they run only
-/// while one is connected (#528, nothing is pulled without a screen).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FeedChange {
-    Start,
-    Stop,
-    Keep,
-}
-
-/// [`FeedChange`] for a `monitor` that is or is not connected, the feeds `running` or not.
-pub fn feed_change(monitor: bool, running: bool) -> FeedChange {
-    match (monitor, running) {
-        (true, false) => FeedChange::Start,
-        (false, true) => FeedChange::Stop,
-        _ => FeedChange::Keep,
-    }
-}
-
 /// The time between two tile rows. A picture of the interkom that nobody asks for is not decoded, and
 /// decoding all 30 a second took a third of a core on the capture box (vstack#205).
 pub const TILE_EVERY: Duration = Duration::from_millis(100);
@@ -941,13 +923,6 @@ impl Screen {
             shown: None,
             waiting: false,
         }
-    }
-
-    /// A new showing, or a monitor back: black, no tile row, nothing on the screen yet.
-    pub fn restart(&mut self) {
-        self.canvas.fill(0);
-        self.tiles.clear();
-        self.shown = None;
     }
 
     /// Whether [`Screen::tiles`] holds a whole tile row.

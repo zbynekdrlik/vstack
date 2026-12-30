@@ -108,7 +108,7 @@ fn stand_in(folder: &Path) {
     assert!(made.expect("cc, which cargo needs too").success());
 }
 
-fn until(what: impl Fn() -> bool) {
+fn until(mut what: impl FnMut() -> bool) {
     let begun = Instant::now();
     while !what() {
         assert!(begun.elapsed() < Duration::from_secs(20));
@@ -123,7 +123,7 @@ struct Bench {
     dir: tempfile::TempDir,
     feed: Feed,
     running: AtomicBool,
-    want: AtomicBool,
+    want: Mutex<Option<Layout>>,
     tiles: Mailbox,
 }
 
@@ -144,26 +144,15 @@ impl Bench {
             },
             dir,
             running: AtomicBool::new(true),
-            want: AtomicBool::new(true),
+            want: Mutex::new(Some(preview_layout::layout(1920, 1080))),
             tiles: Mailbox::default(),
         }
     }
 
     /// Does `what` while the tiles are received.
     fn run(&self, what: impl FnOnce()) {
-        let lay = preview_layout::layout(1920, 1080);
-        let stride = tile_row_stride(&lay);
         std::thread::scope(|s| {
-            s.spawn(|| {
-                run_tile_feed(
-                    &self.feed,
-                    &self.running,
-                    &self.want,
-                    &self.tiles,
-                    lay,
-                    stride,
-                )
-            });
+            s.spawn(|| run_tile_feed(&self.feed, &self.running, &self.want, &self.tiles));
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(what));
             self.running.store(false, Ordering::Relaxed);
             done.unwrap();
@@ -172,10 +161,10 @@ impl Bench {
 
     /// The receiver ends, as when layout 3 goes, `then` happens, and it comes again.
     fn reconnect(&self, then: impl FnOnce()) {
-        self.want.store(false, Ordering::Relaxed);
+        let lay = self.want.lock().unwrap().take();
         std::thread::sleep(Duration::from_millis(300));
         then();
-        self.want.store(true, Ordering::Relaxed);
+        *self.want.lock().unwrap() = lay;
     }
 
     /// Waits for new tiles with the source's picture.
@@ -222,6 +211,58 @@ impl Bench {
             other => panic!("{other:?}"),
         }
     }
+}
+
+/// The interkom without a library has no picture to show: the monitors are looked at all the same, at
+/// each try (review of vstack#207).
+#[test]
+fn a_monitor_is_seen_while_there_is_no_library() {
+    let b = Bench::new();
+    b.remove(OURS);
+    let drm = tempfile::tempdir().unwrap();
+    let monitor = drm.path().join("card0-HDMI-A-1");
+    std::fs::create_dir(&monitor).unwrap();
+    std::fs::write(monitor.join("status"), "connected").unwrap();
+    std::fs::write(monitor.join("enabled"), "enabled").unwrap();
+    let status = DisplayStatus::default();
+    let running = Arc::new(AtomicBool::new(true));
+    let tap = PreviewTap::new(crate::preview_tap::PreviewSwitch::new());
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let connectors = drm.path().to_str().unwrap();
+            let preview = Preview::new("/no/such/fb", connectors, &status);
+            run_preview(preview, b.feed.clone(), &running, &tap);
+        });
+        let begun = Instant::now();
+        let seen = || status.snapshot(Instant::now()).connected();
+        while !seen() && begun.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let seen = seen();
+        running.store(false, Ordering::Relaxed);
+        assert!(seen);
+    });
+    assert!(b.feed.library.problem().is_some());
+}
+
+/// vstack#207: a monitor of another size gets its tiles from the receiver that runs.
+#[test]
+fn the_tiles_are_cut_anew_for_a_monitor_of_another_size() {
+    let b = Bench::new();
+    b.run(|| {
+        b.shows();
+        for (w, h) in [(1280, 720), (1920, 1080)] {
+            let lay = preview_layout::layout(w, h);
+            *b.want.lock().unwrap() = Some(lay);
+            let bytes = tile_row_stride(&lay) * lay.tile_row.h as usize;
+            let (mut seen, mut row) = (0, Vec::new());
+            until(|| {
+                b.tiles.take_newer(&mut seen, &mut row);
+                row.len() == bytes && row.iter().step_by(4).max() == Some(&GREY)
+            });
+        }
+    });
+    assert_eq!(b.log().matches("start").count(), 1, "{}", b.log());
 }
 
 /// vstack#205: the tiles decoded all 30 pictures a second and had each converted whole to BGRX, a third

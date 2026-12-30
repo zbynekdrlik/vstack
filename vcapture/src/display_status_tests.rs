@@ -18,7 +18,6 @@ fn a_display_that_never_started_reads_off() {
 fn a_monitor_showing_the_strih_feed_is_connected_and_drawing() {
     let d = DisplayStatus::default();
     let t0 = Instant::now();
-    d.note_phase(DisplayPhase::WaitingForFramebuffer);
     d.note_framebuffer("/dev/fb0", 1920, 1080);
     d.note_connectors(Some(vec!["card1-HDMI-A-1".into()]));
     d.note_phase(DisplayPhase::Searching);
@@ -59,17 +58,17 @@ fn drawing_ends_two_seconds_after_the_last_frame() {
 }
 
 #[test]
-fn an_unplugged_monitor_reads_not_connected_and_no_source() {
+fn an_unplugged_monitor_reads_not_connected_and_the_work_goes_on() {
     let d = DisplayStatus::default();
     d.note_receiving("STRIH-PP (interkom)");
     d.note_connectors(Some(vec![]));
-    d.note_phase(DisplayPhase::NoMonitor);
     let s = d.snapshot(Instant::now());
     assert!(!s.connected());
-    assert_eq!(s.source, None, "nothing is shown without a monitor");
-    assert_eq!(s.to_json()["state"], "no_monitor");
-    // an unknown sysfs layout renders (the display thread's own gate) once the framebuffer is
-    // open, so it reads connected
+    // the work goes on without it (vstack#207)
+    assert_eq!(s.source.as_deref(), Some("STRIH-PP (interkom)"));
+    assert_eq!(s.to_json()["state"], "receiving");
+    // with an unknown sysfs layout the picture goes to the framebuffer once that is open, so it
+    // reads connected
     d.note_framebuffer("/dev/fb0", 1920, 1080);
     d.note_connectors(None);
     let s = d.snapshot(Instant::now());
@@ -95,11 +94,11 @@ fn layout_3_reads_as_camera_info_with_the_local_source_and_its_mode() {
     assert_eq!(j["state"], "camera_info");
     assert_eq!(j["mode"], "camera_info");
     switch.toggle();
-    d.note_phase(DisplayPhase::NoMonitor);
+    d.note_phase(DisplayPhase::Searching);
     let j = d.snapshot(Instant::now()).to_json();
     assert_eq!(
         (j["state"].as_str(), j["mode"].as_str()),
-        (Some("no_monitor"), Some("interkom"))
+        (Some("searching"), Some("interkom"))
     );
     assert_eq!(j["source"], Value::Null);
 }
@@ -115,11 +114,6 @@ fn the_local_camera_reads_as_source_local_and_searching_clears_it() {
     let s = d.snapshot(Instant::now());
     assert_eq!(s.source, None);
     assert_eq!(s.to_json()["state"], "searching");
-    d.note_phase(DisplayPhase::WaitingForFramebuffer);
-    assert_eq!(
-        d.snapshot(Instant::now()).to_json()["state"],
-        "waiting_for_framebuffer"
-    );
 }
 
 #[test]
@@ -148,11 +142,11 @@ fn failed_writes_are_counted_with_the_last_error() {
 
 /// PP cam4 18.12.2026 20:50 (v1.9.12): no /dev/fb0, every HDMI connector disconnected, and
 /// video.json read `connected: true`. The display thread had not read a connector yet, so it knows
-/// no monitor; the wait for the framebuffer reads them.
+/// no monitor.
 #[test]
-fn a_display_waiting_for_its_framebuffer_is_connected_only_by_what_it_read() {
+fn a_display_without_a_framebuffer_is_connected_only_by_what_it_read() {
     let d = DisplayStatus::default();
-    d.note_phase(DisplayPhase::WaitingForFramebuffer);
+    d.note_phase(DisplayPhase::Searching);
     let s = d.snapshot(Instant::now());
     assert!(!s.connected(), "no connector read yet");
     assert_eq!(s.to_json()["connected"], false);
@@ -161,35 +155,37 @@ fn a_display_waiting_for_its_framebuffer_is_connected_only_by_what_it_read() {
     d.note_connectors(Some(vec!["card0-HDMI-A-1".into()]));
     let s = d.snapshot(Instant::now());
     assert!(s.connected(), "a monitor plugged in before /dev/fb0 exists");
-    assert_eq!(s.to_json()["state"], "waiting_for_framebuffer");
 }
 
 /// Review of the fix (vstack#106): a box without a DRM driver has no /dev/fb0 and no connector
-/// status files, so the read gives an unknown layout (None). Nothing renders without a
-/// framebuffer, so that is not connected.
+/// status files, so the read gives an unknown layout (None). That is no monitor.
 #[test]
 fn an_unknown_layout_without_a_framebuffer_is_not_connected() {
     let d = DisplayStatus::default();
-    d.note_phase(DisplayPhase::WaitingForFramebuffer);
     d.note_connectors(None);
     let s = d.snapshot(Instant::now());
-    assert!(!s.connected(), "no framebuffer, nothing renders");
+    assert!(!s.connected());
     assert_eq!(s.to_json()["connected"], false);
     assert_eq!(s.to_json()["connectors"], Value::Null);
     d.note_framebuffer("/dev/fb0", 1920, 1080);
     assert!(d.snapshot(Instant::now()).connected());
 }
 
-/// vstack#178: whether the pictures are whole on the monitor, or can tear.
+/// Whether the pictures are whole on the monitor or can tear (vstack#178), or are drawn without one
+/// (vstack#207).
 #[test]
 fn video_json_names_how_the_picture_is_shown() {
     let d = DisplayStatus::default();
     let read = |d: &DisplayStatus| d.snapshot(Instant::now()).to_json()["presenter"].clone();
     assert_eq!(read(&d), Value::Null);
-    d.note_presenter(Some(PresenterKind::Kms));
-    assert_eq!(read(&d), "kms");
-    d.note_presenter(Some(PresenterKind::Fbdev));
-    assert_eq!(read(&d), "fbdev");
+    for (by, word) in [
+        (ShownBy::Kms, "kms"),
+        (ShownBy::Fbdev, "fbdev"),
+        (ShownBy::Memory, "memory"),
+    ] {
+        d.note_presenter(Some(by));
+        assert_eq!(read(&d), word);
+    }
     d.note_stopped();
     assert_eq!(read(&d), Value::Null);
 }

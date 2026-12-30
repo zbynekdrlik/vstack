@@ -610,14 +610,6 @@ fn a_failing_screen_is_logged_at_once_then_every_300th_time() {
     assert_eq!(logged, [1, 300, 600, 900]);
 }
 
-#[test]
-fn the_feeds_run_only_while_a_monitor_is_connected() {
-    assert_eq!(feed_change(true, false), FeedChange::Start);
-    assert_eq!(feed_change(false, true), FeedChange::Stop);
-    assert_eq!(feed_change(true, true), FeedChange::Keep);
-    assert_eq!(feed_change(false, false), FeedChange::Keep);
-}
-
 /// vstack#205: a picture that is not asked for is not decoded, so the tiles ask ten times a second.
 #[test]
 fn a_tile_picture_is_asked_for_every_100_ms() {
@@ -671,9 +663,6 @@ fn tiles_and_panels_wait_for_a_camera_picture() {
     // each second in any case
     assert!(!sc.turn(t0 + ms(1142), false, false));
     assert!(sc.turn(t0 + ms(1143), false, false));
-    // a new showing: nothing is on the screen yet
-    sc.restart();
-    assert!(sc.turn(t0 + ms(1144), false, false));
 }
 
 /// What the parts of `sc` make of a screen that was full of 9.
@@ -715,8 +704,6 @@ fn the_parts_are_the_whole_screen() {
         sc.tiles.pop();
         assert!(!sc.whole_tiles());
         assert_eq!(px(&drawn(&sc, w, h), sc.stride, 0, tiles.y), [0; 4]);
-        sc.restart();
-        assert!(sc.tiles.is_empty() && sc.canvas.iter().all(|&b| b == 0));
     }
     // a screen too small for a tile row never takes an empty block as one
     let tiny = Screen::new(2, 2);

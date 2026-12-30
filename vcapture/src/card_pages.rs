@@ -278,9 +278,12 @@ impl Pages for CardPages {
         self.on = true;
         Ok(())
     }
+}
 
-    fn label(&self) -> &str {
-        &self.label
+/// The card and its monitors, for the log.
+impl std::fmt::Display for CardPages {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
     }
 }
 

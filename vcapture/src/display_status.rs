@@ -6,7 +6,8 @@
 //! the framebuffer it opened, the connected DRM connectors, the source it shows, each frame it
 //! presented and each failed write. The HTTP thread reads a [`DisplaySnapshot`]. A frame
 //! presented within [`DRAWING_WITHIN`] counts as drawing: on and showing = `connected` and
-//! `drawing`. With `presenter` `kms` the picture is on the monitor whole (vstack#178). With `fbdev`
+//! `drawing`. Without a monitor the picture is drawn all the same, `drawing` with `presenter`
+//! `memory` (vstack#207). With `kms` the picture is on the monitor whole (vstack#178). With `fbdev`
 //! `drawing` means the framebuffer write succeeded; it cannot see a screen another DRM master took
 //! over or a blanked console. Pure std, no I/O.
 
@@ -16,8 +17,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::presenter_kind::PresenterKind;
-
 /// A frame presented within this long counts as drawing. The preview shows 30-60 fps, and the
 /// display thread reconnects after 10 s without frames.
 pub const DRAWING_WITHIN: Duration = Duration::from_secs(2);
@@ -25,10 +24,6 @@ pub const DRAWING_WITHIN: Duration = Duration::from_secs(2);
 /// Where the display thread is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayPhase {
-    /// The framebuffer device does not open yet (no display driver or monitor at boot).
-    WaitingForFramebuffer,
-    /// No DRM connector reports a monitor: nothing is pulled or drawn.
-    NoMonitor,
     /// Looking for the NDI preview source (or connecting to it).
     Searching,
     /// Receiving the NDI preview source.
@@ -42,12 +37,31 @@ pub enum DisplayPhase {
 impl DisplayPhase {
     pub fn as_str(self) -> &'static str {
         match self {
-            DisplayPhase::WaitingForFramebuffer => "waiting_for_framebuffer",
-            DisplayPhase::NoMonitor => "no_monitor",
             DisplayPhase::Searching => "searching",
             DisplayPhase::Receiving => "receiving",
             DisplayPhase::Local => "local",
             DisplayPhase::CameraInfo => "camera_info",
+        }
+    }
+}
+
+/// What has the picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShownBy {
+    /// The monitor, through the graphics card's two pages: whole pictures (vstack#178).
+    Kms,
+    /// The monitor, through the framebuffer it reads, where the picture can tear.
+    Fbdev,
+    /// Nobody: no monitor is there, the picture is drawn into memory (vstack#207).
+    Memory,
+}
+
+impl ShownBy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ShownBy::Kms => "kms",
+            ShownBy::Fbdev => "fbdev",
+            ShownBy::Memory => "memory",
         }
     }
 }
@@ -64,7 +78,7 @@ pub struct Framebuffer {
 struct Inner {
     phase: Option<DisplayPhase>,
     framebuffer: Option<Framebuffer>,
-    presenter: Option<PresenterKind>,
+    presenter: Option<ShownBy>,
     connectors: Option<Vec<String>>,
     source: Option<String>,
     last_presented: Option<Instant>,
@@ -90,10 +104,9 @@ pub struct DisplaySnapshot {
     /// from the switch itself, so a press shows at once; shown or not, as `phase` tells.
     pub mode: Option<&'static str>,
     pub framebuffer: Option<Framebuffer>,
-    /// vstack#178: how the last picture was shown: `Kms`, through the card's two pages, or `Fbdev`,
-    /// written into the framebuffer the monitor reads, where it can tear. None: no picture yet, or
-    /// the monitors changed since.
-    pub presenter: Option<PresenterKind>,
+    /// What has the last picture. None: no picture yet, it did not reach the monitor, or the monitors
+    /// changed since.
+    pub presenter: Option<ShownBy>,
     /// The connected DRM connectors (`card1-HDMI-A-1`); None: the sysfs layout is unknown.
     pub connectors: Option<Vec<String>>,
     /// The NDI source shown, `local` for the local camera, None while nothing is shown.
@@ -144,7 +157,7 @@ impl DisplayStatus {
         });
     }
 
-    pub fn note_presenter(&self, presenter: Option<PresenterKind>) {
+    pub fn note_presenter(&self, presenter: Option<ShownBy>) {
         self.lock().presenter = presenter;
     }
 
@@ -194,10 +207,10 @@ impl DisplayStatus {
 }
 
 impl DisplaySnapshot {
-    /// A monitor the preview renders to, by the display thread's own gate: a connected connector,
-    /// or an unknown sysfs layout (`connectors` null) with the framebuffer open, where it renders
-    /// rather than go dark. Without a framebuffer nothing renders: no DRM driver gives an unknown
-    /// layout too, and before the first read `connectors` is null as well.
+    /// Whether a monitor is there: a connected connector, or an unknown sysfs layout (`connectors`
+    /// null) with the framebuffer open, where the picture goes rather than nowhere. Without a
+    /// framebuffer an unknown layout is no monitor: no DRM driver gives one too, and before the first
+    /// read `connectors` is null as well.
     pub fn connected(&self) -> bool {
         match &self.connectors {
             Some(c) => !c.is_empty(),
@@ -223,7 +236,7 @@ impl DisplaySnapshot {
                 "width": f.width,
                 "height": f.height,
             })),
-            "presenter": self.presenter.map(PresenterKind::as_str),
+            "presenter": self.presenter.map(ShownBy::as_str),
             "source": self.source,
             "drawing": self.drawing(),
             "last_frame_age_ms": self.last_frame_age_ms,

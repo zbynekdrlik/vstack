@@ -3,22 +3,23 @@
 //! This module provides a simple NDI receiver that displays video on the local
 //! framebuffer. Designed to run at low priority to not interfere with the
 //! camera capture/send pipeline.
+//!
+//! All of it runs also without a monitor, into memory: the load of a camera is the same whether its
+//! monitor is on or not (vstack#207, owner 30.12.2026). Before, #135 and #528 stopped it there.
 
 use anyhow::Result;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::capture_power::{sleep_as_long_as, sleep_while};
-use crate::display::{connected_connectors, FramebufferDisplay};
 use crate::display_status::{DisplayPhase, DisplayStatus};
 use crate::ndi::{NdiFinder, ReceivedFrame, RecvColor, RecvOptions};
 use crate::ndi_library_choice::{NdiLibraryChoice, Receiver};
 use crate::operator_screen::OperatorScreen;
 use crate::preview_layout::{
-    draw_faces, draw_panels, draw_scaled, draw_tiles, faces_log_line, feed_change, fetch_faces,
-    fetch_panels, fresh_faces, panels_log_line, tile_row_stride, tile_wait, write_error_due, Faces,
-    FeedChange, Layout, Mailbox, PanelPoll, PanelUpdate, Picture, Rect, Screen, AUTOFOCUS_ADDR,
-    FACES_EVERY,
+    draw_faces, draw_panels, draw_scaled, draw_tiles, faces_log_line, fetch_faces, fetch_panels,
+    fresh_faces, panels_log_line, tile_row_stride, tile_wait, write_error_due, Faces, Layout,
+    Mailbox, PanelPoll, PanelUpdate, Part, Picture, Rect, Screen, AUTOFOCUS_ADDR, FACES_EVERY,
 };
 use crate::preview_source::{
     pick_preview_source, preview_log_level, preview_log_line, resolve_followed_preview_source,
@@ -31,9 +32,8 @@ use std::time::{Duration, Instant};
 /// DRM sysfs class dir whose connector `status` files report monitor presence (#135).
 const DRM_CLASS_DIR: &str = "/sys/class/drm";
 
-/// Re-poll the connector status every N delivered frames (~1s at 30fps). A plain
-/// sysfs read is cheap, but no need to do it every frame.
-const CONNECTOR_RECHECK_FRAMES: u64 = 30;
+/// The time between two looks at the monitors.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
 
 /// NDI display configuration
 #[derive(Clone)]
@@ -86,56 +86,13 @@ pub enum NoFrameLevel {
 
 /// Decide the log severity for a "no frames" gap. WARN only when the receiver had
 /// actually been delivering frames before the gap (a real stall); otherwise DEBUG
-/// (the source simply isn't feeding this display — normal on a monitor-less cam).
+/// (the source simply isn't feeding this display).
 pub fn no_frame_log_level(frames_received_on_connection: u64) -> NoFrameLevel {
     if frames_received_on_connection > 0 {
         NoFrameLevel::Warn
     } else {
         NoFrameLevel::Debug
     }
-}
-
-/// Decide whether the connector-presence diagnostic should be logged NOW, given the
-/// currently-observed presence and the last presence value we logged (`None` = never
-/// logged). A log is due on the very first observation (initial state) and on every
-/// subsequent change; an unchanged state is not re-logged (#130: no log flood).
-///
-/// #244: this is the testable core of the connector-state diagnostic. The caller invokes
-/// `log_connector_state` once BEFORE the inner frame loop so a monitor-less cam whose NDI
-/// source never delivers a frame STILL emits the initial "no monitor — skipping render"
-/// line — the old code logged only inside the `Ok(Some(frame))` arm, so a zero-frame run
-/// never emitted it despite the comment claiming a boot-with-monitor-unplugged run would.
-pub fn connector_log_due(present: bool, last_logged: Option<bool>) -> bool {
-    last_logged != Some(present)
-}
-
-/// Emit the connector-presence diagnostic if it is due (initial state, or a change since
-/// the last logged state), updating `logged` to the current state when it logs. Called
-/// once before the inner frame loop (so the initial state is logged even with zero frames,
-/// #244) and again on every connector re-poll inside the loop.
-fn log_connector_state(present: bool, logged: &mut Option<bool>) {
-    if !connector_log_due(present, *logged) {
-        return;
-    }
-    if present {
-        tracing::info!("NDI display: monitor connected — rendering");
-    } else {
-        tracing::info!(
-            "NDI display: no monitor connected (DRM status=disconnected) — skipping render to avoid upscaling to a phantom framebuffer"
-        );
-    }
-    *logged = Some(present);
-}
-
-/// #528: the single connector-presence gate shared by BOTH the outer reconnection loop's
-/// connect-decision AND the inner frame loop's mid-stream recheck. A cambox with no monitor
-/// attached must neither CONNECT the NDI receiver (previously it connected unconditionally and
-/// only gated the *render* — wasted network/decode on every monitor-less box) nor KEEP it
-/// connected once a monitor is unplugged mid-stream. `true` (a monitor is present) means it is
-/// safe to connect/keep pulling frames; `false` means idle-poll instead of connecting, or drop
-/// the receiver instead of merely skipping the render.
-pub fn should_pull_ndi(connector_present: bool) -> bool {
-    connector_present
 }
 
 /// Resolve `strih.lan` with the system resolver (issue 1431): its first IPv4 address, else its
@@ -162,69 +119,86 @@ pub fn follows_strih_lan(preferred: &str) -> bool {
     preferred == crate::preview_source::DEFAULT_PREVIEW_SOURCE
 }
 
-/// Read the connectors for `display`, which drives the monitors that are there (vstack#178), and
-/// for video.json, and whether to render.
-fn poll_monitors(display: &mut OperatorScreen, status: &DisplayStatus) -> bool {
-    display.look_at_monitors(DRM_CLASS_DIR);
-    status.note_presenter(display.presenter());
-    note_connectors(status, connected_connectors(DRM_CLASS_DIR))
+/// The cameraman's monitor, and what video.json says of it (vstack#106).
+struct Preview<'a> {
+    screen: OperatorScreen,
+    status: &'a DisplayStatus,
+    /// The framebuffer device.
+    device: &'a str,
+    /// The kernel's list of connectors.
+    connectors: &'a str,
+    looked: Option<Instant>,
+    failed: u64,
 }
 
-/// vstack#106: the connectors for video.json, and whether to render (`None`, an unknown sysfs
-/// layout, renders: never silently go dark).
-fn note_connectors(status: &DisplayStatus, connectors: Option<Vec<String>>) -> bool {
-    let present = connectors.as_ref().is_none_or(|c| !c.is_empty());
-    status.note_connectors(connectors);
-    present
-}
+impl<'a> Preview<'a> {
+    fn new(device: &'a str, connectors: &'a str, status: &'a DisplayStatus) -> Self {
+        Self {
+            screen: OperatorScreen::new(device),
+            status,
+            device,
+            connectors,
+            looked: None,
+            failed: 0,
+        }
+    }
 
-/// vstack#106: one picture, noted for video.json (presented, or the error).
-fn note_write(status: &DisplayStatus, result: &Result<()>) {
-    match result {
-        Ok(()) => status.note_presented(std::time::Instant::now()),
-        Err(e) => status.note_write_error(&e.to_string(), std::time::Instant::now()),
+    /// Look at the monitors, once every [`LOOK_EVERY`]: one that came or went is where the next
+    /// picture goes or not. The size of the picture can change with it.
+    fn look(&mut self, now: Instant) {
+        if self.looked.is_some_and(|t| now < t + LOOK_EVERY) {
+            return;
+        }
+        self.looked = Some(now);
+        let monitors = self.screen.look_at_monitors(self.connectors);
+        self.status.note_connectors(monitors);
+        self.status.note_presenter(self.screen.presenter());
+        if let Some((w, h)) = self.screen.framebuffer() {
+            self.status.note_framebuffer(self.device, w, h);
+        }
+    }
+
+    /// One picture, on the monitor or in memory.
+    fn show(&mut self, parts: &[Part]) {
+        let shown = self.screen.show(parts, Instant::now());
+        self.note(shown);
+    }
+
+    /// One picture noted: presented, or an error, warned of at the first and then every 300th.
+    fn note(&mut self, shown: Result<()>) {
+        self.status.note_presenter(self.screen.presenter());
+        let Err(e) = shown else {
+            self.status.note_presented(Instant::now());
+            return;
+        };
+        self.status.note_write_error(&e.to_string(), Instant::now());
+        self.failed += 1;
+        if write_error_due(self.failed) {
+            tracing::warn!(
+                "preview: a picture was not shown ({} so far): {e:#}",
+                self.failed
+            );
+        }
     }
 }
 
 /// Issue 1501: show the local camera from `tap` while its switch says local. Returns when the
-/// switch moves on (or on shutdown). Renders only with a monitor present, and
-/// sleeps 10 ms when the tap holds no newer frame.
-fn render_local_preview(
-    display: &mut OperatorScreen,
-    tap: &PreviewTap,
-    running: &AtomicBool,
-    connector_present: &mut bool,
-    logged_connector_state: &mut Option<bool>,
-    status: &DisplayStatus,
-) {
+/// switch moves on (or on shutdown). Sleeps 10 ms when the tap holds no newer frame.
+fn render_local_preview(preview: &mut Preview, tap: &PreviewTap, running: &AtomicBool) {
     tracing::info!("preview: showing the LOCAL camera (double press, issue 1501)");
-    status.note_phase(DisplayPhase::Local);
+    preview.status.note_phase(DisplayPhase::Local);
     let mut frame = TapFrame::default();
     let mut shown: u64 = 0;
-    let mut last_check = std::time::Instant::now();
     while running.load(Ordering::Relaxed) && tap.switch().source() == PreviewSource::Local {
-        if last_check.elapsed() >= std::time::Duration::from_secs(1) {
-            *connector_present = poll_monitors(display, status);
-            status.note_phase(if *connector_present {
-                DisplayPhase::Local
-            } else {
-                DisplayPhase::NoMonitor
-            });
-            log_connector_state(*connector_present, logged_connector_state);
-            last_check = std::time::Instant::now();
-        }
-        if !*connector_present || !tap.take_newer(&mut frame) {
+        preview.look(Instant::now());
+        if !tap.take_newer(&mut frame) {
             std::thread::sleep(std::time::Duration::from_millis(10));
             continue;
         }
-        let picture = display.whole(&frame.data, frame.width, frame.height, frame.fourcc);
-        let written = display.show(&picture.parts(), Instant::now());
-        note_write(status, &written);
-        if let Err(e) = written {
-            if shown.is_multiple_of(300) {
-                tracing::warn!("Display write failed (monitor disconnected?): {}", e);
-            }
-        }
+        let picture = preview
+            .screen
+            .whole(&frame.data, frame.width, frame.height, frame.fourcc);
+        preview.show(&picture.parts());
         shown += 1;
     }
     let (stored, busy, malformed) = tap.counters();
@@ -241,12 +215,13 @@ fn render_local_preview(
     );
 }
 
-/// vstack#119: layout 3's strih tiles. One thread for the whole display loop, so a monitor that
-/// comes and goes, or a press during an NDI search (a find window of up to 30 s cannot be cut
-/// short), never stacks receivers. It holds a receiver only while `want` is set.
+/// vstack#119: layout 3's strih tiles. One thread for the whole display loop, so a press during an
+/// NDI search (a find window of up to 30 s cannot be cut short) never stacks receivers. It holds a
+/// receiver only while `want` is set.
 struct TileFeed {
     thread: std::thread::JoinHandle<()>,
-    want: Arc<AtomicBool>,
+    /// The layout to cut the tiles for.
+    want: Arc<Mutex<Option<Layout>>>,
     /// The newest tile row, [`tile_row_stride`] bytes per row (the layout's width, not the
     /// screen's).
     tiles: Arc<Mailbox>,
@@ -256,10 +231,9 @@ struct TileFeed {
 impl TileFeed {
     /// Spawned from the display thread, so it keeps its nice 19 and its cores off the capture
     /// core. None when no thread can be had (logged); the next showing of layout 3 tries again.
-    fn start(feed: &Feed, running: &Arc<AtomicBool>, lay: Layout) -> Option<Self> {
-        let want = Arc::new(AtomicBool::new(false));
+    fn start(feed: &Feed, running: &Arc<AtomicBool>) -> Option<Self> {
+        let want = Arc::new(Mutex::new(None));
         let tiles = Arc::new(Mailbox::default());
-        let stride = tile_row_stride(&lay);
         let feed = Feed {
             config: tile_feed_config(&feed.config),
             library: Arc::clone(&feed.library),
@@ -267,7 +241,7 @@ impl TileFeed {
         let (w, t, r) = (Arc::clone(&want), Arc::clone(&tiles), Arc::clone(running));
         let thread = std::thread::Builder::new()
             .name("preview-tiles".into())
-            .spawn(move || run_tile_feed(&feed, &r, &w, &t, lay, stride))
+            .spawn(move || run_tile_feed(&feed, &r, &w, &t))
             .map_err(|e| tracing::warn!("preview: layout 3 shows no strih tiles, no thread: {}", e))
             .ok()?;
         Some(Self {
@@ -276,6 +250,10 @@ impl TileFeed {
             tiles,
             seen: 0,
         })
+    }
+
+    fn want(&self, lay: Option<Layout>) {
+        *self.want.lock().unwrap_or_else(|p| p.into_inner()) = lay;
     }
 }
 
@@ -290,19 +268,15 @@ fn tile_feed_config(config: &NdiDisplayConfig) -> NdiDisplayConfig {
 }
 
 /// vstack#119: receive the strih interkom feed and cut it into layout 3's tile row while `want`
-/// is set, until `running` ends. Without `want` it holds no receiver (#528).
-fn run_tile_feed(
-    feed: &Feed,
-    running: &AtomicBool,
-    want: &AtomicBool,
-    tiles: &Mailbox,
-    lay: Layout,
-    stride: usize,
-) {
+/// is set, until `running` ends. Without `want` it holds no receiver.
+fn run_tile_feed(feed: &Feed, running: &AtomicBool, want: &Mutex<Option<Layout>>, tiles: &Mailbox) {
     let (mut last_resolution, mut last_strih_lan) = (None, None);
-    let rows = lay.tile_row.h as usize;
-    let mut row = vec![0u8; stride * rows];
-    let wanted = || running.load(Ordering::Relaxed) && want.load(Ordering::Relaxed);
+    let mut row = Vec::new();
+    let layout = || {
+        let lay = *want.lock().unwrap_or_else(|p| p.into_inner());
+        lay.filter(|_| running.load(Ordering::Relaxed))
+    };
+    let wanted = || layout().is_some();
     while running.load(Ordering::Relaxed) {
         if !wanted() {
             std::thread::sleep(Duration::from_millis(100));
@@ -342,10 +316,16 @@ fn run_tile_feed(
             }
         };
         let (mut last_new, mut last_look) = (Instant::now(), None);
-        while wanted() {
+        while let Some(lay) = layout() {
             std::thread::sleep(tile_wait(last_look, Instant::now()));
             last_look = Some(Instant::now());
-            row.resize(stride * rows, 0);
+            let stride = tile_row_stride(&lay);
+            let bytes = stride * lay.tile_row.h as usize;
+            // a new buffer, or one of another layout
+            if row.len() != bytes {
+                row.clear();
+                row.resize(bytes, 0);
+            }
             let drawn = pictures.look(|v| {
                 let picture = Picture {
                     data: v.data(),
@@ -446,84 +426,52 @@ fn run_autofocus_poll(
     }
 }
 
-/// One showing of layout 3, noted for video.json: a presented picture, or a write error, warned at
-/// the first and then every 300th.
-fn note_layout_turn(status: &DisplayStatus, shown: Result<()>, failed_turns: &mut u64) {
-    note_write(status, &shown);
-    if let Err(e) = shown {
-        *failed_turns += 1;
-        if write_error_due(*failed_turns) {
-            tracing::warn!(
-                "preview: layout 3 cannot be shown (failed turns: {}): {}",
-                failed_turns,
-                e
-            );
-        }
+/// Layout 3 on a monitor of `size`, for the tiles' thread too.
+fn lay_out(size: (u32, u32), tile_feed: &Option<TileFeed>) -> Screen {
+    let screen = Screen::new(size.0, size.1);
+    if let Some(t) = tile_feed {
+        t.want(Some(screen.lay));
     }
+    screen
 }
 
 /// vstack#119: show layout 3, the local camera with autofocus's faces and panels over four strih
-/// tiles, until the switch moves on (or on shutdown). Renders and feeds only with a monitor.
-/// Each camera picture shows the whole screen, with the newest tiles and panels ([`Screen::turn`]).
-#[allow(clippy::too_many_arguments)]
+/// tiles, until the switch moves on (or on shutdown). Each camera picture shows the whole screen,
+/// with the newest tiles and panels ([`Screen::turn`]).
 fn render_camera_info(
-    display: &mut OperatorScreen,
+    preview: &mut Preview,
     tap: &PreviewTap,
     running: &Arc<AtomicBool>,
-    connector_present: &mut bool,
-    logged_connector_state: &mut Option<bool>,
-    status: &DisplayStatus,
     feed: &Feed,
     tile_feed: &mut Option<TileFeed>,
 ) {
     tracing::info!(
         "preview: showing layout 3, the LOCAL camera over Ableset, Camera info, PVW and PGM (double press, vstack#119)"
     );
-    let (fb_w, fb_h) = display.dimensions();
-    let mut screen = Screen::new(fb_w, fb_h);
-    let (lay, stride) = (screen.lay, screen.stride);
-    let mut af: Option<AutofocusFeed> = None;
+    preview.status.note_phase(DisplayPhase::CameraInfo);
+    if tile_feed.is_none() {
+        *tile_feed = TileFeed::start(feed, running);
+    }
+    if let Some(t) = tile_feed.as_mut() {
+        // past the tile row of an earlier showing
+        t.tiles.take_newer(&mut t.seen, &mut Vec::new());
+    }
+    let mut af = AutofocusFeed::start();
+    let mut size = preview.screen.dimensions();
+    let mut screen = lay_out(size, tile_feed);
     let mut frame = TapFrame::default();
     let mut panel_buf = Vec::new();
-    let (mut camera_frames, mut tile_frames, mut failed_turns) = (0u64, 0u64, 0u64);
-    let mut last_check = None::<Instant>;
+    let (mut camera_frames, mut tile_frames) = (0u64, 0u64);
     let mut last_report = Instant::now();
     while running.load(Ordering::Relaxed) && tap.switch().source() == PreviewSource::CameraAndInfo {
-        if last_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
-            *connector_present = poll_monitors(display, status);
-            status.note_phase(if *connector_present {
-                DisplayPhase::CameraInfo
-            } else {
-                DisplayPhase::NoMonitor
-            });
-            log_connector_state(*connector_present, logged_connector_state);
-            last_check = Some(Instant::now());
-            match feed_change(*connector_present, af.is_some()) {
-                FeedChange::Start => {
-                    af = Some(AutofocusFeed::start());
-                    if tile_feed.is_none() {
-                        *tile_feed = TileFeed::start(feed, running, lay);
-                    }
-                    if let Some(t) = tile_feed.as_mut() {
-                        // past the tile row of an earlier showing, which restart drops
-                        t.tiles.take_newer(&mut t.seen, &mut screen.tiles);
-                        t.want.store(true, Ordering::Relaxed);
-                    }
-                    screen.restart();
-                }
-                FeedChange::Stop => {
-                    af = None;
-                    if let Some(t) = tile_feed.as_ref() {
-                        t.want.store(false, Ordering::Relaxed);
-                    }
-                }
-                FeedChange::Keep => {}
-            }
+        preview.look(Instant::now());
+        // a monitor of another size
+        let laid_anew = size != preview.screen.dimensions();
+        if laid_anew {
+            size = preview.screen.dimensions();
+            screen = lay_out(size, tile_feed);
         }
-        let Some(f) = af.as_mut() else {
-            std::thread::sleep(Duration::from_millis(10));
-            continue;
-        };
+        let (lay, stride) = (screen.lay, screen.stride);
         let camera = tap.take_newer(&mut frame);
         if camera {
             let picture = Picture {
@@ -540,15 +488,15 @@ fn render_camera_info(
                 h: frame.height,
             };
             draw_scaled(&picture, whole, &mut screen.canvas, stride, lay.camera);
-            let last = f.faces.lock().unwrap_or_else(|p| p.into_inner());
+            let last = af.faces.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(faces) = fresh_faces(&last, Instant::now()) {
                 draw_faces(faces, lay.camera, &mut screen.canvas, stride);
             }
             drop(last);
             camera_frames += 1;
         }
-        let panels_new = f.panels.take_newer(&mut f.panels_seen, &mut panel_buf);
-        if panels_new {
+        let panels_new = af.panels.take_newer(&mut af.panels_seen, &mut panel_buf);
+        if panels_new || laid_anew {
             draw_panels(&panel_buf, &lay, &mut screen.canvas, stride);
         }
         let tiles_new = match tile_feed.as_mut() {
@@ -556,9 +504,10 @@ fn render_camera_info(
             None => false,
         };
         if screen.turn(Instant::now(), camera, panels_new || tiles_new) {
-            let parts = screen.parts().map_err(anyhow::Error::from);
-            let shown = parts.and_then(|parts| display.show(&parts, Instant::now()));
-            note_layout_turn(status, shown, &mut failed_turns);
+            match screen.parts() {
+                Ok(parts) => preview.show(&parts),
+                Err(e) => preview.note(Err(e.into())),
+            }
         }
         if tiles_new && screen.whole_tiles() {
             tile_frames += 1;
@@ -577,22 +526,21 @@ fn render_camera_info(
         }
     }
     if let Some(t) = tile_feed.as_ref() {
-        t.want.store(false, Ordering::Relaxed);
+        t.want(None);
     }
-    drop(af);
     tracing::info!("preview: layout 3 ends (vstack#119)");
 }
 
 /// Find and connect the preview's NDI source: the strih behind strih.lan, the preferred name, or
-/// the one `STRIH-<box> (interkom)` output (#1362, issue 1431). `status` keeps video.json's
-/// connectors current through the find window. The `last_*` arguments are the decisions logged
-/// last, so each is logged once per change, never per retry. The search ends once `running` is
-/// cleared (vstack#134).
+/// the one `STRIH-<box> (interkom)` output (#1362, issue 1431). `preview` keeps looking at its
+/// monitors through the find window. The `last_*` arguments are the decisions logged last, so each
+/// is logged once per change, never per retry. The search ends once `running` is cleared
+/// (vstack#134).
 fn connect_preview_receiver<'a>(
     feed: &'a Feed,
     color: RecvColor,
     running: &AtomicBool,
-    status: Option<&DisplayStatus>,
+    mut preview: Option<&mut Preview>,
     last_resolution: &mut Option<PreviewResolution>,
     last_strih_lan: &mut Option<Option<std::net::IpAddr>>,
 ) -> Result<PreviewReceiver<'a>> {
@@ -636,10 +584,9 @@ fn connect_preview_receiver<'a>(
         },
         || running.load(Ordering::Relaxed),
         |sources, window_elapsed| {
-            // vstack#106: video.json's connectors stay current through the find window (one
-            // finder pass a second); the render gate is checked again once connected.
-            if let Some(status) = status {
-                note_connectors(status, connected_connectors(DRM_CLASS_DIR));
+            // one finder pass a second
+            if let Some(p) = preview.as_deref_mut() {
+                p.look(Instant::now());
             }
             let resolution = resolve_followed_preview_source(sources, preferred, strih_ip);
             let pick = pick_preview_source(&resolution, window_elapsed);
@@ -688,56 +635,20 @@ pub fn run_display_loop(
     tap: Arc<PreviewTap>,
     status: Arc<DisplayStatus>,
 ) -> Result<()> {
-    status.note_phase(DisplayPhase::WaitingForFramebuffer);
     tracing::info!(
         "NDI display starting, searching for source: {}",
         config.source_name
     );
+    let device = config.fb_device.clone();
+    let preview = Preview::new(&device, DRM_CLASS_DIR, &status);
+    run_preview(preview, Feed { config, library }, &running, &tap);
+    tracing::info!("NDI display stopped");
+    Ok(())
+}
 
-    // Open framebuffer (retry indefinitely until display is connected)
-    let mut display;
-    let mut attempt = 0u32;
-    loop {
-        if !running.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        attempt = attempt.saturating_add(1);
-        match FramebufferDisplay::open(&config.fb_device) {
-            Ok(d) => {
-                tracing::info!("Framebuffer opened successfully");
-                display = OperatorScreen::new(d);
-                break;
-            }
-            Err(e) => {
-                // vstack#106: video.json says whether a monitor is attached while /dev/fb0 is
-                // missing (sysfs needs no framebuffer).
-                note_connectors(&status, connected_connectors(DRM_CLASS_DIR));
-                // Log every 30 seconds (15 attempts * 2 seconds)
-                if attempt % 15 == 1 {
-                    tracing::warn!(
-                        "Waiting for display (attempt {}): {} - will keep retrying...",
-                        attempt,
-                        e
-                    );
-                }
-                sleep_while(&running, Duration::from_secs(2));
-            }
-        }
-    }
-    let (fb_width, fb_height) = display.dimensions();
-    status.note_framebuffer(&config.fb_device, fb_width, fb_height);
-
-    // #135/#244: connector presence + the last presence we LOGGED persist ACROSS reconnects.
-    // Read + log the initial state ONCE here — so even a cam that never receives a frame (or whose
-    // connect keeps failing) still emits the "no monitor — skipping render" diagnostic (#244). It
-    // is re-polled on each (re)connect and inside the inner loop, but `log_connector_state` only
-    // emits on an actual CHANGE, so a reconnect with an unchanged connector does NOT re-log — the
-    // diagnostic is never spammed per reconnect (anti-flood, #130).
-    // `None` (unknown sysfs layout) → render (never silently go dark).
-    let mut connector_present = poll_monitors(&mut display, &status);
-    let mut logged_connector_state: Option<bool> = None;
-    log_connector_state(connector_present, &mut logged_connector_state);
-
+/// The pictures the switch asks for, on `preview`, until `running` ends.
+fn run_preview(mut preview: Preview, feed: Feed, running: &Arc<AtomicBool>, tap: &PreviewTap) {
+    let status = preview.status;
     // #1362: the last preview-source resolution LOGGED — persists across reconnects so the
     // "resolved to" / ambiguity line is logged once per change, not once per retry.
     let mut last_resolution: Option<PreviewResolution> = None;
@@ -746,7 +657,6 @@ pub fn run_display_loop(
 
     // vstack#119: layout 3's tile thread, started at its first showing and kept for the loop.
     let mut tile_feed: Option<TileFeed> = None;
-    let feed = Feed { config, library };
 
     // Outer reconnection loop - keeps trying to connect/reconnect
     while running.load(Ordering::Relaxed) {
@@ -754,48 +664,18 @@ pub fn run_display_loop(
             // Issue 1501: a double press put the local camera on the preview: no NDI receiver
             // meanwhile.
             PreviewSource::Local => {
-                render_local_preview(
-                    &mut display,
-                    &tap,
-                    &running,
-                    &mut connector_present,
-                    &mut logged_connector_state,
-                    &status,
-                );
+                render_local_preview(&mut preview, tap, running);
                 continue;
             }
             // vstack#119: layout 3 runs its own NDI receiver for the tiles.
             PreviewSource::CameraAndInfo => {
-                render_camera_info(
-                    &mut display,
-                    &tap,
-                    &running,
-                    &mut connector_present,
-                    &mut logged_connector_state,
-                    &status,
-                    &feed,
-                    &mut tile_feed,
-                );
+                render_camera_info(&mut preview, tap, running, &feed, &mut tile_feed);
                 continue;
             }
             PreviewSource::Strih => {}
         }
-        // #528: poll connector presence BEFORE connecting the NDI receiver — a monitor-less
-        // cambox must not pull+decode the interkom NDI stream at all (previously this connected
-        // unconditionally and only gated the *render*, wasting network/decode on every box
-        // regardless of whether a monitor is attached). `None` (unknown sysfs layout) => treat
-        // as present, same fail-safe as everywhere else in this function (never silently go dark).
-        connector_present = poll_monitors(&mut display, &status);
-        log_connector_state(connector_present, &mut logged_connector_state);
-        if !should_pull_ndi(connector_present) {
-            status.note_phase(DisplayPhase::NoMonitor);
-            // No monitor plugged in anywhere on this box — idle-poll cheaply instead of
-            // connecting/pulling NDI. Picks up automatically the moment a monitor appears
-            // (plugged in, or moved here from another cambox).
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            continue;
-        }
-
+        // also while there is no library to search with, or no picture comes
+        preview.look(Instant::now());
         // #1362: resolve the preview source from the LAN on EVERY (re)connect — the preferred
         // name when it is announced, else the ONE `STRIH-<box> (interkom)` output (after the
         // whole find window), never a pick between two strih boxes. A strih swap/rename is
@@ -804,19 +684,15 @@ pub fn run_display_loop(
         let mut receiver = match connect_preview_receiver(
             &feed,
             RecvColor::default(),
-            &running,
-            Some(&status),
+            running,
+            Some(&mut preview),
             &mut last_resolution,
             &mut last_strih_lan,
         ) {
             Ok(r) => {
                 status.note_receiving(r.source_name());
-                tracing::info!(
-                    "NDI display: connected to '{}' -> framebuffer {}x{}",
-                    r.source_name(),
-                    fb_width,
-                    fb_height
-                );
+                let (w, h) = preview.screen.dimensions();
+                tracing::info!("NDI display: connected to '{}' -> {w}x{h}", r.source_name());
                 r
             }
             Err(_) if !running.load(Ordering::Relaxed) => break,
@@ -840,36 +716,22 @@ pub fn run_display_loop(
         // Frames delivered on THIS connection (does NOT reset with the 10s fps
         // window). #130: only escalate a no-frame gap to WARN once the receiver has
         // actually been feeding frames (a real stall); before that it's a benign
-        // DEBUG ("source not delivering to this display" — normal on a cam with no
-        // display feed, e.g. cam2 — which previously flooded the journal).
+        // DEBUG ("source not delivering to this display", which previously flooded the
+        // journal of cam2).
         let mut frames_this_connection: u64 = 0;
-        // #135: connector-presence gate. When the DRM connector reports no monitor
-        // (a disconnected/latched "phantom" fb after hot-unplug), SKIP rendering — the
-        // fb still opens and writes fine, so this is the only signal that there is no
-        // real monitor. Re-checked every ~1s inside the inner loop. Re-polled here on each
-        // (re)connect (a monitor may have been (un)plugged during the gap); the shared
-        // `logged_connector_state` (hoisted above the outer loop) means this only re-logs on
-        // an actual change, never once per reconnect.
-        connector_present = poll_monitors(&mut display, &status);
-        log_connector_state(connector_present, &mut logged_connector_state);
-
         // Inner display loop - runs until source disappears
         while running.load(Ordering::Relaxed) {
             if tap.switch().source() != PreviewSource::Strih {
-                // Issue 1501: drop the receiver (like a monitor unplug); the outer loop renders
+                // Issue 1501: drop the receiver; the outer loop renders
                 // the local camera or layout 3 and reconnects when the switch comes back.
                 break;
             }
+            preview.look(Instant::now());
             // Capture frame with 100ms timeout
             match receiver.frame(100) {
                 Ok(Some(frame)) => {
                     no_frame_count = 0;
                     frames_this_connection += 1;
-
-                    // #135: re-poll connector presence ~once/sec.
-                    if frames_this_connection.is_multiple_of(CONNECTOR_RECHECK_FRAMES) {
-                        connector_present = poll_monitors(&mut display, &status);
-                    }
 
                     // Debug: log fourcc on first frame
                     if first_frame {
@@ -886,36 +748,11 @@ pub fn run_display_loop(
                         first_frame = false;
                     }
 
-                    // #135: only render when a monitor is actually connected. A
-                    // disconnected connector with a latched/phantom fb would otherwise
-                    // get a heavy software upscale to no real screen (the pre-event
-                    // incident: 1080→4K → 99.9% CPU). When disconnected, skip the
-                    // render+upscale entirely; capture/emit are unaffected.
-                    // #244: re-log on a change (the initial state was already logged once
-                    // before the inner loop).
-                    log_connector_state(connector_present, &mut logged_connector_state);
-
-                    if !should_pull_ndi(connector_present) {
-                        // #528: the monitor went away mid-stream — DROP the receiver entirely
-                        // (stop pulling/decoding NDI) instead of merely skipping the render. The
-                        // outer loop's top-of-loop poll idle-polls until a monitor reappears.
-                        tracing::info!(
-                            "NDI display: monitor disconnected mid-stream — dropping receiver"
-                        );
-                        break;
-                    }
-
-                    // Display the frame (ignore errors - display may be disconnected)
                     let picture =
-                        display.whole(&frame.data, frame.width, frame.height, frame.fourcc);
-                    let written = display.show(&picture.parts(), Instant::now());
-                    note_write(&status, &written);
-                    if let Err(e) = written {
-                        // Only log occasionally to avoid spam
-                        if frame_count.is_multiple_of(300) {
-                            tracing::warn!("Display write failed (monitor disconnected?): {}", e);
-                        }
-                    }
+                        preview
+                            .screen
+                            .whole(&frame.data, frame.width, frame.height, frame.fourcc);
+                    preview.show(&picture.parts());
 
                     frame_count += 1;
 
@@ -923,13 +760,12 @@ pub fn run_display_loop(
                     let elapsed = last_report.elapsed();
                     if elapsed.as_secs() >= 10 {
                         let fps = frame_count as f64 / elapsed.as_secs_f64();
+                        let (w, h) = preview.screen.dimensions();
                         tracing::info!(
-                            "NDI display: {:.1} fps ({}x{} -> {}x{})",
+                            "NDI display: {:.1} fps ({}x{} -> {w}x{h})",
                             fps,
                             frame.width,
-                            frame.height,
-                            fb_width,
-                            fb_height
+                            frame.height
                         );
                         frame_count = 0;
                         last_report = std::time::Instant::now();
@@ -938,16 +774,10 @@ pub fn run_display_loop(
                 Ok(None) => {
                     // No frame available
                     no_frame_count += 1;
-                    // vstack#106: keep video.json's connectors current while no frame comes
-                    // (about once a second); the render gate itself is checked per frame above.
-                    if no_frame_count.is_multiple_of(10) {
-                        connector_present = poll_monitors(&mut display, &status);
-                    }
-
                     // After 10 seconds (100 * 100ms) with no frames, reconnect.
                     // #130: WARN only if frames had actually been flowing (a real
                     // stall); otherwise DEBUG — the source simply isn't feeding this
-                    // display, normal on a monitor-less cam, and must not flood logs.
+                    // display, and must not flood logs.
                     if no_frame_count >= 100 {
                         match no_frame_log_level(frames_this_connection) {
                             NoFrameLevel::Warn => tracing::warn!(
@@ -979,13 +809,13 @@ pub fn run_display_loop(
         }
 
         // Receiver will be dropped here, then we retry connection in outer loop
-        // vstack#106: nothing is received any more (stall, error, unplug or double press)
+        // vstack#106: nothing is received any more (stall, error or double press)
         status.note_phase(DisplayPhase::Searching);
         // vstack#119: a double press that left the interkom shows its picture at once
         let stays = tap.switch().source() == PreviewSource::Strih;
         if running.load(Ordering::Relaxed) && stays {
             tracing::info!("NDI display: disconnected, will reconnect in 2s...");
-            sleep_while(&running, Duration::from_secs(2));
+            sleep_while(running, Duration::from_secs(2));
         }
     }
 
@@ -995,8 +825,6 @@ pub fn run_display_loop(
             tracing::error!("preview: the layout 3 tile thread had panicked");
         }
     }
-    tracing::info!("NDI display stopped");
-    Ok(())
 }
 
 /// Apply low-priority settings for the display thread
@@ -1018,6 +846,7 @@ pub fn apply_low_priority() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::display_status::ShownBy;
 
     #[test]
     fn test_ndi_display_config_default() {
@@ -1086,25 +915,10 @@ mod tests {
     }
 
     #[test]
-    fn should_pull_ndi_true_when_a_monitor_is_connected() {
-        assert!(should_pull_ndi(true));
-    }
-
-    #[test]
-    fn should_pull_ndi_false_when_no_monitor_is_connected() {
-        // #528: a monitor-less cambox must neither CONNECT the NDI receiver (outer loop) nor
-        // KEEP it connected mid-stream (inner loop) — the exact wasteful-pull gap #528's design
-        // review flagged (previously the receiver connected unconditionally and only gated the
-        // render, so a box with no monitor attached still pulled+decoded the interkom NDI stream
-        // forever).
-        assert!(!should_pull_ndi(false));
-    }
-
-    #[test]
     fn no_frame_gap_is_debug_when_never_received() {
         // #130: a display receiver that has NEVER delivered a frame on this connection
         // (cam2: the display NDI source isn't feeding it) must NOT escalate a no-frame
-        // gap to WARN — that floods the journal during normal monitor-less operation.
+        // gap to WARN — that floods the journal.
         assert_eq!(no_frame_log_level(0), NoFrameLevel::Debug);
     }
 
@@ -1114,43 +928,6 @@ mod tests {
         // and stays a WARN — we must not suppress a real stall.
         assert_eq!(no_frame_log_level(1), NoFrameLevel::Warn);
         assert_eq!(no_frame_log_level(900), NoFrameLevel::Warn);
-    }
-
-    #[test]
-    fn connector_log_due_on_initial_state_even_without_a_frame() {
-        // #244: the whole point — the initial connector state (connected OR disconnected)
-        // is "due" the first time it is observed (last_logged == None), so the diagnostic
-        // is emitted before the inner frame loop. A monitor-less cam whose NDI source never
-        // delivers a frame therefore still logs "no monitor — skipping render".
-        assert!(
-            connector_log_due(false, None),
-            "initial disconnected state must log (the zero-frame phantom-fb case #244)"
-        );
-        assert!(
-            connector_log_due(true, None),
-            "initial connected state must also log once"
-        );
-    }
-
-    #[test]
-    fn connector_log_due_only_on_change_thereafter() {
-        // An unchanged state is NOT re-logged (no log flood, #130) — only a transition is.
-        assert!(
-            !connector_log_due(false, Some(false)),
-            "unchanged disconnected state must NOT re-log"
-        );
-        assert!(
-            !connector_log_due(true, Some(true)),
-            "unchanged connected state must NOT re-log"
-        );
-        assert!(
-            connector_log_due(true, Some(false)),
-            "a disconnected→connected transition must log"
-        );
-        assert!(
-            connector_log_due(false, Some(true)),
-            "a connected→disconnected transition must log"
-        );
     }
 
     #[test]
@@ -1184,39 +961,91 @@ mod tests {
         assert_eq!(cam2.source_name, "STRIH-SNV (2ME PGM)");
     }
 
-    /// No monitor renders nothing; an unknown sysfs layout renders, never silently dark (vstack#106).
+    /// The kernel's list with one connector.
+    fn connector(status: &str, enabled: &str) -> tempfile::TempDir {
+        let drm = tempfile::tempdir().unwrap();
+        plug(&drm, status, enabled);
+        drm
+    }
+
+    fn plug(drm: &tempfile::TempDir, status: &str, enabled: &str) {
+        let dir = drm.path().join("card0-HDMI-A-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("status"), status).unwrap();
+        std::fs::write(dir.join("enabled"), enabled).unwrap();
+    }
+
+    /// vstack#207: a box without a monitor does the whole work, and video.json tells it from a
+    /// monitor and from a fault. There is no framebuffer before the first monitor (cam1, cam4).
     #[test]
-    fn the_connectors_decide_whether_to_render_and_stand_in_video_json() {
+    fn video_json_tells_no_monitor_from_a_monitor_the_picture_does_not_reach() {
         let status = DisplayStatus::default();
-        for (connectors, renders) in [
-            (Some(vec!["card0-HDMI-A-1".to_string()]), true),
-            (Some(vec![]), false),
-            (None, true),
-        ] {
-            assert_eq!(note_connectors(&status, connectors.clone()), renders);
-            assert_eq!(status.snapshot(Instant::now()).connectors, connectors);
+        let drm = connector("disconnected", "disabled");
+        let mut preview = Preview::new("/no/such/fb", drm.path().to_str().unwrap(), &status);
+        let (w, h) = preview.screen.dimensions();
+        assert_eq!((w, h), (1920, 1080));
+        let picture = [Part::Black(Rect { x: 0, y: 0, w, h })];
+        let t0 = Instant::now();
+        preview.look(t0);
+        preview.show(&picture);
+        let read = || status.snapshot(Instant::now());
+        let s = read();
+        assert_eq!((s.connected(), s.drawing()), (false, true));
+        assert_eq!(
+            (s.presenter, s.framebuffer.clone()),
+            (Some(ShownBy::Memory), None)
+        );
+        assert_eq!((s.frames_presented, s.write_errors), (1, 0));
+        // looked at once a second
+        plug(&drm, "connected", "enabled");
+        preview.look(t0 + Duration::from_millis(999));
+        assert!(!read().connected());
+        preview.look(t0 + Duration::from_secs(1));
+        assert!(read().connected());
+        for errors in 1..=2 {
+            preview.show(&picture);
+            let s = read();
+            assert_eq!((s.presenter, s.frames_presented), (None, 1));
+            assert_eq!((s.write_errors, preview.failed), (errors, errors));
+            let why = s.last_error.unwrap();
+            assert!(
+                why.contains("card0-HDMI-A-1") && why.contains("/no/such/fb"),
+                "{why}"
+            );
         }
     }
 
-    /// vstack#119: video.json reads layout 3 like the other pictures: a showing is one presented
-    /// picture, a failed one is one write error.
+    /// A monitor whose card is refused: video.json has its framebuffer and what shows the picture.
     #[test]
-    fn a_layout_3_turn_counts_once_for_video_json() {
-        let status = DisplayStatus::following(crate::preview_tap::PreviewSwitch::new());
-        let read = |s: &DisplayStatus| {
-            let s = s.snapshot(Instant::now());
-            let drawing = s.drawing();
-            (s.frames_presented, s.write_errors, s.last_error, drawing)
+    fn video_json_has_the_framebuffer_of_the_monitor_that_is_there() {
+        let status = DisplayStatus::default();
+        let drm = connector("connected", "enabled");
+        let open = || {
+            let file = tempfile::tempfile()?;
+            Ok(crate::display::FramebufferDisplay::over(file, 2, 2, 8))
         };
-        let mut failed = 0;
-        note_layout_turn(&status, Ok(()), &mut failed);
-        assert_eq!((read(&status), failed), ((1, 0, None, true), 0));
-        for n in 1..=2 {
-            note_layout_turn(&status, Err(anyhow::anyhow!("fb0 gone")), &mut failed);
-            let (presented, errors, last, _) = read(&status);
-            assert_eq!((presented, errors, failed), (1, n, n));
-            assert_eq!(last.as_deref(), Some("fb0 gone"));
-        }
+        let mut preview = Preview {
+            screen: OperatorScreen::with_card(
+                Box::new(open),
+                Box::new(|_| anyhow::bail!("another program has it")),
+            ),
+            ..Preview::new("/dev/fb7", drm.path().to_str().unwrap(), &status)
+        };
+        preview.look(Instant::now());
+        preview.show(&[Part::Black(Rect {
+            x: 0,
+            y: 0,
+            w: 2,
+            h: 2,
+        })]);
+        let s = status.snapshot(Instant::now());
+        assert_eq!((s.connected(), s.drawing()), (true, true));
+        assert_eq!(s.presenter, Some(ShownBy::Fbdev));
+        let fb = s.framebuffer.unwrap();
+        assert_eq!(
+            (fb.device.as_str(), fb.width, fb.height),
+            ("/dev/fb7", 2, 2)
+        );
     }
 }
 
