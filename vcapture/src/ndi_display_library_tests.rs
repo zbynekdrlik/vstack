@@ -46,13 +46,13 @@ fn stand_in(folder: &Path) {
         }}
         void *NDIlib_recv_create_v3(void *settings) {{
             note("start");
-            tell("colour", "w", *(int *)((char *)settings + 16) ? "UYVY" : "BGRX");
+            char colour[12];
+            snprintf(colour, sizeof colour, "%d", *(int *)((char *)settings + 16));
+            tell("colour", "w", colour);
             pictures = 0;
             return HERE("no-receiver") ? 0 : DATA;
         }}
-        int NDIlib_recv_capture_v3(void *r, picture *p, void *a, void *m, uint32_t ms) {{
-            usleep(5000);
-            tell("asked", "a", ".");
+        static int look(picture *p) {{
             if (HERE("dark")) return 0;
             if (++pictures <= 2) note(pictures == 1 ? "first" : "second");
             memset(p, 0, sizeof *p);
@@ -60,7 +60,19 @@ fn stand_in(folder: &Path) {
             p->width = 64; p->height = 36; p->stride = 64 * 4; p->data = DATA;
             memcpy(&p->fourcc, "BGRX", 4);
             p->rate_n = 30; p->rate_d = 1; p->format = 1;
+            p->timecode = pictures;
             return 1;
+        }}
+        int NDIlib_recv_capture_v3(void *r, picture *p, void *a, void *m, uint32_t ms) {{
+            usleep(5000);
+            tell("queue", "a", ".");
+            return look(p);
+        }}
+        void *NDIlib_framesync_create(void *r) {{ return r; }}
+        void NDIlib_framesync_capture_video(void *s, picture *p, int format) {{
+            tell("asked", "a", ".");
+            memset(p, 0, sizeof *p);
+            look(p);
         }}
         "#,
         here = folder.display()
@@ -82,6 +94,8 @@ fn stand_in(folder: &Path) {
         "recv_free_audio_v3",
         "recv_send_metadata",
         "recv_get_performance",
+        "framesync_destroy",
+        "framesync_free_video",
     ] {
         code += &format!("long NDIlib_{name}(void) {{ return 1; }}\n");
     }
@@ -211,18 +225,22 @@ impl Bench {
 }
 
 /// vstack#205: the tiles decoded all 30 pictures a second and had each converted whole to BGRX, a third
-/// of a core of the camera's box.
+/// of a core of the camera's box. Taken from the queue every 100 ms a picture would be the oldest one
+/// there, up to a third of a second late.
 #[test]
-fn the_tiles_ask_for_ten_pictures_a_second_and_for_no_conversion() {
+fn the_tiles_ask_for_the_picture_there_is_ten_times_a_second_and_for_no_conversion() {
     let b = Bench::new();
     b.run(|| {
         b.shows();
-        let before = b.asked();
+        let (before, begun) = (b.asked(), Instant::now());
         std::thread::sleep(Duration::from_secs(1));
         let asked = b.asked() - before;
-        assert!((3..=11).contains(&asked), "{asked}");
+        let most = begun.elapsed().as_millis() as usize / 100 + 1;
+        assert!((3..=most).contains(&asked), "{asked} of {most}");
     });
-    assert_eq!(b.told("colour"), "UYVY");
+    // UYVY_BGRA, Processing.NDI.Recv.h
+    assert_eq!(b.told("colour"), "1");
+    assert_eq!(b.told("queue"), "");
 }
 
 /// Without its file there is no picture on the monitor, the reason is known, and it comes when the file
