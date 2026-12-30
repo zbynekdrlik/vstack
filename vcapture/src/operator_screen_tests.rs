@@ -424,7 +424,7 @@ fn the_first_monitor_of_a_box_gets_the_picture_in_its_own_size() {
     assert_eq!((rig.asked(), screen.presenter()), (1, KMS));
 }
 
-/// A framebuffer that comes in another size than the pages in memory, before its monitor is lit.
+/// A framebuffer that comes in another size than the pages in memory, and its monitor is gone again.
 #[test]
 fn the_pages_in_memory_have_the_size_of_the_last_framebuffer() {
     let rig = Rig::default();
@@ -436,11 +436,77 @@ fn the_pages_in_memory_have_the_size_of_the_last_framebuffer() {
     screen.show(&[all(&[1; 16])], now).unwrap();
     assert_eq!(screen.presenter(), MEMORY);
     let drm = Drm::new();
-    drm.set("card0-HDMI-A-1", "connected\n", "disabled\n");
+    drm.set("card0-HDMI-A-1", "disconnected\n", "disabled\n");
     *rig.no_fb.lock().unwrap() = false;
     screen.look_at_monitors(drm.dir());
     screen.show(&[all(&[2; 16])], now).unwrap();
     assert_eq!(in_memory(&screen), Some([vec![2; 16], vec![0; 16]]));
+}
+
+/// The kernel leaves a monitor dark that is plugged in while a program has the card (vstack#178). It
+/// is asked to light it when the card is taken, so a dark monitor gets the picture too.
+#[test]
+fn a_monitor_that_the_kernel_left_dark_gets_the_picture() {
+    let rig = Rig::default();
+    let (mut screen, _fb) = rig.screen();
+    let now = Instant::now();
+    let drm = Drm::new();
+    drm.set("card0-HDMI-A-1", "connected\n", "enabled\n");
+    screen.look_at_monitors(drm.dir());
+    screen.show(&[all(&[1; 16])], now).unwrap();
+    // moved to the other connector
+    drm.set("card0-HDMI-A-1", "disconnected\n", "disabled\n");
+    drm.set("card0-HDMI-A-2", "connected\n", "disabled\n");
+    assert_eq!(screen.look_at_monitors(drm.dir()), Some(vec![]));
+    screen.show(&[all(&[2; 16])], now).unwrap();
+    assert_eq!((rig.asked(), screen.presenter()), (2, KMS));
+}
+
+/// Another program has the card and the monitor stays dark: that is a fault, and no picture shown.
+#[test]
+fn a_monitor_that_stays_dark_is_a_fault() {
+    let rig = Rig::default();
+    *rig.refuse.lock().unwrap() = Some("another program has it");
+    let (mut screen, fb) = rig.screen();
+    let now = Instant::now();
+    let drm = Drm::new();
+    drm.set("card0-HDMI-A-2", "connected\n", "disabled\n");
+    screen.look_at_monitors(drm.dir());
+    let failed = screen.show(&[all(&[1; 16])], now).unwrap_err();
+    assert_eq!(
+        failed.to_string(),
+        "the monitor on card0-HDMI-A-2 is dark: the graphics card cannot be taken: another program has it"
+    );
+    assert_eq!((read(&fb), screen.presenter()), ([1; 16], None));
+    // lit by now: the picture is on it
+    drm.set("card0-HDMI-A-2", "connected\n", "enabled\n");
+    screen.look_at_monitors(drm.dir());
+    screen.show(&[all(&[2; 16])], now).unwrap();
+    assert_eq!((rig.asked(), screen.presenter()), (1, FBDEV));
+}
+
+/// What had the last picture says nothing of a monitor that came or went since, also while no new
+/// picture arrives.
+#[test]
+fn a_monitor_that_comes_or_goes_leaves_no_old_presenter() {
+    let rig = Rig::default();
+    *rig.refuse.lock().unwrap() = Some("another program has it");
+    let (mut screen, _fb) = rig.screen();
+    let now = Instant::now();
+    let drm = Drm::new();
+    drm.set("card0-HDMI-A-1", "disconnected\n", "disabled\n");
+    screen.look_at_monitors(drm.dir());
+    screen.show(&[all(&[1; 16])], now).unwrap();
+    screen.look_at_monitors(drm.dir());
+    assert_eq!(screen.presenter(), MEMORY);
+    drm.set("card0-HDMI-A-1", "connected\n", "enabled\n");
+    screen.look_at_monitors(drm.dir());
+    assert_eq!(screen.presenter(), None);
+    screen.show(&[all(&[2; 16])], now).unwrap();
+    assert_eq!(screen.presenter(), FBDEV);
+    drm.set("card0-HDMI-A-1", "disconnected\n", "disabled\n");
+    screen.look_at_monitors(drm.dir());
+    assert_eq!(screen.presenter(), None);
 }
 
 /// Where the picture goes is in the log, once for each change, a fault as a warning.

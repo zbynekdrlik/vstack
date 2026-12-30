@@ -213,6 +213,38 @@ impl Bench {
     }
 }
 
+/// The interkom without a library has no picture to show: the monitors are looked at all the same, at
+/// each try (review of vstack#207).
+#[test]
+fn a_monitor_is_seen_while_there_is_no_library() {
+    let b = Bench::new();
+    b.remove(OURS);
+    let drm = tempfile::tempdir().unwrap();
+    let monitor = drm.path().join("card0-HDMI-A-1");
+    std::fs::create_dir(&monitor).unwrap();
+    std::fs::write(monitor.join("status"), "connected").unwrap();
+    std::fs::write(monitor.join("enabled"), "enabled").unwrap();
+    let status = DisplayStatus::default();
+    let running = Arc::new(AtomicBool::new(true));
+    let tap = PreviewTap::new(crate::preview_tap::PreviewSwitch::new());
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let connectors = drm.path().to_str().unwrap();
+            let preview = Preview::new("/no/such/fb", connectors, &status);
+            run_preview(preview, b.feed.clone(), &running, &tap);
+        });
+        let begun = Instant::now();
+        let seen = || status.snapshot(Instant::now()).connected();
+        while !seen() && begun.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let seen = seen();
+        running.store(false, Ordering::Relaxed);
+        assert!(seen);
+    });
+    assert!(b.feed.library.problem().is_some());
+}
+
 /// vstack#207: a monitor of another size gets its tiles from the receiver that runs.
 #[test]
 fn the_tiles_are_cut_anew_for_a_monitor_of_another_size() {

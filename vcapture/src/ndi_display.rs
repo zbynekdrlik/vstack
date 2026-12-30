@@ -640,8 +640,15 @@ pub fn run_display_loop(
         config.source_name
     );
     let device = config.fb_device.clone();
-    let mut preview = Preview::new(&device, DRM_CLASS_DIR, &status);
+    let preview = Preview::new(&device, DRM_CLASS_DIR, &status);
+    run_preview(preview, Feed { config, library }, &running, &tap);
+    tracing::info!("NDI display stopped");
+    Ok(())
+}
 
+/// The pictures the switch asks for, on `preview`, until `running` ends.
+fn run_preview(mut preview: Preview, feed: Feed, running: &Arc<AtomicBool>, tap: &PreviewTap) {
+    let status = preview.status;
     // #1362: the last preview-source resolution LOGGED — persists across reconnects so the
     // "resolved to" / ambiguity line is logged once per change, not once per retry.
     let mut last_resolution: Option<PreviewResolution> = None;
@@ -650,7 +657,6 @@ pub fn run_display_loop(
 
     // vstack#119: layout 3's tile thread, started at its first showing and kept for the loop.
     let mut tile_feed: Option<TileFeed> = None;
-    let feed = Feed { config, library };
 
     // Outer reconnection loop - keeps trying to connect/reconnect
     while running.load(Ordering::Relaxed) {
@@ -658,12 +664,12 @@ pub fn run_display_loop(
             // Issue 1501: a double press put the local camera on the preview: no NDI receiver
             // meanwhile.
             PreviewSource::Local => {
-                render_local_preview(&mut preview, &tap, &running);
+                render_local_preview(&mut preview, tap, running);
                 continue;
             }
             // vstack#119: layout 3 runs its own NDI receiver for the tiles.
             PreviewSource::CameraAndInfo => {
-                render_camera_info(&mut preview, &tap, &running, &feed, &mut tile_feed);
+                render_camera_info(&mut preview, tap, running, &feed, &mut tile_feed);
                 continue;
             }
             PreviewSource::Strih => {}
@@ -676,7 +682,7 @@ pub fn run_display_loop(
         let mut receiver = match connect_preview_receiver(
             &feed,
             RecvColor::default(),
-            &running,
+            running,
             Some(&mut preview),
             &mut last_resolution,
             &mut last_strih_lan,
@@ -807,7 +813,7 @@ pub fn run_display_loop(
         let stays = tap.switch().source() == PreviewSource::Strih;
         if running.load(Ordering::Relaxed) && stays {
             tracing::info!("NDI display: disconnected, will reconnect in 2s...");
-            sleep_while(&running, Duration::from_secs(2));
+            sleep_while(running, Duration::from_secs(2));
         }
     }
 
@@ -817,8 +823,6 @@ pub fn run_display_loop(
             tracing::error!("preview: the layout 3 tile thread had panicked");
         }
     }
-    tracing::info!("NDI display stopped");
-    Ok(())
 }
 
 /// Apply low-priority settings for the display thread
