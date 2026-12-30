@@ -256,7 +256,8 @@ impl<P: Pages + Display> OperatorScreen<P> {
     /// picture takes the card anew.
     pub fn look_at_monitors(&mut self, drm_class_dir: &str) -> Option<Vec<String>> {
         let plugged = plugged_connectors(drm_class_dir);
-        if self.plugged != plugged {
+        let changed = self.plugged != plugged;
+        if changed {
             self.let_go();
             self.shown = None;
             self.ask_at = None;
@@ -266,6 +267,10 @@ impl<P: Pages + Display> OperatorScreen<P> {
             self.open_fb();
         }
         self.lit = connected_connectors(drm_class_dir);
+        // not left to the next picture, which may be long in coming
+        if changed && self.plugged != self.lit {
+            self.light_up();
+        }
         self.say_where();
         self.lit.clone()
     }
@@ -273,13 +278,18 @@ impl<P: Pages + Display> OperatorScreen<P> {
     /// Where the pictures go, once for each change.
     fn say_where(&mut self) {
         let fault = self.out_of_reach();
-        let to = match (&fault, &self.plugged) {
-            (Some(why), _) => why.clone(),
-            (None, Some(m)) if m.is_empty() => {
+        let to = match (&fault, &self.plugged, &self.lit) {
+            (Some(why), ..) => why.clone(),
+            (None, Some(there), _) if there.is_empty() => {
                 "no monitor; the picture is drawn into memory (vstack#207)".to_string()
             }
-            (None, Some(m)) => format!("the picture goes to the monitor on {}", m.join(", ")),
-            (None, None) => "the monitors cannot be read".to_string(),
+            (None, Some(there), Some(lit)) if lit.is_empty() => {
+                format!("the monitor on {} is not lit yet", there.join(", "))
+            }
+            (None, _, Some(lit)) => {
+                format!("the picture goes to the monitor on {}", lit.join(", "))
+            }
+            (None, _, None) => "the monitors cannot be read".to_string(),
         };
         if self.said.as_ref() == Some(&to) {
             return;
@@ -291,12 +301,17 @@ impl<P: Pages + Display> OperatorScreen<P> {
         self.said = Some(to);
     }
 
-    fn ask_for_the_card(&mut self, now: Instant) {
-        // The console's outputs are what is taken over, and a monitor that was plugged in while a
-        // program had the card is lit by the kernel only when it is asked to.
+    /// Ask the kernel to light its console's outputs: one with a monitor that was plugged in while a
+    /// program had the card is dark until then.
+    fn light_up(&self) {
         if let Ok(Err(e)) = self.fb.as_ref().map(FramebufferDisplay::light_up) {
             tracing::debug!("preview: the console's outputs were not lit: {e:#}");
         }
+    }
+
+    fn ask_for_the_card(&mut self, now: Instant) {
+        // the console's outputs are what is taken over
+        self.light_up();
         match (self.take)(self.size) {
             Ok(pages) => {
                 tracing::info!(
