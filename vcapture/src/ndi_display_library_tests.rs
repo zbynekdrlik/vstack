@@ -32,6 +32,13 @@ fn stand_in(folder: &Path) {
             fprintf(log, "%s%s\n", what, HERE("mark") ? " marked" : "");
             fclose(log);
         }}
+        static void tell(const char *file, const char *how, const char *what) {{
+            char path[4096];
+            snprintf(path, sizeof path, "{here}/%s", file);
+            FILE *to = fopen(path, how);
+            fputs(what, to);
+            fclose(to);
+        }}
         const source *NDIlib_find_get_current_sources(void *f, uint32_t *n) {{
             usleep(5000);
             *n = !HERE("gone");
@@ -39,11 +46,13 @@ fn stand_in(folder: &Path) {
         }}
         void *NDIlib_recv_create_v3(void *settings) {{
             note("start");
+            tell("colour", "w", *(int *)((char *)settings + 16) ? "UYVY" : "BGRX");
             pictures = 0;
             return HERE("no-receiver") ? 0 : DATA;
         }}
         int NDIlib_recv_capture_v3(void *r, picture *p, void *a, void *m, uint32_t ms) {{
             usleep(5000);
+            tell("asked", "a", ".");
             if (HERE("dark")) return 0;
             if (++pictures <= 2) note(pictures == 1 ? "first" : "second");
             memset(p, 0, sizeof *p);
@@ -178,6 +187,15 @@ impl Bench {
         std::fs::remove_file(self.dir.path().join(file)).unwrap();
     }
 
+    /// The pictures that the library was asked for, each of which it would decode.
+    fn asked(&self) -> usize {
+        self.told("asked").len()
+    }
+
+    fn told(&self, file: &str) -> String {
+        std::fs::read_to_string(self.dir.path().join(file)).unwrap_or_default()
+    }
+
     fn log(&self) -> String {
         std::fs::read_to_string(self.dir.path().join(format!("{OURS}.log"))).unwrap_or_default()
     }
@@ -190,6 +208,21 @@ impl Bench {
             other => panic!("{other:?}"),
         }
     }
+}
+
+/// vstack#205: the tiles decoded all 30 pictures a second and had each converted whole to BGRX, a third
+/// of a core of the camera's box.
+#[test]
+fn the_tiles_ask_for_ten_pictures_a_second_and_for_no_conversion() {
+    let b = Bench::new();
+    b.run(|| {
+        b.shows();
+        let before = b.asked();
+        std::thread::sleep(Duration::from_secs(1));
+        let asked = b.asked() - before;
+        assert!((3..=11).contains(&asked), "{asked}");
+    });
+    assert_eq!(b.told("colour"), "UYVY");
 }
 
 /// Without its file there is no picture on the monitor, the reason is known, and it comes when the file

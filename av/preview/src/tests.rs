@@ -396,6 +396,99 @@ fn a_row_is_converted_whole_when_its_bytes_reach_the_last_column() {
     assert_eq!(Columns::new(Format::Yuyv, 3, &[]).unwrap().need, 0);
 }
 
+/// The row that `draw_scaled` converts for `to_w` columns out of `from_w`, and how much of it goes
+/// four pixels at a time.
+fn row_at_once(fourcc: u32, width: u32, from_w: u32, to_w: u32) -> (Vec<[u8; 4]>, usize) {
+    let format = Format::of(fourcc);
+    let xs: Vec<u32> = (0..to_w).map(|dx| dx * from_w / to_w).collect();
+    let columns = Columns::new(format, width, &xs).unwrap();
+    let mut out = vec![[0u8; 4]; to_w as usize];
+    let line = noise(width as usize * 2, fourcc);
+    let done = columns.convert_fours(&line, &mut out);
+    (out, done)
+}
+
+/// vstack#205: pixel by pixel the camera's picture took 10.9 ms on the cameras' processor.
+#[test]
+fn the_camera_and_the_tiles_are_converted_four_pixels_at_a_time() {
+    for fourcc in [YUYV, UYVY] {
+        // the camera, three quarters of 1920
+        assert_eq!(row_at_once(fourcc, 1920, 1920, 1440).1, 1440);
+        // a tile, half of the interkom's quadrant
+        assert_eq!(row_at_once(fourcc, 1920, 960, 480).1, 480);
+        // the last ones of a row that is no multiple of four are left to the single pixels
+        assert_eq!(row_at_once(fourcc, 1920, 1440, 1083).1, 1080);
+        // four pixels that lie further apart than one load of 16 bytes
+        assert_eq!(row_at_once(fourcc, 1920, 1920, 480).1, 0);
+        // a row shorter than one load
+        assert_eq!(row_at_once(fourcc, 8, 8, 8).1, 8);
+        assert_eq!(row_at_once(fourcc, 6, 6, 4).1, 0);
+    }
+}
+
+/// Every luma with many chromas, the ends of the range among them.
+#[test]
+fn four_pixels_at_a_time_give_the_same_codes_as_one() {
+    let some = || (0..=255u8).step_by(5);
+    for fourcc in [YUYV, UYVY] {
+        for (u, v) in some().flat_map(|u| some().map(move |v| (u, v))) {
+            let line: Vec<u8> = (0..=255u8)
+                .step_by(2)
+                .flat_map(|y| match Format::of(fourcc) {
+                    Format::Yuyv => [y, u, y + 1, v],
+                    _ => [u, y, v, y + 1],
+                })
+                .collect();
+            let xs: Vec<u32> = (0..256).collect();
+            let columns = Columns::new(Format::of(fourcc), 256, &xs).unwrap();
+            let mut out = vec![[0u8; 4]; 256];
+            assert_eq!(columns.convert_fours(&line, &mut out), 256);
+            for (y, got) in (0..=255u8).zip(&out) {
+                assert_eq!(*got, bt709(y, u, v), "y {y} u {u} v {v}");
+            }
+        }
+    }
+}
+
+/// The places each four pixels read, at the start and at the end of a row.
+#[test]
+fn four_pixels_read_their_own_places_and_nothing_past_the_row() {
+    // YUYV 12 wide (24 bytes), three quarters: columns 0 1 2 4, 5 6 8 9, and one of its own, 10
+    let xs: Vec<u32> = (0..9).map(|dx| dx * 12 / 9).collect();
+    let c = Columns::new(Format::Yuyv, 12, &xs).unwrap();
+    assert_eq!(c.fours.len(), 2);
+    assert_eq!(c.fours[0].at, 0);
+    let no = 0x80;
+    assert_eq!(
+        c.fours[0].yu,
+        [0, no, 1, no, 2, no, 1, no, 4, no, 5, no, 8, no, 9, no]
+    );
+    assert_eq!(
+        c.fours[0].yv,
+        [0, no, 3, no, 2, no, 3, no, 4, no, 7, no, 8, no, 11, no]
+    );
+    // from byte 8 on: 16 bytes end with the row
+    assert_eq!(c.fours[1].at, 8);
+    assert_eq!(
+        c.fours[1].yu,
+        [2, no, 1, no, 4, no, 5, no, 8, no, 9, no, 10, no, 9, no]
+    );
+    // UYVY 10 wide, one to one: columns 4 to 7 begin at byte 8, and the row ends at byte 20
+    let xs: Vec<u32> = (0..10).collect();
+    let c = Columns::new(Format::Uyvy, 10, &xs).unwrap();
+    assert_eq!(c.need, 20);
+    assert_eq!(c.fours.iter().map(|f| f.at).collect::<Vec<_>>(), [0, 4]);
+    assert_eq!(
+        c.fours[1].yv,
+        [5, no, 6, no, 7, no, 6, no, 9, no, 10, no, 11, no, 10, no]
+    );
+    // RGB goes pixel by pixel
+    assert!(Columns::new(Format::Bgra, 10, &xs)
+        .unwrap()
+        .fours
+        .is_empty());
+}
+
 #[test]
 fn each_tile_shows_its_interkom_quadrant_halved() {
     // a 16x8 interkom: quadrant tags 1 TL, 2 TR, 3 BL, 4 BR; pixel = [x, y, tag]
@@ -525,31 +618,19 @@ fn the_feeds_run_only_while_a_monitor_is_connected() {
     assert_eq!(feed_change(false, false), FeedChange::Keep);
 }
 
+/// vstack#205: a picture that is not asked for is not decoded, so the tiles ask ten times a second.
 #[test]
-fn tiles_are_cut_at_most_every_25_ms() {
+fn a_tile_picture_is_asked_for_every_100_ms() {
     let t0 = Instant::now();
     let ms = |n| t0 + Duration::from_millis(n);
-    assert!(tile_due(None, t0));
-    assert!(!tile_due(Some(t0), ms(24)));
-    assert!(tile_due(Some(t0), ms(25)));
-    // a 60 fps interkom gives every second picture, a 30 fps one every picture
-    let cut = |every: u64| {
-        let mut last = None;
-        (0..60u64)
-            .filter(|i| {
-                let now = t0 + Duration::from_micros(i * every);
-                let due = tile_due(last, now);
-                if due {
-                    last = Some(now);
-                }
-                due
-            })
-            .count()
-    };
-    assert_eq!(cut(16_667), 30);
-    assert_eq!(cut(33_333), 60);
-    // a clock that went back cuts nothing until it passes the last cut
-    assert!(!tile_due(Some(ms(50)), ms(10)));
+    // the first at once
+    assert_eq!(tile_wait(None, t0), Duration::ZERO);
+    assert_eq!(tile_wait(Some(t0), t0), Duration::from_millis(100));
+    assert_eq!(tile_wait(Some(t0), ms(70)), Duration::from_millis(30));
+    assert_eq!(tile_wait(Some(t0), ms(100)), Duration::ZERO);
+    assert_eq!(tile_wait(Some(t0), ms(2000)), Duration::ZERO);
+    // a clock that went back waits no longer than between two
+    assert_eq!(tile_wait(Some(ms(50)), ms(10)), Duration::from_millis(100));
 }
 
 #[test]

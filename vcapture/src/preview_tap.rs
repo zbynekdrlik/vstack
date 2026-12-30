@@ -439,6 +439,30 @@ mod tests {
         assert_eq!(tap.counters(), (0, 0, 0));
     }
 
+    /// vstack#205: 4 MB a picture, 30 a second, beside the capture.
+    #[test]
+    fn the_display_takes_the_picture_s_own_memory_and_copies_nothing() {
+        let s = PreviewSwitch::new();
+        s.toggle();
+        let tap = PreviewTap::new(s);
+        let mut out = TapFrame::default();
+        let mut next = |tag| {
+            let f = frame(4, 2, 8, tag);
+            assert_eq!(tap.offer(&f, 4, 2, 8, YUYV), OfferResult::Stored);
+            assert_eq!(tap.offer(&f, 4, 2, 8, YUYV), OfferResult::Thinned);
+            assert!(tap.take_newer(&mut out));
+            assert_eq!(out.data, f);
+            // the older picture that lies in the slot now is not a newer one
+            assert!(!tap.take_newer(&mut out));
+            assert_eq!(out.data, f);
+            out.data.as_ptr()
+        };
+        let (first, second) = (next(1), next(50));
+        assert_ne!(first, second);
+        // the two change places from then on
+        assert_eq!((next(99), next(120)), (first, second));
+    }
+
     #[test]
     fn every_second_frame_is_stored_and_the_display_gets_the_newest() {
         let s = PreviewSwitch::new();
