@@ -1671,7 +1671,8 @@ impl NdiReceiver {
     }
 
     /// [`Self::capture_held`] for video only (vstack#119): no audio pointer, so the SDK drops the
-    /// source's audio instead of handing it over. For a consumer that only draws pictures.
+    /// source's audio instead of handing it over. For a consumer of every picture (vswitcher); one that
+    /// wants fewer takes [`Self::frame_sync`].
     pub fn capture_held_video(&mut self, timeout_ms: u32) -> Result<Option<HeldVideo>> {
         let mut video_frame: NDIlib_video_frame_v2_recv_t = unsafe { std::mem::zeroed() };
         let frame_type = unsafe {

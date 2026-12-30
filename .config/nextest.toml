@@ -31,10 +31,12 @@ test-threads = 2
 # caught (seen 21.12.2026: `replace run_power_button_loop with ()`). It still runs in `Test (cambox)`.
 # vstack#200: four tests of ndi-output wait 10 to 15 s each for what the tests in its src/ports.rs show in
 # two; the mutants of its ports are caught without them.
+# vstack#205: the tiles' reconnect waits 10 s, and their loop has no mutants (.cargo/mutants.toml).
 default-filter = '''
 not test(/jxs_resend_bench::/) & not (
     (binary_id(vcapture::it) & test(=build_id_1593::a_git_checkout_build_names_its_own_commit_1593))
   | (binary_id(vcapture) & test(=asrc_bench::tests::per_window_level_mean_kills_tick_sawtooth_rate_chatter_1367))
+  | (binary_id(vcapture) & test(=ndi_display::library_tests::tiles_that_stand_still_for_ten_seconds_connect_anew))
   | (binary_id(vcapture) & test(=asrc_bench::tests::realtime_compensator_holds_buffer_level_with_integral_1335))
   | (binary_id(vcapture) & test(=asrc_stamp_bench::a_stamped_source_does_not_drift_over_eight_hours_1425))
   | (binary_id(vcapture) & test(=asrc_stamp_bench::a_stamped_source_holds_av_at_every_buffering_and_launch_phase_1425))

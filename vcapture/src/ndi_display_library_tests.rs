@@ -54,7 +54,7 @@ fn stand_in(folder: &Path) {
         }}
         static int look(picture *p) {{
             if (HERE("dark")) return 0;
-            if (++pictures <= 2) note(pictures == 1 ? "first" : "second");
+            if (!HERE("still") && ++pictures <= 2) note(pictures == 1 ? "first" : "second");
             memset(p, 0, sizeof *p);
             memset(DATA, {GREY}, sizeof DATA);
             p->width = 64; p->height = 36; p->stride = 64 * 4; p->data = DATA;
@@ -241,6 +241,19 @@ fn the_tiles_ask_for_the_picture_there_is_ten_times_a_second_and_for_no_conversi
     // UYVY_BGRA, Processing.NDI.Recv.h
     assert_eq!(b.told("colour"), "1");
     assert_eq!(b.told("queue"), "");
+}
+
+/// A source that went away leaves its last picture in the library, which gives it again and again.
+#[test]
+fn tiles_that_stand_still_for_ten_seconds_connect_anew() {
+    let b = Bench::new();
+    b.run(|| {
+        b.shows();
+        b.put("still");
+        until(|| b.log().matches("start").count() == 2);
+        b.remove("still");
+        b.shows();
+    });
 }
 
 /// Without its file there is no picture on the monitor, the reason is known, and it comes when the file

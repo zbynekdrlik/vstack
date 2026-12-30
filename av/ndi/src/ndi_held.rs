@@ -61,11 +61,11 @@ type BackToSync = (
     *mut c_void,
 );
 
-/// A video frame still in the SDK's buffer, freed (`recv_free_video_v2`) when dropped.
+/// A video frame still in the SDK's buffer, given back when dropped.
 pub struct HeldVideo {
     recv: Arc<RecvInstance>,
-    /// Where it goes back to instead of the receiver. Such a frame stays within
-    /// [`super::FrameSync::look`].
+    /// Where it goes back to; `None` is the receiver (`recv_free_video_v2`). A frame of a frame sync
+    /// stays within [`super::FrameSync::look`].
     sync: Option<BackToSync>,
     frame: NDIlib_video_frame_v2_recv_t,
     len: usize,
