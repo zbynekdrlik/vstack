@@ -84,6 +84,8 @@ jobs:
         run: cargo nextest run --locked -p svt-jpegxs-sys
       - name: Run tests (rig-core)
         run: cargo nextest run --locked -p rig-core --all-features
+      - name: Run tests (rig-computer)
+        run: cargo nextest run --locked -p rig-computer
       # Without a limit, as for a program that uses it. Under one its tests see only that nothing is kept.
       - name: Run tests (rig-memory)
         run: |

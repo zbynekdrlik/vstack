@@ -1,0 +1,15 @@
+[package]
+name = "rig-computer"
+version.workspace = true
+edition.workspace = true
+description = "How busy and how hot the processor and the graphics card of a computer are (vstack#203)"
+license.workspace = true
+publish = false
+
+[dependencies]
+nvml-wrapper = "0.13"
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+tracing-subscriber = "0.3"

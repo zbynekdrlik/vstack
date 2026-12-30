@@ -31,6 +31,9 @@ exclude_globs = [
   # library's settings and the packets' queue are mutated and tested.
   "av/encode/src/vulkan/device.rs", "av/encode/src/vulkan/encoder.rs", "av/encode/src/vulkan/image.rs", "av/encode/src/vulkan/load.rs",
   "av/encode/tests/card/**", "av/encode/examples/**",
+  # vstack#203, device-bound, not equivalent: the questions to NVIDIA's card, which CI has not.
+  # `rig/computer/tests/this_computer.rs` asks them on dev1.
+  "rig/computer/src/nvidia.rs", "rig/computer/examples/**",
   # vstack#131: another author's code, unchanged but for vendor/pixelforge.patch, which the card's
   # tests run.
   "vendor/pixelforge/**",
