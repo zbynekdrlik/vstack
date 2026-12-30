@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::capture_power::{sleep_as_long_as, sleep_while};
 use crate::display::{connected_connectors, FramebufferDisplay};
 use crate::display_status::{DisplayPhase, DisplayStatus};
-use crate::ndi::{HeldVideo, NdiFinder, ReceivedFrame, RecvColor, RecvOptions};
+use crate::ndi::{NdiFinder, ReceivedFrame, RecvColor, RecvOptions};
 use crate::ndi_library_choice::{NdiLibraryChoice, Receiver};
 use crate::operator_screen::OperatorScreen;
 use crate::preview_layout::{
@@ -332,35 +332,37 @@ fn run_tile_feed(
             "preview: layout 3 tiles from '{}' (vstack#119)",
             receiver.source_name()
         );
-        let (mut last_frame, mut last_cut) = (Instant::now(), None);
+        // the picture there is, and nothing decoded that is not taken
+        let mut pictures = match receiver.0.ndi.frame_sync() {
+            Ok(pictures) => pictures,
+            Err(e) => {
+                tracing::warn!("preview: layout 3 tiles: {}, retrying in 5 s", e);
+                sleep_as_long_as(wanted, Duration::from_secs(5));
+                continue;
+            }
+        };
+        let (mut last_new, mut last_look) = (Instant::now(), None);
         while wanted() {
-            // a picture nobody asks for is not decoded
-            std::thread::sleep(tile_wait(last_cut, Instant::now()));
-            let asked = Instant::now();
-            match receiver.held(100) {
-                Ok(Some(v)) => {
-                    (last_frame, last_cut) = (Instant::now(), Some(asked));
-                    let picture = Picture {
-                        data: v.data(),
-                        width: v.width(),
-                        height: v.height(),
-                        stride: v.stride(),
-                        fourcc: v.fourcc(),
-                    };
-                    row.resize(stride * rows, 0);
-                    draw_tiles(&picture, &lay, &mut row, stride);
-                    drop(v);
-                    tiles.put(&mut row);
-                }
-                Ok(None) if last_frame.elapsed() < Duration::from_secs(10) => {}
-                Ok(None) => {
-                    tracing::warn!("preview: layout 3 tiles: no frame for 10 s, reconnecting");
-                    break;
-                }
-                Err(e) => {
-                    tracing::warn!("preview: layout 3 tiles: {}, reconnecting", e);
-                    break;
-                }
+            std::thread::sleep(tile_wait(last_look, Instant::now()));
+            last_look = Some(Instant::now());
+            row.resize(stride * rows, 0);
+            let drawn = pictures.look(|v| {
+                let picture = Picture {
+                    data: v.data(),
+                    width: v.width(),
+                    height: v.height(),
+                    stride: v.stride(),
+                    fourcc: v.fourcc(),
+                };
+                draw_tiles(&picture, &lay, &mut row, stride);
+            });
+            receiver.0.goes_on(drawn.is_some());
+            if drawn.is_some() {
+                tiles.put(&mut row);
+                last_new = Instant::now();
+            } else if last_new.elapsed() >= Duration::from_secs(10) {
+                tracing::warn!("preview: layout 3 tiles: no frame for 10 s, reconnecting");
+                break;
             }
         }
     }
@@ -672,12 +674,6 @@ impl PreviewReceiver<'_> {
 
     fn frame(&mut self, timeout_ms: u32) -> Result<Option<ReceivedFrame>> {
         let got = self.0.ndi.capture_frame(timeout_ms)?;
-        self.0.goes_on(got.is_some());
-        Ok(got)
-    }
-
-    fn held(&mut self, timeout_ms: u32) -> Result<Option<HeldVideo>> {
-        let got = self.0.ndi.capture_held_video(timeout_ms)?;
         self.0.goes_on(got.is_some());
         Ok(got)
     }

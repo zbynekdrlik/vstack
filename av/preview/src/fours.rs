@@ -31,7 +31,11 @@ pub(crate) fn fours(groups: &[(usize, usize)], u: usize, need: usize) -> Vec<Fou
         let at = px[0].0.min(need.checked_sub(LOAD)?);
         let (mut yu, mut yv) = ([ZERO; LOAD], [ZERO; LOAD]);
         for (i, &(pair, luma)) in px.iter().enumerate() {
-            let place = |byte: usize| byte.checked_sub(at).filter(|&b| b < LOAD).map(|b| b as u8);
+            let place = |byte: usize| {
+                byte.checked_sub(at)
+                    .filter(|b| (0..LOAD).contains(b))
+                    .map(|b| b as u8)
+            };
             (yu[i * 4], yu[i * 4 + 2]) = (place(luma)?, place(pair + u)?);
             (yv[i * 4], yv[i * 4 + 2]) = (place(luma)?, place(pair + u + 2)?);
         }
@@ -61,11 +65,12 @@ fn convert_ssse3(fours: &[Four], line: &[u8], out: &mut [[u8; 4]]) -> usize {
         unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) }
     }
     // factors for a pair of 16 bit numbers: the first is a pixel's Y, the second its U or V
-    let pair = |y: i32, c: i32| _mm_set1_epi32(c << 16 | y);
+    let pair =
+        |y: i32, c: i32| _mm_unpacklo_epi16(_mm_set1_epi16(y as i16), _mm_set1_epi16(c as i16));
     // what the limited range's zeros (Y 16, U and V 128) and the rounding add
     let sum = |c: i32| _mm_set1_epi32(HALF - 16 * KY - 128 * c);
     let (y_rv, zero_r) = (pair(KY, KRV), sum(KRV));
-    let (y_gu, only_gv, zero_g) = (pair(KY, KGU & 0xffff), pair(0, KGV), sum(KGU + KGV));
+    let (y_gu, only_gv, zero_g) = (pair(KY, KGU), pair(0, KGV), sum(KGU + KGV));
     // U's factor for blue is too large for 16 bits: half of it, twice
     let (y_bu, only_bu, zero_b) = (pair(KY, KBU / 2), pair(0, KBU / 2), sum(KBU));
     let opaque = _mm_set1_epi32(255);

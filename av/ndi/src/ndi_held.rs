@@ -55,9 +55,18 @@ fn readable_len(f: &NDIlib_video_frame_v2_recv_t) -> usize {
     }
 }
 
+/// The function that takes back a frame of a frame sync, and that frame sync.
+type BackToSync = (
+    unsafe extern "C" fn(*mut c_void, *mut NDIlib_video_frame_v2_recv_t),
+    *mut c_void,
+);
+
 /// A video frame still in the SDK's buffer, freed (`recv_free_video_v2`) when dropped.
 pub struct HeldVideo {
     recv: Arc<RecvInstance>,
+    /// Where it goes back to instead of the receiver. Such a frame stays within
+    /// [`super::FrameSync::look`].
+    sync: Option<BackToSync>,
     frame: NDIlib_video_frame_v2_recv_t,
     len: usize,
 }
@@ -68,14 +77,17 @@ unsafe impl Send for HeldVideo {}
 unsafe impl Sync for HeldVideo {}
 
 impl HeldVideo {
-    /// Hold `frame` from `recv`'s capture; an unreadable one ([`readable_len`]) is freed at once.
+    /// Hold `frame` from `recv`'s capture, or from that of its frame sync `sync`; an unreadable one
+    /// ([`readable_len`]) is freed at once.
     pub(super) fn hold(
         recv: &Arc<RecvInstance>,
         frame: NDIlib_video_frame_v2_recv_t,
+        sync: Option<BackToSync>,
     ) -> Option<Self> {
         let len = readable_len(&frame);
         let held = Self {
             recv: Arc::clone(recv),
+            sync,
             frame,
             len,
         };
@@ -157,6 +169,12 @@ impl HeldVideo {
 
 impl Drop for HeldVideo {
     fn drop(&mut self) {
-        unsafe { (self.recv.lib.recv_free_video_v2)(self.recv.ptr, &self.frame) };
+        // SAFETY: the frame came from there and was not freed yet.
+        unsafe {
+            match self.sync {
+                Some((free, sync)) => free(sync, &mut self.frame),
+                None => (self.recv.lib.recv_free_video_v2)(self.recv.ptr, &self.frame),
+            }
+        };
     }
 }

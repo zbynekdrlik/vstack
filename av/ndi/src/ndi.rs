@@ -342,6 +342,7 @@ struct NdiLib {
     recv_free_audio_v3: NDIlib_recv_free_audio_v3_fn,
     recv_send_metadata: NDIlib_recv_send_metadata_fn,
     recv_get_performance: NDIlib_recv_get_performance_fn,
+    framesync: Option<FrameSyncFns>,
 }
 
 impl NdiLib {
@@ -410,6 +411,8 @@ impl NdiLib {
                 .get::<NDIlib_recv_get_performance_fn>(b"NDIlib_recv_get_performance")
                 .context("NDIlib_recv_get_performance not found")?;
 
+            let framesync = FrameSyncFns::of(&library);
+
             // Initialize NDI
             if !initialize() {
                 anyhow::bail!("NDIlib_initialize failed");
@@ -435,6 +438,7 @@ impl NdiLib {
                 recv_free_audio_v3,
                 recv_send_metadata,
                 recv_get_performance,
+                framesync,
             })
         }
     }
@@ -1326,6 +1330,11 @@ mod held;
 pub use held::HeldVideo;
 use held::RecvInstance;
 
+#[path = "ndi_frame_sync.rs"]
+mod frame_sync;
+pub use frame_sync::FrameSync;
+use frame_sync::FrameSyncFns;
+
 /// What [`NdiReceiver::capture_held`] got: the video still in the SDK's buffer.
 pub enum Held {
     Video(HeldVideo),
@@ -1726,7 +1735,7 @@ impl NdiReceiver {
     /// library's own form ([`RecvColor::UyvyUyva`]): [`Self::refused`] names it.
     fn lend(&mut self, frame: NDIlib_video_frame_v2_recv_t) -> Option<HeldVideo> {
         let (fourcc, format) = (frame.fourcc, frame.frame_format_type);
-        let held = HeldVideo::hold(&self.recv, frame);
+        let held = HeldVideo::hold(&self.recv, frame, None);
         if self.options.color != RecvColor::UyvyUyva {
             return held;
         }

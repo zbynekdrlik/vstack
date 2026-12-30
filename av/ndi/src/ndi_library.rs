@@ -187,12 +187,17 @@ mod tests {
     /// A library with the functions of the SDK, which do nothing, and with `nstack_log`, which tells
     /// something at once and counts who asked for it in `asked`.
     fn stand_in(file: &Path) {
+        stand_in_with(file, &[]);
+    }
+
+    /// [`stand_in`] with `more` functions.
+    fn stand_in_with(file: &Path, more: &[String]) {
         let mut code = String::from(
             "int asked = 0;\n\
              void nstack_log(void (*tell)(void*, int, const char*), void* user) {\n\
              asked++; tell(user, 0, \"all is well\"); tell(user, 1, \"all is not\"); }\n",
         );
-        for name in FUNCTIONS {
+        for name in FUNCTIONS.into_iter().chain(more.iter().map(String::as_str)) {
             code += &format!("int {name}(void) {{ return 1; }}\n");
         }
         let source = file.with_extension("c");
@@ -219,6 +224,26 @@ mod tests {
             assert_eq!(asked, want, "{}", which.name());
         }
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// vstack#205: a library without a frame sync does everything else.
+    #[test]
+    fn a_library_opens_with_the_frame_sync_functions_and_without() {
+        let dir = tempfile::tempdir().unwrap();
+        let (with, without) = (dir.path().join("with"), dir.path().join("without"));
+        let has = |folder: &Path| {
+            let folder = folder.to_str().map(String::from);
+            let lib = NdiLib::open_from(NdiLibrary::Nstack, |_| folder.clone()).unwrap();
+            lib.framesync.is_some()
+        };
+        let sync = ["create", "destroy", "capture_video", "free_video"];
+        let sync = sync.map(|f| format!("NDIlib_framesync_{f}"));
+        for (folder, functions) in [(&with, &sync[..]), (&without, &sync[..3])] {
+            std::fs::create_dir(folder).unwrap();
+            stand_in_with(&folder.join("libnstack.so"), functions);
+        }
+        assert!(has(&with));
+        assert!(!has(&without));
     }
 
     /// vstack#166: a program that looks for a source each second had to choose between nstack's notes and
