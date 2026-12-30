@@ -88,7 +88,7 @@ paths:
   `ProtectSystem=strict`: without camera-box's `ReadWritePaths` a PUT answers 500, and without its
   `After=cambox-state.service` a boot may miss the file (camera-box#1643). `resend_hold_ms`
   must equal the receiver's own reserve, so it changes with the strih. `monitor.start` is the picture of the
-  operator's monitor after a start and after off and on (vstack#179; cam5: `camera_info`, layout 3).
+  operator's monitor after a start and after off and on (vstack#179; `camera_info`, layout 3, on cam5 and on all four in Poprad).
 - **nstack, the one library for NDI** (vstack#154, alone since v2.3.0), at both ends: the camera's NDI (`ndi_library`
   in the status) and the operator's monitor (`ndi_monitor_library`), each an `NdiLibraryChoice::only_nstack` with a mark
   file of its own beside the config (`ndi-library-starts`, `ndi-monitor-library-starts`). The keys `ndi.library` and
@@ -268,7 +268,8 @@ paths:
     - `preview-af` is per showing and not joined. One turn has a 200 ms budget per read.
   - One showing is the whole screen, 8.3 MB, with each camera picture (30 a second). Tiles and panels make no showing of their own while the camera runs: they go with its next picture (`show_due`).
   - Its drawing reaches the card. On cam5 (4 cores, vcapture's drawing on CPUs 0-1, 21.12.2026) layout 3 took vcapture from 151 % to 187 % of a core. In that hour the card re-timed 58 times instead of 1, and the grid crossed 8 times instead of 3. No captured picture was lost.
-    - The CPU cost was `draw_scaled` converting pixel by pixel: 6.1 ms a frame on dev1. Converted row by row with chroma tables (1.9.23) it takes about 2.75 ms (`time_draw`).
+    - The CPU cost was `draw_scaled` converting pixel by pixel. Four pixels at a time (`fours.rs`, vstack#205) the camera's picture takes 0.5 ms on dev1 and 1.7-2.1 ms on the cameras' N150 and N100, by table it took 4.7 and 10.9 ms. All ways of drawing must give the same pixels as `sample`; the tests compare them.
+    - The tiles ask for UYVY, ten times a second, through `NdiReceiver::frame_sync`. With nstack a picture nobody takes is not decoded, and BGRX would convert the whole 1080p picture for the quarter of it that is drawn.
     - Before and after you change what layout 3 draws, time it on dev1: `cargo run --release -p preview-layout --example time_draw`.
     - Then compare an hour on a camera off the program: `#1482 capture phase step` lines per 10 min, `crossings=`, and the CPU from systemd's `Consumed` line (or `/proc/<pid>/stat` utime+stime). Compare the same hour on another camera whose preview shows strih interkom, not layout 3. Read the journal with the `chrt -i 0 nice -n 19 ionice -c3 journalctl --since <full date>` form above.
     - The CPU load itself is not what re-times the card: the local camera picture costs as much (175 %) and re-times 8 times an hour. More memory traffic is not either (an artificial load above layout 3's: 1 step in 25 min). See the next point.

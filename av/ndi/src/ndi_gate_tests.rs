@@ -109,6 +109,16 @@ enum Call {
         recv: usize,
         total_null: bool,
     },
+    SyncCreate(usize),
+    SyncDestroy(usize),
+    SyncCapture {
+        sync: usize,
+        format: c_int,
+    },
+    SyncFree {
+        sync: usize,
+        data: usize,
+    },
 }
 
 /// What the stand-in `recv_capture_v3` hands back.
@@ -170,6 +180,8 @@ struct Fake {
     audio_buffer: Vec<u8>,
     /// The dropped video, audio and metadata frames `recv_get_performance` reports.
     dropped: [i64; 3],
+    /// The handle `framesync_create` returns (0 = null).
+    sync_result: usize,
 }
 
 thread_local! {
@@ -458,6 +470,38 @@ unsafe extern "C" fn fake_recv_performance(
     }
 }
 
+unsafe extern "C" fn fake_sync_create(recv: *mut c_void) -> *mut c_void {
+    record(Call::SyncCreate(recv as usize));
+    with_fake(|fake| fake.sync_result) as *mut c_void
+}
+
+unsafe extern "C" fn fake_sync_destroy(sync: *mut c_void) {
+    record(Call::SyncDestroy(sync as usize));
+}
+
+/// The picture of `Fake::capture`, an empty one without it.
+unsafe extern "C" fn fake_sync_capture(
+    sync: *mut c_void,
+    video: *mut NDIlib_video_frame_v2_recv_t,
+    format: c_int,
+) {
+    record(Call::SyncCapture {
+        sync: sync as usize,
+        format,
+    });
+    unsafe {
+        fake_recv_capture(sync, video, ptr::null_mut(), ptr::null_mut(), 0);
+    }
+    with_fake(|fake| fake.calls.pop());
+}
+
+unsafe extern "C" fn fake_sync_free(sync: *mut c_void, video: *mut NDIlib_video_frame_v2_recv_t) {
+    record(Call::SyncFree {
+        sync: sync as usize,
+        data: unsafe { &*video }.p_data as usize,
+    });
+}
+
 /// An `NdiLib` over the stand-in table. Its `Library` is the test binary's own handle.
 fn fake_lib() -> NdiLib {
     NdiLib {
@@ -480,6 +524,12 @@ fn fake_lib() -> NdiLib {
         recv_free_audio_v3: fake_recv_free_audio,
         recv_send_metadata: fake_recv_metadata,
         recv_get_performance: fake_recv_performance,
+        framesync: Some(FrameSyncFns {
+            create: fake_sync_create,
+            destroy: fake_sync_destroy,
+            capture_video: fake_sync_capture,
+            free_video: fake_sync_free,
+        }),
     }
 }
 
@@ -2457,6 +2507,95 @@ fn a_video_only_capture_passes_no_audio_pointer() {
     with_fake(|f| f.capture = None);
     assert!(r.capture_held_video(40).unwrap().is_none());
     assert_eq!(take_calls(), [capture_call()]);
+}
+
+const SYNC: usize = 0x57C;
+
+/// vstack#205: the picture there is, taken at the caller's own pace: asked for as whole pictures, lent
+/// for the look alone and given back to the frame sync, which ends before its receiver does.
+#[test]
+fn a_frame_sync_lends_the_picture_there_is_and_ends_before_its_receiver() {
+    let r = fake_receiver(RECEIVER);
+    let bytes = pattern(32, 7, 3);
+    with_fake(|f| {
+        f.sync_result = SYNC;
+        f.capture = Some(bgra_script(bytes.clone()));
+    });
+    let mut sync = r.frame_sync().unwrap();
+    drop(r);
+    assert_eq!(take_calls(), [Call::SyncCreate(RECEIVER)]);
+    let seen = sync.look(|v| {
+        let calls = take_calls();
+        (v.data().to_vec(), v.width(), v.height(), calls)
+    });
+    let captured = Call::SyncCapture {
+        sync: SYNC,
+        format: 1, // progressive
+    };
+    assert_eq!(seen, Some((bytes, 3, 2, vec![captured.clone()])));
+    let data = with_fake(|f| f.capture_buffer.as_ptr() as usize);
+    assert_eq!(take_calls(), [Call::SyncFree { sync: SYNC, data }]);
+    // none yet, or none that can be read: it is given back all the same
+    with_fake(|f| f.capture = None);
+    assert_eq!(sync.look(|_| ()), None);
+    assert_eq!(
+        take_calls(),
+        [
+            captured,
+            Call::SyncFree {
+                sync: SYNC,
+                data: 0
+            }
+        ]
+    );
+    drop(sync);
+    assert_eq!(
+        take_calls(),
+        [
+            Call::SyncDestroy(SYNC),
+            Call::RecvDestroy(RECEIVER),
+            Call::LibDestroy
+        ]
+    );
+}
+
+/// The library gives its last picture again when no other came.
+#[test]
+fn a_frame_sync_shows_each_picture_once() {
+    let r = fake_receiver(RECEIVER);
+    with_fake(|f| {
+        f.sync_result = SYNC;
+        f.capture = Some(bgra_script(pattern(32, 7, 3)));
+    });
+    let mut sync = r.frame_sync().unwrap();
+    let mut new = |timecode, timestamp| {
+        with_fake(|f| {
+            f.capture.as_mut().unwrap().timecode = timecode;
+            f.video_time.0 = timestamp;
+        });
+        sync.look(|_| ()).is_some()
+    };
+    assert!(new(5, 9));
+    assert!(!new(5, 9));
+    assert!(new(6, 9), "another timecode");
+    assert!(new(6, 10), "another moment");
+    assert!(!new(6, 10));
+}
+
+#[test]
+fn a_library_that_makes_no_frame_sync_says_so() {
+    let r = fake_receiver(RECEIVER);
+    let why = r.frame_sync().err().unwrap().to_string();
+    assert!(why.contains("STRIH (program)"), "{why}");
+    let mut lib = fake_lib();
+    lib.framesync = None;
+    let mut r = fake_receiver(RECEIVER);
+    r.recv = Arc::new(RecvInstance {
+        lib: Arc::new(lib),
+        ptr: RECEIVER as *mut c_void,
+    });
+    let why = r.frame_sync().err().unwrap().to_string();
+    assert!(why.contains("NDIlib_framesync"), "{why}");
 }
 
 /// The receiver dropped (a reconnect) while a frame is still drawn: the SDK instance lives until

@@ -32,6 +32,13 @@ fn stand_in(folder: &Path) {
             fprintf(log, "%s%s\n", what, HERE("mark") ? " marked" : "");
             fclose(log);
         }}
+        static void tell(const char *file, const char *how, const char *what) {{
+            char path[4096];
+            snprintf(path, sizeof path, "{here}/%s", file);
+            FILE *to = fopen(path, how);
+            fputs(what, to);
+            fclose(to);
+        }}
         const source *NDIlib_find_get_current_sources(void *f, uint32_t *n) {{
             usleep(5000);
             *n = !HERE("gone");
@@ -39,19 +46,33 @@ fn stand_in(folder: &Path) {
         }}
         void *NDIlib_recv_create_v3(void *settings) {{
             note("start");
+            char colour[12];
+            snprintf(colour, sizeof colour, "%d", *(int *)((char *)settings + 16));
+            tell("colour", "w", colour);
             pictures = 0;
             return HERE("no-receiver") ? 0 : DATA;
         }}
-        int NDIlib_recv_capture_v3(void *r, picture *p, void *a, void *m, uint32_t ms) {{
-            usleep(5000);
+        static int look(picture *p) {{
             if (HERE("dark")) return 0;
-            if (++pictures <= 2) note(pictures == 1 ? "first" : "second");
+            if (!HERE("still") && ++pictures <= 2) note(pictures == 1 ? "first" : "second");
             memset(p, 0, sizeof *p);
             memset(DATA, {GREY}, sizeof DATA);
             p->width = 64; p->height = 36; p->stride = 64 * 4; p->data = DATA;
             memcpy(&p->fourcc, "BGRX", 4);
             p->rate_n = 30; p->rate_d = 1; p->format = 1;
+            p->timecode = pictures;
             return 1;
+        }}
+        int NDIlib_recv_capture_v3(void *r, picture *p, void *a, void *m, uint32_t ms) {{
+            usleep(5000);
+            tell("queue", "a", ".");
+            return look(p);
+        }}
+        void *NDIlib_framesync_create(void *r) {{ return r; }}
+        void NDIlib_framesync_capture_video(void *s, picture *p, int format) {{
+            tell("asked", "a", ".");
+            memset(p, 0, sizeof *p);
+            look(p);
         }}
         "#,
         here = folder.display()
@@ -73,6 +94,8 @@ fn stand_in(folder: &Path) {
         "recv_free_audio_v3",
         "recv_send_metadata",
         "recv_get_performance",
+        "framesync_destroy",
+        "framesync_free_video",
     ] {
         code += &format!("long NDIlib_{name}(void) {{ return 1; }}\n");
     }
@@ -178,6 +201,15 @@ impl Bench {
         std::fs::remove_file(self.dir.path().join(file)).unwrap();
     }
 
+    /// The pictures that the library was asked for, each of which it would decode.
+    fn asked(&self) -> usize {
+        self.told("asked").len()
+    }
+
+    fn told(&self, file: &str) -> String {
+        std::fs::read_to_string(self.dir.path().join(file)).unwrap_or_default()
+    }
+
     fn log(&self) -> String {
         std::fs::read_to_string(self.dir.path().join(format!("{OURS}.log"))).unwrap_or_default()
     }
@@ -190,6 +222,38 @@ impl Bench {
             other => panic!("{other:?}"),
         }
     }
+}
+
+/// vstack#205: the tiles decoded all 30 pictures a second and had each converted whole to BGRX, a third
+/// of a core of the camera's box. Taken from the queue every 100 ms a picture would be the oldest one
+/// there, up to a third of a second late.
+#[test]
+fn the_tiles_ask_for_the_picture_there_is_ten_times_a_second_and_for_no_conversion() {
+    let b = Bench::new();
+    b.run(|| {
+        b.shows();
+        let (before, begun) = (b.asked(), Instant::now());
+        std::thread::sleep(Duration::from_secs(1));
+        let asked = b.asked() - before;
+        let most = begun.elapsed().as_millis() as usize / 100 + 1;
+        assert!((3..=most).contains(&asked), "{asked} of {most}");
+    });
+    // UYVY_BGRA, Processing.NDI.Recv.h
+    assert_eq!(b.told("colour"), "1");
+    assert_eq!(b.told("queue"), "");
+}
+
+/// A source that went away leaves its last picture in the library, which gives it again and again.
+#[test]
+fn tiles_that_stand_still_for_ten_seconds_connect_anew() {
+    let b = Bench::new();
+    b.run(|| {
+        b.shows();
+        b.put("still");
+        until(|| b.log().matches("start").count() == 2);
+        b.remove("still");
+        b.shows();
+    });
 }
 
 /// Without its file there is no picture on the monitor, the reason is known, and it comes when the file
@@ -219,7 +283,14 @@ fn a_library_that_is_not_there_is_in_the_log_once() {
         .finish();
     let (mut resolution, mut strih) = (None, None);
     let mut tried = || {
-        let to = connect_preview_receiver(&b.feed, &b.running, None, &mut resolution, &mut strih);
+        let to = connect_preview_receiver(
+            &b.feed,
+            RecvColor::default(),
+            &b.running,
+            None,
+            &mut resolution,
+            &mut strih,
+        );
         assert!(to.is_err());
         std::fs::read_to_string(out.path()).unwrap()
     };
@@ -259,8 +330,14 @@ fn whole_pictures_end_the_mark_too() {
     let b = Bench::new();
     let mark = b.dir.path().join("mark");
     let (mut resolution, mut strih) = (None, None);
-    let connected =
-        connect_preview_receiver(&b.feed, &b.running, None, &mut resolution, &mut strih);
+    let connected = connect_preview_receiver(
+        &b.feed,
+        RecvColor::default(),
+        &b.running,
+        None,
+        &mut resolution,
+        &mut strih,
+    );
     let mut receiver = connected.unwrap();
     assert!(mark.exists());
     assert_eq!(receiver.source_name(), "TEST (monitor)");
@@ -302,8 +379,14 @@ fn a_search_that_is_stopped_refuses_no_library() {
     let b = Bench::new();
     b.running.store(false, Ordering::Relaxed);
     let (mut resolution, mut strih) = (None, None);
-    let connected =
-        connect_preview_receiver(&b.feed, &b.running, None, &mut resolution, &mut strih);
+    let connected = connect_preview_receiver(
+        &b.feed,
+        RecvColor::default(),
+        &b.running,
+        None,
+        &mut resolution,
+        &mut strih,
+    );
     assert!(connected.is_err());
     assert_eq!(b.feed.library.now(), (Some(Library::Nstack), None));
 }

@@ -34,6 +34,8 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+mod fours;
+
 /// A rectangle in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
@@ -175,7 +177,17 @@ impl Format {
 
 const BLACK: [u8; 4] = [0, 0, 0, 255];
 
-/// `k * (byte - zero) + round` for each byte, in 1/65536.
+/// BT.709 from the limited range (black 16, white 235) to the monitor's, in 1/16384: how much a
+/// step of Y, of V in red, of U and V in green and of U in blue makes.
+const SHIFT: i32 = 14;
+const HALF: i32 = 1 << (SHIFT - 1);
+const KY: i32 = 19_077;
+const KRV: i32 = 29_372;
+const KGU: i32 = -3_494;
+const KGV: i32 = -8_731;
+const KBU: i32 = 34_610;
+
+/// `k * (byte - zero) + round` for each byte.
 const fn table(k: i32, zero: i32, round: i32) -> [i32; 256] {
     let mut t = [0; 256];
     let mut i = 0;
@@ -186,20 +198,19 @@ const fn table(k: i32, zero: i32, round: i32) -> [i32; 256] {
     t
 }
 
-/// BT.709's terms by table, so a pixel costs adds, shifts and clamps (vstack#119: converting pixel
-/// by pixel through [`sample`] was most of layout 3's 36 % of a core on cam5).
-static YT: [i32; 256] = table(76_309, 16, 32_768);
-static RV: [i32; 256] = table(117_489, 128, 0);
-static GU: [i32; 256] = table(-13_975, 128, 0);
-static GV: [i32; 256] = table(-34_925, 128, 0);
-static BU: [i32; 256] = table(138_438, 128, 0);
+/// BT.709's terms by table, so a pixel costs adds, shifts and clamps (vstack#119).
+static YT: [i32; 256] = table(KY, 16, HALF);
+static RV: [i32; 256] = table(KRV, 128, 0);
+static GU: [i32; 256] = table(KGU, 128, 0);
+static GV: [i32; 256] = table(KGV, 128, 0);
+static BU: [i32; 256] = table(KBU, 128, 0);
 
 /// One video pixel for the monitor, as BGRA: BT.709 in the limited range (black 16, white 235), as
 /// the capture cards and NDI deliver it, to full-range RGB (vstack#133: put through unchanged,
 /// black was grey). `u` and `v` as stored.
 pub fn bt709(y: u8, u: u8, v: u8) -> [u8; 4] {
     let (y, u, v) = (YT[y as usize], u as usize, v as usize);
-    let c = |x: i32| (x >> 16).clamp(0, 255) as u8;
+    let c = |x: i32| (x >> SHIFT).clamp(0, 255) as u8;
     [c(y + BU[u]), c(y + GU[u] + GV[v]), c(y + RV[v]), 255]
 }
 
@@ -242,8 +253,9 @@ fn sample(p: &Picture, format: Format, x: u32, y: u32) -> [u8; 4] {
 ///
 /// A row whose source pixels all lie in the picture and its bytes is converted from one source
 /// row slice with the column offsets worked out once (vstack#119: pixel by pixel, the camera took
-/// 6.1 ms a frame on dev1 and pushed cam5's card into re-timing). Any other row goes pixel by
-/// pixel through [`sample`], black where it leaves the picture. Both give the same pixels.
+/// 6.1 ms a frame on dev1 and pushed cam5's card into re-timing), a YUV one four pixels at a time
+/// (vstack#205, [`fours`]). Any other row goes pixel by pixel through [`sample`], black where it
+/// leaves the picture. All give the same pixels.
 pub fn draw_scaled(src: &Picture, from: Rect, dst: &mut [u8], dst_stride: usize, to: Rect) {
     let format = Format::of(src.fourcc);
     let xs: Vec<u32> = (0..to.w).map(|dx| from.x + dx * from.w / to.w).collect();
@@ -288,6 +300,8 @@ struct Columns {
     /// Bytes a source row must hold for every column: the end of the furthest group (the largest
     /// group start + 4).
     need: usize,
+    /// The columns in fours, for YUV.
+    fours: Vec<fours::Four>,
 }
 
 impl Columns {
@@ -301,7 +315,16 @@ impl Columns {
             .map(|&x| column_bytes(format, x as usize))
             .collect();
         let need = groups.iter().map(|&(g, _)| g + 4).max().unwrap_or(0);
-        Some(Columns { groups, need })
+        let fours = match format {
+            Format::Uyvy => fours::fours(&groups, 0, need),
+            Format::Yuyv => fours::fours(&groups, 1, need),
+            Format::Bgra | Format::Rgba => Vec::new(),
+        };
+        Some(Columns {
+            groups,
+            need,
+            fours,
+        })
     }
 
     /// The first [`Columns::need`] bytes of source row `sy`; `None` when `sy` lies outside the
@@ -314,9 +337,15 @@ impl Columns {
         src.data.get(start..start + self.need)
     }
 
+    /// The columns that go four at a time, from `line` into `out`. Returns how many.
+    fn convert_fours(&self, line: &[u8], out: &mut [[u8; 4]]) -> usize {
+        fours::convert(&self.fours, line, out)
+    }
+
     /// One output row from `line`, which holds every column's group ([`Columns::source_row`]).
     fn convert(&self, format: Format, line: &[u8], out: &mut [[u8; 4]]) {
-        let pairs = out.iter_mut().zip(&self.groups);
+        let done = self.convert_fours(line, out);
+        let pairs = out[done..].iter_mut().zip(&self.groups[done..]);
         match format {
             Format::Uyvy => {
                 for (px, &(g, l)) in pairs {
@@ -847,13 +876,15 @@ pub fn feed_change(monitor: bool, running: bool) -> FeedChange {
     }
 }
 
-/// The shortest time between two tile rows: the interkom may run at 60 fps, the tiles need no more
-/// than the camera's 30, and each row is 2 MB of memory traffic on the capture box (vstack#95).
-pub const TILE_EVERY: Duration = Duration::from_millis(25);
+/// The time between two tile rows. A picture of the interkom that nobody asks for is not decoded, and
+/// decoding all 30 a second took a third of a core on the capture box (vstack#205).
+pub const TILE_EVERY: Duration = Duration::from_millis(100);
 
-/// Whether an interkom picture that came at `now` is cut into tiles, the last row cut at `last`.
-pub fn tile_due(last: Option<Instant>, now: Instant) -> bool {
-    last.is_none_or(|t| now.saturating_duration_since(t) >= TILE_EVERY)
+/// How long the interkom's pictures are left alone at `now`, the last one asked for at `last`.
+pub fn tile_wait(last: Option<Instant>, now: Instant) -> Duration {
+    last.map_or(Duration::ZERO, |t| {
+        TILE_EVERY.saturating_sub(now.saturating_duration_since(t))
+    })
 }
 
 /// The screen is shown again this often when nothing on it changes. Without the graphics card the

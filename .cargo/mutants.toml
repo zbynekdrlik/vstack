@@ -75,7 +75,7 @@ exclude_re = [
   # source or autofocus). These loops open receivers, start threads, sleep and write the device.
   # The decisions they take are pure and tested where they live:
   # - preview-layout (pixel by pixel): layout, draw_scaled, draw_tiles, draw_faces, draw_panels,
-  #   Mailbox, Part, fetch_faces, fetch_panels, PanelPoll, feed_change, tile_due, show_due,
+  #   Mailbox, Part, fetch_faces, fetch_panels, PanelPoll, feed_change, tile_wait, show_due,
   #   write_error_due, and Screen: when layout 3 is shown and of what parts;
   # - display: WholeScreen and FramebufferDisplay's writes, on a file;
   # - preview_tap: PreviewSource::next / mode / shows_camera;
