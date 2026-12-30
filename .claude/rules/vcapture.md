@@ -88,7 +88,7 @@ paths:
   `ProtectSystem=strict`: without camera-box's `ReadWritePaths` a PUT answers 500, and without its
   `After=cambox-state.service` a boot may miss the file (camera-box#1643). `resend_hold_ms`
   must equal the receiver's own reserve, so it changes with the strih. `monitor.start` is the picture of the
-  operator's monitor after a start and after off and on (vstack#179; cam5: `camera_info`, layout 3).
+  operator's monitor after a start and after off and on (vstack#179; `camera_info`, layout 3, on cam5 and on all four in Poprad).
 - **nstack, the one library for NDI** (vstack#154, alone since v2.3.0), at both ends: the camera's NDI (`ndi_library`
   in the status) and the operator's monitor (`ndi_monitor_library`), each an `NdiLibraryChoice::only_nstack` with a mark
   file of its own beside the config (`ndi-library-starts`, `ndi-monitor-library-starts`). The keys `ndi.library` and
