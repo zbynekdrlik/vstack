@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use camera_box::cambox_video_stats::{render_json, CamboxVideoCounters, NodeMeta};
-use camera_box::display_status::{DisplayPhase, DisplayStatus};
+use camera_box::display_status::{DisplayStatus, ShownBy};
 
 fn meta() -> NodeMeta {
     NodeMeta {
@@ -36,12 +36,16 @@ fn video_json_serves_what_the_display_thread_noted() {
     assert_eq!(d["source"], "STRIH-PP (interkom)");
     assert_eq!(d["frames_presented"], 1);
     assert_eq!(d["framebuffer"]["width"], 1920);
-    // the display thread moves on: the next read shows it
+    // the monitor is switched off: the next read shows it, and that the work goes on (vstack#207)
     status.note_connectors(Some(vec![]));
-    status.note_phase(DisplayPhase::NoMonitor);
+    status.note_presenter(Some(ShownBy::Memory));
     let doc = render_json(&meta(), &counters.snapshot(), 1_795_142_961_000);
-    assert_eq!(doc["display"]["state"], "no_monitor");
-    assert_eq!(doc["display"]["connected"], false);
+    let d = &doc["display"];
+    assert_eq!(
+        (&d["connected"], &d["drawing"]),
+        (&false.into(), &true.into())
+    );
+    assert_eq!(d["presenter"], "memory");
 }
 
 #[test]

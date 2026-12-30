@@ -264,7 +264,7 @@ paths:
     - `/api/panels` gives both side panels as ready BGRA pixels, with an ETag (owner: "autofocus veci daj robit autofocusu"). What they show is autofocus's business.
     - Without autofocus there are no faces, and the panels go black after 1 s.
   - Threads:
-    - `preview-tiles` lives as long as the display loop and holds an NDI receiver only while layout 3 shows on a monitor. One thread, so presses or a flapping monitor never stack receivers.
+    - `preview-tiles` lives as long as the display loop and holds an NDI receiver only while layout 3 shows. One thread, so presses never stack receivers.
     - `preview-af` is per showing and not joined. One turn has a 200 ms budget per read.
   - One showing is the whole screen, 8.3 MB, with each camera picture (30 a second). Tiles and panels make no showing of their own while the camera runs: they go with its next picture (`show_due`).
   - Its drawing reaches the card. On cam5 (4 cores, vcapture's drawing on CPUs 0-1, 21.12.2026) layout 3 took vcapture from 151 % to 187 % of a core. In that hour the card re-timed 58 times instead of 1, and the grid crossed 8 times instead of 3. No captured picture was lost.
@@ -293,12 +293,17 @@ paths:
   - What was left there is `process_srcu`, 1-2 ms on the same CPU 2: systemd (PID 1) drops its inotify watches at every unit start or stop, so also at an ssh login. `systemd-run --wait /bin/true` every 2 s reproduces it. Nice -20 and the scheduler feature `NO_RUN_TO_PARITY` do not help, SCHED_FIFO 1 does (12 waits a minute to 0): `usb_workers.rs` keeps the workers there. The cpumask is still needed: dsync and the painter are FIFO 40-50 on CPUs 0-1.
   - Do not read a worker's time from `workqueue_execute_start`/`_end`: it holds the sleeps too. Take `sched_switch` on the CPU.
   - To see it: bpftrace, `kprobe:uvc_video_complete` against `kprobe:usb_submit_urb` keyed by `arg0`, print turnarounds over 700 us. On the strih picture there were 2 in 7 min, with layout 3 82 in 2 min. Not on a camera on the program (see above).
-  - A comparison camera needs a monitor too: cam3 has none (`waiting_for_framebuffer`), so it draws nothing.
+  - A comparison camera needs no monitor: from 2.13.0 on it draws all the same (next point).
+- **The cameraman's picture is drawn always, also without a monitor (vstack#207, owner 30.12.2026: "zapnem monitor a polka veci nejde").**
+  - Never tie work to a connected monitor again: a camera ran for hours without the load, and a monitor switched on in a service brought it all at once. Without one the same picture goes into two pages of memory (`operator_screen.rs`), 14.9 against 15.7 % of a core on cam5.
+  - The kernel makes `/dev/fb0` only with the first monitor of a box, in that monitor's size, and keeps that size until the box restarts. An output forced on without a monitor (`echo on > /sys/class/drm/card0-HDMI-A-1/status`, undone with `detect`) gives 1024x768: on a box without `/dev/fb0` that stays for the next real monitor.
+  - `CAMERA_BOX_NO_DISPLAY=1` still switches all of it off.
 - **video.json `display` (vstack#106) is the cameraman HDMI preview, for dcontroller#294:**
   - `display_status::DisplayStatus` is written by the display thread.
   - On and showing = `connected && drawing`: a picture was shown within 2 s. With `presenter`
-    `fbdev` it cannot see a screen another DRM master took over.
-  - `connected` follows the render gate, so an unknown sysfs layout reads true.
+    `fbdev` it cannot see a screen another DRM master took over. `drawing` with `presenter` `memory`:
+    no monitor is there. `connected` without `drawing`: a fault, `last_error` says which.
+  - An unknown sysfs layout reads `connected` once `/dev/fb0` is open.
 - **`all_cambox_av_sync.flip_corrected` (vstack#145, `av_flip_time`):** cam2's display is ~17 ppm fast and
   drives every camera's HDMI, so each picture waits 0 to 16.7 ms for its slot of the 60 Hz grid and
   today's A/V walks. `WRAP_PHASE_MS` (15.2) was read from ONE step (release test 2094533799); a camera
