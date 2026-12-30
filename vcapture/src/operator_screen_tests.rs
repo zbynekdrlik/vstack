@@ -509,20 +509,58 @@ fn a_monitor_that_comes_or_goes_leaves_no_old_presenter() {
     assert_eq!(screen.presenter(), None);
 }
 
-/// Where the picture goes is in the log, once for each change, a fault as a warning.
-#[test]
-fn the_log_says_where_the_picture_goes() {
+/// What `run` says in the log at `level`: a warning or not, and the words.
+fn log_of(level: &str, run: impl FnOnce()) -> Vec<(bool, String)> {
     let out = tempfile::NamedTempFile::new().unwrap();
     let to = out.reopen().unwrap();
     let journal = tracing_subscriber::fmt()
-        .with_env_filter("info")
+        .with_env_filter(level)
         .with_ansi(false)
         .with_writer(move || to.try_clone().unwrap())
         .finish();
+    tracing::subscriber::with_default(journal, run);
+    let log = std::fs::read_to_string(out.path()).unwrap();
+    let words = |l: &str| l.split("preview: ").nth(1).unwrap().to_string();
+    log.lines()
+        .map(|l| (l.contains(" WARN "), words(l)))
+        .collect()
+}
+
+/// While no picture comes nothing asks for the card, and a monitor that was plugged in while it was
+/// held is dark: the kernel is asked to light it at once (review of vstack#207).
+#[test]
+fn a_dark_monitor_is_lit_also_while_no_picture_comes() {
+    let rig = Rig::default();
+    let (mut screen, _fb) = rig.screen();
+    let drm = Drm::new();
+    // the pretended framebuffer is a plain file, which cannot do it: that it was asked is in the log
+    let mut asked = |status, enabled| {
+        drm.set("card0-HDMI-A-1", status, enabled);
+        let log = log_of("debug", || {
+            screen.look_at_monitors(drm.dir());
+        });
+        log.iter()
+            .filter(|(_, l)| l.starts_with("the console's outputs were not lit"))
+            .count()
+    };
+    assert_eq!(asked("disconnected\n", "disabled\n"), 0, "nothing to light");
+    assert_eq!(asked("connected\n", "disabled\n"), 1);
+    assert_eq!(
+        asked("connected\n", "disabled\n"),
+        0,
+        "once for each change"
+    );
+    asked("disconnected\n", "disabled\n");
+    assert_eq!(asked("connected\n", "enabled\n"), 0, "lit already");
+}
+
+/// Where the picture goes is in the log, once for each change, a fault as a warning.
+#[test]
+fn the_log_says_where_the_picture_goes() {
     let rig = Rig::default();
     *rig.no_fb.lock().unwrap() = true;
     let drm = Drm::new();
-    tracing::subscriber::with_default(journal, || {
+    let said = log_of("info", || {
         let (mut screen, _fb) = rig.screen();
         let mut look = |status, enabled| {
             drm.set("card0-HDMI-A-1", status, enabled);
@@ -532,14 +570,14 @@ fn the_log_says_where_the_picture_goes() {
         look("disconnected", "disabled");
         look("connected", "enabled");
         *rig.no_fb.lock().unwrap() = false;
+        look("connected", "disabled");
         look("connected", "enabled");
+        // a second one that stays dark
+        drm.set("card0-HDMI-A-2", "connected\n", "disabled\n");
+        screen.look_at_monitors(drm.dir());
         screen.look_at_monitors("/no/such/drm/dir");
     });
-    let log = std::fs::read_to_string(out.path()).unwrap();
-    let said: Vec<_> = log
-        .lines()
-        .map(|l| (l.contains(" WARN "), l.split("preview: ").nth(1).unwrap()))
-        .collect();
+    let said: Vec<_> = said.iter().map(|(w, l)| (*w, l.as_str())).collect();
     let fault = "the monitor on card0-HDMI-A-1 is there, the framebuffer is not: no such device";
     assert_eq!(
         said,
@@ -549,6 +587,7 @@ fn the_log_says_where_the_picture_goes() {
                 "no monitor; the picture is drawn into memory (vstack#207)"
             ),
             (true, fault),
+            (false, "the monitor on card0-HDMI-A-1 is not lit yet"),
             (false, "the picture goes to the monitor on card0-HDMI-A-1"),
             (false, "the monitors cannot be read"),
         ]
