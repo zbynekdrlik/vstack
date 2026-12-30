@@ -773,6 +773,16 @@ mod tests {
     }
 
     #[test]
+    fn each_row_of_a_yuv_picture_is_read_from_its_own_place() {
+        let (black, white) = ([128, 16, 128, 16], [128, 235, 128, 235]);
+        let uyvy = [black, black, white, white].concat();
+        let bgra = convert_uyvy_to_bgra(&uyvy, 4, 2);
+        let (first, second) = bgra.split_at(16);
+        assert_eq!(first, [0, 0, 0, 255].repeat(4));
+        assert_eq!(second, [255; 16]);
+    }
+
+    #[test]
     fn test_uyvy_to_bgra_output_size() {
         // 4x2 image in UYVY = 4*2*2 = 16 bytes
         let uyvy = vec![128u8; 16];
