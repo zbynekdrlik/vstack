@@ -1002,6 +1002,8 @@ struct FakeScreen {
     stop_after: usize,
     running: Arc<AtomicBool>,
     refresh: Option<(Instant, Duration)>,
+    /// The flipping thread's policy and priority at each flip.
+    ran_at: std::sync::Mutex<Vec<Option<(u32, u32)>>>,
 }
 
 impl crate::present::Screen for FakeScreen {
@@ -1012,6 +1014,8 @@ impl crate::present::Screen for FakeScreen {
         if self.fail_idx == Some(idx) {
             anyhow::bail!("page flip not completed");
         }
+        let ran_at = rig_core::affinity::thread_policy(0);
+        self.ran_at.lock().unwrap().push(ran_at);
         let mut f = self.flips.lock().unwrap();
         f.push(idx);
         if f.len() >= self.stop_after {
@@ -1031,6 +1035,7 @@ fn fake_screen(fail_idx: Option<usize>, stop_after: usize) -> FakeScreen {
         stop_after,
         running: Arc::new(AtomicBool::new(true)),
         refresh: None,
+        ran_at: Default::default(),
     }
 }
 
@@ -1097,6 +1102,38 @@ fn offer_drawn(shared: &Shared, pool: &Arc<Pool>, idxs: &[usize], c: &Counters) 
         d.draw = Duration::from_micros(800);
         shared.offer(d, Instant::now() - Duration::from_millis(5), c);
     }
+}
+
+/// vstack#213: beside a capture the flips waited for the JPEG XS encoder (SCHED_FIFO 5), and a
+/// wall left out 8 pictures a second. They run one above it, under the intercom's sound (10), and
+/// the thread is an ordinary one again after them: it opens outputs and starts the drawer.
+#[test]
+fn the_flips_run_ahead_of_the_jpeg_xs_encoder() {
+    let (ran_at, after) = std::thread::spawn(|| {
+        let screen = fake_screen(None, 1);
+        let pool = Pool::new(3, 6);
+        assert_eq!(pool.acquire(), crate::present::Acquire::Free(1));
+        let (shared, c) = (Shared::default(), Counters::default());
+        offer_drawn(&shared, &pool, &[1], &c);
+        let want = ScreenConfig::default();
+        run_flip(&screen, &pool, &want, want.clone(), &shared, &c);
+        let ran_at = screen.ran_at.lock().unwrap().clone();
+        (ran_at, rig_core::affinity::thread_policy(0))
+    })
+    .join()
+    .unwrap();
+    // may this process run a thread at that priority? Tried on a thread of its own
+    let may = std::thread::spawn(|| rig_core::affinity::set_current_thread_fifo_reset_on_fork(6))
+        .join()
+        .unwrap();
+    let ordinary = Some((libc::SCHED_OTHER as u32, 0));
+    let want = if may {
+        Some((libc::SCHED_FIFO as u32, 6))
+    } else {
+        ordinary
+    };
+    assert_eq!(ran_at, [want]);
+    assert_eq!(after, ordinary, "after the flips");
 }
 
 #[test]
