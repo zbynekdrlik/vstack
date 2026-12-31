@@ -279,6 +279,25 @@ fn a_box_without_the_output_says_what_the_settings_name_and_what_is_there() {
 }
 
 #[test]
+fn an_open_that_finds_no_output_says_what_the_card_has() {
+    let mut held = conn("HDMI-A-1", true);
+    held.held = true;
+    let conns = [held, conn("HDMI-A-2", false)];
+    let e = no_pick(&conns, "auto");
+    assert_eq!(
+        e.to_string(),
+        "no free output with a monitor: HDMI-A-1 taken, HDMI-A-2 nothing connected"
+    );
+    assert!(
+        e.downcast_ref::<NoConnector>().is_none(),
+        "auto on a named card: a monitor that is off must not move the picture to another card"
+    );
+    let e = no_pick(&conns, "DP-1");
+    assert_eq!(e.to_string(), "no output DP-1, it has HDMI-A-1, HDMI-A-2");
+    assert!(e.downcast_ref::<NoConnector>().is_some());
+}
+
+#[test]
 fn a_passing_fault_of_the_named_card_moves_no_picture_to_another_cards_monitor() {
     let cards = ["/dev/dri/card0", "/dev/dri/card1"].map(String::from);
     let mut tried = Vec::new();

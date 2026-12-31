@@ -423,7 +423,8 @@ fn default_ceiling() -> Option<f32> {
 #[serde(deny_unknown_fields)]
 pub struct OutputSettings {
     /// The DRM card: `auto` (the first card with the connector) or a path such as
-    /// `/dev/dri/card0`.
+    /// `/dev/dri/card0`, which is tried first only: the number can change at a restart
+    /// (vstack#216).
     #[serde(default = "auto")]
     pub card: String,
     /// `auto` (the connector's preferred mode) or `WxH@Hz`, e.g. `1920x1080@50`.

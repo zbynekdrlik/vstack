@@ -192,7 +192,7 @@ pub fn screen_schema() -> Value {
                 "properties": {
                     "card": {
                         "title": "Graphics card",
-                        "description": "auto = the first card with a connected output, or a path such as /dev/dri/card0.",
+                        "description": "auto = the card that has this screen's output, right for every box with one card. A card's number (/dev/dri/cardN) can change at a restart: when it is not there or lacks the output, the card that has it is used, with a warning.",
                         "type": "string",
                         "pattern": "^(auto|/dev/dri/card[0-9]+)$",
                         "default": d.output.card,

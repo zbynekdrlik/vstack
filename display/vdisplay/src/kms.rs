@@ -521,6 +521,10 @@ impl Failures {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.held.is_none() && self.last.is_none()
+    }
+
     pub fn error(self) -> anyhow::Error {
         self.held
             .or(self.last)
@@ -543,27 +547,68 @@ impl std::fmt::Display for NoConnector {
 
 impl std::error::Error for NoConnector {}
 
+/// Why [`pick_connector`] picked none of `conns`.
+pub fn no_pick(conns: &[ConnectorView], want: &str) -> anyhow::Error {
+    if want == "auto" {
+        let each: Vec<String> = conns
+            .iter()
+            .map(|c| {
+                let why = if c.held { "taken" } else { "nothing connected" };
+                format!("{} {why}", c.name)
+            })
+            .collect();
+        return anyhow!("no free output with a monitor: {}", each.join(", "));
+    }
+    NoConnector {
+        want: want.to_string(),
+        has: conns.iter().map(|c| c.name.clone()).collect(),
+    }
+    .into()
+}
+
 /// Open a screen's output on one of the box's `cards`; `named` = the card the settings name,
-/// `None` = `auto`.
+/// `None` = `auto`. A card's number is no name (the kernel gives it in the order the drivers come
+/// up, vstack#216), so a named card that is not there, or has no such connector, gives way to the
+/// one that has it, and the second value says so. Any other fault of the named card is its error:
+/// a passing one must not move the picture to another card's monitor.
 pub fn open_on<T>(
     named: Option<&str>,
     cards: &[String],
     mut open: impl FnMut(&str) -> Result<T>,
 ) -> Result<(T, Option<String>)> {
+    let mut not_it = None;
     if let Some(named) = named {
-        if !cards.iter().any(|c| c == named) {
-            bail!("{named}: no such DRM card");
+        if cards.iter().any(|c| c == named) {
+            match open(named) {
+                Ok(o) => return Ok((o, None)),
+                Err(e) => {
+                    let absent = e.downcast_ref::<NoConnector>().is_some();
+                    let e = e.context(named.to_string());
+                    if !absent {
+                        return Err(e);
+                    }
+                    not_it = Some(format!("{e:#}"));
+                }
+            }
+        } else {
+            not_it = Some(format!("{named}: no such DRM card"));
         }
-        return Ok((open(named).map_err(|e| e.context(named.to_string()))?, None));
     }
     let mut failed = Failures::default();
-    for path in cards {
+    for path in cards.iter().filter(|c| Some(c.as_str()) != named) {
         match open(path) {
-            Ok(o) => return Ok((o, None)),
+            Ok(o) => {
+                let note = not_it.map(|n| format!("{n}; {path} is used, set the card to auto"));
+                return Ok((o, note));
+            }
             Err(e) => failed.note(e.context(path.clone())),
         }
     }
-    Err(failed.error())
+    Err(match not_it {
+        None => failed.error(),
+        Some(n) if failed.is_empty() => anyhow!(n),
+        Some(n) => anyhow!("{n}; {:#}", failed.error()),
+    })
 }
 
 /// A primary plane a CRTC could scan out through, as the pick sees it.
@@ -670,34 +715,24 @@ impl KmsOutput {
     /// Open the configured output and set its mode (a blank picture until the first frame).
     /// `connector`: the screen's key, a connector name or `auto` (vstack#67). `part`: what it
     /// shows of each picture (vstack#215).
-    pub fn open(cfg: &OutputSettings, part: Option<Part>, connector: &str) -> Result<Self> {
+    /// Also what the operator should know of the card that was opened ([`open_on`]).
+    pub fn open(
+        cfg: &OutputSettings,
+        part: Option<Part>,
+        connector: &str,
+    ) -> Result<(Self, Option<String>)> {
         let want_mode = parse_output_mode(&cfg.mode).map_err(|e| anyhow!(e))?;
-        let paths: Vec<String> = if cfg.card == "auto" {
-            let (paths, errors) = card_paths();
-            if paths.is_empty() && !errors.is_empty() {
-                bail!("{}", errors.join("; "));
-            }
-            for e in &errors {
-                tracing::warn!("kms: {e}");
-            }
-            paths
-        } else {
-            vec![cfg.card.clone()]
-        };
-        let mut failed = Failures::default();
-        for path in paths {
-            if !std::path::Path::new(&path).exists() {
-                if cfg.card != "auto" {
-                    bail!("{path}: no such DRM card");
-                }
-                continue;
-            }
-            match Self::open_card(&path, connector, want_mode, part) {
-                Ok(o) => return Ok(o),
-                Err(e) => failed.note(e.context(path)),
-            }
+        let (cards, errors) = card_paths();
+        if cards.is_empty() && !errors.is_empty() {
+            bail!("{}", errors.join("; "));
         }
-        Err(failed.error())
+        for e in &errors {
+            tracing::warn!("kms: {e}");
+        }
+        let named = (cfg.card != "auto").then_some(cfg.card.as_str());
+        open_on(named, &cards, |path| {
+            Self::open_card(path, connector, want_mode, part)
+        })
     }
 
     fn open_card(
@@ -737,8 +772,7 @@ impl KmsOutput {
                 held: held.connector_held(i.handle()),
             })
             .collect();
-        let ci = pick_connector(&views, want_conn)
-            .ok_or_else(|| anyhow!("connector {want_conn:?} not found among {views:?}"))?;
+        let ci = pick_connector(&views, want_conn).ok_or_else(|| no_pick(&views, want_conn))?;
         refuse_held(&views[ci])?;
         // only the chosen connector is probed afresh: its sink and modes as they are now
         if let Ok(fresh) = card.get_connector(infos[ci].handle(), true) {

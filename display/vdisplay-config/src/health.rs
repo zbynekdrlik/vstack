@@ -155,6 +155,15 @@ pub fn judge_screen(s: &ScreenStatus, c: &ScreenConfig) -> (Health, Vec<String>)
     if !c.enabled {
         return (Health::Ok, vec![]);
     }
+    if let Some(p) = &s.output_problem {
+        out.push(match s.output {
+            Some(_) => (Health::Warn, format!("HDMI output: {p}")),
+            None => (
+                Health::Bad,
+                format!("nothing on the screen, its HDMI output does not open: {p}"),
+            ),
+        });
+    }
     if !s.ndi_connected {
         let what = match &c.video.ndi_source {
             Some(name) => format!("NDI source {name} not connected"),
@@ -177,7 +186,8 @@ pub fn judge_screen(s: &ScreenStatus, c: &ScreenConfig) -> (Health, Vec<String>)
                 format!("the source is back: the last picture stays until a good one comes, {wait} s at the longest"),
             ));
         } else if let Some(w) = &s.window {
-            judge_window(c, w, &mut out);
+            let output_down = s.output.is_none() && s.output_problem.is_some();
+            judge_window(c, w, output_down, &mut out);
         }
         if let Some(p) = &s.wall_problem {
             out.push((Health::Warn, format!("wall out of step: {p}")));
@@ -199,16 +209,24 @@ fn part_outside(s: &ScreenStatus, c: &ScreenConfig) -> Option<String> {
     })
 }
 
-/// The rate-based problems of a connected source, judged over the window.
-fn judge_window(c: &ScreenConfig, w: &HealthWindow, out: &mut Vec<(Health, String)>) {
+/// The rate-based problems of a connected source, judged over the window. `output_down`: that no
+/// picture is shown is already said, with its reason (vstack#216).
+fn judge_window(
+    c: &ScreenConfig,
+    w: &HealthWindow,
+    output_down: bool,
+    out: &mut Vec<(Health, String)>,
+) {
     let r = &w.rates;
     if r.video_received_fps <= 0.0 {
         out.push((Health::Bad, "the NDI source sends no picture".to_string()));
     } else if r.video_presented_fps <= 0.0 {
-        out.push((
-            Health::Bad,
-            "pictures arrive but none reaches the screen (HDMI output)".to_string(),
-        ));
+        if !output_down {
+            out.push((
+                Health::Bad,
+                "pictures arrive but none reaches the screen (HDMI output)".to_string(),
+            ));
+        }
     } else {
         let mut reserve_cures = 0.0;
         if let Some(ms) = c.video.wall_reserve_ms {
