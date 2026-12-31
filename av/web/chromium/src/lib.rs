@@ -243,10 +243,12 @@ pub fn run(
     Err(why.unwrap_or_else(|| anyhow!("Chromium has ended")))
 }
 
-/// Where the X server listens that has this display, `:0` or `:0.0`. One on another computer has no such socket.
+/// Where the X server listens that has this display, `:0` or `:0.0`. Nowhere when it is on another computer.
 fn socket(display: &str) -> PathBuf {
-    let number = display.trim_start_matches(':').split('.').next();
-    format!("/tmp/.X11-unix/X{}", number.unwrap_or_default()).into()
+    let number = display
+        .strip_prefix(':')
+        .and_then(|it| it.split('.').next());
+    number.map_or_else(PathBuf::new, |it| format!("/tmp/.X11-unix/X{it}").into())
 }
 
 /// What Chromium is started with.

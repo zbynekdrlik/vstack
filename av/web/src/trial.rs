@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -10,19 +11,24 @@ use tracing::{info, warn};
 const PROOF: Duration = Duration::from_secs(10);
 /// After a longer time without one the proof begins again. A page gives several every second.
 const PAUSE: Duration = Duration::from_secs(1);
-/// A card can also take the X server with it, and does so soon after the start. Whoever starts the desktop
-/// anew does not do it twice in this time.
-const SOON: Duration = Duration::from_secs(60);
+/// So many ends of X in a row, without the proof in between, are no fault of the card. More are, because a card
+/// can take X with it.
+const EXCUSED: usize = 2;
+/// An X server answers within milliseconds.
+const PATIENCE: Duration = Duration::from_secs(2);
+/// How a client of X begins: the order of its bytes, the version 11, and no right to come in. That it has none
+/// is an answer too.
+const HELLO: [u8; 12] = [b'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 /// Whether Chromium can draw on the graphics card. When it cannot, it can take the whole program with it, so a
 /// file says so: it is there from the first page until the pictures were of use for a while. A start that
 /// finds it draws on the processor, and the one after that tries the card again.
 ///
 /// The program also ends when its X server does, and that is not the fault of the card. So the file names the
-/// X server, and a start that finds another one, or none, tries the card. It is the fault of the card all the
-/// same when the whole computer ended without a word, and when X ends twice within a minute.
+/// X server, and a start that finds another one, or none, tries the card. Only the third end in a row counts.
 pub struct Trial {
-    /// Its lines are the start of the computer and the X server. It is empty when no end of X is an excuse.
+    /// The X server of this trial is its last line. Those before it ended in the trials before. It is empty
+    /// when no end of X is an excuse.
     file: PathBuf,
     /// The socket of the X server. Each one makes its own.
     socket: PathBuf,
@@ -55,10 +61,10 @@ impl Trial {
         let Ok(said) = fs::read_to_string(&self.file) else {
             return false;
         };
-        let Some((boot, x_server)) = said.split_once('\n') else {
+        let Some(x_server) = said.lines().last() else {
             return true;
         };
-        if boot != this_boot() || Some(x_server) == self.x_server().as_deref() {
+        if Some(x_server) == self.x_server().as_deref() && self.x_answers().is_ok() {
             return true;
         }
         info!("X has ended while the card was on trial, so the card is tried again");
@@ -72,16 +78,16 @@ impl Trial {
 
     /// A page is opened now.
     pub fn begin(&self) {
-        let now = SystemTime::now();
         self.change(|state| match state {
             State::New => {
-                let is_second = self.last_began().is_some_and(|last| {
-                    // When the clock was set back, nobody knows how long ago it was.
-                    now.duration_since(last).unwrap_or_default() < SOON
-                });
-                let x_server = self.x_server().filter(|_| !is_second);
-                let excuse = x_server.map(|it| format!("{}\n{it}", this_boot()));
-                self.write(&excuse.unwrap_or_default());
+                let ended = fs::read_to_string(&self.file).unwrap_or_default();
+                let excuse = match self.x_server() {
+                    Some(x_server) if ended.lines().count() < EXCUSED => {
+                        format!("{ended}{x_server}\n")
+                    }
+                    _ => String::new(),
+                };
+                self.write(&excuse);
                 State::InDoubt(None)
             }
             other => other,
@@ -127,18 +133,20 @@ impl Trial {
         *state = to(*state);
     }
 
-    /// When the trial began that nobody finished.
-    fn last_began(&self) -> Option<SystemTime> {
-        fs::metadata(&self.file).ok()?.modified().ok()
-    }
-
-    /// What tells this X server from the others: when it made its socket. One that was killed leaves its socket,
-    /// but nobody answers there.
+    /// What tells this X server from the others: when it made its socket.
     fn x_server(&self) -> Option<String> {
-        UnixStream::connect(&self.socket).ok()?;
         let made = fs::metadata(&self.socket).ok()?.modified().ok()?;
         let made = made.duration_since(SystemTime::UNIX_EPOCH).ok()?;
         Some(made.as_nanos().to_string())
+    }
+
+    /// Whether the X server is still there. One that ends sends its clients away first and closes its socket
+    /// last. In between it answers nobody. One that was killed leaves its socket.
+    fn x_answers(&self) -> io::Result<()> {
+        let mut x = UnixStream::connect(&self.socket)?;
+        x.set_read_timeout(Some(PATIENCE))?;
+        x.write_all(&HELLO)?;
+        x.read_exact(&mut [0])
     }
 
     fn write(&self, excuse: &str) {
@@ -146,12 +154,6 @@ impl Trial {
             warn!("{} cannot be written: {why}", self.file.display());
         }
     }
-}
-
-/// What tells this start of the computer from the others.
-fn this_boot() -> String {
-    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id");
-    boot.unwrap_or_default().trim().into()
 }
 
 #[cfg(test)]
