@@ -1,19 +1,31 @@
+use std::fs;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use tracing::warn;
+use tracing::{info, warn};
 
 /// Pictures that are of use for so long are the proof. A card can fail also with the first one.
 const PROOF: Duration = Duration::from_secs(10);
 /// After a longer time without one the proof begins again. A page gives several every second.
 const PAUSE: Duration = Duration::from_secs(1);
+/// A card can also take the X server with it, and does so soon after the start. Whoever starts the desktop
+/// anew does not do it twice in this time.
+const SOON: Duration = Duration::from_secs(60);
 
 /// Whether Chromium can draw on the graphics card. When it cannot, it can take the whole program with it, so a
 /// file says so: it is there from the first page until the pictures were of use for a while. A start that
 /// finds it draws on the processor, and the one after that tries the card again.
+///
+/// The program also ends when its X server does, and that is not the fault of the card. So the file names the
+/// X server, and a start that finds another one, or none, tries the card. It is the fault of the card all the
+/// same when the whole computer ended without a word, and when X ends twice within a minute.
 pub struct Trial {
+    /// Its lines are the start of the computer and the X server. It is empty when no end of X is an excuse.
     file: PathBuf,
+    /// The socket of the X server. Each one makes its own.
+    socket: PathBuf,
     state: Mutex<State>,
 }
 
@@ -28,29 +40,47 @@ enum State {
 }
 
 impl Trial {
-    /// The file is in this directory.
-    pub fn new(store: &Path, _socket: &Path) -> Self {
+    /// The file is in this directory. The socket is that of the X server on which the card draws. When it is
+    /// not there, nothing is known about an end of X.
+    pub fn new(store: &Path, socket: &Path) -> Self {
         Self {
             file: store.join("card-in-doubt"),
+            socket: socket.into(),
             state: Mutex::new(State::New),
         }
     }
 
-    /// Whether the card was of no use the last time. Only the first who asks hears it.
+    /// Whether the card was of no use the last time. It stays so until [`Self::forget`] or the next page.
     pub fn failed_last_time(&self) -> bool {
-        std::fs::remove_file(&self.file).is_ok()
+        let Ok(said) = fs::read_to_string(&self.file) else {
+            return false;
+        };
+        let Some((boot, x_server)) = said.split_once('\n') else {
+            return true;
+        };
+        if boot != this_boot() || Some(x_server) == self.x_server().as_deref() {
+            return true;
+        }
+        info!("X has ended while the card was on trial, so the card is tried again");
+        false
     }
 
-    /// The next start tries the card again.
+    /// The next start tries the card.
     pub fn forget(&self) {
-        let _ = std::fs::remove_file(&self.file);
+        let _ = fs::remove_file(&self.file);
     }
 
     /// A page is opened now.
-    pub fn begin(&self, _now: SystemTime) {
+    pub fn begin(&self, now: SystemTime) {
         self.change(|state| match state {
             State::New => {
-                self.write();
+                let is_second = self.last_began().is_some_and(|last| {
+                    // When the clock was set back, nobody knows how long ago it was.
+                    now.duration_since(last).unwrap_or_default() < SOON
+                });
+                let x_server = self.x_server().filter(|_| !is_second);
+                let excuse = x_server.map(|it| format!("{}\n{it}", this_boot()));
+                self.write(&excuse.unwrap_or_default());
                 State::InDoubt(None)
             }
             other => other,
@@ -64,7 +94,7 @@ impl Trial {
                 if now - first < PROOF {
                     return State::InDoubt(Some((first, now)));
                 }
-                self.failed_last_time();
+                self.forget();
                 State::Passed
             }
             State::InDoubt(_) => State::InDoubt(Some((now, now))),
@@ -75,7 +105,7 @@ impl Trial {
     /// The pictures of the card are of no use.
     pub fn fail(&self) {
         self.change(|_| {
-            self.write();
+            self.write("");
             State::Failed
         });
     }
@@ -85,7 +115,7 @@ impl Trial {
     pub fn stopped(&self) {
         self.change(|state| {
             if let State::InDoubt(_) = state {
-                self.failed_last_time();
+                self.forget();
             }
             state
         });
@@ -96,11 +126,31 @@ impl Trial {
         *state = to(*state);
     }
 
-    fn write(&self) {
-        if let Err(why) = std::fs::write(&self.file, "") {
+    /// When the trial began that nobody finished.
+    fn last_began(&self) -> Option<SystemTime> {
+        fs::metadata(&self.file).ok()?.modified().ok()
+    }
+
+    /// What tells this X server from the others: when it made its socket. One that was killed leaves its socket,
+    /// but nobody answers there.
+    fn x_server(&self) -> Option<String> {
+        UnixStream::connect(&self.socket).ok()?;
+        let made = fs::metadata(&self.socket).ok()?.modified().ok()?;
+        let made = made.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+        Some(made.as_nanos().to_string())
+    }
+
+    fn write(&self, excuse: &str) {
+        if let Err(why) = fs::write(&self.file, excuse) {
             warn!("{} cannot be written: {why}", self.file.display());
         }
     }
+}
+
+/// What tells this start of the computer from the others.
+fn this_boot() -> String {
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id");
+    boot.unwrap_or_default().trim().into()
 }
 
 #[cfg(test)]

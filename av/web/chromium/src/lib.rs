@@ -61,7 +61,7 @@ mod handlers;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::num::NonZeroU32;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -197,16 +197,19 @@ pub fn run(
 ) -> anyhow::Result<Infallible> {
     std::fs::create_dir_all(&setup.store)
         .with_context(|| format!("no place for {}", setup.store.display()))?;
-    let trial = Trial::new(&setup.store, Path::new(""));
-    let card = if setup.on_processor {
-        None
-    } else if trial.failed_last_time() {
+    let display = std::env::var("DISPLAY").unwrap_or_default();
+    let trial = Trial::new(&setup.store, &socket(&display));
+    let failed = !setup.on_processor && trial.failed_last_time();
+    if failed {
         warn!("the card was of no use the last time, so until the next start the processor draws");
-        None
-    } else {
-        Some(trial)
-    };
-    start_chromium(setup, card.is_some(), ear.is_some())?;
+    }
+    let on_card = !setup.on_processor && !failed;
+    // Without an X server it ends here, and the next start still has to know what the trial says.
+    start_chromium(setup, on_card, ear.is_some())?;
+    if failed {
+        trial.forget();
+    }
+    let card = on_card.then_some(trial);
     let shared = Arc::new(Shared {
         pages: Mutex::default(),
         browsers: Mutex::default(),
@@ -238,6 +241,12 @@ pub fn run(
     run_message_loop();
     let why = held(&shared.trouble).take();
     Err(why.unwrap_or_else(|| anyhow!("Chromium has ended")))
+}
+
+/// Where the X server listens that has this display, `:0` or `:0.0`. One on another computer has no such socket.
+fn socket(display: &str) -> PathBuf {
+    let number = display.trim_start_matches(':').split('.').next();
+    format!("/tmp/.X11-unix/X{}", number.unwrap_or_default()).into()
 }
 
 /// What Chromium is started with.
@@ -539,6 +548,15 @@ mod tests {
             given.contains(&"mute-audio".into())
         };
         assert_eq!([true, false].map(is_silent), [false, true]);
+    }
+
+    #[test]
+    fn a_display_has_its_socket() {
+        let sockets = [":0", ":12.1"].map(socket);
+        assert_eq!(
+            sockets,
+            ["/tmp/.X11-unix/X0", "/tmp/.X11-unix/X12"].map(PathBuf::from)
+        );
     }
 
     #[test]
