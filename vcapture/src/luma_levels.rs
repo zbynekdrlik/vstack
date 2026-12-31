@@ -95,8 +95,9 @@ impl LumaLevels {
 /// was sampled (zero dimensions or an undersized buffer).
 ///
 /// The first column moves on with every row, so a column counts by what it covers of the picture.
-/// With the same columns in every row, two white lines at the edges of a black picture were 3.3 %
-/// of the samples instead of 0.1 %, and the picture counted as lit (vstack#211).
+/// With the same columns in every row, the first at the left edge, a white line there was 3.3 % of
+/// the samples of a black picture. It covers 0.05 % of it, and the picture counted as lit
+/// (vstack#211).
 pub fn luma_levels(frame: &[u8], width: usize, height: usize, stride: usize) -> Option<LumaLevels> {
     let macropixels_per_row = width / 2;
     if macropixels_per_row == 0 || height == 0 {
