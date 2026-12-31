@@ -1529,6 +1529,25 @@ pub fn run_video(
     }
 }
 
+/// The SCHED_FIFO priority of the flips (vstack#213): a flip has a few ms between the moment its
+/// picture is due and the refresh, and a camera's JPEG XS encoder holds a core for 13. So they run
+/// one ahead of it, behind everything else that is realtime on a camera (the intercom's sound, 10).
+/// The flip thread sleeps between them and used 0.6 % of a core on cam3.
+pub const FLIP_FIFO_PRIORITY: i32 = rig_core::affinity::JXS_ENCODER_FIFO_PRIORITY + 1;
+
+/// [`FLIP_FIFO_PRIORITY`] for the calling thread until the value drops; refused, it says so and the
+/// flips run at the unit's nice.
+fn ahead_of_the_encoder() -> Option<rig_core::affinity::FifoWhile> {
+    let held = rig_core::affinity::FifoWhile::new(FLIP_FIFO_PRIORITY);
+    if held.is_none() {
+        tracing::warn!(
+            "video: SCHED_FIFO {FLIP_FIFO_PRIORITY} refused for the flips (needs CAP_SYS_NICE); \
+             beside a capture they may miss their refresh"
+        );
+    }
+    held
+}
+
 /// The flip side of one open: take the newest due drawn buffer, flip it in, count it presented;
 /// the buffer it replaces on screen goes back to the pool. Returns on a stop or a picture change
 /// (`false`) or a failed flip (`true`: the caller waits [`RETRY`] and reopens), with the buffer
@@ -1546,6 +1565,7 @@ pub fn flip_frames(
     running: &AtomicBool,
     console: &mut crate::console::Console,
 ) -> (bool, Option<Drawn>) {
+    let _ahead = ahead_of_the_encoder();
     let mut last_console = Instant::now();
     // the open scans buffer 0 out (cleared): it is free once another is on screen
     let mut on_screen = Some(Drawn::on_screen(buffer_bytes, pool));

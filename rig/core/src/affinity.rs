@@ -634,6 +634,36 @@ pub fn set_current_thread_fifo_reset_on_fork(prio: i32) -> bool {
     set_current_thread_fifo(prio, capture_emit_sched_policy_word())
 }
 
+/// SCHED_FIFO for the CURRENT thread as long as this value lives (vstack#213): for a thread that
+/// has a deadline in one part of its work only. After it the thread is an ordinary one at the nice
+/// it had, so what it starts then is too; a thread started meanwhile does not inherit the priority.
+pub struct FifoWhile {
+    /// Bound to its thread: dropped on another one it would lower that one.
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl FifoWhile {
+    /// `None` when refused (no CAP_SYS_NICE or RLIMIT_RTPRIO) or `prio` is out of 1..=99.
+    pub fn new(prio: i32) -> Option<Self> {
+        set_current_thread_fifo_reset_on_fork(prio).then_some(Self {
+            _thread: std::marker::PhantomData,
+        })
+    }
+}
+
+impl Drop for FifoWhile {
+    fn drop(&mut self) {
+        let param = libc::sched_param { sched_priority: 0 };
+        // Reset-on-fork stays: taking it off needs a privilege, and it leaves a nice above 0 alone.
+        let policy = libc::SCHED_OTHER | SCHED_RESET_ON_FORK_FLAG;
+        // SAFETY: sched_setscheduler(0, ...) targets the current thread; `param` is a plain value.
+        if unsafe { libc::sched_setscheduler(0, policy, &param) } != 0 {
+            let e = std::io::Error::last_os_error();
+            tracing::warn!("a thread keeps its realtime priority: {e}");
+        }
+    }
+}
+
 /// The shortest and longest EEVDF slice the kernel takes for a SCHED_OTHER thread
 /// (`sched_attr::sched_runtime`, Linux >= 6.12: 0.1 ms ..= 100 ms).
 pub const MIN_SLICE_NS: u64 = 100_000;
@@ -1057,6 +1087,36 @@ mod slice_tests {
                 0
             );
             assert_eq!(thread_policy(0), Some((libc::SCHED_BATCH as u32, 0)));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// vstack#213: a thread is a realtime one only while it holds the value, and nothing it starts
+    /// inherits the priority or loses the nice.
+    #[test]
+    fn a_realtime_priority_ends_with_the_value_that_holds_it() {
+        let started = || {
+            let child = || (thread_policy(0).unwrap(), thread_nice(0).unwrap());
+            std::thread::spawn(child).join().unwrap()
+        };
+        let (fifo, other) = (libc::SCHED_FIFO as u32, libc::SCHED_OTHER as u32);
+        std::thread::spawn(move || {
+            // may this process run a thread at that priority? Tried on a thread of its own
+            let may = std::thread::spawn(|| set_current_thread_fifo_reset_on_fork(6))
+                .join()
+                .unwrap();
+            set_current_thread_nice(19).unwrap();
+            let held = FifoWhile::new(6);
+            assert_eq!(held.is_some(), may);
+            let at = if may { (fifo, 6) } else { (other, 0) };
+            assert_eq!(thread_policy(0), Some(at));
+            assert_eq!(started().0, (other, 0), "one started meanwhile");
+            drop(held);
+            assert_eq!(thread_policy(0), Some((other, 0)));
+            assert_eq!(thread_nice(0), Some(19));
+            assert_eq!(started(), ((other, 0), 19), "one started after it");
+            assert!(FifoWhile::new(0).is_none(), "no realtime priority");
         })
         .join()
         .unwrap();
