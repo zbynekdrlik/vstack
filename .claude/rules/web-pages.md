@@ -26,5 +26,7 @@ How to use it is in the documentation of the two crates (`av/web/src/lib.rs`,
   graphics process crashes (29.12.2026). It needs a computer with a real screen, such as a strih.
 - **The first samples of a sound swing** for some ms around their value. A test that compares loudness
   waits, or tells its sounds apart by the two sides.
-- **vswitcher's `vs-pages` is where it came from.** Until vswitcher takes these crates, a fault found in
-  one of the two goes to the other as well.
+- **When X ends, Chromium leaves within some 20 ms with the code 0** (`X connection error received` in its
+  log), and nothing in the program runs any more. So what is to be known about it has to be in the store
+  before (`Trial`), and systemd's next start mostly finds no X server yet. `tests/end_of_x.rs` shows it with
+  Xvfb and without a card, because no page answers there.

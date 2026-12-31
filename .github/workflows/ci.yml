@@ -326,7 +326,9 @@ jobs:
           sudo scripts/ci-apt-update.sh
           sudo apt-get install -y nasm cmake ninja-build libvulkan1 mesa-vulkan-drivers \
             libasound2t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 libgbm1 libnss3 \
-            libpango-1.0-0 libcairo2 libxcomposite1 libxdamage1 libxfixes3 libxkbcommon0 libxrandr2
+            libpango-1.0-0 libcairo2 libxcomposite1 libxdamage1 libxfixes3 libxkbcommon0 libxrandr2 xvfb
+          # Where an X server puts its socket. Without root it cannot make this place.
+          sudo install -d -m 1777 /tmp/.X11-unix
       - uses: Swatinem/rust-cache@v2
         with:
           key: web-chromium

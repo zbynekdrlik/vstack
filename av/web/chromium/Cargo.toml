@@ -1,6 +1,6 @@
 [package]
 name = "web-chromium"
-version = "2.13.0"
+version = "2.13.1"
 edition = "2021"
 description = "Chromium without a window that draws and plays the pages of `web-source`, in the process of the application (vstack#198, from vswitcher)"
 license = "MIT"
@@ -13,6 +13,10 @@ publish = false
 # Chromium wants the first thread of its process, so this test has no harness.
 [[test]]
 name = "chromium"
+harness = false
+
+[[test]]
+name = "end_of_x"
 harness = false
 
 [dependencies]
