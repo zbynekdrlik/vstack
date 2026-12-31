@@ -482,8 +482,8 @@ impl std::fmt::Display for HeldElsewhere {
 
 impl std::error::Error for HeldElsewhere {}
 
-/// The open's refusal of a connector another screen drives: a [`HeldElsewhere`], so an `auto`
-/// open keeps it over a later card's "not found" ([`Failures`]).
+/// The open's refusal of a connector another screen drives: a [`HeldElsewhere`], so an
+/// open that tries several cards keeps it over a later one's "not found" ([`Failures`]).
 pub fn refuse_held(view: &ConnectorView) -> Result<()> {
     if view.held {
         return Err(HeldElsewhere(view.name.clone()).into());

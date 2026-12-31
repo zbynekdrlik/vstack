@@ -167,8 +167,18 @@ pub fn judge_screen(s: &ScreenStatus, c: &ScreenConfig) -> (Health, Vec<String>)
             "nothing on the screen"
         };
         out.push((Health::Bad, format!("{what}: {screen}")));
-    } else {
-        if let Some(p) = part_outside(s, c) {
+    }
+    if let Some(p) = &s.output_problem {
+        out.push(match s.output {
+            Some(_) => (Health::Warn, format!("HDMI output: {p}")),
+            None => (
+                Health::Bad,
+                format!("nothing on the screen, its HDMI output does not open: {p}"),
+            ),
+        });
+    }
+    if s.ndi_connected {
+        if let Some(p) = part_outside(s, c).filter(|_| !output_down) {
             out.push((Health::Warn, p));
         }
         if s.returning {
@@ -183,15 +193,6 @@ pub fn judge_screen(s: &ScreenStatus, c: &ScreenConfig) -> (Health, Vec<String>)
         if let Some(p) = &s.wall_problem {
             out.push((Health::Warn, format!("wall out of step: {p}")));
         }
-    }
-    if let Some(p) = &s.output_problem {
-        out.push(match s.output {
-            Some(_) => (Health::Warn, format!("HDMI output: {p}")),
-            None => (
-                Health::Bad,
-                format!("nothing on the screen, its HDMI output does not open: {p}"),
-            ),
-        });
     }
     let health = out.iter().map(|p| p.0).max().unwrap_or_default();
     (health, out.into_iter().map(|p| p.1).collect())
