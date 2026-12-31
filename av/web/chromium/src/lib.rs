@@ -41,6 +41,10 @@
 //! start the program again. It tells systemd that it is ready and that it is alive (`Type=notify`,
 //! `WatchdogSec=`).
 //!
+//! **The session bus is out of reach** in this process (vstack#218). Over it Chromium asks systemd for a scope
+//! of its own and takes the program there, out of its service, with its log and its limits. At each start
+//! Chromium writes some 20 lines `Failed to connect to the bus`, which mean nothing.
+//!
 //! **Building** downloads Chromium into `CEF_PATH`, when that is set, else into the build folder. Its
 //! files have to lie beside the program, which finds them with `cargo::rustc-link-arg-bins=-Wl,-rpath,$ORIGIN`
 //! in its own `build.rs`: `libcef.so` (stripped, else five times as large), `icudtl.dat`,
@@ -170,8 +174,12 @@ struct Shared {
 }
 
 /// Chromium starts this program again for its other processes. In one of them this does its work and gives how
-/// it ended. It has to be called before anything else.
+/// it ended. It has to be called before anything else, while the process has one thread: it changes the
+/// environment.
 pub fn helper() -> Option<ExitCode> {
+    // No kind of address that the library of the bus knows, so that nothing is asked for on it. Without an
+    // address it would look for the bus in its usual place.
+    std::env::set_var("DBUS_SESSION_BUS_ADDRESS", "disabled:");
     // The version of the interface has to be said first.
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
     let args = Args::new();
