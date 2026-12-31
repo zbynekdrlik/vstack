@@ -422,7 +422,7 @@ fn App() -> impl IntoView {
                 {field("Sound latency ms", "latency_ms", |f| f.latency_ms.clone(), |f, v| f.latency_ms = v)}
                 {field("Gain dB", "gain_db", |f| f.gain_db.clone(), |f, v| f.gain_db = v)}
                 {field("Limiter ceiling dBFS (blank = off)", "limiter_ceiling_dbfs", |f| f.limiter_ceiling_dbfs.clone(), |f, v| f.limiter_ceiling_dbfs = v)}
-                {picked("DRM card", "card", |f| f.card.clone(), |f, v| f.card = v, |p| p.cards.clone())}
+                {picked("DRM card (auto: the one with this output)", "card", |f| f.card.clone(), |f, v| f.card = v, |p| p.cards.clone())}
                 {picked("Mode (auto or WxH@Hz)", "mode", |f| f.mode.clone(), |f, v| f.mode = v, |p| p.modes.clone())}
                 <button type="submit" name="save" prop:disabled=move || saving.get()>"Save"</button>
                 <div id="message" class="message" class:bad=move || failed.get() class:ok=move || !failed.get()>

@@ -423,7 +423,9 @@ fn default_ceiling() -> Option<f32> {
 #[serde(deny_unknown_fields)]
 pub struct OutputSettings {
     /// The DRM card: `auto` (the first card with the connector) or a path such as
-    /// `/dev/dri/card0`.
+    /// `/dev/dri/card0`, which is tried first only: the number can change at a restart
+    /// (vstack#216). A screen keyed `auto` stays with a named card that is there: a monitor that
+    /// is off must not move it to another card.
     #[serde(default = "auto")]
     pub card: String,
     /// `auto` (the connector's preferred mode) or `WxH@Hz`, e.g. `1920x1080@50`.
@@ -861,6 +863,10 @@ pub struct ScreenStatus {
     /// The output driven: `card connector WxH@Hz`; `None` while none is open.
     #[serde(default)]
     pub output: Option<String>,
+    /// What is wrong with the output, in the words of the log (vstack#216): with `output` `None`
+    /// why it does not open, else what the operator should set right. `None` = nothing.
+    #[serde(default)]
+    pub output_problem: Option<String>,
     pub ndi_connected: bool,
     /// The NDI source actually connected (also when `video.ndi_source` is null, the fleet
     /// default); `None` while not connected.

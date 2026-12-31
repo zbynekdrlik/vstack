@@ -155,19 +155,30 @@ pub fn judge_screen(s: &ScreenStatus, c: &ScreenConfig) -> (Health, Vec<String>)
     if !c.enabled {
         return (Health::Ok, vec![]);
     }
+    let output_down = s.output.is_none() && s.output_problem.is_some();
     if !s.ndi_connected {
         let what = match &c.video.ndi_source {
             Some(name) => format!("NDI source {name} not connected"),
             None => "no NDI source connected (fleet default)".to_string(),
         };
-        let screen = if s.totals.video_presented > 0 {
+        let screen = if s.totals.video_presented > 0 && !output_down {
             "no new picture, the screen keeps the last one"
         } else {
             "nothing on the screen"
         };
         out.push((Health::Bad, format!("{what}: {screen}")));
-    } else {
-        if let Some(p) = part_outside(s, c) {
+    }
+    if let Some(p) = &s.output_problem {
+        out.push(match s.output {
+            Some(_) => (Health::Warn, format!("HDMI output: {p}")),
+            None => (
+                Health::Bad,
+                format!("nothing on the screen, its HDMI output does not open: {p}"),
+            ),
+        });
+    }
+    if s.ndi_connected {
+        if let Some(p) = part_outside(s, c).filter(|_| !output_down) {
             out.push((Health::Warn, p));
         }
         if s.returning {
@@ -177,7 +188,7 @@ pub fn judge_screen(s: &ScreenStatus, c: &ScreenConfig) -> (Health, Vec<String>)
                 format!("the source is back: the last picture stays until a good one comes, {wait} s at the longest"),
             ));
         } else if let Some(w) = &s.window {
-            judge_window(c, w, &mut out);
+            judge_window(c, w, output_down, &mut out);
         }
         if let Some(p) = &s.wall_problem {
             out.push((Health::Warn, format!("wall out of step: {p}")));
@@ -199,16 +210,24 @@ fn part_outside(s: &ScreenStatus, c: &ScreenConfig) -> Option<String> {
     })
 }
 
-/// The rate-based problems of a connected source, judged over the window.
-fn judge_window(c: &ScreenConfig, w: &HealthWindow, out: &mut Vec<(Health, String)>) {
+/// The rate-based problems of a connected source, judged over the window. `output_down`: that no
+/// picture is shown is already said, with its reason (vstack#216).
+fn judge_window(
+    c: &ScreenConfig,
+    w: &HealthWindow,
+    output_down: bool,
+    out: &mut Vec<(Health, String)>,
+) {
     let r = &w.rates;
     if r.video_received_fps <= 0.0 {
         out.push((Health::Bad, "the NDI source sends no picture".to_string()));
     } else if r.video_presented_fps <= 0.0 {
-        out.push((
-            Health::Bad,
-            "pictures arrive but none reaches the screen (HDMI output)".to_string(),
-        ));
+        if !output_down {
+            out.push((
+                Health::Bad,
+                "pictures arrive but none reaches the screen (HDMI output)".to_string(),
+            ));
+        }
     } else {
         let mut reserve_cures = 0.0;
         if let Some(ms) = c.video.wall_reserve_ms {
@@ -281,6 +300,7 @@ mod tests {
             problems: vec![],
             enabled: true,
             output: Some("/dev/dri/card0 HDMI-A-1 1920x1080@50".into()),
+            output_problem: None,
             ndi_connected: true,
             ndi_source_name: Some("STRIH-SNV (program)".into()),
             ndi_color: Some("UYVY_BGRA".into()),
@@ -477,6 +497,59 @@ mod tests {
             c.video.wall_reserve_ms = Some(15);
         });
         assert_eq!((h, p.len()), (Health::Warn, 2), "{p:?}");
+        // vstack#216: an output that does not open says why, and once
+        let (h, p) = verdict(|s, _| {
+            s.output = None;
+            s.output_problem = Some("/dev/dri/card0: no such DRM card".into());
+            w(s).rates.video_presented_fps = 0.0;
+        });
+        assert_eq!(h, Health::Bad);
+        assert_eq!(
+            p,
+            ["nothing on the screen, its HDMI output does not open: /dev/dri/card0: no such DRM card"]
+        );
+        // with no source either both are said
+        let (h, p) = verdict(|s, _| {
+            s.output = None;
+            s.output_problem = Some("no DRM card found".into());
+            s.ndi_connected = false;
+            s.totals.video_presented = 3;
+        });
+        assert_eq!(h, Health::Bad);
+        assert_eq!(
+            p,
+            [
+                "no NDI source connected (fleet default): nothing on the screen",
+                "nothing on the screen, its HDMI output does not open: no DRM card found"
+            ],
+            "the picture shown before went with the output"
+        );
+        // a dark screen shows no whole picture, and what is dark comes before the sound
+        let (h, p) = verdict(|s, c| {
+            s.output = None;
+            s.output_problem = Some("no DRM card found".into());
+            c.video.part = Some("860x360+1720+0".parse().unwrap());
+            w(s).rates.audio_underruns_ps = 5.0;
+        });
+        assert_eq!((h, p.len()), (Health::Bad, 2), "{p:?}");
+        assert!(p[0].contains("does not open: no DRM card found"), "{p:?}");
+        assert!(p[1].contains("underrun"), "{p:?}");
+        // an open output that is not the one the settings name shows its pictures
+        let (h, p) = verdict(|s, _| s.output_problem = Some("card1 is used".into()));
+        assert_eq!(h, Health::Warn);
+        assert_eq!(p, ["HDMI output: card1 is used"]);
+        // and keeps the last one when the source goes
+        let (h, p) = verdict(|s, _| {
+            s.output_problem = Some("card1 is used".into());
+            s.ndi_connected = false;
+            s.totals.video_presented = 3;
+        });
+        assert_eq!((h, p.len()), (Health::Bad, 2), "{p:?}");
+        assert!(p[0].contains("the screen keeps the last one"), "{p:?}");
+        // one that is open and shows nothing for a reason nobody knows
+        let (h, p) = verdict(|s, _| w(s).rates.video_presented_fps = 0.0);
+        assert_eq!(h, Health::Bad);
+        assert!(p[0].contains("none reaches the screen"), "{p:?}");
         let (h, p) = verdict(|s, _| s.wall_problem = Some("two senders".into()));
         assert_eq!(h, Health::Warn);
         assert!(p[0].contains("two senders"), "{p:?}");

@@ -356,14 +356,15 @@ fn a_receiver_with_no_screen_waits_and_ends_when_stopped() {
 
 #[test]
 fn a_screen_on_a_missing_card_retries_and_ends_when_stopped() {
+    // an output no card has: a missing card alone gives way to the box's real one (vstack#216)
     let mut c = ScreenConfig::default();
     c.output.card = "/dev/dri/no-such-card".into();
-    let s = Screen::new("HDMI-A-1", c);
+    let s = Screen::new("HDMI-A-99", c);
     let t = {
         let (sink, running) = (s.sink.clone(), s.running.clone());
         std::thread::spawn(move || {
             crate::pipeline::run_video(
-                "HDMI-A-1".into(),
+                "HDMI-A-99".into(),
                 sink.config.clone(),
                 sink.shared.clone(),
                 sink.arrivals.clone(),
@@ -377,6 +378,10 @@ fn a_screen_on_a_missing_card_retries_and_ends_when_stopped() {
         || s.sink.shared.output() == crate::pipeline::OutputKind::Rgb
     ));
     assert_eq!(s.counters().output(), None);
+    // vstack#216: the status gets the reason ("/dev/dri: ..." on a box with no cards at all)
+    assert!(eventually(|| s.status().output_problem.is_some()));
+    let why = s.status().output_problem.unwrap();
+    assert!(why.starts_with("/dev/dri"), "{why}");
     s.running.store(false, Ordering::Relaxed);
     assert!(
         eventually(|| t.is_finished()),

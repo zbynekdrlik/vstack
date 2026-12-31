@@ -1456,7 +1456,7 @@ pub fn run_video(
         // showing: the console never shows while no picture is out, also after this process.
         keep_console_hidden(&mut console, &counters);
         let want: ScreenConfig = config.borrow().clone();
-        let out = match KmsOutput::open(&want.output, want.video.part, &connector) {
+        let (out, note) = match KmsOutput::open(&want.output, want.video.part, &connector) {
             Ok(o) => o,
             Err(e) => {
                 shared.picture_lost(&counters);
@@ -1464,6 +1464,7 @@ pub fn run_video(
                 let msg = format!("{e:#}");
                 if warned.as_deref() != Some(msg.as_str()) {
                     tracing::warn!("video: {msg}; retrying every {RETRY:?}");
+                    counters.set_output_problem(Some(msg.clone()));
                     warned = Some(msg);
                 }
                 std::thread::sleep(RETRY);
@@ -1471,6 +1472,10 @@ pub fn run_video(
             }
         };
         warned = None;
+        if let Some(note) = &note {
+            tracing::warn!("video: {note}");
+        }
+        counters.set_output_problem(note);
         let format = out.format();
         shared.output_opened(format.is_yuv());
         counters.set_output_format(Some(format.name()));
@@ -1526,6 +1531,7 @@ pub fn run_video(
         shared.picture_lost(&counters);
         counters.set_output_format(None);
         counters.set_output(None);
+        counters.set_output_problem(None);
     }
 }
 

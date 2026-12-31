@@ -184,6 +184,8 @@ pub struct Counters {
     /// The open output as the log names it, `card connector WxH@Hz` (`None` while none is
     /// open, vstack#67).
     pub output: std::sync::Mutex<Option<String>>,
+    /// Why the output does not open, or what is wrong with the open one (vstack#216).
+    pub output_problem: std::sync::Mutex<Option<String>>,
 }
 
 impl Counters {
@@ -223,6 +225,21 @@ impl Counters {
 
     pub fn output(&self) -> Option<String> {
         self.output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Note what is wrong with the output (`None` = nothing, vstack#216).
+    pub fn set_output_problem(&self, p: Option<String>) {
+        *self
+            .output_problem
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = p;
+    }
+
+    pub fn output_problem(&self) -> Option<String> {
+        self.output_problem
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -559,6 +576,12 @@ mod tests {
         );
         c.set_output(None);
         assert_eq!(c.output(), None);
+        // vstack#216: what is wrong with it
+        assert_eq!(c.output_problem(), None);
+        c.set_output_problem(Some("no DRM card found".into()));
+        assert_eq!(c.output_problem().as_deref(), Some("no DRM card found"));
+        c.set_output_problem(None);
+        assert_eq!(c.output_problem(), None);
         // vstack#51: the source's frame size, which tells a scaled draw
         assert_eq!(c.ndi_frame(), None);
         c.set_ndi_frame(Some((1280, 720)));
