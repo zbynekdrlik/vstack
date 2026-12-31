@@ -1,15 +1,17 @@
 //! The real Chromium loses its X server while the card is on trial. No card is needed for it, because no page
 //! answers, so nothing is drawn. Chromium takes the program with it, so each start is a process of its own.
+//! And it stays in the service that started it.
 //!
 //! In `av/web/chromium`: `CEF_PATH=~/cef cargo test --test end_of_x`
 
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime};
-use std::{env, fs};
+use std::{env, fs, io};
 
 use web_chromium::{Setup, Wishes};
 use web_source::{Shot, Size, Wall, Wanted};
@@ -106,6 +108,37 @@ fn began(store: &Path) -> Option<SystemTime> {
     Some(file.modified().unwrap())
 }
 
+/// Where systemd has a process.
+fn place(id: u32) -> String {
+    fs::read_to_string(format!("/proc/{id}/cgroup")).unwrap()
+}
+
+/// vstack#218: Chromium asks the user's systemd over the session bus for a scope of its own and takes the
+/// program there, out of its service, with its log. Where no systemd of a user runs, as in CI, only the
+/// second part can see it.
+fn stays_in_its_service(store: &Path, address: &str) {
+    let bus = store.join("bus");
+    let calls = UnixListener::bind(&bus).unwrap();
+    calls.set_nonblocking(true).unwrap();
+    let bus = format!("unix:path={}", bus.display());
+    for bus in [None, Some(bus)] {
+        // Without X, so on the processor, as after a trial that failed.
+        fs::write(store.join("card-in-doubt"), "").unwrap();
+        let mut program = Command::new(env::current_exe().unwrap());
+        program.env("STORE", store).env("ADDRESS", address);
+        // Without an address the library of the bus looks for the user's own one.
+        program.env_remove("DBUS_SESSION_BUS_ADDRESS");
+        program.envs(bus.map(|bus| ("DBUS_SESSION_BUS_ADDRESS", bus)));
+        let program = Running(program.spawn().unwrap());
+        wait("Chromium", || began(store).is_none());
+        // It was in its scope after one second.
+        sleep(Duration::from_secs(3));
+        assert_eq!(place(program.0.id()), place(std::process::id()));
+        let call = calls.accept().map(drop).map_err(|why| why.kind());
+        assert_eq!(call, Err(io::ErrorKind::WouldBlock), "it called the bus");
+    }
+}
+
 fn main() -> ExitCode {
     if let Some(code) = web_chromium::helper() {
         return code;
@@ -142,7 +175,10 @@ fn main() -> ExitCode {
     ends(x(Some(&display)).0);
     ends(x(Some(&display)).0);
     println!("X ended three times without a picture in between, so now the processor draws.");
-    let _program = start();
+    let program = start();
     wait("the processor", || began(store).is_none());
+    drop(program);
+    println!("The program stays in its service.");
+    stays_in_its_service(store, &address);
     ExitCode::SUCCESS
 }
