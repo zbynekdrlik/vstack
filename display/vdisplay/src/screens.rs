@@ -125,8 +125,7 @@ impl Feed {
         VideoSettings {
             ndi_source: self.source.clone(),
             bandwidth: self.bandwidth,
-            // the part, the wall and the way back are the screen's own matter
-            part: None,
+            // the part (none by default), the wall and the way back are the screen's own matter
             wall_reserve_ms: None,
             return_wait_s: None,
             ..VideoSettings::default()

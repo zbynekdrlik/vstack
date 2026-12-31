@@ -253,11 +253,8 @@ impl std::str::FromStr for Part {
 
     fn from_str(s: &str) -> Result<Self, String> {
         let bad = || format!("video.part {s:?}: expected WxH+X+Y (e.g. 860x360+1720+0)");
-        let num = |t: Option<&str>| {
-            t.filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|t| t.parse::<u32>().ok())
-                .ok_or_else(bad)
-        };
+        // no sign gets here: a `+` separates, and u32 refuses a `-`
+        let num = |t: Option<&str>| t.and_then(|t| t.parse::<u32>().ok()).ok_or_else(bad);
         let mut at = s.split('+');
         let (w, h) = at.next().and_then(|t| t.split_once('x')).ok_or_else(bad)?;
         let part = Self {
