@@ -237,7 +237,7 @@ mod tests {
 
     #[test]
     fn a_sender_in_the_list_is_not_checked_at_every_picture() {
-        for code in [DONE, 3, NOT_COPIED] {
+        for code in [DONE, NOT_COPIED] {
             let state = after(Registration::Listed, code, never);
             assert_eq!(state, Ok(Registration::Listed), "{code}");
         }
@@ -288,8 +288,19 @@ mod tests {
     fn a_lost_picture_changes_nothing_about_the_sender() {
         let there = |listed| move || facts(true, true, listed);
         for listed in [Listed::Yes, Listed::No, Listed::Unknown] {
-            assert_eq!(after(New, 3, there(listed)), Ok(Unsure(0)), "{listed:?}");
-            assert_eq!(after(Unsure(7), 3, there(listed)), Ok(Unsure(7)));
+            let after = |state| after(state, NOT_COPIED, there(listed));
+            assert_eq!(after(New), Ok(Unsure(0)), "{listed:?}");
+            assert_eq!(after(Unsure(7)), Ok(Unsure(7)));
+        }
+    }
+
+    /// vstack#220: the library has let go of the old texture and has no new one. With the next
+    /// picture of the old size it would copy into nothing, and that ends the program.
+    #[test]
+    fn a_sender_that_lost_its_texture_is_given_up() {
+        let there = || facts(true, true, Listed::Yes);
+        for state in [New, Unsure(7), Registration::Listed] {
+            assert_eq!(after(state, 3, there), Err(NOT_MADE), "{state:?}");
         }
     }
 

@@ -111,9 +111,15 @@ impl Sender {
         self.hand_over(&texture, start)
     }
 
-    /// Sends a texture of the sender's own device. Its colour has to be multiplied by its alpha.
+    /// Sends a texture of the sender's own device, in one size, one layer and one sample a point. Its
+    /// colour has to be multiplied by its alpha.
     pub fn send_texture(&mut self, texture: &ID3D11Texture2D) -> Result<Sent, SpoutError> {
-        self.hand_over(texture, Instant::now())
+        let start = Instant::now();
+        let mut of = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: both live as long as the call.
+        unsafe { texture.GetDesc(&mut of) };
+        picture::one([of.MipLevels, of.ArraySize, of.SampleDesc.Count])?;
+        self.hand_over(texture, start)
     }
 
     /// `start` is when somebody asked for it.

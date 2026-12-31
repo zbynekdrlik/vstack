@@ -11,8 +11,12 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    ID3D11Device, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SUBRESOURCE_DATA,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_BC1_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::System::Memory::{
     CreateFileMappingA, MapViewOfFile, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
@@ -41,6 +45,48 @@ pub fn alone() -> Turn {
 /// A device on the software card.
 pub fn warp() -> ID3D11Device {
     card::device(None, D3D_DRIVER_TYPE_WARP).unwrap()
+}
+
+/// A texture of the program, 64 × 64 points: so many sizes, layers and samples a point, with a picture
+/// or empty.
+pub fn texture(
+    device: &ID3D11Device,
+    format: DXGI_FORMAT,
+    [sizes, layers, samples]: [u32; 3],
+    picture: Option<&[u8]>,
+) -> ID3D11Texture2D {
+    let bind = match format {
+        DXGI_FORMAT_BC1_UNORM => D3D11_BIND_SHADER_RESOURCE,
+        _ => D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
+    };
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: 64,
+        Height: 64,
+        MipLevels: sizes,
+        ArraySize: layers,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: samples,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: bind.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let data = picture.map(|bytes| {
+        assert_eq!(bytes.len(), 64 * 64 * 4);
+        D3D11_SUBRESOURCE_DATA {
+            pSysMem: bytes.as_ptr().cast(),
+            SysMemPitch: 64 * 4,
+            SysMemSlicePitch: 0,
+        }
+    });
+    let mut texture = None;
+    let data = data.as_ref().map(std::ptr::from_ref);
+    // SAFETY: all live as long as the call, and the picture has as many bytes as the texture.
+    unsafe { device.CreateTexture2D(&desc, data, Some(&mut texture)) }.unwrap();
+    texture.unwrap()
 }
 
 /// How many times the name is in the list.

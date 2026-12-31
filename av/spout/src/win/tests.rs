@@ -11,7 +11,10 @@ mod locks;
 use super::*;
 use crate::names::{Entry, FIELD};
 use crate::state::LOOK;
-use help::{alone, drop_from_the_list, listed, received, there, warp, Fakes, Rgba, FULL};
+use help::{alone, drop_from_the_list, listed, received, texture, there, warp, Fakes, Rgba, FULL};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_BC1_UNORM};
+
+const BGRA: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 
 /// A sender on the software card.
 fn sender(name: &str) -> Sender {
@@ -118,6 +121,56 @@ fn a_picture_that_is_none_does_not_harm_the_sender() {
     assert!(error.is_one_picture(), "{error}");
     sender.send(good.picture()).unwrap();
     assert!(received(sender.name()) == good.premultiplied());
+}
+
+#[test]
+fn a_texture_of_the_program_arrives_as_it_is() {
+    let _turn = alone();
+    let mut sender = sender("spout-out test texture");
+    let bytes = Rgba::waves(64, 64, 5).premultiplied();
+    let texture = texture(&sender.device, BGRA, [1, 1, 1], Some(&bytes));
+    let sent = sender.send_texture(&texture).unwrap();
+    assert!(sent.listed && !sent.left_out, "{sent:?}");
+    assert!(received(sender.name()) == bytes);
+}
+
+/// The card leaves such a copy out and says nothing, so the receivers would be told of a new picture
+/// and see the old one.
+#[test]
+fn a_texture_that_is_more_than_one_picture_is_not_announced() {
+    let _turn = alone();
+    let mut sender = sender("spout-out test textures");
+    let bytes = Rgba::waves(64, 64, 0).premultiplied();
+    let good = texture(&sender.device, BGRA, [1, 1, 1], Some(&bytes));
+    sender.send_texture(&good).unwrap();
+    for of in [[2, 1, 1], [1, 2, 1], [1, 1, 4]] {
+        let more = texture(&sender.device, BGRA, of, None);
+        let error = sender.send_texture(&more).expect_err("it is not copied");
+        assert!(error.is_one_picture(), "{error}");
+    }
+    sender.send_texture(&good).unwrap();
+    assert!(received(sender.name()) == bytes);
+}
+
+/// The library lets go of the old texture before it has the new one. The picture after that would be
+/// copied into nothing.
+#[test]
+fn a_texture_that_nobody_can_share_ends_the_sender_and_not_the_program() {
+    let _turn = alone();
+    let name = "spout-out test packed texture";
+    let mut old = sender(name);
+    let bytes = Rgba::waves(64, 64, 0).premultiplied();
+    let good = texture(&old.device, BGRA, [1, 1, 1], Some(&bytes));
+    old.send_texture(&good).unwrap();
+    // Nobody can draw into one of this kind, and Spout wants that of what it shares.
+    let packed = texture(&old.device, DXGI_FORMAT_BC1_UNORM, [1, 1, 1], None);
+    for texture in [&packed, &good, &good] {
+        let error = old.send_texture(texture).unwrap_err();
+        assert!(!error.is_one_picture(), "{error}");
+    }
+    assert_eq!((listed(name), there(name)), (0, None));
+    drop(old);
+    sender(name).send(Rgba::waves(8, 8, 0).picture()).unwrap();
 }
 
 #[test]
