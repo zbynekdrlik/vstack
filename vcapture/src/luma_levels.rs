@@ -204,6 +204,63 @@ mod tests {
         assert!(!no_signal(&ramp(w, h, 16, 235)));
     }
 
+    /// The picture of cam2, cam3 and cam5 on 31.12.2026: one luma everywhere, and on both sides a
+    /// white line with a black one beside it (vstack#211).
+    fn with_lines_at_the_edges(w: usize, h: usize, luma: u8) -> Vec<u8> {
+        let mut f = vec![128u8; w * 2 * h];
+        for row in f.chunks_exact_mut(w * 2) {
+            row.iter_mut().step_by(2).for_each(|y| *y = luma);
+            for (x, line) in [(0, 255), (1, 0), (w - 2, 0), (w - 1, 255)] {
+                row[x * 2] = line;
+            }
+        }
+        f
+    }
+
+    #[test]
+    fn a_black_picture_with_a_line_at_each_edge_is_black() {
+        let levels = |luma: u8| {
+            let f = with_lines_at_the_edges(1920, 1080, luma);
+            luma_levels(&f, 1920, 1080, 1920 * 2).expect("sampled")
+        };
+        let black = levels(16);
+        assert_eq!((black.p1, black.p99), (16, 16), "{black:?}");
+        assert!(is_black(black.p99) && !is_no_signal(black.p99));
+        let no_signal = levels(0);
+        assert!(is_no_signal(no_signal.p99), "{no_signal:?}");
+        assert!(!is_black(levels(90).p99));
+    }
+
+    /// Every column counts by what it covers, wherever a line stands: over 64 rows each of the 960
+    /// macropixels of a row is read once.
+    #[test]
+    fn an_upright_line_counts_by_its_width_in_every_place() {
+        let (w, h) = (1920usize, 64usize);
+        let mut f = vec![16u8; w * 2 * h];
+        let mut line = |mp: usize, luma: u8| {
+            for row in f.chunks_exact_mut(w * 2) {
+                row[mp * 4] = luma;
+                row[mp * 4 + 2] = luma;
+            }
+            luma_levels(&f, w, h, w * 2).expect("sampled")
+        };
+        for mp in 0..w / 2 {
+            let l = line(mp, 255);
+            assert_eq!((l.p99, l.samples), (16, 1920), "{mp}");
+            assert_eq!(l.above_white_pct, 100.0 / 960.0, "{mp}");
+            line(mp, 16);
+        }
+    }
+
+    /// A row shorter than the step still gives one macropixel, and it is not always the first.
+    #[test]
+    fn a_narrow_picture_is_sampled_in_every_row() {
+        let f = with_lines_at_the_edges(64, 32, 16);
+        let l = luma_levels(&f, 64, 32, 128).expect("sampled");
+        assert_eq!(l.samples, 64);
+        assert!(l.above_white_pct < 5.0, "{l:?}");
+    }
+
     #[test]
     fn the_signal_is_told_when_it_comes_and_goes() {
         let levels = |p99: u8| {
