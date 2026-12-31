@@ -1741,6 +1741,26 @@ mod tests {
         assert_eq!(rx.totals().dropped_unread, 5, "decoded and not decoded");
     }
 
+    /// A picture that ends while the receiver thread is in a step is counted at the thread's next
+    /// one. Who asks before that has the picture already.
+    #[test]
+    fn the_totals_have_every_picture_that_was_handed_out() {
+        let rx = JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let mut lossy = report(50);
+        lossy.lost_slices = 2;
+        for (r, ok) in [(report(40), true), (lossy, true), (report(60), false)] {
+            lock(&rx.out).events.push((r, 100, ok, false, 0));
+        }
+        for _ in 0..2 {
+            let t = rx.totals();
+            assert_eq!(
+                (t.frames, t.concealed_frames, t.undecodable_frames),
+                (2, 1, 1),
+                "each once"
+            );
+        }
+    }
+
     /// The link speed is read from the interface the slices arrive on.
     #[test]
     fn the_receiving_interface_is_named_from_the_slices() {
