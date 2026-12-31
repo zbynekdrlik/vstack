@@ -81,7 +81,7 @@ impl Running {
 fn x(display: Option<&str>) -> (Running, String) {
     let mut x = Command::new("Xvfb");
     x.args(display)
-        .args(["-displayfd", "1", "-screen", "0", "640x360x24"]);
+        .args(["-displayfd", "1", "-noreset", "-screen", "0", "640x360x24"]);
     // It complains about each key it does not know.
     x.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut x = Running(x.spawn().expect("Xvfb"));
@@ -125,25 +125,23 @@ fn main() -> ExitCode {
         Running(program.env("DISPLAY", &display).spawn().unwrap())
     };
 
-    println!("X ends while no page answers.");
-    let mut program = start();
-    wait("the trial of the card", || began(store).is_some());
-    let first = began(store);
-    drop(screen);
-    println!("{}", program.end());
-
+    // X ends while no page answers.
+    let ends = |screen: Running| {
+        let last = began(store);
+        let mut program = start();
+        wait("the trial of the card", || began(store) > last);
+        drop(screen);
+        println!("{}", program.end());
+    };
+    ends(screen);
     println!("Without X the program does not start, and that says nothing about the card.");
+    let first = began(store);
     assert!(!start().end().success());
     assert_eq!(began(store), first);
-
-    println!("With X the card is tried again.");
-    let (screen, _) = x(Some(&display));
-    let mut program = start();
-    wait("the next trial", || began(store) > first);
-    drop(screen);
-    println!("{}", program.end());
-
-    println!("X ended twice within a minute, so now the processor draws.");
+    println!("With X the card is tried again, twice.");
+    ends(x(Some(&display)).0);
+    ends(x(Some(&display)).0);
+    println!("X ended three times without a picture in between, so now the processor draws.");
     let _program = start();
     wait("the processor", || began(store).is_none());
     ExitCode::SUCCESS

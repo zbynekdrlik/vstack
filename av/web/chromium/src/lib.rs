@@ -66,7 +66,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, ensure, Context};
 use cef::args::Args;
@@ -422,7 +422,7 @@ impl Shared {
             return;
         }
         if let Some(card) = &self.card {
-            card.begin(SystemTime::now());
+            card.begin();
         }
         let window = WindowInfo {
             windowless_rendering_enabled: 1,
@@ -557,6 +557,9 @@ mod tests {
             sockets,
             ["/tmp/.X11-unix/X0", "/tmp/.X11-unix/X12"].map(PathBuf::from)
         );
+        for elsewhere in ["", "10.0.0.2:0", "localhost:10.0"] {
+            assert_eq!(socket(elsewhere), PathBuf::new(), "{elsewhere}");
+        }
     }
 
     #[test]

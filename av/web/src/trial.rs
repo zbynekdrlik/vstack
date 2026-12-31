@@ -71,7 +71,8 @@ impl Trial {
     }
 
     /// A page is opened now.
-    pub fn begin(&self, now: SystemTime) {
+    pub fn begin(&self) {
+        let now = SystemTime::now();
         self.change(|state| match state {
             State::New => {
                 let is_second = self.last_began().is_some_and(|last| {
@@ -156,15 +157,20 @@ fn this_boot() -> String {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::fs::{self, File, FileTimes};
+    use std::fs::{self, FileTimes};
+    use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread::{self, sleep, JoinHandle};
 
     use super::*;
 
     /// A computer with an X server. Its times are seconds.
     struct Computer {
         dir: tempfile::TempDir,
-        x: RefCell<Option<UnixListener>>,
+        x: RefCell<Option<JoinHandle<()>>>,
+        x_has_to_end: Arc<AtomicBool>,
     }
 
     fn at(time: u64) -> SystemTime {
@@ -176,6 +182,7 @@ mod tests {
             let computer = Self {
                 dir: tempfile::tempdir().unwrap(),
                 x: RefCell::default(),
+                x_has_to_end: Arc::default(),
             };
             computer.starts_x(1);
             computer
@@ -185,17 +192,38 @@ mod tests {
             self.dir.path().join("X0")
         }
 
-        fn starts_x(&self, time: u64) {
+        /// This one answers nobody.
+        fn socket_of(&self, time: u64) -> UnixListener {
             let _ = fs::remove_file(self.socket());
-            self.x
-                .replace(Some(UnixListener::bind(self.socket()).unwrap()));
+            let x = UnixListener::bind(self.socket()).unwrap();
             let times = FileTimes::new().set_modified(at(time));
             fs::set_times(self.socket(), times).unwrap();
+            x
+        }
+
+        fn starts_x(&self, time: u64) {
+            let x = self.socket_of(time);
+            let has_to_end = Arc::clone(&self.x_has_to_end);
+            let answers = move || {
+                for client in x.incoming() {
+                    if has_to_end.swap(false, Ordering::SeqCst) {
+                        return;
+                    }
+                    let mut client = client.unwrap();
+                    if client.read_exact(&mut [0; 12]).is_ok() {
+                        // It lets nobody in.
+                        client.write_all(&[0]).unwrap();
+                    }
+                }
+            };
+            self.x.replace(Some(thread::spawn(answers)));
         }
 
         /// It has no time to take its socket away.
         fn kills_x(&self) {
-            self.x.take().unwrap();
+            self.x_has_to_end.store(true, Ordering::SeqCst);
+            drop(UnixStream::connect(self.socket()).unwrap());
+            self.x.take().unwrap().join().unwrap();
         }
 
         fn ends_x(&self) {
@@ -209,11 +237,9 @@ mod tests {
         }
 
         /// The program is started, and it opens a page.
-        fn begins(&self, time: u64) -> Trial {
+        fn begins(&self) -> Trial {
             let trial = self.trial();
-            trial.begin(at(time));
-            let file = File::options().append(true).open(&trial.file).unwrap();
-            file.set_modified(at(time)).unwrap();
+            trial.begin();
             trial
         }
     }
@@ -226,7 +252,7 @@ mod tests {
         // Before the first page nobody can expect a picture.
         drop(start());
         assert!(!start().failed_last_time());
-        computer.begins(2);
+        computer.begins();
         assert!(start().failed_last_time());
         start().forget();
         assert!(!start().failed_last_time(), "the card is tried again");
@@ -237,7 +263,7 @@ mod tests {
         let computer = Computer::new();
         for ends_x in [Computer::ends_x, Computer::kills_x] {
             computer.starts_x(1);
-            computer.begins(200);
+            computer.begins();
             ends_x(&computer);
             assert!(!computer.trial().failed_last_time());
             // That start ends too, because there is no X server yet. The next one still has to know.
@@ -250,39 +276,45 @@ mod tests {
     }
 
     #[test]
+    fn an_x_server_that_is_ending_does_not_count_any_more() {
+        let computer = Computer::new();
+        computer.begins();
+        computer.kills_x();
+        // Chromium is gone at once, and this one still puts the card down.
+        let x = computer.socket_of(1);
+        let end = thread::spawn(move || {
+            sleep(Duration::from_millis(100));
+            drop(x);
+        });
+        assert!(!computer.trial().failed_last_time());
+        end.join().unwrap();
+    }
+
+    #[test]
     fn a_card_that_takes_x_with_it_is_found_out() {
         let computer = Computer::new();
-        let ends_x_after = |time| {
-            computer.begins(time);
-            computer.starts_x(time + 1);
+        let ends_x = |time| {
+            computer.begins();
+            computer.starts_x(time);
             computer.trial().failed_last_time()
         };
-        // The desktop is started anew now and then, while no page can be loaded.
-        assert_eq!([100, 160, 220].map(ends_x_after), [false; 3]);
-        // It ends again just after a page was opened.
-        assert!(ends_x_after(279));
+        assert_eq!([2, 3, 4].map(ends_x), [false, false, true]);
+        // The processor drew once.
         computer.trial().forget();
-        // The clock was set back in between.
-        assert_eq!([500, 400].map(ends_x_after), [false, true]);
+        assert!(!ends_x(5));
+        // The pictures were of use for a while, so it begins from the start.
+        let (trial, first) = (computer.begins(), Instant::now());
+        for tenth in 0..=100 {
+            trial.works(first + PROOF * tenth / 100);
+        }
+        assert_eq!([6, 7, 8].map(ends_x), [false, false, true]);
     }
 
     #[test]
     fn a_card_that_failed_is_not_excused_by_an_end_of_x() {
         let computer = Computer::new();
-        computer.begins(2).fail();
+        computer.begins().fail();
         computer.starts_x(3);
-        assert!(computer.trial().failed_last_time());
-    }
-
-    #[test]
-    fn a_card_that_takes_the_computer_with_it_is_found_out() {
-        let computer = Computer::new();
-        let file = computer.begins(100).file;
-        // The computer was started anew.
-        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
-        let said = fs::read_to_string(&file).unwrap();
-        fs::write(&file, said.replace(boot.trim(), "the last one")).unwrap();
-        computer.starts_x(200);
         assert!(computer.trial().failed_last_time());
     }
 
@@ -290,7 +322,7 @@ mod tests {
     fn without_a_socket_nothing_is_known_about_x() {
         let computer = Computer::new();
         computer.ends_x();
-        computer.begins(2);
+        computer.begins();
         assert!(computer.trial().failed_last_time());
     }
 
@@ -301,11 +333,11 @@ mod tests {
         // The times of the pictures in milliseconds.
         let fails_after = |pictures: &mut dyn Iterator<Item = u64>| {
             computer.trial().forget();
-            let trial = computer.begins(2);
+            let trial = computer.begins();
             for time in pictures {
                 trial.works(first + Duration::from_millis(time));
             }
-            trial.begin(at(3));
+            trial.begin();
             computer.trial().failed_last_time()
         };
         assert!(fails_after(&mut (0..10_000).step_by(200)));
@@ -322,7 +354,7 @@ mod tests {
     #[test]
     fn a_card_that_failed_does_not_pass_any_more() {
         let computer = Computer::new();
-        let trial = computer.begins(2);
+        let trial = computer.begins();
         let works = |from: Instant| {
             for tenth in 0..=100 {
                 trial.works(from + PROOF * tenth / 100);
@@ -339,7 +371,7 @@ mod tests {
     #[test]
     fn a_stop_says_nothing_about_the_card() {
         let computer = Computer::new();
-        let trial = computer.begins(2);
+        let trial = computer.begins();
         trial.stopped();
         assert!(!trial.failed_last_time());
     }
