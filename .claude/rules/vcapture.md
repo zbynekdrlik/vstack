@@ -47,6 +47,10 @@ paths:
 - Not here: the box setup and systemd units (camera-box / mediabox), the rig tooling and its
   harness tests (dcontroller), the vendored OBS tree (obs). A release-blocking camera-box fix
   comes as a vstack issue.
+- **Is it a camera that the card sees? (vstack#211)** In Spišská a splitter can feed cam2's own HDMI output to
+  the cards of cam2, cam3 and cam5 (mediabox's test rig, also left so between services). Then `source_rate_ppm` in
+  `/video.json` is the same on all three to 0.02 ppm; three cameras have three clocks. Such a picture can be black
+  (16) with a good signal, so the word is `black`, not "no signal" (99 of 100 pixels at 0).
 - **`GET :8896/api/status` (vstack#91, camera-box#1600):** dcontroller's rig-service contract v2 on
   the same std server as `/video.json` (`cambox_video_http::route` / `spawn_routes`, the body from
   `cambox_status::render_route`). `cambox_status::judge` is pure over one `CounterSnapshot` and reads

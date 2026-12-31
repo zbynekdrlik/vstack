@@ -8,7 +8,7 @@
 //! A full-range source on a normal scene shows a real share below 16 / above 235; a limited one
 //! shows about 0. Std-only, so the tests run without the probe feature.
 
-/// Every Nth macropixel of a row is sampled, the subsampling `capture::mean_chroma` uses.
+/// Every Nth macropixel of a row is sampled, one further to the right in each row (vstack#211).
 const LUMA_SAMPLE_STRIDE: usize = 64;
 
 /// The lowest luma code of the limited ("video") range.
@@ -93,24 +93,28 @@ impl LumaLevels {
 /// every [`LUMA_SAMPLE_STRIDE`] macropixels of each row and reads both luma bytes of a sampled
 /// macropixel. A macropixel whose bytes fall outside the buffer is skipped. `None` when nothing
 /// was sampled (zero dimensions or an undersized buffer).
+///
+/// The first column moves on with every row, so a column counts by what it covers of the picture.
+/// With the same columns in every row, the first at the left edge, a white line there was 3.3 % of
+/// the samples of a black picture. It covers 0.05 % of it, and the picture counted as lit
+/// (vstack#211).
 pub fn luma_levels(frame: &[u8], width: usize, height: usize, stride: usize) -> Option<LumaLevels> {
     let macropixels_per_row = width / 2;
     if macropixels_per_row == 0 || height == 0 {
         return None;
     }
+    let step = LUMA_SAMPLE_STRIDE.min(macropixels_per_row);
     let mut hist = [0u64; 256];
     let mut samples: u64 = 0;
     for y in 0..height {
         let row_start = y * stride;
-        let mut mp = 0usize;
-        while mp < macropixels_per_row {
+        for mp in (y % step..macropixels_per_row).step_by(step) {
             let idx = row_start + mp * 4;
             if idx + 3 < frame.len() {
                 hist[frame[idx] as usize] += 1;
                 hist[frame[idx + 2] as usize] += 1;
                 samples += 2;
             }
-            mp += LUMA_SAMPLE_STRIDE;
         }
     }
     if samples == 0 {
@@ -202,6 +206,64 @@ mod tests {
             "a camera with its lens covered"
         );
         assert!(!no_signal(&ramp(w, h, 16, 235)));
+    }
+
+    /// The picture of cam2, cam3 and cam5 on 31.12.2026: one luma everywhere, and on both sides a
+    /// white line with a black one beside it (vstack#211).
+    fn with_lines_at_the_edges(w: usize, h: usize, luma: u8) -> Vec<u8> {
+        let mut f = vec![128u8; w * 2 * h];
+        for row in f.chunks_exact_mut(w * 2) {
+            row.iter_mut().step_by(2).for_each(|y| *y = luma);
+            for (x, line) in [(0, 255), (1, 0), (w - 2, 0), (w - 1, 255)] {
+                row[x * 2] = line;
+            }
+        }
+        f
+    }
+
+    #[test]
+    fn a_black_picture_with_a_line_at_each_edge_is_black() {
+        let levels = |luma: u8| {
+            let f = with_lines_at_the_edges(1920, 1080, luma);
+            luma_levels(&f, 1920, 1080, 1920 * 2).expect("sampled")
+        };
+        let black = levels(16);
+        assert_eq!((black.p1, black.p99), (16, 16), "{black:?}");
+        assert!(is_black(black.p99) && !is_no_signal(black.p99));
+        let no_signal = levels(0);
+        assert!(is_no_signal(no_signal.p99), "{no_signal:?}");
+        assert!(!is_black(levels(90).p99));
+    }
+
+    /// Every column counts by what it covers, wherever a line stands: over 64 rows each of the 960
+    /// macropixels of a row is read once.
+    #[test]
+    fn an_upright_line_counts_by_its_width_in_every_place() {
+        let (w, h) = (1920usize, 64usize);
+        let mut f = vec![16u8; w * 2 * h];
+        let mut line = |mp: usize, luma: u8| {
+            for row in f.chunks_exact_mut(w * 2) {
+                row[mp * 4] = luma;
+                row[mp * 4 + 2] = luma;
+            }
+            luma_levels(&f, w, h, w * 2).expect("sampled")
+        };
+        for mp in 0..w / 2 {
+            let l = line(mp, 255);
+            assert_eq!((l.p99, l.samples), (16, 1920), "{mp}");
+            assert_eq!(l.above_white_pct, 100.0 / 960.0, "{mp}");
+            line(mp, 16);
+        }
+    }
+
+    /// A row shorter than the step gives one macropixel, also below the row where the step ends,
+    /// and it is not always the first.
+    #[test]
+    fn a_narrow_picture_is_sampled_in_every_row() {
+        let f = with_lines_at_the_edges(64, 128, 16);
+        let l = luma_levels(&f, 64, 128, 128).expect("sampled");
+        assert_eq!(l.samples, 256);
+        assert_eq!(l.above_white_pct, 100.0 * 2.0 / 64.0, "{l:?}");
     }
 
     #[test]
