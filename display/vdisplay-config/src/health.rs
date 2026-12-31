@@ -523,6 +523,16 @@ mod tests {
             ],
             "the picture shown before went with the output"
         );
+        // a dark screen shows no whole picture, and what is dark comes before the sound
+        let (h, p) = verdict(|s, c| {
+            s.output = None;
+            s.output_problem = Some("no DRM card found".into());
+            c.video.part = Some("860x360+1720+0".parse().unwrap());
+            w(s).rates.audio_underruns_ps = 5.0;
+        });
+        assert_eq!((h, p.len()), (Health::Bad, 2), "{p:?}");
+        assert!(p[0].contains("does not open: no DRM card found"), "{p:?}");
+        assert!(p[1].contains("underrun"), "{p:?}");
         // an open output that is not the one the settings name shows its pictures
         let (h, p) = verdict(|s, _| s.output_problem = Some("card1 is used".into()));
         assert_eq!(h, Health::Warn);
