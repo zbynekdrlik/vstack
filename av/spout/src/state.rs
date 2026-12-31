@@ -235,15 +235,15 @@ mod tests {
         assert_eq!(claim(false, "TXT", || 4), failed);
     }
 
-    /// vstack#220: the library writes into the entry of the other sender when it cannot read the list.
-    /// The receivers of that one would then see our pictures.
+    /// vstack#220: the library writes into the entry of the other sender when the list does not have
+    /// the name or cannot be read. The receivers of that one would then see our pictures.
     #[test]
-    fn the_entry_says_whether_a_name_is_free_when_the_list_cannot_be_read() {
+    fn a_name_with_an_entry_is_taken_whatever_the_list_says() {
         assert!(is_taken(Listed::Yes, never));
-        // The entry alone is no sender: a receiver may still have that of a dead one.
-        assert!(!is_taken(Listed::No, never));
-        assert!(is_taken(Listed::Unknown, || true));
-        assert!(!is_taken(Listed::Unknown, || false));
+        for listed in [Listed::No, Listed::Unknown] {
+            assert!(is_taken(listed, || true), "{listed:?}");
+            assert!(!is_taken(listed, || false), "{listed:?}");
+        }
     }
 
     #[test]

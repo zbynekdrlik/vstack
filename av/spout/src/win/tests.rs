@@ -260,6 +260,23 @@ fn a_name_is_not_taken_over_while_nobody_can_read_the_list() {
     assert!(received(name) == picture.premultiplied());
 }
 
+/// Another program took the sender for dead and dropped it from the list. It lives, and puts its name
+/// back at its next look.
+#[test]
+fn a_name_that_was_dropped_from_the_list_is_not_taken_over() {
+    let _turn = alone();
+    let name = "spout-out test dropped and wanted";
+    let mut first = sender(name);
+    let picture = Rgba::waves(8, 8, 3);
+    first.send(picture.picture()).unwrap();
+    let entry = there(name);
+    drop_from_the_list(name);
+    let taken = SpoutError::Taken { name: name.into() };
+    assert_eq!(Sender::on(&warp(), name).map(drop), Err(taken));
+    assert_eq!(there(name), entry);
+    assert!(received(name) == picture.premultiplied());
+}
+
 /// The library lets go of it with a device that it does not have.
 #[test]
 fn the_texture_of_another_size_does_not_stay_on_the_card() {
@@ -290,7 +307,11 @@ fn another_size_that_nobody_is_told_of_ends_the_sender() {
     let other = Other::takes(&lock_of(name));
     let error = old.send(Rgba::waves(16, 8, 0).picture()).unwrap_err();
     other.gives_back();
-    assert!(matches!(error, SpoutError::Refused { .. }), "{error}");
+    let is_named = |holder: &Option<String>| holder.is_some();
+    assert!(
+        matches!(&error, SpoutError::Refused { holder, .. } if is_named(holder)),
+        "{error}"
+    );
     assert_eq!((listed(name), there(name)), (0, None));
     let picture = Rgba::waves(16, 8, 1);
     sender(name).send(picture.picture()).unwrap();
