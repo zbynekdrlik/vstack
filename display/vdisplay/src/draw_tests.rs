@@ -73,8 +73,8 @@ fn a_part_is_made_large_by_the_card_and_by_the_processor_where_the_card_refuses(
         output_attempts(Uyvy, true),
         [
             (Uyvy, true),
-            (Xrgb8888, true),
             (Uyvy, false),
+            (Xrgb8888, true),
             (Xrgb8888, false)
         ]
     );

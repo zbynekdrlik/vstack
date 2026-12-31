@@ -1079,6 +1079,11 @@ impl Canvas for KmsOutput {
         Ok(buffers.len() - 1)
     }
 
+    /// The screen's part of it (vstack#215).
+    fn shown<'a>(&self, fourcc: u32, pic: Picture<'a>) -> Picture<'a> {
+        pic.part(fourcc, self.part)
+    }
+
     /// Draw the output rows `rows` of a frame in `fourcc` into buffer `idx` (mapped since it was
     /// made); `false` = the picture was unreadable (or no such buffer). Only the drawer draws, and
     /// only into a buffer nothing scans out.
@@ -1098,7 +1103,7 @@ impl Canvas for KmsOutput {
         let mut map = b.map.lock().unwrap_or_else(|e| e.into_inner());
         draw_frame_rows(
             fourcc,
-            pic.part(fourcc, self.part),
+            self.shown(fourcc, pic),
             self.format,
             map.bytes(),
             self.width,
@@ -1130,7 +1135,7 @@ impl Canvas for KmsOutput {
         let bytes = self.buffer_bytes();
         live.resize(bytes, 0);
         let (w, h) = (self.width, self.height);
-        let pic = pic.part(fourcc, self.part);
+        let pic = self.shown(fourcc, pic);
         draw_frame(fourcc, pic, self.format, live, w, h, bytes / h, maps)
     }
 

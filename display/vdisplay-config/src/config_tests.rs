@@ -269,19 +269,13 @@ fn each_part_of_the_config_reopens_only_its_own_side() {
     // vstack#215: the buffers have the size of the part, so the output is opened anew
     let mut part = base.clone();
     part.video.part = Some("860x360+0+0".parse().unwrap());
-    let flags = |new: &ScreenConfig| {
-        (
-            base.reconnects(new),
-            base.reconfigures_sound(new),
-            base.reconfigures_picture(new),
-        )
-    };
-    assert_eq!(flags(&base), (false, false, false));
-    assert_eq!(flags(&video), (true, false, false));
-    assert_eq!(flags(&bandwidth), (true, false, false));
-    assert_eq!(flags(&sound), (false, true, false));
-    assert_eq!(flags(&picture), (false, false, true));
-    assert_eq!(flags(&part), (true, false, true));
+    let flags = |new: &ScreenConfig| (base.reconfigures_sound(new), base.reconfigures_picture(new));
+    assert_eq!(flags(&base), (false, false));
+    assert_eq!(flags(&video), (false, false));
+    assert_eq!(flags(&bandwidth), (false, false));
+    assert_eq!(flags(&sound), (true, false));
+    assert_eq!(flags(&picture), (false, true));
+    assert_eq!(flags(&part), (false, true));
 }
 
 #[test]
@@ -656,7 +650,8 @@ fn a_part_is_its_size_and_its_corner() {
         ("860x360+0+0+0", "expected WxH+X+Y"),
         ("860x360+-2+0", "expected WxH+X+Y"),
         ("x360+0+0", "expected WxH+X+Y"),
-        ("860x360+0+99999999999", "expected WxH+X+Y"),
+        ("860x360+0+99999", "expected WxH+X+Y"),
+        ("00860x360+0+0", "expected WxH+X+Y"),
         ("14x360+0+0", "16 to 8192"),
         ("860x15+0+0", "16 to 8192"),
         ("8194x360+0+0", "16 to 8192"),

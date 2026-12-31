@@ -88,11 +88,13 @@ pub fn format_attempts(chosen: OutFormat) -> Vec<OutFormat> {
 
 /// How an output shows a [`Part`], to try in turn with the format (vstack#215): `true` = buffers
 /// of the part's size, which the card makes large; then `false` = buffers of the mode's size, the
-/// part made large by the processor. Without a part only the second.
+/// part made large by the processor. Without a part only the second. The format comes first: one
+/// XRGB8888 screen has the source's every picture converted for all its screens.
 pub fn output_attempts(chosen: OutFormat, part: bool) -> Vec<(OutFormat, bool)> {
     let ways: &[bool] = if part { &[true, false] } else { &[false] };
-    ways.iter()
-        .flat_map(|card| format_attempts(chosen).into_iter().map(|f| (f, *card)))
+    format_attempts(chosen)
+        .into_iter()
+        .flat_map(|f| ways.iter().map(move |card| (f, *card)))
         .collect()
 }
 

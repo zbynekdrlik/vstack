@@ -253,8 +253,12 @@ impl std::str::FromStr for Part {
 
     fn from_str(s: &str) -> Result<Self, String> {
         let bad = || format!("video.part {s:?}: expected WxH+X+Y (e.g. 860x360+1720+0)");
-        // no sign gets here: a `+` separates, and u32 refuses a `-`
-        let num = |t: Option<&str>| t.and_then(|t| t.parse::<u32>().ok()).ok_or_else(bad);
+        // four digits as in the schema; no sign gets here: a `+` separates, u32 refuses a `-`
+        let num = |t: Option<&str>| {
+            t.filter(|t| t.len() <= 4)
+                .and_then(|t| t.parse::<u32>().ok())
+                .ok_or_else(bad)
+        };
         let mut at = s.split('+');
         let (w, h) = at.next().and_then(|t| t.split_once('x')).ok_or_else(bad)?;
         let part = Self {
@@ -487,12 +491,6 @@ pub fn parse_output_mode(s: &str) -> Result<Option<OutputMode>, String> {
 }
 
 impl ScreenConfig {
-    /// A change from `self` to `new` the NDI input must reconnect for (vstack#67: another
-    /// receiver, since screens on one source and stream share one).
-    pub fn reconnects(&self, new: &ScreenConfig) -> bool {
-        self.video != new.video
-    }
-
     /// A change from `self` to `new` the sound must be rebuilt for (its device, gain, limiter);
     /// a picture-only change keeps it playing.
     pub fn reconfigures_sound(&self, new: &ScreenConfig) -> bool {

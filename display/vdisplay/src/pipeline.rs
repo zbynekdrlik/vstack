@@ -1657,7 +1657,8 @@ pub fn draw_frames<F: VideoFrame>(
             None => None,
         };
         let step = comeback.step(at, due.unwrap_or(at), shared.return_wait(), || {
-            !is_black(frame.fourcc(), frame.picture())
+            let fourcc = frame.fourcc();
+            !is_black(fourcc, out.shown(fourcc, frame.picture()))
         });
         if step == Step::LeaveOut {
             *counters.left_out.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());

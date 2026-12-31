@@ -332,6 +332,10 @@ pub trait Canvas {
     fn buffer_bytes(&self) -> usize;
     /// Make one more buffer: its index.
     fn add_buffer(&self) -> anyhow::Result<usize>;
+    /// What this output shows of a frame's picture.
+    fn shown<'a>(&self, _fourcc: u32, pic: Picture<'a>) -> Picture<'a> {
+        pic
+    }
     /// Draw rows `rows` of a frame into buffer `idx`; `false` = not drawable.
     fn draw_rows(
         &self,
