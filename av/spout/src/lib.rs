@@ -32,9 +32,9 @@
 //! - A sender whose lock somebody else keeps like that is given up, and that program is named. A
 //!   new one works once the other program has closed the lock.
 //!
-//! The crate takes the place of the function `TaskDialogIndirect` of Windows in the whole program, and
-//! shows nothing there. The library asks for that function, and a program that does so starts only with
-//! a manifest for Common Controls 6.
+//! In a program with this crate `TaskDialogIndirect` of Windows shows no dialog, whoever calls it, and
+//! says `E_NOTIMPL`. The library asks for that function, and a program that does so starts only with a
+//! manifest for Common Controls 6. So the crate puts its own in that place.
 //!
 //! After an error the sender may still be good, [`SpoutError::is_one_picture`] says so. If not, it
 //! is dropped and opened again a little later.

@@ -14,7 +14,7 @@ pub use lock::{holder_of_the_list, End, Sentinel};
 use crate::lock::{of_the_picture, Holder};
 use crate::name::spelled;
 use crate::names::{lock_of, LIST};
-use crate::state::{self, Listed, Registration, KEPT, UNREADABLE};
+use crate::state::{self, Listed, Registration, KEPT, NOT_MADE, UNREADABLE};
 use crate::{picture, Picture, Sent, SpoutError};
 use shim::Shim;
 use std::fmt;
@@ -234,6 +234,7 @@ impl Sender {
     fn give_up(&mut self, why: &'static str) -> SpoutError {
         let holder = match why {
             KEPT => self.holder_of_the_picture(),
+            NOT_MADE => lock::holder(&lock_of(&self.name)),
             UNREADABLE => lock::holder(&lock_of(LIST)),
             _ => None,
         };

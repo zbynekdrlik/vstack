@@ -12,7 +12,7 @@ use crate::SpoutError;
 
 const TAKEN: &str = "another program took the name";
 const NOT_LISTED: &str = "its list is full, or another program dropped the name from it";
-const NOT_MADE: &str = "it could not make the picture that it shares, or not enter it";
+pub(crate) const NOT_MADE: &str = "it could not make the picture that it shares, or not enter it";
 pub(crate) const UNREADABLE: &str = "its list cannot be read";
 pub(crate) const KEPT: &str = "another program keeps the lock of its pictures";
 
@@ -93,15 +93,11 @@ pub(crate) struct Facts {
     pub listed: Listed,
 }
 
-/// Whether another sender has the name. Where the list cannot be read, its entry says so: the library
-/// takes such a name for free and writes into that entry. The entry alone is no sender, because a
-/// receiver may still have that of a dead one.
+/// Whether another sender has the name. Its entry says so also when somebody dropped it from the list
+/// or the list cannot be read; the library takes such a name for free and writes into that entry. A
+/// receiver has the entry open only for the moment in which it reads it.
 pub(crate) fn is_taken(listed: Listed, has_entry: impl FnOnce() -> bool) -> bool {
-    match listed {
-        Listed::Yes => true,
-        Listed::No => false,
-        Listed::Unknown => has_entry(),
-    }
+    listed == Listed::Yes || has_entry()
 }
 
 /// Takes the name for a new sender, when nobody has it.
@@ -136,7 +132,7 @@ pub(crate) fn before(
 /// are asked for only until it is in the list: they need the lock of the list.
 ///
 /// After [`FAILED`] and [`EXCEPTION`] the library may have let go of the old texture and have no new
-/// one. It would copy the next picture of the old size into nothing, and that ends the program.
+/// one. It would copy the next picture of the old size into no texture at all.
 pub(crate) fn after(
     state: Registration,
     code: i32,
@@ -322,7 +318,7 @@ mod tests {
     }
 
     /// vstack#220: the library has let go of the old texture and has no new one. With the next
-    /// picture of the old size it would copy into nothing, and that ends the program.
+    /// picture of the old size it would copy into no texture at all.
     #[test]
     fn a_sender_that_lost_its_texture_is_given_up() {
         let there = || facts(true, true, Listed::Yes);

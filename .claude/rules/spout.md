@@ -22,8 +22,8 @@ library is renewed in `av/spout/vendor/spout2/README.md`. Here is what the code 
 
 - **`windows` is part of the interface** (`Sender::on`, `Sender::send_texture`): a program that gives its own
   device has to use the same version of it, so raising it is a change for wall-songs and songplayer.
-- **Where the list cannot be read, the entry decides whether a name is taken; where it can, only the list.** An
-  entry without a place in the list may be that of a dead sender which a receiver still has open. If Resolume
-  does that is not known, and refusing such a name would keep a sender away until Resolume ends.
+- **A name with an entry is taken, also when the list does not have it.** That needs receivers which do not keep
+  the entry of a dead sender open. The library's do not (`getSharedInfo`), and Resolume did not on 9.10.2026:
+  songplayer was killed while Arena showed it, and had its name back at the next start (songplayer#223).
 - **Tried against Resolume only as songplayer's sender** (the LED wall, songplayer#223, #243, #251). wall-songs
   tries this one with the wall's Arena (wall-songs#112).
