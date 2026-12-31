@@ -3,6 +3,7 @@
 //! converted into UYVY/YUYV), each a straight row copy at equal sizes, else nearest-neighbour
 //! scaling. Pure and device-free: `kms` opens the card and calls these.
 
+use crate::config::Part;
 use drm::buffer::DrmFourcc;
 use std::ops::Range;
 
@@ -85,6 +86,16 @@ pub fn format_attempts(chosen: OutFormat) -> Vec<OutFormat> {
     }
 }
 
+/// How an output shows a [`Part`], to try in turn with the format (vstack#215): `true` = buffers
+/// of the part's size, which the card makes large; then `false` = buffers of the mode's size, the
+/// part made large by the processor. Without a part only the second.
+pub fn output_attempts(chosen: OutFormat, part: bool) -> Vec<(OutFormat, bool)> {
+    let ways: &[bool] = if part { &[true, false] } else { &[false] };
+    ways.iter()
+        .flat_map(|card| format_attempts(chosen).into_iter().map(|f| (f, *card)))
+        .collect()
+}
+
 /// A frame in `fourcc` can be drawn into an `out` buffer: BGRX/BGRA into any (into YUV converted
 /// per frame: a UYVY_BGRA receiver sends BGRA for a frame with alpha, which is dropped), UYVY
 /// only into a YUV one (the receiver asks for UYVY only then).
@@ -115,6 +126,29 @@ pub struct Picture<'a> {
     pub width: usize,
     pub height: usize,
     pub stride: usize,
+}
+
+impl Picture<'_> {
+    /// The part `part` of a picture in `fourcc` (vstack#215): the same bytes, no copy. The whole
+    /// picture when the part is not inside it.
+    pub fn part(self, fourcc: u32, part: Option<Part>) -> Self {
+        let Some(p) = part.filter(|p| p.within(self.width, self.height)) else {
+            return self;
+        };
+        let bpp = if fourcc == FOURCC_UYVY { 2 } else { 4 };
+        match self
+            .data
+            .get(p.y as usize * self.stride + p.x as usize * bpp..)
+        {
+            Some(data) => Self {
+                data,
+                width: p.width as usize,
+                height: p.height as usize,
+                stride: self.stride,
+            },
+            None => self,
+        }
+    }
 }
 
 /// Draw `src` over the whole `dst` (XRGB8888, `pitch` bytes a row): a straight row copy when the

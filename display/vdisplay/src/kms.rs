@@ -6,7 +6,7 @@
 //! cambox (camera-box #1574), and it cannot set a mode without a kernel cmdline and a reboot.
 
 use crate::comeback::mix_rows;
-use crate::config::{parse_output_mode, OutputMode, OutputSettings};
+use crate::config::{parse_output_mode, OutputMode, OutputSettings, Part};
 pub use crate::draw::*;
 use crate::present::{Canvas, Fade, Screen};
 use anyhow::{anyhow, bail, Context, Result};
@@ -271,8 +271,11 @@ pub struct KmsOutput {
     /// The drawer draws only into a buffer the pool gave it and the flip thread reads only a
     /// framebuffer handle, so the lock is held for moments; a new buffer takes the write lock.
     buffers: RwLock<Vec<OutBuffer>>,
+    /// The buffers' size: the mode's, or the part's when the card makes it large.
     width: usize,
     height: usize,
+    /// The part of each picture this screen shows (vstack#215).
+    part: Option<Part>,
     /// What the log and the status name it by: `card path / connector / WxH@Hz`.
     pub label: String,
     /// The buffers' pixel format (vstack#51).
@@ -627,8 +630,9 @@ fn primary_plane(
 
 impl KmsOutput {
     /// Open the configured output and set its mode (a blank picture until the first frame).
-    /// `connector`: the screen's key, a connector name or `auto` (vstack#67).
-    pub fn open(cfg: &OutputSettings, connector: &str) -> Result<Self> {
+    /// `connector`: the screen's key, a connector name or `auto` (vstack#67). `part`: what it
+    /// shows of each picture (vstack#215).
+    pub fn open(cfg: &OutputSettings, part: Option<Part>, connector: &str) -> Result<Self> {
         let want_mode = parse_output_mode(&cfg.mode).map_err(|e| anyhow!(e))?;
         let paths: Vec<String> = if cfg.card == "auto" {
             let (paths, errors) = card_paths();
@@ -650,7 +654,7 @@ impl KmsOutput {
                 }
                 continue;
             }
-            match Self::open_card(&path, connector, want_mode) {
+            match Self::open_card(&path, connector, want_mode, part) {
                 Ok(o) => return Ok(o),
                 Err(e) => failed.note(e.context(path)),
             }
@@ -658,7 +662,12 @@ impl KmsOutput {
         Err(failed.error())
     }
 
-    fn open_card(path: &str, want_conn: &str, want_mode: Option<OutputMode>) -> Result<Self> {
+    fn open_card(
+        path: &str,
+        want_conn: &str,
+        want_mode: Option<OutputMode>,
+        part: Option<Part>,
+    ) -> Result<Self> {
         let master = MASTERS.get(path, || {
             let file = std::fs::OpenOptions::new()
                 .read(true)
@@ -767,8 +776,7 @@ impl KmsOutput {
         lessee
             .set_client_capability(drm::ClientCapability::UniversalPlanes, true)
             .context("asking the lease for universal planes")?;
-        let plane = Some(plane);
-        let formats = plane.as_ref().map_or(&[][..], |p| &p.1[..]);
+        let (plane, formats) = plane;
         // Owned from here on: an error below drops it, and Drop frees whatever was made.
         let mut out = Self {
             card: lessee,
@@ -776,6 +784,7 @@ impl KmsOutput {
             buffers: RwLock::new(Vec::new()),
             width: w.into(),
             height: h.into(),
+            part,
             format: chosen,
             label,
             period: period(&mode),
@@ -784,20 +793,25 @@ impl KmsOutput {
             _lease: lease,
         };
         let mut failed: Option<anyhow::Error> = None;
-        for format in format_attempts(chosen) {
+        let mut by_card = false;
+        for (format, card) in output_attempts(chosen, part.is_some()) {
+            let way = if card { ", large by the card" } else { "" };
             if let Some(e) = failed.take() {
-                notes.push(format!("{e:#}; falling back to {}", format.name()));
+                notes.push(format!("{e:#}; falling back to {}{way}", format.name()));
                 out.free_buffers();
             }
-            out.format = format;
-            let set = out.make_buffers(format).and_then(|()| {
-                out.card
-                    .set_crtc(crtc, Some(out.fb(0)?), (0, 0), &[conn.handle()], Some(mode))
-                    .context("setting the mode (is another process the DRM master?)")
-            });
+            let set = match part.filter(|_| card) {
+                Some(p) => out.show_part(format, p, plane, conn.handle(), mode),
+                None => {
+                    (out.width, out.height) = (w.into(), h.into());
+                    out.make_buffers(format)
+                        .and_then(|()| out.set_mode(out.fb(0)?, conn.handle(), mode))
+                }
+            };
+            by_card = card;
             match set {
                 Ok(()) => break,
-                Err(e) => failed = Some(e.context(format.name())),
+                Err(e) => failed = Some(e.context(format!("{}{way}", format.name()))),
             }
         }
         if let Some(e) = failed {
@@ -808,8 +822,15 @@ impl KmsOutput {
             tracing::warn!("kms: {}: {n}", out.label);
         }
         out.mode_set = true;
-        if let (true, Some((plane, _))) = (out.format.is_yuv(), &plane) {
-            out.set_yuv_properties(*plane);
+        if out.format.is_yuv() {
+            out.set_yuv_properties(plane);
+        }
+        if let Some(p) = part {
+            let who = if by_card { "card" } else { "processor" };
+            tracing::info!(
+                "kms: {}: shows {p} of the picture, made large by the {who}",
+                out.label
+            );
         }
         tracing::info!(
             "kms: output {} set, {} buffers (the primary plane takes {})",
@@ -825,6 +846,50 @@ impl KmsOutput {
         Ok(out)
     }
 
+    fn set_mode(
+        &self,
+        fb: framebuffer::Handle,
+        connector: connector::Handle,
+        mode: Mode,
+    ) -> Result<()> {
+        self.card
+            .set_crtc(self.crtc, Some(fb), (0, 0), &[connector], Some(mode))
+            .context("setting the mode (is another process the DRM master?)")
+    }
+
+    /// The mode set with buffers of the size of `part`, which the card makes large (vstack#215). A
+    /// mode set takes no buffer smaller than the mode, so a black one of its size goes first; the
+    /// page flips after this keep the plane's rectangles and change only the buffer.
+    fn show_part(
+        &mut self,
+        format: OutFormat,
+        part: Part,
+        plane: plane::Handle,
+        connector: connector::Handle,
+        mode: Mode,
+    ) -> Result<()> {
+        let (w, h) = mode.size();
+        let (w, h) = (u32::from(w), u32::from(h));
+        let black = self.new_buffer(w, h, format)?;
+        (self.width, self.height) = (part.width as usize, part.height as usize);
+        let shown = self.make_buffers(format).and_then(|()| {
+            self.set_mode(black.fb, connector, mode)?;
+            // the source rectangle is in 16.16 fixed point
+            self.card
+                .set_plane(
+                    plane,
+                    self.crtc,
+                    Some(self.fb(0)?),
+                    0,
+                    (0, 0, w, h),
+                    (0, 0, part.width << 16, part.height << 16),
+                )
+                .with_context(|| format!("making {part} large on the card"))
+        });
+        self.free(black);
+        shown
+    }
+
     /// The two dumb buffers the open sets (index 0 is scanned out first), in `format`. A failure
     /// leaves what was made in `buffers`.
     fn make_buffers(&mut self, format: OutFormat) -> Result<()> {
@@ -837,10 +902,51 @@ impl KmsOutput {
 
     fn free_buffers(&mut self) {
         let buffers = self.buffers.get_mut().unwrap_or_else(|e| e.into_inner());
-        for b in buffers.drain(..) {
-            drop(b.map);
-            let _ = self.card.destroy_framebuffer(b.fb);
-            let _ = self.card.destroy_dumb_buffer(b.db);
+        for b in std::mem::take(buffers) {
+            self.free(b);
+        }
+    }
+
+    fn free(&self, b: OutBuffer) {
+        drop(b.map);
+        let _ = self.card.destroy_framebuffer(b.fb);
+        let _ = self.card.destroy_dumb_buffer(b.db);
+    }
+
+    /// A dumb buffer of this size, mapped once for its life and cleared (black: Y 16, U/V 128 for
+    /// YUV), with its framebuffer.
+    fn new_buffer(&self, w: u32, h: u32, format: OutFormat) -> Result<OutBuffer> {
+        let db = self
+            .card
+            .create_dumb_buffer((w, h), format.fourcc(), format.bpp())
+            .context("creating a dumb buffer")?;
+        // DRM_IOCTL_MODE_MAP_DUMB gives the offset to mmap; the kernel sized the buffer at
+        // least pitch x height (its pitch, our height).
+        let len = db.pitch() as usize * h as usize;
+        let made = drm_ffi::mode::dumbbuffer::map(self.card.as_fd(), db.handle().into(), 0, 0)
+            .and_then(|m| unsafe { Mapping::new(self.card.as_fd(), m.offset, len) })
+            .map(|mut map| {
+                clear(map.bytes(), format);
+                map
+            })
+            .context("mapping a dumb buffer")
+            .and_then(|map| {
+                // ADDFB2 with the buffer's own FourCC (legacy ADDFB knows RGB depths only)
+                self.card
+                    .add_planar_framebuffer(&Packed(&db), FbCmd2Flags::empty())
+                    .map(|fb| (fb, map))
+                    .context("adding a framebuffer")
+            });
+        match made {
+            Ok((fb, map)) => Ok(OutBuffer {
+                db,
+                fb,
+                map: Mutex::new(map),
+            }),
+            Err(e) => {
+                let _ = self.card.destroy_dumb_buffer(db);
+                Err(e)
+            }
         }
     }
 
@@ -963,49 +1069,14 @@ impl Canvas for KmsOutput {
             .map_or(0, |b| b.db.pitch() as usize * self.height)
     }
 
-    /// One more dumb buffer in the output's format, mapped once for its life and cleared (black:
-    /// Y 16, U/V 128 for YUV), with its framebuffer; its index. vstack#51: the picture's wait for
+    /// One more dumb buffer in the output's format; its index. vstack#51: the picture's wait for
     /// the sound holds drawn buffers, so the drawer adds one when none is free (up to its pool's
     /// bound).
     fn add_buffer(&self) -> Result<usize> {
-        let (w, h) = (self.width as u32, self.height as u32);
-        let format = self.format;
-        let db = self
-            .card
-            .create_dumb_buffer((w, h), format.fourcc(), format.bpp())
-            .context("creating a dumb buffer")?;
-        // DRM_IOCTL_MODE_MAP_DUMB gives the offset to mmap; the kernel sized the buffer at
-        // least pitch x height (its pitch, our height).
-        let len = db.pitch() as usize * self.height;
-        let made = drm_ffi::mode::dumbbuffer::map(self.card.as_fd(), db.handle().into(), 0, 0)
-            .and_then(|m| unsafe { Mapping::new(self.card.as_fd(), m.offset, len) })
-            .map(|mut map| {
-                clear(map.bytes(), format);
-                map
-            })
-            .context("mapping a dumb buffer")
-            .and_then(|map| {
-                // ADDFB2 with the buffer's own FourCC (legacy ADDFB knows RGB depths only)
-                self.card
-                    .add_planar_framebuffer(&Packed(&db), FbCmd2Flags::empty())
-                    .map(|fb| (fb, map))
-                    .context("adding a framebuffer")
-            });
-        match made {
-            Ok((fb, map)) => {
-                let mut buffers = self.buffers.write().unwrap_or_else(|e| e.into_inner());
-                buffers.push(OutBuffer {
-                    db,
-                    fb,
-                    map: Mutex::new(map),
-                });
-                Ok(buffers.len() - 1)
-            }
-            Err(e) => {
-                let _ = self.card.destroy_dumb_buffer(db);
-                Err(e)
-            }
-        }
+        let made = self.new_buffer(self.width as u32, self.height as u32, self.format)?;
+        let mut buffers = self.buffers.write().unwrap_or_else(|e| e.into_inner());
+        buffers.push(made);
+        Ok(buffers.len() - 1)
     }
 
     /// Draw the output rows `rows` of a frame in `fourcc` into buffer `idx` (mapped since it was
@@ -1027,7 +1098,7 @@ impl Canvas for KmsOutput {
         let mut map = b.map.lock().unwrap_or_else(|e| e.into_inner());
         draw_frame_rows(
             fourcc,
-            pic,
+            pic.part(fourcc, self.part),
             self.format,
             map.bytes(),
             self.width,
@@ -1059,6 +1130,7 @@ impl Canvas for KmsOutput {
         let bytes = self.buffer_bytes();
         live.resize(bytes, 0);
         let (w, h) = (self.width, self.height);
+        let pic = pic.part(fourcc, self.part);
         draw_frame(fourcc, pic, self.format, live, w, h, bytes / h, maps)
     }
 

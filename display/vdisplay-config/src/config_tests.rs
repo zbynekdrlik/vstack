@@ -266,6 +266,9 @@ fn each_part_of_the_config_reopens_only_its_own_side() {
     // vstack#51: the stream taken is the input's alone
     let mut bandwidth = base.clone();
     bandwidth.video.bandwidth = VideoBandwidth::Preview;
+    // vstack#215: the buffers have the size of the part, so the output is opened anew
+    let mut part = base.clone();
+    part.video.part = Some("860x360+0+0".parse().unwrap());
     let flags = |new: &ScreenConfig| {
         (
             base.reconnects(new),
@@ -278,6 +281,7 @@ fn each_part_of_the_config_reopens_only_its_own_side() {
     assert_eq!(flags(&bandwidth), (true, false, false));
     assert_eq!(flags(&sound), (false, true, false));
     assert_eq!(flags(&picture), (false, false, true));
+    assert_eq!(flags(&part), (true, false, true));
 }
 
 #[test]
@@ -394,7 +398,8 @@ fn the_default_configs_etag_is_pinned() {
     // v2.0.4 made nstack that library's default (vstack#101): from "26b6d0cfdcc507eb".
     // v2.3.0 stopped writing the retired video.library (vstack#154): from "f9e18225d268a125", back to
     // the tag from before it.
-    assert_eq!(Config::default().etag(), "\"fe5a47cbdf5a5722\"");
+    // v2.14.0 added video.part (vstack#215): from "fe5a47cbdf5a5722".
+    assert_eq!(Config::default().etag(), "\"6af0ce24e7d33e64\"");
 }
 
 #[test]
@@ -628,6 +633,74 @@ fn the_wait_after_a_loss_is_twenty_seconds_unless_set() {
         let e = of(&format!(r#"{{"return_wait_s": {s}}}"#)).unwrap_err();
         assert!(e.contains("screens.DP-1.video.return_wait_s"), "{e}");
     }
+}
+
+#[test]
+fn a_part_is_its_size_and_its_corner() {
+    let part: Part = "860x360+1720+4".parse().unwrap();
+    let is = Part {
+        width: 860,
+        height: 360,
+        x: 1720,
+        y: 4,
+    };
+    assert_eq!(part, is);
+    assert_eq!(part.to_string(), "860x360+1720+4");
+    for ok in ["16x16+0+0", "8192x8192+8192+8192", "860x361+0+1"] {
+        assert!(ok.parse::<Part>().is_ok(), "{ok}");
+    }
+    for (bad, says) in [
+        ("", "expected WxH+X+Y"),
+        ("860x360", "expected WxH+X+Y"),
+        ("860x360+0", "expected WxH+X+Y"),
+        ("860x360+0+0+0", "expected WxH+X+Y"),
+        ("860x360+-2+0", "expected WxH+X+Y"),
+        ("x360+0+0", "expected WxH+X+Y"),
+        ("860x360+0+99999999999", "expected WxH+X+Y"),
+        ("14x360+0+0", "16 to 8192"),
+        ("860x15+0+0", "16 to 8192"),
+        ("8194x360+0+0", "16 to 8192"),
+        ("860x8193+0+0", "16 to 8192"),
+        ("860x360+8194+0", "up to 8192"),
+        ("860x360+0+8193", "up to 8192"),
+        ("861x360+0+0", "must be even"),
+        ("860x360+1+0", "must be even"),
+    ] {
+        let e = bad.parse::<Part>().unwrap_err();
+        assert!(e.contains(says) && e.contains("video.part"), "{bad}: {e}");
+    }
+}
+
+#[test]
+fn a_part_is_inside_a_picture_up_to_its_last_row_and_column() {
+    let part: Part = "860x360+1720+4".parse().unwrap();
+    assert!(part.within(2580, 364));
+    assert!(part.within(3840, 2160));
+    assert!(!part.within(2579, 364));
+    assert!(!part.within(2580, 363));
+}
+
+#[test]
+fn a_screen_takes_its_part_as_text_and_the_whole_picture_without_one() {
+    let of = |video: &str| {
+        let text = format!(r#"{{"version": 2, "screens": {{"DP-1": {{"video": {video}}}}}}}"#);
+        Config::from_json(&text).map(|c| c.screens["DP-1"].video.part.map(|p| p.to_string()))
+    };
+    assert_eq!(of("{}"), Ok(None));
+    assert_eq!(of(r#"{"part": null}"#), Ok(None));
+    let third = "860x360+860+0";
+    assert_eq!(
+        of(&format!(r#"{{"part": "{third}"}}"#)),
+        Ok(Some(third.into()))
+    );
+    assert!(of(r#"{"part": "left"}"#)
+        .unwrap_err()
+        .contains("video.part"));
+    // what is written is what is read
+    let mut c = Config::default();
+    c.screens.values_mut().next().unwrap().video.part = Some(third.parse().unwrap());
+    assert!(c.to_json().contains(&format!("\"part\": \"{third}\"")));
+    assert_eq!(Config::from_json(&c.to_json()), Ok(c));
 }
 
 fn wall(of: &[(&str, Option<u32>)]) -> Config {

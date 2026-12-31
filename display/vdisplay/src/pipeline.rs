@@ -1456,7 +1456,7 @@ pub fn run_video(
         // showing: the console never shows while no picture is out, also after this process.
         keep_console_hidden(&mut console, &counters);
         let want: ScreenConfig = config.borrow().clone();
-        let out = match KmsOutput::open(&want.output, &connector) {
+        let out = match KmsOutput::open(&want.output, want.video.part, &connector) {
             Ok(o) => o,
             Err(e) => {
                 shared.picture_lost(&counters);
