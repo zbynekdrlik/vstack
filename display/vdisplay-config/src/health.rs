@@ -512,8 +512,17 @@ mod tests {
             s.output = None;
             s.output_problem = Some("no DRM card found".into());
             s.ndi_connected = false;
+            s.totals.video_presented = 3;
         });
-        assert_eq!((h, p.len()), (Health::Bad, 2), "{p:?}");
+        assert_eq!(h, Health::Bad);
+        assert_eq!(
+            p,
+            [
+                "no NDI source connected (fleet default): nothing on the screen",
+                "nothing on the screen, its HDMI output does not open: no DRM card found"
+            ],
+            "the picture shown before went with the output"
+        );
         // an open output that is not the one the settings name shows its pictures
         let (h, p) = verdict(|s, _| s.output_problem = Some("card1 is used".into()));
         assert_eq!(h, Health::Warn);
