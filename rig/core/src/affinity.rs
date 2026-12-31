@@ -655,14 +655,21 @@ impl FifoWhile {
 
 impl Drop for FifoWhile {
     fn drop(&mut self) {
-        let param = libc::sched_param { sched_priority: 0 };
-        // Reset-on-fork stays: taking it off needs a privilege, and it leaves a nice above 0 alone.
-        let policy = libc::SCHED_OTHER | SCHED_RESET_ON_FORK_FLAG;
-        // SAFETY: sched_setscheduler(0, ...) targets the current thread; `param` is a plain value.
-        if unsafe { libc::sched_setscheduler(0, policy, &param) } != 0 {
-            let e = std::io::Error::last_os_error();
+        if let Err(e) = leave_realtime() {
             tracing::warn!("a thread keeps its realtime priority: {e}");
         }
+    }
+}
+
+/// The calling thread is an ordinary one again, its nice kept. Reset-on-fork stays: taking it off
+/// needs a privilege, and it leaves a nice above 0 alone.
+fn leave_realtime() -> std::io::Result<()> {
+    let param = libc::sched_param { sched_priority: 0 };
+    let policy = libc::SCHED_OTHER | SCHED_RESET_ON_FORK_FLAG;
+    // SAFETY: sched_setscheduler(0, ...) targets the current thread; `param` is a plain value.
+    match unsafe { libc::sched_setscheduler(0, policy, &param) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
     }
 }
 
@@ -1123,6 +1130,7 @@ mod slice_tests {
             assert_eq!(thread_nice(0), Some(19));
             assert_eq!(started(), ((other, 0), 19), "one started after it");
             assert!(FifoWhile::new(0).is_none(), "no realtime priority");
+            leave_realtime().expect("an ordinary thread may stay one");
         })
         .join()
         .unwrap();
