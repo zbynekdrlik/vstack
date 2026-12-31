@@ -17,8 +17,10 @@ ExecStart=/usr/local/bin/vdisplay --config /etc/vstack/vdisplay.json --listen 0.
 Restart=always
 RestartSec=2
 
-# Lowest priority, never realtime: a capture or a sender on the same box always wins. Only the
-# sound's callback thread takes nice 0 back (vdisplay::audio::AUDIO_NICE), so it never underruns.
+# Lowest priority: a capture or a sender on the same box wins, with two exceptions that are short
+# and have a deadline. The sound's callback thread takes nice 0 back (vdisplay::audio::AUDIO_NICE),
+# so it never underruns. A flip runs at SCHED_FIFO 6, one ahead of a camera's JPEG XS encoder
+# (vdisplay::pipeline::FLIP_FIFO_PRIORITY, vstack#213), so it does not miss its refresh.
 Nice=19
 CPUWeight=20
 

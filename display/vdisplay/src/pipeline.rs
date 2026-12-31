@@ -1531,20 +1531,22 @@ pub fn run_video(
 
 /// The SCHED_FIFO priority of the flips (vstack#213): a flip has a few ms between the moment its
 /// picture is due and the refresh, and a camera's JPEG XS encoder holds a core for 13. So they run
-/// one ahead of it, behind everything else that is realtime on a camera (the intercom's sound, 10).
-/// The flip thread sleeps between them and used 0.6 % of a core on cam3.
+/// one ahead of it and behind the intercom's sound (10), the painter, dsync and the capture. The
+/// flip thread sleeps between them and used 0.6 % of a core on cam3.
 pub const FLIP_FIFO_PRIORITY: i32 = rig_core::affinity::JXS_ENCODER_FIFO_PRIORITY + 1;
 
-/// [`FLIP_FIFO_PRIORITY`] for the calling thread until the value drops; refused, it says so and the
-/// flips run at the unit's nice.
+/// [`FLIP_FIFO_PRIORITY`] for the calling thread until the value drops; refused, the flips run at
+/// the unit's nice. The log says once which of the two it is.
 fn ahead_of_the_encoder() -> Option<rig_core::affinity::FifoWhile> {
+    static SAID: std::sync::Once = std::sync::Once::new();
     let held = rig_core::affinity::FifoWhile::new(FLIP_FIFO_PRIORITY);
-    if held.is_none() {
-        tracing::warn!(
+    SAID.call_once(|| match held {
+        Some(_) => tracing::info!("video: the flips run at SCHED_FIFO {FLIP_FIFO_PRIORITY}"),
+        None => tracing::warn!(
             "video: SCHED_FIFO {FLIP_FIFO_PRIORITY} refused for the flips (needs CAP_SYS_NICE); \
              beside a capture they may miss their refresh"
-        );
-    }
+        ),
+    });
     held
 }
 

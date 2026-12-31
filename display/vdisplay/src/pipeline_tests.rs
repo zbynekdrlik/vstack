@@ -1126,6 +1126,10 @@ fn the_flips_run_ahead_of_the_jpeg_xs_encoder() {
     let may = std::thread::spawn(|| rig_core::affinity::set_current_thread_fifo_reset_on_fork(6))
         .join()
         .unwrap();
+    assert!(
+        may || std::env::var_os("CI").is_none(),
+        "the CI's jobs give it"
+    );
     let ordinary = Some((libc::SCHED_OTHER as u32, 0));
     let want = if may {
         Some((libc::SCHED_FIFO as u32, 6))

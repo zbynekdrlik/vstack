@@ -595,8 +595,8 @@ pub fn set_current_thread_realtime(role: RtThreadRole) {
 
 /// The SCHED_FIFO priority a camera's JPEG XS encoder and packet thread take (vstack#182). An
 /// encode is about 13 ms long, so everything else that is realtime on a camera runs ahead of it:
-/// the capture + emit hot path ([`CAPTURE_FIFO_PRIORITY`]), dsync (50), the painter (40) and the
-/// intercom's sound (10). Behind it are the kernel's copy workers (1, on another core) and all
+/// the capture + emit hot path ([`CAPTURE_FIFO_PRIORITY`]), dsync (50), the painter (40), the
+/// intercom's sound (10) and the flips of vdisplay (6, for microseconds; vstack#213). Behind it are the kernel's copy workers (1, on another core) and all
 /// ordinary tasks: the operator monitor and the box's own jobs.
 pub const JXS_ENCODER_FIFO_PRIORITY: i32 = 5;
 const _: () = assert!(JXS_ENCODER_FIFO_PRIORITY < CAPTURE_FIFO_PRIORITY);
@@ -636,7 +636,8 @@ pub fn set_current_thread_fifo_reset_on_fork(prio: i32) -> bool {
 
 /// SCHED_FIFO for the CURRENT thread as long as this value lives (vstack#213): for a thread that
 /// has a deadline in one part of its work only. After it the thread is an ordinary one at the nice
-/// it had, so what it starts then is too; a thread started meanwhile does not inherit the priority.
+/// it had, and so are the threads it starts then (from a nice below 0 they start at 0, as
+/// reset-on-fork stays). A thread started meanwhile does not inherit the priority.
 pub struct FifoWhile {
     /// Bound to its thread: dropped on another one it would lower that one.
     _thread: std::marker::PhantomData<*const ()>,
@@ -1106,6 +1107,10 @@ mod slice_tests {
             let may = std::thread::spawn(|| set_current_thread_fifo_reset_on_fork(6))
                 .join()
                 .unwrap();
+            assert!(
+                may || std::env::var_os("CI").is_none(),
+                "the CI's jobs give it"
+            );
             set_current_thread_nice(19).unwrap();
             let held = FifoWhile::new(6);
             assert_eq!(held.is_some(), may);
