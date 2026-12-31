@@ -37,8 +37,14 @@ impl<'a> Picture<'a> {
 /// Whether a texture is a single picture: `of` is how many sizes, layers and samples a point it has.
 /// The card copies nothing else into the one for the receivers, and says nothing about it.
 #[cfg(any(windows, test))]
-pub(crate) fn one(_of: [u32; 3]) -> Result<(), SpoutError> {
-    Ok(())
+pub(crate) fn one(of: [u32; 3]) -> Result<(), SpoutError> {
+    let [sizes, layers, samples] = of;
+    match of {
+        [1, 1, 1] => Ok(()),
+        _ => Err(SpoutError::Picture(format!(
+            "a texture with {sizes} sizes, {layers} layers and {samples} samples a point"
+        ))),
+    }
 }
 
 /// Writes one row as Spout has it: BGRA, the colour multiplied by the alpha. Resolume takes it for

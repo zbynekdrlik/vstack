@@ -12,7 +12,7 @@ use crate::SpoutError;
 
 const TAKEN: &str = "another program took the name";
 const NOT_LISTED: &str = "its list is full, or another program dropped the name from it";
-const NOT_MADE: &str = "it could not enter it";
+const NOT_MADE: &str = "it could not make the picture that it shares, or not enter it";
 pub(crate) const UNREADABLE: &str = "its list cannot be read";
 pub(crate) const KEPT: &str = "another program keeps the lock of its pictures";
 
@@ -24,10 +24,12 @@ pub(crate) const PATIENCE: u32 = 30;
 pub(crate) const LOOK: u64 = 30;
 
 /// What the shim says (`win/shim.cpp`): all is done, Spout gave another name, somebody has had the
-/// lock of the picture for too long, the card did not finish the copy.
+/// lock of the picture for too long, the library has no texture for the receivers, the card did not
+/// finish the copy.
 pub(crate) const DONE: i32 = 0;
 const RENAMED: i32 = 1;
 const LEFT_OUT: i32 = 2;
+const FAILED: i32 = 3;
 pub(crate) const NOT_COPIED: i32 = 6;
 
 /// Whether a picture was left out, and what the shim said about everything else. It is no failure:
@@ -120,6 +122,9 @@ pub(crate) fn before(
 
 /// After a picture for which the shim said `code`. The error is why the sender is given up. `facts`
 /// are asked for only until it is in the list: they need the lock of the list.
+///
+/// After [`FAILED`] the library has let go of the old texture and has no new one. It would copy the
+/// next picture of the old size into nothing, and that ends the program.
 pub(crate) fn after(
     state: Registration,
     code: i32,
@@ -127,6 +132,7 @@ pub(crate) fn after(
 ) -> Result<Registration, &'static str> {
     let unsure = match state {
         Registration::Refused(why) => return Err(why),
+        Registration::Listed if code == FAILED => return Err(NOT_MADE),
         Registration::Listed => return Ok(state),
         Registration::New => 0,
         Registration::Unsure(times) => times,
@@ -135,7 +141,7 @@ pub(crate) fn after(
     if !facts.same_name {
         return Err(TAKEN);
     }
-    if !facts.made {
+    if !facts.made || code == FAILED {
         // Its own half would be in the way of another try.
         return Err(NOT_MADE);
     }
