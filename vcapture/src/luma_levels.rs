@@ -8,7 +8,7 @@
 //! A full-range source on a normal scene shows a real share below 16 / above 235; a limited one
 //! shows about 0. Std-only, so the tests run without the probe feature.
 
-/// Every Nth macropixel of a row is sampled, the subsampling `capture::mean_chroma` uses.
+/// Every Nth macropixel of a row is sampled, one further to the right in each row (vstack#211).
 const LUMA_SAMPLE_STRIDE: usize = 64;
 
 /// The lowest luma code of the limited ("video") range.
@@ -93,24 +93,27 @@ impl LumaLevels {
 /// every [`LUMA_SAMPLE_STRIDE`] macropixels of each row and reads both luma bytes of a sampled
 /// macropixel. A macropixel whose bytes fall outside the buffer is skipped. `None` when nothing
 /// was sampled (zero dimensions or an undersized buffer).
+///
+/// The first column moves on with every row, so a column counts by what it covers of the picture.
+/// With the same columns in every row, two white lines at the edges of a black picture were 3.3 %
+/// of the samples instead of 0.1 %, and the picture counted as lit (vstack#211).
 pub fn luma_levels(frame: &[u8], width: usize, height: usize, stride: usize) -> Option<LumaLevels> {
     let macropixels_per_row = width / 2;
     if macropixels_per_row == 0 || height == 0 {
         return None;
     }
+    let step = LUMA_SAMPLE_STRIDE.min(macropixels_per_row);
     let mut hist = [0u64; 256];
     let mut samples: u64 = 0;
     for y in 0..height {
         let row_start = y * stride;
-        let mut mp = 0usize;
-        while mp < macropixels_per_row {
+        for mp in (y % step..macropixels_per_row).step_by(step) {
             let idx = row_start + mp * 4;
             if idx + 3 < frame.len() {
                 hist[frame[idx] as usize] += 1;
                 hist[frame[idx + 2] as usize] += 1;
                 samples += 2;
             }
-            mp += LUMA_SAMPLE_STRIDE;
         }
     }
     if samples == 0 {
