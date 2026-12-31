@@ -27,14 +27,20 @@ constexpr int kNotCopied = 6;
 // SendTexture of the library copies the picture, flushes and announces it at once. The flush only
 // hands the work to the card, so a receiver could take a picture that is half old and half new.
 // This does the same steps, but announces the picture when the card has done the copy, and lets
-// nobody in before.
+// nobody in before. It also mends what CheckSender leaves undone when the size changes.
 class WholePictures : public spoutDX {
    public:
     int Send(ID3D11Texture2D* texture, ID3D11Query* copied, unsigned long long limit_ms) {
         D3D11_TEXTURE2D_DESC desc = {};
         texture->GetDesc(&desc);
-        if (!OpenDirectX11() ||
-            !CheckSender(desc.Width, desc.Height, static_cast<DWORD>(desc.Format))) {
+        const DWORD format = static_cast<DWORD>(desc.Format);
+        const bool is_other = IsInitialized() && (desc.Width != m_Width || desc.Height != m_Height ||
+                                                  format != m_dwFormat);
+        if (is_other) {
+            LetGo();
+        }
+        if (!OpenDirectX11() || !CheckSender(desc.Width, desc.Height, format) ||
+            (is_other && !IsTold())) {
             return kFailed;
         }
         // Somebody has had the picture for 67 ms. The library leaves the new one out and says nothing.
@@ -53,6 +59,37 @@ class WholePictures : public spoutDX {
     }
 
    private:
+    // CheckSender does this for a picture of another size, but through its member `spoutdx`, which has
+    // no device when the application gave one: nothing is released then, and each change of the size
+    // would leave a texture on the card.
+    void LetGo() {
+        if (m_pSharedTexture) {
+            m_pSharedTexture->Release();
+            m_pSharedTexture = nullptr;
+            m_pImmediateContext->Flush();
+        }
+    }
+
+    // Whether the entry of the sender has the new texture. CheckSender does not say so when somebody
+    // had the lock of the entry, and the receivers would go on with the old one.
+    bool IsTold() {
+        if (HasEntryOfThis()) {
+            return true;
+        }
+        sendernames.UpdateSender(m_SenderName, m_Width, m_Height, m_dxShareHandle, m_dwFormat);
+        return HasEntryOfThis();
+    }
+
+    bool HasEntryOfThis() {
+        unsigned int width = 0;
+        unsigned int height = 0;
+        HANDLE handle = nullptr;
+        DWORD format = 0;
+        return sendernames.GetSenderInfo(m_SenderName, width, height, handle, format) &&
+               width == m_Width && height == m_Height && format == m_dwFormat &&
+               HandleToLong(handle) == HandleToLong(m_dxShareHandle);
+    }
+
     int Wait(ID3D11Query* copied, unsigned long long limit_ms) {
         const unsigned long long start = GetTickCount64();
         for (;;) {

@@ -50,7 +50,8 @@ sender path runs.
    this folder and `build.rs` to match.
 2. Copy the files over these, unmodified, and the root `LICENSE`.
 3. Compare everything that `src/win/shim.cpp` calls: `spoutDX::SendTexture` (whose steps
-   `WholePictures::Send` repeats), `CheckSender`, `SetSenderName`, `GetName`, `IsInitialized`,
+   `WholePictures::Send` repeats), `CheckSender` (whether it still leaves the old texture on the card
+   when the size changes, and says nothing when the entry could not be written: `LetGo`, `IsTold`), `SetSenderName`, `GetName`, `IsInitialized`,
    `ReleaseSender`, `OpenDirectX11`, the public member `spoutDX::sendernames`, and
    `spoutSenderNames::RegisterSenderName` / `ReleaseSenderName` / `CleanSenders` /
    `GetSenderNames` / `FindSender(const char*)` (upstream says about the last "Used for testing -

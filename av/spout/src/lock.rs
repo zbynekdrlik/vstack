@@ -13,11 +13,9 @@
 //! example Resolume, which never gives it back. For that there is a `Sentinel`: a thread that waits
 //! for the list, gets it when its holder ends, and gives it back at once.
 
+use crate::name::ACTIVE;
 use crate::names::{lock_of, LIST};
 use std::fmt;
-
-/// Where the library writes which sender was chosen last.
-const ACTIVE: &str = "ActiveSenderName";
 
 /// The lock of the pictures of a sender.
 pub(crate) fn of_the_picture(sender: &str) -> String {

@@ -22,7 +22,8 @@
 //! - A name that somebody has is refused. The library would call the sender `name_1`, and Resolume
 //!   would go on looking for `name`.
 //! - A picture is announced only when the card has written all of it. The library announces it
-//!   earlier, and the wall then shows old and new parts in turn.
+//!   earlier, and the wall then shows old and new parts in turn. Only with the first picture and with
+//!   one of another size a receiver may find the new texture for a moment before the picture is in it.
 //! - A name that another program dropped from the list of senders is put back. The library checks
 //!   the list for dead senders in every program that reads it, and now and then throws out a living
 //!   one.
@@ -30,6 +31,10 @@
 //!   knowing it and keeps it, and nobody else gets in until the program ends.
 //! - A sender whose lock somebody else keeps like that is given up, and that program is named. A
 //!   new one works once the other program has closed the lock.
+//!
+//! The crate takes the place of the function `TaskDialogIndirect` of Windows in the whole program, and
+//! shows nothing there. The library asks for that function, and a program that does so starts only with
+//! a manifest for Common Controls 6.
 //!
 //! After an error the sender may still be good, [`SpoutError::is_one_picture`] says so. If not, it
 //! is dropped and opened again a little later.

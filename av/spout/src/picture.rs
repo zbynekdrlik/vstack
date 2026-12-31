@@ -20,7 +20,8 @@ impl<'a> Picture<'a> {
         let (width, height) = (self.width as usize, self.height as usize);
         let (row, stride, rgba) = (width * 4, self.stride, self.rgba);
         // The last row may end where its points end.
-        let there = rgba.len() >= (stride * height).saturating_sub(stride.saturating_sub(row));
+        let all = stride.saturating_mul(height);
+        let there = rgba.len() >= all.saturating_sub(stride.saturating_sub(row));
         if row == 0 || height == 0 || stride < row || !there {
             let is = rgba.len();
             return Err(SpoutError::Picture(format!(
@@ -56,7 +57,7 @@ pub(crate) fn write(row: &[u8], to: &mut [u8]) {
         let alpha = point >> 24;
         let red_and_blue = times(point, alpha);
         let green = times(point >> 8, alpha) & 0xFF;
-        *to = (red_and_blue.rotate_left(16) | green << 8 | alpha << 24).to_le_bytes();
+        *to = (red_and_blue.rotate_left(16) + (green << 8) + (alpha << 24)).to_le_bytes();
     }
 }
 

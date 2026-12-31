@@ -21,6 +21,7 @@ use std::fmt;
 use std::slice::from_raw_parts_mut;
 use std::time::Instant;
 use tracing::{info, warn};
+use windows::core::{IUnknown, Interface};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Query, ID3D11Texture2D, D3D11_CPU_ACCESS_WRITE,
     D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
@@ -73,8 +74,8 @@ impl Sender {
         Ok(sender)
     }
 
-    /// For textures that a program has already on its own `device`. Nobody else may use the
-    /// device's immediate context while the sender does.
+    /// For textures that a program has already on its own `device`. Nobody else may use the device's
+    /// immediate context while the sender does, also not another sender on another thread.
     pub fn on(device: &ID3D11Device, name: &str) -> Result<Sender, SpoutError> {
         let spelled = spelled(name)?;
         // SAFETY: plain calls of a living device.
@@ -120,6 +121,11 @@ impl Sender {
         // SAFETY: both live as long as the call.
         unsafe { texture.GetDesc(&mut of) };
         picture::one([of.MipLevels, of.ArraySize, of.SampleDesc.Count])?;
+        // SAFETY: a plain question to a living object.
+        let device = unsafe { texture.GetDevice() }.map_err(failed("GetDevice"))?;
+        if !same(&device, &self.device)? {
+            return Err(SpoutError::Picture("a texture of another device".into()));
+        }
         self.hand_over(texture, start)
     }
 
@@ -132,10 +138,13 @@ impl Sender {
         let took = start.elapsed();
         let (left_out, code) = state::left_out(code);
         // SAFETY: a plain question to a living device.
-        unsafe { self.device.GetDeviceRemovedReason() }.map_err(|e| SpoutError::CardLost {
-            call: "GetDeviceRemovedReason",
-            code: e.code().0 as u32,
-        })?;
+        if let Err(e) = unsafe { self.device.GetDeviceRemovedReason() } {
+            self.give_up("the graphics card was lost");
+            return Err(SpoutError::CardLost {
+                call: "GetDeviceRemovedReason",
+                code: e.code().0 as u32,
+            });
+        }
         let was_listed = self.registration == Registration::Listed;
         match state::after(self.registration, code, || self.shim.facts()) {
             Ok(registration) => self.registration = registration,
@@ -247,6 +256,12 @@ impl fmt::Debug for Sender {
         f.field("registration", &self.registration);
         f.finish_non_exhaustive()
     }
+}
+
+/// Two interfaces are of one object when this one of theirs is the same.
+fn same(one: &ID3D11Device, other: &ID3D11Device) -> Result<bool, SpoutError> {
+    let of = |device: &ID3D11Device| device.cast::<IUnknown>().map_err(failed("IUnknown"));
+    Ok(of(one)?.as_raw() == of(other)?.as_raw())
 }
 
 fn is_taken(shim: &Shim, name: &str) -> bool {

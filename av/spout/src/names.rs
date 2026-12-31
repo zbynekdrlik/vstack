@@ -5,8 +5,7 @@
 //!
 //! Each has a lock, [`lock_of`].
 
-/// The list of all senders.
-pub(crate) const LIST: &str = "SpoutSenderNames";
+pub(crate) use crate::name::LIST;
 
 /// The bytes that a name has in the list.
 pub(crate) const FIELD: usize = 256;

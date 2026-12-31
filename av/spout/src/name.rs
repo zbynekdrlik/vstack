@@ -3,6 +3,13 @@
 use crate::SpoutError;
 use std::ffi::CString;
 
+/// The list of all senders, in memory that every program can open. A sender has its entry there under
+/// its own name, so none may have this one.
+pub(crate) const LIST: &str = "SpoutSenderNames";
+
+/// Where the library writes which sender was chosen last.
+pub(crate) const ACTIVE: &str = "ActiveSenderName";
+
 /// The library makes `name_12` out of a name that somebody has, and
 /// `name_12_Count_Semaphore` out of that, in 256 bytes. A longer text ends the program, so 27 are
 /// left for it.
@@ -32,6 +39,9 @@ pub(crate) fn spelled(name: &str) -> Result<CString, SpoutError> {
         return Err(wrong(
             "it has other letters than plain ASCII, or a backslash",
         ));
+    }
+    if [LIST, ACTIVE].contains(&name) {
+        return Err(wrong("Spout itself uses it"));
     }
     CString::new(name).map_err(|_| wrong("it has a zero in it"))
 }

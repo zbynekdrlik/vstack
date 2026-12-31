@@ -24,12 +24,13 @@ pub(crate) const PATIENCE: u32 = 30;
 pub(crate) const LOOK: u64 = 30;
 
 /// What the shim says (`win/shim.cpp`): all is done, Spout gave another name, somebody has had the
-/// lock of the picture for too long, the library has no texture for the receivers, the card did not
-/// finish the copy.
+/// lock of the picture for too long, the library has no texture that the receivers know of, it threw
+/// an exception, the card did not finish the copy.
 pub(crate) const DONE: i32 = 0;
 const RENAMED: i32 = 1;
 const LEFT_OUT: i32 = 2;
 const FAILED: i32 = 3;
+const EXCEPTION: i32 = 4;
 pub(crate) const NOT_COPIED: i32 = 6;
 
 /// Whether a picture was left out, and what the shim said about everything else. It is no failure:
@@ -92,9 +93,15 @@ pub(crate) struct Facts {
     pub listed: Listed,
 }
 
-/// Whether another sender has the name. Where the list cannot be read, its entry says so.
-pub(crate) fn is_taken(listed: Listed, _has_entry: impl FnOnce() -> bool) -> bool {
-    listed == Listed::Yes
+/// Whether another sender has the name. Where the list cannot be read, its entry says so: the library
+/// takes such a name for free and writes into that entry. The entry alone is no sender, because a
+/// receiver may still have that of a dead one.
+pub(crate) fn is_taken(listed: Listed, has_entry: impl FnOnce() -> bool) -> bool {
+    match listed {
+        Listed::Yes => true,
+        Listed::No => false,
+        Listed::Unknown => has_entry(),
+    }
 }
 
 /// Takes the name for a new sender, when nobody has it.
@@ -128,16 +135,17 @@ pub(crate) fn before(
 /// After a picture for which the shim said `code`. The error is why the sender is given up. `facts`
 /// are asked for only until it is in the list: they need the lock of the list.
 ///
-/// After [`FAILED`] the library has let go of the old texture and has no new one. It would copy the
-/// next picture of the old size into nothing, and that ends the program.
+/// After [`FAILED`] and [`EXCEPTION`] the library may have let go of the old texture and have no new
+/// one. It would copy the next picture of the old size into nothing, and that ends the program.
 pub(crate) fn after(
     state: Registration,
     code: i32,
     facts: impl FnOnce() -> Facts,
 ) -> Result<Registration, &'static str> {
+    let is_lost = matches!(code, FAILED | EXCEPTION);
     let unsure = match state {
         Registration::Refused(why) => return Err(why),
-        Registration::Listed if code == FAILED => return Err(NOT_MADE),
+        Registration::Listed if is_lost => return Err(NOT_MADE),
         Registration::Listed => return Ok(state),
         Registration::New => 0,
         Registration::Unsure(times) => times,
@@ -146,7 +154,7 @@ pub(crate) fn after(
     if !facts.same_name {
         return Err(TAKEN);
     }
-    if !facts.made || code == FAILED {
+    if !facts.made || is_lost {
         // Its own half would be in the way of another try.
         return Err(NOT_MADE);
     }
