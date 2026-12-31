@@ -538,6 +538,14 @@ mod tests {
         let (h, p) = verdict(|s, _| s.output_problem = Some("card1 is used".into()));
         assert_eq!(h, Health::Warn);
         assert_eq!(p, ["HDMI output: card1 is used"]);
+        // and keeps the last one when the source goes
+        let (h, p) = verdict(|s, _| {
+            s.output_problem = Some("card1 is used".into());
+            s.ndi_connected = false;
+            s.totals.video_presented = 3;
+        });
+        assert_eq!((h, p.len()), (Health::Bad, 2), "{p:?}");
+        assert!(p[0].contains("the screen keeps the last one"), "{p:?}");
         // one that is open and shows nothing for a reason nobody knows
         let (h, p) = verdict(|s, _| w(s).rates.video_presented_fps = 0.0);
         assert_eq!(h, Health::Bad);
