@@ -250,11 +250,11 @@ fn until(what: impl Fn() -> bool) {
     }
 }
 
-/// One screen on a card that is not there, silent.
+/// One screen on an output no card has, silent.
 fn config() -> Value {
     serde_json::json!({
         "version": 2,
-        "screens": { "HDMI-A-1": {
+        "screens": { "HDMI-A-99": {
             "video": { "ndi_source": SOURCE, "library": "sdk" },
             "audio": { "source": "off" },
             "output": { "card": "/dev/dri/card99" }
@@ -418,9 +418,9 @@ fn a_receiver_that_works_stays_when_another_one_fails() {
     let b = Bench::new();
     b.put("no-preview");
     let mut two = config();
-    let mut second = two["screens"]["HDMI-A-1"].clone();
+    let mut second = two["screens"]["HDMI-A-99"].clone();
     second["video"]["bandwidth"] = "preview".into();
-    two["screens"]["HDMI-A-2"] = second;
+    two["screens"]["HDMI-A-98"] = second;
     std::fs::write(b.dir.path().join("config.json"), two.to_string()).unwrap();
     let _running = b.start();
     until(|| b.lines("libnstack.so.log", "preview") > 2);
