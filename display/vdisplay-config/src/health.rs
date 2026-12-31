@@ -281,6 +281,7 @@ mod tests {
             problems: vec![],
             enabled: true,
             output: Some("/dev/dri/card0 HDMI-A-1 1920x1080@50".into()),
+            output_problem: None,
             ndi_connected: true,
             ndi_source_name: Some("STRIH-SNV (program)".into()),
             ndi_color: Some("UYVY_BGRA".into()),
@@ -477,6 +478,32 @@ mod tests {
             c.video.wall_reserve_ms = Some(15);
         });
         assert_eq!((h, p.len()), (Health::Warn, 2), "{p:?}");
+        // vstack#216: an output that does not open says why, and once
+        let (h, p) = verdict(|s, _| {
+            s.output = None;
+            s.output_problem = Some("/dev/dri/card0: no such DRM card".into());
+            w(s).rates.video_presented_fps = 0.0;
+        });
+        assert_eq!(h, Health::Bad);
+        assert_eq!(
+            p,
+            ["nothing on the screen, its HDMI output does not open: /dev/dri/card0: no such DRM card"]
+        );
+        // with no source either both are said
+        let (h, p) = verdict(|s, _| {
+            s.output = None;
+            s.output_problem = Some("no DRM card found".into());
+            s.ndi_connected = false;
+        });
+        assert_eq!((h, p.len()), (Health::Bad, 2), "{p:?}");
+        // an open output that is not the one the settings name shows its pictures
+        let (h, p) = verdict(|s, _| s.output_problem = Some("card1 is used".into()));
+        assert_eq!(h, Health::Warn);
+        assert_eq!(p, ["HDMI output: card1 is used"]);
+        // one that is open and shows nothing for a reason nobody knows
+        let (h, p) = verdict(|s, _| w(s).rates.video_presented_fps = 0.0);
+        assert_eq!(h, Health::Bad);
+        assert!(p[0].contains("none reaches the screen"), "{p:?}");
         let (h, p) = verdict(|s, _| s.wall_problem = Some("two senders".into()));
         assert_eq!(h, Health::Warn);
         assert!(p[0].contains("two senders"), "{p:?}");

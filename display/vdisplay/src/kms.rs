@@ -528,6 +528,44 @@ impl Failures {
     }
 }
 
+/// The card has no connector of the screen's name (vstack#216).
+#[derive(Debug)]
+pub struct NoConnector {
+    pub want: String,
+    pub has: Vec<String>,
+}
+
+impl std::fmt::Display for NoConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no output {}, it has {}", self.want, self.has.join(", "))
+    }
+}
+
+impl std::error::Error for NoConnector {}
+
+/// Open a screen's output on one of the box's `cards`; `named` = the card the settings name,
+/// `None` = `auto`.
+pub fn open_on<T>(
+    named: Option<&str>,
+    cards: &[String],
+    mut open: impl FnMut(&str) -> Result<T>,
+) -> Result<(T, Option<String>)> {
+    if let Some(named) = named {
+        if !cards.iter().any(|c| c == named) {
+            bail!("{named}: no such DRM card");
+        }
+        return Ok((open(named).map_err(|e| e.context(named.to_string()))?, None));
+    }
+    let mut failed = Failures::default();
+    for path in cards {
+        match open(path) {
+            Ok(o) => return Ok((o, None)),
+            Err(e) => failed.note(e.context(path.clone())),
+        }
+    }
+    Err(failed.error())
+}
+
 /// A primary plane a CRTC could scan out through, as the pick sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlaneView<P> {

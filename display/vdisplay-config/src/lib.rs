@@ -861,6 +861,10 @@ pub struct ScreenStatus {
     /// The output driven: `card connector WxH@Hz`; `None` while none is open.
     #[serde(default)]
     pub output: Option<String>,
+    /// What is wrong with the output, in the words of the log (vstack#216): with `output` `None`
+    /// why it does not open, else what the operator should set right. `None` = nothing.
+    #[serde(default)]
+    pub output_problem: Option<String>,
     pub ndi_connected: bool,
     /// The NDI source actually connected (also when `video.ndi_source` is null, the fleet
     /// default); `None` while not connected.

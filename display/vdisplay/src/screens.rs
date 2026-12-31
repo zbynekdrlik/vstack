@@ -85,6 +85,7 @@ impl Screen {
             problems: vec![],
             enabled: true,
             output: c.output(),
+            output_problem: c.output_problem(),
             ndi_connected: source.is_some(),
             ndi_source_name: source,
             ndi_color: receive.map(|r| r.0.to_string()),

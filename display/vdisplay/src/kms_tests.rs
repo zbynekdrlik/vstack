@@ -195,6 +195,108 @@ fn an_auto_open_ends_with_the_connector_another_screen_drives() {
     );
 }
 
+/// The box's cards by number, and an open that finds `HDMI-A-1` on those of `with` alone.
+fn box_with(cards: &[u32], with: &'static [&'static str]) -> impl Fn(&str) -> OpenedOn {
+    let cards: Vec<String> = cards.iter().map(|n| format!("/dev/dri/card{n}")).collect();
+    move |named: &str| {
+        let tried = std::cell::RefCell::new(Vec::new());
+        let named = (named != "auto").then_some(named);
+        let got = open_on(named, &cards, |path| {
+            tried.borrow_mut().push(path.to_string());
+            if with.contains(&path) {
+                Ok(path.to_string())
+            } else {
+                Err(anyhow::Error::from(NoConnector {
+                    want: "HDMI-A-1".into(),
+                    has: vec!["DP-1".into(), "DP-2".into()],
+                }))
+            }
+        });
+        (got.map_err(|e| format!("{e:#}")), tried.into_inner())
+    }
+}
+
+/// The card opened and what the status says of it, or the error; and the cards tried.
+type OpenedOn = (Result<(String, Option<String>), String>, Vec<String>);
+
+#[test]
+fn a_card_whose_number_changed_does_not_keep_the_screen_dark() {
+    // vstack#216: cam3, 31.12.2026. The settings named card0; after a restart it was card1
+    let (got, tried) = box_with(&[1], &["/dev/dri/card1"])("/dev/dri/card0");
+    let (card, problem) = got.expect("the box's one card has the output");
+    assert_eq!(card, "/dev/dri/card1");
+    assert_eq!(
+        problem.as_deref(),
+        Some("/dev/dri/card0: no such DRM card; /dev/dri/card1 is used, set the card to auto")
+    );
+    assert_eq!(
+        tried,
+        ["/dev/dri/card1"],
+        "one that is not there is not opened"
+    );
+    // the number went to another card
+    let (got, tried) = box_with(&[0, 1], &["/dev/dri/card1"])("/dev/dri/card0");
+    let (card, problem) = got.expect("card1 has the output");
+    assert_eq!(card, "/dev/dri/card1");
+    assert_eq!(
+        problem.as_deref(),
+        Some(
+            "/dev/dri/card0: no output HDMI-A-1, it has DP-1, DP-2; /dev/dri/card1 is used, \
+             set the card to auto"
+        )
+    );
+    assert_eq!(tried, ["/dev/dri/card0", "/dev/dri/card1"], "each once");
+}
+
+#[test]
+fn the_named_card_is_the_first_one_tried_and_right_without_a_word() {
+    let both = &["/dev/dri/card0", "/dev/dri/card1"];
+    let (got, tried) = box_with(&[0, 1], both)("/dev/dri/card1");
+    assert_eq!(got, Ok(("/dev/dri/card1".into(), None)));
+    assert_eq!(tried, ["/dev/dri/card1"]);
+    let (got, tried) = box_with(&[0, 1], &["/dev/dri/card1"])("auto");
+    assert_eq!(got, Ok(("/dev/dri/card1".into(), None)));
+    assert_eq!(tried, both);
+}
+
+#[test]
+fn a_box_without_the_output_says_what_the_settings_name_and_what_is_there() {
+    let (got, _) = box_with(&[1], &[])("/dev/dri/card0");
+    assert_eq!(
+        got.unwrap_err(),
+        "/dev/dri/card0: no such DRM card; /dev/dri/card1: no output HDMI-A-1, it has DP-1, DP-2"
+    );
+    // its only card has other outputs
+    let (got, _) = box_with(&[0], &[])("/dev/dri/card0");
+    assert_eq!(
+        got.unwrap_err(),
+        "/dev/dri/card0: no output HDMI-A-1, it has DP-1, DP-2"
+    );
+    let (got, _) = box_with(&[], &[])("/dev/dri/card0");
+    assert_eq!(got.unwrap_err(), "/dev/dri/card0: no such DRM card");
+    let (got, _) = box_with(&[], &[])("auto");
+    assert_eq!(got.unwrap_err(), "no DRM card found");
+}
+
+#[test]
+fn a_passing_fault_of_the_named_card_moves_no_picture_to_another_cards_monitor() {
+    let cards = ["/dev/dri/card0", "/dev/dri/card1"].map(String::from);
+    let mut tried = Vec::new();
+    let got = open_on(Some("/dev/dri/card0"), &cards, |path| {
+        tried.push(path.to_string());
+        if path == "/dev/dri/card0" {
+            Err(anyhow!("opening the card: permission denied"))
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(
+        format!("{:#}", got.unwrap_err()),
+        "/dev/dri/card0: opening the card: permission denied"
+    );
+    assert_eq!(tried, ["/dev/dri/card0"]);
+}
+
 #[test]
 fn a_connector_driven_by_another_screen_names_itself() {
     let e: anyhow::Error = HeldElsewhere("HDMI-A-1".into()).into();
