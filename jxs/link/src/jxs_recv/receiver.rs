@@ -1281,7 +1281,10 @@ impl JxsReceiver {
     /// The counters since the receiver opened, the current window included.
     pub fn totals(&self) -> ReceiverTotals {
         let mut t = {
-            let c = self.core();
+            let mut c = self.core();
+            // a picture that ended while the thread was in a step waits for the next one, and the
+            // caller may have it already
+            c.note_frames();
             let mut t = c.totals;
             t.add_window(&c.window);
             t
