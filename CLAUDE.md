@@ -8,6 +8,7 @@ Shared video libraries. Start with `docs/HANDOVER.md`.
 - JPEG XS send pacing, congestion, its bench → `.claude/rules/jxs-pace.md` (auto-loads on its `paths:`)
 - frame tap: the camera's frames for another process (av/tap, vstack#114) → `.claude/rules/frame-tap.md` (auto-loads on its `paths:`)
 - card share: pictures on the graphics card for other programs (av/share, vstack#131), its tests on a real card → `.claude/rules/card-share.md` (auto-loads on its `paths:`)
+- Spout sender: pictures for Resolume on the same Windows computer (av/spout, vstack#220), its Windows tests → `.claude/rules/spout.md` (auto-loads on its `paths:`)
 - card encode: H.264 and H.265 written on the graphics card (av/encode, vstack#131), its tests and measurements on a real card → `.claude/rules/card-encode.md` (auto-loads on its `paths:`)
 - card compute: compute shaders on the graphics card (av/compute, vstack#194), its tests under the validation layer → `.claude/rules/card-compute.md` (auto-loads on its `paths:`)
 - recording file: Matroska with H.264/H.265 and AAC/PCM, the thread of the disk (av/recording, vstack#196) → `.claude/rules/recording-file.md` (auto-loads on its `paths:`)
