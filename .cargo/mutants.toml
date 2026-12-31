@@ -57,6 +57,8 @@ exclude_re = [
   # vstack#101, equivalent the same way: SA_SIGINFO | SA_RESETHAND share no bit; the fork tests
   # pin both (the handler runs, and the signal still kills).
   '^vcapture/src/abort_trace\.rs:[0-9]+:[0-9]+: replace \| with \^ in install$',
+  # vstack#213, equivalent: SCHED_OTHER is 0.
+  '^rig/core/src/affinity\.rs:668:36: replace \| with \^ in leave_realtime$',
   # vstack#194, equivalent the same way: Vulkan's flags in one constant or one set share no bit. The
   # sets themselves are pinned by tests in job.rs, kit.rs and memory.rs.
   '^av/compute/src/(job|kit)\.rs:[0-9]+:[0-9]+: replace \| with \^$',
@@ -91,9 +93,9 @@ exclude_re = [
   '^vcapture/src/ndi_display\.rs:[0-9]+:[0-9]+: (.* in |replace )(render_camera_info|render_local_preview|run_tile_feed|run_autofocus_poll|connect_preview_receiver|run_display_loop|run_preview|lay_out|TileFeed::(start|want)|AutofocusFeed::start|<impl Drop for AutofocusFeed>::drop)( |$)',
   # vstack#51 vdisplay, device-bound plumbing (not equivalent: CI has no DRM card, ALSA device or
   # NDI source). Each function's decisions live in pure, tested code (pick_connector, pick_mode,
-  # draw, draw_frame, draw_frame_rows, present::Drawer, choose_format, format_attempts, cea_timing, Mapping, Queue, buffer_frames, AudioPath, plan, silent, Shared, config::load, sources_from, card_nodes); what is left
+  # draw, draw_frame, draw_frame_rows, present::Drawer, choose_format, format_attempts, output_attempts, Picture::part, cea_timing, Mapping, Queue, buffer_frames, AudioPath, plan, silent, Shared, config::load, sources_from, card_nodes); what is left
   # opens the device, loops and retries.
-  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: .* in KmsOutput::(open|open_card|wait_flip|make_buffers|free_buffers|fb|set_yuv_properties)$',
+  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: .* in KmsOutput::(open|open_card|set_mode|show_part|new_buffer|wait_flip|make_buffers|free_buffers|free|fb|set_yuv_properties)$',
   # The primary plane's formats and the ADDFB2 view of a dumb buffer (vstack#51): ioctls on a
   # DRM card; the format decision on them is draw::choose_format / format_attempts, tested.
   '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: (replace (primary_plane|<impl [a-z:]*PlanarBuffer for Packed<[^>]*>>::[a-z]+) -> .*|.* in primary_plane)$',
@@ -129,7 +131,7 @@ exclude_re = [
   '^display/vdisplay/src/api\.rs:[0-9]+:[0-9]+: replace page_file -> .*$',
   # The same functions' whole-body replacements, plus the KMS teardown and the strih.lan lookup
   # (a DNS read on the box's network).
-  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: replace (KmsOutput::(wait_flip|make_buffers|fb|format|buffer_count) -> .*|(<impl Drop for KmsOutput>::drop|KmsOutput::(free_buffers|set_yuv_properties)) with \(\))$',
+  '^display/vdisplay/src/kms\.rs:[0-9]+:[0-9]+: replace (KmsOutput::(wait_flip|set_mode|show_part|new_buffer|make_buffers|fb|format|buffer_count) -> .*|(<impl Drop for KmsOutput>::drop|KmsOutput::(free_buffers|free|set_yuv_properties)) with \(\))$',
   '^display/vdisplay/src/audio\.rs:[0-9]+:[0-9]+: replace run_output with \(\)$',
   '^display/vdisplay/src/pipeline\.rs:[0-9]+:[0-9]+: replace ((run_feed|run_video) with \(\)|strih_ip -> .*)$',
   '^display/vdisplay/src/main\.rs:[0-9]+:[0-9]+: replace main -> .*$',
@@ -138,7 +140,7 @@ exclude_re = [
   '^display/vdisplay/src/kms\.rs:136:46: replace \| with \^ in cea_mode$',
   # swap_pairs: the two shifted halves are masked to disjoint bits (0xff00ff00 and 0x00ff00ff),
   # so `|` and `^` give the same word.
-  '^display/vdisplay/src/draw\.rs:292:30: replace \| with \^ in swap_pairs$',
+  '^display/vdisplay/src/draw\.rs:328:30: replace \| with \^ in swap_pairs$',
   # wait_output: `<` or `<=` the deadline differ only at the one nanosecond it is reached;
   # the output is read once more after the loop either way.
   '^display/vdisplay/src/pipeline\.rs:693:30: replace < with <= in Shared<F>::wait_output$',

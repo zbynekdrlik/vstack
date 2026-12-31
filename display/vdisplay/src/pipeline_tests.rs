@@ -1002,6 +1002,8 @@ struct FakeScreen {
     stop_after: usize,
     running: Arc<AtomicBool>,
     refresh: Option<(Instant, Duration)>,
+    /// The flipping thread's policy and priority at each flip.
+    ran_at: std::sync::Mutex<Vec<Option<(u32, u32)>>>,
 }
 
 impl crate::present::Screen for FakeScreen {
@@ -1012,6 +1014,8 @@ impl crate::present::Screen for FakeScreen {
         if self.fail_idx == Some(idx) {
             anyhow::bail!("page flip not completed");
         }
+        let ran_at = rig_core::affinity::thread_policy(0);
+        self.ran_at.lock().unwrap().push(ran_at);
         let mut f = self.flips.lock().unwrap();
         f.push(idx);
         if f.len() >= self.stop_after {
@@ -1031,6 +1035,7 @@ fn fake_screen(fail_idx: Option<usize>, stop_after: usize) -> FakeScreen {
         stop_after,
         running: Arc::new(AtomicBool::new(true)),
         refresh: None,
+        ran_at: Default::default(),
     }
 }
 
@@ -1097,6 +1102,42 @@ fn offer_drawn(shared: &Shared, pool: &Arc<Pool>, idxs: &[usize], c: &Counters) 
         d.draw = Duration::from_micros(800);
         shared.offer(d, Instant::now() - Duration::from_millis(5), c);
     }
+}
+
+/// vstack#213: beside a capture the flips waited for the JPEG XS encoder (SCHED_FIFO 5), and a
+/// wall left out 8 pictures a second. They run one above it, under the intercom's sound (10), and
+/// the thread is an ordinary one again after them: it opens outputs and starts the drawer.
+#[test]
+fn the_flips_run_ahead_of_the_jpeg_xs_encoder() {
+    let (ran_at, after) = std::thread::spawn(|| {
+        let screen = fake_screen(None, 1);
+        let pool = Pool::new(3, 6);
+        assert_eq!(pool.acquire(), crate::present::Acquire::Free(1));
+        let (shared, c) = (Shared::default(), Counters::default());
+        offer_drawn(&shared, &pool, &[1], &c);
+        let want = ScreenConfig::default();
+        run_flip(&screen, &pool, &want, want.clone(), &shared, &c);
+        let ran_at = screen.ran_at.lock().unwrap().clone();
+        (ran_at, rig_core::affinity::thread_policy(0))
+    })
+    .join()
+    .unwrap();
+    // may this process run a thread at that priority? Tried on a thread of its own
+    let may = std::thread::spawn(|| rig_core::affinity::set_current_thread_fifo_reset_on_fork(6))
+        .join()
+        .unwrap();
+    assert!(
+        may || std::env::var_os("CI").is_none(),
+        "the CI's jobs give it"
+    );
+    let ordinary = Some((libc::SCHED_OTHER as u32, 0));
+    let want = if may {
+        Some((libc::SCHED_FIFO as u32, 6))
+    } else {
+        ordinary
+    };
+    assert_eq!(ran_at, [want]);
+    assert_eq!(after, ordinary, "after the flips");
 }
 
 #[test]
@@ -2363,8 +2404,11 @@ fn a_pause_in_the_sound_counts_on_the_screens_that_play_it() {
     assert!(!count_pause(1, &fed[1..], Cause::Way), "none plays it");
 }
 
-/// A canvas of 4 x 2 pixels in normal memory.
-struct Memory(std::sync::Mutex<Vec<Vec<u8>>>);
+/// A canvas of 4 x 2 pixels in normal memory, and the part of a picture it shows.
+struct Memory(
+    std::sync::Mutex<Vec<Vec<u8>>>,
+    Option<vdisplay_config::Part>,
+);
 
 impl Memory {
     fn pixel(&self, idx: usize) -> u8 {
@@ -2387,6 +2431,9 @@ impl crate::present::Canvas for Memory {
         all.push(vec![0; 32]);
         Ok(all.len() - 1)
     }
+    fn shown<'a>(&self, fourcc: u32, pic: Picture<'a>) -> Picture<'a> {
+        pic.part(fourcc, self.1)
+    }
     fn draw_rows(
         &self,
         idx: usize,
@@ -2396,6 +2443,7 @@ impl crate::present::Canvas for Memory {
         maps: &mut crate::kms::ColumnMaps,
     ) -> bool {
         let dst = &mut self.0.lock().unwrap()[idx];
+        let pic = self.shown(fourcc, pic);
         crate::draw::draw_frame_rows(fourcc, pic, self.format(), dst, 4, 2, 16, maps, rows)
     }
     fn read(&self, idx: usize, kept: &mut Vec<u8>) -> bool {
@@ -2410,6 +2458,7 @@ impl crate::present::Canvas for Memory {
         live: &mut Vec<u8>,
     ) -> bool {
         live.resize(32, 0);
+        let pic = self.shown(fourcc, pic);
         crate::draw::draw_frame(fourcc, pic, self.format(), live, 4, 2, 16, maps)
     }
     fn mix_rows(
@@ -2452,7 +2501,7 @@ fn next_pixel(canvas: &Memory, shared: &Shared, c: &Counters, wait: u64) -> Opti
 }
 
 fn memory() -> Memory {
-    Memory(std::sync::Mutex::new(vec![vec![0; 32]; 2]))
+    Memory(std::sync::Mutex::new(vec![vec![0; 32]; 2]), None)
 }
 
 fn until(what: &str, is: impl Fn() -> bool) {
@@ -2491,6 +2540,44 @@ fn a_lost_source_comes_back_through_a_fade() {
         assert_eq!(show(0, 3_300), Some(0), "a black one in play is shown");
     });
     assert_eq!(c.video_dropped.load(Ordering::Relaxed), 0);
+}
+
+/// vstack#215: a screen that shows a part waits for a picture in its own part; one beside it
+/// is no picture here.
+#[test]
+fn a_part_that_is_black_after_a_loss_is_waited_for() {
+    let (_tx, rx) = watch::channel(wall_config(None));
+    let shared = Shared::seated(seat(&Arc::default(), rx));
+    let mut canvas = memory();
+    canvas.1 = Some(vdisplay_config::Part {
+        width: 4,
+        height: 2,
+        x: 4,
+        y: 0,
+    });
+    // bright on the left, `tag` in the part on the right
+    let half = |tag: u8| {
+        let row = [[255; 16], [tag; 16]].concat();
+        ReceivedFrame {
+            width: 8,
+            stride: 32,
+            data: row.repeat(2),
+            ..bgrx(0)
+        }
+    };
+    let c = Counters::default();
+    drawing(&canvas, &shared, &c, |arrivals| {
+        let t = Instant::now();
+        let at = |ms: u64| t + Duration::from_millis(ms);
+        arrivals.put(half(200), t, &c);
+        assert_eq!(next_pixel(&canvas, &shared, &c, 2_000), Some(200));
+        arrivals.put(half(0), at(2_100), &c);
+        until("it waits", || c.returning(Instant::now()));
+        assert_eq!(next_pixel(&canvas, &shared, &c, 100), None);
+        arrivals.put(half(100), at(2_200), &c);
+        let first = next_pixel(&canvas, &shared, &c, 4_200);
+        assert_eq!(first, Some(200), "the fade begins at the kept one");
+    });
 }
 
 /// A sender that gives a still once, and then nothing: its fade ends all the same.

@@ -75,6 +75,30 @@ fn screens_on_one_source_and_stream_share_one_receiver() {
     assert_eq!(feed(PGM, Preview).video().bandwidth, Preview);
 }
 
+/// vstack#215: a wall from one source is received and decoded once.
+#[test]
+fn screens_with_other_parts_of_one_source_share_its_receiver() {
+    let third = |x: u32| {
+        let mut s = screen(PGM, VideoBandwidth::Full);
+        s.video.part = Some(format!("860x360+{x}+0").parse().unwrap());
+        s
+    };
+    let cfg = config(&[
+        ("HDMI-A-1", third(0)),
+        ("HDMI-A-2", third(860)),
+        ("HDMI-A-3", third(1720)),
+    ]);
+    let f = feeds(&cfg);
+    assert_eq!(f.len(), 1, "{f:?}");
+    let (feed, screens) = f.first_key_value().unwrap();
+    assert_eq!(screens[..], ["HDMI-A-1", "HDMI-A-2", "HDMI-A-3"]);
+    assert_eq!(
+        feed.video().part,
+        None,
+        "the receiver takes the whole picture"
+    );
+}
+
 #[test]
 fn the_plan_starts_stops_and_updates_by_key() {
     use VideoBandwidth::*;

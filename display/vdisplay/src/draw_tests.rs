@@ -67,6 +67,97 @@ fn a_yuv_choice_falls_back_to_xrgb_and_xrgb_has_no_other() {
 }
 
 #[test]
+fn a_part_is_made_large_by_the_card_and_by_the_processor_where_the_card_refuses() {
+    use OutFormat::{Uyvy, Xrgb8888};
+    assert_eq!(
+        output_attempts(Uyvy, true),
+        [
+            (Uyvy, true),
+            (Uyvy, false),
+            (Xrgb8888, true),
+            (Xrgb8888, false)
+        ]
+    );
+    // the whole picture as before
+    assert_eq!(
+        output_attempts(Uyvy, false),
+        [(Uyvy, false), (Xrgb8888, false)]
+    );
+}
+
+/// A picture of 8x4 whose every byte tells its place, with two bytes of nothing after each row.
+fn placed(bpp: usize) -> (Vec<u8>, usize) {
+    let stride = 8 * bpp + 2;
+    ((0..stride * 4).map(|i| i as u8).collect(), stride)
+}
+
+#[test]
+fn a_part_of_a_picture_is_its_own_rows_and_columns() {
+    for (fourcc, bpp) in [(FOURCC_UYVY, 2), (FOURCC_BGRX, 4), (FOURCC_BGRA, 4)] {
+        let (data, stride) = placed(bpp);
+        let pic = Picture {
+            data: &data,
+            width: 8,
+            height: 4,
+            stride,
+        };
+        // smaller than the setting allows, so made by hand
+        let part = Part {
+            width: 4,
+            height: 2,
+            x: 2,
+            y: 1,
+        };
+        let p = pic.part(fourcc, Some(part));
+        assert_eq!((p.width, p.height, p.stride), (4, 2, stride));
+        for y in 0..2 {
+            let from = (y + 1) * stride + 2 * bpp;
+            assert_eq!(
+                p.data[y * stride..][..4 * bpp],
+                data[from..from + 4 * bpp],
+                "row {y} at {bpp} bytes"
+            );
+        }
+        // the bottom right corner is the last one that fits
+        let last = Part { x: 4, y: 2, ..part };
+        assert_eq!(pic.part(fourcc, Some(last)).width, 4);
+    }
+}
+
+#[test]
+fn without_a_part_or_with_one_outside_the_whole_picture_is_shown() {
+    let (data, stride) = placed(2);
+    let pic = Picture {
+        data: &data,
+        width: 8,
+        height: 4,
+        stride,
+    };
+    let outside = Part {
+        width: 4,
+        height: 2,
+        x: 6,
+        y: 1,
+    };
+    for part in [None, Some(outside)] {
+        let p = pic.part(FOURCC_UYVY, part);
+        assert_eq!((p.data, p.width, p.height), (&data[..], 8, 4), "{part:?}");
+    }
+    // a frame shorter than it says: nothing is read past its end
+    let part = Part {
+        width: 4,
+        height: 2,
+        x: 0,
+        y: 2,
+    };
+    let short = Picture {
+        data: &data[..stride],
+        ..pic
+    };
+    assert_eq!(short.part(FOURCC_UYVY, Some(part)).data.len(), stride);
+}
+
+#[test]
 fn each_format_names_its_drm_fourcc_and_size() {
     for (f, fourcc, bpp, name, yuv) in [
         (

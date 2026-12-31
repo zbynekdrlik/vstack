@@ -167,6 +167,9 @@ pub fn judge_screen(s: &ScreenStatus, c: &ScreenConfig) -> (Health, Vec<String>)
         };
         out.push((Health::Bad, format!("{what}: {screen}")));
     } else {
+        if let Some(p) = part_outside(s, c) {
+            out.push((Health::Warn, p));
+        }
         if s.returning {
             let wait = c.video.return_wait_s.unwrap_or_default();
             out.push((
@@ -182,6 +185,18 @@ pub fn judge_screen(s: &ScreenStatus, c: &ScreenConfig) -> (Health, Vec<String>)
     }
     let health = out.iter().map(|p| p.0).max().unwrap_or_default();
     (health, out.into_iter().map(|p| p.1).collect())
+}
+
+/// The part a screen should show is not in the picture its source sends (vstack#215).
+fn part_outside(s: &ScreenStatus, c: &ScreenConfig) -> Option<String> {
+    let part = c.video.part?;
+    let frame = s.ndi_frame.as_deref()?;
+    let (w, h) = frame.split_once('x')?;
+    (!part.within(w.parse().ok()?, h.parse().ok()?)).then(|| {
+        format!(
+            "the part {part} is not in the source's picture ({frame}): the whole picture is shown"
+        )
+    })
 }
 
 /// The rate-based problems of a connected source, judged over the window.
@@ -407,6 +422,23 @@ mod tests {
         let (h, p) = verdict(|s, _| w(s).rates.video_presented_fps = 0.0);
         assert_eq!((h, p.len()), (Health::Bad, 1));
         assert!(p[0].contains("HDMI output"), "{p:?}");
+    }
+
+    /// vstack#215: the whole picture on a screen that should show a part of it.
+    #[test]
+    fn a_part_outside_the_sources_picture_warns() {
+        let part = |c: &mut ScreenConfig, p: &str| c.video.part = Some(p.parse().unwrap());
+        assert_eq!(verdict(|_, c| part(c, "960x540+960+540")).0, Health::Ok);
+        let (h, p) = verdict(|_, c| part(c, "860x360+1720+0"));
+        assert_eq!((h, p.len()), (Health::Warn, 1), "{p:?}");
+        assert!(p[0].contains("860x360+1720+0"), "{p:?}");
+        assert!(p[0].contains("(1920x1080): the whole picture"), "{p:?}");
+        // no picture yet: nothing to say about its size
+        let (h, _) = verdict(|s, c| {
+            s.ndi_frame = None;
+            part(c, "860x360+1720+0");
+        });
+        assert_eq!(h, Health::Ok);
     }
 
     /// vstack#130: a wall out of step is said, with its reason.

@@ -97,6 +97,13 @@ pub fn screen_schema() -> Value {
                         "readOnly": true,
                         "deprecated": true
                     },
+                    "part": {
+                        "title": "Part of the picture",
+                        "description": format!("Show only this part of the source's picture, over the whole output: WxH+X+Y in the source's pixels, its size and then its top left corner, such as 860x360+1720+0 for the right third of 2580x360. So the screens of a wall share one source, one receiver and one decode. W and H {} to {}, W and X even. null = the whole picture.", PART_SIZE.start(), PART_SIZE.end()),
+                        "type": ["string", "null"],
+                        "pattern": "^[0-9]{2,4}x[0-9]{2,4}[+][0-9]{1,4}[+][0-9]{1,4}$",
+                        "default": d.video.part
+                    },
                     "wall_reserve_ms": {
                         "title": "Wall reserve",
                         "description": "The outputs of one wall change their pictures in the same refresh: set the same reserve on each of its screens, and their sound to off. It is how long a picture waits after the earliest moment it could be shown, against uneven arrival: more = fewer lost pictures, a later wall. The sources must come from one sender (the pictures are matched by the moment it sent them). null = the screen plays alone.",

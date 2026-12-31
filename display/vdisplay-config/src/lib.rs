@@ -181,6 +181,10 @@ pub struct VideoSettings {
     /// Which library received it, a choice from v1.9.41 to v2.2.0. It is nstack now (vstack#154).
     #[serde(default, rename = "library", skip_serializing)]
     pub retired_library: rig::Retired,
+    /// Only this part of the source's picture is shown, over the whole output (vstack#215):
+    /// the screens of a wall each take their own from one source. `None` = the whole picture.
+    #[serde(default)]
+    pub part: Option<Part>,
     /// The screen is part of a wall (vstack#130): the wall's screens change their pictures in
     /// the same refresh, matched by the moment the sender sent them, this long (ms) after the earliest
     /// one could be shown. It is the reserve against uneven arrival. `None` = it plays alone.
@@ -204,9 +208,90 @@ impl Default for VideoSettings {
             ndi_source: None,
             bandwidth: VideoBandwidth::default(),
             retired_library: rig::Retired,
+            part: None,
             wall_reserve_ms: None,
             return_wait_s: return_wait_s(),
         }
+    }
+}
+
+/// The width and the height a [`Part`] may have.
+pub const PART_SIZE: std::ops::RangeInclusive<u32> = 16..=8192;
+
+/// A part of a picture in the source's own pixels, written `WxH+X+Y`: its size, then its top left
+/// corner. The width and X are even, since a 4:2:2 row is made of pixel pairs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Part {
+    pub width: u32,
+    pub height: u32,
+    pub x: u32,
+    pub y: u32,
+}
+
+impl Part {
+    /// Whether a picture of this size has the whole part.
+    pub fn within(&self, width: usize, height: usize) -> bool {
+        (self.x + self.width) as usize <= width && (self.y + self.height) as usize <= height
+    }
+}
+
+impl std::fmt::Display for Part {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}x{}+{}+{}", self.width, self.height, self.x, self.y)
+    }
+}
+
+impl From<Part> for String {
+    fn from(p: Part) -> Self {
+        p.to_string()
+    }
+}
+
+impl std::str::FromStr for Part {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let bad = || format!("video.part {s:?}: expected WxH+X+Y (e.g. 860x360+1720+0)");
+        // four digits as in the schema; no sign gets here: a `+` separates, u32 refuses a `-`
+        let num = |t: Option<&str>| {
+            t.filter(|t| t.len() <= 4)
+                .and_then(|t| t.parse::<u32>().ok())
+                .ok_or_else(bad)
+        };
+        let mut at = s.split('+');
+        let (w, h) = at.next().and_then(|t| t.split_once('x')).ok_or_else(bad)?;
+        let part = Self {
+            width: num(Some(w))?,
+            height: num(Some(h))?,
+            x: num(at.next())?,
+            y: num(at.next())?,
+        };
+        if at.next().is_some() {
+            return Err(bad());
+        }
+        let (min, max) = (PART_SIZE.start(), PART_SIZE.end());
+        if !PART_SIZE.contains(&part.width)
+            || !PART_SIZE.contains(&part.height)
+            || part.x > *max
+            || part.y > *max
+        {
+            return Err(format!(
+                "video.part {s:?}: width and height {min} to {max}, X and Y up to {max}"
+            ));
+        }
+        if part.width % 2 == 1 || part.x % 2 == 1 {
+            return Err(format!("video.part {s:?}: the width and X must be even"));
+        }
+        Ok(part)
+    }
+}
+
+impl TryFrom<String> for Part {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Self, String> {
+        s.parse()
     }
 }
 
@@ -406,21 +491,16 @@ pub fn parse_output_mode(s: &str) -> Result<Option<OutputMode>, String> {
 }
 
 impl ScreenConfig {
-    /// A change from `self` to `new` the NDI input must reconnect for (vstack#67: another
-    /// receiver, since screens on one source and stream share one).
-    pub fn reconnects(&self, new: &ScreenConfig) -> bool {
-        self.video != new.video
-    }
-
     /// A change from `self` to `new` the sound must be rebuilt for (its device, gain, limiter);
     /// a picture-only change keeps it playing.
     pub fn reconfigures_sound(&self, new: &ScreenConfig) -> bool {
         self.audio != new.audio
     }
 
-    /// A change from `self` to `new` the HDMI output must be reopened for.
+    /// A change from `self` to `new` the HDMI output must be reopened for (its buffers have the
+    /// size of the part shown).
     pub fn reconfigures_picture(&self, new: &ScreenConfig) -> bool {
-        self.output != new.output
+        self.output != new.output || self.video.part != new.video.part
     }
 
     /// Every rule a screen must meet; the message names the field, `at` its screen
