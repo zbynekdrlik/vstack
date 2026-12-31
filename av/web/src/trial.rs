@@ -225,6 +225,18 @@ mod tests {
     }
 
     #[test]
+    fn a_card_that_takes_the_computer_with_it_is_found_out() {
+        let computer = Computer::new();
+        let file = computer.begins(100).file;
+        // The computer was started anew.
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        let said = fs::read_to_string(&file).unwrap();
+        fs::write(&file, said.replace(boot.trim(), "the last one")).unwrap();
+        computer.starts_x(200);
+        assert!(computer.trial().failed_last_time());
+    }
+
+    #[test]
     fn without_a_socket_nothing_is_known_about_x() {
         let computer = Computer::new();
         computer.ends_x();
