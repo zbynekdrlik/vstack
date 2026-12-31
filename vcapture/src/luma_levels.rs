@@ -255,13 +255,14 @@ mod tests {
         }
     }
 
-    /// A row shorter than the step still gives one macropixel, and it is not always the first.
+    /// A row shorter than the step gives one macropixel, also below the row where the step ends,
+    /// and it is not always the first.
     #[test]
     fn a_narrow_picture_is_sampled_in_every_row() {
-        let f = with_lines_at_the_edges(64, 32, 16);
-        let l = luma_levels(&f, 64, 32, 128).expect("sampled");
-        assert_eq!(l.samples, 64);
-        assert!(l.above_white_pct < 5.0, "{l:?}");
+        let f = with_lines_at_the_edges(64, 128, 16);
+        let l = luma_levels(&f, 64, 128, 128).expect("sampled");
+        assert_eq!(l.samples, 256);
+        assert_eq!(l.above_white_pct, 100.0 * 2.0 / 64.0, "{l:?}");
     }
 
     #[test]
