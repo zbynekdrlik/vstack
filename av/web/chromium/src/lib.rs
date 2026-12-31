@@ -61,12 +61,12 @@ mod handlers;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{anyhow, ensure, Context};
 use cef::args::Args;
@@ -197,7 +197,7 @@ pub fn run(
 ) -> anyhow::Result<Infallible> {
     std::fs::create_dir_all(&setup.store)
         .with_context(|| format!("no place for {}", setup.store.display()))?;
-    let trial = Trial::new(&setup.store);
+    let trial = Trial::new(&setup.store, Path::new(""));
     let card = if setup.on_processor {
         None
     } else if trial.failed_last_time() {
@@ -413,7 +413,7 @@ impl Shared {
             return;
         }
         if let Some(card) = &self.card {
-            card.begin();
+            card.begin(SystemTime::now());
         }
         let window = WindowInfo {
             windowless_rendering_enabled: 1,

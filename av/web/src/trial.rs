@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use tracing::warn;
 
@@ -29,7 +29,7 @@ enum State {
 
 impl Trial {
     /// The file is in this directory.
-    pub fn new(store: &Path) -> Self {
+    pub fn new(store: &Path, _socket: &Path) -> Self {
         Self {
             file: store.join("card-in-doubt"),
             state: Mutex::new(State::New),
@@ -41,8 +41,13 @@ impl Trial {
         std::fs::remove_file(&self.file).is_ok()
     }
 
+    /// The next start tries the card again.
+    pub fn forget(&self) {
+        let _ = std::fs::remove_file(&self.file);
+    }
+
     /// A page is opened now.
-    pub fn begin(&self) {
+    pub fn begin(&self, _now: SystemTime) {
         self.change(|state| match state {
             State::New => {
                 self.write();
@@ -100,34 +105,125 @@ impl Trial {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::{self, File};
+
     use super::*;
+
+    /// A computer with an X server. Its times are seconds.
+    struct Computer(tempfile::TempDir);
+
+    fn at(time: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + time)
+    }
+
+    impl Computer {
+        fn new() -> Self {
+            let computer = Self(tempfile::tempdir().unwrap());
+            computer.starts_x(1);
+            computer
+        }
+
+        fn socket(&self) -> PathBuf {
+            self.0.path().join("X0")
+        }
+
+        fn starts_x(&self, time: u64) {
+            let socket = File::create(self.socket()).unwrap();
+            socket.set_modified(at(time)).unwrap();
+        }
+
+        fn ends_x(&self) {
+            fs::remove_file(self.socket()).unwrap();
+        }
+
+        /// The program is started.
+        fn trial(&self) -> Trial {
+            Trial::new(self.0.path(), &self.socket())
+        }
+
+        /// The program is started, and it opens a page.
+        fn begins(&self, time: u64) -> Trial {
+            let trial = self.trial();
+            trial.begin(at(time));
+            let file = File::options().append(true).open(&trial.file).unwrap();
+            file.set_modified(at(time)).unwrap();
+            trial
+        }
+    }
 
     #[test]
     fn after_a_start_without_a_picture_the_processor_draws_once() {
-        let store = tempfile::tempdir().unwrap();
-        let start = || Trial::new(store.path());
+        let computer = Computer::new();
+        let start = || computer.trial();
         assert!(!start().failed_last_time(), "nothing is known yet");
         // Before the first page nobody can expect a picture.
         drop(start());
         assert!(!start().failed_last_time());
-        start().begin();
+        computer.begins(2);
         assert!(start().failed_last_time());
+        start().forget();
         assert!(!start().failed_last_time(), "the card is tried again");
     }
 
     #[test]
+    fn an_end_of_x_is_not_the_fault_of_the_card() {
+        let computer = Computer::new();
+        computer.begins(2);
+        computer.ends_x();
+        assert!(!computer.trial().failed_last_time());
+        // That start ends too, because there is no X server yet. The next one still has to know.
+        computer.starts_x(3);
+        assert!(!computer.trial().failed_last_time());
+        computer.starts_x(1);
+        assert!(computer.trial().failed_last_time(), "it was not X");
+    }
+
+    #[test]
+    fn a_card_that_takes_x_with_it_is_found_out() {
+        let computer = Computer::new();
+        let ends_x_after = |time| {
+            computer.begins(time);
+            computer.starts_x(time + 1);
+            computer.trial().failed_last_time()
+        };
+        // The desktop is started anew now and then, while no page can be loaded.
+        assert_eq!([100, 160, 220].map(ends_x_after), [false; 3]);
+        // It ends again just after a page was opened.
+        assert!(ends_x_after(279));
+        computer.trial().forget();
+        // The clock was set back in between.
+        assert_eq!([500, 400].map(ends_x_after), [false, true]);
+    }
+
+    #[test]
+    fn a_card_that_failed_is_not_excused_by_an_end_of_x() {
+        let computer = Computer::new();
+        computer.begins(2).fail();
+        computer.starts_x(3);
+        assert!(computer.trial().failed_last_time());
+    }
+
+    #[test]
+    fn without_a_socket_nothing_is_known_about_x() {
+        let computer = Computer::new();
+        computer.ends_x();
+        computer.begins(2);
+        assert!(computer.trial().failed_last_time());
+    }
+
+    #[test]
     fn the_card_has_to_work_for_a_while() {
-        let store = tempfile::tempdir().unwrap();
+        let computer = Computer::new();
         let first = Instant::now();
         // The times of the pictures in milliseconds.
         let fails_after = |pictures: &mut dyn Iterator<Item = u64>| {
-            let trial = Trial::new(store.path());
-            trial.begin();
+            computer.trial().forget();
+            let trial = computer.begins(2);
             for time in pictures {
                 trial.works(first + Duration::from_millis(time));
             }
-            trial.begin();
-            Trial::new(store.path()).failed_last_time()
+            trial.begin(at(3));
+            computer.trial().failed_last_time()
         };
         assert!(fails_after(&mut (0..10_000).step_by(200)));
         assert!(!fails_after(&mut (0..=10_000).step_by(200)));
@@ -142,15 +238,14 @@ mod tests {
 
     #[test]
     fn a_card_that_failed_does_not_pass_any_more() {
-        let store = tempfile::tempdir().unwrap();
-        let trial = Trial::new(store.path());
+        let computer = Computer::new();
+        let trial = computer.begins(2);
         let works = |from: Instant| {
             for tenth in 0..=100 {
                 trial.works(from + PROOF * tenth / 100);
             }
         };
         let first = Instant::now();
-        trial.begin();
         works(first);
         trial.fail();
         works(first + PROOF);
@@ -160,9 +255,8 @@ mod tests {
 
     #[test]
     fn a_stop_says_nothing_about_the_card() {
-        let store = tempfile::tempdir().unwrap();
-        let trial = Trial::new(store.path());
-        trial.begin();
+        let computer = Computer::new();
+        let trial = computer.begins(2);
         trial.stopped();
         assert!(!trial.failed_last_time());
     }

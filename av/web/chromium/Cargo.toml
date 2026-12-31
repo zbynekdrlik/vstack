@@ -15,6 +15,10 @@ publish = false
 name = "chromium"
 harness = false
 
+[[test]]
+name = "end_of_x"
+harness = false
+
 [dependencies]
 anyhow = "1"
 # Its newest version is not taken by itself: with it comes another Chromium.
