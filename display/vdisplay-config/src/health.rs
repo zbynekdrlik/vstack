@@ -155,21 +155,13 @@ pub fn judge_screen(s: &ScreenStatus, c: &ScreenConfig) -> (Health, Vec<String>)
     if !c.enabled {
         return (Health::Ok, vec![]);
     }
-    if let Some(p) = &s.output_problem {
-        out.push(match s.output {
-            Some(_) => (Health::Warn, format!("HDMI output: {p}")),
-            None => (
-                Health::Bad,
-                format!("nothing on the screen, its HDMI output does not open: {p}"),
-            ),
-        });
-    }
+    let output_down = s.output.is_none() && s.output_problem.is_some();
     if !s.ndi_connected {
         let what = match &c.video.ndi_source {
             Some(name) => format!("NDI source {name} not connected"),
             None => "no NDI source connected (fleet default)".to_string(),
         };
-        let screen = if s.totals.video_presented > 0 {
+        let screen = if s.totals.video_presented > 0 && !output_down {
             "no new picture, the screen keeps the last one"
         } else {
             "nothing on the screen"
@@ -186,12 +178,20 @@ pub fn judge_screen(s: &ScreenStatus, c: &ScreenConfig) -> (Health, Vec<String>)
                 format!("the source is back: the last picture stays until a good one comes, {wait} s at the longest"),
             ));
         } else if let Some(w) = &s.window {
-            let output_down = s.output.is_none() && s.output_problem.is_some();
             judge_window(c, w, output_down, &mut out);
         }
         if let Some(p) = &s.wall_problem {
             out.push((Health::Warn, format!("wall out of step: {p}")));
         }
+    }
+    if let Some(p) = &s.output_problem {
+        out.push(match s.output {
+            Some(_) => (Health::Warn, format!("HDMI output: {p}")),
+            None => (
+                Health::Bad,
+                format!("nothing on the screen, its HDMI output does not open: {p}"),
+            ),
+        });
     }
     let health = out.iter().map(|p| p.0).max().unwrap_or_default();
     (health, out.into_iter().map(|p| p.1).collect())

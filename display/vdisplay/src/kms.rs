@@ -504,8 +504,9 @@ pub fn read_connectors<H: Copy, I>(
         .collect()
 }
 
-/// The cards an `auto` open tried (vstack#67): the error it ends with is the first "driven by
-/// another screen" (it says more than a later card's "not found"), else the last card's.
+/// The cards an open tried, `auto` or after the named one (vstack#67): the error it ends with is
+/// the first "driven by another screen" (it says more than a later card's "not found"), else the
+/// last card's.
 #[derive(Default)]
 pub struct Failures {
     held: Option<anyhow::Error>,
