@@ -105,12 +105,17 @@ impl Trial {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::{self, File};
+    use std::cell::RefCell;
+    use std::fs::{self, File, FileTimes};
+    use std::os::unix::net::UnixListener;
 
     use super::*;
 
     /// A computer with an X server. Its times are seconds.
-    struct Computer(tempfile::TempDir);
+    struct Computer {
+        dir: tempfile::TempDir,
+        x: RefCell<Option<UnixListener>>,
+    }
 
     fn at(time: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + time)
@@ -118,27 +123,39 @@ mod tests {
 
     impl Computer {
         fn new() -> Self {
-            let computer = Self(tempfile::tempdir().unwrap());
+            let computer = Self {
+                dir: tempfile::tempdir().unwrap(),
+                x: RefCell::default(),
+            };
             computer.starts_x(1);
             computer
         }
 
         fn socket(&self) -> PathBuf {
-            self.0.path().join("X0")
+            self.dir.path().join("X0")
         }
 
         fn starts_x(&self, time: u64) {
-            let socket = File::create(self.socket()).unwrap();
-            socket.set_modified(at(time)).unwrap();
+            let _ = fs::remove_file(self.socket());
+            self.x
+                .replace(Some(UnixListener::bind(self.socket()).unwrap()));
+            let times = FileTimes::new().set_modified(at(time));
+            fs::set_times(self.socket(), times).unwrap();
+        }
+
+        /// It has no time to take its socket away.
+        fn kills_x(&self) {
+            self.x.take().unwrap();
         }
 
         fn ends_x(&self) {
+            self.kills_x();
             fs::remove_file(self.socket()).unwrap();
         }
 
         /// The program is started.
         fn trial(&self) -> Trial {
-            Trial::new(self.0.path(), &self.socket())
+            Trial::new(self.dir.path(), &self.socket())
         }
 
         /// The program is started, and it opens a page.
@@ -168,14 +185,18 @@ mod tests {
     #[test]
     fn an_end_of_x_is_not_the_fault_of_the_card() {
         let computer = Computer::new();
-        computer.begins(2);
-        computer.ends_x();
-        assert!(!computer.trial().failed_last_time());
-        // That start ends too, because there is no X server yet. The next one still has to know.
-        computer.starts_x(3);
-        assert!(!computer.trial().failed_last_time());
-        computer.starts_x(1);
-        assert!(computer.trial().failed_last_time(), "it was not X");
+        for ends_x in [Computer::ends_x, Computer::kills_x] {
+            computer.starts_x(1);
+            computer.begins(200);
+            ends_x(&computer);
+            assert!(!computer.trial().failed_last_time());
+            // That start ends too, because there is no X server yet. The next one still has to know.
+            computer.starts_x(201);
+            assert!(!computer.trial().failed_last_time());
+            computer.starts_x(1);
+            assert!(computer.trial().failed_last_time(), "it was not X");
+            computer.trial().forget();
+        }
     }
 
     #[test]
