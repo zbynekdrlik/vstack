@@ -41,9 +41,11 @@
 //! start the program again. It tells systemd that it is ready and that it is alive (`Type=notify`,
 //! `WatchdogSec=`).
 //!
-//! **The session bus is out of reach** in this process (vstack#218). Over it Chromium asks systemd for a scope
-//! of its own and takes the program there, out of its service, with its log and its limits. At each start
-//! Chromium writes some 20 lines `Failed to connect to the bus`, which mean nothing.
+//! **The session bus is out of reach** in this process (vstack#218), also for the application and for every
+//! program that it starts. Over that bus Chromium asks systemd for a scope of its own and takes the program
+//! there, out of its service, with its log and its limits. At each start Chromium writes some 20 lines with
+//! `ERROR:dbus/`, `Failed to connect to the bus` and `Failed to call method: org.freedesktop.DBus.NameHasOwner`,
+//! which mean nothing.
 //!
 //! **Building** downloads Chromium into `CEF_PATH`, when that is set, else into the build folder. Its
 //! files have to lie beside the program, which finds them with `cargo::rustc-link-arg-bins=-Wl,-rpath,$ORIGIN`

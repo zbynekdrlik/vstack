@@ -126,6 +126,8 @@ fn stays_in_its_service(store: &Path, address: &str) {
         fs::write(store.join("card-in-doubt"), "").unwrap();
         let mut program = Command::new(env::current_exe().unwrap());
         program.env("STORE", store).env("ADDRESS", address);
+        // Without an address the library of the bus looks for the user's own one.
+        program.env_remove("DBUS_SESSION_BUS_ADDRESS");
         program.envs(bus.map(|bus| ("DBUS_SESSION_BUS_ADDRESS", bus)));
         let program = Running(program.spawn().unwrap());
         wait("Chromium", || began(store).is_none());
