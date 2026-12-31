@@ -52,13 +52,13 @@ impl Drop for Ours {
 }
 
 /// Another program that has a lock: a thread, which is the same to Windows.
-struct Other {
+pub struct Other {
     end: Tell<bool>,
     thread: JoinHandle<()>,
 }
 
 impl Other {
-    fn takes(name: &str) -> Other {
+    pub fn takes(name: &str) -> Other {
         let name = name.to_owned();
         let (end, word) = channel();
         let (tell, has_it) = channel();
@@ -73,7 +73,7 @@ impl Other {
         Other { end, thread }
     }
 
-    fn gives_back(self) {
+    pub fn gives_back(self) {
         self.end.send(true).unwrap();
         self.thread.join().unwrap();
     }

@@ -11,7 +11,10 @@ mod locks;
 use super::*;
 use crate::names::{Entry, FIELD};
 use crate::state::LOOK;
-use help::{alone, drop_from_the_list, listed, received, texture, there, warp, Fakes, Rgba, FULL};
+use help::{
+    alone, drop_from_the_list, listed, received, shared, texture, there, warp, Fakes, Rgba, FULL,
+};
+use locks::Other;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_BC1_UNORM};
 
 const BGRA: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -148,6 +151,9 @@ fn a_texture_that_is_more_than_one_picture_is_not_announced() {
         let error = sender.send_texture(&more).expect_err("it is not copied");
         assert!(error.is_one_picture(), "{error}");
     }
+    let foreign = texture(&warp(), BGRA, [1, 1, 1], Some(&bytes));
+    let error = sender.send_texture(&foreign).expect_err("another device");
+    assert!(error.is_one_picture(), "{error}");
     sender.send_texture(&good).unwrap();
     assert!(received(sender.name()) == bytes);
 }
@@ -233,6 +239,61 @@ fn who_is_late_for_a_name_does_not_write_over_the_other_one() {
     assert!(received(name) == picture.premultiplied());
     drop(winner);
     assert_eq!(senders().unwrap(), fakes.names);
+}
+
+/// The library then takes the name for free and writes into the entry of the other one.
+#[test]
+fn a_name_is_not_taken_over_while_nobody_can_read_the_list() {
+    let _turn = alone();
+    let name = "spout-out test unread list";
+    let (mut first, mut late) = (sender(name), sender(name));
+    let picture = Rgba::waves(8, 8, 3);
+    first.send(picture.picture()).unwrap();
+    let entry = there(name);
+    let other = Other::takes(&lock_of(LIST));
+    let new = Sender::on(&warp(), name).map(drop);
+    let late = refusal(&mut late, 1);
+    other.gives_back();
+    assert_eq!(new, Err(SpoutError::Taken { name: name.into() }));
+    assert_eq!(late, (1, "another program took the name", None));
+    assert_eq!((listed(name), there(name)), (1, entry));
+    assert!(received(name) == picture.premultiplied());
+}
+
+/// The library lets go of it with a device that it does not have.
+#[test]
+fn the_texture_of_another_size_does_not_stay_on_the_card() {
+    let _turn = alone();
+    let name = "spout-out test sizes";
+    let mut sender = sender(name);
+    let mut before = None;
+    for width in [64, 32, 64, 80] {
+        let picture = Rgba::waves(width, 16, 0);
+        sender.send(picture.picture()).unwrap();
+        assert!(received(name) == picture.premultiplied(), "{width}");
+        let handle = there(name).unwrap().handle;
+        if let Some(before) = before.replace(handle) {
+            assert_ne!(before, handle);
+            assert!(shared(&warp(), before).is_err(), "{width}: it is there");
+        }
+    }
+}
+
+/// The library does not say that it could not write the entry, and the receivers would keep the old
+/// picture.
+#[test]
+fn another_size_that_nobody_is_told_of_ends_the_sender() {
+    let _turn = alone();
+    let name = "spout-out test kept entry";
+    let mut old = sender(name);
+    old.send(Rgba::waves(8, 8, 0).picture()).unwrap();
+    let other = Other::takes(&lock_of(name));
+    let error = old.send(Rgba::waves(16, 8, 0).picture()).unwrap_err();
+    other.gives_back();
+    assert!(matches!(error, SpoutError::Refused { .. }), "{error}");
+    assert_eq!((listed(name), there(name)), (0, None));
+    let picture = Rgba::waves(16, 8, 1);
+    sender(name).send(picture.picture()).unwrap();
 }
 
 #[test]

@@ -160,6 +160,15 @@ impl Rgba {
     }
 }
 
+/// The texture with this handle in Spout.
+pub fn shared(device: &ID3D11Device, handle: u32) -> windows::core::Result<ID3D11Texture2D> {
+    let handle = HANDLE(handle as i32 as isize as *mut c_void);
+    let mut texture = None;
+    // SAFETY: a living device, and a handle that Windows looks up.
+    unsafe { device.OpenSharedResource(handle, &mut texture) }?;
+    Ok(texture.expect("Windows said yes"))
+}
+
 /// The picture of a sender, opened on a device of its own by what Spout says about it.
 pub fn received(name: &str) -> Vec<u8> {
     let entry = there(name).expect("a sender");
@@ -173,10 +182,7 @@ pub fn received(name: &str) -> Vec<u8> {
     // SAFETY: plain calls of living objects; the mapped picture is read before `Unmap`, and it has
     // as many rows as the texture.
     unsafe {
-        let handle = HANDLE(entry.handle as i32 as isize as *mut c_void);
-        let mut shared: Option<ID3D11Texture2D> = None;
-        device.OpenSharedResource(handle, &mut shared).unwrap();
-        let shared = shared.unwrap();
+        let shared = shared(&device, entry.handle).unwrap();
         let there = desc(&shared);
         assert_eq!((there.Width, there.Height), (entry.width, entry.height));
         let own = D3D11_TEXTURE2D_DESC {

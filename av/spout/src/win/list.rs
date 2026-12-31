@@ -55,6 +55,20 @@ pub fn entry(name: &str) -> Result<Option<Entry>, SpoutError> {
     Entry::read(&bytes).map(Some).ok_or_else(cut)
 }
 
+/// Whether Spout has an entry for the sender `name`. It waits for no lock.
+pub(super) fn has_entry(name: &str) -> bool {
+    let Ok(name) = spelled(name) else {
+        return false;
+    };
+    // SAFETY: the name ends with a zero.
+    let file = unsafe { OpenFileMappingA(FILE_MAP_READ.0, false, PCSTR(name.as_ptr().cast())) };
+    match file.map(Handle) {
+        Ok(_) => true,
+        // One that may not be read is there, too.
+        Err(e) => !is_missing(e.code().0 as u32),
+    }
+}
+
 /// A copy of the shared memory with this name, made while nobody writes; `None` when there is none.
 fn memory(name: &CStr) -> Result<Option<Vec<u8>>, SpoutError> {
     let pointer = |name: &CStr| PCSTR(name.as_ptr().cast());

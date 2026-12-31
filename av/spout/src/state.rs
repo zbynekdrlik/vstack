@@ -92,14 +92,19 @@ pub(crate) struct Facts {
     pub listed: Listed,
 }
 
+/// Whether another sender has the name. Where the list cannot be read, its entry says so.
+pub(crate) fn is_taken(listed: Listed, _has_entry: impl FnOnce() -> bool) -> bool {
+    listed == Listed::Yes
+}
+
 /// Takes the name for a new sender, when nobody has it.
 pub(crate) fn claim(
-    listed: Listed,
+    is_taken: bool,
     name: &str,
     take: impl FnOnce() -> i32,
 ) -> Result<(), SpoutError> {
     let taken = || SpoutError::Taken { name: name.into() };
-    if listed == Listed::Yes {
+    if is_taken {
         return Err(taken());
     }
     match take() {
@@ -111,11 +116,11 @@ pub(crate) fn claim(
 /// Before a picture. The error is why it must not be sent.
 pub(crate) fn before(
     state: Registration,
-    listed: impl FnOnce() -> Listed,
+    is_taken: impl FnOnce() -> bool,
 ) -> Result<(), &'static str> {
     match state {
         Registration::Refused(why) => Err(why),
-        Registration::New if listed() == Listed::Yes => Err(TAKEN),
+        Registration::New if is_taken() => Err(TAKEN),
         _ => Ok(()),
     }
 }
@@ -209,26 +214,34 @@ mod tests {
     #[test]
     fn a_name_that_somebody_has_is_not_taken() {
         let taken = Err(SpoutError::Taken { name: "TXT".into() });
-        assert_eq!(claim(Listed::Yes, "TXT", never), taken);
+        assert_eq!(claim(true, "TXT", never), taken);
         // Somebody took it in this very moment, and Spout would call this one `TXT_1`.
-        assert_eq!(claim(Listed::No, "TXT", || RENAMED), taken);
+        assert_eq!(claim(false, "TXT", || RENAMED), taken);
     }
 
     #[test]
-    fn a_name_is_free_also_when_the_list_cannot_be_read() {
-        for listed in [Listed::No, Listed::Unknown] {
-            assert_eq!(claim(listed, "TXT", || DONE), Ok(()), "{listed:?}");
-        }
+    fn a_free_name_is_for_the_new_sender() {
+        assert_eq!(claim(false, "TXT", || DONE), Ok(()));
         let call = "SetSenderName";
         let failed = Err(SpoutError::Library { call, code: 4 });
-        assert_eq!(claim(Listed::No, "TXT", || 4), failed);
+        assert_eq!(claim(false, "TXT", || 4), failed);
+    }
+
+    /// vstack#220: the library writes into the entry of the other sender when it cannot read the list.
+    /// The receivers of that one would then see our pictures.
+    #[test]
+    fn the_entry_says_whether_a_name_is_free_when_the_list_cannot_be_read() {
+        assert!(is_taken(Listed::Yes, never));
+        // The entry alone is no sender: a receiver may still have that of a dead one.
+        assert!(!is_taken(Listed::No, never));
+        assert!(is_taken(Listed::Unknown, || true));
+        assert!(!is_taken(Listed::Unknown, || false));
     }
 
     #[test]
     fn a_name_that_somebody_took_before_the_first_picture_is_seen_in_time() {
-        assert_eq!(before(New, || Listed::Yes), Err(TAKEN));
-        assert_eq!(before(New, || Listed::No), Ok(()));
-        assert_eq!(before(New, || Listed::Unknown), Ok(()));
+        assert_eq!(before(New, || true), Err(TAKEN));
+        assert_eq!(before(New, || false), Ok(()));
         // Later its own name is there, and nobody looks.
         for state in [Unsure(0), Unsure(PATIENCE - 1), Registration::Listed] {
             assert_eq!(before(state, never), Ok(()), "{state:?}");
@@ -306,7 +319,10 @@ mod tests {
     fn a_sender_that_lost_its_texture_is_given_up() {
         let there = || facts(true, true, Listed::Yes);
         for state in [New, Unsure(7), Registration::Listed] {
-            assert_eq!(after(state, 3, there), Err(NOT_MADE), "{state:?}");
+            // 4: an exception, and nobody knows how far the library came.
+            for code in [3, 4] {
+                assert_eq!(after(state, code, there), Err(NOT_MADE), "{state:?}");
+            }
         }
     }
 

@@ -68,5 +68,8 @@ mod tests {
             let what = "it has other letters than plain ASCII, or a backslash";
             assert_eq!(why(name), what, "{name:?}");
         }
+        for name in ["SpoutSenderNames", "ActiveSenderName"] {
+            assert_eq!(why(name), "Spout itself uses it");
+        }
     }
 }

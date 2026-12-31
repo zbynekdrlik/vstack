@@ -144,6 +144,7 @@ mod tests {
             picture(1, 2, 8, &rgba[..11]),
             picture(2, 3, 8, &rgba),
             picture(1, 1, 0, &rgba),
+            picture(1, 3, usize::MAX / 2, &rgba),
         ] {
             let error = wrong.rows().err().unwrap();
             assert!(error.is_one_picture(), "{error}");

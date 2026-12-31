@@ -82,7 +82,8 @@ impl Sender {
             unsafe { device.GetImmediateContext() }.map_err(failed("GetImmediateContext"))?;
         let copied = query(device)?;
         let shim = Shim::open(device, &spelled, name)?;
-        state::claim(shim.listed(), name, || shim.take_name())?;
+        let is_taken = is_taken(&shim, name);
+        state::claim(is_taken, name, || shim.take_name())?;
         Ok(Sender {
             shim,
             name: name.into(),
@@ -124,7 +125,7 @@ impl Sender {
 
     /// `start` is when somebody asked for it.
     fn hand_over(&mut self, texture: &ID3D11Texture2D, start: Instant) -> Result<Sent, SpoutError> {
-        if let Err(why) = state::before(self.registration, || self.shim.listed()) {
+        if let Err(why) = state::before(self.registration, || is_taken(&self.shim, &self.name)) {
             return Err(self.give_up(why));
         }
         let code = self.shim.send(texture, &self.copied, LIMIT_MS);
@@ -246,6 +247,10 @@ impl fmt::Debug for Sender {
         f.field("registration", &self.registration);
         f.finish_non_exhaustive()
     }
+}
+
+fn is_taken(shim: &Shim, name: &str) -> bool {
+    state::is_taken(shim.listed(), || list::has_entry(name))
 }
 
 fn query(device: &ID3D11Device) -> Result<ID3D11Query, SpoutError> {
