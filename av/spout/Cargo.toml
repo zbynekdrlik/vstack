@@ -1,0 +1,37 @@
+[package]
+name = "spout-out"
+version.workspace = true
+edition.workspace = true
+description = "Hands pictures to other programs on the same Windows computer over Spout, for example to Resolume (vstack#220, from wall-songs)"
+license.workspace = true
+publish = false
+# Two of them in one program would share the library's memory without a common lock.
+links = "spout_out"
+
+[dependencies]
+thiserror = "2"
+
+[target.'cfg(windows)'.dependencies]
+tracing = "0.1"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62"
+features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Security",
+  "Win32_System_Memory",
+  "Win32_System_Threading",
+]
+
+# How long Spout's list is, for the tests that fill it.
+[target.'cfg(windows)'.dev-dependencies.windows]
+version = "0.62"
+features = ["Win32_System_Registry"]
+
+# The library of Spout is C++. It is built only for Windows.
+[build-dependencies]
+cc = "1"

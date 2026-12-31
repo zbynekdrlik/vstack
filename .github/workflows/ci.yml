@@ -108,6 +108,9 @@ jobs:
         run: cargo nextest run --locked -p frame-tap
       - name: Run tests (card-share)
         run: cargo nextest run --locked -p card-share
+      # The rules of the sender; what asks Windows runs in `Spout on Windows` (vstack#220).
+      - name: Test (spout-out)
+        run: cargo nextest run --locked -p spout-out
       - name: Run tests (card-encode)
         run: cargo nextest run --locked -p card-encode --all-features
       - name: Run tests (card-compute)
@@ -361,6 +364,28 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Chromium draws and plays pages
         run: cargo test --locked
+
+  # vstack#220: the sender with the library of Spout, on the software card that every Windows has: a
+  # real receiver, a dead program, a full list. Nothing else builds the C++ or sees src/win.
+  spout-windows:
+    name: Spout on Windows
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: spout-windows
+      - uses: taiki-e/install-action@cargo-nextest
+      - name: Clippy
+        run: cargo clippy -p spout-out --all-targets --locked -- -D warnings
+      # All of them, also after a failure: nothing else shows what is wrong on Windows.
+      - name: The sender with a receiver
+        run: cargo nextest run --locked -p spout-out --no-fail-fast
 
   mutants-shard:
     name: Mutation Testing (diff) shard ${{ matrix.shard }} of 0-7
@@ -655,7 +680,7 @@ jobs:
     # Apps pin vstack by this tag. Idempotent on a re-run; a tag never moves to another commit.
     # A main commit whose version already has a tag on another commit fails red on purpose: the
     # dev version-check should have caught the missing bump.
-    needs: [lint, test, page-e2e, web-chromium, coverage, mutants, fresh-deps, version-rules, cambox-test, cambox-coverage, cambox-build, cambox-windows]
+    needs: [lint, test, page-e2e, web-chromium, coverage, mutants, fresh-deps, version-rules, cambox-test, cambox-coverage, cambox-build, cambox-windows, spout-windows]
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 5

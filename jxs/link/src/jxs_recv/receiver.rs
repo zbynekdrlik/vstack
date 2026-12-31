@@ -1281,7 +1281,10 @@ impl JxsReceiver {
     /// The counters since the receiver opened, the current window included.
     pub fn totals(&self) -> ReceiverTotals {
         let mut t = {
-            let c = self.core();
+            let mut c = self.core();
+            // a picture that ended while the thread was in a step waits for the next one, and the
+            // caller may have it already
+            c.note_frames();
             let mut t = c.totals;
             t.add_window(&c.window);
             t
@@ -1739,6 +1742,26 @@ mod tests {
         lock(&rx.out).dropped_unread = 2;
         lock_feed(&rx.feed).dropped = 3;
         assert_eq!(rx.totals().dropped_unread, 5, "decoded and not decoded");
+    }
+
+    /// A picture that ends while the receiver thread is in a step is counted at the thread's next
+    /// one. Who asks before that has the picture already.
+    #[test]
+    fn the_totals_have_every_picture_that_was_handed_out() {
+        let rx = JxsReceiver::bind(ReceiverConfig::new("127.0.0.1:0".parse().unwrap())).unwrap();
+        let mut lossy = report(50);
+        lossy.lost_slices = 2;
+        for (r, ok) in [(report(40), true), (lossy, true), (report(60), false)] {
+            lock(&rx.out).events.push((r, 100, ok, false, 0));
+        }
+        for _ in 0..2 {
+            let t = rx.totals();
+            assert_eq!(
+                (t.frames, t.concealed_frames, t.undecodable_frames),
+                (2, 1, 1),
+                "each once"
+            );
+        }
     }
 
     /// The link speed is read from the interface the slices arrive on.
