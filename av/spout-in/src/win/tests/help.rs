@@ -76,6 +76,26 @@ pub fn fill(ctx: &ID3D11DeviceContext, tex: &ID3D11Texture2D, w: u32, h: u32, v:
     unsafe { ctx.Flush() };
 }
 
+/// Waits until the card has done all that it was given.
+pub fn finish(dev: &ID3D11Device, ctx: &ID3D11DeviceContext) {
+    let asked = D3D11_QUERY_DESC {
+        Query: D3D11_QUERY_EVENT,
+        MiscFlags: 0,
+    };
+    let mut done = None;
+    unsafe {
+        dev.CreateQuery(&asked, Some(&mut done)).unwrap();
+        let done = done.unwrap();
+        ctx.End(&done);
+        let mut is_done = BOOL(0);
+        while !is_done.as_bool() {
+            let to = Some((&raw mut is_done).cast());
+            ctx.GetData(&done, to, size_of::<BOOL>() as u32, 0).unwrap();
+            std::thread::yield_now();
+        }
+    }
+}
+
 /// A named mapping kept alive for the test; filled with `bytes`.
 struct Mapping(HANDLE);
 
@@ -181,14 +201,20 @@ pub fn sender_of(
     h: u32,
     format: DXGI_FORMAT,
 ) -> TestSender {
-    let tex = texture_of(dev, w, h, true, format);
+    sender_with(name, texture_of(dev, w, h, true, format))
+}
+
+/// Sends what is in this texture, which has to be a shared one.
+pub fn sender_with(name: &str, tex: ID3D11Texture2D) -> TestSender {
     let res: IDXGIResource = tex.cast().unwrap();
     let handle = unsafe { res.GetSharedHandle().unwrap() }.0 as usize as u32;
+    let mut of = D3D11_TEXTURE2D_DESC::default();
+    unsafe { tex.GetDesc(&mut of) };
     let entry = Entry {
         handle,
-        width: w,
-        height: h,
-        format: format.0 as u32,
+        width: of.Width,
+        height: of.Height,
+        format: of.Format.0 as u32,
         program: String::new(),
     };
     TestSender::new(name, entry, tex)
@@ -228,26 +254,11 @@ impl TestSender {
     /// Does `work` as the library of Spout writes a picture: nobody else reads meanwhile, and the
     /// card has finished it before the next one may.
     pub fn write(&self, dev: &ID3D11Device, ctx: &ID3D11DeviceContext, work: impl FnOnce()) {
-        let asked = D3D11_QUERY_DESC {
-            Query: D3D11_QUERY_EVENT,
-            MiscFlags: 0,
-        };
-        let mut done = None;
-        unsafe {
-            dev.CreateQuery(&asked, Some(&mut done)).unwrap();
-            let done = done.unwrap();
-            let got = WaitForSingleObject(self.mutex, 10_000);
-            assert_eq!(got, WAIT_OBJECT_0);
-            work();
-            ctx.End(&done);
-            let mut is_done = BOOL(0);
-            while !is_done.as_bool() {
-                let to = Some((&raw mut is_done).cast());
-                ctx.GetData(&done, to, size_of::<BOOL>() as u32, 0).unwrap();
-                std::thread::yield_now();
-            }
-            ReleaseMutex(self.mutex).unwrap();
-        }
+        let got = unsafe { WaitForSingleObject(self.mutex, 10_000) };
+        assert_eq!(got, WAIT_OBJECT_0);
+        work();
+        finish(dev, ctx);
+        unsafe { ReleaseMutex(self.mutex).unwrap() };
     }
 }
 
