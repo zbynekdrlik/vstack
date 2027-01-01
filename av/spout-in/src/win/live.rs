@@ -8,12 +8,12 @@
 use super::reader::{Probe, Reader};
 use crate::refusal::Refusal;
 use crate::slots::{self, Slot};
-use spout_names::{Handle, NamesError};
+use spout_names::Entry;
 use std::ffi::CString;
 use std::time::{Duration, Instant};
-use tracing::info;
+use tracing::{info, warn};
 use wgpu::hal::api::Dx12;
-use windows::Win32::Foundation::{HMODULE, LUID, WAIT_FAILED};
+use windows::Win32::Foundation::{HANDLE, HMODULE, LUID, WAIT_FAILED};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Resource};
@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIFactory4, IDXGIResource1,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::core::{Interface, PCWSTR};
+use windows::core::{Interface, Owned, PCWSTR};
 
 /// One is shown, one is written, and one is free when the card is late with either.
 const TEXTURES: usize = 4;
@@ -40,9 +40,6 @@ pub enum LiveError {
     NotDirect3D12,
     #[error("no sender can have the name {0:?}, it has a zero in it")]
     Name(String),
-    /// What Spout says about the sender.
-    #[error(transparent)]
-    Spout(#[from] NamesError),
     /// The sender's picture is there but cannot be opened on this graphics card.
     #[error(
         "the picture of {sender:?} cannot be opened on {card}; \
@@ -90,17 +87,20 @@ struct Shared {
 struct Copied {
     fence: ID3D11Fence,
     waits: u64,
-    event: Handle,
+    event: Owned<HANDLE>,
 }
 
 impl Copied {
     fn new(fence: ID3D11Fence) -> Result<Copied, LiveError> {
-        // SAFETY: a plain call.
-        let event = unsafe { CreateEventW(None, false, false, PCWSTR::null()) };
+        // SAFETY: a plain call, and what it makes is only here.
+        let event = unsafe {
+            let event = CreateEventW(None, false, false, PCWSTR::null());
+            Owned::new(event.map_err(failed("CreateEventW"))?)
+        };
         Ok(Copied {
             fence,
             waits: 0,
-            event: Handle(event.map_err(failed("CreateEventW"))?),
+            event,
         })
     }
 
@@ -112,13 +112,13 @@ impl Copied {
         unsafe {
             context.Signal(&self.fence, self.waits)?;
             context.Flush();
-            self.fence.SetEventOnCompletion(self.waits, self.event.0)?;
+            self.fence.SetEventOnCompletion(self.waits, *self.event)?;
             // The event can still be from a wait that was given up, so the fence has the last word.
             while self.fence.GetCompletedValue() < self.waits {
                 let left = until.saturating_duration_since(Instant::now());
                 // Rounded up: a wait of 0 ms would be no wait.
                 let left = left.as_micros().div_ceil(1000) as u32;
-                if left == 0 || WaitForSingleObject(self.event.0, left) == WAIT_FAILED {
+                if left == 0 || WaitForSingleObject(*self.event, left) == WAIT_FAILED {
                     return Ok(false);
                 }
             }
@@ -157,6 +157,8 @@ pub struct Live {
     last: Option<wgpu::Texture>,
     given: Option<usize>,
     refusal: Refusal,
+    /// Its entry could not be read the last time, and the log has it.
+    is_odd: bool,
 }
 
 impl Live {
@@ -185,6 +187,7 @@ impl Live {
             last: None,
             given: None,
             refusal: Refusal::default(),
+            is_odd: false,
         })
     }
 
@@ -198,7 +201,7 @@ impl Live {
     /// milliseconds do no harm. After an error it can be asked again.
     pub fn look(&mut self) -> Result<Seen, LiveError> {
         // One that has not made its picture yet says only zeros.
-        let entry = spout_names::glance(&self.spelled)?;
+        let entry = self.entry();
         let Some(entry) = entry.filter(|of| of.handle != 0 && of.width != 0 && of.height != 0)
         else {
             self.reader.close();
@@ -252,6 +255,19 @@ impl Live {
         if let Some(at) = self.given {
             self.shared[at].used = Some(by);
         }
+    }
+
+    /// What Spout says about the sender. An entry that cannot be read is none: something else has the
+    /// name, or this program may not see the sender's.
+    fn entry(&mut self) -> Option<Entry> {
+        let entry = spout_names::glance(&self.spelled);
+        if let Err(why) = &entry
+            && !self.is_odd
+        {
+            warn!(name = self.name, %why, "this sender of Spout is taken for none");
+        }
+        self.is_odd = entry.is_err();
+        entry.ok().flatten()
     }
 
     fn states(&self) -> Vec<Slot> {
@@ -343,11 +359,13 @@ impl Live {
         let written = written.expect("CreateTexture2D gave it");
         let shared: IDXGIResource1 = written.cast().map_err(failed("IDXGIResource1"))?;
         let access = DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0;
-        // SAFETY: a plain call of a living object.
-        let handle = unsafe { shared.CreateSharedHandle(None, access, PCWSTR::null()) }
-            .map_err(failed("CreateSharedHandle"))?;
-        // What was opened does not need it any more.
-        let opened = self.opened(&Handle(handle))?;
+        // SAFETY: a plain call of a living object, and what it makes is only here. What is opened with
+        // it does not need it any more.
+        let handle = unsafe {
+            let handle = shared.CreateSharedHandle(None, access, PCWSTR::null());
+            Owned::new(handle.map_err(failed("CreateSharedHandle"))?)
+        };
+        let opened = self.opened(&handle)?;
         let size = wgpu::Extent3d {
             width,
             height,
@@ -386,10 +404,10 @@ impl Live {
         })
     }
 
-    fn opened(&self, handle: &Handle) -> Result<ID3D12Resource, LiveError> {
+    fn opened(&self, handle: &Owned<HANDLE>) -> Result<ID3D12Resource, LiveError> {
         let mut opened = None;
         // SAFETY: the handle is open, and `opened` lives as long as the call.
-        unsafe { raw(&self.device)?.OpenSharedHandle(handle.0, &mut opened) }
+        unsafe { raw(&self.device)?.OpenSharedHandle(**handle, &mut opened) }
             .map_err(failed("OpenSharedHandle"))?;
         Ok(opened.expect("OpenSharedHandle gave it"))
     }

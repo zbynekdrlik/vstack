@@ -15,7 +15,7 @@
 mod win;
 
 #[cfg(windows)]
-pub use win::{Handle, entry, glance, has_entry, senders};
+pub use win::{entry, glance, has_entry, senders};
 
 /// The list of all senders. A sender has its entry under its own name, so none may have this one.
 pub const LIST: &str = "SpoutSenderNames";
@@ -24,8 +24,10 @@ pub const LIST: &str = "SpoutSenderNames";
 pub const FIELD: usize = 256;
 
 /// The bytes of an entry.
+#[cfg(any(windows, test))]
 const ENTRY: usize = 280;
 /// Where in it the path of the program is.
+#[cfg(any(windows, test))]
 const PROGRAM: std::ops::Range<usize> = 20..276;
 
 /// The name of the lock of what has the name `name` in the shared memory.
@@ -65,7 +67,8 @@ pub struct Entry {
 impl Entry {
     /// `None` when it is cut short. What comes after it is not looked at: a piece of shared memory
     /// is never smaller than a page.
-    pub fn read(bytes: &[u8]) -> Option<Entry> {
+    #[cfg(any(windows, test))]
+    fn read(bytes: &[u8]) -> Option<Entry> {
         let entry: &[u8; ENTRY] = bytes.first_chunk()?;
         let numbers = entry.as_chunks().0;
         let number = |place: usize| u32::from_le_bytes(numbers[place]);

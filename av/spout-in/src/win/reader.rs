@@ -2,7 +2,8 @@
 
 use super::look::{self, Looker};
 use crate::gate::LockGate;
-use spout_names::{Handle, lock_of_the_picture};
+use spout_names::lock_of_the_picture;
+use std::ffi::CString;
 use std::time::Instant;
 use tracing::{info, warn};
 use windows::Win32::Foundation::{E_FAIL, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
@@ -10,9 +11,9 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 use windows::Win32::System::Threading::{
-    OpenMutexW, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject,
+    CreateMutexExA, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject,
 };
-use windows::core::{Error, HSTRING, Result};
+use windows::core::{Error, Owned, PCSTR, Result};
 
 /// What one question found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,7 +31,7 @@ struct Open {
     handle: u32,
     texture: ID3D11Texture2D,
     /// Some senders have none.
-    lock: Option<Handle>,
+    lock: Option<Owned<HANDLE>>,
     /// What the look and the copy take. The sender can write the next picture while the card still looks
     /// at this one (wall-bridge#63).
     own: ID3D11Texture2D,
@@ -156,7 +157,7 @@ impl Reader {
             let copied = copied();
             if held && let Some(lock) = &open.lock {
                 // SAFETY: this thread has it.
-                let _ = unsafe { ReleaseMutex(lock.0) };
+                let _ = unsafe { ReleaseMutex(**lock) };
             }
             self.pending = copied?;
             if !self.pending {
@@ -189,7 +190,7 @@ impl Reader {
         };
         let now = self.begin.elapsed().as_millis() as u64;
         // SAFETY: the lock is open.
-        let wait = unsafe { WaitForSingleObject(lock.0, self.gate.wait_ms(wait_ms, now)) };
+        let wait = unsafe { WaitForSingleObject(**lock, self.gate.wait_ms(wait_ms, now)) };
         let name = &self.name;
         if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
             self.gate.on_locked();
@@ -210,8 +211,8 @@ impl Reader {
     }
 }
 
-/// The format with the same numbers as they are stored. One with "sRGB" makes light of them for who looks,
-/// and dark colours that differ look the same.
+/// The format with the same numbers as they are stored. One with "sRGB" makes light of them for who
+/// looks, and dark colours that differ look the same.
 fn stored(format: DXGI_FORMAT) -> DXGI_FORMAT {
     match format {
         DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -226,10 +227,15 @@ fn copy(context: &ID3D11DeviceContext, to: &ID3D11Texture2D, from: &ID3D11Textur
     unsafe { context.CopySubresourceRegion(to, 0, 0, 0, 0, from, 0, None) };
 }
 
-/// The lock of the sender's pictures, if it has one.
-fn lock(sender: &str) -> Option<Handle> {
-    let name = HSTRING::from(lock_of_the_picture(sender));
-    // SAFETY: the name lives as long as the call.
-    let lock = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &name) };
-    lock.ok().map(Handle)
+/// The lock of the sender's pictures; `None` when this program may not have it. Sender and receiver
+/// both open it or make it, and its name is made of bytes, as the library of Spout does it. Not more
+/// is asked for than to wait for it: that is allowed also when the sender runs as administrator.
+fn lock(sender: &str) -> Option<Owned<HANDLE>> {
+    let name = CString::new(lock_of_the_picture(sender)).ok()?;
+    // SAFETY: the name lives as long as the call, and what is opened is only here.
+    unsafe {
+        let name = PCSTR(name.as_ptr().cast());
+        let lock = CreateMutexExA(None, name, 0, SYNCHRONIZATION_SYNCHRONIZE.0);
+        lock.ok().map(|lock| Owned::new(lock))
+    }
 }

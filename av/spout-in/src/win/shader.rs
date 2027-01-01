@@ -25,6 +25,7 @@ type D3DCompileFn = unsafe extern "system" fn(
 /// Loaded when somebody is followed, never linked: a program starts also without the DLL, which is a
 /// part of Windows, and can say why there is no picture.
 fn compiler() -> Result<D3DCompileFn> {
+    // SAFETY: the library is a part of Windows and stays loaded, and its function has this form.
     unsafe {
         let dll = LoadLibraryExW(w!("d3dcompiler_47.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
         let f = GetProcAddress(dll, s!("D3DCompile")).ok_or_else(Error::from_thread)?;
@@ -40,9 +41,11 @@ fn compiler() -> Result<D3DCompileFn> {
 pub fn compile(source: &str, entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
     let f = compiler()?;
     let (mut code, mut errors) = (None, None);
+    // SAFETY: the blob is as long as it says, and it lives until the copy is made.
     let bytes = |b: &ID3DBlob| unsafe {
         std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec()
     };
+    // SAFETY: the names end with a zero, and the rest lives as long as the call.
     let r = unsafe {
         f(
             source.as_ptr(),

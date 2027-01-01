@@ -25,8 +25,6 @@ library is renewed in `av/spout/vendor/spout2/README.md`. Here is what the code 
 
 - **`windows` is part of the interface** (`Sender::on`, `Sender::send_texture`): a program that gives its own
   device has to use the same version of it, so raising it is a change for wall-songs and songplayer.
-- **wgpu is part of the interface of `spout-in`** and of `av/layers`, 31 as in wall-songs, wall-bridge and
-  vswitcher. Raising it is agreed on vstack#223 or its successor first, all of them move together.
 - **Every opening of a shared texture can cost its size in the card's memory for good** (wall-bridge#34). So the
   receiver opens one only when the handle is another one, and a refused one more and more seldom.
 - **A name with an entry is taken, also when the list does not have it.** That needs receivers which do not keep

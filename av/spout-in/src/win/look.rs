@@ -11,7 +11,8 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Error, Interface, Result, s};
 
-/// Two sums over a hash of each point's colour, transparency and place, in steps of 8 bits. Two pictures with the same ones count as one.
+/// Two sums over a hash of each point's colour, transparency and place, in steps of 8 bits. Two
+/// pictures with the same ones count as one.
 pub type Signature = [u32; 2];
 
 /// Points along one side of a shader group: 8×8 threads of 8×8 points.
@@ -70,6 +71,7 @@ impl Looker {
     pub fn new(device: &ID3D11Device) -> Result<Looker> {
         let code = shader::compile(SHADER, s!("cs"), s!("cs_5_0"))?;
         let mut cs = None;
+        // SAFETY: both live as long as the call, and the code comes from the compiler.
         unsafe { device.CreateComputeShader(&code, None, Some(&mut cs))? };
         let result = buffer(
             device,
@@ -93,6 +95,7 @@ impl Looker {
             },
         };
         let mut result_view = None;
+        // SAFETY: all three live as long as the call.
         unsafe { device.CreateUnorderedAccessView(&result, Some(&raw), Some(&mut result_view))? };
         Ok(Looker {
             shader: cs.ok_or_else(|| Error::from(E_FAIL))?,
@@ -118,6 +121,7 @@ impl Looker {
         picture: &ID3D11ShaderResourceView,
         (width, height): (u32, u32),
     ) {
+        // SAFETY: everything is of the same device, and `start` is as long as the buffer.
         unsafe {
             let start: Signature = [0; 2];
             ctx.UpdateSubresource(&self.result, 0, None, start.as_ptr().cast(), 0, 0);
@@ -137,6 +141,7 @@ impl Looker {
     /// is done.
     pub fn answer(&self, ctx: &ID3D11DeviceContext) -> Result<Signature> {
         let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: what is mapped is as long as a `Signature`, and it is read before it goes.
         unsafe {
             ctx.Map(
                 &self.stage,
@@ -154,6 +159,7 @@ impl Looker {
 
 fn buffer(device: &ID3D11Device, desc: D3D11_BUFFER_DESC) -> Result<ID3D11Buffer> {
     let mut b = None;
+    // SAFETY: both live as long as the call.
     unsafe { device.CreateBuffer(&desc, None, Some(&mut b))? };
     b.ok_or_else(|| Error::from(E_FAIL))
 }
@@ -162,6 +168,7 @@ fn buffer(device: &ID3D11Device, desc: D3D11_BUFFER_DESC) -> Result<ID3D11Buffer
 pub fn view(device: &ID3D11Device, t: &ID3D11Texture2D) -> Result<ID3D11ShaderResourceView> {
     let resource: ID3D11Resource = t.cast()?;
     let mut v = None;
+    // SAFETY: both live as long as the call.
     unsafe { device.CreateShaderResourceView(&resource, None, Some(&mut v))? };
     v.ok_or_else(|| Error::from(E_FAIL))
 }

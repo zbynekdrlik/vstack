@@ -4,32 +4,32 @@ use super::super::lock::{holder, holder_of_the_list, End, Sentinel};
 use super::*;
 use crate::lock::Holder;
 use crate::state::PATIENCE;
-use spout_names::{lock_of, lock_of_the_picture, Handle, LIST};
+use spout_names::{lock_of, lock_of_the_picture, LIST};
 use std::sync::mpsc::{channel, Sender as Tell};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::core::HSTRING;
-use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::core::{Owned, HSTRING};
+use windows::Win32::Foundation::{HANDLE, WAIT_ABANDONED, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
 /// Opens the lock, or makes it as Spout does.
-fn open(name: &str) -> Handle {
-    // SAFETY: the name lives as long as the call.
-    Handle(unsafe { CreateMutexW(None, false, &HSTRING::from(name)) }.unwrap())
+fn open(name: &str) -> Owned<HANDLE> {
+    // SAFETY: the name lives as long as the call, and what is opened is only here.
+    unsafe { Owned::new(CreateMutexW(None, false, &HSTRING::from(name)).unwrap()) }
 }
 
-fn wait(lock: &Handle, limit_ms: u32) -> WAIT_EVENT {
+fn wait(lock: &Owned<HANDLE>, limit_ms: u32) -> WAIT_EVENT {
     // SAFETY: it is open.
-    unsafe { WaitForSingleObject(lock.0, limit_ms) }
+    unsafe { WaitForSingleObject(**lock, limit_ms) }
 }
 
-fn give(lock: &Handle) {
+fn give(lock: &Owned<HANDLE>) {
     // SAFETY: it is open.
-    unsafe { ReleaseMutex(lock.0) }.unwrap();
+    unsafe { ReleaseMutex(**lock) }.unwrap();
 }
 
 /// A lock that this thread has until it is dropped.
-pub struct Ours(Handle);
+pub struct Ours(Owned<HANDLE>);
 
 impl Ours {
     pub fn take(name: &str, limit_ms: u32) -> Ours {
@@ -84,7 +84,7 @@ impl Other {
 }
 
 /// Leaves a lock behind, as a program that died with it. It is there as long as what this returns.
-fn left_behind(name: &str) -> Handle {
+fn left_behind(name: &str) -> Owned<HANDLE> {
     let lock = open(name);
     Other::takes(name).dies();
     lock

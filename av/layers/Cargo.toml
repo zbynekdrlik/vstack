@@ -9,6 +9,8 @@ publish = false
 [dependencies]
 bytemuck = { version = "1", features = ["derive"] }
 thiserror = "2"
+# A part of the interface, as in `spout-in`: wall-songs, wall-bridge and vswitcher use the same one, so all of
+# them move together, and it is agreed on a ticket first.
 wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
 
 # The tests draw on the software card of the system: lavapipe, or the one of Windows.

@@ -10,6 +10,8 @@ publish = false
 spout-names = { path = "../spout-names" }
 thiserror = "2"
 tracing = "0.1"
+# A part of the interface, as in `layers`: wall-songs, wall-bridge and vswitcher use the same one, so all of
+# them move together, and it is agreed on a ticket first.
 wgpu = { version = "31", default-features = false, features = ["std", "dx12"] }
 
 [target.'cfg(windows)'.dependencies.windows]

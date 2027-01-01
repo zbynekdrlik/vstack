@@ -2,14 +2,13 @@
 
 use crate::{Entry, LIST, NamesError, is_missing, listed, lock_of};
 use std::ffi::{CStr, CString};
-use std::slice::from_raw_parts;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::System::Memory::{
     FILE_MAP_READ, MEM_COMMIT, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
     OpenFileMappingA, UnmapViewOfFile, VirtualQuery,
 };
 use windows::Win32::System::Threading::{CreateMutexA, ReleaseMutex, WaitForSingleObject};
-use windows::core::{Error, PCSTR};
+use windows::core::{Error, Owned, PCSTR};
 
 /// The library waits so long for a lock, too.
 const WAIT_MS: u32 = 67;
@@ -18,16 +17,6 @@ fn failed(call: &'static str) -> impl Fn(Error) -> NamesError {
     move |e| NamesError::Windows {
         call,
         code: e.code().0 as u32,
-    }
-}
-
-/// Closed when dropped.
-pub struct Handle(pub HANDLE);
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        // SAFETY: it is open and only here.
-        let _ = unsafe { CloseHandle(self.0) };
     }
 }
 
@@ -70,9 +59,12 @@ fn read(name: &CStr, in_turn: bool) -> Result<Option<Entry>, NamesError> {
 
 /// Whether Spout has an entry for the sender `name`. It waits for no lock.
 pub fn has_entry(name: &CStr) -> bool {
-    // SAFETY: the name ends with a zero.
-    let file = unsafe { OpenFileMappingA(FILE_MAP_READ.0, false, PCSTR(name.as_ptr().cast())) };
-    match file.map(Handle) {
+    // SAFETY: the name ends with a zero, and what is opened is only here.
+    let file = unsafe {
+        let name = PCSTR(name.as_ptr().cast());
+        OpenFileMappingA(FILE_MAP_READ.0, false, name).map(|file| Owned::new(file))
+    };
+    match file {
         Ok(_) => true,
         // One that may not be read is there, too.
         Err(e) => !is_missing(e.code().0 as u32),
@@ -84,15 +76,17 @@ pub fn has_entry(name: &CStr) -> bool {
 fn memory(name: &CStr, in_turn: bool) -> Result<Option<Vec<u8>>, NamesError> {
     let pointer = |name: &CStr| PCSTR(name.as_ptr().cast());
     let spelled = name.to_string_lossy();
-    // SAFETY: the names end with a zero. The view is as long as `VirtualQuery` says, it can be read
-    // because it is committed, and it stays until the copy is made.
+    // SAFETY: the names end with a zero, and what is opened is only here. The view is as long as
+    // `VirtualQuery` says, it can be read because it is committed, and it stays until the copy is made.
+    // Another program can write there meanwhile, so there is never a reference into it: what it writes
+    // is half in the copy at worst.
     unsafe {
         let file = match OpenFileMappingA(FILE_MAP_READ.0, false, pointer(name)) {
-            Ok(file) => Handle(file),
+            Ok(file) => Owned::new(file),
             Err(e) if is_missing(e.code().0 as u32) => return Ok(None),
             Err(e) => return Err(failed("OpenFileMappingA")(e)),
         };
-        let view = View(MapViewOfFile(file.0, FILE_MAP_READ, 0, 0, 0));
+        let view = View(MapViewOfFile(*file, FILE_MAP_READ, 0, 0, 0));
         if view.0.Value.is_null() {
             return Err(failed("MapViewOfFile")(Error::from_thread()));
         }
@@ -105,24 +99,29 @@ fn memory(name: &CStr, in_turn: bool) -> Result<Option<Vec<u8>>, NamesError> {
             let (name, why) = (spelled.into(), "its memory is not there");
             return Err(NamesError::Entry { name, why });
         }
-        let copy = || from_raw_parts(view.0.Value.cast::<u8>(), region.RegionSize).to_vec();
+        let copy = || {
+            let mut bytes = vec![0; region.RegionSize];
+            let from = view.0.Value.cast::<u8>();
+            from.copy_to_nonoverlapping(bytes.as_mut_ptr(), bytes.len());
+            bytes
+        };
         if !in_turn {
             return Ok(Some(copy()));
         }
         let lock = CString::new(lock_of(&spelled)).expect("it has no zero");
         let lock = CreateMutexA(None, false, pointer(&lock)).map_err(failed("CreateMutexA"))?;
-        let lock = Handle(lock);
-        let wait = WaitForSingleObject(lock.0, WAIT_MS);
+        let lock = Owned::new(lock);
+        let wait = WaitForSingleObject(*lock, WAIT_MS);
         // Whoever had it before died with it, and nobody knows what stands there. It is ours now.
         if wait == WAIT_ABANDONED {
-            let _ = ReleaseMutex(lock.0);
+            let _ = ReleaseMutex(*lock);
         }
         if wait != WAIT_OBJECT_0 {
             let (name, why) = (spelled.into(), "another program holds it");
             return Err(NamesError::Entry { name, why });
         }
         let bytes = copy();
-        ReleaseMutex(lock.0).map_err(failed("ReleaseMutex"))?;
+        ReleaseMutex(*lock).map_err(failed("ReleaseMutex"))?;
         Ok(Some(bytes))
     }
 }
