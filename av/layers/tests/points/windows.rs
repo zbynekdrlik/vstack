@@ -271,6 +271,59 @@ fn a_window_of_four_times_the_size_is_as_a_scene_four_times_as_large() {
     }
 }
 
+/// A point across is a quarter of one of the canvas, and one down is a half.
+#[test]
+fn a_blur_goes_as_far_down_as_across_when_the_scales_are_not_the_same() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let window = Window {
+        from: [0.0, 0.0, 16.0, 16.0],
+        to: [0.0, 0.0, 64.0, 32.0],
+    };
+    let square = |x, y| match (8..24).contains(&x) && (8..24).contains(&y) {
+        true => WHITE,
+        false => BLACK,
+    };
+    let picture = card.picture([32, 32], Form::Opaque, square);
+    let blur = Look {
+        blur: 3.0,
+        ..Default::default()
+    };
+    let fall = Look {
+        shadow: shadow(3.0, [1.0; 3]),
+        ..Default::default()
+    };
+    // Both are a white square from 4 to 12 whose edge is spread, once over it and once only outside.
+    for (what, one) in [
+        (
+            "a picture",
+            Layer {
+                look: blur,
+                ..layer(picture, place(0.0, 0.0, 16.0, 16.0))
+            },
+        ),
+        (
+            "a shadow",
+            Layer {
+                look: fall,
+                ..layer(colour(BLACK), place(4.0, 4.0, 8.0, 8.0))
+            },
+        ),
+    ] {
+        let seen = card.windows(Ground::Black, &[(window, &[one])]);
+        // One point down lies as far from the edge as the middle between two across.
+        for far in 0..6 {
+            let down = i32::from(seen.at(32, 24 + far)[0]);
+            let across = [0, 1].map(|next| i32::from(seen.at(48 + 2 * far + next, 16)[0]));
+            let across = (across[0] + across[1]) / 2;
+            let said = format!("{what}, {far}: {down} down and {across} across");
+            assert!((down - across).abs() <= 3, "{said}");
+            assert!(far > 0 || (80..125).contains(&down), "{said}");
+            assert!(far < 5 || down <= 2, "{said}");
+        }
+    }
+}
+
 #[test]
 fn a_window_of_the_same_size_is_that_part_of_the_whole() {
     let card = card();

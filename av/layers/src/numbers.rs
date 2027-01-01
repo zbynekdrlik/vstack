@@ -575,6 +575,15 @@ mod tests {
                 [1152.0, 0.0],
                 [1000.1 / 4001.0, 0.25],
             ),
+            // All of it has as many points as there may be, and a little more than most of it is seen.
+            (
+                place(0.0, 0.0, 256.0, 32.0, 0.0),
+                140.0,
+                [1.0, 256.0],
+                ([256.0, 32.0], [256.0, 32.0]),
+                near,
+                [1.0, 1.0],
+            ),
             // What is seen would have more points than there may be: 64 and two blurs in 128.
             (
                 place(-300.0, 0.0, 1000.0, 32.0, 0.0),
@@ -627,6 +636,20 @@ mod tests {
         ] {
             let made = blurred(&at, CANVAS, 8.0, 1.0, 4096.0);
             assert_eq!(made.is_some(), is_made, "{at:?} {made:?}");
+        }
+    }
+
+    /// The points of such a place cannot be told apart where it ends, and a card makes no texture without
+    /// a size.
+    #[test]
+    fn a_picture_without_a_size_is_not_made() {
+        let far = place(-1e9, 0.0, 1_000_000_128.0, 16.0, 0.0);
+        for grain in [0.5, 10.0 / 12.0, 1.0, 3.0] {
+            for at in [far, Place { turn: 90.0, ..far }] {
+                let made = blurred(&at, CANVAS, 10.0, grain, 4096.0);
+                let has_size = made.is_none_or(|made| made.size.iter().all(|side| *side > 0.0));
+                assert!(has_size, "{at:?} {grain} {made:?}");
+            }
         }
     }
 
