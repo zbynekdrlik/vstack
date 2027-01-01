@@ -1723,7 +1723,7 @@ dependencies = [
 
 [[package]]
 name = "layers"
-version = "2.16.1"
+version = "2.17.0"
 dependencies = [
  "bytemuck",
  "pollster",
@@ -2006,11 +2006,11 @@ dependencies = [
 
 [[package]]
 name = "ndi-stand-in"
-version = "2.16.1"
+version = "2.17.0"
 
 [[package]]
 name = "ndi-stream"
-version = "2.16.1"
+version = "2.17.0"
 dependencies = [
  "grafton-ndi",
  "libloading 0.9.1",
@@ -3123,7 +3123,7 @@ dependencies = [
 
 [[package]]
 name = "spout-in"
-version = "2.16.1"
+version = "2.17.0"
 dependencies = [
  "pollster",
  "spout-names",
@@ -3135,7 +3135,7 @@ dependencies = [
 
 [[package]]
 name = "spout-names"
-version = "2.16.1"
+version = "2.17.0"
 dependencies = [
  "thiserror 2.0.21",
  "windows",
