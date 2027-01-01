@@ -591,6 +591,15 @@ mod tests {
                 near,
                 [1.0, 1.0],
             ),
+            // A little too large: as coarse as all of it has to be, and no coarser.
+            (
+                place(0.0, 0.0, 300.0, 32.0, 0.0),
+                140.0,
+                [1.0, 256.0],
+                ([192.0, 28.0], [256.0, 28.0]),
+                near,
+                [300.0 / 256.0, 32.0 / 28.0],
+            ),
             // What is seen would have more points than there may be: 64 and two blurs in 128.
             (
                 place(-300.0, 0.0, 1000.0, 32.0, 0.0),
