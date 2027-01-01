@@ -804,6 +804,20 @@ mod tests {
         assert!(!is_gap(&mut dpb, &sps, other, 2, 7), "the stream says so");
     }
 
+    /// Parameter sets that change between two IDRs begin a new session, and with
+    /// it a new buffer. What its first picture refers to is gone.
+    #[test]
+    fn test_a_buffer_that_begins_without_an_idr_misses_what_was_before() {
+        let mut sps = sps(0);
+        let mut dpb = DecodeDpb::new(4, Arc::default());
+        for allowed in [false, true] {
+            sps.gaps_in_frame_num_value_allowed_flag = allowed;
+            assert!(is_gap(&mut dpb, &sps, NalType::Slice, 2, 1));
+            assert!(!is_gap(&mut dpb, &sps, NalType::Slice, 2, 2));
+            dpb.reset();
+        }
+    }
+
     /// The picture that retires a reference can be lost. Those that stay then
     /// must not take the slots of the pictures to come.
     #[test]

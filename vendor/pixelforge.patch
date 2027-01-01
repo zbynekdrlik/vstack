@@ -12,7 +12,7 @@ index 2bd490c..7763753 100644
              }
          }
 diff --git a/src/decoder/h264/dpb.rs b/src/decoder/h264/dpb.rs
-index be05f5c..584225a 100644
+index be05f5c..28fa7ee 100644
 --- a/src/decoder/h264/dpb.rs
 +++ b/src/decoder/h264/dpb.rs
 @@ -64,6 +64,8 @@ pub(crate) struct PictureState {
@@ -32,7 +32,7 @@ index be05f5c..584225a 100644
          })
      }
  
-@@ -764,6 +767,81 @@ mod tests {
+@@ -764,6 +767,95 @@ mod tests {
          );
      }
  
@@ -71,6 +71,20 @@ index be05f5c..584225a 100644
 +        assert!(!is_gap(&mut dpb, &sps, idr, 3, 0));
 +        sps.gaps_in_frame_num_value_allowed_flag = true;
 +        assert!(!is_gap(&mut dpb, &sps, other, 2, 7), "the stream says so");
++    }
++
++    /// Parameter sets that change between two IDRs begin a new session, and with
++    /// it a new buffer. What its first picture refers to is gone.
++    #[test]
++    fn test_a_buffer_that_begins_without_an_idr_misses_what_was_before() {
++        let mut sps = sps(0);
++        let mut dpb = DecodeDpb::new(4, Arc::default());
++        for allowed in [false, true] {
++            sps.gaps_in_frame_num_value_allowed_flag = allowed;
++            assert!(is_gap(&mut dpb, &sps, NalType::Slice, 2, 1));
++            assert!(!is_gap(&mut dpb, &sps, NalType::Slice, 2, 2));
++            dpb.reset();
++        }
 +    }
 +
 +    /// The picture that retires a reference can be lost. Those that stay then
