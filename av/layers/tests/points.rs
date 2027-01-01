@@ -36,6 +36,7 @@ fn card() -> MutexGuard<'static, Option<Card>> {
         let adapter = pollster::block_on(adapter.request_adapter(&options)).expect("a card");
         let asked = wgpu::DeviceDescriptor::default();
         let (device, queue) = pollster::block_on(adapter.request_device(&asked)).unwrap();
+        device.set_device_lost_callback(|reason, why| eprintln!("lost the card: {reason:?} {why}"));
         Card { device, queue }
     });
     card
