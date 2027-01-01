@@ -27,6 +27,12 @@
 //! (measured with Resolume, wall-songs#23); only when there is none it looks for the name. So give
 //! each such source of a computer a port of its own, one of [`ports::PORTS`], and always the same one.
 //!
+//! **Send each picture the same time after its moment.** NDI stamps a picture when it is sent, and a
+//! receiver such as vdisplay shows it by that stamp. At 60 pictures a second sent as soon as they were
+//! drawn, 1 to 12 ms after their moment, two came into the same refresh now and then, and vdisplay left
+//! out 18 of 11,106. Sent always 8 ms after it, it left out none of 19,984 (measured by wall-bridge on
+//! 1.1.2027, wall-bridge#69).
+//!
 //! The library is opened when the first stream opens, and it is the one that the program names,
 //! nstack for example, or the installed NDI. Nothing of it is needed to build or to start a program.
 //!
