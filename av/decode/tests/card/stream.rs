@@ -40,6 +40,12 @@ pub fn interlaced() -> Sample {
     Sample::new("interlaced", include_bytes!("../data/interlaced.264"))
 }
 
+/// 320x240, the first 6 pictures of `base`. Every second one uses a picture parameter set of its own,
+/// with another number and the same contents. Both are sent once, before the key picture.
+pub fn two_picture_sets() -> Sample {
+    Sample::new("two-pps", include_bytes!("../data/two-pps.264"))
+}
+
 /// Every kind of stream that the library has a sample of, all of 320x240 and 30 pictures.
 pub fn all_kinds() -> [(&'static str, Sample); 8] {
     [

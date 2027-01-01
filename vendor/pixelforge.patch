@@ -307,7 +307,7 @@ index c0e5a46..1abf63a 100644
  
  /// DPB slots reserved by frames the caller is still holding.
 diff --git a/src/decoder/h264/dpb.rs b/src/decoder/h264/dpb.rs
-index be05f5c..9edf242 100644
+index be05f5c..e0287ed 100644
 --- a/src/decoder/h264/dpb.rs
 +++ b/src/decoder/h264/dpb.rs
 @@ -64,6 +64,8 @@ pub(crate) struct PictureState {
@@ -429,7 +429,41 @@ index be05f5c..9edf242 100644
          match current_long_term_idx {
              Some(idx) => self.push_current(slot, state, true, idx),
              None => self.push_current(slot, state, false, 0),
-@@ -764,6 +788,95 @@ mod tests {
+@@ -565,6 +589,33 @@ mod tests {
+         assert_eq!(s.poc, 18);
+     }
+ 
++    /// Any number is allowed for the offsets of a cycle, and nothing says that their sum is.
++    #[test]
++    fn poc_type1_goes_round_with_offsets_of_any_size() {
++        let sps = Sps {
++            offsets_for_ref_frame: vec![i32::MAX, 3],
++            offset_for_non_ref_pic: i32::MIN + 1,
++            ..sps(1)
++        };
++        let mut dpb = DecodeDpb::new(4, Arc::default());
++        let mut poc = |frame_num, ref_idc, delta| {
++            let mut header = header(frame_num, 0);
++            header.delta_pic_order_cnt[0] = delta;
++            let nal = if frame_num == 0 {
++                NalType::IdrSlice
++            } else {
++                NalType::Slice
++            };
++            let picture = dpb.begin_picture(nal, ref_idc, &header, &sps, false);
++            picture.unwrap().poc
++        };
++        assert_eq!(poc(0, 3, 0), 0);
++        assert_eq!(poc(1, 2, 0), i32::MAX);
++        assert_eq!(poc(2, 2, 0), i32::MIN + 2);
++        assert_eq!(poc(3, 2, -2), i32::MAX - 1);
++        assert_eq!(poc(4, 0, 0), i32::MIN + 2);
++    }
++
+     #[test]
+     fn test_poc_type2_is_decode_order() {
+         let sps = sps(2);
+@@ -764,6 +815,95 @@ mod tests {
          );
      }
  
@@ -709,10 +743,10 @@ index 1d581c5..b460cce 100644
      if sps.separate_colour_plane_flag {
          let _colour_plane_id = r.bits(2)?;
 diff --git a/src/decoder/h264/parser_tests.rs b/src/decoder/h264/parser_tests.rs
-index 1515c0f..4e94a13 100644
+index 1515c0f..252a43e 100644
 --- a/src/decoder/h264/parser_tests.rs
 +++ b/src/decoder/h264/parser_tests.rs
-@@ -567,3 +567,177 @@ fn pyramid_fixtures_have_reference_b_frames() {
+@@ -567,3 +567,235 @@ fn pyramid_fixtures_have_reference_b_frames() {
          assert!(plain_b > 0, "{name}: non-reference B-frames");
      }
  }
@@ -888,6 +922,64 @@ index 1515c0f..4e94a13 100644
 +        assert!(parse(fields).is_ok(), "{field}: {most}");
 +        fields[field] = wrong;
 +        assert!(parse(fields).is_err(), "{field}: {wrong}");
++    }
++}
++
++/// The fields of a PPS before its end: both ids, CAVLC, no field order, one slice group, two default
++/// numbers of references, no weighted prediction, two QPs, a chroma offset of -1, and three flags.
++const PPS_HEAD: &str = "110011100011011000";
++
++/// The fields at the end are there or not, and only the last 1 of the payload tells. What is there is
++/// read for what it is: a fault in it is none of a set without these fields.
++#[test]
++fn the_end_of_a_pps_is_read_for_what_it_is() {
++    let parse = |end: &str| {
++        let bits = format!("{PPS_HEAD}{end}1");
++        parse_pps(&payload(&[], &bits), |_| Some(1))
++            .map(|pps| {
++                (
++                    pps.transform_8x8_mode_flag,
++                    pps.pic_scaling_matrix_present_flag,
++                    pps.second_chroma_qp_index_offset,
++                )
++            })
++            .ok()
++    };
++
++    // Nothing more: the second offset is the first one.
++    assert_eq!(parse(""), Some((false, false, -1)));
++    // Large blocks, no matrices, offset -2.
++    assert_eq!(parse("1000101"), Some((true, false, -2)));
++    // Matrices for the six kinds of small blocks, all of them left at their default. There are two
++    // more with large blocks only.
++    assert_eq!(parse("0100000000101"), Some((false, true, -2)));
++    assert_eq!(parse("110000000000101"), Some((true, true, -2)));
++    // An offset of -13, and nothing after the first field.
++    assert_eq!(parse("10000011011"), None);
++    assert_eq!(parse("1"), None);
++}
++
++/// A picture cannot be further back than the numbers go round.
++#[test]
++fn marking_reaches_back_only_as_far_as_the_numbers_go() {
++    let sps = GOOD.parse().expect("the SPS");
++    let pps = parse_pps(&payload(&[], &format!("{PPS_HEAD}1")), |_| Some(1)).expect("the PPS");
++    for (back, good) in [
++        (0, true),
++        (65535, true),
++        (65536, false),
++        (0x7fff_ffff, false),
++    ] {
++        // A P picture: first_mb, slice_type, pps_id, frame_num, pic_order_cnt_lsb, no numbers of
++        // references, no reordering, then marking: forget one that is so far back, and the end.
++        let mut bits = "11100010010001".to_string();
++        bits.push_str("010");
++        ue(&mut bits, back);
++        bits.push_str("11");
++        let nal = [&[0, 0, 1, 0x41][..], &payload(&[], &bits)].concat();
++        let nal = iter_nal_units(&nal).next().expect("the slice");
++        let header = parse_slice_header(&nal, &sps, &pps);
++        assert_eq!(header.is_ok(), good, "{back}");
 +    }
 +}
 diff --git a/src/decoder/h264/session.rs b/src/decoder/h264/session.rs

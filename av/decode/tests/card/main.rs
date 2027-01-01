@@ -237,6 +237,7 @@ fn another_kind_of_stream_is_unreadable() {
         (&include_bytes!("../data/ten-bits.264")[..], "profile"),
         (include_bytes!("../data/full-colour.264"), ""),
         (include_bytes!("../data/crop.264"), "cropped at the left"),
+        (include_bytes!("../data/scaling.264"), "scaling matrices"),
     ] {
         for unit in &chain.units[..2] {
             assert_eq!(stage.decode(unit, 0), Outcome::Whole);
@@ -271,6 +272,17 @@ fn a_stream_can_be_too_small() {
     }
     assert_eq!(stage.decode(&chain.units[0], 0), Outcome::Whole);
     assert!(chain.is(0, &stage.screen.new_one().planes));
+}
+
+/// The picture parameter set may be another one for every picture, and nothing is lost by it.
+#[test]
+fn a_stream_may_have_several_picture_sets() {
+    let sample = stream::two_picture_sets();
+    let mut stage = stage(320, 240);
+    for (n, unit) in sample.units.iter().enumerate() {
+        assert_eq!(stage.decode(unit, 0), Outcome::Whole, "{n}");
+        assert!(sample.is(n, &stage.screen.new_one().planes), "{n}");
+    }
 }
 
 /// From one profile to another and back, in the same size. The validation layer looks whether what

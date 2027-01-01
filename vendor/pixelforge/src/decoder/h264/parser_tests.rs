@@ -741,3 +741,61 @@ fn a_pps_beyond_the_standard_is_invalid() {
         assert!(parse(fields).is_err(), "{field}: {wrong}");
     }
 }
+
+/// The fields of a PPS before its end: both ids, CAVLC, no field order, one slice group, two default
+/// numbers of references, no weighted prediction, two QPs, a chroma offset of -1, and three flags.
+const PPS_HEAD: &str = "110011100011011000";
+
+/// The fields at the end are there or not, and only the last 1 of the payload tells. What is there is
+/// read for what it is: a fault in it is none of a set without these fields.
+#[test]
+fn the_end_of_a_pps_is_read_for_what_it_is() {
+    let parse = |end: &str| {
+        let bits = format!("{PPS_HEAD}{end}1");
+        parse_pps(&payload(&[], &bits), |_| Some(1))
+            .map(|pps| {
+                (
+                    pps.transform_8x8_mode_flag,
+                    pps.pic_scaling_matrix_present_flag,
+                    pps.second_chroma_qp_index_offset,
+                )
+            })
+            .ok()
+    };
+
+    // Nothing more: the second offset is the first one.
+    assert_eq!(parse(""), Some((false, false, -1)));
+    // Large blocks, no matrices, offset -2.
+    assert_eq!(parse("1000101"), Some((true, false, -2)));
+    // Matrices for the six kinds of small blocks, all of them left at their default. There are two
+    // more with large blocks only.
+    assert_eq!(parse("0100000000101"), Some((false, true, -2)));
+    assert_eq!(parse("110000000000101"), Some((true, true, -2)));
+    // An offset of -13, and nothing after the first field.
+    assert_eq!(parse("10000011011"), None);
+    assert_eq!(parse("1"), None);
+}
+
+/// A picture cannot be further back than the numbers go round.
+#[test]
+fn marking_reaches_back_only_as_far_as_the_numbers_go() {
+    let sps = GOOD.parse().expect("the SPS");
+    let pps = parse_pps(&payload(&[], &format!("{PPS_HEAD}1")), |_| Some(1)).expect("the PPS");
+    for (back, good) in [
+        (0, true),
+        (65535, true),
+        (65536, false),
+        (0x7fff_ffff, false),
+    ] {
+        // A P picture: first_mb, slice_type, pps_id, frame_num, pic_order_cnt_lsb, no numbers of
+        // references, no reordering, then marking: forget one that is so far back, and the end.
+        let mut bits = "11100010010001".to_string();
+        bits.push_str("010");
+        ue(&mut bits, back);
+        bits.push_str("11");
+        let nal = [&[0, 0, 1, 0x41][..], &payload(&[], &bits)].concat();
+        let nal = iter_nal_units(&nal).next().expect("the slice");
+        let header = parse_slice_header(&nal, &sps, &pps);
+        assert_eq!(header.is_ok(), good, "{back}");
+    }
+}

@@ -589,6 +589,33 @@ mod tests {
         assert_eq!(s.poc, 18);
     }
 
+    /// Any number is allowed for the offsets of a cycle, and nothing says that their sum is.
+    #[test]
+    fn poc_type1_goes_round_with_offsets_of_any_size() {
+        let sps = Sps {
+            offsets_for_ref_frame: vec![i32::MAX, 3],
+            offset_for_non_ref_pic: i32::MIN + 1,
+            ..sps(1)
+        };
+        let mut dpb = DecodeDpb::new(4, Arc::default());
+        let mut poc = |frame_num, ref_idc, delta| {
+            let mut header = header(frame_num, 0);
+            header.delta_pic_order_cnt[0] = delta;
+            let nal = if frame_num == 0 {
+                NalType::IdrSlice
+            } else {
+                NalType::Slice
+            };
+            let picture = dpb.begin_picture(nal, ref_idc, &header, &sps, false);
+            picture.unwrap().poc
+        };
+        assert_eq!(poc(0, 3, 0), 0);
+        assert_eq!(poc(1, 2, 0), i32::MAX);
+        assert_eq!(poc(2, 2, 0), i32::MIN + 2);
+        assert_eq!(poc(3, 2, -2), i32::MAX - 1);
+        assert_eq!(poc(4, 0, 0), i32::MIN + 2);
+    }
+
     #[test]
     fn test_poc_type2_is_decode_order() {
         let sps = sps(2);
