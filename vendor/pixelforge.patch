@@ -11,6 +11,109 @@ index 2bd490c..7763753 100644
                  );
              }
          }
+diff --git a/src/decoder/h264/dpb.rs b/src/decoder/h264/dpb.rs
+index be05f5c..584225a 100644
+--- a/src/decoder/h264/dpb.rs
++++ b/src/decoder/h264/dpb.rs
+@@ -64,6 +64,8 @@ pub(crate) struct PictureState {
+     /// A picture carrying MMCO 5 already has `poc` and `frame_num` rebased to
+     /// zero by [`DecodeDpb::begin_picture`].
+     pub marking: RefPicMarking,
++    /// `frame_num` skips at least one reference picture that never came.
++    pub missing: bool,
+ }
+ 
+ /// Decode-side DPB: POC state machine plus the reference picture set.
+@@ -182,6 +184,7 @@ impl DecodeDpb {
+             is_intra,
+             idr_pic_id: header.idr_pic_id,
+             marking: header.marking.clone(),
++            missing: false,
+         })
+     }
+ 
+@@ -764,6 +767,81 @@ mod tests {
+         );
+     }
+ 
++    /// Start and retire one reference frame, and say whether one before it is
++    /// missing.
++    fn is_gap(dpb: &mut DecodeDpb, sps: &Sps, nal: NalType, ref_idc: u8, frame_num: u32) -> bool {
++        let header = header(frame_num, 2 * frame_num % 16);
++        let state = dpb
++            .begin_picture(nal, ref_idc, &header, sps, false)
++            .unwrap();
++        let slot = dpb.try_allocate_slot().unwrap();
++        dpb.end_picture(slot, &state, sps);
++        state.missing
++    }
++
++    /// `frame_num` counts the reference pictures, and a jump in it is the only
++    /// trace of one that was lost (clause 7.4.3).
++    #[test]
++    fn test_a_jump_of_frame_num_is_a_missing_picture() {
++        let mut sps = sps(0);
++        let mut dpb = DecodeDpb::new(4, Arc::default());
++        let (idr, other) = (NalType::IdrSlice, NalType::Slice);
++        assert!(!is_gap(&mut dpb, &sps, idr, 3, 0));
++        assert!(!is_gap(&mut dpb, &sps, other, 2, 1));
++        // No picture references this one, so the next one has its number too.
++        assert!(!is_gap(&mut dpb, &sps, other, 0, 2));
++        assert!(!is_gap(&mut dpb, &sps, other, 2, 2));
++        assert!(is_gap(&mut dpb, &sps, other, 2, 4), "3 is missing");
++        assert!(!is_gap(&mut dpb, &sps, other, 2, 5), "only the jump itself");
++        // A whole turn of 16 was lost.
++        assert!(is_gap(&mut dpb, &sps, other, 2, 5));
++        for frame_num in 6..16 {
++            assert!(!is_gap(&mut dpb, &sps, other, 2, frame_num));
++        }
++        assert!(!is_gap(&mut dpb, &sps, other, 2, 0), "it starts again at 0");
++        assert!(!is_gap(&mut dpb, &sps, idr, 3, 0));
++        sps.gaps_in_frame_num_value_allowed_flag = true;
++        assert!(!is_gap(&mut dpb, &sps, other, 2, 7), "the stream says so");
++    }
++
++    /// The picture that retires a reference can be lost. Those that stay then
++    /// must not take the slots of the pictures to come.
++    #[test]
++    fn test_references_never_exceed_what_the_stream_declares() {
++        let sps = sps(0); // max_num_ref_frames = 2
++        let mut dpb = DecodeDpb::new(3, Arc::default());
++        let idr = dpb
++            .begin_picture(NalType::IdrSlice, 3, &header(0, 0), &sps, true)
++            .unwrap();
++        let slot = dpb.try_allocate_slot().unwrap();
++        dpb.end_picture(slot, &idr, &sps);
++        // Each retires the reference before the last one; the picture with
++        // frame_num 2 is lost, and with it the order to retire 0.
++        let marked = |frame_num| {
++            let ops = vec![Mmco::ForgetShort {
++                difference_of_pic_nums_minus1: 1,
++            }];
++            header_with_mmco(frame_num, 2 * frame_num, ops)
++        };
++        decode_ref(&mut dpb, &sps, &header(1, 2));
++        for frame_num in 3..8 {
++            decode_ref(&mut dpb, &sps, &marked(frame_num));
++            assert!(dpb.references().len() <= 2);
++        }
++
++        // The same where they are all long-term.
++        let long = |frame_num, long_term_frame_idx| {
++            let ops = vec![Mmco::CurrentToLong {
++                long_term_frame_idx,
++            }];
++            header_with_mmco(frame_num, 2 * frame_num % 16, ops)
++        };
++        for (frame_num, index) in [(8, 0), (9, 1), (10, 2), (11, 3)] {
++            decode_ref(&mut dpb, &sps, &long(frame_num, index));
++            assert!(dpb.references().len() <= 2);
++        }
++    }
++
+     /// MMCO 5 empties the DPB and rebases frame_num/POC to zero.
+     #[test]
+     fn test_mmco5_resets_dpb_and_poc() {
 diff --git a/src/encoder/h264/init.rs b/src/encoder/h264/init.rs
 index e324be4..e23b314 100644
 --- a/src/encoder/h264/init.rs
