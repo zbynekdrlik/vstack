@@ -404,17 +404,16 @@ fn what_the_card_refuses_once_is_made_anew() {
     ground.show(CAMERA, Some(&Shown::plain([2, 1], [2, 2, 2, 255])));
     until(&mut live, Seen::New);
     live.newest();
+    hold(&ground, &mut live);
     ground.show(CAMERA, Some(&Shown::plain([2, 1], [3, 3, 3, 255])));
-    let mut is_refused = false;
-    wait("a picture", || match live.look() {
-        Ok(seen) => seen == Seen::New,
-        Err(why) => {
-            assert!(matches!(why, LiveError::Refused { .. }), "{why:?}");
-            is_refused = true;
-            false
-        }
-    });
-    assert!(is_refused, "the broken one was not used");
+    // Once alone, because what goes well after it is all that is known then.
+    let before = ground.calls();
+    ground.let_one_go();
+    wait("the thread asks again", || ground.calls() > before);
+    let why = live.look().err();
+    assert!(matches!(why, Some(LiveError::Refused { .. })), "{why:?}");
+    ground.hold(false);
+    until(&mut live, Seen::New);
     assert_eq!(points(&card, &live.newest().unwrap())[..4], [3, 3, 3, 255]);
     ground.show(CAMERA, None);
 }
