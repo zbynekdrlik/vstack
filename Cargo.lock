@@ -178,7 +178,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "av-capture"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "anyhow",
  "rig-core",
@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "av-ndi"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "anyhow",
  "av-capture",
@@ -389,7 +389,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "burn-geom"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "crc",
  "image",
@@ -433,7 +433,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "camera-box-jxs"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "libc",
  "rig-core",
@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "card-compute"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "ash",
  "naga",
@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "card-decode"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "card-compute",
  "card-encode",
@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "card-encode"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "card-compute",
  "card-share",
@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "card-share"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "ash",
  "libc",
@@ -1049,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "film-source"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "image",
  "tracing",
@@ -1110,7 +1110,7 @@ dependencies = [
 
 [[package]]
 name = "frame-tap"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "rustix 1.1.6",
  "tempfile",
@@ -1260,7 +1260,7 @@ dependencies = [
 
 [[package]]
 name = "gpu-card"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "png",
  "pollster",
@@ -1283,7 +1283,7 @@ dependencies = [
 
 [[package]]
 name = "grid-source"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "anyhow",
  "camera-box-jxs",
@@ -1748,7 +1748,7 @@ dependencies = [
 
 [[package]]
 name = "jxs-recv-ffi"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "camera-box-jxs",
  "jxs-send-ffi",
@@ -1759,7 +1759,7 @@ dependencies = [
 
 [[package]]
 name = "jxs-send-ffi"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "camera-box-jxs",
  "rig-core",
@@ -1770,7 +1770,7 @@ dependencies = [
 
 [[package]]
 name = "layers"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "bytemuck",
  "pollster",
@@ -1792,7 +1792,7 @@ checksum = "830d08ce1d1d941e6b30645f1a0eb5643013d835ce3779a5fc208261dbe10f55"
 
 [[package]]
 name = "lettering"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "half",
  "harfrust",
@@ -2051,7 +2051,7 @@ dependencies = [
 
 [[package]]
 name = "ndi-output"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "anyhow",
  "av-capture",
@@ -2064,11 +2064,11 @@ dependencies = [
 
 [[package]]
 name = "ndi-stand-in"
-version = "2.19.0"
+version = "2.20.0"
 
 [[package]]
 name = "ndi-stream"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "grafton-ndi",
  "libloading 0.9.1",
@@ -2556,7 +2556,7 @@ dependencies = [
 
 [[package]]
 name = "preview-layout"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2615,7 +2615,7 @@ checksum = "9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f"
 
 [[package]]
 name = "qpsk-marker"
-version = "2.19.0"
+version = "2.20.0"
 
 [[package]]
 name = "qrcode"
@@ -2773,7 +2773,7 @@ dependencies = [
 
 [[package]]
 name = "recording-file"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "jiff",
  "oxideav-core",
@@ -2830,7 +2830,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "rig-computer"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "nvml-wrapper",
  "tempfile",
@@ -2840,7 +2840,7 @@ dependencies = [
 
 [[package]]
 name = "rig-core"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "libc",
  "tracing",
@@ -2848,7 +2848,7 @@ dependencies = [
 
 [[package]]
 name = "rig-memory"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "rustix 1.1.6",
  "tempfile",
@@ -2859,7 +2859,7 @@ dependencies = [
 
 [[package]]
 name = "rig-service"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3208,7 +3208,7 @@ dependencies = [
 
 [[package]]
 name = "spout-in"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "pollster",
  "spout-names",
@@ -3220,7 +3220,7 @@ dependencies = [
 
 [[package]]
 name = "spout-names"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "thiserror 2.0.21",
  "windows",
@@ -3228,7 +3228,7 @@ dependencies = [
 
 [[package]]
 name = "spout-out"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "cc",
  "spout-names",
@@ -3257,7 +3257,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "svt-jpegxs-sys"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "cmake",
  "libc",
@@ -3709,7 +3709,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vcapture"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "alsa",
  "anyhow",
@@ -3747,7 +3747,7 @@ dependencies = [
 
 [[package]]
 name = "vdisplay"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "anyhow",
  "av-ndi",
@@ -3775,7 +3775,7 @@ dependencies = [
 
 [[package]]
 name = "vdisplay-config"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "rig-service",
  "serde",
@@ -3890,7 +3890,7 @@ dependencies = [
 
 [[package]]
 name = "web-source"
-version = "2.19.0"
+version = "2.20.0"
 dependencies = [
  "anyhow",
  "tempfile",
