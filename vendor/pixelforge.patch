@@ -11,8 +11,41 @@ index 2bd490c..7763753 100644
                  );
              }
          }
+diff --git a/src/decoder/bitreader.rs b/src/decoder/bitreader.rs
+index 77c13ca..12cce49 100644
+--- a/src/decoder/bitreader.rs
++++ b/src/decoder/bitreader.rs
+@@ -93,6 +93,28 @@ impl<'a> BitReader<'a> {
+         Ok((1u32 << leading_zeros) - 1 + suffix)
+     }
+ 
++    /// Read `ue(v)` of a field that is at most `most`.
++    pub fn ue_up_to(&mut self, most: u32) -> Result<u32> {
++        let value = self.ue()?;
++        if value > most {
++            return Err(PixelForgeError::InvalidInput(format!(
++                "bitstream: {value} where at most {most} is allowed"
++            )));
++        }
++        Ok(value)
++    }
++
++    /// Read `se(v)` of a field that stays within `allowed`.
++    pub fn se_within(&mut self, allowed: std::ops::RangeInclusive<i32>) -> Result<i32> {
++        let value = self.se()?;
++        if !allowed.contains(&value) {
++            return Err(PixelForgeError::InvalidInput(format!(
++                "bitstream: {value} where {allowed:?} is allowed"
++            )));
++        }
++        Ok(value)
++    }
++
+     /// Read a signed Exp-Golomb value. `se(v)`.
+     pub fn se(&mut self) -> Result<i32> {
+         let code = self.ue()?;
 diff --git a/src/decoder/common.rs b/src/decoder/common.rs
-index d4899b3..2c17dc4 100644
+index d4899b3..1c89da1 100644
 --- a/src/decoder/common.rs
 +++ b/src/decoder/common.rs
 @@ -19,14 +19,14 @@
@@ -48,7 +81,7 @@ index d4899b3..2c17dc4 100644
      pub decode_queue: vk::Queue,
      pub decode_queue_family: u32,
 +    /// Whether the decode queue says how a decode went.
-+    tells_status: bool,
++    pub tells_status: bool,
  
      pub command_pool: vk::CommandPool,
  
@@ -89,7 +122,15 @@ index d4899b3..2c17dc4 100644
          });
  
          tracing::debug!(
-@@ -542,6 +556,9 @@ impl DecoderCommon {
+@@ -527,6 +541,7 @@ impl DecoderCommon {
+         let Some(session) = self.session.take() else {
+             return;
+         };
++        self.pipeline.free_bitstreams(self.context.device());
+         // Frames decoded under this session may still be alive. Their images
+         // are reference counted, so dropping the session's handles here frees
+         // every image nothing is holding and leaves the rest to the last frame
+@@ -542,6 +557,9 @@ impl DecoderCommon {
          unsafe {
              self.video_queue_fn
                  .destroy_video_session_parameters(session.session_params, None);
@@ -99,7 +140,7 @@ index d4899b3..2c17dc4 100644
              if let Some((image, memory, view)) = session.output_image {
                  self.context.device().destroy_image_view(view, None);
                  self.context.device().destroy_image(image, None);
-@@ -742,7 +759,12 @@ impl DecoderCommon {
+@@ -742,7 +760,12 @@ impl DecoderCommon {
      pub fn record_coding<C: RecordCodec>(&self, record: &DecodeRecord<C>) {
          let command_buffer = self.decode_command_buffer();
          let needs_reset = self.session.as_ref().expect("active session").needs_reset;
@@ -112,7 +153,7 @@ index d4899b3..2c17dc4 100644
              self.video_queue_fn
                  .cmd_begin_video_coding(command_buffer, record.begin_info());
              if needs_reset {
-@@ -751,8 +773,14 @@ impl DecoderCommon {
+@@ -751,8 +774,14 @@ impl DecoderCommon {
                  self.video_queue_fn
                      .cmd_control_video_coding(command_buffer, &control);
              }
@@ -127,7 +168,7 @@ index d4899b3..2c17dc4 100644
              self.video_queue_fn
                  .cmd_end_video_coding(command_buffer, &vk::VideoEndCodingInfoKHR::default());
          }
-@@ -809,12 +837,25 @@ impl DecoderCommon {
+@@ -809,12 +838,25 @@ impl DecoderCommon {
              display_order,
              is_keyframe,
              slot_output,
@@ -154,7 +195,7 @@ index d4899b3..2c17dc4 100644
      }
  
      /// Deliver the last frames and close the stream.
-@@ -823,6 +864,39 @@ impl DecoderCommon {
+@@ -823,6 +865,39 @@ impl DecoderCommon {
      }
  }
  
@@ -195,7 +236,7 @@ index d4899b3..2c17dc4 100644
      fn drop(&mut self) {
          // `destroy_session` drains the pipeline first, so by the time the
 diff --git a/src/decoder/driver.rs b/src/decoder/driver.rs
-index 51d3fd3..feea4e2 100644
+index 51d3fd3..8f00a33 100644
 --- a/src/decoder/driver.rs
 +++ b/src/decoder/driver.rs
 @@ -11,7 +11,9 @@ use tracing::debug;
@@ -235,7 +276,7 @@ index 51d3fd3..feea4e2 100644
          }
  
          if decoded_any {
-@@ -276,6 +286,12 @@ impl<C: CodecDecoder> DecoderApi for StreamDecoder<C> {
+@@ -276,6 +286,16 @@ impl<C: CodecDecoder> DecoderApi for StreamDecoder<C> {
          Ok(())
      }
  
@@ -243,6 +284,10 @@ index 51d3fd3..feea4e2 100644
 +        let pipeline = &mut self.codec.common_mut().pipeline;
 +        pipeline.drain_submitted();
 +        pipeline.take_reports()
++    }
++
++    fn tells_complete(&self) -> bool {
++        self.codec.common().tells_status
 +    }
 +
      fn take_frame_receiver(&mut self) -> Option<FrameReceiver> {
@@ -480,6 +525,189 @@ index be05f5c..9edf242 100644
      /// MMCO 5 empties the DPB and rebases frame_num/POC to zero.
      #[test]
      fn test_mmco5_resets_dpb_and_poc() {
+diff --git a/src/decoder/h264/parser.rs b/src/decoder/h264/parser.rs
+index 1d581c5..b460cce 100644
+--- a/src/decoder/h264/parser.rs
++++ b/src/decoder/h264/parser.rs
+@@ -146,6 +146,10 @@ pub enum ReorderSource {
+     Level,
+ }
+ 
++/// The longest side of a picture in macroblocks that any level allows (clause
++/// A.3.1: the root of 8 times `MaxFS`, which is 139,264 at the highest).
++const MAX_SIDE_IN_MBS: u32 = 1055;
++
+ impl Sps {
+     /// Coded width in pixels (before cropping).
+     pub fn coded_width(&self) -> u32 {
+@@ -163,6 +167,29 @@ impl Sps {
+         frame_height_in_mbs * 16
+     }
+ 
++    /// That something of the picture is left after the cropping.
++    fn check_cropping(&self) -> Result<()> {
++        // No side is longer, in any chroma format.
++        let longest = MAX_SIDE_IN_MBS * 16;
++        let offsets = [
++            self.frame_crop_left_offset,
++            self.frame_crop_right_offset,
++            self.frame_crop_top_offset,
++            self.frame_crop_bottom_offset,
++        ];
++        let (width, height) = if offsets.iter().all(|&by| by < longest) {
++            self.display_dimensions()
++        } else {
++            (0, 0)
++        };
++        if width == 0 || height == 0 {
++            return Err(PixelForgeError::InvalidInput(format!(
++                "H.264 SPS: cropping by {offsets:?} leaves nothing of the picture"
++            )));
++        }
++        Ok(())
++    }
++
+     /// Display (cropped) dimensions.
+     pub fn display_dimensions(&self) -> (u32, u32) {
+         let (mut width, mut height) = (self.coded_width(), self.coded_height());
+@@ -193,7 +220,9 @@ impl Sps {
+     /// order, and the Baseline and intra-only profiles have no B-frames.
+     pub fn reorder_depth(&self) -> (usize, ReorderSource) {
+         if let Some(frames) = self.max_num_reorder_frames {
+-            return (frames as usize, ReorderSource::Vui);
++            // The level's bound holds for a stream that claims more, too.
++            let frames = (frames as usize).min(self.max_dpb_frames());
++            return (frames, ReorderSource::Vui);
+         }
+         if self.pic_order_cnt_type == 2 {
+             return (0, ReorderSource::PocType);
+@@ -252,7 +281,7 @@ fn skip_scaling_list(r: &mut BitReader, size: usize) -> Result<()> {
+     let mut next_scale = 8i32;
+     for _ in 0..size {
+         if next_scale != 0 {
+-            let delta = r.se()?;
++            let delta = r.se_within(-128..=127)?;
+             next_scale = (last_scale + delta + 256) % 256;
+         }
+         if next_scale != 0 {
+@@ -271,7 +300,7 @@ pub fn parse_sps(payload: &[u8]) -> Result<Sps> {
+         level_idc: r.bits(8)? as u8,
+         ..Default::default()
+     };
+-    sps.sps_id = r.ue()? as u8;
++    sps.sps_id = r.ue_up_to(31)? as u8;
+ 
+     // High-profile family carries chroma/bit-depth syntax.
+     sps.chroma_format_idc = 1;
+@@ -279,12 +308,12 @@ pub fn parse_sps(payload: &[u8]) -> Result<Sps> {
+         sps.profile_idc,
+         100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+     ) {
+-        sps.chroma_format_idc = r.ue()? as u8;
++        sps.chroma_format_idc = r.ue_up_to(3)? as u8;
+         if sps.chroma_format_idc == 3 {
+             sps.separate_colour_plane_flag = r.flag()?;
+         }
+-        sps.bit_depth_luma_minus8 = r.ue()? as u8;
+-        sps.bit_depth_chroma_minus8 = r.ue()? as u8;
++        sps.bit_depth_luma_minus8 = r.ue_up_to(6)? as u8;
++        sps.bit_depth_chroma_minus8 = r.ue_up_to(6)? as u8;
+         sps.qpprime_y_zero_transform_bypass_flag = r.flag()?;
+         sps.seq_scaling_matrix_present_flag = r.flag()?;
+         if sps.seq_scaling_matrix_present_flag {
+@@ -297,17 +326,17 @@ pub fn parse_sps(payload: &[u8]) -> Result<Sps> {
+         }
+     }
+ 
+-    sps.log2_max_frame_num_minus4 = r.ue()? as u8;
+-    sps.pic_order_cnt_type = r.ue()? as u8;
++    sps.log2_max_frame_num_minus4 = r.ue_up_to(12)? as u8;
++    sps.pic_order_cnt_type = r.ue_up_to(2)? as u8;
+     match sps.pic_order_cnt_type {
+         0 => {
+-            sps.log2_max_pic_order_cnt_lsb_minus4 = r.ue()? as u8;
++            sps.log2_max_pic_order_cnt_lsb_minus4 = r.ue_up_to(12)? as u8;
+         }
+         1 => {
+             sps.delta_pic_order_always_zero_flag = r.flag()?;
+             sps.offset_for_non_ref_pic = r.se()?;
+             sps.offset_for_top_to_bottom_field = r.se()?;
+-            let num = r.ue()?;
++            let num = r.ue_up_to(255)?;
+             for _ in 0..num {
+                 sps.offsets_for_ref_frame.push(r.se()?);
+             }
+@@ -321,10 +350,10 @@ pub fn parse_sps(payload: &[u8]) -> Result<Sps> {
+         }
+     }
+ 
+-    sps.max_num_ref_frames = r.ue()? as u8;
++    sps.max_num_ref_frames = r.ue_up_to(16)? as u8;
+     sps.gaps_in_frame_num_value_allowed_flag = r.flag()?;
+-    sps.pic_width_in_mbs_minus1 = r.ue()?;
+-    sps.pic_height_in_map_units_minus1 = r.ue()?;
++    sps.pic_width_in_mbs_minus1 = r.ue_up_to(MAX_SIDE_IN_MBS - 1)?;
++    sps.pic_height_in_map_units_minus1 = r.ue_up_to(MAX_SIDE_IN_MBS - 1)?;
+     sps.frame_mbs_only_flag = r.flag()?;
+     if !sps.frame_mbs_only_flag {
+         sps.mb_adaptive_frame_field_flag = r.flag()?;
+@@ -336,6 +365,7 @@ pub fn parse_sps(payload: &[u8]) -> Result<Sps> {
+         sps.frame_crop_right_offset = r.ue()?;
+         sps.frame_crop_top_offset = r.ue()?;
+         sps.frame_crop_bottom_offset = r.ue()?;
++        sps.check_cropping()?;
+     }
+     // The only VUI field the decoder needs is max_num_reorder_frames, which
+     // sits at the very end (in the bitstream restriction). Everything before it
+@@ -458,8 +488,8 @@ pub struct Pps {
+ pub fn parse_pps(payload: &[u8], sps_chroma_format_idc: impl Fn(u8) -> Option<u8>) -> Result<Pps> {
+     let mut r = BitReader::new(payload);
+     let mut pps = Pps {
+-        pps_id: r.ue()? as u8,
+-        sps_id: r.ue()? as u8,
++        pps_id: r.ue_up_to(255)? as u8,
++        sps_id: r.ue_up_to(31)? as u8,
+         ..Default::default()
+     };
+     pps.entropy_coding_mode_flag = r.flag()?;
+@@ -471,13 +501,14 @@ pub fn parse_pps(payload: &[u8], sps_chroma_format_idc: impl Fn(u8) -> Option<u8
+             "H.264 PPS: slice groups (FMO) are not supported".to_string(),
+         ));
+     }
+-    pps.num_ref_idx_l0_default_active_minus1 = r.ue()? as u8;
+-    pps.num_ref_idx_l1_default_active_minus1 = r.ue()? as u8;
++    pps.num_ref_idx_l0_default_active_minus1 = r.ue_up_to(31)? as u8;
++    pps.num_ref_idx_l1_default_active_minus1 = r.ue_up_to(31)? as u8;
+     pps.weighted_pred_flag = r.flag()?;
+     pps.weighted_bipred_idc = r.bits(2)? as u8;
+-    pps.pic_init_qp_minus26 = r.se()? as i8;
+-    pps.pic_init_qs_minus26 = r.se()? as i8;
+-    pps.chroma_qp_index_offset = r.se()? as i8;
++    // The QP goes as far down as the largest bit depth allows.
++    pps.pic_init_qp_minus26 = r.se_within(-62..=25)? as i8;
++    pps.pic_init_qs_minus26 = r.se_within(-26..=25)? as i8;
++    pps.chroma_qp_index_offset = r.se_within(-12..=12)? as i8;
+     pps.deblocking_filter_control_present_flag = r.flag()?;
+     pps.constrained_intra_pred_flag = r.flag()?;
+     pps.redundant_pic_cnt_present_flag = r.flag()?;
+@@ -502,7 +533,7 @@ pub fn parse_pps(payload: &[u8], sps_chroma_format_idc: impl Fn(u8) -> Option<u8
+                     }
+                 }
+             }
+-            let second_offset = r.se()? as i8;
++            let second_offset = r.se_within(-12..=12)? as i8;
+             Ok((transform_8x8, scaling, second_offset))
+         };
+         if let Ok((t8, scaling, second)) = tail() {
+@@ -596,7 +627,7 @@ pub fn parse_slice_header(nal: &NalUnit, sps: &Sps, pps: &Pps) -> Result<SliceHe
+         4 => SliceType::Si,
+         _ => unreachable!(),
+     };
+-    let pps_id = r.ue()? as u8;
++    let pps_id = r.ue_up_to(255)? as u8;
+ 
+     if sps.separate_colour_plane_flag {
+         let _colour_plane_id = r.bits(2)?;
 diff --git a/src/decoder/h264/parser_tests.rs b/src/decoder/h264/parser_tests.rs
 index 1515c0f..4e94a13 100644
 --- a/src/decoder/h264/parser_tests.rs
@@ -663,10 +891,26 @@ index 1515c0f..4e94a13 100644
 +    }
 +}
 diff --git a/src/decoder/h264/session.rs b/src/decoder/h264/session.rs
-index c78a596..4eb1ec6 100644
+index c78a596..4b31095 100644
 --- a/src/decoder/h264/session.rs
 +++ b/src/decoder/h264/session.rs
-@@ -428,9 +428,10 @@ impl H264Decoder {
+@@ -139,6 +139,15 @@ impl H264Decoder {
+             ));
+         }
+ 
++        // A decoded frame says how large its visible part is, which is taken to
++        // begin in the corner.
++        if sps.frame_crop_left_offset != 0 || sps.frame_crop_top_offset != 0 {
++            return Err(PixelForgeError::InvalidInput(
++                "H.264 decode: streams cropped at the left or the top are not supported"
++                    .to_string(),
++            ));
++        }
++
+         let std_profile = match sps.profile_idc {
+             66 => ash::vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_BASELINE,
+             77 => ash::vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_MAIN,
+@@ -428,9 +437,10 @@ impl H264Decoder {
  
          // --- Publish the frame, then retire references ---
          let (width, height) = sps.display_dimensions();
@@ -680,7 +924,7 @@ index c78a596..4eb1ec6 100644
  
          self.dpb
              .as_mut()
-@@ -727,6 +728,31 @@ fn std_level_idc(level_idc: u8) -> ash::vk::native::StdVideoH264LevelIdc {
+@@ -727,6 +737,31 @@ fn std_level_idc(level_idc: u8) -> ash::vk::native::StdVideoH264LevelIdc {
  mod tests {
      use super::*;
  
@@ -713,10 +957,10 @@ index c78a596..4eb1ec6 100644
      ///
      /// A stream signals a new resolution by resending an SPS under an id it has
 diff --git a/src/decoder/mod.rs b/src/decoder/mod.rs
-index d795adc..36db3c9 100644
+index d795adc..1310d55 100644
 --- a/src/decoder/mod.rs
 +++ b/src/decoder/mod.rs
-@@ -426,6 +426,22 @@ pub enum DecodeStatus {
+@@ -426,6 +426,23 @@ pub enum DecodeStatus {
      NeedsKeyframe,
  }
  
@@ -732,14 +976,15 @@ index d795adc..36db3c9 100644
 +    /// references there are, and so are those after it until a keyframe. Only
 +    /// an H.264 decoder says so, by `frame_num`.
 +    pub missing: bool,
-+    /// Whether the device decoded all of it. `None` where it does not say.
++    /// Whether the device decoded all of it. `None` where it does not say, see
++    /// [`DecodeSink::tells_complete`].
 +    pub complete: Option<bool>,
 +}
 +
  /// Receiving half of the decoder's frame channel.
  pub(crate) type FrameReceiver = futures_channel::mpsc::UnboundedReceiver<Result<DecodedFrame>>;
  
-@@ -435,6 +451,10 @@ pub(crate) trait DecoderApi: Send {
+@@ -435,6 +452,14 @@ pub(crate) trait DecoderApi: Send {
      fn reset(&mut self) -> Result<()>;
      fn flush(&mut self) -> Result<()>;
      fn finish(&mut self) -> Result<()>;
@@ -747,10 +992,14 @@ index d795adc..36db3c9 100644
 +    fn settle(&mut self) -> Vec<PictureReport> {
 +        Vec::new()
 +    }
++    /// Nor does it ask for a status.
++    fn tells_complete(&self) -> bool {
++        false
++    }
      fn take_frame_receiver(&mut self) -> Option<FrameReceiver>;
      fn picture_format(&self) -> Option<vk::Format>;
      /// Only PyroWave has an active-block mask.
-@@ -609,6 +629,11 @@ impl Decoder {
+@@ -609,6 +634,16 @@ impl Decoder {
          self.sink.finish()
      }
  
@@ -759,10 +1008,15 @@ index d795adc..36db3c9 100644
 +        self.sink.settle()
 +    }
 +
++    /// Whether the device reports spoiled data. See [`DecodeSink::tells_complete`].
++    pub fn tells_complete(&self) -> bool {
++        self.sink.tells_complete()
++    }
++
      /// Take the next decoded frame. See [`DecodeSource::next_frame`].
      pub fn next_frame(&mut self) -> NextFrame<'_> {
          self.source.next_frame()
-@@ -697,6 +722,17 @@ impl DecodeSink {
+@@ -697,6 +732,24 @@ impl DecodeSink {
          self.inner.finish()
      }
  
@@ -777,11 +1031,18 @@ index d795adc..36db3c9 100644
 +        self.inner.settle()
 +    }
 +
++    /// Whether the device says of a picture that it decoded all of it, in
++    /// [`PictureReport::complete`]. Without that, a picture whose data is
++    /// spoiled cannot be told from a whole one.
++    pub fn tells_complete(&self) -> bool {
++        self.inner.tells_complete()
++    }
++
      /// The Vulkan format of decoded picture images, once known.
      ///
      /// `None` until the first parameter set has been consumed (the format is
 diff --git a/src/decoder/pipeline.rs b/src/decoder/pipeline.rs
-index 6164aba..981c5f2 100644
+index 6164aba..98d8cf1 100644
 --- a/src/decoder/pipeline.rs
 +++ b/src/decoder/pipeline.rs
 @@ -45,7 +45,7 @@ use std::thread::JoinHandle;
@@ -793,7 +1054,37 @@ index 6164aba..981c5f2 100644
  use crate::error::{PixelForgeError, Result};
  use crate::video::{
      SlotSync, TimelineChain, allocate_command_buffers, create_bitstream_buffer, create_fence,
-@@ -97,8 +97,13 @@ struct WorkItem {
+@@ -80,6 +80,29 @@ pub(crate) struct DecodeSlot {
+     pub transfer_fence: vk::Fence,
+ }
+ 
++impl DecodeSlot {
++    /// Free the coded-data staging buffer, if there is one.
++    ///
++    /// # Safety
++    ///
++    /// The slot is free: no submission reads the buffer.
++    unsafe fn free_bitstream(&mut self, device: &ash::Device) {
++        unsafe {
++            if !self.bitstream_ptr.is_null() {
++                device.unmap_memory(self.bitstream_memory);
++            }
++            if self.bitstream_buffer != vk::Buffer::null() {
++                device.destroy_buffer(self.bitstream_buffer, None);
++                device.free_memory(self.bitstream_memory, None);
++            }
++        }
++        self.bitstream_ptr = std::ptr::null_mut();
++        self.bitstream_buffer = vk::Buffer::null();
++        self.bitstream_memory = vk::DeviceMemory::null();
++        self.bitstream_size = 0;
++    }
++}
++
+ /// One unit of work handed from the calling thread to the completion thread.
+ ///
+ /// A `decode` call submits one item per picture it decoded. Items are processed
+@@ -97,8 +120,13 @@ struct WorkItem {
      end_of_stream: bool,
      /// Acknowledge delivery to a caller waiting for a flush.
      delivered: Option<Sender<()>>,
@@ -807,7 +1098,7 @@ index 6164aba..981c5f2 100644
  /// Rotating set of [`DecodeSlot`]s, the timelines that order their submissions,
  /// and the completion thread that resolves futures.
  pub(crate) struct DecodePipeline {
-@@ -117,6 +122,8 @@ pub(crate) struct DecodePipeline {
+@@ -117,6 +145,8 @@ pub(crate) struct DecodePipeline {
      /// Sends submitted work to the completion thread. Dropped on shutdown.
      work_tx: Option<Sender<WorkItem>>,
      completion_thread: Option<JoinHandle<()>>,
@@ -816,7 +1107,7 @@ index 6164aba..981c5f2 100644
  }
  
  impl DecodePipeline {
-@@ -156,11 +163,14 @@ impl DecodePipeline {
+@@ -156,11 +186,14 @@ impl DecodePipeline {
          let slot_sync = Arc::new(SlotSync::new(slots.len()));
          let (work_tx, work_rx) = std::sync::mpsc::channel::<WorkItem>();
          let (frames_tx, frames_rx) = unbounded();
@@ -832,7 +1123,7 @@ index 6164aba..981c5f2 100644
              .map_err(|source| PixelForgeError::Io {
                  what: "spawning the completion thread",
                  source,
-@@ -176,6 +186,7 @@ impl DecodePipeline {
+@@ -176,6 +209,7 @@ impl DecodePipeline {
                  slot_sync,
                  work_tx: Some(work_tx),
                  completion_thread: Some(completion_thread),
@@ -840,7 +1131,7 @@ index 6164aba..981c5f2 100644
              },
              frames_rx,
          ))
-@@ -206,11 +217,16 @@ impl DecodePipeline {
+@@ -206,11 +240,16 @@ impl DecodePipeline {
      pub(crate) fn drain_submitted(&mut self) {
          // An error can leave a submission in the current slot before hand-off.
          if self.submitted_fences != [None; 2] {
@@ -858,7 +1149,48 @@ index 6164aba..981c5f2 100644
      /// Ensure the current slot's staging buffer holds at least `size` bytes.
      ///
      /// Growing destroys the old buffer, so the slot must already be free (the
-@@ -367,7 +383,7 @@ impl DecodePipeline {
+@@ -227,27 +266,31 @@ impl DecodePipeline {
+         }
+         let new_size = size.max(INITIAL_BITSTREAM_BUFFER_SIZE).next_power_of_two();
+ 
+-        if slot.bitstream_buffer != vk::Buffer::null() {
+-            unsafe {
+-                context.device().unmap_memory(slot.bitstream_memory);
+-                context.device().destroy_buffer(slot.bitstream_buffer, None);
+-                context.device().free_memory(slot.bitstream_memory, None);
+-            }
+-        }
+-
++        // SAFETY: see above.
++        unsafe { slot.free_bitstream(context.device()) };
+         let (buffer, memory) = create_bitstream_buffer(
+             context,
+             new_size,
+             vk::BufferUsageFlags::VIDEO_DECODE_SRC_KHR,
+             profile_info,
+         )?;
+-        slot.bitstream_ptr = map_bitstream_buffer(context, memory, new_size)?;
+         slot.bitstream_buffer = buffer;
+         slot.bitstream_memory = memory;
++        slot.bitstream_ptr = map_bitstream_buffer(context, memory, new_size)?;
+         slot.bitstream_size = new_size;
+         Ok(())
+     }
+ 
++    /// Free the staging buffers once nothing is in flight. Each was made for
++    /// the video profile of its session, and the next one can have another.
++    pub(crate) fn free_bitstreams(&mut self, device: &ash::Device) {
++        self.wait_all_free();
++        for slot in &mut self.slots {
++            // SAFETY: every slot is free.
++            unsafe { slot.free_bitstream(device) };
++        }
++    }
++
+     /// Submit the current slot's recorded decode without waiting for it.
+     ///
+     /// Chains onto the decode timeline so the GPU keeps decodes in decode order.
+@@ -367,7 +410,7 @@ impl DecodePipeline {
  
      /// Close off the current picture: hand its slot and frames to the
      /// completion thread and move to the next slot.
@@ -867,7 +1199,7 @@ index 6164aba..981c5f2 100644
          let slot_index = self.current_slot;
          let fences = std::mem::take(&mut self.submitted_fences);
          // Busy before the hand-off, so the completion thread cannot clear the
-@@ -379,6 +395,7 @@ impl DecodePipeline {
+@@ -379,6 +422,7 @@ impl DecodePipeline {
              frames,
              end_of_stream: false,
              delivered: None,
@@ -875,7 +1207,7 @@ index 6164aba..981c5f2 100644
          });
          self.current_slot = (self.current_slot + 1) % self.slots.len();
      }
-@@ -393,6 +410,7 @@ impl DecodePipeline {
+@@ -393,6 +437,7 @@ impl DecodePipeline {
              frames,
              end_of_stream: false,
              delivered: Some(delivered),
@@ -883,7 +1215,7 @@ index 6164aba..981c5f2 100644
          });
          completion.recv().map_err(|_| {
              PixelForgeError::Driver("decode completion thread stopped during flush".to_string())
-@@ -408,6 +426,7 @@ impl DecodePipeline {
+@@ -408,6 +453,7 @@ impl DecodePipeline {
              frames,
              end_of_stream: true,
              delivered: None,
@@ -891,7 +1223,23 @@ index 6164aba..981c5f2 100644
          });
      }
  
-@@ -457,6 +476,21 @@ impl DecodePipeline {
+@@ -438,14 +484,7 @@ impl DecodePipeline {
+ 
+         for slot in &mut self.slots {
+             unsafe {
+-                if !slot.bitstream_ptr.is_null() {
+-                    device.unmap_memory(slot.bitstream_memory);
+-                    slot.bitstream_ptr = std::ptr::null_mut();
+-                }
+-                if slot.bitstream_buffer != vk::Buffer::null() {
+-                    device.destroy_buffer(slot.bitstream_buffer, None);
+-                    device.free_memory(slot.bitstream_memory, None);
+-                }
++                slot.free_bitstream(device);
+                 device.destroy_fence(slot.decode_fence, None);
+                 device.destroy_fence(slot.transfer_fence, None);
+             }
+@@ -457,6 +496,21 @@ impl DecodePipeline {
      }
  }
  
@@ -913,7 +1261,7 @@ index 6164aba..981c5f2 100644
  /// Completion-thread body: wait for each item's fences, then send its frames on.
  ///
  /// Sending happens *before* the slot is freed, so once every slot is free every
-@@ -467,6 +501,7 @@ fn run_completion_thread(
+@@ -467,6 +521,7 @@ fn run_completion_thread(
      work_rx: Receiver<WorkItem>,
      slot_sync: Arc<SlotSync>,
      frames_tx: UnboundedSender<Result<DecodedFrame>>,
@@ -921,7 +1269,7 @@ index 6164aba..981c5f2 100644
  ) {
      let mut frames_tx = Some(frames_tx);
  
-@@ -485,6 +520,14 @@ fn run_completion_thread(
+@@ -485,6 +540,14 @@ fn run_completion_thread(
              }
          }
  
@@ -936,7 +1284,7 @@ index 6164aba..981c5f2 100644
          if let Some(tx) = &frames_tx {
              for frame in work.frames {
                  let _ = tx.unbounded_send(Ok(frame));
-@@ -502,3 +545,18 @@ fn run_completion_thread(
+@@ -502,3 +565,18 @@ fn run_completion_thread(
          }
      }
  }
@@ -955,6 +1303,41 @@ index 6164aba..981c5f2 100644
 +        assert_eq!(is_complete(1_000_331_003), Some(false));
 +    }
 +}
+diff --git a/src/decoder/plan.rs b/src/decoder/plan.rs
+index d868e46..c317e71 100644
+--- a/src/decoder/plan.rs
++++ b/src/decoder/plan.rs
+@@ -105,6 +105,7 @@ struct Caps {
+     min_bitstream_buffer_offset_alignment: u64,
+     min_bitstream_buffer_size_alignment: u64,
+     picture_access_granularity: vk::Extent2D,
++    min_coded_extent: vk::Extent2D,
+     max_coded_extent: vk::Extent2D,
+     max_dpb_slots: u32,
+     max_active_reference_pictures: u32,
+@@ -141,6 +142,7 @@ impl DecoderCommon {
+                 min_bitstream_buffer_offset_alignment: chain.min_bitstream_buffer_offset_alignment,
+                 min_bitstream_buffer_size_alignment: chain.min_bitstream_buffer_size_alignment,
+                 picture_access_granularity: chain.picture_access_granularity,
++                min_coded_extent: chain.min_coded_extent,
+                 max_coded_extent: chain.max_coded_extent,
+                 max_dpb_slots: chain.max_dpb_slots,
+                 max_active_reference_pictures: chain.max_active_reference_pictures,
+@@ -160,6 +162,14 @@ impl DecoderCommon {
+             )));
+         }
+ 
++        let min_extent = caps.min_coded_extent;
++        if coded_width < min_extent.width || coded_height < min_extent.height {
++            return Err(PixelForgeError::InvalidInput(format!(
++                "{codec} decode: stream is {}x{}, device minimum is {}x{}",
++                coded_width, coded_height, min_extent.width, min_extent.height
++            )));
++        }
++
+         // A device may report both. Coincide is preferred then, since it is
+         // what lets a picture be handed over without a copy.
+         let distinct_offered =
 diff --git a/src/encoder/h264/init.rs b/src/encoder/h264/init.rs
 index e324be4..e23b314 100644
 --- a/src/encoder/h264/init.rs

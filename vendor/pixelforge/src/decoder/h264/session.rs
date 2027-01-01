@@ -139,6 +139,15 @@ impl H264Decoder {
             ));
         }
 
+        // A decoded frame says how large its visible part is, which is taken to
+        // begin in the corner.
+        if sps.frame_crop_left_offset != 0 || sps.frame_crop_top_offset != 0 {
+            return Err(PixelForgeError::InvalidInput(
+                "H.264 decode: streams cropped at the left or the top are not supported"
+                    .to_string(),
+            ));
+        }
+
         let std_profile = match sps.profile_idc {
             66 => ash::vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_BASELINE,
             77 => ash::vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_MAIN,

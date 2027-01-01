@@ -93,6 +93,28 @@ impl<'a> BitReader<'a> {
         Ok((1u32 << leading_zeros) - 1 + suffix)
     }
 
+    /// Read `ue(v)` of a field that is at most `most`.
+    pub fn ue_up_to(&mut self, most: u32) -> Result<u32> {
+        let value = self.ue()?;
+        if value > most {
+            return Err(PixelForgeError::InvalidInput(format!(
+                "bitstream: {value} where at most {most} is allowed"
+            )));
+        }
+        Ok(value)
+    }
+
+    /// Read `se(v)` of a field that stays within `allowed`.
+    pub fn se_within(&mut self, allowed: std::ops::RangeInclusive<i32>) -> Result<i32> {
+        let value = self.se()?;
+        if !allowed.contains(&value) {
+            return Err(PixelForgeError::InvalidInput(format!(
+                "bitstream: {value} where {allowed:?} is allowed"
+            )));
+        }
+        Ok(value)
+    }
+
     /// Read a signed Exp-Golomb value. `se(v)`.
     pub fn se(&mut self) -> Result<i32> {
         let code = self.ue()?;

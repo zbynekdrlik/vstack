@@ -146,6 +146,10 @@ pub enum ReorderSource {
     Level,
 }
 
+/// The longest side of a picture in macroblocks that any level allows (clause
+/// A.3.1: the root of 8 times `MaxFS`, which is 139,264 at the highest).
+const MAX_SIDE_IN_MBS: u32 = 1055;
+
 impl Sps {
     /// Coded width in pixels (before cropping).
     pub fn coded_width(&self) -> u32 {
@@ -161,6 +165,29 @@ impl Sps {
             map_units * 2
         };
         frame_height_in_mbs * 16
+    }
+
+    /// That something of the picture is left after the cropping.
+    fn check_cropping(&self) -> Result<()> {
+        // No side is longer, in any chroma format.
+        let longest = MAX_SIDE_IN_MBS * 16;
+        let offsets = [
+            self.frame_crop_left_offset,
+            self.frame_crop_right_offset,
+            self.frame_crop_top_offset,
+            self.frame_crop_bottom_offset,
+        ];
+        let (width, height) = if offsets.iter().all(|&by| by < longest) {
+            self.display_dimensions()
+        } else {
+            (0, 0)
+        };
+        if width == 0 || height == 0 {
+            return Err(PixelForgeError::InvalidInput(format!(
+                "H.264 SPS: cropping by {offsets:?} leaves nothing of the picture"
+            )));
+        }
+        Ok(())
     }
 
     /// Display (cropped) dimensions.
@@ -193,7 +220,9 @@ impl Sps {
     /// order, and the Baseline and intra-only profiles have no B-frames.
     pub fn reorder_depth(&self) -> (usize, ReorderSource) {
         if let Some(frames) = self.max_num_reorder_frames {
-            return (frames as usize, ReorderSource::Vui);
+            // The level's bound holds for a stream that claims more, too.
+            let frames = (frames as usize).min(self.max_dpb_frames());
+            return (frames, ReorderSource::Vui);
         }
         if self.pic_order_cnt_type == 2 {
             return (0, ReorderSource::PocType);
@@ -252,7 +281,7 @@ fn skip_scaling_list(r: &mut BitReader, size: usize) -> Result<()> {
     let mut next_scale = 8i32;
     for _ in 0..size {
         if next_scale != 0 {
-            let delta = r.se()?;
+            let delta = r.se_within(-128..=127)?;
             next_scale = (last_scale + delta + 256) % 256;
         }
         if next_scale != 0 {
@@ -271,7 +300,7 @@ pub fn parse_sps(payload: &[u8]) -> Result<Sps> {
         level_idc: r.bits(8)? as u8,
         ..Default::default()
     };
-    sps.sps_id = r.ue()? as u8;
+    sps.sps_id = r.ue_up_to(31)? as u8;
 
     // High-profile family carries chroma/bit-depth syntax.
     sps.chroma_format_idc = 1;
@@ -279,12 +308,12 @@ pub fn parse_sps(payload: &[u8]) -> Result<Sps> {
         sps.profile_idc,
         100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
     ) {
-        sps.chroma_format_idc = r.ue()? as u8;
+        sps.chroma_format_idc = r.ue_up_to(3)? as u8;
         if sps.chroma_format_idc == 3 {
             sps.separate_colour_plane_flag = r.flag()?;
         }
-        sps.bit_depth_luma_minus8 = r.ue()? as u8;
-        sps.bit_depth_chroma_minus8 = r.ue()? as u8;
+        sps.bit_depth_luma_minus8 = r.ue_up_to(6)? as u8;
+        sps.bit_depth_chroma_minus8 = r.ue_up_to(6)? as u8;
         sps.qpprime_y_zero_transform_bypass_flag = r.flag()?;
         sps.seq_scaling_matrix_present_flag = r.flag()?;
         if sps.seq_scaling_matrix_present_flag {
@@ -297,17 +326,17 @@ pub fn parse_sps(payload: &[u8]) -> Result<Sps> {
         }
     }
 
-    sps.log2_max_frame_num_minus4 = r.ue()? as u8;
-    sps.pic_order_cnt_type = r.ue()? as u8;
+    sps.log2_max_frame_num_minus4 = r.ue_up_to(12)? as u8;
+    sps.pic_order_cnt_type = r.ue_up_to(2)? as u8;
     match sps.pic_order_cnt_type {
         0 => {
-            sps.log2_max_pic_order_cnt_lsb_minus4 = r.ue()? as u8;
+            sps.log2_max_pic_order_cnt_lsb_minus4 = r.ue_up_to(12)? as u8;
         }
         1 => {
             sps.delta_pic_order_always_zero_flag = r.flag()?;
             sps.offset_for_non_ref_pic = r.se()?;
             sps.offset_for_top_to_bottom_field = r.se()?;
-            let num = r.ue()?;
+            let num = r.ue_up_to(255)?;
             for _ in 0..num {
                 sps.offsets_for_ref_frame.push(r.se()?);
             }
@@ -321,10 +350,10 @@ pub fn parse_sps(payload: &[u8]) -> Result<Sps> {
         }
     }
 
-    sps.max_num_ref_frames = r.ue()? as u8;
+    sps.max_num_ref_frames = r.ue_up_to(16)? as u8;
     sps.gaps_in_frame_num_value_allowed_flag = r.flag()?;
-    sps.pic_width_in_mbs_minus1 = r.ue()?;
-    sps.pic_height_in_map_units_minus1 = r.ue()?;
+    sps.pic_width_in_mbs_minus1 = r.ue_up_to(MAX_SIDE_IN_MBS - 1)?;
+    sps.pic_height_in_map_units_minus1 = r.ue_up_to(MAX_SIDE_IN_MBS - 1)?;
     sps.frame_mbs_only_flag = r.flag()?;
     if !sps.frame_mbs_only_flag {
         sps.mb_adaptive_frame_field_flag = r.flag()?;
@@ -336,6 +365,7 @@ pub fn parse_sps(payload: &[u8]) -> Result<Sps> {
         sps.frame_crop_right_offset = r.ue()?;
         sps.frame_crop_top_offset = r.ue()?;
         sps.frame_crop_bottom_offset = r.ue()?;
+        sps.check_cropping()?;
     }
     // The only VUI field the decoder needs is max_num_reorder_frames, which
     // sits at the very end (in the bitstream restriction). Everything before it
@@ -458,8 +488,8 @@ pub struct Pps {
 pub fn parse_pps(payload: &[u8], sps_chroma_format_idc: impl Fn(u8) -> Option<u8>) -> Result<Pps> {
     let mut r = BitReader::new(payload);
     let mut pps = Pps {
-        pps_id: r.ue()? as u8,
-        sps_id: r.ue()? as u8,
+        pps_id: r.ue_up_to(255)? as u8,
+        sps_id: r.ue_up_to(31)? as u8,
         ..Default::default()
     };
     pps.entropy_coding_mode_flag = r.flag()?;
@@ -471,13 +501,14 @@ pub fn parse_pps(payload: &[u8], sps_chroma_format_idc: impl Fn(u8) -> Option<u8
             "H.264 PPS: slice groups (FMO) are not supported".to_string(),
         ));
     }
-    pps.num_ref_idx_l0_default_active_minus1 = r.ue()? as u8;
-    pps.num_ref_idx_l1_default_active_minus1 = r.ue()? as u8;
+    pps.num_ref_idx_l0_default_active_minus1 = r.ue_up_to(31)? as u8;
+    pps.num_ref_idx_l1_default_active_minus1 = r.ue_up_to(31)? as u8;
     pps.weighted_pred_flag = r.flag()?;
     pps.weighted_bipred_idc = r.bits(2)? as u8;
-    pps.pic_init_qp_minus26 = r.se()? as i8;
-    pps.pic_init_qs_minus26 = r.se()? as i8;
-    pps.chroma_qp_index_offset = r.se()? as i8;
+    // The QP goes as far down as the largest bit depth allows.
+    pps.pic_init_qp_minus26 = r.se_within(-62..=25)? as i8;
+    pps.pic_init_qs_minus26 = r.se_within(-26..=25)? as i8;
+    pps.chroma_qp_index_offset = r.se_within(-12..=12)? as i8;
     pps.deblocking_filter_control_present_flag = r.flag()?;
     pps.constrained_intra_pred_flag = r.flag()?;
     pps.redundant_pic_cnt_present_flag = r.flag()?;
@@ -502,7 +533,7 @@ pub fn parse_pps(payload: &[u8], sps_chroma_format_idc: impl Fn(u8) -> Option<u8
                     }
                 }
             }
-            let second_offset = r.se()? as i8;
+            let second_offset = r.se_within(-12..=12)? as i8;
             Ok((transform_8x8, scaling, second_offset))
         };
         if let Ok((t8, scaling, second)) = tail() {
@@ -596,7 +627,7 @@ pub fn parse_slice_header(nal: &NalUnit, sps: &Sps, pps: &Pps) -> Result<SliceHe
         4 => SliceType::Si,
         _ => unreachable!(),
     };
-    let pps_id = r.ue()? as u8;
+    let pps_id = r.ue_up_to(255)? as u8;
 
     if sps.separate_colour_plane_flag {
         let _colour_plane_id = r.bits(2)?;

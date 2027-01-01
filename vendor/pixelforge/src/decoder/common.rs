@@ -216,7 +216,7 @@ pub(crate) struct DecoderCommon {
     pub decode_queue: vk::Queue,
     pub decode_queue_family: u32,
     /// Whether the decode queue says how a decode went.
-    tells_status: bool,
+    pub tells_status: bool,
 
     pub command_pool: vk::CommandPool,
 
@@ -541,6 +541,7 @@ impl DecoderCommon {
         let Some(session) = self.session.take() else {
             return;
         };
+        self.pipeline.free_bitstreams(self.context.device());
         // Frames decoded under this session may still be alive. Their images
         // are reference counted, so dropping the session's handles here frees
         // every image nothing is holding and leaves the rest to the last frame

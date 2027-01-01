@@ -292,6 +292,10 @@ impl<C: CodecDecoder> DecoderApi for StreamDecoder<C> {
         pipeline.take_reports()
     }
 
+    fn tells_complete(&self) -> bool {
+        self.codec.common().tells_status
+    }
+
     fn take_frame_receiver(&mut self) -> Option<FrameReceiver> {
         self.codec.common_mut().frames_rx.take()
     }

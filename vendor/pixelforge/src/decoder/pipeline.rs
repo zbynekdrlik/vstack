@@ -80,6 +80,29 @@ pub(crate) struct DecodeSlot {
     pub transfer_fence: vk::Fence,
 }
 
+impl DecodeSlot {
+    /// Free the coded-data staging buffer, if there is one.
+    ///
+    /// # Safety
+    ///
+    /// The slot is free: no submission reads the buffer.
+    unsafe fn free_bitstream(&mut self, device: &ash::Device) {
+        unsafe {
+            if !self.bitstream_ptr.is_null() {
+                device.unmap_memory(self.bitstream_memory);
+            }
+            if self.bitstream_buffer != vk::Buffer::null() {
+                device.destroy_buffer(self.bitstream_buffer, None);
+                device.free_memory(self.bitstream_memory, None);
+            }
+        }
+        self.bitstream_ptr = std::ptr::null_mut();
+        self.bitstream_buffer = vk::Buffer::null();
+        self.bitstream_memory = vk::DeviceMemory::null();
+        self.bitstream_size = 0;
+    }
+}
+
 /// One unit of work handed from the calling thread to the completion thread.
 ///
 /// A `decode` call submits one item per picture it decoded. Items are processed
@@ -243,25 +266,29 @@ impl DecodePipeline {
         }
         let new_size = size.max(INITIAL_BITSTREAM_BUFFER_SIZE).next_power_of_two();
 
-        if slot.bitstream_buffer != vk::Buffer::null() {
-            unsafe {
-                context.device().unmap_memory(slot.bitstream_memory);
-                context.device().destroy_buffer(slot.bitstream_buffer, None);
-                context.device().free_memory(slot.bitstream_memory, None);
-            }
-        }
-
+        // SAFETY: see above.
+        unsafe { slot.free_bitstream(context.device()) };
         let (buffer, memory) = create_bitstream_buffer(
             context,
             new_size,
             vk::BufferUsageFlags::VIDEO_DECODE_SRC_KHR,
             profile_info,
         )?;
-        slot.bitstream_ptr = map_bitstream_buffer(context, memory, new_size)?;
         slot.bitstream_buffer = buffer;
         slot.bitstream_memory = memory;
+        slot.bitstream_ptr = map_bitstream_buffer(context, memory, new_size)?;
         slot.bitstream_size = new_size;
         Ok(())
+    }
+
+    /// Free the staging buffers once nothing is in flight. Each was made for
+    /// the video profile of its session, and the next one can have another.
+    pub(crate) fn free_bitstreams(&mut self, device: &ash::Device) {
+        self.wait_all_free();
+        for slot in &mut self.slots {
+            // SAFETY: every slot is free.
+            unsafe { slot.free_bitstream(device) };
+        }
     }
 
     /// Submit the current slot's recorded decode without waiting for it.
@@ -457,14 +484,7 @@ impl DecodePipeline {
 
         for slot in &mut self.slots {
             unsafe {
-                if !slot.bitstream_ptr.is_null() {
-                    device.unmap_memory(slot.bitstream_memory);
-                    slot.bitstream_ptr = std::ptr::null_mut();
-                }
-                if slot.bitstream_buffer != vk::Buffer::null() {
-                    device.destroy_buffer(slot.bitstream_buffer, None);
-                    device.free_memory(slot.bitstream_memory, None);
-                }
+                slot.free_bitstream(device);
                 device.destroy_fence(slot.decode_fence, None);
                 device.destroy_fence(slot.transfer_fence, None);
             }

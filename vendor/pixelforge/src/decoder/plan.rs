@@ -105,6 +105,7 @@ struct Caps {
     min_bitstream_buffer_offset_alignment: u64,
     min_bitstream_buffer_size_alignment: u64,
     picture_access_granularity: vk::Extent2D,
+    min_coded_extent: vk::Extent2D,
     max_coded_extent: vk::Extent2D,
     max_dpb_slots: u32,
     max_active_reference_pictures: u32,
@@ -141,6 +142,7 @@ impl DecoderCommon {
                 min_bitstream_buffer_offset_alignment: chain.min_bitstream_buffer_offset_alignment,
                 min_bitstream_buffer_size_alignment: chain.min_bitstream_buffer_size_alignment,
                 picture_access_granularity: chain.picture_access_granularity,
+                min_coded_extent: chain.min_coded_extent,
                 max_coded_extent: chain.max_coded_extent,
                 max_dpb_slots: chain.max_dpb_slots,
                 max_active_reference_pictures: chain.max_active_reference_pictures,
@@ -157,6 +159,14 @@ impl DecoderCommon {
             return Err(PixelForgeError::InvalidInput(format!(
                 "{codec} decode: stream is {}x{}, device maximum is {}x{}",
                 coded_width, coded_height, max_extent.width, max_extent.height
+            )));
+        }
+
+        let min_extent = caps.min_coded_extent;
+        if coded_width < min_extent.width || coded_height < min_extent.height {
+            return Err(PixelForgeError::InvalidInput(format!(
+                "{codec} decode: stream is {}x{}, device minimum is {}x{}",
+                coded_width, coded_height, min_extent.width, min_extent.height
             )));
         }
 

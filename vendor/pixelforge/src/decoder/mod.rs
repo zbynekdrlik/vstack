@@ -438,7 +438,8 @@ pub struct PictureReport {
     /// references there are, and so are those after it until a keyframe. Only
     /// an H.264 decoder says so, by `frame_num`.
     pub missing: bool,
-    /// Whether the device decoded all of it. `None` where it does not say.
+    /// Whether the device decoded all of it. `None` where it does not say, see
+    /// [`DecodeSink::tells_complete`].
     pub complete: Option<bool>,
 }
 
@@ -454,6 +455,10 @@ pub(crate) trait DecoderApi: Send {
     /// PyroWave has no reports.
     fn settle(&mut self) -> Vec<PictureReport> {
         Vec::new()
+    }
+    /// Nor does it ask for a status.
+    fn tells_complete(&self) -> bool {
+        false
     }
     fn take_frame_receiver(&mut self) -> Option<FrameReceiver>;
     fn picture_format(&self) -> Option<vk::Format>;
@@ -634,6 +639,11 @@ impl Decoder {
         self.sink.settle()
     }
 
+    /// Whether the device reports spoiled data. See [`DecodeSink::tells_complete`].
+    pub fn tells_complete(&self) -> bool {
+        self.sink.tells_complete()
+    }
+
     /// Take the next decoded frame. See [`DecodeSource::next_frame`].
     pub fn next_frame(&mut self) -> NextFrame<'_> {
         self.source.next_frame()
@@ -731,6 +741,13 @@ impl DecodeSink {
     /// Reports are kept until they are taken here.
     pub fn settle(&mut self) -> Vec<PictureReport> {
         self.inner.settle()
+    }
+
+    /// Whether the device says of a picture that it decoded all of it, in
+    /// [`PictureReport::complete`]. Without that, a picture whose data is
+    /// spoiled cannot be told from a whole one.
+    pub fn tells_complete(&self) -> bool {
+        self.inner.tells_complete()
     }
 
     /// The Vulkan format of decoded picture images, once known.
