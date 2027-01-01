@@ -283,7 +283,8 @@ pub use decode::{DecodeSink, FrameOut, FINISH_TIMEOUT};
 #[cfg(feature = "jxs")]
 mod receiver;
 // vstack#97: the receiver keeps its hold on time whatever the caller does.
-#[cfg(all(test, feature = "jxs"))]
+#[cfg(test)]
+#[cfg(feature = "jxs")]
 mod receiver_thread_tests;
 #[cfg(feature = "jxs")]
 pub use receiver::{
