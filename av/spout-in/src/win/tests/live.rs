@@ -3,12 +3,15 @@
 use super::help::{TestSender, device, fill, sender, sender_of, texture};
 use crate::win::{Live, LiveError, Seen};
 use spout_names::Entry;
-use std::sync::mpsc;
+use std::sync::mpsc::{self, TryRecvError};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use wgpu::util::TextureBlitter;
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::System::Threading::CreateEventA;
+use windows::core::s;
 
 const TARGET: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
@@ -220,7 +223,7 @@ fn thousands_of_pictures_in_a_row_are_whole() {
         let s = sender(&dev, "live-many", 320, 180);
         let mut picture = 0u32;
         // How many it takes until enough were seen depends on the computer.
-        while is_to_rest.try_recv().is_err() {
+        while is_to_rest.try_recv() == Err(TryRecvError::Empty) {
             picture += 1;
             if picture == 1000 {
                 ready.send(0).unwrap();
@@ -269,9 +272,10 @@ fn thousands_of_pictures_in_a_row_are_whole() {
 fn a_lock_that_somebody_keeps_is_passed_over_after_a_second() {
     let card = Card::open();
     let (dev, ctx) = device();
-    let s = sender(&dev, "live-kept", 320, 180);
+    // Not only letters of English: the lock has the bytes of the name in its own.
+    let s = sender(&dev, "live-kept žltý", 320, 180);
     fill(&ctx, &s.tex, 320, 180, 90);
-    let mut live = Live::follow(&card.device, "live-kept").unwrap();
+    let mut live = Live::follow(&card.device, "live-kept žltý").unwrap();
     s.keep_the_lock(|| {
         let begin = Instant::now();
         while begin.elapsed() < Duration::from_millis(900) {
@@ -282,6 +286,38 @@ fn a_lock_that_somebody_keeps_is_passed_over_after_a_second() {
         assert_eq!(card.draw(&mut live), ([320, 180], vec![[90; 4]; 320 * 180]));
     });
     s.write(&dev, &ctx, || fill(&ctx, &s.tex, 320, 180, 180));
+    arrives(&mut live);
+}
+
+#[test]
+fn a_sender_that_writes_its_entry_is_not_waited_for() {
+    let card = Card::open();
+    let (dev, ctx) = device();
+    let s = sender(&dev, "live-entry", 320, 180);
+    fill(&ctx, &s.tex, 320, 180, 90);
+    let mut live = Live::follow(&card.device, "live-entry").unwrap();
+    s.keep_the_entry(|| arrives(&mut live));
+}
+
+/// Something else has the name, or the entry may not be read. Who draws has to know that there is no
+/// sender, or its last picture stays for good.
+#[test]
+fn an_entry_that_cannot_be_read_is_no_sender() {
+    let card = Card::open();
+    let (dev, ctx) = device();
+    let s = sender(&dev, "live-odd", 320, 180);
+    fill(&ctx, &s.tex, 320, 180, 90);
+    let mut live = Live::follow(&card.device, "live-odd").unwrap();
+    arrives(&mut live);
+    drop(s);
+    let event = unsafe { CreateEventA(None, true, false, s!("live-odd")) }.unwrap();
+    for _ in 0..3 {
+        assert_eq!(live.look().unwrap(), Seen::Nothing);
+    }
+    assert!(live.newest().is_some());
+    unsafe { CloseHandle(event) }.unwrap();
+    let s = sender(&dev, "live-odd", 320, 180);
+    fill(&ctx, &s.tex, 320, 180, 180);
     arrives(&mut live);
 }
 

@@ -1,6 +1,6 @@
 //! A sender of Spout inside the test.
 
-use spout_names::{Entry, FIELD, LIST, lock_of_the_picture};
+use spout_names::{Entry, FIELD, LIST, lock_of, lock_of_the_picture};
 use std::ffi::CString;
 use std::sync::mpsc;
 use windows::Win32::Foundation::{
@@ -11,8 +11,8 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::IDXGIResource;
 use windows::Win32::System::Memory::*;
-use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
-use windows::core::{BOOL, Interface, PCSTR, PCWSTR};
+use windows::Win32::System::Threading::{CreateMutexA, ReleaseMutex, WaitForSingleObject};
+use windows::core::{BOOL, Interface, PCSTR};
 
 /// The software card that every Windows has.
 pub fn device() -> (ID3D11Device, ID3D11DeviceContext) {
@@ -132,9 +132,30 @@ impl Drop for Turn {
     }
 }
 
+/// Named by its bytes, as the library of Spout does it.
 fn mutex(name: &str) -> HANDLE {
-    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
-    unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())).unwrap() }
+    let name = CString::new(name).unwrap();
+    unsafe { CreateMutexA(None, false, PCSTR(name.as_ptr().cast())).unwrap() }
+}
+
+/// Another thread has this lock as long as `meanwhile` runs.
+fn keep(lock: HANDLE, meanwhile: impl FnOnce()) {
+    let lock = lock.0 as usize;
+    let (has, is_kept) = mpsc::channel();
+    let (done, is_done) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let lock = HANDLE(lock as *mut _);
+            let got = unsafe { WaitForSingleObject(lock, 10_000) };
+            has.send(got == WAIT_OBJECT_0).unwrap();
+            // Also when `meanwhile` panics.
+            let _ = is_done.recv();
+            unsafe { ReleaseMutex(lock).unwrap() };
+        });
+        assert!(is_kept.recv().unwrap());
+        let _done = done;
+        meanwhile();
+    });
 }
 
 /// It is gone for everybody when it is dropped.
@@ -142,6 +163,8 @@ pub struct TestSender {
     _info: Mapping,
     _names: Mapping,
     mutex: HANDLE,
+    /// That of its entry.
+    of_the_entry: HANDLE,
     pub tex: ID3D11Texture2D,
     /// Last: given back when the mappings are gone.
     _turn: Turn,
@@ -186,29 +209,20 @@ impl TestSender {
             _info: mapping(name, &info),
             _names: mapping(LIST, &names),
             mutex: mutex(&lock_of_the_picture(name)),
+            of_the_entry: mutex(&lock_of(name)),
             tex,
             _turn: turn,
         }
     }
 
-    /// Another thread has the lock of the pictures as long as `meanwhile` runs.
+    /// Somebody has the lock of the pictures as long as `meanwhile` runs.
     pub fn keep_the_lock(&self, meanwhile: impl FnOnce()) {
-        let lock = self.mutex.0 as usize;
-        let (has, is_kept) = mpsc::channel();
-        let (done, is_done) = mpsc::channel::<()>();
-        std::thread::scope(|scope| {
-            scope.spawn(move || {
-                let lock = HANDLE(lock as *mut _);
-                let got = unsafe { WaitForSingleObject(lock, 10_000) };
-                has.send(got == WAIT_OBJECT_0).unwrap();
-                // Also when `meanwhile` panics.
-                let _ = is_done.recv();
-                unsafe { ReleaseMutex(lock).unwrap() };
-            });
-            assert!(is_kept.recv().unwrap());
-            let _done = done;
-            meanwhile();
-        });
+        keep(self.mutex, meanwhile);
+    }
+
+    /// The same with the lock of the entry, which the sender has while it writes its entry.
+    pub fn keep_the_entry(&self, meanwhile: impl FnOnce()) {
+        keep(self.of_the_entry, meanwhile);
     }
 
     /// Does `work` as the library of Spout writes a picture: nobody else reads meanwhile, and the
@@ -241,6 +255,7 @@ impl Drop for TestSender {
     fn drop(&mut self) {
         unsafe {
             let _ = CloseHandle(self.mutex);
+            let _ = CloseHandle(self.of_the_entry);
         }
     }
 }
