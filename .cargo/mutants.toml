@@ -37,6 +37,9 @@ exclude_globs = [
   # vstack#220, only Windows compiles it: the questions to Windows and to the library of Spout. The job
   # `Spout on Windows` runs them; what they decide is beside them, mutated and tested here.
   "av/spout/src/win.rs", "av/spout/src/win/**",
+  # vstack#223: writes films for the tests of this crate and of the programs that show them; the other
+  # is a tool for eyes.
+  "av/film/src/write.rs", "av/film/examples/**",
   # vstack#131: another author's code, unchanged but for vendor/pixelforge.patch, which the card's
   # tests run.
   "vendor/pixelforge/**",
@@ -68,6 +71,11 @@ exclude_re = [
   '^av/compute/src/memory\.rs:[0-9]+:[0-9]+: replace \| with \^ in Place::flags$',
   # vstack#202: the same with the flags of mlockall.
   '^rig/memory/src/lib\.rs:[0-9]+:[0-9]+: replace \| with \^ in lock$',
+  # vstack#223, equivalent: bits side by side that have none in common.
+  '^av/film/src/small\.rs:[0-9]+:[0-9]+: replace \| with \^ in (points_of|average)$',
+  '^av/film/src/player\.rs:[0-9]+:[0-9]+: replace \| with \^ in place$',
+  # vstack#223: only how often a trouble is written into the log.
+  '^av/film/src/player\.rs:[0-9]+:[0-9]+: delete ! in read$',
   # vstack#151, device-bound (not equivalent: CI has no sound card): the calls into ALSA.
   # What is made of their answers is tested with a stand-in, and the way
   # through the real library with its `file` device.

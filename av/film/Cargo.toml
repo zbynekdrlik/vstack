@@ -1,0 +1,19 @@
+[package]
+name = "film-source"
+version.workspace = true
+# It was written in this edition (wall-songs); the workspace has an older one.
+edition = "2024"
+description = "Films in Resolume's DXV3 and photos as sources of pictures: textures that a graphics card reads by itself (vstack#223, from wall-songs)"
+license.workspace = true
+publish = false
+
+[features]
+# Writes small films, for the tests of the programs that show them.
+write = []
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+tracing = "0.1"
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -169,7 +169,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "av-capture"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "anyhow",
  "rig-core",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "av-ndi"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "anyhow",
  "av-capture",
@@ -380,7 +380,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "burn-geom"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "crc",
  "image",
@@ -424,7 +424,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "camera-box-jxs"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "libc",
  "rig-core",
@@ -435,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "card-compute"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "ash",
  "naga",
@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "card-encode"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "card-compute",
  "card-share",
@@ -458,7 +458,7 @@ dependencies = [
 
 [[package]]
 name = "card-share"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "ash",
  "libc",
@@ -1007,6 +1007,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "film-source"
+version = "2.16.0"
+dependencies = [
+ "image",
+ "tracing",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1052,7 +1060,7 @@ dependencies = [
 
 [[package]]
 name = "frame-tap"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "rustix 1.1.6",
  "tempfile",
@@ -1188,7 +1196,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "grid-source"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "anyhow",
  "camera-box-jxs",
@@ -1459,6 +1467,8 @@ dependencies = [
  "moxcms",
  "num-traits",
  "png",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -1626,7 +1636,7 @@ dependencies = [
 
 [[package]]
 name = "jxs-recv-ffi"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "camera-box-jxs",
  "jxs-send-ffi",
@@ -1637,7 +1647,7 @@ dependencies = [
 
 [[package]]
 name = "jxs-send-ffi"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "camera-box-jxs",
  "rig-core",
@@ -1867,7 +1877,7 @@ dependencies = [
 
 [[package]]
 name = "ndi-output"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "anyhow",
  "av-capture",
@@ -2282,7 +2292,7 @@ dependencies = [
 
 [[package]]
 name = "preview-layout"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2335,7 +2345,7 @@ checksum = "9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f"
 
 [[package]]
 name = "qpsk-marker"
-version = "2.15.0"
+version = "2.16.0"
 
 [[package]]
 name = "qrcode"
@@ -2455,7 +2465,7 @@ dependencies = [
 
 [[package]]
 name = "recording-file"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "jiff",
  "oxideav-core",
@@ -2497,7 +2507,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "rig-computer"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "nvml-wrapper",
  "tempfile",
@@ -2507,7 +2517,7 @@ dependencies = [
 
 [[package]]
 name = "rig-core"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "libc",
  "tracing",
@@ -2515,7 +2525,7 @@ dependencies = [
 
 [[package]]
 name = "rig-memory"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "rustix 1.1.6",
  "tempfile",
@@ -2526,7 +2536,7 @@ dependencies = [
 
 [[package]]
 name = "rig-service"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2856,7 +2866,7 @@ dependencies = [
 
 [[package]]
 name = "spout-out"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "cc",
  "thiserror 2.0.21",
@@ -2884,7 +2894,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "svt-jpegxs-sys"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "cmake",
  "libc",
@@ -3330,7 +3340,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vcapture"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "alsa",
  "anyhow",
@@ -3368,7 +3378,7 @@ dependencies = [
 
 [[package]]
 name = "vdisplay"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "anyhow",
  "av-ndi",
@@ -3396,7 +3406,7 @@ dependencies = [
 
 [[package]]
 name = "vdisplay-config"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "rig-service",
  "serde",
@@ -3500,7 +3510,7 @@ dependencies = [
 
 [[package]]
 name = "web-source"
-version = "2.15.0"
+version = "2.16.0"
 dependencies = [
  "anyhow",
  "tempfile",
@@ -3905,3 +3915,18 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zune-core"
+version = "0.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a0c9618cb48dd637f299644aee840956c4e0a4c758e53740bed4f0a780c595a"
+
+[[package]]
+name = "zune-jpeg"
+version = "0.5.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e39092388c778273591853da532df6a144145767ed5e4f7ab7c909e1bd59ca15"
+dependencies = [
+ "zune-core",
+]
