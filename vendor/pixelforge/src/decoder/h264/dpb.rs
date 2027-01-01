@@ -273,19 +273,21 @@ impl DecodeDpb {
 
         let mut expected_poc = 0i32;
         if abs_frame_num > 0 {
-            let cycle: i32 = sps.offsets_for_ref_frame.iter().sum();
+            // The offsets can have any size, and only their sum is bounded. A
+            // stream that breaks the bound gets a wrong order, not a panic.
+            let offsets = &sps.offsets_for_ref_frame;
+            let sum = |offsets: &[i32]| offsets.iter().fold(0i32, |a, &b| a.wrapping_add(b));
             let poc_cycle_cnt = (abs_frame_num - 1) / num_in_cycle;
             let frame_num_in_cycle = (abs_frame_num - 1) % num_in_cycle;
-            expected_poc = poc_cycle_cnt * cycle;
-            for i in 0..=frame_num_in_cycle {
-                expected_poc += sps.offsets_for_ref_frame[i as usize];
-            }
+            expected_poc = poc_cycle_cnt
+                .wrapping_mul(sum(offsets))
+                .wrapping_add(sum(&offsets[..=frame_num_in_cycle as usize]));
         }
         if !is_reference {
-            expected_poc += sps.offset_for_non_ref_pic;
+            expected_poc = expected_poc.wrapping_add(sps.offset_for_non_ref_pic);
         }
 
-        expected_poc + header.delta_pic_order_cnt[0]
+        expected_poc.wrapping_add(header.delta_pic_order_cnt[0])
     }
 
     /// POC type 2 (8.2.1.3): POC is a direct function of frame_num (decode order).

@@ -23,6 +23,8 @@
   the standard where they are read (0.16.0 counts on with what it gets, and holds back as many pictures
   as a stream claims), streams cropped at the left or the top are refused (0.16.0 shows the wrong part),
   so are those smaller than the card decodes, and the buffers of the coded data go with their session.
+  Another PPS only replaces the parameters of the session (0.16.0 begins a new session and loses every
+  reference), and scaling matrices in a PPS without 8x8 blocks are seen and refused.
 - **It stays in this repository** (owner, 26.12.2026, vstack#131) and is not offered: this machine's
   GitHub account can only read the author's project. 0.18.1 has none of the three changes.
 

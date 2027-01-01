@@ -60,6 +60,16 @@ impl<'a> BitReader<'a> {
         Ok(bit as u32)
     }
 
+    /// Whether there is more before the stop bit, the last 1 of the payload.
+    /// `more_rbsp_data()` in spec notation.
+    pub fn more_data(&self) -> bool {
+        let Some(last) = self.data.iter().rposition(|&byte| byte != 0) else {
+            return false;
+        };
+        let stop_bit = (last, 7 - self.data[last].trailing_zeros());
+        (self.byte_pos, self.bit_pos) < stop_bit
+    }
+
     /// Read `n` bits (n <= 32) as an unsigned value. `u(n)` in spec notation.
     pub fn bits(&mut self, n: u32) -> Result<u32> {
         debug_assert!(n <= 32);

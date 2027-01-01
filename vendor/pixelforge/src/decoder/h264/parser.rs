@@ -150,6 +150,9 @@ pub enum ReorderSource {
 /// A.3.1: the root of 8 times `MaxFS`, which is 139,264 at the highest).
 const MAX_SIDE_IN_MBS: u32 = 1055;
 
+/// So many numbers `frame_num` has at most before it begins again.
+const MAX_FRAME_NUM: u32 = 1 << 16;
+
 impl Sps {
     /// Coded width in pixels (before cropping).
     pub fn coded_width(&self) -> u32 {
@@ -513,34 +516,28 @@ pub fn parse_pps(payload: &[u8], sps_chroma_format_idc: impl Fn(u8) -> Option<u8
     pps.constrained_intra_pred_flag = r.flag()?;
     pps.redundant_pic_cnt_present_flag = r.flag()?;
 
-    // Optional trailing fields (present in High profile streams). Detect by
-    // attempting to read; `more_rbsp_data` is approximated by whether reads
-    // succeed and the stop bit hasn't been consumed. We conservatively try and
-    // fall back to defaults on end-of-data.
+    // Fields at the end that High profile streams can have.
     pps.second_chroma_qp_index_offset = pps.chroma_qp_index_offset;
-    if let Ok(transform_8x8) = r.flag() {
-        // Distinguish real data from the RBSP stop bit: the stop bit is a `1`
-        // followed only by zero padding. If everything after this flag fails to
-        // parse, treat it as the stop bit.
-        let mut tail = || -> Result<(bool, bool, i8)> {
-            let scaling = r.flag()?;
-            if scaling {
-                let chroma_idc = sps_chroma_format_idc(pps.sps_id).unwrap_or(1);
-                let count = 6 + if chroma_idc == 3 { 6 } else { 2 };
-                for i in 0..count {
-                    if r.flag()? {
-                        skip_scaling_list(&mut r, if i < 6 { 16 } else { 64 })?;
-                    }
+    if r.more_data() {
+        pps.transform_8x8_mode_flag = r.flag()?;
+        pps.pic_scaling_matrix_present_flag = r.flag()?;
+        if pps.pic_scaling_matrix_present_flag {
+            // Those for 8x8 blocks are there only with such blocks.
+            let large = match (
+                pps.transform_8x8_mode_flag,
+                sps_chroma_format_idc(pps.sps_id),
+            ) {
+                (false, _) => 0,
+                (true, Some(3)) => 6,
+                (true, _) => 2,
+            };
+            for i in 0..6 + large {
+                if r.flag()? {
+                    skip_scaling_list(&mut r, if i < 6 { 16 } else { 64 })?;
                 }
             }
-            let second_offset = r.se_within(-12..=12)? as i8;
-            Ok((transform_8x8, scaling, second_offset))
-        };
-        if let Ok((t8, scaling, second)) = tail() {
-            pps.transform_8x8_mode_flag = t8;
-            pps.pic_scaling_matrix_present_flag = scaling;
-            pps.second_chroma_qp_index_offset = second;
         }
+        pps.second_chroma_qp_index_offset = r.se_within(-12..=12)? as i8;
     }
 
     Ok(pps)
@@ -827,13 +824,13 @@ fn parse_dec_ref_pic_marking(r: &mut BitReader, is_idr: bool) -> Result<RefPicMa
         let op = match op {
             0 => return Ok(marking),
             1 => Mmco::ForgetShort {
-                difference_of_pic_nums_minus1: r.ue()?,
+                difference_of_pic_nums_minus1: r.ue_up_to(MAX_FRAME_NUM - 1)?,
             },
             2 => Mmco::ForgetLong {
                 long_term_pic_num: r.ue()?,
             },
             3 => Mmco::ShortToLong {
-                difference_of_pic_nums_minus1: r.ue()?,
+                difference_of_pic_nums_minus1: r.ue_up_to(MAX_FRAME_NUM - 1)?,
                 long_term_frame_idx: r.ue()?,
             },
             4 => Mmco::MaxLongTermIdx {

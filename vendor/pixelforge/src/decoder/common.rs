@@ -349,6 +349,24 @@ impl DecoderCommon {
             .ok_or_else(|| PixelForgeError::InvalidInput("decode: no active session".to_string()))
     }
 
+    /// Give the active session other parameters, which `make_params` builds.
+    /// Its references stay.
+    pub fn replace_session_params(
+        &mut self,
+        make_params: impl FnOnce(&Self, vk::VideoSessionKHR) -> Result<vk::VideoSessionParametersKHR>,
+    ) -> Result<()> {
+        let params = make_params(self, self.session()?.session)?;
+        // Those in flight still use the old ones.
+        self.pipeline.wait_all_free();
+        let session = self.session.as_mut().expect("there is one, see above");
+        let old = std::mem::replace(&mut session.session_params, params);
+        unsafe {
+            self.video_queue_fn
+                .destroy_video_session_parameters(old, None);
+        }
+        Ok(())
+    }
+
     /// Create the session, its DPB images and (when needed) a distinct output
     /// image, replacing any existing one.
     ///

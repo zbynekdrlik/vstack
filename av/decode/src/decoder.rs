@@ -135,7 +135,8 @@ impl CardDecoder {
     /// with the stream is an [`Outcome`].
     ///
     /// It waits for the card's decoder for as long as the driver lets it work. A program that has to
-    /// go on meanwhile calls this in a thread or a process that it can do without.
+    /// go on when that hangs decodes in a process of its own and ends it. A thread would keep the name
+    /// of the share.
     pub fn decode(&mut self, unit: &[u8], due_ns: Option<i64>) -> Result<Outcome, DecodeError> {
         let parts = self.parts.as_mut().filter(|_| !self.ended);
         let parts = parts.ok_or(DecodeError::Ended)?;

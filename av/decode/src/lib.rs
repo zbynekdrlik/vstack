@@ -40,13 +40,14 @@
 //! **What is shown:** streams with 8 bits in 4:2:0, Baseline to High, in whole frames (their blocks
 //! can be in fields), without scaling matrices of their own and cropped only at the right and the
 //! bottom. Another one is [`Damage::Unreadable`], with the reason. The stream may change its size
-//! and its parameter sets at any key picture; between two it loses what its pictures are made from,
-//! which is said. The picture always fills the share, by the mean of the area that each new sample
-//! covers. Colours are handed on as they are: for `card-encode`'s streams BT.709, limited range.
+//! at any key picture. The picture always fills the share, by the mean of the area that each new
+//! sample covers. Colours are handed on as they are: for `card-encode`'s streams BT.709, limited
+//! range.
 //!
-//! **Without delay.** [`CardDecoder::decode`] returns when the picture is offered. With B pictures,
-//! one comes out with a later unit, and also in a stream that could have them and does not say that
-//! it has none (`max_num_reorder_frames`). The streams of `card-encode` say so.
+//! **Without delay.** [`CardDecoder::decode`] returns when the picture is offered. That holds for a
+//! stream that says that it has no B pictures (`max_num_reorder_frames`), as those of `card-encode`
+//! do. In another one a picture can come out up to 16 units later, those held back come out together
+//! at the next key picture, and the last ones of a stream not at all.
 //!
 //! **The card.** It opens one for itself, and nothing in this interface is `unsafe`. Only the loss
 //! of the card ends it ([`DecodeError`]). The library that decodes is pixelforge, a copy in this

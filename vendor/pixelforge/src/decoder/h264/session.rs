@@ -172,10 +172,8 @@ impl H264Decoder {
         // Reuse the session only when the parameter sets are the same ones, not
         // merely the same ids: an SPS may be resent with different content
         // under an id it has already used.
-        if self.common.session.is_some()
-            && self.active_sps.as_ref() == Some(sps)
-            && self.active_pps.as_ref() == Some(pps)
-        {
+        let same_sps = self.common.session.is_some() && self.active_sps.as_ref() == Some(sps);
+        if same_sps && self.active_pps.as_ref() == Some(pps) {
             return Ok(());
         }
 
@@ -188,6 +186,16 @@ impl H264Decoder {
                 "H.264 decode: streams with explicit scaling matrices are not supported"
                     .to_string(),
             ));
+        }
+
+        // Every picture can have another PPS, and is made from those before it
+        // all the same.
+        if same_sps {
+            self.common.replace_session_params(|common, session| {
+                Self::build_session_params(common, session, sps, pps)
+            })?;
+            self.active_pps = Some(pps.clone());
+            return Ok(());
         }
 
         let (profile, chroma_format, bit_depth) = Self::profile_for(sps)?;
