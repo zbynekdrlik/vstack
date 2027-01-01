@@ -10,6 +10,7 @@ Shared video libraries. Start with `docs/HANDOVER.md`.
 - card share: pictures on the graphics card for other programs (av/share, vstack#131), its tests on a real card → `.claude/rules/card-share.md` (auto-loads on its `paths:`)
 - Spout: pictures for and from other programs on the same Windows computer (av/spout sends, av/spout-in receives, vstack#220, #223), the Windows tests → `.claude/rules/spout.md` (auto-loads on its `paths:`)
 - layers: films, letters and live pictures put together into one on the graphics card (av/layers, vstack#223) → its documentation in `av/layers/src/lib.rs`
+- a card for a program that draws with wgpu (av/gpu-card) and letters for it (av/lettering, vstack#223) → the documentation in their `src/lib.rs`
 - films and photos: Resolume's DXV3, JPG and PNG as textures for a card (av/film, vstack#223) → `.claude/rules/films.md` (auto-loads on its `paths:`)
 - card encode: H.264 and H.265 written on the graphics card (av/encode, vstack#131), its tests and measurements on a real card → `.claude/rules/card-encode.md` (auto-loads on its `paths:`)
 - card compute: compute shaders on the graphics card (av/compute, vstack#194), its tests under the validation layer → `.claude/rules/card-compute.md` (auto-loads on its `paths:`)

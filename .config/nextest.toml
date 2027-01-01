@@ -17,7 +17,7 @@ card = { max-threads = 1 }
 
 [[profile.default.overrides]]
 platform = "cfg(windows)"
-filter = "package(layers) & kind(test)"
+filter = "package(gpu-card) | package(layers) & kind(test)"
 test-group = "card"
 
 # cargo-mutants runs each mutant under this profile (NEXTEST_PROFILE=mutants, set in CI and in
