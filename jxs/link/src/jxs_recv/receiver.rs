@@ -274,17 +274,20 @@ pub(crate) fn report_decode_us(
 /// not yet begun, the oldest is dropped and counted (`dropped_unread`): a caller that stops
 /// polling never makes the receiver thread hold more than a few frames.
 ///
-/// With a hold it goes only when its time is up (vstack#225): when nothing is left any more of the
+/// With a hold it goes only when its time is up (vstack#225): when only [`FEED_DECODE`] is left of the
 /// reserve it came with, and not before [`FEED_LEAST`]. All the whole frames behind one with a gap
 /// come at once, at its deadline, and the k-th of them has k frame intervals left: who decodes one in
-/// less than that loses none. A caller that stops polling makes the receiver hold as many frames as
-/// come in the reserve.
+/// 25 ms or less loses none. A caller that stops polling makes the receiver hold as many frames as
+/// come in the reserve. One that is too slow for good gets each frame as late as the reserve allows,
+/// which is in time for a pin that covers the reserve, and not as soon as it could.
 pub const MAX_FEED_FRAMES: usize = 3;
 /// How long every frame may wait for the caller, also when nothing is left of its reserve: as long as
 /// [`MAX_FEED_FRAMES`] take to arrive. It is not added to the reserve: a frame that is decoded after
 /// it counts as late in the report, and the sender would lower the quality because a caller was busy.
 const FEED_LEAST: Duration =
     Duration::from_millis(MAX_FEED_FRAMES as u64 * 1_000 / jxs_link::JXS_FPS);
+/// What is left of its reserve for the decode of a frame that is taken at the last moment.
+const FEED_DECODE: Duration = Duration::from_millis(1_000 / jxs_link::JXS_FPS);
 /// Packet buffers kept for reuse between the receiver thread and the caller.
 const MAX_SPARE_PACKETS: usize = 1024;
 /// The pause after a failed receive before the receiver thread tries again (a socket error
@@ -325,9 +328,10 @@ impl FeedFrame {
     /// The assembler has finished it.
     fn end(&mut self, report: &FrameReport, epoch: u64, now: Instant) {
         self.done = Some((*report, epoch));
-        self.keep_until = report
-            .reserve_left_ns
-            .map(|left| now + Duration::from_nanos(left).max(FEED_LEAST));
+        self.keep_until = report.reserve_left_ns.map(|left| {
+            let left = Duration::from_nanos(left).saturating_sub(FEED_DECODE);
+            now + left.max(FEED_LEAST)
+        });
     }
 }
 
@@ -1376,6 +1380,8 @@ impl JxsReceiver {
             if let Some(e) = f.error.take() {
                 return Err(e);
             }
+            // after a caller's stall, also when nothing comes any more that would drop them
+            f.drop_excess(Instant::now());
             if let Some(got) = take_front(&mut f, &mut self.taken) {
                 return Ok(Some(got));
             }

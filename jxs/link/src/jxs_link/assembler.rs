@@ -30,9 +30,10 @@
 //! whole slices that were only not coded yet. A slice is asked at most
 //! `rounds` times, `retry_ns` apart. At the deadline what is still missing is handed on as lost
 //! and concealed exactly as without a hold. The "newer frame complete" give-up rule is off in
-//! hold mode, but for the first frame after the start when its beginning went by before the
-//! receiver listened: nobody completes it, and the whole ones behind it would wait for the whole of
-//! `R` (vstack#225). The slot count bounds the frames held. `R` never changes while running.
+//! hold mode, but for the first frame after an open, a resync or a flush when its first datagram
+//! never came: its beginning went by before the receiver listened, a sender does not resend half a
+//! frame, and the whole ones behind it would wait for the whole of `R` (vstack#225). Nothing of it is
+//! asked for. The slot count bounds the frames held. `R` never changes while running.
 
 use super::resend::{ResendRequest, Want};
 use super::sender_state::{intervals, SenderSays, SenderState, Told};
@@ -181,6 +182,12 @@ impl Slot {
 
     fn all_complete(&self) -> bool {
         self.complete == self.count
+    }
+
+    /// Whether its beginning went by before the receiver listened (`first` = no frame was finished
+    /// since it does). Nobody completes such a frame: its half is too much for a resend (vstack#225).
+    fn cut_short(&self, first: bool) -> bool {
+        (self.joined || first) && !self.from_start
     }
 
     /// [`FrameReport::missing_dgrams`].
@@ -375,7 +382,11 @@ impl FrameAssembler {
             .filter(|s| s.active)
             .map(|s| s.timecode)
             .max();
+        let first = self.last_done.is_none();
         for slot in self.slots.iter_mut().filter(|s| s.active) {
+            if slot.cut_short(first) {
+                continue;
+            }
             // a newer frame arriving ends this one's sending; quiet is the last frame's fallback
             let quiet =
                 newest_tc.is_some_and(|t| t > slot.timecode) || now >= slot.last_ns + hold.quiet_ns;
@@ -631,9 +642,8 @@ impl FrameAssembler {
             // start also went by before the receiver listened (vstack#52).
             let joined = self.slots[old].joined || self.last_done.is_none();
             let due_ns = self.hold.map(|h| h.deadline_ns(self.slots[old].first_ns));
-            // Held until its deadline, never given up for a newer frame: but the one joined in its
-            // middle, which a sender does not complete any more (vstack#225).
-            let waits = due_ns.is_some() && (!joined || self.slots[old].from_start);
+            // held until its deadline, never given up for a newer frame
+            let waits = due_ns.is_some() && !self.slots[old].cut_short(self.last_done.is_none());
             let newer_complete = || {
                 let mut others = self.slots.iter().enumerate().filter(|(i, _)| *i != old);
                 others.any(|(_, s)| s.active && s.all_complete())
