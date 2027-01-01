@@ -66,7 +66,9 @@ Proposed by a session, not yet asked for by the owner: nothing.
 
 From wall-songs `df51e9d` (vstack#220, on airuleset's decision in wall-songs#112): `av/spout` (crate `spout-out`: pictures for other programs on the same Windows computer over Spout, with the library of Spout 2.007.017 unchanged in `vendor/spout2`). Its rules come from songplayer's `crates/sp-gpu`. What vstack mended after that is in the log of vstack#220. Until wall-songs and songplayer have taken it from the tag, a fault found in one of the copies goes on vstack#220.
 
-From wall-songs `885b8d2` (vstack#223, asked for by wall-bridge on the owner's word): `av/film` (crate `film-source`: films in Resolume's DXV3, JPG and PNG as textures for a card), wall-songs' `ws-loops`. New is that who opens a photo says how large the canvas is; before it was 1920 x 1080 for everybody. Until wall-songs has taken it from the tag, a fault found in one of the copies goes on vstack#223.
+From wall-songs `885b8d2` (vstack#223, asked for by wall-bridge on the owner's word): `av/film` (crate `film-source`: films in Resolume's DXV3, JPG and PNG as textures for a card), wall-songs' `ws-loops`. New is that who opens a photo says how large the canvas is; before it was 1920 x 1080 for everybody. wall-songs has it from the tag since 1.10.6 and has no copy any more.
+
+From wall-songs `3c1c78e` (vstack#223): `av/stream` (crate `ndi-stream`: pictures out over NDI from a program on Windows), wall-songs' `ws-ndi` without `route`, `sight`, `pulse` and `beat`, which stay there. New are the port that a stream can ask for and a turn that also programs of different users share. Until wall-songs has taken it from the tag, a fault found in one of the copies goes on vstack#223.
 
 ## Knowledge left in other projects
 

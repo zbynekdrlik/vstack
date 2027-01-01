@@ -113,6 +113,8 @@ jobs:
         run: cargo nextest run --locked -p spout-out
       - name: Run tests (film-source)
         run: cargo nextest run --locked -p film-source --all-features
+      - name: Run tests (ndi-stream)
+        run: cargo nextest run --locked -p ndi-stream
       - name: Run tests (card-encode)
         run: cargo nextest run --locked -p card-encode --all-features
       - name: Run tests (card-compute)
@@ -384,10 +386,13 @@ jobs:
           key: spout-windows
       - uses: taiki-e/install-action@cargo-nextest
       - name: Clippy
-        run: cargo clippy -p spout-out --all-targets --locked -- -D warnings
+        run: cargo clippy -p spout-out -p ndi-stream --all-targets --locked -- -D warnings
       # All of them, also after a failure: nothing else shows what is wrong on Windows.
       - name: The sender with a receiver
         run: cargo nextest run --locked -p spout-out --no-fail-fast
+      # vstack#223: in this job for the sake of one start of Windows. A stand-in takes the place of NDI.
+      - name: NDI streams
+        run: cargo nextest run --locked -p ndi-stream --no-fail-fast
 
   mutants-shard:
     name: Mutation Testing (diff) shard ${{ matrix.shard }} of 0-7

@@ -1,0 +1,107 @@
+//! Where a source is found again.
+//!
+//! NDI gives a source the first free port, and a receiver that has lost its source goes back to
+//! the port where it was. When the ports are dealt out in another order meanwhile, it gets another
+//! source there, whatever its name, and keeps it (measured on the songs PC, wall-songs#23). So sources that
+//! somebody receives for months have to come back to the port that they had.
+
+use std::fs::File;
+use std::net::{Ipv4Addr, TcpListener};
+use std::ops::Range;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// The first port that NDI deals out. The one below belongs to NDI itself.
+const FIRST: u16 = 5961;
+/// A program that hangs in the middle must not hold up the others.
+const PATIENCE: Duration = Duration::from_secs(2);
+
+/// As long as this lives, the free ports of NDI before one look busy, so a source gets that one,
+/// or the next when the system still keeps it for the program before. Far enough up nobody else
+/// gets there: that would take as many sources on one computer.
+#[derive(Debug)]
+pub struct Apart {
+    _held: Vec<TcpListener>,
+    _turn: Option<File>,
+}
+
+impl Apart {
+    pub fn before(port: u16) -> Apart {
+        // Another source that is made at this moment would get the port that is meant for ours.
+        Apart::of(FIRST..port, turn())
+    }
+
+    fn of(ports: Range<u16>, turn: Option<File>) -> Apart {
+        let hold = |port| TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).ok();
+        Apart {
+            _held: ports.filter_map(hold).collect(),
+            _turn: turn,
+        }
+    }
+}
+
+/// Our programs make their sources one after the other: the next one waits until this is dropped.
+/// Without it they go on as well, so it is never an error.
+pub fn turn() -> Option<File> {
+    turn_at(&std::env::temp_dir().join("wall-songs-ndi.lock"), PATIENCE)
+}
+
+fn turn_at(path: &Path, patience: Duration) -> Option<File> {
+    let file = File::create(path).ok()?;
+    let end = Instant::now() + patience;
+    while file.try_lock().is_err() {
+        if Instant::now() > end {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Some(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ports_before_ours_are_busy_while_it_lives() {
+        let is_free = |port| TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok();
+        // No computer deals these out by itself, so no other test gets one of them meanwhile.
+        let mut places = (30_000..32_000).step_by(4).map(|first| first..first + 4);
+        let ports = places.find(|ports| ports.clone().all(is_free)).unwrap();
+        let busy = ports.end - 1;
+        let _somebody = TcpListener::bind((Ipv4Addr::UNSPECIFIED, busy)).unwrap();
+        let free = ports.start..busy;
+        let apart = Apart::of(ports, None);
+        assert_eq!(
+            apart._held.len(),
+            free.len(),
+            "the one of somebody else is left out"
+        );
+        assert!(!free.clone().any(is_free));
+        drop(apart);
+        assert!(free.clone().all(is_free));
+        assert!(Apart::before(FIRST)._held.is_empty());
+    }
+
+    #[test]
+    fn one_source_is_made_after_the_other() {
+        let path = std::env::temp_dir().join(format!("ndi-stream-turn-{}", std::process::id()));
+        let short = Duration::from_millis(50);
+        let first = turn_at(&path, short).unwrap();
+        let before = Instant::now();
+        assert!(turn_at(&path, short).is_none(), "it goes on without it");
+        assert!(before.elapsed() >= short);
+        let next = std::thread::scope(|scope| {
+            let next = scope.spawn(|| turn_at(&path, PATIENCE));
+            std::thread::sleep(short);
+            assert!(!next.is_finished());
+            drop(first);
+            next.join().unwrap()
+        });
+        assert!(next.is_some());
+        std::fs::remove_file(&path).unwrap();
+        // The one that all of our programs have.
+        let all = turn().unwrap();
+        assert!(all.metadata().unwrap().is_file());
+    }
+}
