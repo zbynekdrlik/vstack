@@ -91,12 +91,12 @@ impl Composer {
         size: [u32; 2],
         format: wgpu::TextureFormat,
     ) -> Result<Composer, LayerError> {
+        let known = device.features().contains(format.required_features());
         let can = format.guaranteed_format_features(device.features());
-        if format.has_srgb_suffix()
-            || !can
-                .flags
-                .contains(wgpu::TextureFormatFeatureFlags::BLENDABLE)
-        {
+        let drawn = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let mixed = wgpu::TextureFormatFeatureFlags::BLENDABLE;
+        let fits = known && can.allowed_usages.contains(drawn) && can.flags.contains(mixed);
+        if format.has_srgb_suffix() || !fits {
             return Err(LayerError::Format(format));
         }
         let stages = wgpu::ShaderStages::FRAGMENT;
