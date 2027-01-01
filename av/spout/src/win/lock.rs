@@ -2,10 +2,9 @@
 //! Why is said in [`crate::lock`].
 
 use super::failed;
-use super::list::Handle;
 use crate::lock::{owed, step, Holder, Step};
-use crate::names::{lock_of, LIST};
 use crate::SpoutError;
+use spout_names::{lock_of, Handle, LIST};
 use std::ffi::c_void;
 use std::sync::mpsc::{channel, Receiver};
 use std::thread::JoinHandle;

@@ -1,0 +1,19 @@
+[package]
+name = "spout-names"
+version.workspace = true
+edition = "2024"
+description = "What Spout tells every program about its senders: the list of names, their pictures and their locks (vstack#223)"
+license.workspace = true
+publish = false
+
+[dependencies]
+thiserror = "2"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62"
+features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Memory",
+  "Win32_System_Threading",
+]

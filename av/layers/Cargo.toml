@@ -1,0 +1,17 @@
+[package]
+name = "layers"
+version.workspace = true
+edition = "2024"
+description = "Puts several pictures on the graphics card together into one: films, letters, live pictures (vstack#223, from wall-bridge)"
+license.workspace = true
+publish = false
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+thiserror = "2"
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
+
+# The tests draw on the software card of the system: lavapipe, or the one of Windows.
+[dev-dependencies]
+pollster = "0.4"
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "vulkan", "dx12"] }

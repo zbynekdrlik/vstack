@@ -1,11 +1,10 @@
 //! Locks that a dead program left behind, and those that a living one keeps.
 
-use super::super::list::Handle;
 use super::super::lock::{holder, holder_of_the_list, End, Sentinel};
 use super::*;
 use crate::lock::Holder;
-use crate::names::{lock_of, LIST};
 use crate::state::PATIENCE;
+use spout_names::{lock_of, lock_of_the_picture, Handle, LIST};
 use std::sync::mpsc::{channel, Sender as Tell};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -162,7 +161,7 @@ fn the_picture_of_a_dead_program_is_given_back() {
     let picture = Rgba::waves(8, 8, 0);
     let mut sender = sender(name);
     sender.send(picture.picture()).unwrap();
-    let lock = of_the_picture(name);
+    let lock = lock_of_the_picture(name);
     let _open = left_behind(&lock);
     let next = Rgba::waves(8, 8, 1);
     assert!(sender.send(next.picture()).unwrap().left_out);
@@ -181,7 +180,7 @@ fn a_kept_picture_ends_the_sender_and_a_new_one_works() {
     let picture = Rgba::waves(8, 8, 0);
     let mut old = sender(name);
     old.send(picture.picture()).unwrap();
-    let other = Other::takes(&of_the_picture(name));
+    let other = Other::takes(&lock_of_the_picture(name));
     let start = Instant::now();
     let (time, why, holder) = refusal(&mut old, PATIENCE + 5);
     assert_eq!((time, why), (PATIENCE, KEPT));

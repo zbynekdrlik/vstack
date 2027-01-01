@@ -37,6 +37,8 @@ exclude_globs = [
   # vstack#220, only Windows compiles it: the questions to Windows and to the library of Spout. The job
   # `Spout on Windows` runs them; what they decide is beside them, mutated and tested here.
   "av/spout/src/win.rs", "av/spout/src/win/**",
+  # vstack#223, the same: the reading of Spout's shared memory, and the receiver's work with the card.
+  "av/spout-names/src/win.rs", "av/spout-in/src/win.rs", "av/spout-in/src/win/**",
   # vstack#223: writes films for the tests of this crate and of the programs that show them; the other
   # is a tool for eyes.
   "av/film/src/write.rs", "av/film/examples/**",

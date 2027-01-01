@@ -11,12 +11,12 @@ mod tests;
 pub use list::{entry, senders};
 pub use lock::{holder_of_the_list, End, Sentinel};
 
-use crate::lock::{of_the_picture, Holder};
+use crate::lock::Holder;
 use crate::name::spelled;
-use crate::names::{lock_of, LIST};
 use crate::state::{self, Listed, Registration, KEPT, NOT_MADE, UNREADABLE};
 use crate::{picture, Picture, Sent, SpoutError};
 use shim::Shim;
+use spout_names::{lock_of, lock_of_the_picture, LIST};
 use std::fmt;
 use std::slice::from_raw_parts_mut;
 use std::time::Instant;
@@ -227,7 +227,7 @@ impl Sender {
     }
 
     fn holder_of_the_picture(&self) -> Option<Holder> {
-        lock::holder(&of_the_picture(&self.name))
+        lock::holder(&lock_of_the_picture(&self.name))
     }
 
     /// The sender is of no use any more: what it entered goes away. Says who is in the way.

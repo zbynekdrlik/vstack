@@ -9,6 +9,7 @@ publish = false
 links = "spout_out"
 
 [dependencies]
+spout-names = { path = "../spout-names" }
 thiserror = "2"
 
 [target.'cfg(windows)'.dependencies]
