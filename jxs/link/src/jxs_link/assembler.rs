@@ -1617,8 +1617,8 @@ mod tests {
         let held: Vec<bool> = r.done.iter().map(|d| d.held).collect();
         assert_eq!(held, [false, true, true, true]);
         // a later tick: nothing is left of the first one's, and never less than nothing
-        push_slot(&mut a, 4, &[2], &mut r);
-        a.tick(hold.deadline_ns(slot_ns(4)) + MS, &mut r);
+        push_slot(&mut a, 30, &[2], &mut r);
+        a.tick(hold.deadline_ns(slot_ns(30)) + MS, &mut r);
         assert_eq!(r.done[4].reserve_left_ns, Some(0));
         // without a hold there is no reserve, and no wait that is not the frame's own
         let mut a = FrameAssembler::new();
