@@ -262,8 +262,12 @@ impl Live {
     }
 
     /// Takes what the thread has found since the last look, and asks it for the next picture. This waits
-    /// for nothing. An error is said again and again as long as it lasts, and when it is over the source
-    /// goes on by itself. Only after [`LiveError::Fallen`] and [`LiveError::Over`] nothing comes any more.
+    /// for nothing.
+    ///
+    /// An error is said again and again as long as it lasts, at nearly every look, so write it into a log
+    /// only when it is another one. When it is over the source goes on by itself. That never happens after
+    /// [`LiveError::Fallen`] and [`LiveError::Over`], nor after any error of a card that is lost: then it
+    /// takes a new card and a new [`Receiver`].
     pub fn look(&mut self) -> Result<Seen, LiveError> {
         let (seen, picture) = self.desk.ask(&self.name)?;
         if picture.is_some() {
@@ -328,7 +332,13 @@ fn receive(mut line: Line, desk: &Desk, maker: &mut Maker) {
                 // The same picture is tried again at the next look, with nothing that could be broken.
                 line.forget();
                 maker.forget();
-                desk.leave(Err(why), None);
+                // The last picture of a source that has gone is asked for too.
+                let found = if is_there {
+                    Err(why)
+                } else {
+                    Ok(Seen::Nothing)
+                };
+                desk.leave(found, None);
             }
         }
         if !desk.next() {

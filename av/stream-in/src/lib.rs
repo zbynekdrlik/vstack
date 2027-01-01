@@ -9,10 +9,13 @@
 //! let (ndi, _) = ndi_in::start(None)?;
 //! let mut receiver = ndi_in::Receiver::new(card, &ndi);
 //! let mut live = receiver.follow("CAM1 (usb)")?;
+//! let mut trouble = None;
 //! loop {
-//!     if let Err(why) = live.look() {
-//!         // It can be over at the next look.
-//!         eprintln!("{why}");
+//!     // It is said as long as it lasts, and can be over at the next look.
+//!     let now = live.look().err().map(|why| why.to_string());
+//!     if now.is_some() && now != trouble {
+//!         eprintln!("{now:?}");
+//!         trouble = now;
 //!     }
 //!     if let Some(picture) = live.newest() {
 //!         draw(picture);
