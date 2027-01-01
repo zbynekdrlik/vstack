@@ -1,5 +1,7 @@
 //! Draws on the software card and looks at single points. The expected numbers are counted by hand.
 
+mod masks;
+mod mixing;
 mod windows;
 
 use layers::{
@@ -20,6 +22,8 @@ const BLUE: [u8; 4] = [0, 0, 255, 255];
 struct Card {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// One for all pictures of a test: it takes much longer to make than a picture.
+    composer: Mutex<Composer>,
 }
 
 /// One card for all tests, and one test at a time: software cards fall over when several are opened
@@ -39,7 +43,12 @@ fn card() -> MutexGuard<'static, Option<Card>> {
         let asked = wgpu::DeviceDescriptor::default();
         let (device, queue) = pollster::block_on(adapter.request_device(&asked)).unwrap();
         device.set_device_lost_callback(|reason, why| eprintln!("lost the card: {reason:?} {why}"));
-        Card { device, queue }
+        let composer = Mutex::new(Composer::new(&device, CANVAS, OUT).unwrap());
+        Card {
+            device,
+            queue,
+            composer,
+        }
     });
     card
 }
@@ -109,7 +118,7 @@ impl Card {
         &self,
         draw: impl FnOnce(&mut Composer, &mut wgpu::CommandEncoder, &wgpu::TextureView),
     ) -> Seen {
-        let mut composer = Composer::new(&self.device, CANVAS, OUT).unwrap();
+        let mut composer = (self.composer.lock()).unwrap_or_else(PoisonError::into_inner);
         let usage = TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC;
         let target = self.texture(CANVAS, OUT, usage);
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -1053,11 +1062,21 @@ fn a_format_that_changes_the_numbers_is_refused() {
     let card = card();
     let card = card.as_ref().unwrap();
     let srgb = TextureFormat::Rgba8UnormSrgb;
-    let refused = Composer::new(&card.device, CANVAS, srgb).err();
-    assert!(
-        matches!(refused, Some(LayerError::Format(f)) if f == srgb),
-        "{refused:?}"
-    );
+    for format in [
+        srgb,
+        // Nobody can draw into these, or only with a feature that this card was not opened with.
+        TextureFormat::R8Snorm,
+        TextureFormat::Rgb9e5Ufloat,
+        TextureFormat::Rg11b10Ufloat,
+        TextureFormat::Bc1RgbaUnorm,
+        TextureFormat::Rgba16Unorm,
+        // And this cannot be mixed.
+        TextureFormat::Rgba32Float,
+    ] {
+        let refused = Composer::new(&card.device, CANVAS, format).err();
+        let as_wanted = matches!(refused, Some(LayerError::Format(f)) if f == format);
+        assert!(as_wanted, "{format:?}: {refused:?}");
+    }
     let new = |format, usage, size| {
         let texture = card.texture([8, 8], format, usage);
         Picture::new(&texture, size, Form::Opaque).err()

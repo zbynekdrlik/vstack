@@ -1,7 +1,7 @@
 //! What the shader is told about a layer, and what need not be drawn at all. Nothing of the card.
 
 use crate::layer::What;
-use crate::{Layer, Place, Share, Window};
+use crate::{Cut, Layer, Mask, Place, Share, Window};
 use std::collections::HashMap;
 use std::hash::Hash;
 
@@ -29,11 +29,108 @@ pub struct Raw {
     pub soft: [f32; 4],
     pub vignette: [f32; 3],
     pub kind: u32,
+    pub invert: [f32; 3],
+    pub hue: f32,
+    pub mask: Shape,
+    pub blend: u32,
+    pub rest: [u32; 3],
+}
+
+/// The mask of a layer as the shader reads it, in points from the middle of the layer.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Shape {
+    /// Left, top, right and bottom. Where it reaches to the edge of the layer it has none of its own.
+    pub edges: [f32; 4],
+    /// The point of its picture in the middle of the layer, and how many of them lie on one point of it.
+    pub middle: [f32; 2],
+    pub scale: [f32; 2],
+    pub size: [f32; 2],
+    pub stored: [f32; 2],
+    /// How much of the layer is seen beside it, and how much more where it is white.
+    pub beside: f32,
+    pub more: f32,
+    pub kind: u32,
+    pub grey: u32,
 }
 
 /// As in `layers.wgsl`.
 pub const COLOUR: u32 = 3;
 pub const SHADOW: u32 = 4;
+pub const NONE: u32 = 5;
+
+/// How light a colour is.
+const LIGHT: [f32; 3] = [0.2126, 0.7152, 0.0722];
+
+impl Shape {
+    /// All of the layer is seen.
+    const WHOLE: Shape = Shape {
+        edges: [0.0; 4],
+        middle: [0.0; 2],
+        scale: [0.0; 2],
+        size: [1.0; 2],
+        stored: [1.0; 2],
+        beside: 1.0,
+        more: 0.0,
+        kind: NONE,
+        grey: 0,
+    };
+
+    /// On a layer with these halves of its sides; `None` when it leaves nothing of it.
+    fn of(mask: &Mask, half: [f32; 2]) -> Option<Shape> {
+        let (kind, light, stored, size, grey) = match &mask.picture.0 {
+            What::Colour(rgb) => {
+                let light: f32 = (0..3).map(|i| rgb[i] * LIGHT[i]).sum();
+                (COLOUR, light.clamp(0.0, 1.0), [1.0; 2], [1.0; 2], false)
+            }
+            What::Texture {
+                stored,
+                size,
+                form,
+                grey,
+                ..
+            } => (*form as u32, 1.0, *stored, *size, *grey),
+        };
+        let Cut {
+            left,
+            top,
+            right,
+            bottom,
+        } = mask.at;
+        let sides = [[left, right], [top, bottom]];
+        let wide = sides.map(|[from, to]| to - from);
+        if !wide.iter().all(|wide| wide.is_finite() && *wide != 0.0) {
+            return mask.inverted.then_some(Shape::WHOLE);
+        }
+        // From where to where it lies, without what reaches to an edge of the layer.
+        let edge = |side: usize| {
+            let [from, to] = sides[side];
+            let (first, last) = (from.min(to), from.max(to));
+            let at = |part: f32| (part * 2.0 - 1.0) * half[side];
+            [
+                if first > HAIR { at(first) } else { -AWAY },
+                if last < 1.0 - HAIR { at(last) } else { AWAY },
+            ]
+        };
+        let [[left, right], [top, bottom]] = [edge(0), edge(1)];
+        Some(Shape {
+            edges: [left, top, right, bottom],
+            middle: [0, 1].map(|side| (0.5 - sides[side][0]) / wide[side] * size[side]),
+            scale: [0, 1].map(|side| size[side] / (wide[side] * 2.0 * half[side])),
+            size,
+            stored,
+            beside: f32::from(u8::from(mask.inverted)),
+            more: if mask.inverted { -light } else { light },
+            kind,
+            grey: u32::from(grey),
+        })
+    }
+}
+
+/// So far that no layer reaches there.
+const AWAY: f32 = 1e9;
+/// A side so near to the edge of the layer lies on it: a number that was reckoned is rarely exact.
+const HAIR: f32 = 1e-5;
 
 /// What one pass shows: so much of the canvas, from its top left corner, in a place of its target.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -249,6 +346,35 @@ impl Raw {
     }
 }
 
+/// Degrees as a part of the circle, from 0 to 1.
+fn round(degrees: f32) -> f32 {
+    match degrees.is_finite() {
+        true => degrees.rem_euclid(360.0) / 360.0,
+        false => 0.0,
+    }
+}
+
+/// The part of the target in which something of the layer can be, in whole points: left, top, width and
+/// height. `None` when there is none.
+pub fn reached(raw: &Raw, to: [f32; 4]) -> Option<[u32; 4]> {
+    let [cos, sin] = raw.turn.map(f32::abs);
+    // An edge covers a part of the points around it, half of one further out, along its own sides.
+    let [x, y] = [0, 1].map(|side| raw.half[side] + raw.grain[side] / 2.0);
+    let reach = [x * cos + y * sin, x * sin + y * cos];
+    let side = |side: usize| {
+        let (start, long) = (to[side], to[side + 2]);
+        let scale = long / raw.canvas[side];
+        let middle = start + raw.middle[side] * scale;
+        // One more for what is lost by rounding.
+        let reach = reach[side] * scale + 1.0;
+        let first = (middle - reach).floor().max(start);
+        let last = (middle + reach).ceil().min(start + long);
+        (last > first).then_some([first as u32, (last - first) as u32])
+    };
+    let ([left, width], [top, height]) = (side(0)?, side(1)?);
+    Some([left, top, width, height])
+}
+
 /// The numbers for the shader; `None` when nothing of the layer can be seen.
 pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
     (valid(place) && layer.share > Share::NOTHING).then_some(())?;
@@ -260,10 +386,15 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
         } => (*form as u32, [0.0; 4], *stored, *size),
     };
     let cut = &layer.cut;
-    let first = [cut.left.max(0.0) * size[0], cut.top.max(0.0) * size[1]];
-    let last = [cut.right.min(1.0) * size[0], cut.bottom.min(1.0) * size[1]];
-    (last[0] > first[0] && last[1] > first[1]).then_some(())?;
+    let first = [cut.left, cut.top].map(|at| at.clamp(0.0, 1.0));
+    let last = [cut.right, cut.bottom].map(|at| at.clamp(0.0, 1.0));
+    let has_size = |side: usize| (last[side] - first[side]).abs() > 0.0;
+    (has_size(0) && has_size(1)).then_some(())?;
     let half = [place.width / 2.0, place.height / 2.0];
+    let mask = match &layer.mask {
+        None => Shape::WHOLE,
+        Some(mask) => Shape::of(mask, half)?,
+    };
     let (sin, cos) = place.turn.to_radians().sin_cos();
     let tint = |[r, g, b]: [f32; 3]| [r, g, b, 1.0];
     // Without one: it ends before it begins to do anything.
@@ -275,8 +406,8 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
         middle: [place.left + half[0], place.top + half[1]],
         half,
         turn: [cos, sin],
-        first,
-        last,
+        first: [0, 1].map(|side| first[side] * size[side]),
+        last: [0, 1].map(|side| last[side] * size[side]),
         stored,
         grain: along(view.grain(), cos),
         share: layer.share.number(),
@@ -288,6 +419,11 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
         contrast: look.contrast,
         saturation: look.saturation,
         kind,
+        hue: round(look.hue),
+        invert: look.invert,
+        mask,
+        blend: layer.blend as u32,
+        rest: [0; 3],
     })
 }
 
@@ -368,12 +504,33 @@ mod tests {
             ..layer.clone()
         };
         assert!(raw(&none, &VIEW, &all).is_none());
-        for (right, bottom) in [(0.5, 1.0), (1.0, 0.5), (0.4, 1.0), (1.0, 0.4)] {
+        for (right, bottom, is_drawn) in [
+            (1.0, 1.0, true),
+            (0.5, 1.0, false),
+            (1.0, 0.5, false),
+            // Mirrored.
+            (0.4, 1.0, true),
+            (1.0, 0.4, true),
+            (f32::NAN, 1.0, false),
+        ] {
             let cut = Cut {
                 left: 0.5,
                 top: 0.5,
                 right,
                 bottom,
+            };
+            let one = Layer {
+                cut,
+                ..layer.clone()
+            };
+            assert_eq!(raw(&one, &VIEW, &all).is_some(), is_drawn, "{cut:?}");
+        }
+        // All of it lies beside the picture, on either side.
+        for [left, right] in [[1.0, 1.5], [-0.5, 0.0], [-0.5, -1.0], [2.0, 1.5]] {
+            let cut = Cut {
+                left,
+                right,
+                ..Default::default()
             };
             let none = Layer {
                 cut,
@@ -381,6 +538,124 @@ mod tests {
             };
             assert!(raw(&none, &VIEW, &all).is_none(), "{cut:?}");
         }
+    }
+
+    #[test]
+    fn a_mask_lies_in_points_from_the_middle_of_its_layer() {
+        let half = [32.0, 16.0];
+        let of = |[left, top, right, bottom]: [f32; 4], inverted| {
+            let at = Cut {
+                left,
+                top,
+                right,
+                bottom,
+            };
+            let picture = Picture::colour([1.0; 3]);
+            let mask = Mask {
+                picture,
+                at,
+                inverted,
+            };
+            Shape::of(&mask, half)
+        };
+        let made = of([0.25, 0.5, 0.75, 0.75], false).unwrap();
+        assert_eq!(made.edges, [-16.0, 0.0, 16.0, 8.0]);
+        // Its one point is as wide as the half of the layer and as high as a quarter.
+        assert_eq!(made.scale, [1.0 / 32.0, 1.0 / 8.0]);
+        assert_eq!(made.middle, [0.5, 0.0]);
+        // Mirrored, it lies at the same place.
+        let made = of([0.75, 0.75, 0.25, 0.5], false).unwrap();
+        assert_eq!(made.edges, [-16.0, 0.0, 16.0, 8.0]);
+        assert_eq!(made.scale, [-1.0 / 32.0, -1.0 / 8.0]);
+        assert_eq!(made.middle, [0.5, 1.0]);
+        // What reaches to an edge of the layer has none there.
+        let hair = [HAIR, HAIR, 1.0 - HAIR, 1.0 - HAIR];
+        for at in [[0.0, 0.0, 1.0, 1.0], [-0.5, -1.0, 1.5, 3.0], hair] {
+            let made = of(at, true).unwrap();
+            assert_eq!(made.edges, [-AWAY, -AWAY, AWAY, AWAY]);
+        }
+        for at in [
+            [0.5, 0.0, 0.5, 1.0],
+            [0.0, 0.5, 1.0, 0.5],
+            [f32::NAN, 0.0, 1.0, 1.0],
+            [0.0, 0.0, 1.0, f32::INFINITY],
+        ] {
+            assert_eq!(of(at, false), None, "{at:?}");
+            assert_eq!(of(at, true), Some(Shape::WHOLE), "{at:?}");
+        }
+    }
+
+    #[test]
+    fn only_what_a_layer_can_reach_is_copied() {
+        let find = |canvas, at: &Place, to| {
+            let layer = Layer {
+                picture: Picture::colour([1.0; 3]),
+                ..Default::default()
+            };
+            reached(&raw(&layer, &View { canvas, to }, at).unwrap(), to)
+        };
+        let all = [0.0, 0.0, 64.0, 32.0];
+        // At the right half of a target, twice as large across.
+        let large = [64.0, 8.0, 128.0, 32.0];
+        for (at, to, wanted) in [
+            // Its edge covers half a point more, and there is one more on every side.
+            (place(10.0, 8.0, 16.0, 4.0, 0.0), all, Some([8, 6, 20, 8])),
+            (place(10.7, 8.7, 16.0, 4.0, 0.0), all, Some([9, 7, 20, 8])),
+            (place(10.7, 8.7, 16.0, 4.0, 180.0), all, Some([9, 7, 20, 8])),
+            (place(10.7, 8.7, 16.0, 4.0, 90.0), all, Some([15, 1, 8, 20])),
+            (
+                place(10.7, 8.7, 16.0, 4.0, -90.0),
+                all,
+                Some([15, 1, 8, 20]),
+            ),
+            // A square on its corner: 12 from its middle at 24.
+            (
+                place(16.0, 8.0, 16.0, 16.0, 45.0),
+                all,
+                Some([10, 2, 28, 28]),
+            ),
+            // Cut at the edges of the window.
+            (
+                place(-9.0, -9.0, 99.0, 99.0, 0.0),
+                all,
+                Some([0, 0, 64, 32]),
+            ),
+            (
+                place(-9.0, -9.0, 10.0, 10.0, 0.0),
+                large,
+                Some([64, 8, 4, 3]),
+            ),
+            (
+                place(60.0, 30.0, 10.0, 10.0, 0.0),
+                large,
+                Some([182, 36, 10, 4]),
+            ),
+            (place(80.0, 8.0, 8.0, 8.0, 0.0), all, None),
+            (place(66.0, 8.0, 8.0, 8.0, 0.0), all, None),
+            (place(8.0, -80.0, 8.0, 8.0, 0.0), all, None),
+        ] {
+            assert_eq!(find(CANVAS, &at, to), wanted, "{at:?}");
+        }
+        // Ten times smaller down than across. The edge of what is turned is then seven points of the
+        // canvas wide, across too.
+        let square = place(12.0, 144.5, 40.0, 40.0, 45.0);
+        assert_eq!(find([64.0, 320.0], &square, all), Some([0, 12, 64, 9]));
+    }
+
+    #[test]
+    fn a_hue_is_a_part_of_the_circle() {
+        for (degrees, part) in [
+            (0.0, 0.0),
+            (90.0, 0.25),
+            (360.0, 0.0),
+            (450.0, 0.25),
+            (-90.0, 0.75),
+            (f32::NAN, 0.0),
+            (f32::INFINITY, 0.0),
+        ] {
+            assert_eq!(round(degrees), part, "{degrees}");
+        }
+        assert!((0.0..=1.0).contains(&round(1e30)));
     }
 
     /// The shader divides by the way between both.

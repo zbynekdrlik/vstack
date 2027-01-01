@@ -25,6 +25,8 @@ pub(crate) enum What {
         stored: [f32; 2],
         size: [f32; 2],
         form: Form,
+        /// It has only one number for each point.
+        grey: bool,
     },
 }
 
@@ -56,6 +58,7 @@ impl Picture {
                 stored: stored.map(|side| side as f32),
                 size: size.map(|side| side as f32),
                 form,
+                grey: format.components() == 1,
             }));
         };
         Err(LayerError::Texture(why))
@@ -79,7 +82,8 @@ pub struct Place {
     pub turn: f32,
 }
 
-/// The part of the picture that is shown, each from 0 to 1 of its size.
+/// The part of the picture that is shown, each from 0 to 1 of its size. When its right side lies left of
+/// its left one, the picture is mirrored across, and when its bottom lies above its top, down.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Cut {
     pub left: f32,
@@ -100,7 +104,23 @@ impl Default for Cut {
     }
 }
 
-/// What a layer does with what is under it.
+/// A second picture over a layer: the layer is seen where this one is bright and covers something. One
+/// with red alone is a picture in grey. It moves and turns with the layer. Its shadow has the shape that
+/// is left, and a blur stays inside of it.
+#[derive(Debug, Clone)]
+pub struct Mask {
+    pub picture: Picture,
+    /// Where the sides of this picture are on the layer, in parts of the layer: all of it is from 0 to 1,
+    /// and what lies further out is cut off. It is mirrored in the same way as a cut. Beside it there is
+    /// nothing.
+    pub at: Cut,
+    /// The layer is seen where it would not be, and not seen where it would.
+    pub inverted: bool,
+}
+
+/// What a layer does with what is under it. Those from `Multiply` on are the ones of the W3C
+/// (Compositing and Blending Level 1). They read what is under them, so each costs a copy of what lies
+/// there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Blend {
     /// Covers it.
@@ -110,12 +130,50 @@ pub enum Blend {
     Add,
     /// Is added to what is left up to white. The result covers as much as with `Over`.
     Screen,
+    /// The larger number of both, of every colour. What each covers and its share are multiplied into it
+    /// before: a white layer with half its share lights up only what is darker than the middle grey, and
+    /// where both cover only a part, the result is darker than the lighter one of them.
+    Lighten,
+    /// Both are multiplied: white changes nothing, and black stays black.
+    Multiply,
+    /// Dark under it becomes darker with `Multiply`, and light lighter with `Screen`.
+    Overlay,
+    /// As `Overlay`, but gentle, and it is the layer that says where it becomes darker or lighter.
+    SoftLight,
+    /// What is under it becomes the lighter, the lighter the layer is.
+    Dodge,
+    /// What is under it becomes the darker, the darker the layer is.
+    Burn,
+    /// How far both are from each other.
+    Difference,
+}
+
+impl Blend {
+    /// Whether the card cannot do it alone: the shader has to know what is under the layer.
+    pub(crate) fn reads(self) -> bool {
+        match self {
+            Blend::Over | Blend::Add | Blend::Screen | Blend::Lighten => false,
+            Blend::Multiply
+            | Blend::Overlay
+            | Blend::SoftLight
+            | Blend::Dodge
+            | Blend::Burn
+            | Blend::Difference => true,
+        }
+    }
 }
 
 /// How a layer looks. Nothing is changed by default, and what changes nothing costs nothing. New
 /// fields can come, so it is written with `..Default::default()`.
+///
+/// The colours are changed in this order: hue, tint, saturation, contrast, brightness, invert, vignette.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Look {
+    /// How far every colour goes round the circle, in degrees: 120 makes green of red, and blue of green.
+    /// The largest and the smallest of its three numbers stay.
+    pub hue: f32,
+    /// How much of red, green and blue is turned into its opposite, each from 0 to 1.
+    pub invert: [f32; 3],
     /// Every colour times this; 0 is black.
     pub brightness: f32,
     /// How far from the middle grey every colour is, times this; 0 is grey.
@@ -137,6 +195,8 @@ pub struct Look {
 impl Default for Look {
     fn default() -> Look {
         Look {
+            hue: 0.0,
+            invert: [0.0; 3],
             brightness: 1.0,
             contrast: 1.0,
             saturation: 1.0,
@@ -176,6 +236,7 @@ pub struct Layer {
     pub picture: Picture,
     pub place: Place,
     pub cut: Cut,
+    pub mask: Option<Mask>,
     pub blend: Blend,
     /// Of the layer together with its shadow.
     pub share: Share,
@@ -189,6 +250,7 @@ impl Default for Layer {
             picture: Picture::colour([0.0; 3]),
             place: Place::default(),
             cut: Cut::default(),
+            mask: None,
             blend: Blend::default(),
             share: Share::default(),
             look: Look::default(),

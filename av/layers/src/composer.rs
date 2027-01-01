@@ -2,7 +2,7 @@
 
 use crate::layer::{Form, What};
 use crate::numbers::{
-    Blurred, COLOUR, Raw, SHADOW, View, blurred, once, opened, part, raw, seen, smaller,
+    Blurred, COLOUR, Raw, SHADOW, View, blurred, once, opened, part, raw, reached, seen, smaller,
 };
 use crate::rooms::Rooms;
 use crate::{Blend, Layer, LayerError, Picture, Place, Shadow, Share};
@@ -12,7 +12,8 @@ use wgpu::util::DeviceExt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ground {
     Black,
-    /// The result is a picture with transparency, of the form [`Form::Multiplied`].
+    /// The result is a picture with transparency, of the form [`Form::Multiplied`]. The target needs a
+    /// format that has it.
     Nothing,
 }
 
@@ -42,28 +43,45 @@ struct Draw {
     raw: Raw,
     blend: Blend,
     picture: wgpu::TextureView,
+    mask: wgpu::TextureView,
     /// Nothing outside of this part of the target is touched: left, top, width and height.
     to: [f32; 4],
 }
 
-/// Puts layers together, for targets of one size and one format. What it needs for blurs it keeps from
-/// one picture to the next.
+/// The draws of one or more passes, as the card takes them.
+struct Bound {
+    layers: wgpu::BindGroup,
+    pictures: Vec<wgpu::BindGroup>,
+    /// Which of the pictures each draw has.
+    which: Vec<usize>,
+}
+
+/// Puts layers together, for targets of one size and one format. The textures that it needs on the way it
+/// keeps from one picture to the next.
 pub struct Composer {
     device: wgpu::Device,
     size: [f32; 2],
+    format: wgpu::TextureFormat,
     over: wgpu::RenderPipeline,
     add: wgpu::RenderPipeline,
     screen: wgpu::RenderPipeline,
+    lighten: wgpu::RenderPipeline,
+    /// For the modes that read what is under them, and for what they made on its way to the target.
+    reading: wgpu::RenderPipeline,
+    through: wgpu::RenderPipeline,
     /// Into a picture that will be blurred.
     fine: wgpu::RenderPipeline,
     spread: wgpu::RenderPipeline,
     layers: wgpu::BindGroupLayout,
     picture: wgpu::BindGroupLayout,
+    under: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     /// For a layer that has no picture.
     empty: wgpu::TextureView,
     /// Two textures each, in which a picture is blurred.
     rooms: Rooms<[wgpu::TextureView; 2]>,
+    /// What is drawn here before it goes to the target, and a copy of it that can be read.
+    grounds: Rooms<[wgpu::Texture; 2]>,
 }
 
 impl Composer {
@@ -74,12 +92,12 @@ impl Composer {
         size: [u32; 2],
         format: wgpu::TextureFormat,
     ) -> Result<Composer, LayerError> {
+        let known = device.features().contains(format.required_features());
         let can = format.guaranteed_format_features(device.features());
-        if format.has_srgb_suffix()
-            || !can
-                .flags
-                .contains(wgpu::TextureFormatFeatureFlags::BLENDABLE)
-        {
+        let drawn = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let mixed = wgpu::TextureFormatFeatureFlags::BLENDABLE;
+        let fits = known && can.allowed_usages.contains(drawn) && can.flags.contains(mixed);
+        if format.has_srgb_suffix() || !fits {
             return Err(LayerError::Format(format));
         }
         let stages = wgpu::ShaderStages::FRAGMENT;
@@ -110,7 +128,14 @@ impl Composer {
         let both = stages.union(wgpu::ShaderStages::VERTEX);
         let stored = buffer(wgpu::BufferBindingType::Storage { read_only: true });
         let layers = group("layers", &[(both, stored), (stages, sampler)]);
-        let picture = group("picture", &[(stages, texture)]);
+        let picture = group("picture", &[(stages, texture), (stages, texture)]);
+        // It is read point by point, so it can be of a format that cannot be filtered.
+        let plain = wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        };
+        let under = group("under", &[(stages, plain)]);
         let number = buffer(wgpu::BufferBindingType::Uniform);
         let spread = group(
             "spread",
@@ -129,7 +154,7 @@ impl Composer {
                 bind_group_layouts: groups,
                 immediate_size: 0,
             });
-            let strip = groups.len() == 2;
+            let strip = vertex == "corner";
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(fragment),
                 layout: Some(&layout),
@@ -166,6 +191,8 @@ impl Composer {
             let groups = [Some(&layers), Some(&picture)];
             program(&module, ["corner", "drawn"], &groups, format, blend)
         };
+        let reading = [Some(&layers), Some(&picture), Some(&under)];
+        let through = [None, None, Some(&under)];
         let sum = |dst_factor| wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::One,
             dst_factor,
@@ -178,6 +205,15 @@ impl Composer {
             })
         };
         use wgpu::BlendFactor::{One, OneMinusSrc, OneMinusSrcAlpha};
+        let covers = blend(OneMinusSrcAlpha, OneMinusSrcAlpha);
+        let lighter = covers.map(|state| wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: One,
+                dst_factor: One,
+                operation: wgpu::BlendOperation::Max,
+            },
+            ..state
+        });
         let empty = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("no picture"),
             size: Default::default(),
@@ -191,13 +227,18 @@ impl Composer {
         });
         Ok(Composer {
             size: size.map(|side| side as f32),
-            over: layer(format, blend(OneMinusSrcAlpha, OneMinusSrcAlpha)),
+            format,
+            over: layer(format, covers),
             add: layer(format, blend(One, One)),
             screen: layer(format, blend(OneMinusSrc, OneMinusSrcAlpha)),
+            lighten: layer(format, lighter),
+            reading: program(&module, ["corner", "reading"], &reading, format, covers),
+            through: program(&module, ["whole", "through"], &through, format, None),
             fine: layer(FINE, None),
             spread: program(&blur, ["whole", "spread_"], &[Some(&spread)], FINE, None),
             layers,
             picture,
+            under,
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
@@ -205,6 +246,7 @@ impl Composer {
             }),
             empty: empty.create_view(&Default::default()),
             rooms: Rooms::new(),
+            grounds: Rooms::new(),
             device: device.clone(),
         })
     }
@@ -225,10 +267,10 @@ impl Composer {
         self.draw_windows(encoder, to, ground, &[(window, layers)]);
     }
 
-    /// The same for a canvas that is seen through windows, all in one pass. In every window the places of
-    /// its layers are those of the canvas. Edges, blurs and shadows are as fine as the points of the
-    /// target there. What no window shows is the ground. Where windows lie over each other, the layers of
-    /// the last one are drawn over those of the others.
+    /// The same for a canvas that is seen through windows, all of them together. In every window the
+    /// places of its layers are those of the canvas. Edges, blurs and shadows are as fine as the points
+    /// of the target there. What no window shows is the ground. Where windows lie over each other, the
+    /// layers of the last one are drawn over those of the others.
     pub fn draw_windows(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -237,6 +279,7 @@ impl Composer {
         windows: &[(Window, &[Layer])],
     ) {
         self.rooms.next();
+        self.grounds.next();
         let mut draws = Vec::new();
         for (window, layers) in windows {
             let Some(Window { from, to }) = opened(window, self.size) else {
@@ -261,7 +304,10 @@ impl Composer {
             Ground::Black => wgpu::Color::BLACK,
             Ground::Nothing => wgpu::Color::TRANSPARENT,
         };
-        self.pass(encoder, to, clear, &draws, None);
+        match draws.iter().any(|draw| draw.blend.reads()) {
+            false => self.pass(encoder, to, clear, &draws),
+            true => self.in_turns(encoder, to, clear, &draws),
+        }
     }
 
     fn layer(
@@ -280,6 +326,7 @@ impl Composer {
             let plain = Layer {
                 look: Default::default(),
                 share: Share::WHOLE,
+                mask: None,
                 ..layer.clone()
             };
             let made = self.blurred(encoder, &plain, &layer.place, view, blur, grain)?;
@@ -291,6 +338,7 @@ impl Composer {
             raw,
             blend: layer.blend,
             picture,
+            mask: self.masking(layer),
             to: view.to,
         })
     }
@@ -327,8 +375,10 @@ impl Composer {
         shape.look.soft = layer.look.soft;
         let grain = smaller(around, view.finest()).unwrap_or(view.finest());
         let (picture, made) = self.blurred(encoder, &shape, &place, view, around, grain)?;
+        // What the picture covers is in the blurred one already, and so is the mask.
         let whole = Layer {
             look: Default::default(),
+            mask: None,
             ..layer.clone()
         };
         let mut raw = raw(&whole, view, &place)?;
@@ -341,6 +391,7 @@ impl Composer {
             raw,
             blend: Blend::Over,
             picture,
+            mask: self.empty.clone(),
             to: view.to,
         })
     }
@@ -359,10 +410,10 @@ impl Composer {
         let most = self.device.limits().max_texture_dimension_2d.min(4096) as f32;
         let made = blurred(part, view.canvas, blur, grain, most)?;
         let [width, height] = made.size;
-        let begin = [0, 1].map(|side| made.first[side] * made.grain[side]);
+        let start = [0, 1].map(|side| made.first[side] * made.grain[side]);
         let place = Place {
-            left: layer.place.left - part.left - begin[0],
-            top: layer.place.top - part.top - begin[1],
+            left: layer.place.left - part.left - start[0],
+            top: layer.place.top - part.top - start[1],
             turn: 0.0,
             ..layer.place
         };
@@ -377,10 +428,14 @@ impl Composer {
             raw,
             blend: Blend::Over,
             picture,
+            mask: self.masking(layer),
             to: alone.to,
         };
-        let clear = wgpu::Color::TRANSPARENT;
-        self.pass(encoder, &a, clear, &[draw], Some(&self.fine));
+        let draws = [draw];
+        let bound = self.bound(&draws);
+        let mut pass = begin(encoder, &a, Some(wgpu::Color::TRANSPARENT));
+        self.drawn(&mut pass, &bound, &draws, 0..1, |_| &self.fine);
+        drop(pass);
         if blur > 0.0 {
             let far = made.grain.map(|grain| blur / grain);
             self.spread(encoder, &a, &b, [1.0 / width, 0.0], far[0]);
@@ -421,16 +476,104 @@ impl Composer {
         }
     }
 
-    /// Draws into `to`, each layer with its blend, or all with one program.
+    fn masking(&self, layer: &Layer) -> wgpu::TextureView {
+        (layer.mask.as_ref()).map_or(self.empty.clone(), |mask| self.view(&mask.picture))
+    }
+
+    /// Draws all of it into `to`, in one pass.
     fn pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         to: &wgpu::TextureView,
         clear: wgpu::Color,
         draws: &[Draw],
-        with: Option<&wgpu::RenderPipeline>,
     ) {
-        let groups = (!draws.is_empty()).then(|| {
+        let bound = self.bound(draws);
+        let mut pass = begin(encoder, to, Some(clear));
+        self.drawn(&mut pass, &bound, draws, 0..draws.len(), |blend| {
+            self.program(blend)
+        });
+    }
+
+    /// The same where a layer has to know what is under it. Nobody can read what he draws into, so it is
+    /// drawn into a texture of our own, and before each of those layers what is there is copied.
+    fn in_turns(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        to: &wgpu::TextureView,
+        clear: wgpu::Color,
+        draws: &[Draw],
+    ) {
+        let [own, copy] = self.ground();
+        let view = own.create_view(&Default::default());
+        let read = self.read(&copy);
+        let bound = self.bound(draws);
+        drop(begin(encoder, &view, Some(clear)));
+        let mut first = 0;
+        for turn in draws.chunk_by(|_, next| !next.blend.reads()) {
+            if turn[0].blend.reads() {
+                copied(encoder, &own, &copy, reached(&turn[0].raw, turn[0].to));
+            }
+            let mut pass = begin(encoder, &view, None);
+            pass.set_bind_group(2, &read, &[]);
+            let numbers = first..first + turn.len();
+            self.drawn(&mut pass, &bound, draws, numbers, |blend| {
+                self.program(blend)
+            });
+            first += turn.len();
+        }
+        let mut pass = begin(encoder, to, Some(clear));
+        pass.set_pipeline(&self.through);
+        pass.set_bind_group(2, &self.read(&own), &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    fn program(&self, blend: Blend) -> &wgpu::RenderPipeline {
+        match blend {
+            _ if blend.reads() => &self.reading,
+            Blend::Add => &self.add,
+            Blend::Screen => &self.screen,
+            Blend::Lighten => &self.lighten,
+            _ => &self.over,
+        }
+    }
+
+    /// Two textures as the target.
+    fn ground(&mut self) -> [wgpu::Texture; 2] {
+        let [width, height] = self.size.map(|side| side as u32);
+        use wgpu::TextureUsages as Usage;
+        let make = |(label, usage)| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.format,
+                usage: Usage::TEXTURE_BINDING.union(usage),
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        };
+        let both = [
+            ("ground", Usage::RENDER_ATTACHMENT.union(Usage::COPY_SRC)),
+            ("under", Usage::COPY_DST),
+        ];
+        self.grounds.take([width, height], || both.map(make))
+    }
+
+    fn read(&self, texture: &wgpu::Texture) -> wgpu::BindGroup {
+        let view = texture.create_view(&Default::default());
+        self.group(&self.under, &[wgpu::BindingResource::TextureView(&view)])
+    }
+
+    /// The numbers and the pictures of these draws; `None` when there are none.
+    fn bound(&self, draws: &[Draw]) -> Option<Bound> {
+        (!draws.is_empty()).then(|| {
             let raw: Vec<Raw> = draws.iter().map(|draw| draw.raw).collect();
             let desc = wgpu::util::BufferInitDescriptor {
                 label: Some("layers"),
@@ -445,28 +588,40 @@ impl Composer {
                     wgpu::BindingResource::Sampler(&self.sampler),
                 ],
             );
-            let (each, which) = once(draws.iter().map(|draw| &draw.picture));
-            let picture = |view| {
-                let view = wgpu::BindingResource::TextureView(view);
-                self.group(&self.picture, &[view])
+            let (each, which) = once(draws.iter().map(|draw| [&draw.picture, &draw.mask]));
+            let pictures = |views: [&_; 2]| {
+                self.group(
+                    &self.picture,
+                    &views.map(wgpu::BindingResource::TextureView),
+                )
             };
-            let pictures: Vec<_> = each.into_iter().map(picture).collect();
-            (layers, pictures, which)
-        });
-        let mut pass = begin(encoder, to, clear);
-        let Some((layers, pictures, which)) = &groups else {
+            Bound {
+                layers,
+                pictures: each.into_iter().map(pictures).collect(),
+                which,
+            }
+        })
+    }
+
+    /// Draws those of `draws` with these `numbers`, each with the program for its blend.
+    fn drawn<'a>(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        bound: &Option<Bound>,
+        draws: &[Draw],
+        numbers: std::ops::Range<usize>,
+        program: impl Fn(Blend) -> &'a wgpu::RenderPipeline,
+    ) {
+        let Some(bound) = bound else {
             return;
         };
-        pass.set_bind_group(0, layers, &[]);
-        for (number, (draw, picture)) in (0..).zip(draws.iter().zip(which)) {
+        pass.set_bind_group(0, &bound.layers, &[]);
+        for at in numbers {
+            let (draw, number) = (&draws[at], at as u32);
             let [left, top, width, height] = draw.to;
             pass.set_viewport(left, top, width, height, 0.0, 1.0);
-            pass.set_pipeline(with.unwrap_or(match draw.blend {
-                Blend::Over => &self.over,
-                Blend::Add => &self.add,
-                Blend::Screen => &self.screen,
-            }));
-            pass.set_bind_group(1, &pictures[*picture], &[]);
+            pass.set_pipeline(program(draw.blend));
+            pass.set_bind_group(1, &bound.pictures[bound.which[at]], &[]);
             pass.draw(0..4, number..number + 1);
         }
     }
@@ -498,7 +653,7 @@ impl Composer {
                 wgpu::BindingResource::TextureView(from),
             ],
         );
-        let mut pass = begin(encoder, to, wgpu::Color::TRANSPARENT);
+        let mut pass = begin(encoder, to, Some(wgpu::Color::TRANSPARENT));
         pass.set_pipeline(&self.spread);
         pass.set_bind_group(0, &group, &[]);
         pass.draw(0..3, 0..1);
@@ -524,10 +679,35 @@ impl Composer {
     }
 }
 
+/// Copies a part of one texture to the same place of the other: left, top, width and height.
+fn copied(
+    encoder: &mut wgpu::CommandEncoder,
+    from: &wgpu::Texture,
+    to: &wgpu::Texture,
+    part: Option<[u32; 4]>,
+) {
+    let Some([x, y, width, height]) = part else {
+        return;
+    };
+    let place = |texture| wgpu::TexelCopyTextureInfo {
+        texture,
+        mip_level: 0,
+        origin: wgpu::Origin3d { x, y, z: 0 },
+        aspect: wgpu::TextureAspect::All,
+    };
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    encoder.copy_texture_to_texture(place(from), place(to), size);
+}
+
+/// A pass that begins with one colour, or with what is there.
 fn begin<'a>(
     encoder: &'a mut wgpu::CommandEncoder,
     to: &wgpu::TextureView,
-    clear: wgpu::Color,
+    clear: Option<wgpu::Color>,
 ) -> wgpu::RenderPass<'a> {
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -535,7 +715,7 @@ fn begin<'a>(
             depth_slice: None,
             resolve_target: None,
             ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(clear),
+                load: clear.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear),
                 store: wgpu::StoreOp::Store,
             },
         })],
