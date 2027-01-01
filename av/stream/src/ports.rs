@@ -104,4 +104,25 @@ mod tests {
         let all = turn().unwrap();
         assert!(all.metadata().unwrap().is_file());
     }
+
+    /// On a computer with a user for each program it belongs to the first one.
+    #[test]
+    fn the_file_of_another_user_is_good_for_the_turn() {
+        let path = std::env::temp_dir().join(format!("ndi-stream-other-{}", std::process::id()));
+        let mut rights = File::create(&path)
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .permissions();
+        let mine = rights.clone();
+        rights.set_readonly(true);
+        std::fs::set_permissions(&path, rights).unwrap();
+        assert!(File::create(&path).is_err());
+        let first = turn_at(&path, Duration::ZERO);
+        assert!(first.is_some());
+        assert!(turn_at(&path, Duration::ZERO).is_none());
+        drop(first);
+        std::fs::set_permissions(&path, mine).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
 }
