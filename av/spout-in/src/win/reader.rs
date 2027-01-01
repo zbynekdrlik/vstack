@@ -30,7 +30,7 @@ pub enum Probe {
 struct Open {
     handle: u32,
     texture: ID3D11Texture2D,
-    /// Some senders have none.
+    /// `None` when this program may not have it. Then the pictures are read as they are.
     lock: Option<Owned<HANDLE>>,
     /// What the look and the copy take. The sender can write the next picture while the card still looks
     /// at this one (wall-bridge#63).
@@ -104,10 +104,19 @@ impl Reader {
             view: look::view(&self.device, &own)?,
             own,
             texture,
-            lock: lock(&self.name),
+            lock: self.lock_of_the_sender(),
             desc,
         });
         Ok(())
+    }
+
+    fn lock_of_the_sender(&self) -> Option<Owned<HANDLE>> {
+        let lock = lock(&self.name);
+        if let Err(why) = &lock {
+            let name = &self.name;
+            warn!(name, %why, "these pictures of Spout have no lock for us, half of one can be old");
+        }
+        lock.ok()
     }
 
     pub fn close(&mut self) {
@@ -227,15 +236,14 @@ fn copy(context: &ID3D11DeviceContext, to: &ID3D11Texture2D, from: &ID3D11Textur
     unsafe { context.CopySubresourceRegion(to, 0, 0, 0, 0, from, 0, None) };
 }
 
-/// The lock of the sender's pictures; `None` when this program may not have it. Sender and receiver
-/// both open it or make it, and its name is made of bytes, as the library of Spout does it. Not more
-/// is asked for than to wait for it: that is allowed also when the sender runs as administrator.
-fn lock(sender: &str) -> Option<Owned<HANDLE>> {
-    let name = CString::new(lock_of_the_picture(sender)).ok()?;
+/// The lock of the sender's pictures. Sender and receiver both open it or make it, and its name is made
+/// of bytes, as the library of Spout does it. Not more is asked for than to wait for it: that is
+/// allowed also when the sender runs as administrator.
+fn lock(sender: &str) -> Result<Owned<HANDLE>> {
+    let name = CString::new(lock_of_the_picture(sender)).map_err(|_| Error::from(E_FAIL))?;
     // SAFETY: the name lives as long as the call, and what is opened is only here.
     unsafe {
         let name = PCSTR(name.as_ptr().cast());
-        let lock = CreateMutexExA(None, name, 0, SYNCHRONIZATION_SYNCHRONIZE.0);
-        lock.ok().map(|lock| Owned::new(lock))
+        CreateMutexExA(None, name, 0, SYNCHRONIZATION_SYNCHRONIZE.0).map(|lock| Owned::new(lock))
     }
 }
