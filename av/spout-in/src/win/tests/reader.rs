@@ -209,6 +209,25 @@ fn point(x: u32, y: u32) -> Part {
     }
 }
 
+/// A text whose transparency alone changes, and dark colours of a picture that is marked as sRGB.
+#[test]
+fn a_change_of_one_step_counts_in_every_number_and_format() {
+    for format in [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB] {
+        let mut s = Shared::of(64, 64, format);
+        fill(&s.context, &s.texture, 64, 64, 0);
+        assert_eq!(s.poll(), Probe::New);
+        for number in 0..4 {
+            for value in [1, 2, 0] {
+                let mut changed = [0; 4];
+                changed[number] = value;
+                s.write(point(5, 7), changed);
+                assert_eq!(s.poll(), Probe::New, "{format:?}: {changed:?}");
+                assert_eq!(s.poll(), Probe::Same, "{format:?}: {changed:?}");
+            }
+        }
+    }
+}
+
 /// The same points, two of them in each other's place.
 #[test]
 fn two_swapped_points_are_a_new_picture() {
