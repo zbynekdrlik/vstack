@@ -789,6 +789,42 @@ fn a_shadow_goes_as_far_on_every_side() {
     }
 }
 
+/// A plain square that stands on its head looks the same, and so does its shadow. Of a turned one all is
+/// made, of a straight one what the canvas shows.
+#[test]
+fn the_shadow_of_a_turned_layer_lies_where_that_of_a_straight_one_does() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let with = |turn| {
+        let fall = |one| Shadow {
+            right: 5.0,
+            down: -3.0,
+            ..one
+        };
+        let look = Look {
+            shadow: shadow(6.0, [1.0; 3]).map(fall),
+            ..Default::default()
+        };
+        let place = Place {
+            turn,
+            ..place(20.0, 10.0, 16.0, 14.0)
+        };
+        let one = Layer {
+            look,
+            ..layer(colour(RED), place)
+        };
+        card.draw(Ground::Black, &[one])
+    };
+    let (straight, turned) = (with(0.0), with(180.0));
+    for y in 0..CANVAS[1] {
+        for x in 0..CANVAS[0] {
+            turned.is(x, y, straight.at(x, y));
+        }
+    }
+    // To the right of it, where only the shadow is.
+    assert!(straight.at(38, 14)[1] > 100);
+}
+
 /// Of a shadow that is much larger than the canvas only a part is made. What is seen of it is the same.
 #[test]
 fn a_shadow_that_goes_over_the_canvas_is_as_soft_as_a_small_one() {
