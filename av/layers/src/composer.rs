@@ -554,13 +554,13 @@ impl Composer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: self.format,
-                usage: Usage::TEXTURE_BINDING | usage,
+                usage: Usage::TEXTURE_BINDING.union(usage),
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             })
         };
         let both = [
-            ("ground", Usage::RENDER_ATTACHMENT | Usage::COPY_SRC),
+            ("ground", Usage::RENDER_ATTACHMENT.union(Usage::COPY_SRC)),
             ("under", Usage::COPY_DST),
         ];
         self.grounds.take([width, height], || both.map(make))

@@ -569,7 +569,8 @@ mod tests {
         assert_eq!(made.scale, [-1.0 / 32.0, -1.0 / 8.0]);
         assert_eq!(made.middle, [0.5, 1.0]);
         // What reaches to an edge of the layer has none there.
-        for at in [[0.0, 0.0, 1.0, 1.0], [-0.5, -1.0, 1.5, 3.0]] {
+        let hair = [HAIR, HAIR, 1.0 - HAIR, 1.0 - HAIR];
+        for at in [[0.0, 0.0, 1.0, 1.0], [-0.5, -1.0, 1.5, 3.0], hair] {
             let made = of(at, true).unwrap();
             assert_eq!(made.edges, [-AWAY, -AWAY, AWAY, AWAY]);
         }
