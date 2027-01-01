@@ -148,6 +148,26 @@ mod tests {
         assert!(r.bit().is_err());
     }
 
+    /// The stop bit is the last 1. Zeros after it, or an emulation prevention
+    /// byte right before it, are no data.
+    #[test]
+    fn more_data_ends_at_the_stop_bit() {
+        for (data, bits) in [
+            (&[0b1010_1100][..], 5),
+            (&[0xff, 0x80], 8),
+            (&[0xff, 0x80, 0, 0], 8),
+            (&[0xff, 0, 0, 3, 0x80], 24),
+            (&[0xff, 0, 0, 3, 1, 0x80], 32),
+            (&[0x80], 0),
+            (&[0, 0], 0),
+            (&[], 0),
+        ] {
+            let mut r = BitReader::new(data);
+            let read = std::iter::from_fn(|| r.more_data().then(|| r.bit().unwrap())).count();
+            assert_eq!(read, bits, "{data:?}");
+        }
+    }
+
     // The literals below are grouped by exp-Golomb codeword, not by nibble,
     // which is the whole point of writing them out in binary.
     #[allow(clippy::unusual_byte_groupings)]

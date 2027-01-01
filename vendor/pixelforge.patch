@@ -12,7 +12,7 @@ index 2bd490c..7763753 100644
              }
          }
 diff --git a/src/decoder/bitreader.rs b/src/decoder/bitreader.rs
-index 77c13ca..dd60101 100644
+index 77c13ca..343ccf8 100644
 --- a/src/decoder/bitreader.rs
 +++ b/src/decoder/bitreader.rs
 @@ -60,6 +60,16 @@ impl<'a> BitReader<'a> {
@@ -61,6 +61,33 @@ index 77c13ca..dd60101 100644
      /// Read a signed Exp-Golomb value. `se(v)`.
      pub fn se(&mut self) -> Result<i32> {
          let code = self.ue()?;
+@@ -116,6 +148,26 @@ mod tests {
+         assert!(r.bit().is_err());
+     }
+ 
++    /// The stop bit is the last 1. Zeros after it, or an emulation prevention
++    /// byte right before it, are no data.
++    #[test]
++    fn more_data_ends_at_the_stop_bit() {
++        for (data, bits) in [
++            (&[0b1010_1100][..], 5),
++            (&[0xff, 0x80], 8),
++            (&[0xff, 0x80, 0, 0], 8),
++            (&[0xff, 0, 0, 3, 0x80], 24),
++            (&[0xff, 0, 0, 3, 1, 0x80], 32),
++            (&[0x80], 0),
++            (&[0, 0], 0),
++            (&[], 0),
++        ] {
++            let mut r = BitReader::new(data);
++            let read = std::iter::from_fn(|| r.more_data().then(|| r.bit().unwrap())).count();
++            assert_eq!(read, bits, "{data:?}");
++        }
++    }
++
+     // The literals below are grouped by exp-Golomb codeword, not by nibble,
+     // which is the whole point of writing them out in binary.
+     #[allow(clippy::unusual_byte_groupings)]
 diff --git a/src/decoder/common.rs b/src/decoder/common.rs
 index d4899b3..2f96bc5 100644
 --- a/src/decoder/common.rs
