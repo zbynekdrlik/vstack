@@ -127,9 +127,10 @@ impl CardDecoder {
     /// ([`card_share::Picture::grid_ns`]). With `None` the picture is only decoded, for those after
     /// it.
     ///
-    /// When this returns, the picture is drawn and offered, and the answer is about exactly this
-    /// unit. A damaged picture is drawn too. Only in a stream with B pictures a picture comes out
-    /// with a later unit, in the order of showing and with its own time.
+    /// The answer is about exactly this unit. When this returns, its picture is drawn and offered, a
+    /// damaged one too, if the stream says that it has no B pictures ("Without delay" in the
+    /// [documentation of the crate](crate)). In another stream it can come out with a later unit, in
+    /// the order of showing and with its own time.
     ///
     /// An error is the end: the card is lost or refuses work. Make a new one then. Whatever is wrong
     /// with the stream is an [`Outcome`].

@@ -15,7 +15,7 @@
   semaphores of every encoder that is gone until the context goes, each an open file with NVIDIA's driver.
   And decoding says what was lost (vstack#229): `Decoder::settle` waits for the pictures in flight and
   reports for each whether reference pictures before it are missing (a jump of H.264's `frame_num`, or
-  parameter sets that change between two IDRs and take the references with them) and whether the card
+  an SPS that changes between two IDRs and takes the references with it) and whether the card
   decoded all of it (result status queries; only the status "complete" is, because an NVIDIA driver
   says another positive number, which is not documented, for spoiled data). The references of a stream with losses stay within what it
   declares; in 0.16.0 they pile up until no slot is free, and decoding ends. `Decoder::tells_complete`

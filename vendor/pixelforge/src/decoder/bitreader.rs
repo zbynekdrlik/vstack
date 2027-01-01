@@ -67,7 +67,10 @@ impl<'a> BitReader<'a> {
             return false;
         };
         let stop_bit = (last, 7 - self.data[last].trailing_zeros());
-        (self.byte_pos, self.bit_pos) < stop_bit
+        // `bit` would pass over an emulation prevention byte first.
+        let skips =
+            self.bit_pos == 0 && self.zero_run >= 2 && self.data.get(self.byte_pos) == Some(&0x03);
+        (self.byte_pos + usize::from(skips), self.bit_pos) < stop_bit
     }
 
     /// Read `n` bits (n <= 32) as an unsigned value. `u(n)` in spec notation.

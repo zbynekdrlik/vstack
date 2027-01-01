@@ -12,10 +12,10 @@ index 2bd490c..7763753 100644
              }
          }
 diff --git a/src/decoder/bitreader.rs b/src/decoder/bitreader.rs
-index 77c13ca..343ccf8 100644
+index 77c13ca..94f8db3 100644
 --- a/src/decoder/bitreader.rs
 +++ b/src/decoder/bitreader.rs
-@@ -60,6 +60,16 @@ impl<'a> BitReader<'a> {
+@@ -60,6 +60,19 @@ impl<'a> BitReader<'a> {
          Ok(bit as u32)
      }
  
@@ -26,13 +26,16 @@ index 77c13ca..343ccf8 100644
 +            return false;
 +        };
 +        let stop_bit = (last, 7 - self.data[last].trailing_zeros());
-+        (self.byte_pos, self.bit_pos) < stop_bit
++        // `bit` would pass over an emulation prevention byte first.
++        let skips =
++            self.bit_pos == 0 && self.zero_run >= 2 && self.data.get(self.byte_pos) == Some(&0x03);
++        (self.byte_pos + usize::from(skips), self.bit_pos) < stop_bit
 +    }
 +
      /// Read `n` bits (n <= 32) as an unsigned value. `u(n)` in spec notation.
      pub fn bits(&mut self, n: u32) -> Result<u32> {
          debug_assert!(n <= 32);
-@@ -93,6 +103,28 @@ impl<'a> BitReader<'a> {
+@@ -93,6 +106,28 @@ impl<'a> BitReader<'a> {
          Ok((1u32 << leading_zeros) - 1 + suffix)
      }
  
@@ -61,7 +64,7 @@ index 77c13ca..343ccf8 100644
      /// Read a signed Exp-Golomb value. `se(v)`.
      pub fn se(&mut self) -> Result<i32> {
          let code = self.ue()?;
-@@ -116,6 +148,26 @@ mod tests {
+@@ -116,6 +151,26 @@ mod tests {
          assert!(r.bit().is_err());
      }
  
