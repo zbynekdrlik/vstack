@@ -30,7 +30,10 @@
 //! whole slices that were only not coded yet. A slice is asked at most
 //! `rounds` times, `retry_ns` apart. At the deadline what is still missing is handed on as lost
 //! and concealed exactly as without a hold. The "newer frame complete" give-up rule is off in
-//! hold mode; the slot count bounds the frames held. `R` never changes while running.
+//! hold mode, but for the first frame after an open, a resync or a flush when it did not begin with
+//! its first datagram: its beginning went by before the receiver listened, a sender does not resend
+//! half a frame, and the whole ones behind it would wait for the whole of `R` (vstack#225). Nothing
+//! of it is asked for. The slot count bounds the frames held. `R` never changes while running.
 
 use super::resend::{ResendRequest, Want};
 use super::sender_state::{intervals, SenderSays, SenderState, Told};
@@ -69,8 +72,9 @@ pub struct FrameReport {
     /// Receive time of the frame's first and last datagram (the caller's clock).
     pub first_arrival: i64,
     pub last_arrival: i64,
-    /// vstack#38: the frame waited in the hold for a datagram it asked for (recovered or not):
-    /// its decode time includes that wait, so it is no codec sample.
+    /// vstack#38: the frame waited in the hold, for a datagram it asked for (recovered or not) or
+    /// whole behind an older frame (vstack#225): its decode time includes that wait, so it is no
+    /// codec sample.
     pub held: bool,
     /// vstack#38: the frame's datagrams that did not come with its own sending (after FEC):
     /// those still missing at its end plus those a resend brought. A slice of which nothing came
@@ -79,6 +83,10 @@ pub struct FrameReport {
     /// The first frame after the assembler started or started over (open, resync, flush): the
     /// receiver may have joined it mid-frame, so its missing datagrams say nothing of the path.
     pub joined: bool,
+    /// Hold mode: how much of its reserve the frame had left when it was handed on, until the moment
+    /// at which the hold would have finished it anyway (0 = it was finished then). Its picture is in
+    /// time for so long (vstack#225). `None` = no hold.
+    pub reserve_left_ns: Option<u64>,
 }
 
 /// What became of one datagram.
@@ -137,6 +145,8 @@ struct Slot {
     recovered: u32,
     /// [`FrameReport::joined`].
     joined: bool,
+    /// The datagram that claimed the slot was the very first of its frame.
+    from_start: bool,
     slices: Vec<Slice>,
 }
 
@@ -155,6 +165,7 @@ impl Slot {
         self.first_ns = now_ns;
         self.last_ns = now_ns;
         self.recovered = 0;
+        self.from_start = h.slice_index == 0 && h.offset == 0;
         if self.slices.len() < self.count {
             self.slices.resize_with(self.count, Slice::default);
         }
@@ -171,6 +182,13 @@ impl Slot {
 
     fn all_complete(&self) -> bool {
         self.complete == self.count
+    }
+
+    /// Whether its beginning went by before the receiver listened. That can be the frame it joined
+    /// at, and the oldest one while none is finished (`is_first`). Nobody completes such a frame: its
+    /// half is too much for a resend (vstack#225).
+    fn cut_short(&self, is_first: bool) -> bool {
+        (self.joined || is_first) && !self.from_start
     }
 
     /// [`FrameReport::missing_dgrams`].
@@ -365,7 +383,11 @@ impl FrameAssembler {
             .filter(|s| s.active)
             .map(|s| s.timecode)
             .max();
-        for slot in self.slots.iter_mut().filter(|s| s.active) {
+        let first = self.oldest().filter(|_| self.last_done.is_none());
+        for (i, slot) in self.slots.iter_mut().enumerate().filter(|(_, s)| s.active) {
+            if slot.cut_short(first == Some(i)) {
+                continue;
+            }
             // a newer frame arriving ends this one's sending; quiet is the last frame's fallback
             let quiet =
                 newest_tc.is_some_and(|t| t > slot.timecode) || now >= slot.last_ns + hold.quiet_ns;
@@ -616,24 +638,20 @@ impl FrameAssembler {
             let Some(old) = self.oldest() else {
                 return;
             };
-            match self.hold {
-                None => {
-                    if self
-                        .slots
-                        .iter()
-                        .enumerate()
-                        .any(|(i, s)| i != old && s.active && s.all_complete())
-                    {
-                        // The newer frame is all here: what the older one still lacks is lost.
-                        self.slots[old].finalized = true;
-                    }
-                }
-                Some(h) => {
-                    // held until its deadline, never given up for a newer frame
-                    if self.now_ns >= h.deadline_ns(self.slots[old].first_ns) {
-                        self.slots[old].finalized = true;
-                    }
-                }
+            // The first frame delivered after an open or a resync is joined too, even when a
+            // straggler of it claimed its slot after the frame that was first claimed: its
+            // start also went by before the receiver listened (vstack#52).
+            let joined = self.slots[old].joined || self.last_done.is_none();
+            let due_ns = self.hold.map(|h| h.deadline_ns(self.slots[old].first_ns));
+            // held until its deadline, never given up for a newer frame
+            let waits = due_ns.is_some() && !self.slots[old].cut_short(self.last_done.is_none());
+            let newer_complete = || {
+                let mut others = self.slots.iter().enumerate().filter(|(i, _)| *i != old);
+                others.any(|(_, s)| s.active && s.all_complete())
+            };
+            if due_ns.is_some_and(|due| self.now_ns >= due) || (!waits && newer_complete()) {
+                // At its deadline, or the newer frame is all here: what it still lacks is lost.
+                self.slots[old].finalized = true;
             }
             let slot = &mut self.slots[old];
             while slot.next < slot.count {
@@ -666,12 +684,12 @@ impl FrameAssembler {
                 lost_slices: slot.lost,
                 first_arrival: slot.first_arrival,
                 last_arrival: slot.last_arrival,
-                held: slot.slices[..slot.count].iter().any(|c| c.asks > 0),
+                held: due_ns.is_some()
+                    && (slot.slices[..slot.count].iter().any(|c| c.asks > 0)
+                        || slot.last_ns < self.now_ns),
                 missing_dgrams: slot.missing_dgrams(),
-                // The first frame delivered after an open or a resync is joined too, even when a
-                // straggler of it claimed its slot after the frame that was first claimed: its
-                // start also went by before the receiver listened (vstack#52).
-                joined: slot.joined || self.last_done.is_none(),
+                joined,
+                reserve_left_ns: due_ns.map(|due| due.saturating_sub(self.now_ns)),
             };
             slot.active = false;
             self.last_done = Some(report.timecode);
@@ -832,6 +850,7 @@ mod tests {
                 held: false,
                 missing_dgrams: 0,
                 joined: true,
+                reserve_left_ns: None,
             }]
         );
     }
@@ -1510,5 +1529,142 @@ mod tests {
             "given up, its slot free but its slices incomplete"
         );
         assert_eq!(a.next_wake_ns(), None);
+    }
+
+    /// vstack#225: the reserve of the stream computers, and frames one grid slot apart that come whole.
+    const LONG: u32 = 800;
+
+    fn slot_tc(k: u64) -> u64 {
+        1_000_000_000 + k * (10_000_000 / super::super::JXS_FPS)
+    }
+
+    /// The time at which the first datagram of frame `k` comes.
+    fn slot_ns(k: u64) -> u64 {
+        10 * MS + k * 1_000_000_000 / 30
+    }
+
+    /// Frame `k` without the slices `lost`.
+    fn push_slot(a: &mut FrameAssembler, k: u64, lost: &[usize], r: &mut Rec) {
+        for (i, s) in frame(slot_tc(k), &three()).iter().enumerate() {
+            for d in s.iter().filter(|_| !lost.contains(&i)) {
+                push_at(a, d, slot_ns(k), r);
+            }
+        }
+    }
+
+    fn frames_done(r: &Rec) -> Vec<u64> {
+        let step = 10_000_000 / super::super::JXS_FPS;
+        let of = |d: &FrameReport| (d.timecode - 1_000_000_000) / step;
+        r.done.iter().map(of).collect()
+    }
+
+    /// vstack#225: nobody can complete a frame whose beginning went by before the receiver listened (a
+    /// sender resends only a few datagrams of one frame), so it never holds up the whole ones.
+    #[test]
+    fn a_first_frame_joined_in_its_middle_is_not_waited_for() {
+        let mut a = FrameAssembler::with_hold(HoldConfig::new(LONG, 30));
+        let mut r = Rec::default();
+        push_slot(&mut a, 0, &[0], &mut r);
+        assert!(r.done.is_empty(), "the rest of it may still come");
+        push_slot(&mut a, 1, &[], &mut r);
+        assert_eq!(frames_done(&r), [0, 1]);
+        assert_eq!((r.done[0].joined, r.done[0].lost_slices), (true, 1));
+        // the same after a resync
+        a.flush(&mut r);
+        r.done.clear();
+        push_slot(&mut a, 9, &[0, 1], &mut r);
+        push_slot(&mut a, 10, &[], &mut r);
+        assert_eq!(frames_done(&r), [9, 10]);
+        // only the very first datagram is its beginning, not the second one of its first slice
+        let mut a = FrameAssembler::with_hold(HoldConfig::new(LONG, 30));
+        let mut r = Rec::default();
+        push_at(&mut a, &frame(slot_tc(0), &three())[0][1], MS, &mut r);
+        push_slot(&mut a, 1, &[], &mut r);
+        assert_eq!(frames_done(&r), [0, 1]);
+    }
+
+    /// Also when a datagram of an older one comes after the first claimed frame. Nothing of them is
+    /// asked for: a resend that comes when they are given up would read as a clock set back, and what
+    /// never could come in time is not too late.
+    #[test]
+    fn two_frames_joined_in_their_middle_are_not_waited_for() {
+        let mut a = FrameAssembler::with_hold(HoldConfig::new(LONG, 30));
+        let mut r = Rec::default();
+        let mut out = Vec::new();
+        push_at(&mut a, &frame(slot_tc(1), &three())[2][0], 1, &mut r);
+        push_at(&mut a, &frame(slot_tc(0), &three())[2][0], 1, &mut r);
+        a.requests(10 * MS, &mut out);
+        push_slot(&mut a, 2, &[], &mut r);
+        a.requests(slot_ns(2), &mut out);
+        assert_eq!(frames_done(&r), [0, 1, 2]);
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(a.hold_counts(), HoldCounts::default());
+        // the next one that misses its beginning is asked for
+        push_slot(&mut a, 3, &[0], &mut r);
+        a.requests(slot_ns(3), &mut out);
+        assert_eq!(out.len(), 1);
+    }
+
+    /// The first frame is held for a gap, so none is finished yet. One behind it that lost its beginning
+    /// was sent while the receiver listened, and is asked for as any other.
+    #[test]
+    fn a_lost_beginning_behind_the_first_held_frame_is_asked_for() {
+        let mut a = FrameAssembler::with_hold(HoldConfig::new(LONG, 30));
+        let mut r = Rec::default();
+        let mut out = Vec::new();
+        push_slot(&mut a, 0, &[1], &mut r);
+        push_slot(&mut a, 1, &[0], &mut r);
+        push_slot(&mut a, 2, &[], &mut r);
+        a.requests(slot_ns(2), &mut out);
+        let asked: Vec<u64> = out.iter().map(|ask| ask.timecode_100ns).collect();
+        assert_eq!(asked, [slot_tc(0), slot_tc(1)]);
+    }
+
+    /// A first frame that was heard from its beginning, and every later one, is held as before.
+    #[test]
+    fn a_frame_that_was_not_joined_in_its_middle_is_held() {
+        let whole_start = |lost: &[usize]| {
+            let mut a = FrameAssembler::with_hold(HoldConfig::new(LONG, 30));
+            let mut r = Rec::default();
+            push_slot(&mut a, 0, lost, &mut r);
+            push_slot(&mut a, 1, &[0], &mut r);
+            push_slot(&mut a, 2, &[], &mut r);
+            frames_done(&r)
+        };
+        assert_eq!(whole_start(&[1]), [0; 0], "the first one misses its middle");
+        assert_eq!(whole_start(&[]), [0], "the second one misses its beginning");
+    }
+
+    /// vstack#225: every frame tells how much of its reserve is left, also those that waited behind a
+    /// gap; and their wait is no time of the decoder.
+    #[test]
+    fn the_frames_behind_a_gap_keep_the_rest_of_their_reserve() {
+        let hold = HoldConfig::new(LONG, 30);
+        let mut a = FrameAssembler::with_hold(hold);
+        let mut r = Rec::default();
+        push_slot(&mut a, 0, &[], &mut r);
+        push_slot(&mut a, 1, &[1], &mut r);
+        push_slot(&mut a, 2, &[], &mut r);
+        push_slot(&mut a, 3, &[], &mut r);
+        assert_eq!(frames_done(&r), [0]);
+        a.tick(hold.deadline_ns(slot_ns(1)), &mut r);
+        assert_eq!(frames_done(&r), [0, 1, 2, 3]);
+        let left: Vec<Option<u64>> = r.done.iter().map(|d| d.reserve_left_ns).collect();
+        let behind = |k: u64| Some(slot_ns(k) - slot_ns(1));
+        let all = Some(hold.span_ns + hold.reserve_ns);
+        assert_eq!(left, [all, Some(0), behind(2), behind(3)]);
+        let held: Vec<bool> = r.done.iter().map(|d| d.held).collect();
+        assert_eq!(held, [false, true, true, true]);
+        // a later tick: nothing is left of the first one's, and never less than nothing
+        push_slot(&mut a, 30, &[2], &mut r);
+        a.tick(hold.deadline_ns(slot_ns(30)) + MS, &mut r);
+        assert_eq!(r.done[4].reserve_left_ns, Some(0));
+        // without a hold there is no reserve, and no wait that is not the frame's own
+        let mut a = FrameAssembler::new();
+        let mut r = Rec::default();
+        push_slot(&mut a, 0, &[1], &mut r);
+        push_slot(&mut a, 1, &[], &mut r);
+        let told: Vec<_> = r.done.iter().map(|d| (d.held, d.reserve_left_ns)).collect();
+        assert_eq!(told, [(false, None); 2]);
     }
 }

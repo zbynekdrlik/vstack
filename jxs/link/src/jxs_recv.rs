@@ -283,7 +283,8 @@ pub use decode::{DecodeSink, FrameOut, FINISH_TIMEOUT};
 #[cfg(feature = "jxs")]
 mod receiver;
 // vstack#97: the receiver keeps its hold on time whatever the caller does.
-#[cfg(all(test, feature = "jxs"))]
+#[cfg(test)]
+#[cfg(feature = "jxs")]
 mod receiver_thread_tests;
 #[cfg(feature = "jxs")]
 pub use receiver::{
@@ -712,6 +713,7 @@ mod tests {
                 held: false,
                 missing_dgrams: 0,
                 joined: false,
+                reserve_left_ns: None,
             });
         }
         let (errors, opens) = (sink.errors, sink.opens);
@@ -842,6 +844,7 @@ mod tests {
                 held: false,
                 missing_dgrams: 0,
                 joined: false,
+                reserve_left_ns: None,
             });
         }
         drop(sink);
@@ -977,6 +980,7 @@ mod tests {
                 held: false,
                 missing_dgrams: 0,
                 joined: false,
+                reserve_left_ns: None,
             });
         }
         assert_eq!(sink.header_changes, 8);
@@ -1026,6 +1030,7 @@ mod tests {
                 held: false,
                 missing_dgrams: 0,
                 joined: false,
+                reserve_left_ns: None,
             });
         }
         assert_eq!(sink.header_changes, 2, "4 -> 5 -> 4");
@@ -1103,6 +1108,7 @@ mod tests {
                 held: false,
                 missing_dgrams: 0,
                 joined: false,
+                reserve_left_ns: None,
             });
         }
         let (opens, error) = (sink.opens, sink.last_error.take());

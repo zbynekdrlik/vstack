@@ -231,6 +231,59 @@ fn what_is_missing_is_asked_for_again() {
     assert_eq!(resends.unwrap().resend_hold_ms, 27);
 }
 
+/// vstack#225, with the times of the stream computers: a picture with a part that never comes, however often it is
+/// asked for, costs only itself, and neither does the one that was on its way when the receiver began hold any up.
+#[test]
+fn a_picture_that_cannot_be_repaired_costs_none_of_those_behind_it() {
+    let port = free_port();
+    let config = ReceiverConfig {
+        hold_ms: 800,
+        ..ReceiverConfig::new(port)
+    };
+    let came = Arc::new(Mutex::new(Vec::new()));
+    let keep = {
+        let came = Arc::clone(&came);
+        move |arrived: &Arrived| {
+            let slot = grid().slot_of_stamp(arrived.stamp);
+            came.lock().unwrap().push((slot, Instant::now()));
+            Ok::<_, Full>(slot)
+        }
+    };
+    let camera = Source::start("cam1", JpegXs::new(config), grid(), keep, ending()).unwrap();
+    // The beginning of the first one, and one part of another.
+    let way = network(port, |picture, part| {
+        (picture, part) == (1, 0) || (picture, part) == (40, 1)
+    });
+    let sender = sender(way, 1);
+    let (mut ticks, mut sent) = (Ticks::new(grid()), Vec::new());
+    let start = Instant::now();
+    for _ in 0..70 {
+        let slot = ticks.wait().slot;
+        if send(&sender, slot, 128) == Offered::Taken {
+            sent.push(slot);
+        }
+    }
+    let all = |came: &[(Slot, Instant)]| came.last().map(|(slot, _)| *slot) == sent.last().copied();
+    let end = Instant::now() + Duration::from_secs(10);
+    while !all(&came.lock().unwrap()) {
+        assert!(Instant::now() < end, "the last one did not come");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let traffic = camera.traffic();
+    let came = came.lock().unwrap();
+    assert_eq!(traffic.left_out, 0, "{traffic:?}");
+    let missing: Vec<_> = sent[1..]
+        .iter()
+        .filter(|slot| !came.iter().any(|(it, _)| it == *slot))
+        .collect();
+    assert!(missing.is_empty(), "{missing:?} of {sent:?}, {traffic:?}");
+    let first = came[0].1 - start;
+    assert!(
+        first < Duration::from_millis(600),
+        "the first one came after {first:?}"
+    );
+}
+
 /// The size of the pictures in bits a pixel.
 fn bits(traffic: Traffic) -> f64 {
     let volume = traffic.volume.unwrap();
