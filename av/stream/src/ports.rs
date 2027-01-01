@@ -12,7 +12,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// The ports that NDI deals out, the lowest free one first. The one below belongs to NDI itself.
-/// When all are taken, a source gets any port, another one each time.
+/// When all are taken, a source gets any port, another one each time. So nstack does it.
 pub const PORTS: RangeInclusive<u16> = 5961..=6060;
 /// A program that hangs in the middle must not hold up the others.
 const PATIENCE: Duration = Duration::from_secs(2);
@@ -28,10 +28,10 @@ pub struct Apart {
 }
 
 impl Apart {
-    /// One of [`PORTS`]. Before the first of them there is none to hold.
+    /// Before the first of [`PORTS`] and before any other port none is held.
     pub fn before(port: u16) -> Apart {
         // Another source that is made at this moment would get the port that is meant for ours.
-        Apart::of(*PORTS.start()..port, turn())
+        Apart::of(ports_before(port), turn())
     }
 
     fn of(ports: Range<u16>, turn: Option<File>) -> Apart {
@@ -41,6 +41,11 @@ impl Apart {
             _turn: turn,
         }
     }
+}
+
+fn ports_before(port: u16) -> Range<u16> {
+    let first = *PORTS.start();
+    first..if PORTS.contains(&port) { port } else { first }
 }
 
 /// Whether nobody listens there.
@@ -88,7 +93,11 @@ mod tests {
         assert!(!free.clone().any(is_free));
         drop(apart);
         assert!(free.clone().all(is_free));
-        assert!(Apart::before(*PORTS.start())._held.is_empty());
+        assert_eq!(ports_before(5961), 5961..5961);
+        assert_eq!(ports_before(6060), 5961..6060);
+        for other in [0, 5960, 6061, u16::MAX] {
+            assert!(ports_before(other).is_empty(), "{other}");
+        }
     }
 
     #[test]

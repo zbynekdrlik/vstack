@@ -73,8 +73,8 @@ pub struct Stream {
 
 impl Stream {
     /// Opens the source `name` with `fps` pictures a second. Its receivers find it at `port` again,
-    /// one of [`PORTS`]; when somebody else still holds that one, it gets the next free one, and the
-    /// log says so. The runtime is `library` when given, with its whole path, otherwise the installed
+    /// one of [`PORTS`]. When somebody else still holds that one, the log says so, and it gets the next
+    /// free one. The runtime is `library` when given, with its whole path, otherwise the installed
     /// one.
     pub fn open(
         name: &str,
@@ -162,7 +162,8 @@ mod tests {
     #[test]
     fn a_port_that_ndi_does_not_deal_out_is_an_error() {
         for port in [0, 5960, 6061] {
-            let error = Stream::open("TEST", Some(port), 60, None).err().unwrap();
+            let error = Stream::open("TEST", Some(port), 60, Some(Path::new("/nowhere")));
+            let error = error.err().unwrap();
             assert!(matches!(error, NdiError::Port(p) if p == port));
             let text = error.to_string();
             assert!(text.contains("from 5961 to 6060"), "{text}");
