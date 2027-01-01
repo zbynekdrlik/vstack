@@ -567,7 +567,7 @@ index d795adc..36db3c9 100644
      ///
      /// `None` until the first parameter set has been consumed (the format is
 diff --git a/src/decoder/pipeline.rs b/src/decoder/pipeline.rs
-index 6164aba..d6b0230 100644
+index 6164aba..981c5f2 100644
 --- a/src/decoder/pipeline.rs
 +++ b/src/decoder/pipeline.rs
 @@ -45,7 +45,7 @@ use std::thread::JoinHandle;
@@ -677,7 +677,7 @@ index 6164aba..d6b0230 100644
          });
      }
  
-@@ -457,6 +476,20 @@ impl DecodePipeline {
+@@ -457,6 +476,21 @@ impl DecodePipeline {
      }
  }
  
@@ -689,16 +689,17 @@ index 6164aba..d6b0230 100644
 +    read.ok().and_then(|()| is_complete(status[0]))
 +}
 +
-+/// What the status of a decode says. `None` for no answer.
++/// What the status of a decode says. `None` for no answer. Whatever else a driver says than
++/// "complete" is a fault, also a positive number.
 +fn is_complete(status: i32) -> Option<bool> {
-+    // Positive is complete, negative an error, 0 not ready.
-+    (status != 0).then_some(status > 0)
++    let complete = vk::QueryResultStatusKHR::COMPLETE.as_raw();
++    (status != vk::QueryResultStatusKHR::NOT_READY.as_raw()).then_some(status == complete)
 +}
 +
  /// Completion-thread body: wait for each item's fences, then send its frames on.
  ///
  /// Sending happens *before* the slot is freed, so once every slot is free every
-@@ -467,6 +500,7 @@ fn run_completion_thread(
+@@ -467,6 +501,7 @@ fn run_completion_thread(
      work_rx: Receiver<WorkItem>,
      slot_sync: Arc<SlotSync>,
      frames_tx: UnboundedSender<Result<DecodedFrame>>,
@@ -706,7 +707,7 @@ index 6164aba..d6b0230 100644
  ) {
      let mut frames_tx = Some(frames_tx);
  
-@@ -485,6 +519,14 @@ fn run_completion_thread(
+@@ -485,6 +520,14 @@ fn run_completion_thread(
              }
          }
  
@@ -721,7 +722,7 @@ index 6164aba..d6b0230 100644
          if let Some(tx) = &frames_tx {
              for frame in work.frames {
                  let _ = tx.unbounded_send(Ok(frame));
-@@ -502,3 +544,18 @@ fn run_completion_thread(
+@@ -502,3 +545,18 @@ fn run_completion_thread(
          }
      }
  }

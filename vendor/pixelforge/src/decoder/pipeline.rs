@@ -484,10 +484,11 @@ fn read_status(device: &ash::Device, pool: vk::QueryPool, query: u32) -> Option<
     read.ok().and_then(|()| is_complete(status[0]))
 }
 
-/// What the status of a decode says. `None` for no answer.
+/// What the status of a decode says. `None` for no answer. Whatever else a driver says than
+/// "complete" is a fault, also a positive number.
 fn is_complete(status: i32) -> Option<bool> {
-    // Positive is complete, negative an error, 0 not ready.
-    (status != 0).then_some(status > 0)
+    let complete = vk::QueryResultStatusKHR::COMPLETE.as_raw();
+    (status != vk::QueryResultStatusKHR::NOT_READY.as_raw()).then_some(status == complete)
 }
 
 /// Completion-thread body: wait for each item's fences, then send its frames on.
