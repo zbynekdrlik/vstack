@@ -2,7 +2,7 @@
 
 use crate::layer::{Form, What};
 use crate::numbers::{
-    Blurred, COLOUR, Raw, SHADOW, View, blurred, once, opened, part, raw, seen, smaller,
+    Blurred, COLOUR, Raw, SHADOW, View, blurred, once, opened, part, raw, reached, seen, smaller,
 };
 use crate::rooms::Rooms;
 use crate::{Blend, Layer, LayerError, Picture, Place, Shadow, Share};
@@ -12,7 +12,8 @@ use wgpu::util::DeviceExt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ground {
     Black,
-    /// The result is a picture with transparency, of the form [`Form::Multiplied`].
+    /// The result is a picture with transparency, of the form [`Form::Multiplied`]. The target needs a
+    /// format that has it.
     Nothing,
 }
 
@@ -55,8 +56,8 @@ struct Bound {
     which: Vec<usize>,
 }
 
-/// Puts layers together, for targets of one size and one format. What it needs for blurs it keeps from
-/// one picture to the next.
+/// Puts layers together, for targets of one size and one format. The textures that it needs on the way it
+/// keeps from one picture to the next.
 pub struct Composer {
     device: wgpu::Device,
     size: [f32; 2],
@@ -266,7 +267,7 @@ impl Composer {
         self.draw_windows(encoder, to, ground, &[(window, layers)]);
     }
 
-    /// The same for a canvas that is seen through windows, all in one pass. In every window the places of
+    /// The same for a canvas that is seen through windows, all of them together. In every window the places of
     /// its layers are those of the canvas. Edges, blurs and shadows are as fine as the points of the
     /// target there. What no window shows is the ground. Where windows lie over each other, the layers of
     /// the last one are drawn over those of the others.
@@ -511,7 +512,7 @@ impl Composer {
         let mut first = 0;
         for turn in draws.chunk_by(|_, next| !next.blend.reads()) {
             if turn[0].blend.reads() {
-                copied(encoder, &own, &copy, turn[0].to);
+                copied(encoder, &own, &copy, reached(&turn[0].raw, turn[0].to));
             }
             let mut pass = begin(encoder, &view, None);
             pass.set_bind_group(2, &read, &[]);
@@ -678,14 +679,16 @@ impl Composer {
     }
 }
 
-/// Copies this part of one texture to the same place of the other: left, top, width and height.
+/// Copies a part of one texture to the same place of the other: left, top, width and height.
 fn copied(
     encoder: &mut wgpu::CommandEncoder,
     from: &wgpu::Texture,
     to: &wgpu::Texture,
-    part: [f32; 4],
+    part: Option<[u32; 4]>,
 ) {
-    let [x, y, width, height] = part.map(|side| side as u32);
+    let Some([x, y, width, height]) = part else {
+        return;
+    };
     let place = |texture| wgpu::TexelCopyTextureInfo {
         texture,
         mip_level: 0,

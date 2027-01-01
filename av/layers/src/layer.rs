@@ -25,6 +25,8 @@ pub(crate) enum What {
         stored: [f32; 2],
         size: [f32; 2],
         form: Form,
+        /// It has only one number for each point.
+        grey: bool,
     },
 }
 
@@ -56,6 +58,7 @@ impl Picture {
                 stored: stored.map(|side| side as f32),
                 size: size.map(|side| side as f32),
                 form,
+                grey: format.components() == 1,
             }));
         };
         Err(LayerError::Texture(why))
@@ -101,8 +104,8 @@ impl Default for Cut {
     }
 }
 
-/// A second picture over a layer: the layer is seen where this one is bright and covers something. It
-/// moves and turns with the layer. Its shadow has the shape that is left, and a blur stays inside of it.
+/// A second picture over a layer: the layer is seen where this one is bright and covers something. One
+/// with red alone is a picture in grey. It moves and turns with the layer. Its shadow has the shape that is left, and a blur stays inside of it.
 #[derive(Debug, Clone)]
 pub struct Mask {
     pub picture: Picture,
@@ -115,7 +118,7 @@ pub struct Mask {
 }
 
 /// What a layer does with what is under it. Those from `Multiply` on are the ones of the W3C
-/// (Compositing and Blending Level 1). They read what is under them, so each costs a copy of its window.
+/// (Compositing and Blending Level 1). They read what is under them, so each costs a copy of that.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Blend {
     /// Covers it.
@@ -125,8 +128,9 @@ pub enum Blend {
     Add,
     /// Is added to what is left up to white. The result covers as much as with `Over`.
     Screen,
-    /// The larger number of both, of every colour. The share and what it covers count first: a white
-    /// layer with half its share lights up what is darker than the middle grey.
+    /// The larger number of both, of every colour. What each covers and its share are multiplied into it
+    /// before: a white layer with half its share lights up only what is darker than the middle grey, and
+    /// where both cover only a part, the result is darker than either.
     Lighten,
     /// Both are multiplied: white changes nothing, and black stays black.
     Multiply,

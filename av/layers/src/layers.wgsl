@@ -45,6 +45,8 @@ struct Mask {
     beside: f32,
     more: f32,
     kind: u32,
+    // Its picture has only one number for each point.
+    grey: u32,
 }
 
 // A part of a picture.
@@ -163,13 +165,14 @@ fn left_by(mask: Mask, at: vec2f, grain: vec2f) -> f32 {
     if mask.kind == NONE {
         return 1.0;
     }
+    let covers = inside_of(vec4f(at - mask.edges.xy, mask.edges.zw - at), grain);
     var light = 1.0;
-    if mask.kind != COLOUR {
+    // Only where it lies: a large picture on a small place is read at up to 256 points.
+    if covers > 0.0 && mask.kind != COLOUR {
         let part = Part(vec2f(), mask.size, mask.stored, mask.kind);
         let point = taken(masking, part, mask.middle + at * mask.scale, grain * mask.scale);
-        light = dot(point.rgb, LIGHT);
+        light = select(dot(point.rgb, LIGHT), point.r, mask.grey != 0u);
     }
-    let covers = inside_of(vec4f(at - mask.edges.xy, mask.edges.zw - at), grain);
     return mask.beside + mask.more * light * covers;
 }
 
@@ -217,6 +220,9 @@ fn seen(layer: Layer, at: vec2f) -> vec4f {
     let covers = inside_of(far, layer.grain) * left_by(layer.mask, at, layer.grain);
     let soft = select(vec4f(1.0), clamp(far / layer.soft, vec4f(), vec4f(1.0)), layer.soft > vec4f());
     let strength = covers * soft.x * soft.y * soft.z * soft.w * layer.share;
+    if strength <= 0.0 {
+        return vec4f();
+    }
 
     let point = shown(layer, at);
     if layer.kind == SHADOW {

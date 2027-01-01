@@ -1,4 +1,4 @@
-//! Textures for blurs, kept from one picture to the next.
+//! Textures that are needed on the way, kept from one picture to the next.
 
 /// So many pictures long a room that nobody takes is kept. One composer often draws two or three
 /// pictures in turn, a fade and then the whole, and each of them needs its own rooms again.
