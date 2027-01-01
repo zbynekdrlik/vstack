@@ -1572,15 +1572,26 @@ mod tests {
         assert_eq!(frames_done(&r), [0, 1]);
     }
 
-    /// Also when a datagram of an older one comes after the first claimed frame.
+    /// Also when a datagram of an older one comes after the first claimed frame. Nothing of them is
+    /// asked for: a resend that comes when they are given up would read as a clock set back, and what
+    /// never could come in time is not too late.
     #[test]
     fn two_frames_joined_in_their_middle_are_not_waited_for() {
         let mut a = FrameAssembler::with_hold(HoldConfig::new(LONG, 30));
         let mut r = Rec::default();
+        let mut out = Vec::new();
         push_at(&mut a, &frame(slot_tc(1), &three())[2][0], 1, &mut r);
         push_at(&mut a, &frame(slot_tc(0), &three())[2][0], 1, &mut r);
+        a.requests(10 * MS, &mut out);
         push_slot(&mut a, 2, &[], &mut r);
+        a.requests(slot_ns(2), &mut out);
         assert_eq!(frames_done(&r), [0, 1, 2]);
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(a.hold_counts(), HoldCounts::default());
+        // the next one that misses its beginning is asked for
+        push_slot(&mut a, 3, &[0], &mut r);
+        a.requests(slot_ns(3), &mut out);
+        assert_eq!(out.len(), 1);
     }
 
     /// A first frame that was heard from its beginning, and every later one, is held as before.

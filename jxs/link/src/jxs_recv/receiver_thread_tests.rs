@@ -127,19 +127,40 @@ fn a_caller_that_is_away_for_less_than_its_reserve_loses_nothing() {
     assert_eq!(rx.totals().dropped_unread, 0);
 }
 
-/// A caller that is away for longer than that has the newest pictures, and the others take no memory.
-#[test]
-fn a_caller_that_is_away_for_longer_than_its_reserve_has_the_newest() {
-    let (mut rx, tx) = listening(33);
-    for k in 1..=10 {
-        send_whole(&tx, 500 + 500 * k);
+/// Waits, without taking a picture, until the receiver has so many datagrams.
+fn wait_for_datagrams(rx: &JxsReceiver, datagrams: u64) {
+    let start = Instant::now();
+    while rx.totals().datagrams < datagrams {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            rx.totals()
+        );
+        std::thread::sleep(Duration::from_millis(1));
     }
-    // longer than the reserve, and than the three slots that every caller has
-    std::thread::sleep(Duration::from_millis(150));
-    send_whole(&tx, 6_000);
-    poll_until(&mut rx, 1 + 3);
-    let t = rx.totals();
-    assert_eq!((t.undecodable_frames, t.dropped_unread), (4, 8));
+}
+
+/// A caller that is away for longer than that gets three pictures and none of the older ones, whether the
+/// stream goes on or has stopped meanwhile.
+#[test]
+fn a_caller_that_is_away_for_longer_than_its_reserve_gets_no_old_pictures() {
+    for more in [0, 1] {
+        let (mut rx, tx) = listening(33);
+        for k in 1..=10 {
+            send_whole(&tx, 500 + 500 * k);
+        }
+        // longer than the reserve, and than the three slots that every caller has
+        std::thread::sleep(Duration::from_millis(150));
+        for k in 1..=more {
+            send_whole(&tx, 5_500 + 500 * k);
+        }
+        wait_for_datagrams(&rx, 3 * (1 + 10 + more));
+        poll_until(&mut rx, 1 + 3);
+        assert!(rx.poll(Duration::from_millis(20)).unwrap().is_none());
+        let t = rx.totals();
+        let got = (t.undecodable_frames, t.dropped_unread);
+        assert_eq!(got, (1 + 3, 7 + more), "{more} more");
+    }
 }
 
 /// The pictures of a host that is refused are of no use to anybody: no more than three are still decoded.
@@ -152,11 +173,7 @@ fn a_refused_hosts_held_pictures_are_not_all_decoded() {
         send_whole(&tx, 1_000 + 500 * k);
     }
     // they are in the receiver, and far from their deadline
-    let start = Instant::now();
-    while rx.totals().datagrams < 3 + 2 + 30 {
-        assert!(start.elapsed() < Duration::from_millis(600), "too slow");
-        let _ = rx.poll(Duration::from_millis(1));
-    }
+    wait_for_datagrams(&rx, 3 + 2 + 30);
     rx.set_sender(Some("10.0.0.5".parse().unwrap()));
     let t = rx.totals();
     assert_eq!((t.undecodable_frames, t.dropped_unread), (1 + 3, 8));
