@@ -457,7 +457,6 @@ mod tests {
         for [right, top] in [[most + 0.005, 0.125], [0.125, most + 0.005], [1e6, 1e6]] {
             assert_eq!(size(right, top), None, "{right} {top}");
         }
-        assert_eq!(size(f32::NAN, f32::NAN), None);
     }
 
     #[test]

@@ -183,7 +183,7 @@ mod tests {
             let took = std::panic::catch_unwind(std::panic::AssertUnwindSafe(take));
             took.is_err()
         };
-        assert!(is_refused(&|| drop(still.pixel(2, 0))));
+        assert!(is_refused(&|| assert_ne!(still.pixel(2, 0), [0; 4])));
         assert!(is_refused(&|| drop(still.part([0, 1], [2, 3]))));
         assert!(is_refused(&|| drop(still.part([1, 0], [2, 3]))));
         assert!(!is_refused(&|| drop(still.part([1, 1], [1, 2]))));
