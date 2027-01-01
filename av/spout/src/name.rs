@@ -1,11 +1,8 @@
 //! The name of a sender.
 
 use crate::SpoutError;
+use spout_names::LIST;
 use std::ffi::CString;
-
-/// The list of all senders, in memory that every program can open. A sender has its entry there under
-/// its own name, so none may have this one.
-pub(crate) const LIST: &str = "SpoutSenderNames";
 
 /// Where the library writes which sender was chosen last.
 pub(crate) const ACTIVE: &str = "ActiveSenderName";

@@ -3,9 +3,9 @@
 use super::list::senders;
 use super::lock::{give_back, give_back_all};
 use crate::lock::all_of;
-use crate::names::lock_of;
 use crate::state::{Facts, Listed};
 use crate::SpoutError;
+use spout_names::lock_of;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr::NonNull;
 use std::sync::{Mutex, PoisonError};

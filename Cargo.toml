@@ -5,7 +5,7 @@
 # vstack#72 (owner 14.12.2026): `vcapture` (owner 18.12.2026: named vcapture, was camera-box's
 # `cambox`) is the camera capture program and its measuring tools, imported with camera-box's
 # history; a release ships its binaries.
-members = ["av/burn", "av/capture", "av/marker", "av/ndi", "av/tap", "av/share", "av/encode", "av/compute", "av/recording", "av/output", "av/web", "av/preview", "av/spout", "av/film", "jxs/sys", "jxs/link", "jxs/recv-ffi", "jxs/send-ffi", "jxs/source", "rig/computer", "rig/core", "rig/memory", "rig/service", "display/vdisplay", "display/vdisplay-config", "vcapture"]
+members = ["av/burn", "av/capture", "av/marker", "av/ndi", "av/tap", "av/share", "av/encode", "av/compute", "av/recording", "av/output", "av/web", "av/preview", "av/spout", "av/film", "av/layers", "av/spout-in", "av/spout-names", "av/stream", "av/stream/stand-in", "jxs/sys", "jxs/link", "jxs/recv-ffi", "jxs/send-ffi", "jxs/source", "rig/computer", "rig/core", "rig/memory", "rig/service", "display/vdisplay", "display/vdisplay-config", "vcapture"]
 resolver = "2"
 # The vdisplay page: a WASM build of its own (Trunk), embedded in vdisplay's release binary.
 # web-chromium: building it downloads Chromium, and only its own CI job does (vstack#198).
@@ -15,7 +15,7 @@ resolver = "2"
 exclude = ["display/vdisplay-ui", "av/web/chromium", "vendor/pixelforge", ".claude"]
 
 [workspace.package]
-version = "2.16.1"
+version = "2.17.0"
 edition = "2021"
 license = "MIT"
 

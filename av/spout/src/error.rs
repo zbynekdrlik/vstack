@@ -60,9 +60,36 @@ impl SpoutError {
     }
 }
 
+#[cfg(any(windows, test))]
+impl From<spout_names::NamesError> for SpoutError {
+    fn from(why: spout_names::NamesError) -> SpoutError {
+        match why {
+            spout_names::NamesError::Windows { call, code } => SpoutError::of_windows(call, code),
+            spout_names::NamesError::Entry { name, why } => SpoutError::Entry { name, why },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_cannot_be_read_is_told_in_the_same_words() {
+        let name = "wall".to_string();
+        for why in [
+            spout_names::NamesError::Windows {
+                call: "MapViewOfFile",
+                code: 0x8007_0005,
+            },
+            spout_names::NamesError::Entry {
+                name,
+                why: "it is too short",
+            },
+        ] {
+            assert_eq!(SpoutError::from(why.clone()).to_string(), why.to_string());
+        }
+    }
 
     #[test]
     fn a_lost_card_is_told_from_another_failure() {
