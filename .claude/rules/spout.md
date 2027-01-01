@@ -19,7 +19,7 @@ library is renewed in `av/spout/vendor/spout2/README.md`. Here is what the code 
   the usual toolchain has that target:
 
   ```bash
-  cargo clippy -p spout-names -p spout-out -p spout-in --all-targets --target x86_64-pc-windows-gnu \
+  cargo clippy -p spout-names -p spout-out -p spout-in -p layers --all-targets --target x86_64-pc-windows-gnu \
     --config 'target.x86_64-pc-windows-gnu.spout_out.rustc-link-lib=["d3d11"]' -- -D warnings
   ```
 
