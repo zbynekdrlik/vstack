@@ -351,19 +351,31 @@ fn an_error_is_said_as_long_as_it_lasts() {
     ground.show(CAMERA, Some(&large));
     ground.hold(false);
     sleep(Duration::from_millis(100));
+    let size = format!("{} x 2", large.size[0]);
     for _ in 0..3 {
-        let why = loop {
-            match live.look() {
-                Ok(seen) => assert_eq!(seen, Seen::Waiting),
-                Err(why) => break why,
+        wait("an error", || match live.look() {
+            Ok(seen) => {
+                assert_eq!(seen, Seen::Waiting);
+                false
             }
-            sleep(Duration::from_millis(1));
-        };
-        assert!(matches!(why, LiveError::Large { .. }), "{why}");
-        let size = format!("{} x 2", large.size[0]);
-        assert!(why.to_string().contains(&size), "{why}");
+            Err(why) => {
+                assert!(matches!(why, LiveError::Large { .. }), "{why}");
+                assert!(why.to_string().contains(&size), "{why}");
+                true
+            }
+        });
     }
+    // Its last picture is no better now, but that the source has gone is what counts.
     ground.show(CAMERA, None);
+    wait("its end", || matches!(live.look(), Ok(Seen::Nothing)));
+    for _ in 0..20 {
+        let seen = live.look();
+        assert!(
+            matches!(seen, Ok(Seen::Nothing | Seen::Waiting)),
+            "{seen:?}"
+        );
+        sleep(Duration::from_millis(1));
+    }
 }
 
 #[test]
