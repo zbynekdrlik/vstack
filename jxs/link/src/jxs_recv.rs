@@ -712,6 +712,7 @@ mod tests {
                 held: false,
                 missing_dgrams: 0,
                 joined: false,
+                reserve_left_ns: None,
             });
         }
         let (errors, opens) = (sink.errors, sink.opens);
@@ -842,6 +843,7 @@ mod tests {
                 held: false,
                 missing_dgrams: 0,
                 joined: false,
+                reserve_left_ns: None,
             });
         }
         drop(sink);
@@ -977,6 +979,7 @@ mod tests {
                 held: false,
                 missing_dgrams: 0,
                 joined: false,
+                reserve_left_ns: None,
             });
         }
         assert_eq!(sink.header_changes, 8);
@@ -1026,6 +1029,7 @@ mod tests {
                 held: false,
                 missing_dgrams: 0,
                 joined: false,
+                reserve_left_ns: None,
             });
         }
         assert_eq!(sink.header_changes, 2, "4 -> 5 -> 4");
@@ -1103,6 +1107,7 @@ mod tests {
                 held: false,
                 missing_dgrams: 0,
                 joined: false,
+                reserve_left_ns: None,
             });
         }
         let (opens, error) = (sink.opens, sink.last_error.take());

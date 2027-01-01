@@ -66,3 +66,98 @@ fn a_gap_is_asked_for_while_the_caller_is_busy_elsewhere() {
     assert!(req.wants[0].whole, "nothing of slice 1 came");
     assert_eq!(rx.take_hold_stats().counts.asked_slices, 1);
 }
+
+/// A receiver with a reserve of `hold_ms` that has taken a whole picture (timecode 500), and its sender.
+fn listening(hold_ms: u32) -> (JxsReceiver, UdpSocket) {
+    let mut cfg = ReceiverConfig::new("127.0.0.1:0".parse().unwrap());
+    cfg.hold_ms = hold_ms;
+    let mut rx = JxsReceiver::bind(cfg).unwrap();
+    let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    tx.connect(rx.local_addr().unwrap()).unwrap();
+    send_whole(&tx, 500);
+    poll_until(&mut rx, 1);
+    (rx, tx)
+}
+
+fn send_whole(tx: &UdpSocket, tc: u64) {
+    for i in 0..3 {
+        send_slice(tx, tc, i);
+    }
+}
+
+/// Polls until so many pictures went through the decoder (these slices are no real codestream, so each is
+/// counted as undecodable), and fails after 5 s.
+fn poll_until(rx: &mut JxsReceiver, pictures: u64) {
+    let start = Instant::now();
+    while rx.totals().undecodable_frames < pictures {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{pictures} pictures never came: {:?}",
+            rx.totals()
+        );
+        let _ = rx.poll(Duration::from_millis(5));
+    }
+}
+
+/// vstack#225: the whole pictures behind one that cannot be completed wait for it, and all of them go on at
+/// its deadline. Not one of them is thrown away.
+#[test]
+fn a_picture_that_cannot_be_completed_costs_none_behind_it() {
+    let (mut rx, tx) = listening(400);
+    send_slice(&tx, 1_000, 0);
+    send_slice(&tx, 1_000, 2);
+    for k in 1..=10 {
+        std::thread::sleep(Duration::from_millis(10));
+        send_whole(&tx, 1_000 + 500 * k);
+    }
+    poll_until(&mut rx, 12);
+    assert_eq!(rx.totals().dropped_unread, 0);
+    assert_eq!(rx.totals().lost_slices, 1);
+}
+
+/// vstack#225: who asked for a reserve has it also when its own thread was busy elsewhere.
+#[test]
+fn a_caller_that_is_away_for_less_than_its_reserve_loses_nothing() {
+    let (mut rx, tx) = listening(400);
+    for k in 1..=10 {
+        send_whole(&tx, 500 + 500 * k);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    poll_until(&mut rx, 11);
+    assert_eq!(rx.totals().dropped_unread, 0);
+}
+
+/// A caller that is away for longer than that has the newest pictures, and the others take no memory.
+#[test]
+fn a_caller_that_is_away_for_longer_than_its_reserve_has_the_newest() {
+    let (mut rx, tx) = listening(33);
+    for k in 1..=10 {
+        send_whole(&tx, 500 + 500 * k);
+    }
+    // the reserve, a picture's own interval and the three slots that every caller has
+    std::thread::sleep(Duration::from_millis(33 + 34 + 100 + 50));
+    send_whole(&tx, 6_000);
+    poll_until(&mut rx, 1 + 3);
+    let t = rx.totals();
+    assert_eq!((t.undecodable_frames, t.dropped_unread), (4, 8));
+}
+
+/// The pictures of a host that is refused are of no use to anybody: no more than three are still decoded.
+#[test]
+fn a_refused_hosts_held_pictures_are_not_all_decoded() {
+    let (mut rx, tx) = listening(800);
+    send_slice(&tx, 1_000, 0);
+    send_slice(&tx, 1_000, 2);
+    for k in 1..=10 {
+        send_whole(&tx, 1_000 + 500 * k);
+    }
+    // they are in the receiver, and far from their deadline
+    let start = Instant::now();
+    while rx.totals().datagrams < 3 + 2 + 30 {
+        assert!(start.elapsed() < Duration::from_millis(600), "too slow");
+        let _ = rx.poll(Duration::from_millis(1));
+    }
+    rx.set_sender(Some("10.0.0.5".parse().unwrap()));
+    let t = rx.totals();
+    assert_eq!((t.undecodable_frames, t.dropped_unread), (1 + 3, 8));
+}

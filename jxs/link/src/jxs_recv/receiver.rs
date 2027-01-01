@@ -2061,6 +2061,7 @@ mod tests {
             held: false,
             missing_dgrams: 0,
             joined: false,
+            reserve_left_ns: None,
         }
     }
 
