@@ -149,6 +149,7 @@ fn a_caller_that_is_away_for_longer_than_its_reserve_gets_no_old_pictures() {
         for k in 1..=10 {
             send_whole(&tx, 500 + 500 * k);
         }
+        wait_for_datagrams(&rx, 3 * (1 + 10));
         // longer than the reserve, and than the three slots that every caller has
         std::thread::sleep(Duration::from_millis(150));
         for k in 1..=more {

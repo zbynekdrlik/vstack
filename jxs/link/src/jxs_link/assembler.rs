@@ -1604,6 +1604,21 @@ mod tests {
         assert_eq!(out.len(), 1);
     }
 
+    /// The first frame is held for a gap, so none is finished yet. One behind it that lost its beginning
+    /// was sent while the receiver listened, and is asked for as any other.
+    #[test]
+    fn a_lost_beginning_behind_the_first_held_frame_is_asked_for() {
+        let mut a = FrameAssembler::with_hold(HoldConfig::new(LONG, 30));
+        let mut r = Rec::default();
+        let mut out = Vec::new();
+        push_slot(&mut a, 0, &[1], &mut r);
+        push_slot(&mut a, 1, &[0], &mut r);
+        push_slot(&mut a, 2, &[], &mut r);
+        a.requests(slot_ns(2), &mut out);
+        let asked: Vec<u64> = out.iter().map(|ask| ask.timecode_100ns).collect();
+        assert_eq!(asked, [slot_tc(0), slot_tc(1)]);
+    }
+
     /// A first frame that was heard from its beginning, and every later one, is held as before.
     #[test]
     fn a_frame_that_was_not_joined_in_its_middle_is_held() {

@@ -1522,9 +1522,8 @@ mod tests {
         assert_eq!(f.spare.len(), 1, "its one packet buffer is reused");
     }
 
-    /// vstack#225: a whole frame is kept for the rest of its reserve but the slot in which it is decoded,
-    /// or for the three slots that every caller has when that is longer. Without a hold there is no such
-    /// time.
+    /// vstack#225: a whole frame is kept for the rest of its reserve but the time of its decode, or for the
+    /// three slots that every caller has when that is longer. Without a hold there is no such time.
     #[test]
     fn a_frame_is_kept_for_the_rest_of_its_reserve() {
         let now = Instant::now();
@@ -1536,8 +1535,8 @@ mod tests {
             assert_eq!(f.done, Some((ended, 7)));
             f.keep_until.map(|until| (until - now).as_millis())
         };
-        assert_eq!(kept_ms(Some(833)), Some(800));
-        assert_eq!(kept_ms(Some(134)), Some(101));
+        assert_eq!(kept_ms(Some(833)), Some(817));
+        assert_eq!(kept_ms(Some(117)), Some(101));
         assert_eq!(kept_ms(Some(40)), Some(100));
         assert_eq!(kept_ms(Some(0)), Some(100));
         assert_eq!(kept_ms(None), None);
@@ -1550,7 +1549,7 @@ mod tests {
         let mut feed = Feed::default();
         for tc in 1..=6 {
             let mut ended = report(tc);
-            ended.reserve_left_ns = Some((133 + 33 * tc) * 1_000_000);
+            ended.reserve_left_ns = Some((116 + 33 * tc) * 1_000_000);
             let mut f = FeedFrame::new(tc);
             f.end(&ended, 0, now);
             feed.frames.push_back(f);
@@ -1563,6 +1562,25 @@ mod tests {
         assert_eq!(left_at(now + ms(132)), (vec![1, 2, 3, 4, 5, 6], 0));
         assert_eq!(left_at(now + ms(133)), (vec![2, 3, 4, 5, 6], 1));
         assert_eq!(left_at(now + ms(500)), (vec![4, 5, 6], 3));
+    }
+
+    /// The whole frames behind a gap, all at once: who decodes one in 28 ms loses none of them.
+    #[test]
+    fn a_caller_a_little_faster_than_the_stream_loses_none_behind_a_gap() {
+        let now = Instant::now();
+        let mut feed = Feed::default();
+        for tc in 1..=24 {
+            let mut ended = report(tc);
+            ended.reserve_left_ns = Some(tc * 33_333_333);
+            let mut f = FeedFrame::new(tc);
+            f.end(&ended, 0, now);
+            feed.frames.push_back(f);
+        }
+        for tc in 1..=24 {
+            feed.drop_excess(now + Duration::from_millis(28 * tc));
+            assert_eq!(feed.frames.pop_front().map(|f| f.timecode), Some(tc));
+        }
+        assert_eq!(feed.dropped, 0);
     }
 
     #[test]
