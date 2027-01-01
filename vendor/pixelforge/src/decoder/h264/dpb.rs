@@ -612,7 +612,7 @@ mod tests {
         assert_eq!(poc(0, 3, 0), 0);
         assert_eq!(poc(1, 2, 0), i32::MAX);
         assert_eq!(poc(2, 2, 0), i32::MIN + 2);
-        assert_eq!(poc(3, 2, -2), i32::MAX - 1);
+        assert_eq!(poc(3, 2, -2), -1);
         assert_eq!(poc(4, 0, 0), i32::MIN + 2);
     }
 

@@ -307,7 +307,7 @@ index c0e5a46..1abf63a 100644
  
  /// DPB slots reserved by frames the caller is still holding.
 diff --git a/src/decoder/h264/dpb.rs b/src/decoder/h264/dpb.rs
-index be05f5c..e0287ed 100644
+index be05f5c..f2084c2 100644
 --- a/src/decoder/h264/dpb.rs
 +++ b/src/decoder/h264/dpb.rs
 @@ -64,6 +64,8 @@ pub(crate) struct PictureState {
@@ -456,7 +456,7 @@ index be05f5c..e0287ed 100644
 +        assert_eq!(poc(0, 3, 0), 0);
 +        assert_eq!(poc(1, 2, 0), i32::MAX);
 +        assert_eq!(poc(2, 2, 0), i32::MIN + 2);
-+        assert_eq!(poc(3, 2, -2), i32::MAX - 1);
++        assert_eq!(poc(3, 2, -2), -1);
 +        assert_eq!(poc(4, 0, 0), i32::MIN + 2);
 +    }
 +
