@@ -4,9 +4,11 @@ use crate::line::named;
 use crate::{Form, Line, LineError, Size, Taken};
 use gpu_card::{Card, wgpu};
 use ndi_stream::grafton_ndi::Ndi;
+use std::any::Any;
 use std::io;
 use std::num::NonZeroU64;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{Builder, JoinHandle};
 use std::time::Duration;
 
@@ -53,21 +55,18 @@ pub enum Seen {
     Waiting,
 }
 
-/// What the thread has for the next look.
-struct Found {
-    seen: Seen,
-    picture: Option<Arc<wgpu::Texture>>,
-}
-
 #[derive(Default)]
 struct Wishes {
     /// Somebody has looked since the thread began with the last picture.
     is_asked: bool,
     /// Nobody will look again, or nobody shall.
     is_over: bool,
-    /// The thread has ended, or is about to.
-    is_gone: bool,
-    found: Option<Result<Found, LiveError>>,
+    /// Why the thread is gone although it was not over.
+    fallen: Option<String>,
+    /// What the thread knows now. It is not said twice.
+    found: Option<Result<Seen, LiveError>>,
+    /// The newest one that no look has found yet.
+    picture: Option<Arc<wgpu::Texture>>,
 }
 
 /// Between the one who draws and the thread.
@@ -82,13 +81,26 @@ impl Desk {
         self.wishes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn ask(&self) -> Option<Result<Found, LiveError>> {
+    /// Wishes for the next picture, and takes what there is.
+    fn ask(&self, name: &str) -> Result<(Seen, Option<Arc<wgpu::Texture>>), LiveError> {
         let mut wishes = self.wishes();
         wishes.is_asked = true;
-        let found = wishes.found.take();
-        drop(wishes);
         self.changed.notify_one();
-        found
+        // It came before everything else that is known. Only an error is still to be said then.
+        if let Some(picture) = wishes.picture.take() {
+            wishes.found.take_if(|found| found.is_ok());
+            return Ok((Seen::New, Some(picture)));
+        }
+        let name = || name.to_string();
+        match (wishes.found.take(), &wishes.fallen) {
+            (Some(found), _) => found.map(|seen| (seen, None)),
+            _ if wishes.is_over => Err(LiveError::Over(name())),
+            (None, Some(why)) => Err(LiveError::Fallen {
+                name: name(),
+                why: why.clone(),
+            }),
+            (None, None) => Ok((Seen::Waiting, None)),
+        }
     }
 
     fn end(&self) {
@@ -114,19 +126,12 @@ impl Desk {
         );
     }
 
-    fn leave(&self, mut found: Result<Found, LiveError>) {
+    fn leave(&self, found: Result<Seen, LiveError>, picture: Option<Arc<wgpu::Texture>>) {
         let mut wishes = self.wishes();
-        // Nobody has looked since the one before, so what was new then is new for the next look.
-        if let (Ok(now), Some(Ok(before))) = (&mut found, wishes.found.take())
-            && now.picture.is_none()
-            && before.picture.is_some()
-        {
-            now.picture = before.picture;
-            if now.seen == Seen::Same {
-                now.seen = Seen::New;
-            }
-        }
         wishes.found = Some(found);
+        if picture.is_some() {
+            wishes.picture = picture;
+        }
     }
 }
 
@@ -138,7 +143,7 @@ impl Desk {
 pub struct Receiver {
     ndi: Ndi,
     pipeline: wgpu::RenderPipeline,
-    threads: Vec<(Arc<Desk>, JoinHandle<()>)>,
+    threads: Vec<(Weak<Desk>, JoinHandle<()>)>,
     /// The last one to go, after everything that came from it.
     card: Card,
 }
@@ -191,17 +196,11 @@ impl Receiver {
                 textures: Vec::new(),
                 card: self.card.clone(),
             };
-            let mark = Mark(desk.clone());
+            let desk = desk.clone();
             move || {
-                let desk = &mark.0;
-                while desk.next() {
-                    match Line::open(&ndi, &name, Size::Whole) {
-                        Ok(line) => return receive(line, desk, &mut maker),
-                        Err(why) => {
-                            desk.leave(Err(why.into()));
-                            desk.pause(AGAIN);
-                        }
-                    }
+                let work = || follow(&desk, &ndi, &name, &mut maker);
+                if let Err(panic) = catch_unwind(AssertUnwindSafe(work)) {
+                    desk.wishes().fallen = Some(said(&*panic));
                 }
             }
         };
@@ -210,9 +209,9 @@ impl Receiver {
             name: name.into(),
             source,
         })?;
-        self.threads.push((desk.clone(), thread));
+        self.threads.push((Arc::downgrade(&desk), thread));
         // So the source is known at the first look, most often.
-        desk.ask();
+        desk.ask(name)?;
         Ok(Live {
             name: name.into(),
             desk,
@@ -225,25 +224,25 @@ impl Receiver {
 
 impl Drop for Receiver {
     fn drop(&mut self) {
-        self.threads.iter().for_each(|(desk, _)| desk.end());
+        for desk in self.threads.iter().filter_map(|(desk, _)| desk.upgrade()) {
+            desk.end();
+        }
         join(self.threads.drain(..));
     }
 }
 
-fn join(threads: impl Iterator<Item = (Arc<Desk>, JoinHandle<()>)>) {
+fn join(threads: impl Iterator<Item = (Weak<Desk>, JoinHandle<()>)>) {
     for (_, thread) in threads {
-        // One that fell over has said why in the log, and a look at its source says that it did.
+        // Whoever looks at the source of one that fell over hears why.
         let _ = thread.join();
     }
 }
 
-/// Says that its thread is gone, also when that fell over.
-struct Mark(Arc<Desk>);
-
-impl Drop for Mark {
-    fn drop(&mut self) {
-        self.0.wishes().is_gone = true;
-    }
+/// What a thread said when it fell over.
+fn said(panic: &(dyn Any + Send)) -> String {
+    let text = panic.downcast_ref::<String>().cloned();
+    let text = text.or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()));
+    text.unwrap_or_else(|| "nobody knows why".into())
 }
 
 /// One source, through its ends, returns and changes of size. To drop it takes no time.
@@ -263,24 +262,14 @@ impl Live {
     }
 
     /// Takes what the thread has found since the last look, and asks it for the next picture. This waits
-    /// for nothing. After an error it can be asked again.
+    /// for nothing. An error is said again and again as long as it lasts, and when it is over the source
+    /// goes on by itself. Only after [`LiveError::Fallen`] and [`LiveError::Over`] nothing comes any more.
     pub fn look(&mut self) -> Result<Seen, LiveError> {
-        let Some(found) = self.desk.ask() else {
-            let wishes = self.desk.wishes();
-            return match (wishes.is_over, wishes.is_gone) {
-                (true, _) => Err(LiveError::Over(self.name.clone())),
-                (false, true) => Err(LiveError::Fallen {
-                    name: self.name.clone(),
-                    why: String::new(),
-                }),
-                (false, false) => Ok(Seen::Waiting),
-            };
-        };
-        let found = found?;
-        if found.picture.is_some() {
-            self.picked = found.picture;
+        let (seen, picture) = self.desk.ask(&self.name)?;
+        if picture.is_some() {
+            self.picked = picture;
         }
-        Ok(found.seen)
+        Ok(seen)
     }
 
     /// The newest picture, also when the source is gone: the format is `Rgba8Unorm`, the colours are
@@ -302,27 +291,46 @@ impl Drop for Live {
     }
 }
 
+/// What the thread does.
+fn follow(desk: &Desk, ndi: &Ndi, name: &str, maker: &mut Maker) {
+    while desk.next() {
+        match Line::open(ndi, name, Size::Whole) {
+            Ok(line) => return receive(line, desk, maker),
+            Err(why) => {
+                desk.leave(Err(why.into()), None);
+                desk.pause(AGAIN);
+            }
+        }
+    }
+}
+
 fn receive(mut line: Line, desk: &Desk, maker: &mut Maker) {
     loop {
         // Before the picture: the source may come in between, and then it has one.
         let is_there = line.is_there();
-        let found = match line.ask() {
+        let made = match line.ask() {
             Ok(Some(taken)) if taken.is_new() => {
                 maker.texture(&taken).map(|picture| (true, Some(picture)))
             }
             Ok(taken) => Ok((taken.is_some(), None)),
             Err(why) => Err(why.into()),
         };
-        let found = found.map(|(has_picture, picture)| Found {
-            seen: match (&picture, is_there, has_picture) {
-                (Some(_), _, _) => Seen::New,
-                (None, false, _) => Seen::Nothing,
-                (None, true, true) => Seen::Same,
-                (None, true, false) => Seen::Waiting,
-            },
-            picture,
-        });
-        desk.leave(found);
+        match made {
+            Ok((has_picture, picture)) => {
+                let seen = match (is_there, has_picture) {
+                    (false, _) => Seen::Nothing,
+                    (true, true) => Seen::Same,
+                    (true, false) => Seen::Waiting,
+                };
+                desk.leave(Ok(seen), picture);
+            }
+            Err(why) => {
+                // The same picture is tried again at the next look, with nothing that could be broken.
+                line.forget();
+                maker.forget();
+                desk.leave(Err(why), None);
+            }
+        }
         if !desk.next() {
             return;
         }
@@ -458,6 +466,11 @@ impl Maker {
         let made = Arc::new(self.card.target("a picture of NDI", format, size, usage));
         self.textures.push(made.clone());
         made
+    }
+
+    fn forget(&mut self) {
+        self.points = None;
+        self.textures.clear();
     }
 
     fn make_room(&mut self, bytes: u64) {

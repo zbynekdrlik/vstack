@@ -10,7 +10,10 @@
 //! let mut receiver = ndi_in::Receiver::new(card, &ndi);
 //! let mut live = receiver.follow("CAM1 (usb)")?;
 //! loop {
-//!     live.look()?;
+//!     if let Err(why) = live.look() {
+//!         // It can be over at the next look.
+//!         eprintln!("{why}");
+//!     }
 //!     if let Some(picture) = live.newest() {
 //!         draw(picture);
 //!     }

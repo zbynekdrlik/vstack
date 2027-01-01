@@ -139,6 +139,14 @@ impl Line {
     }
 }
 
+#[cfg(feature = "card")]
+impl Line {
+    /// The next picture is new, also when it is the last one again.
+    pub(crate) fn forget(&mut self) {
+        self.last = None;
+    }
+}
+
 /// The source of this name, wherever it is.
 pub(crate) fn named(name: &str) -> Result<Source, LineError> {
     let source = Source::new(name).ok().filter(|_| !name.is_empty());
