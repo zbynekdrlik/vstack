@@ -1,7 +1,9 @@
 //! Puts the layers together on the card.
 
 use crate::layer::{Form, What};
-use crate::numbers::{COLOUR, Raw, SHADOW, part, raw, seen, smaller};
+use crate::numbers::{
+    Blurred, COLOUR, Raw, SHADOW, View, blurred, once, opened, part, raw, seen, smaller,
+};
 use crate::rooms::Rooms;
 use crate::{Blend, Layer, LayerError, Picture, Place, Shadow, Share};
 use wgpu::util::DeviceExt;
@@ -12,6 +14,16 @@ pub enum Ground {
     Black,
     /// The result is a picture with transparency, of the form [`Form::Multiplied`].
     Nothing,
+}
+
+/// A part of the canvas and the part of the target in which it is shown, each as left, top, width and
+/// height. The scale across need not be that down.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Window {
+    /// Of the canvas, in its points.
+    pub from: [f32; 4],
+    /// Of the target. Its edges are rounded to whole points. What lies outside of the target is cut off.
+    pub to: [f32; 4],
 }
 
 /// Blurred pictures are mixed finer than the eye sees, or they have steps.
@@ -29,14 +41,16 @@ struct Spread {
 struct Draw {
     raw: Raw,
     blend: Blend,
-    view: wgpu::TextureView,
+    picture: wgpu::TextureView,
+    /// Where nothing else of the target is touched: left, top, width and height.
+    to: [f32; 4],
 }
 
 /// Puts layers together, for targets of one size and one format. What it needs for blurs it keeps from
 /// one picture to the next.
 pub struct Composer {
     device: wgpu::Device,
-    canvas: [f32; 2],
+    size: [f32; 2],
     over: wgpu::RenderPipeline,
     add: wgpu::RenderPipeline,
     screen: wgpu::RenderPipeline,
@@ -53,7 +67,7 @@ pub struct Composer {
 }
 
 impl Composer {
-    /// `size` is that of the canvas, in points. A `format` with "srgb" is refused, because it would
+    /// `size` is that of the target, in points. A `format` with "srgb" is refused, because it would
     /// change the numbers on the way.
     pub fn new(
         device: &wgpu::Device,
@@ -176,7 +190,7 @@ impl Composer {
             texture_binding_view_dimension: None,
         });
         Ok(Composer {
-            canvas: size.map(|side| side as f32),
+            size: size.map(|side| side as f32),
             over: layer(format, blend(OneMinusSrcAlpha, OneMinusSrcAlpha)),
             add: layer(format, blend(One, One)),
             screen: layer(format, blend(OneMinusSrc, OneMinusSrcAlpha)),
@@ -196,7 +210,8 @@ impl Composer {
     }
 
     /// Writes the work for one picture into `encoder`. `to` is all of a texture with the size and the
-    /// format of this composer. The first layer is the lowest. One that cannot be seen costs nothing.
+    /// format of this composer, and the canvas is as large. The first layer is the lowest. One that
+    /// cannot be seen costs nothing.
     pub fn draw(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -204,13 +219,42 @@ impl Composer {
         ground: Ground,
         layers: &[Layer],
     ) {
+        let [width, height] = self.size;
+        let all = [0.0, 0.0, width, height];
+        let window = Window { from: all, to: all };
+        self.draw_windows(encoder, to, ground, &[(window, layers)]);
+    }
+
+    /// The same for a canvas that is seen through windows, all in one pass. In every window the places of
+    /// its layers are those of the canvas. Edges, blurs and shadows are as fine as the points of the
+    /// target there. What no window shows is the ground. The last window lies on top.
+    pub fn draw_windows(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        to: &wgpu::TextureView,
+        ground: Ground,
+        windows: &[(Window, &[Layer])],
+    ) {
         self.rooms.next();
-        let mut draws = Vec::with_capacity(layers.len());
-        for layer in layers {
-            if let Some(shadow) = layer.look.shadow {
-                draws.extend(self.shadow(encoder, layer, &shadow));
+        let mut draws = Vec::new();
+        for (window, layers) in windows {
+            let Some(Window { from, to }) = opened(window, self.size) else {
+                continue;
+            };
+            let [left, top, width, height] = from;
+            let view = View {
+                canvas: [width, height],
+                to,
+            };
+            for layer in layers.iter() {
+                let mut layer = layer.clone();
+                layer.place.left -= left;
+                layer.place.top -= top;
+                if let Some(shadow) = layer.look.shadow {
+                    draws.extend(self.shadow(encoder, &layer, &view, &shadow));
+                }
+                draws.extend(self.layer(encoder, &layer, &view));
             }
-            draws.extend(self.layer(encoder, layer));
         }
         let clear = match ground {
             Ground::Black => wgpu::Color::BLACK,
@@ -219,30 +263,34 @@ impl Composer {
         self.pass(encoder, to, clear, &draws, None);
     }
 
-    fn layer(&mut self, encoder: &mut wgpu::CommandEncoder, layer: &Layer) -> Option<Draw> {
-        let mut raw = raw(layer, self.canvas, &layer.place)?;
-        seen(&layer.place, self.canvas).then_some(())?;
-        let view = self.view(&layer.picture);
-        let Some(grain) = smaller(layer.look.blur).filter(|_| raw.kind != COLOUR) else {
-            return Some(Draw {
-                raw,
-                blend: layer.blend,
-                view,
-            });
-        };
-        // The picture alone, then blurred. Its edges, its colours and its share come after that.
-        let plain = Layer {
-            look: Default::default(),
-            share: Share::WHOLE,
-            ..layer.clone()
-        };
-        let (view, size) = self.blurred(encoder, &plain, &layer.place, layer.look.blur, grain)?;
-        raw.kind = Form::Multiplied as u32;
-        (raw.first, raw.last, raw.stored) = ([0.0; 2], size, size);
+    fn layer(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        layer: &Layer,
+        view: &View,
+    ) -> Option<Draw> {
+        let mut raw = raw(layer, view, &layer.place)?;
+        seen(&layer.place, view.canvas).then_some(())?;
+        let mut picture = self.view(&layer.picture);
+        let blur = layer.look.blur;
+        let grain = smaller(blur, view.finest()).filter(|_| raw.kind != COLOUR);
+        if let Some(grain) = grain {
+            // The picture alone, then blurred. Its edges, its colours and its share come after that.
+            let plain = Layer {
+                look: Default::default(),
+                share: Share::WHOLE,
+                ..layer.clone()
+            };
+            let made = self.blurred(encoder, &plain, &layer.place, view, blur, grain)?;
+            raw.kind = Form::Multiplied as u32;
+            raw.show(&made.1);
+            picture = made.0;
+        }
         Some(Draw {
             raw,
             blend: layer.blend,
-            view,
+            picture,
+            to: view.to,
         })
     }
 
@@ -250,6 +298,7 @@ impl Composer {
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         layer: &Layer,
+        view: &View,
         shadow: &Shadow,
     ) -> Option<Draw> {
         let Place {
@@ -267,75 +316,76 @@ impl Composer {
             height: height + 2.0 * around,
             turn,
         };
-        seen(&place, self.canvas).then_some(())?;
-        let place = part(&place, self.canvas, around);
+        seen(&place, view.canvas).then_some(())?;
+        let place = part(&place, view.canvas, around);
         let mut shape = layer.clone();
         shape.place.left += shadow.right;
         shape.place.top += shadow.down;
         shape.share = Share::WHOLE;
         shape.look = Default::default();
         shape.look.soft = layer.look.soft;
-        let grain = smaller(around).unwrap_or(1.0);
-        let (view, size) = self.blurred(encoder, &shape, &place, around, grain)?;
+        let grain = smaller(around, view.finest()).unwrap_or(view.finest());
+        let (picture, made) = self.blurred(encoder, &shape, &place, view, around, grain)?;
         let whole = Layer {
             look: Default::default(),
             ..layer.clone()
         };
-        let mut raw = raw(&whole, self.canvas, &place)?;
+        let mut raw = raw(&whole, view, &place)?;
         let [r, g, b] = shadow.colour;
         raw.kind = SHADOW;
         raw.colour = [r, g, b, 1.0];
         raw.share *= shadow.share.number();
-        (raw.first, raw.last, raw.stored) = ([0.0; 2], size, size);
+        raw.show(&made);
         Some(Draw {
             raw,
             blend: Blend::Over,
-            view,
+            picture,
+            to: view.to,
         })
     }
 
-    /// Draws the `part` of the canvas where a layer is, by itself and without its turn, and blurs it. One
-    /// point of the result is `grain` points of the canvas. Gives the result and its size.
+    /// Draws the `part` of the canvas where a layer is, by itself and without its turn, and blurs it, as
+    /// much of it as `view` shows. One point of the result is `grain` points of the canvas.
     fn blurred(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         layer: &Layer,
         part: &Place,
+        view: &View,
         blur: f32,
         grain: f32,
-    ) -> Option<(wgpu::TextureView, [f32; 2])> {
-        let sides = [part.width, part.height];
-        // A layer that is much larger than the canvas is not blurred finer than the canvas shows it.
+    ) -> Option<(wgpu::TextureView, Blurred)> {
         let most = self.device.limits().max_texture_dimension_2d.min(4096) as f32;
-        let grain = sides
-            .iter()
-            .fold(grain, |grain, side| grain.max(side / most));
-        let size = sides.map(|side| (side / grain).ceil().max(1.0) as u32);
+        let made = blurred(part, view.canvas, blur, grain, most)?;
+        let [width, height] = made.size;
+        let begin = [0, 1].map(|side| made.first[side] * made.grain[side]);
         let place = Place {
-            left: layer.place.left - part.left,
-            top: layer.place.top - part.top,
+            left: layer.place.left - part.left - begin[0],
+            top: layer.place.top - part.top - begin[1],
             turn: 0.0,
             ..layer.place
         };
-        let mut raw = raw(layer, sides, &place)?;
-        // The size is whole, so a point is not exactly as large as wanted, nor as wide as high.
-        raw.grain = [0, 1].map(|side| sides[side] / size[side] as f32);
-        let view = self.view(&layer.picture);
-        let [a, b] = self.room(size);
+        let alone = View {
+            canvas: [width * made.grain[0], height * made.grain[1]],
+            to: [0.0, 0.0, width, height],
+        };
+        let raw = raw(layer, &alone, &place)?;
+        let picture = self.view(&layer.picture);
+        let [a, b] = self.room(made.size.map(|side| side as u32));
         let draw = Draw {
             raw,
             blend: Blend::Over,
-            view,
+            picture,
+            to: alone.to,
         };
         let clear = wgpu::Color::TRANSPARENT;
         self.pass(encoder, &a, clear, &[draw], Some(&self.fine));
         if blur > 0.0 {
-            let [width, height] = size.map(|side| 1.0 / side as f32);
-            let far = raw.grain.map(|grain| blur / grain);
-            self.spread(encoder, &a, &b, [width, 0.0], far[0]);
-            self.spread(encoder, &b, &a, [0.0, height], far[1]);
+            let far = made.grain.map(|grain| blur / grain);
+            self.spread(encoder, &a, &b, [1.0 / width, 0.0], far[0]);
+            self.spread(encoder, &b, &a, [0.0, 1.0 / height], far[1]);
         }
-        Some((a, size.map(|side| side as f32)))
+        Some((a, made))
     }
 
     /// Two free textures of this size.
@@ -394,24 +444,28 @@ impl Composer {
                     wgpu::BindingResource::Sampler(&self.sampler),
                 ],
             );
-            let picture = |draw: &Draw| {
-                let view = wgpu::BindingResource::TextureView(&draw.view);
+            let (each, which) = once(draws.iter().map(|draw| &draw.picture));
+            let picture = |view| {
+                let view = wgpu::BindingResource::TextureView(view);
                 self.group(&self.picture, &[view])
             };
-            (layers, draws.iter().map(picture).collect::<Vec<_>>())
+            let pictures: Vec<_> = each.into_iter().map(picture).collect();
+            (layers, pictures, which)
         });
         let mut pass = begin(encoder, to, clear);
-        let Some((layers, pictures)) = &groups else {
+        let Some((layers, pictures, which)) = &groups else {
             return;
         };
         pass.set_bind_group(0, layers, &[]);
-        for (number, (draw, picture)) in (0..).zip(draws.iter().zip(pictures)) {
+        for (number, (draw, picture)) in (0..).zip(draws.iter().zip(which)) {
+            let [left, top, width, height] = draw.to;
+            pass.set_viewport(left, top, width, height, 0.0, 1.0);
             pass.set_pipeline(with.unwrap_or(match draw.blend {
                 Blend::Over => &self.over,
                 Blend::Add => &self.add,
                 Blend::Screen => &self.screen,
             }));
-            pass.set_bind_group(1, picture, &[]);
+            pass.set_bind_group(1, &pictures[*picture], &[]);
             pass.draw(0..4, number..number + 1);
         }
     }

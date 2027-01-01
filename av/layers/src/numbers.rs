@@ -1,7 +1,9 @@
 //! What the shader is told about a layer, and what need not be drawn at all. Nothing of the card.
 
 use crate::layer::What;
-use crate::{Layer, Place, Share};
+use crate::{Layer, Place, Share, Window};
+use std::collections::HashMap;
+use std::hash::Hash;
 
 /// A picture is made smaller before it is blurred, until the blur goes at most so many points far.
 const FAR: f32 = 12.0;
@@ -33,9 +35,64 @@ pub struct Raw {
 pub const COLOUR: u32 = 3;
 pub const SHADOW: u32 = 4;
 
-/// How many points of the canvas one point of the blurred picture is; `None` without a blur.
-pub fn smaller(blur: f32) -> Option<f32> {
-    (blur > 0.0 && blur.is_finite()).then(|| (blur / FAR).max(1.0))
+/// What one pass shows: so much of the canvas, from its top left corner, in a place of its target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct View {
+    pub canvas: [f32; 2],
+    /// Left, top, width and height.
+    pub to: [f32; 4],
+}
+
+impl View {
+    /// How many points of the canvas one point of the target is, across and down.
+    fn grain(&self) -> [f32; 2] {
+        [0, 1].map(|side| self.canvas[side] / self.to[side + 2])
+    }
+
+    /// The same, where it is the finest.
+    pub fn finest(&self) -> f32 {
+        let [across, down] = self.grain();
+        across.min(down)
+    }
+}
+
+/// A window with whole points of the target, and only what lies on a target of this size. `None` when
+/// that is nothing.
+pub fn opened(window: &Window, target: [f32; 2]) -> Option<Window> {
+    let side = |side: usize| {
+        let (from, long) = (window.from[side], window.from[side + 2]);
+        let first = window.to[side].round();
+        let last = (window.to[side] + window.to[side + 2]).round();
+        let scale = long / (last - first);
+        let (start, end) = (first.max(0.0), last.min(target[side]));
+        let shows = from.is_finite() && scale.is_finite() && scale > 0.0 && end > start;
+        let seen = [from + (start - first) * scale, (end - start) * scale];
+        shows.then_some((seen, [start, end - start]))
+    };
+    let (([left, width], [x, wide]), ([top, height], [y, high])) = (side(0)?, side(1)?);
+    Some(Window {
+        from: [left, top, width, height],
+        to: [x, y, wide, high],
+    })
+}
+
+/// Each of them once, and for every one of `all` which of those it is.
+pub fn once<T: Copy + Eq + Hash>(all: impl IntoIterator<Item = T>) -> (Vec<T>, Vec<usize>) {
+    let (mut known, mut each) = (HashMap::new(), Vec::new());
+    let number = |one| {
+        *known.entry(one).or_insert_with(|| {
+            each.push(one);
+            each.len() - 1
+        })
+    };
+    let which = all.into_iter().map(number).collect();
+    (each, which)
+}
+
+/// How many points of the canvas one point of the blurred picture is, never fewer than `finest`; `None`
+/// without a blur.
+pub fn smaller(blur: f32, finest: f32) -> Option<f32> {
+    (blur > 0.0 && blur.is_finite()).then(|| (blur / FAR).max(finest))
 }
 
 /// Whether it has a size that can be drawn.
@@ -91,8 +148,102 @@ pub fn part(place: &Place, canvas: [f32; 2], blur: f32) -> Place {
     }
 }
 
+/// Of a blurred picture only what is seen is made. It begins and ends at multiples of so many of its
+/// points: a layer that moves keeps its textures then.
+const ROOM: f32 = 64.0;
+/// So many points around it are made too, because a place between points is read from those beside it.
+const BESIDE: f32 = 2.0;
+
+/// The picture in which a layer or a shadow is blurred. All of it would have `whole` points. Only
+/// `size` of them are made, from `first` on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Blurred {
+    /// How many points of the canvas one of its points is, across and down.
+    pub grain: [f32; 2],
+    pub first: [f32; 2],
+    pub size: [f32; 2],
+    pub whole: [f32; 2],
+}
+
+/// The picture for what lies in `place` and is blurred so far. One point of it is `grain` points of the
+/// canvas, or more when a side would get more than `most` points. `None` when nothing of it is seen.
+pub fn blurred(
+    place: &Place,
+    canvas: [f32; 2],
+    blur: f32,
+    grain: f32,
+    most: f32,
+) -> Option<Blurred> {
+    valid(place).then_some(())?;
+    let sides = [place.width, place.height];
+    let reach = within(place, canvas);
+    let seen = [0, 1].map(|side| {
+        let [first, last] = reach[side];
+        [(first - blur).max(0.0), (last + blur).min(sides[side])]
+    });
+    (seen.iter())
+        .all(|[first, last]| first < last)
+        .then_some(())?;
+    let most = most - 2.0 * ROOM;
+    let grain = (seen.iter()).fold(grain, |grain, [first, last]| {
+        grain.max((last - first) / most)
+    });
+    // The number of points is whole, so one is not exactly as large as wanted, nor as wide as high.
+    let whole = sides.map(|side| (side / grain).ceil().max(1.0));
+    let grain = [0, 1].map(|side| sides[side] / whole[side]);
+    let made = [0, 1].map(|side| {
+        let [first, last] = seen[side].map(|at| at / grain[side]);
+        let first = ((first - BESIDE) / ROOM).floor() * ROOM;
+        let last = ((last + BESIDE) / ROOM).ceil() * ROOM;
+        [first.max(0.0), last.min(whole[side])]
+    });
+    Some(Blurred {
+        grain,
+        first: made.map(|[first, _]| first),
+        size: made.map(|[first, last]| last - first),
+        whole,
+    })
+}
+
+/// From where to where the canvas reaches along the sides of a place, from its top left corner. Of a
+/// place that is turned these are the sides before the turn.
+fn within(place: &Place, [width, height]: [f32; 2]) -> [[f32; 2]; 2] {
+    let (sin, cos) = place.turn.to_radians().sin_cos();
+    let half = [place.width / 2.0, place.height / 2.0];
+    let corners = [[0.0, 0.0], [width, 0.0], [0.0, height], [width, height]].map(|[x, y]| {
+        let (x, y) = (x - place.left - half[0], y - place.top - half[1]);
+        [x * cos + y * sin + half[0], y * cos - x * sin + half[1]]
+    });
+    [0, 1].map(|side| {
+        let of = corners.map(|corner| corner[side]);
+        [
+            of.into_iter().fold(f32::INFINITY, f32::min),
+            of.into_iter().fold(f32::NEG_INFINITY, f32::max),
+        ]
+    })
+}
+
+/// How many points of the canvas one point of the target is along the sides of a layer with this cosine
+/// of its turn.
+fn along([across, down]: [f32; 2], cos: f32) -> [f32; 2] {
+    let (across, down, turned) = (across * across, down * down, cos * cos);
+    [
+        (down + (across - down) * turned).sqrt(),
+        (across + (down - across) * turned).sqrt(),
+    ]
+}
+
+impl Raw {
+    /// Shows a picture that was blurred, in place of its own.
+    pub fn show(&mut self, one: &Blurred) {
+        self.first = one.first.map(|side| -side);
+        self.last = [0, 1].map(|side| one.whole[side] - one.first[side]);
+        self.stored = one.size;
+    }
+}
+
 /// The numbers for the shader; `None` when nothing of the layer can be seen.
-pub fn raw(layer: &Layer, canvas: [f32; 2], place: &Place) -> Option<Raw> {
+pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
     (valid(place) && layer.share > Share::NOTHING).then_some(())?;
     let look = &layer.look;
     let (kind, colour, stored, size) = match &layer.picture.0 {
@@ -113,14 +264,14 @@ pub fn raw(layer: &Layer, canvas: [f32; 2], place: &Place) -> Option<Raw> {
         [one.from, one.to.max(one.from + 1e-3), one.share]
     });
     Some(Raw {
-        canvas,
+        canvas: view.canvas,
         middle: [place.left + half[0], place.top + half[1]],
         half,
         turn: [cos, sin],
         first,
         last,
         stored,
-        grain: [1.0; 2],
+        grain: along(view.grain(), cos),
         share: layer.share.number(),
         colour,
         tint: look.tint.map_or([0.0; 4], tint),
@@ -139,6 +290,10 @@ mod tests {
     use crate::{Cut, Picture, Vignette};
 
     const CANVAS: [f32; 2] = [64.0, 32.0];
+    const VIEW: View = View {
+        canvas: CANVAS,
+        to: [0.0, 0.0, 64.0, 32.0],
+    };
 
     fn place(left: f32, top: f32, width: f32, height: f32, turn: f32) -> Place {
         Place {
@@ -199,13 +354,13 @@ mod tests {
             ..Default::default()
         };
         let all = place(0.0, 0.0, 64.0, 32.0, 0.0);
-        assert!(raw(&layer, CANVAS, &all).is_some());
-        assert!(raw(&layer, CANVAS, &place(0.0, 0.0, 0.0, 32.0, 0.0)).is_none());
+        assert!(raw(&layer, &VIEW, &all).is_some());
+        assert!(raw(&layer, &VIEW, &place(0.0, 0.0, 0.0, 32.0, 0.0)).is_none());
         let none = Layer {
             share: Share::NOTHING,
             ..layer.clone()
         };
-        assert!(raw(&none, CANVAS, &all).is_none());
+        assert!(raw(&none, &VIEW, &all).is_none());
         for (right, bottom) in [(0.5, 1.0), (1.0, 0.5), (0.4, 1.0), (1.0, 0.4)] {
             let cut = Cut {
                 left: 0.5,
@@ -217,7 +372,7 @@ mod tests {
                 cut,
                 ..layer.clone()
             };
-            assert!(raw(&none, CANVAS, &all).is_none(), "{cut:?}");
+            assert!(raw(&none, &VIEW, &all).is_none(), "{cut:?}");
         }
     }
 
@@ -231,7 +386,7 @@ mod tests {
                 to,
                 share: 1.0,
             });
-            let raw = raw(&layer, CANVAS, &place(0.0, 0.0, 1.0, 1.0, 0.0)).unwrap();
+            let raw = raw(&layer, &VIEW, &place(0.0, 0.0, 1.0, 1.0, 0.0)).unwrap();
             assert_eq!(raw.vignette, [0.5, wanted, 1.0]);
         }
     }
@@ -259,16 +414,211 @@ mod tests {
 
     #[test]
     fn a_far_blur_is_made_in_a_smaller_picture() {
-        for (blur, points) in [
-            (0.0, None),
-            (-1.0, None),
-            (f32::NAN, None),
-            (f32::INFINITY, None),
-            (1.0, Some(1.0)),
-            (12.0, Some(1.0)),
-            (24.0, Some(2.0)),
+        for (blur, finest, points) in [
+            (0.0, 1.0, None),
+            (-1.0, 1.0, None),
+            (f32::NAN, 1.0, None),
+            (f32::INFINITY, 1.0, None),
+            (1.0, 1.0, Some(1.0)),
+            (12.0, 1.0, Some(1.0)),
+            (24.0, 1.0, Some(2.0)),
+            // A point of the target is a quarter of one of the canvas.
+            (1.0, 0.25, Some(0.25)),
+            (6.0, 0.25, Some(0.5)),
         ] {
-            assert_eq!(smaller(blur), points, "{blur}");
+            assert_eq!(smaller(blur, finest), points, "{blur} {finest}");
         }
+    }
+
+    #[test]
+    fn a_window_has_whole_points_and_ends_where_the_target_ends() {
+        let all = [10.0, 20.0, 32.0, 8.0];
+        for (to, wanted) in [
+            ([0.0, 0.0, 64.0, 32.0], Some((all, [0.0, 0.0, 64.0, 32.0]))),
+            // Its edges are rounded, not its size.
+            ([0.4, 1.6, 64.2, 15.8], Some((all, [0.0, 2.0, 65.0, 15.0]))),
+            // A quarter hangs over on the left, and a half below.
+            (
+                [-16.0, 16.0, 64.0, 32.0],
+                Some(([18.0, 20.0, 24.0, 4.0], [0.0, 16.0, 48.0, 16.0])),
+            ),
+            (
+                [68.0, -8.0, 64.0, 32.0],
+                Some(([10.0, 22.0, 16.0, 6.0], [68.0, 0.0, 32.0, 24.0])),
+            ),
+            ([100.0, 0.0, 64.0, 32.0], None),
+            ([-64.0, 0.0, 64.0, 32.0], None),
+            ([0.0, 32.0, 64.0, 32.0], None),
+            ([0.0, -32.0, 64.0, 32.0], None),
+            ([0.0, 0.0, 0.4, 32.0], None),
+            ([0.0, 0.0, 64.0, -1.0], None),
+            ([0.0, 0.0, f32::INFINITY, 32.0], None),
+            ([0.0, f32::NEG_INFINITY, 64.0, 32.0], None),
+            ([0.0, 0.0, f32::NAN, 32.0], None),
+        ] {
+            let wanted = wanted.map(|(from, to)| Window { from, to });
+            let window = Window { from: all, to };
+            assert_eq!(opened(&window, [100.0, 32.0]), wanted, "{to:?}");
+        }
+        let to = [0.0, 0.0, 64.0, 32.0];
+        for from in [
+            [f32::NAN, 0.0, 8.0, 8.0],
+            [0.0, f32::INFINITY, 8.0, 8.0],
+            [0.0, 0.0, 0.0, 8.0],
+            [0.0, 0.0, 8.0, -8.0],
+            [0.0, 0.0, f32::INFINITY, 8.0],
+        ] {
+            let window = Window { from, to };
+            assert_eq!(opened(&window, [100.0, 32.0]), None, "{from:?}");
+        }
+    }
+
+    #[test]
+    fn each_picture_is_bound_once() {
+        assert_eq!(
+            once(["a", "b", "a", "c", "b"]),
+            (vec!["a", "b", "c"], vec![0, 1, 0, 2, 1])
+        );
+        assert_eq!(once::<u8>([]), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_point_of_the_target_is_measured_along_the_sides_of_the_layer() {
+        let view = View {
+            canvas: [64.0, 32.0],
+            to: [7.0, 9.0, 128.0, 128.0],
+        };
+        assert_eq!(view.grain(), [0.5, 0.25]);
+        assert_eq!(view.finest(), 0.25);
+        let layer = Layer {
+            picture: Picture::colour([1.0; 3]),
+            ..Default::default()
+        };
+        // At 45 degrees both are the middle of the squares.
+        for (turn, wanted) in [
+            (0.0, [0.5, 0.25]),
+            (90.0, [0.25, 0.5]),
+            (180.0, [0.5, 0.25]),
+            (45.0, [0.395_284_7; 2]),
+        ] {
+            let place = place(0.0, 0.0, 8.0, 8.0, turn);
+            let raw = raw(&layer, &view, &place).unwrap();
+            for (seen, wanted) in raw.grain.iter().zip(wanted) {
+                assert!((seen - wanted).abs() < 1e-5, "{turn}: {:?}", raw.grain);
+            }
+            assert_eq!(raw.canvas, view.canvas);
+        }
+    }
+
+    #[test]
+    fn only_what_is_seen_of_a_layer_is_blurred() {
+        let (near, whole) = ([0.0; 2], |one: [f32; 2]| (one, one));
+        for (at, blur, [grain, most], (size, all), first, points) in [
+            // All of it lies on the canvas, or so near that what is left out is no step of 64.
+            (
+                place(4.0, 4.0, 40.0, 20.0, 0.0),
+                4.0,
+                [1.0, 4096.0],
+                whole([40.0, 20.0]),
+                near,
+                [1.0, 1.0],
+            ),
+            (
+                place(-20.0, -9.0, 40.0, 20.0, 30.0),
+                4.0,
+                [1.0, 4096.0],
+                whole([40.0, 20.0]),
+                near,
+                [1.0, 1.0],
+            ),
+            // 300 lie before the canvas, and the blur comes from 10 of them.
+            (
+                place(-300.0, 0.0, 1000.0, 32.0, 0.0),
+                10.0,
+                [1.0, 4096.0],
+                ([128.0, 32.0], [1000.0, 32.0]),
+                [256.0, 0.0],
+                [1.0, 1.0],
+            ),
+            (
+                place(0.0, -300.0, 64.0, 1000.0, 0.0),
+                10.0,
+                [1.0, 4096.0],
+                ([64.0, 128.0], [64.0, 1000.0]),
+                [0.0, 256.0],
+                [1.0, 1.0],
+            ),
+            // The same one, standing on its side: what is seen of it lies along its other side.
+            (
+                place(-468.0, 0.0, 1000.0, 32.0, 90.0),
+                10.0,
+                [1.0, 4096.0],
+                ([128.0, 32.0], [1000.0, 32.0]),
+                [448.0, 0.0],
+                [1.0, 1.0],
+            ),
+            // Four times as fine, and the size of a point is rounded so that they fit.
+            (
+                place(-300.0, 0.0, 1000.1, 32.0, 0.0),
+                2.0,
+                [0.25, 4096.0],
+                ([320.0, 128.0], [4001.0, 128.0]),
+                [1152.0, 0.0],
+                [1000.1 / 4001.0, 0.25],
+            ),
+            // What is seen would have more points than there may be: 64 and two blurs in 128.
+            (
+                place(-300.0, 0.0, 1000.0, 32.0, 0.0),
+                96.0,
+                [1.0, 256.0],
+                ([192.0, 16.0], [500.0, 16.0]),
+                [64.0, 0.0],
+                [2.0, 2.0],
+            ),
+        ] {
+            let wanted = Blurred {
+                grain: points,
+                first,
+                size,
+                whole: all,
+            };
+            assert_eq!(
+                blurred(&at, CANVAS, blur, grain, most),
+                Some(wanted),
+                "{at:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_lies_further_away_than_its_blur_is_not_made() {
+        for (at, is_made) in [
+            (place(70.0, 4.0, 100.0, 8.0, 0.0), true),
+            (place(80.0, 4.0, 100.0, 8.0, 0.0), false),
+            (place(4.0, -14.0, 8.0, 8.0, 0.0), true),
+            (place(4.0, -18.0, 8.0, 8.0, 0.0), false),
+            // The circle around it reaches the canvas, and it does not.
+            (place(-60.0, -60.0, 100.0, 10.0, -45.0), false),
+            (place(f32::NAN, 0.0, 8.0, 8.0, 0.0), false),
+            (place(0.0, 0.0, f32::INFINITY, 8.0, 0.0), false),
+        ] {
+            let made = blurred(&at, CANVAS, 8.0, 1.0, 4096.0);
+            assert_eq!(made.is_some(), is_made, "{at:?} {made:?}");
+        }
+    }
+
+    /// The shader reads it as if all of it were there.
+    #[test]
+    fn what_is_made_of_a_blurred_picture_stays_in_its_place() {
+        let mut raw = raw(&Layer::default(), &VIEW, &place(0.0, 0.0, 1.0, 1.0, 0.0)).unwrap();
+        raw.show(&Blurred {
+            grain: [1.0; 2],
+            first: [64.0, 0.0],
+            size: [128.0, 32.0],
+            whole: [1000.0, 32.0],
+        });
+        assert_eq!(raw.first, [-64.0, 0.0]);
+        assert_eq!(raw.last, [936.0, 32.0]);
+        assert_eq!(raw.stored, [128.0, 32.0]);
     }
 }

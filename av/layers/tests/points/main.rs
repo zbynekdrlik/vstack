@@ -1,8 +1,10 @@
 //! Draws on the software card and looks at single points. The expected numbers are counted by hand.
 
+mod windows;
+
 use layers::{
     Blend, Composer, Cut, Form, Ground, Layer, LayerError, Look, Picture, Place, Shadow, Share,
-    Vignette,
+    Vignette, Window,
 };
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use wgpu::{TextureFormat, TextureUsages};
@@ -95,14 +97,24 @@ impl Card {
         self.stored(size, size, form, point)
     }
 
-    /// Draws the layers in the order of `draws`, all in one work, and reads the last target.
     fn draw(&self, ground: Ground, layers: &[Layer]) -> Seen {
+        self.drawn(|composer, encoder, to| composer.draw(encoder, to, ground, layers))
+    }
+
+    fn windows(&self, ground: Ground, windows: &[(Window, &[Layer])]) -> Seen {
+        self.drawn(|composer, encoder, to| composer.draw_windows(encoder, to, ground, windows))
+    }
+
+    fn drawn(
+        &self,
+        draw: impl FnOnce(&mut Composer, &mut wgpu::CommandEncoder, &wgpu::TextureView),
+    ) -> Seen {
         let mut composer = Composer::new(&self.device, CANVAS, OUT).unwrap();
         let usage = TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC;
         let target = self.texture(CANVAS, OUT, usage);
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let view = target.create_view(&Default::default());
-        composer.draw(&mut encoder, &view, ground, layers);
+        draw(&mut composer, &mut encoder, &view);
         self.read(encoder, &target)
     }
 
