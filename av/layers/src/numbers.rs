@@ -123,7 +123,8 @@ pub fn seen(place: &Place, canvas: [f32; 2]) -> bool {
 }
 
 /// A shadow is made in a picture that begins and ends at multiples of so many points: one that moves or
-/// grows keeps its textures then.
+/// grows keeps its textures then. [`blurred`] cuts off what is not seen as well, but that alone would put
+/// the points of a shadow at other places than they always had.
 const STEP: f32 = 64.0;
 
 /// The part of a place of which something is seen on the canvas when it is blurred so far, and a little
@@ -149,7 +150,7 @@ pub fn part(place: &Place, canvas: [f32; 2], blur: f32) -> Place {
 }
 
 /// Of a blurred picture only what is seen is made. It begins and ends at multiples of so many of its
-/// points: a layer that moves keeps its textures then.
+/// points: a layer that moves needs new textures more seldom then.
 const ROOM: f32 = 64.0;
 /// So many points around it are made too, because a place between points is read from those beside it.
 const BESIDE: f32 = 2.0;
@@ -184,10 +185,13 @@ pub fn blurred(
     (seen.iter())
         .all(|[first, last]| first < last)
         .then_some(())?;
-    let most = most - 2.0 * ROOM;
-    let grain = (seen.iter()).fold(grain, |grain, [first, last]| {
-        grain.max((last - first) / most)
+    // What is made beside the part that is seen has to fit too, unless all of it fits anyway.
+    let part = most - 2.0 * (ROOM + BESIDE);
+    let needed = [0, 1].map(|side| {
+        let [first, last] = seen[side];
+        ((last - first) / part).min(sides[side] / most)
     });
+    let grain = needed.into_iter().fold(grain, f32::max);
     // The number of points is whole, so one is not exactly as large as wanted, nor as wide as high.
     let whole = sides.map(|side| (side / grain).ceil().max(1.0));
     let grain = [0, 1].map(|side| sides[side] / whole[side]);
@@ -197,6 +201,9 @@ pub fn blurred(
         let last = ((last + BESIDE) / ROOM).ceil() * ROOM;
         [first.max(0.0), last.min(whole[side])]
     });
+    (made.iter())
+        .all(|[first, last]| first < last)
+        .then_some(())?;
     Some(Blurred {
         grain,
         first: made.map(|[first, _]| first),

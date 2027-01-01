@@ -13,7 +13,8 @@ struct Layer {
     first: vec2f,
     last: vec2f,
     stored: vec2f,
-    // How many points of the canvas one point of the target is: more than 1 in a smaller picture.
+    // How many points of the canvas one point of the target is along the sides of the layer: more than 1
+    // in a smaller picture, less in a larger one.
     grain: vec2f,
     share: f32,
     brightness: f32,
