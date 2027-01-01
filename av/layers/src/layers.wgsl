@@ -26,6 +26,33 @@ struct Layer {
     vignette: vec3f,
     // What it is made of.
     kind: u32,
+    invert: vec3f,
+    hue: f32,
+    mask: Mask,
+    // What it does with what is under it.
+    blend: u32,
+}
+
+// Where the layer is seen. Everything from the middle of the layer, before it is turned.
+struct Mask {
+    edges: vec4f,
+    // The point of its picture in the middle of the layer, and how many of them lie on one point.
+    middle: vec2f,
+    scale: vec2f,
+    size: vec2f,
+    stored: vec2f,
+    // How much is seen beside it, and how much more where it is white.
+    beside: f32,
+    more: f32,
+    kind: u32,
+}
+
+// A part of a picture.
+struct Part {
+    first: vec2f,
+    last: vec2f,
+    stored: vec2f,
+    kind: u32,
 }
 
 const MULTIPLIED = 0u;
@@ -34,10 +61,25 @@ const OPAQUE = 2u;
 const COLOUR = 3u;
 // The colour, where the picture covers something.
 const SHADOW = 4u;
+// Without a mask.
+const NONE = 5u;
+
+// The modes that read what is under them, as they are counted in `Blend`.
+const MULTIPLY = 4u;
+const OVERLAY = 5u;
+const SOFT_LIGHT = 6u;
+const DODGE = 7u;
+const BURN = 8u;
+const DIFFERENCE = 9u;
+
+const LIGHT = vec3f(0.2126, 0.7152, 0.0722);
 
 @group(0) @binding(0) var<storage, read> layers: array<Layer>;
 @group(0) @binding(1) var smooth_: sampler;
 @group(1) @binding(0) var picture: texture_2d<f32>;
+@group(1) @binding(1) var masking: texture_2d<f32>;
+// What was drawn until now.
+@group(2) @binding(0) var under: texture_2d<f32>;
 
 struct Corner {
     @builtin(position) position: vec4f,
@@ -59,79 +101,207 @@ fn corner(@builtin(vertex_index) index: u32, @builtin(instance_index) number: u3
 
 // The four points around a place, each multiplied before they are mixed: what covers nothing has no
 // colour then.
-fn straight(at: vec2f) -> vec4f {
+fn straight(of_: texture_2d<f32>, at: vec2f) -> vec4f {
     let from_ = at - 0.5;
     let corner = floor(from_);
     let part = from_ - corner;
-    let end = vec2i(textureDimensions(picture)) - 1;
+    let end = vec2i(textureDimensions(of_)) - 1;
     var sum = vec4f();
     for (var i = 0; i < 4; i++) {
         let step_ = vec2i(i & 1, i >> 1u);
-        let point = textureLoad(picture, clamp(vec2i(corner) + step_, vec2i(), end), 0);
+        let point = textureLoad(of_, clamp(vec2i(corner) + step_, vec2i(), end), 0);
         let near = mix(1.0 - part, part, vec2f(step_));
         sum += vec4f(point.rgb * point.a, point.a) * near.x * near.y;
     }
     return sum;
 }
 
-fn one(layer: Layer, at: vec2f) -> vec4f {
+fn one(of_: texture_2d<f32>, part: Part, at: vec2f) -> vec4f {
     // Half a point inside of what is shown, so that nothing beside it is mixed in.
-    let first = min(layer.first + 0.5, (layer.first + layer.last) * 0.5);
-    let last = max(layer.last - 0.5, (layer.first + layer.last) * 0.5);
+    let middle = (part.first + part.last) * 0.5;
+    let first = min(min(part.first, part.last) + 0.5, middle);
+    let last = max(max(part.first, part.last) - 0.5, middle);
     let inside = clamp(at, first, last);
-    if layer.kind == STRAIGHT {
-        return straight(inside);
+    if part.kind == STRAIGHT {
+        return straight(of_, inside);
     }
-    let point = textureSampleLevel(picture, smooth_, inside / layer.stored, 0.0);
-    return select(point, vec4f(point.rgb, 1.0), layer.kind == OPAQUE);
+    let point = textureSampleLevel(of_, smooth_, inside / part.stored, 0.0);
+    return select(point, vec4f(point.rgb, 1.0), part.kind == OPAQUE);
 }
 
 // A point of the target is as large as several points of a picture that is shown small. All of them
-// count, or fine lines flicker.
-fn taken(layer: Layer, at: vec2f) -> vec4f {
-    if layer.kind == COLOUR {
-        return layer.colour;
-    }
-    let scale = (layer.last - layer.first) / (layer.half_ * 2.0);
-    let middle = layer.first + (at + layer.half_) * scale;
-    let wide = scale * layer.grain;
-    let count = clamp(ceil(wide - 0.01), vec2f(1.0), vec2f(16.0));
+// count, or fine lines flicker. `wide` points of the picture lie on it, around `middle`.
+fn taken(of_: texture_2d<f32>, part: Part, middle: vec2f, wide: vec2f) -> vec4f {
+    let count = clamp(ceil(abs(wide) - 0.01), vec2f(1.0), vec2f(16.0));
     var sum = vec4f();
     for (var y = 0.0; y < count.y; y += 1.0) {
         for (var x = 0.0; x < count.x; x += 1.0) {
-            sum += one(layer, middle + ((vec2f(x, y) + 0.5) / count - 0.5) * wide);
+            sum += one(of_, part, middle + ((vec2f(x, y) + 0.5) / count - 0.5) * wide);
         }
     }
     return sum / (count.x * count.y);
 }
 
-fn looked(layer: Layer, colour: vec3f, at: vec2f) -> vec3f {
-    let light = dot(colour, vec3f(0.2126, 0.7152, 0.0722));
+fn shown(layer: Layer, at: vec2f) -> vec4f {
+    if layer.kind == COLOUR {
+        return layer.colour;
+    }
+    let scale = (layer.last - layer.first) / (layer.half_ * 2.0);
+    let part = Part(layer.first, layer.last, layer.stored, layer.kind);
+    return taken(picture, part, layer.first + (at + layer.half_) * scale, scale * layer.grain);
+}
+
+// How much of a point of the target lies inside of edges that are so far away: left, top, right and
+// bottom.
+fn inside_of(far: vec4f, grain: vec2f) -> f32 {
+    let near = clamp(far / grain.xyxy + 0.5, vec4f(), vec4f(1.0));
+    let covers = max(near.xy + near.zw - 1.0, vec2f());
+    return covers.x * covers.y;
+}
+
+fn left_by(mask: Mask, at: vec2f, grain: vec2f) -> f32 {
+    if mask.kind == NONE {
+        return 1.0;
+    }
+    var light = 1.0;
+    if mask.kind != COLOUR {
+        let part = Part(vec2f(), mask.size, mask.stored, mask.kind);
+        let point = taken(masking, part, mask.middle + at * mask.scale, grain * mask.scale);
+        light = dot(point.rgb, LIGHT);
+    }
+    let covers = inside_of(vec4f(at - mask.edges.xy, mask.edges.zw - at), grain);
+    return mask.beside + mask.more * light * covers;
+}
+
+// Goes round the circle of the hues by a part of it. The largest and the smallest number stay.
+fn turned_hue(colour: vec3f, by: f32) -> vec3f {
+    let most = max(colour.r, max(colour.g, colour.b));
+    let range = most - min(colour.r, min(colour.g, colour.b));
+    if range <= 0.0 {
+        return colour;
+    }
+    // From 0 to 6: red, yellow, green, cyan, blue, magenta.
+    var hue = 0.0;
+    if most == colour.r {
+        hue = (colour.g - colour.b) / range;
+    } else if most == colour.g {
+        hue = (colour.b - colour.r) / range + 2.0;
+    } else {
+        hue = (colour.r - colour.g) / range + 4.0;
+    }
+    let from_ = fract((hue / 6.0 + by) + vec3f(0.0, 2.0, 1.0) / 3.0) * 6.0;
+    return most - range * (1.0 - clamp(abs(from_ - 3.0) - 1.0, vec3f(), vec3f(1.0)));
+}
+
+fn looked(layer: Layer, own: vec3f, at: vec2f) -> vec3f {
+    var colour = own;
+    if layer.hue != 0.0 {
+        colour = turned_hue(own, layer.hue);
+    }
+    let light = dot(colour, LIGHT);
     var changed = mix(colour, light * layer.tint.rgb, layer.tint.a);
-    changed = mix(vec3f(dot(changed, vec3f(0.2126, 0.7152, 0.0722))), changed, layer.saturation);
+    changed = mix(vec3f(dot(changed, LIGHT)), changed, layer.saturation);
     changed = ((changed - 0.5) * layer.contrast + 0.5) * layer.brightness;
+    if any(layer.invert != vec3f()) {
+        changed = clamp(changed, vec3f(), vec3f(1.0));
+        changed = mix(changed, 1.0 - changed, layer.invert);
+    }
     let far = smoothstep(layer.vignette.x, layer.vignette.y, length(at / layer.half_));
     return clamp(changed * (1.0 - far * layer.vignette.z), vec3f(), vec3f(1.0));
 }
 
-@fragment
-fn drawn(in: Corner) -> @location(0) vec4f {
-    let layer = layers[in.number];
+// What is seen of a layer at a point of the target.
+fn seen(layer: Layer, at: vec2f) -> vec4f {
     // How far the edges left, top, right and bottom are, inside of the layer.
-    let far = vec4f(layer.half_ + in.at, layer.half_ - in.at);
-    // How much of this point of the target the layer covers.
-    let near = clamp(far / layer.grain.xyxy + 0.5, vec4f(), vec4f(1.0));
-    let covers = max(near.xy + near.zw - 1.0, vec2f());
+    let far = vec4f(layer.half_ + at, layer.half_ - at);
+    let covers = inside_of(far, layer.grain) * left_by(layer.mask, at, layer.grain);
     let soft = select(vec4f(1.0), clamp(far / layer.soft, vec4f(), vec4f(1.0)), layer.soft > vec4f());
-    let strength = covers.x * covers.y * soft.x * soft.y * soft.z * soft.w * layer.share;
+    let strength = covers * soft.x * soft.y * soft.z * soft.w * layer.share;
 
-    let point = taken(layer, in.at);
+    let point = shown(layer, at);
     if layer.kind == SHADOW {
         return layer.colour * point.a * strength;
     }
     if point.a <= 0.0 {
         return vec4f();
     }
-    let colour = looked(layer, point.rgb / point.a, in.at);
+    let colour = looked(layer, point.rgb / point.a, at);
     return vec4f(colour, 1.0) * point.a * strength;
+}
+
+@fragment
+fn drawn(in: Corner) -> @location(0) vec4f {
+    return seen(layers[in.number], in.at);
+}
+
+fn soft_light(below: f32, above: f32) -> f32 {
+    if above <= 0.5 {
+        return below - (1.0 - 2.0 * above) * below * (1.0 - below);
+    }
+    var high = sqrt(below);
+    if below <= 0.25 {
+        high = ((16.0 * below - 12.0) * below + 4.0) * below;
+    }
+    return below + (2.0 * above - 1.0) * (high - below);
+}
+
+fn dodge(below: f32, above: f32) -> f32 {
+    if below <= 0.0 {
+        return 0.0;
+    }
+    return select(min(below / (1.0 - above), 1.0), 1.0, above >= 1.0);
+}
+
+// Both are opaque here.
+fn mixed(blend: u32, below: vec3f, above: vec3f) -> vec3f {
+    switch blend {
+        case MULTIPLY: {
+            return below * above;
+        }
+        case OVERLAY: {
+            let light = 1.0 - 2.0 * (1.0 - below) * (1.0 - above);
+            return select(light, 2.0 * below * above, below <= vec3f(0.5));
+        }
+        case SOFT_LIGHT: {
+            return vec3f(soft_light(below.r, above.r), soft_light(below.g, above.g), soft_light(below.b, above.b));
+        }
+        case DODGE: {
+            return vec3f(dodge(below.r, above.r), dodge(below.g, above.g), dodge(below.b, above.b));
+        }
+        case BURN: {
+            let dark = 1.0 - below;
+            let light = 1.0 - above;
+            return 1.0 - vec3f(dodge(dark.r, light.r), dodge(dark.g, light.g), dodge(dark.b, light.b));
+        }
+        case DIFFERENCE: {
+            return abs(below - above);
+        }
+        default: {
+            return above;
+        }
+    }
+}
+
+// Is laid over what is under it, as `drawn` is. Only the part that lies over something is mixed with it.
+@fragment
+fn reading(in: Corner) -> @location(0) vec4f {
+    let layer = layers[in.number];
+    let own = seen(layer, in.at);
+    if own.a <= 0.0 {
+        return vec4f();
+    }
+    let below = textureLoad(under, vec2i(in.position.xy), 0);
+    let above = own.rgb / own.a;
+    let colour = clamp(below.rgb / max(below.a, 1e-6), vec3f(), vec3f(1.0));
+    return vec4f(mix(above, mixed(layer.blend, colour, above), below.a) * own.a, own.a);
+}
+
+@vertex
+fn whole(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+    return vec4f(f32(index & 1u) * 4.0 - 1.0, 1.0 - f32(index >> 1u) * 4.0, 0.0, 1.0);
+}
+
+@fragment
+fn through(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    return textureLoad(under, vec2i(position.xy), 0);
 }
