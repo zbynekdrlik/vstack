@@ -2050,6 +2050,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndi-in"
+version = "2.21.0"
+dependencies = [
+ "gpu-card",
+ "libloading 0.9.1",
+ "ndi-stand-in",
+ "ndi-stream",
+ "thiserror 2.0.21",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ndi-output"
 version = "2.21.0"
 dependencies = [

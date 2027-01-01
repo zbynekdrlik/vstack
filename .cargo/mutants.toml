@@ -47,7 +47,7 @@ exclude_globs = [
   # is a tool for eyes.
   "av/film/src/write.rs", "av/film/examples/**",
   # vstack#223: a library in the place of NDI for the tests, and a tool for eyes.
-  "av/stream/stand-in/**", "av/stream/examples/**",
+  "av/stream/stand-in/**", "av/stream/examples/**", "av/stream-in/examples/**",
   # vstack#131: another author's code, unchanged but for vendor/pixelforge.patch, which the card's
   # tests run.
   "vendor/pixelforge/**",
@@ -82,6 +82,8 @@ exclude_re = [
   # vstack#223, equivalent: bits side by side that have none in common.
   '^av/film/src/small\.rs:[0-9]+:[0-9]+: replace \| with \^ in (points_of|average)$',
   '^av/film/src/player\.rs:[0-9]+:[0-9]+: replace \| with \^ in place$',
+  # vstack#233, the same.
+  '^av/stream-in/src/live\.rs:[0-9]+:[0-9]+: replace \| with \^ in Maker::(free|make_room)$',
   # vstack#223, equivalent: only two sizes of a text that are equal to the last bit would tell them apart.
   '^av/lettering/src/layout\.rs:[0-9]+:63: replace > with >= in lay$',
   # vstack#223: only how often a trouble is written into the log.

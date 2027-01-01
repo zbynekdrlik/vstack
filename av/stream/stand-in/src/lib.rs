@@ -1,7 +1,10 @@
-//! A library in the place of NDI, for the tests of `ndi-stream`. It sends nothing. As NDI does, it
-//! gives a source the first free port. What it is asked for it tells as nstack does, with `nstack_log`.
+//! A library in the place of NDI, for the tests of `ndi-stream` and `ndi-in`. It sends nothing. As NDI does,
+//! it gives a source the first free port. What it is asked for it tells as nstack does, with `nstack_log`.
+//! What can be received is what the test gives it (`stand_in_show`).
 
 #![allow(unsafe_code)] // it is called as a library in C is
+
+mod receive;
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::File;
@@ -49,6 +52,7 @@ pub struct Wanted {
 }
 
 /// `NDIlib_video_frame_v2_t`
+#[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct Picture {
     width: c_int,
@@ -162,12 +166,10 @@ macro_rules! never_called {
 }
 
 never_called! {
-    NDIlib_find_create_v2 NDIlib_find_destroy NDIlib_find_get_current_sources
-    NDIlib_find_wait_for_sources
-    NDIlib_recv_create_v3 NDIlib_recv_destroy NDIlib_recv_connect NDIlib_recv_capture_v3
+    NDIlib_recv_connect NDIlib_recv_capture_v3
     NDIlib_recv_free_video_v2 NDIlib_recv_free_audio_v3 NDIlib_recv_free_metadata
     NDIlib_recv_send_metadata NDIlib_recv_set_tally NDIlib_recv_get_performance
-    NDIlib_recv_get_queue NDIlib_recv_get_no_connections
+    NDIlib_recv_get_queue
     NDIlib_recv_ptz_is_supported NDIlib_recv_ptz_zoom NDIlib_recv_ptz_zoom_speed
     NDIlib_recv_ptz_pan_tilt NDIlib_recv_ptz_pan_tilt_speed NDIlib_recv_ptz_store_preset
     NDIlib_recv_ptz_recall_preset NDIlib_recv_ptz_auto_focus NDIlib_recv_ptz_focus
@@ -179,7 +181,6 @@ never_called! {
     NDIlib_send_send_video_async_v2 NDIlib_send_send_audio_v3 NDIlib_send_send_metadata
     NDIlib_send_get_tally NDIlib_send_clear_connection_metadata
     NDIlib_send_add_connection_metadata NDIlib_send_set_failover NDIlib_send_get_source_name
-    NDIlib_framesync_create NDIlib_framesync_destroy NDIlib_framesync_capture_audio_v2
-    NDIlib_framesync_free_audio_v2 NDIlib_framesync_audio_queue_depth
-    NDIlib_framesync_capture_video NDIlib_framesync_free_video
+    NDIlib_framesync_capture_audio_v2 NDIlib_framesync_free_audio_v2
+    NDIlib_framesync_audio_queue_depth
 }

@@ -22,7 +22,8 @@ does not show.
 - **`Stream::open` takes the turn itself.** A program that holds `ports::turn()` or an `Apart` while it opens a
   stream waits two seconds for itself, and then goes on without the turn.
 - **The tests need no NDI**: `stand-in` is a library with the functions that `grafton-ndi` demands, and
-  tells what it was asked for. A new function that the crate calls has to work there. The job `Spout on Windows`
+  tells what it was asked for. A new function that the crate calls has to work there. `ndi-in` tests its
+  receiving with it too (`src/receive.rs`). The job `Spout on Windows`
   runs them on Windows too. The lint for Windows runs on Linux, with the usual toolchain:
   `cargo clippy -p ndi-stream --all-targets --target x86_64-pc-windows-gnu -- -D warnings`.
 - **With a real library**, here with nstack and with the closed one (1.1.2027, both on port 5990, 2580 x 360 at 60

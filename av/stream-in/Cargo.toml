@@ -1,0 +1,32 @@
+[package]
+name = "ndi-in"
+version.workspace = true
+edition = "2024"
+description = "Pictures in over NDI, for a program on Windows or Linux that draws them on the graphics card, without a wait for the drawing (vstack#233)"
+license.workspace = true
+publish = false
+
+[features]
+default = ["card"]
+# `Live`. A program without wgpu leaves it out.
+card = ["dep:gpu-card"]
+
+[dependencies]
+# It opens the library, and it says which version of grafton-ndi that is.
+ndi-stream = { path = "../stream" }
+gpu-card = { path = "../gpu-card", optional = true }
+thiserror = "2"
+
+[dev-dependencies]
+libloading = "0.9"
+# The tests open it in the place of NDI.
+ndi-stand-in = { path = "../stream/stand-in" }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[[example]]
+name = "watch"
+required-features = ["card"]
+
+[lints.rust]
+unsafe_code = "deny"
