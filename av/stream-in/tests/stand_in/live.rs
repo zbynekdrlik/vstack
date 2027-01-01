@@ -44,10 +44,8 @@ fn until_wrong(live: &mut Live) -> LiveError {
 /// thread will ask once more after this.
 fn hold(ground: &Ground, live: &mut Live) {
     ground.hold(true);
-    let before = ground.calls();
     live.look().unwrap();
-    // It can have gone by just before.
-    wait("the thread asks", || ground.calls() > before);
+    wait("the thread asks", || ground.held() == 1);
     live.look().unwrap();
 }
 
@@ -169,12 +167,8 @@ fn nobody_waits_for_a_slow_network() {
     until(&mut live, Seen::New);
     until(&mut live, Seen::Same);
     let old = live.newest();
-    ground.hold(true);
+    hold(&ground, &mut live);
     ground.show(CAMERA, Some(&Shown::plain([2, 1], [2, 2, 2, 255])));
-    // One look can still find what was ready before.
-    live.look().unwrap();
-    sleep(Duration::from_millis(50));
-    live.look().unwrap();
     let begin = Instant::now();
     for _ in 0..100 {
         assert_eq!(live.look().unwrap(), Seen::Waiting);

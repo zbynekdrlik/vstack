@@ -32,12 +32,14 @@ struct Gate {
     /// So many may pass although it is closed.
     passes: usize,
     came: usize,
+    held: usize,
 }
 
 static GATE: Mutex<Gate> = Mutex::new(Gate {
     is_closed: false,
     passes: 0,
     came: 0,
+    held: 0,
 });
 static LET_GO: Condvar = Condvar::new();
 
@@ -117,15 +119,23 @@ pub extern "C" fn stand_in_receivers() -> usize {
     RECEIVERS.load(Ordering::SeqCst)
 }
 
+/// How many of them are held now.
+#[unsafe(no_mangle)]
+pub extern "C" fn stand_in_held() -> usize {
+    gate().held
+}
+
 fn wait_until_let_go() {
     let mut gate = gate();
     gate.came += 1;
+    gate.held += 1;
     // A test that has failed lets nobody go.
     let long = Duration::from_secs(20);
     let is_held = |gate: &mut Gate| gate.is_closed && gate.passes == 0;
     let (mut gate, _) = LET_GO
         .wait_timeout_while(gate, long, is_held)
         .unwrap_or_else(PoisonError::into_inner);
+    gate.held -= 1;
     if gate.is_closed {
         gate.passes = gate.passes.saturating_sub(1);
     }

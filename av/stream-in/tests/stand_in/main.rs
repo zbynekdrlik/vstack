@@ -148,6 +148,12 @@ impl Ground {
         self.count(b"stand_in_calls\0")
     }
 
+    /// How many of them are held now.
+    #[cfg(feature = "card")]
+    fn held(&self) -> usize {
+        self.count(b"stand_in_held\0")
+    }
+
     /// How many receivers have been made and not ended.
     #[cfg(feature = "card")]
     fn receivers(&self) -> usize {
@@ -156,7 +162,7 @@ impl Ground {
 
     #[cfg(feature = "card")]
     fn count(&self, of: &[u8]) -> usize {
-        // SAFETY: both functions that are asked for have this type.
+        // SAFETY: the functions that are asked for all have this type.
         #[expect(unsafe_code)]
         unsafe {
             type Count = unsafe extern "C" fn() -> usize;
