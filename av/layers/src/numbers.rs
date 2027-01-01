@@ -622,6 +622,7 @@ mod tests {
                 Some([182, 36, 10, 4]),
             ),
             (place(80.0, 8.0, 8.0, 8.0, 0.0), all, None),
+            (place(66.0, 8.0, 8.0, 8.0, 0.0), all, None),
             (place(8.0, -80.0, 8.0, 8.0, 0.0), all, None),
         ] {
             let layer = Layer {
