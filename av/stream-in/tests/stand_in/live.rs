@@ -1,0 +1,415 @@
+//! Sources as textures, drawn on the card that the tests find, in CI the software one.
+
+use crate::{FIELD, Ground, Shown};
+use gpu_card::{Card, wgpu};
+use ndi_in::gpu_card;
+use ndi_in::{Line, Live, LiveError, Receiver, Seen, Size};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+const CAMERA: &str = "CAM1 (usb)";
+/// Long enough for a computer that does ten other things.
+const LONG: Duration = Duration::from_secs(20);
+
+fn card() -> Card {
+    Card::with(wgpu::Features::empty()).expect("a card")
+}
+
+/// Looks until it finds this.
+fn until(live: &mut Live, seen: Seen) {
+    let end = Instant::now() + LONG;
+    loop {
+        let found = live.look().unwrap();
+        if found == seen {
+            return;
+        }
+        assert!(Instant::now() < end, "{found:?} and never {seen:?}");
+        sleep(Duration::from_millis(1));
+    }
+}
+
+/// The points of a texture, row after row.
+fn points(card: &Card, texture: &wgpu::Texture) -> Vec<u8> {
+    let row = (texture.width() * 4).next_multiple_of(256);
+    let buffer = card.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(row * texture.height()),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = card.device.create_command_encoder(&Default::default());
+    let to = wgpu::TexelCopyBufferInfo {
+        buffer: &buffer,
+        layout: wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(row),
+            rows_per_image: None,
+        },
+    };
+    encoder.copy_texture_to_buffer(texture.as_image_copy(), to, texture.size());
+    card.submit(encoder).unwrap();
+    buffer
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, Result::unwrap);
+    card.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    let all = buffer.slice(..).get_mapped_range().unwrap().to_vec();
+    let rows = all.chunks(row as usize);
+    rows.flat_map(|row| &row[..texture.width() as usize * 4])
+        .copied()
+        .collect()
+}
+
+#[test]
+fn a_source_is_a_texture_through_its_ends() {
+    let ground = Ground::new();
+    let card = card();
+    let mut receiver = Receiver::new(&card, &ground.ndi);
+    let mut live = receiver.follow(CAMERA).unwrap();
+    assert_eq!(live.name(), CAMERA);
+    assert!(live.newest().is_none());
+    until(&mut live, Seen::Nothing);
+
+    ground.show(CAMERA, Some(&Shown::plain([2, 1], [10, 20, 30, 255])));
+    until(&mut live, Seen::New);
+    let first = live.newest().unwrap();
+    assert_eq!(points(&card, &first), [10, 20, 30, 255].repeat(2));
+    until(&mut live, Seen::Same);
+    assert_eq!(live.newest(), Some(first.clone()));
+
+    ground.show(CAMERA, None);
+    until(&mut live, Seen::Nothing);
+    assert_eq!(live.newest(), Some(first), "the last one stays");
+    ground.show(CAMERA, Some(&Shown::plain([6, 4], [50, 60, 70, 255])));
+    until(&mut live, Seen::New);
+    let other = live.newest().unwrap();
+    assert_eq!([other.width(), other.height()], [6, 4]);
+    assert_eq!(points(&card, &other), [50, 60, 70, 255].repeat(24));
+    ground.show(CAMERA, None);
+}
+
+/// The processor and the card make the same colours, of every form, and of a size that fills no word.
+#[test]
+fn the_colours_are_those_of_the_line() {
+    let ground = Ground::new();
+    let card = card();
+    let mut receiver = Receiver::new(&card, &ground.ndi);
+    let mut live = receiver.follow(CAMERA).unwrap();
+    let mut line = Line::open(&ground.ndi, CAMERA, Size::Whole).unwrap();
+    let size = [254, 67];
+    let noise = (0u32..).map(|at| (at.wrapping_mul(2_654_435_761) >> 24) as u8);
+    let noise: Vec<u8> = noise.take(size[0] * size[1] * 4 + size[1] * 8).collect();
+    for (points_as, stride, halves) in [
+        (b"UYVY", size[0] * 2 + 6, 2),
+        (b"RGBA", size[0] * 4 + 8, 2),
+        // A smaller one after a larger one.
+        (b"UYVA", size[0] * 2, 3),
+        (b"RGBX", size[0] * 4, 2),
+        (b"BGRA", size[0] * 4 + 4, 2),
+        (b"BGRX", size[0] * 4 + 8, 2),
+    ] {
+        let data = &noise[..stride * size[1] * halves / 2];
+        ground.show(CAMERA, Some(&Shown::new(points_as, size, stride, data)));
+        until(&mut live, Seen::New);
+        let drawn = points(&card, &live.newest().unwrap());
+        let straight = line.ask().unwrap().unwrap().rgba();
+        assert_eq!(drawn.len(), straight.len());
+        let points = drawn
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(straight.as_chunks::<4>().0);
+        for (at, (drawn, straight)) in points.enumerate() {
+            let covers = f32::from(straight[3]) / 255.0;
+            let multiplied = straight.map(|of| (f32::from(of) * covers).round() as u8);
+            let expected = [multiplied[0], multiplied[1], multiplied[2], straight[3]];
+            // The line has rounded before the two are multiplied.
+            let far = drawn.iter().zip(expected).map(|(a, b)| a.abs_diff(b)).max();
+            let form = String::from_utf8_lossy(points_as);
+            assert!(
+                far <= Some(1),
+                "{form}, point {at}: {drawn:?} for {straight:?}"
+            );
+        }
+    }
+    ground.show(CAMERA, None);
+}
+
+#[test]
+fn nobody_waits_for_a_slow_network() {
+    let ground = Ground::new();
+    let card = card();
+    let mut receiver = Receiver::new(&card, &ground.ndi);
+    let mut live = receiver.follow(CAMERA).unwrap();
+    ground.show(CAMERA, Some(&Shown::plain([2, 1], [1, 1, 1, 255])));
+    until(&mut live, Seen::New);
+    until(&mut live, Seen::Same);
+    let old = live.newest();
+    ground.hold(true);
+    ground.show(CAMERA, Some(&Shown::plain([2, 1], [2, 2, 2, 255])));
+    // One look can still find what was ready before.
+    live.look().unwrap();
+    sleep(Duration::from_millis(50));
+    live.look().unwrap();
+    let begin = Instant::now();
+    for _ in 0..100 {
+        assert_eq!(live.look().unwrap(), Seen::Waiting);
+        assert_eq!(live.newest(), old, "the old one is there meanwhile");
+    }
+    let took = begin.elapsed();
+    assert!(
+        took < Duration::from_secs(5),
+        "{took:?} while NDI is held for 20 s"
+    );
+    ground.hold(false);
+    until(&mut live, Seen::New);
+    assert_eq!(
+        points(&card, &live.newest().unwrap()),
+        [2, 2, 2, 255].repeat(2)
+    );
+
+    // Nor does anybody wait for the end of a receiver.
+    until(&mut live, Seen::Same);
+    ground.hold(true);
+    let begin = Instant::now();
+    drop(live);
+    let took = begin.elapsed();
+    assert!(
+        took < Duration::from_secs(5),
+        "{took:?} while NDI is held for 20 s"
+    );
+    ground.hold(false);
+    ground.show(CAMERA, None);
+}
+
+/// Or a program could end while a thread still lets go of its card, and fall over.
+#[test]
+fn the_end_waits_for_everything_that_was_received() {
+    let ground = Ground::new();
+    let card = card();
+    ground.show(CAMERA, Some(&Shown::plain([2, 1], [1, 1, 1, 255])));
+    let mut receiver = Receiver::new(&card, &ground.ndi);
+    let mut lives = [(); 3].map(|()| receiver.follow(CAMERA).unwrap());
+    lives.iter_mut().for_each(|live| until(live, Seen::New));
+    let [first, second, mut kept] = lives;
+    let last = kept.newest();
+    // One that is dropped ends, long before the whole receiver does.
+    assert_eq!(ground.receivers(), 3);
+    drop(first);
+    let end = Instant::now() + LONG;
+    while ground.receivers() > 2 {
+        assert!(Instant::now() < end, "it has not ended");
+        sleep(Duration::from_millis(1));
+    }
+    ground.hold(true);
+    drop(second);
+    let is_held = AtomicBool::new(true);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            sleep(Duration::from_millis(200));
+            is_held.store(false, Ordering::SeqCst);
+            ground.hold(false);
+        });
+        drop(receiver);
+        assert!(!is_held.load(Ordering::SeqCst), "it has not waited");
+    });
+    assert_eq!(ground.receivers(), 0);
+    // What is left of it says so, and its last picture is still good.
+    let why = loop {
+        match kept.look() {
+            Ok(_) => {}
+            Err(why) => break why,
+        }
+    };
+    assert!(matches!(why, LiveError::Over(_)), "{why}");
+    assert!(why.to_string().contains(CAMERA), "{why}");
+    assert_eq!(kept.newest(), last);
+    assert_eq!(points(&card, &last.unwrap()), [1, 1, 1, 255].repeat(2));
+    ground.show(CAMERA, None);
+}
+
+#[test]
+fn a_picture_that_is_drawn_is_not_written_again() {
+    let ground = Ground::new();
+    let card = card();
+    let mut receiver = Receiver::new(&card, &ground.ndi);
+    let mut live = receiver.follow(CAMERA).unwrap();
+    let mut textures = Vec::new();
+    let mut before = None;
+    for number in 1..=40 {
+        let shown = Shown::plain([2, 1], [number, 0, 0, 255]);
+        ground.show(CAMERA, Some(&shown));
+        until(&mut live, Seen::New);
+        // Nobody has asked for it, so what was given is still good.
+        if let Some((number, texture)) = &before {
+            assert_eq!(points(&card, texture)[0], *number);
+        }
+        // Now and then one is never drawn.
+        if number % 5 == 0 {
+            continue;
+        }
+        let texture = live.newest().unwrap();
+        assert_eq!(points(&card, &texture)[0], number);
+        if !textures.contains(&texture) {
+            textures.push(texture.clone());
+        }
+        before = Some((number, texture));
+    }
+    assert!(textures.len() <= 4, "{} textures", textures.len());
+    ground.show(CAMERA, None);
+}
+
+#[test]
+fn a_new_picture_that_nobody_has_looked_at_stays_new() {
+    let ground = Ground::new();
+    let card = card();
+    let mut receiver = Receiver::new(&card, &ground.ndi);
+    let mut live = receiver.follow(CAMERA).unwrap();
+    until(&mut live, Seen::Nothing);
+    until(&mut live, Seen::Nothing);
+    ground.hold(true);
+    // The thread is at work for the first of these looks, and the second one wishes one more.
+    live.look().unwrap();
+    sleep(Duration::from_millis(50));
+    live.look().unwrap();
+    ground.show(CAMERA, Some(&Shown::plain([2, 1], [9, 9, 9, 255])));
+    ground.hold(false);
+    // It makes both, and the other one is the same.
+    sleep(Duration::from_millis(100));
+    let end = Instant::now() + LONG;
+    let seen = loop {
+        match live.look().unwrap() {
+            Seen::Waiting if Instant::now() < end => sleep(Duration::from_millis(1)),
+            seen => break seen,
+        }
+    };
+    assert_eq!(seen, Seen::New);
+    assert!(live.newest().is_some());
+    ground.show(CAMERA, None);
+}
+
+#[test]
+fn what_is_wrong_is_said_at_the_look() {
+    let ground = Ground::new();
+    let card = card();
+    let error = |live: &mut Live| {
+        let end = Instant::now() + LONG;
+        loop {
+            match live.look() {
+                Err(why) => return why,
+                Ok(seen) => assert!(Instant::now() < end, "{seen:?}"),
+            }
+            sleep(Duration::from_millis(1));
+        }
+    };
+    let mut receiver = Receiver::new(&card, &ground.ndi);
+    for name in ["", "a\0b"] {
+        let refused = receiver.follow(name).err().unwrap();
+        assert!(
+            refused.to_string().contains("cannot be the name"),
+            "{refused}"
+        );
+    }
+
+    let mut live = receiver.follow("NOBODY").unwrap();
+    for _ in 0..2 {
+        // It is tried again, and not all the time.
+        let begin = Instant::now();
+        let why = error(&mut live);
+        assert!(
+            why.to_string().contains("\"NOBODY\" cannot be received"),
+            "{why}"
+        );
+        while live.look().is_ok() && begin.elapsed() < Duration::from_millis(500) {
+            sleep(Duration::from_millis(1));
+        }
+        let waited = begin.elapsed();
+        assert!(
+            waited >= Duration::from_millis(500),
+            "the next one after {waited:?}"
+        );
+    }
+
+    let mut live = receiver.follow(CAMERA).unwrap();
+    let field = Shown {
+        kind: FIELD,
+        ..Shown::plain([2, 2], [0, 0, 0, 255])
+    };
+    ground.show(CAMERA, Some(&field));
+    assert!(matches!(error(&mut live), LiveError::Line(_)));
+    let most = card.device.limits().max_texture_dimension_2d as usize + 2;
+    ground.show(CAMERA, Some(&Shown::plain([most, 2], [0, 0, 0, 255])));
+    let why = loop {
+        // What it thought of the one before can still be there.
+        match error(&mut live) {
+            LiveError::Line(_) => {}
+            why => break why,
+        }
+    };
+    assert!(matches!(why, LiveError::Large { .. }), "{why}");
+    assert!(why.to_string().contains(&format!("{most} x 2")), "{why}");
+    ground.show(CAMERA, Some(&Shown::plain([2, 2], [0, 0, 0, 255])));
+    loop {
+        match live.look() {
+            Ok(Seen::New) => break,
+            _ => sleep(Duration::from_millis(1)),
+        }
+    }
+    ground.show(CAMERA, None);
+}
+
+/// Shows one picture after the other until a look says what is wrong.
+fn until_wrong(ground: &Ground, live: &mut Live) -> LiveError {
+    let end = Instant::now() + LONG;
+    loop {
+        ground.show(CAMERA, Some(&Shown::plain([2, 1], [2, 2, 2, 255])));
+        match live.look() {
+            Ok(seen) => assert!(Instant::now() < end, "{seen:?}"),
+            Err(why) => return why,
+        }
+        live.newest();
+        sleep(Duration::from_millis(1));
+    }
+}
+
+/// A driver that starts anew, or a computer that was asleep.
+#[test]
+fn a_card_that_is_lost_is_an_error_at_the_look() {
+    let ground = Ground::new();
+    let card = card();
+    ground.show(CAMERA, Some(&Shown::plain([2, 1], [1, 1, 1, 255])));
+    let mut receiver = Receiver::new(&card, &ground.ndi);
+    let mut live = receiver.follow(CAMERA).unwrap();
+    until(&mut live, Seen::New);
+    card.device.destroy();
+    for _ in 0..2 {
+        let why = until_wrong(&ground, &mut live);
+        assert!(matches!(why, LiveError::Refused { .. }), "{why:?}");
+        let text = why.to_string();
+        assert!(text.contains(CAMERA) && text.contains(&card.name), "{text}");
+    }
+    ground.show(CAMERA, None);
+}
+
+#[test]
+fn a_thread_that_has_fallen_over_is_an_error_at_every_look() {
+    let ground = Ground::new();
+    let card = card();
+    ground.show(CAMERA, Some(&Shown::plain([2, 1], [1, 1, 1, 255])));
+    let mut receiver = Receiver::new(&card, &ground.ndi);
+    let mut live = receiver.follow(CAMERA).unwrap();
+    until(&mut live, Seen::New);
+    // A program that does this breaks what the thread will draw into.
+    live.newest().unwrap().destroy();
+    for _ in 0..2 {
+        let why = until_wrong(&ground, &mut live);
+        assert!(matches!(why, LiveError::Fallen(_)), "{why:?}");
+        assert!(why.to_string().contains(CAMERA), "{why}");
+    }
+    // The others go on, and it can be followed anew.
+    let mut live = receiver.follow(CAMERA).unwrap();
+    until(&mut live, Seen::New);
+    ground.show(CAMERA, None);
+}
