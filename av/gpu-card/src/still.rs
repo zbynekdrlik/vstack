@@ -44,8 +44,9 @@ impl Still {
     /// The rectangle of it that begins at `left` and `top`. It has to lie inside.
     #[track_caller]
     pub fn part(&self, [left, top]: [u32; 2], [width, height]: [u32; 2]) -> Still {
-        let last = [left + width, top + height];
-        let is_inside = last[0] <= self.width && last[1] <= self.height;
+        let last =
+            [(left, width), (top, height)].map(|(from, long)| u64::from(from) + u64::from(long));
+        let is_inside = last[0] <= self.width.into() && last[1] <= self.height.into();
         assert!(
             is_inside,
             "up to {last:?} of {}x{}",
@@ -137,6 +138,7 @@ mod tests {
         let part = still.part([1, 2], [3, 2]);
         assert_eq!((part.width, part.height), (3, 2));
         assert_eq!(part.rgba, points(1..4, 2..4));
+        assert_eq!(still.part([3, 0], [2, 1]).rgba, points(3..5, 0..1));
         assert_eq!(still.part([0, 0], [5, 4]), still);
     }
 
@@ -196,6 +198,7 @@ mod tests {
         assert!(is_refused(&|| assert_ne!(still.pixel(2, 0), [0; 4])));
         assert!(is_refused(&|| drop(still.part([0, 1], [2, 3]))));
         assert!(is_refused(&|| drop(still.part([1, 0], [2, 3]))));
+        assert!(is_refused(&|| drop(still.part([0, u32::MAX], [2, 2]))));
         assert!(!is_refused(&|| drop(still.part([1, 1], [1, 2]))));
     }
 

@@ -6,7 +6,7 @@
 
 use crate::card::Card;
 use crate::still::Still;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -45,6 +45,28 @@ impl Trouble {
         match &*trouble {
             Some(what) => Err(GpuError::Failed(what.clone())),
             None => Ok(()),
+        }
+    }
+
+    /// Why a picture did not come. What the card reported says more than that it did not.
+    fn lost(&self, what: String) -> GpuError {
+        self.check().err().unwrap_or(GpuError::NoPicture(what))
+    }
+
+    /// Waits for the card. When it is lost in the middle of that, wgpu 31 does not return the error but
+    /// panics with it, after it has told who listens for the loss. Any other panic goes on: in a wait
+    /// also what the program wants to hear from its own work is called.
+    fn wait(
+        &self,
+        poll: impl FnOnce() -> Result<wgpu::PollStatus, wgpu::PollError>,
+    ) -> Result<(), GpuError> {
+        match catch_unwind(AssertUnwindSafe(poll)) {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(self.lost(e.to_string())),
+            Err(panic) => {
+                self.check()?;
+                resume_unwind(panic)
+            }
         }
     }
 }
@@ -186,28 +208,16 @@ pub struct Drawn {
     solid: bool,
 }
 
-/// What the card says to a wait. When it is lost in the middle of it, wgpu 31 does not return the error
-/// but panics with it. The reason is told to who listens for the loss.
-fn answer(wait: impl FnOnce() -> Result<wgpu::PollStatus, wgpu::PollError>) -> Result<(), String> {
-    match catch_unwind(AssertUnwindSafe(wait)) {
-        Ok(answer) => answer.map(|_| ()).map_err(|e| e.to_string()),
-        Err(_) => Err("it was lost".into()),
-    }
-}
-
 impl Drawn {
-    /// Waits until the picture is finished. Drawing goes on meanwhile on its own thread.
+    /// Waits until the picture is finished. Drawing goes on meanwhile on its own thread. In a program that
+    /// is built with `panic = "abort"` a card that is lost in the middle of it ends the program.
     pub fn wait(self) -> Result<Picture, GpuError> {
-        // What the card reported says more than that nothing came.
-        let lost = |what| match self.trouble.check() {
-            Ok(()) => GpuError::NoPicture(what),
-            Err(trouble) => trouble,
-        };
+        let lost = |what| self.trouble.lost(what);
         let until = wgpu::PollType::Wait {
             submission_index: Some(self.submission.clone()),
             timeout: Some(PATIENCE),
         };
-        answer(|| self.slot.card.device.poll(until)).map_err(lost)?;
+        self.trouble.wait(|| self.slot.card.device.poll(until))?;
         // Another thread may have collected the news of the finished picture; then it is only
         // about to be told here.
         self.ready
@@ -279,10 +289,24 @@ mod tests {
 
     #[test]
     fn a_card_that_is_lost_in_the_middle_of_a_wait_is_an_error() {
-        let lost = answer(|| panic!("Error in Device::poll: Parent device is lost"));
-        assert_eq!(lost, Err("it was lost".into()));
-        let late = answer(|| Err(wgpu::PollError::Timeout));
-        assert_eq!(late, Err(wgpu::PollError::Timeout.to_string()));
-        assert_eq!(answer(|| Ok(wgpu::PollStatus::QueueEmpty)), Ok(()));
+        let trouble = Trouble::default();
+        assert_eq!(trouble.wait(|| Ok(wgpu::PollStatus::QueueEmpty)), Ok(()));
+        let late = || Err(wgpu::PollError::Timeout);
+        let why = wgpu::PollError::Timeout.to_string();
+        assert_eq!(trouble.wait(late), Err(GpuError::NoPicture(why)));
+        let lost = trouble.wait(|| {
+            trouble.set("it was lost (Unknown) reset".into());
+            panic!("Error in Device::poll: Parent device is lost")
+        });
+        let wanted = Err(GpuError::Failed("it was lost (Unknown) reset".into()));
+        assert_eq!(lost, wanted);
+        assert_eq!(trouble.wait(late), wanted);
+    }
+
+    #[test]
+    fn a_panic_of_the_program_itself_is_not_taken_for_a_lost_card() {
+        let trouble = Trouble::default();
+        let own = catch_unwind(AssertUnwindSafe(|| trouble.wait(|| panic!("its own"))));
+        assert_eq!(own.unwrap_err().downcast_ref(), Some(&"its own"));
     }
 }
