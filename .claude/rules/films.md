@@ -10,6 +10,8 @@ does not show.
 
 - **It plays on songs-snv during services** (wall-songs since December 2026, as `ws-loops`). `Player::go` is
   called by the thread that draws: nothing in it may wait for the disk or for the thread that reads.
+- **A picture that cannot be read waits for its time like any other.** Given back at once, the thread ran ahead
+  of the film as long as the file was away, and the film stood for minutes after (review of vstack#223).
 - **No film of anybody is in the repository.** The films are bought, and this repository is public. The tests
   write their own (`write`, and the packer in `tests.rs` that uses every step of the codec). Real files are
   tried where they lie: `cargo run --release -p film-source --example scan -- FOLDER` opens all of them,

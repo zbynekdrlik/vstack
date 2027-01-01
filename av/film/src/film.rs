@@ -2,6 +2,7 @@
 
 use crate::movie::{self, Movie};
 use crate::unpack::{bc1, bc3};
+use image::{DynamicImage, ImageDecoder, metadata::Orientation};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -76,6 +77,12 @@ impl Facts {
         self.along(seconds) as u64
     }
 
+    /// A time at which the last picture is on. A film that stops at its end instead of beginning
+    /// again is never given a later one.
+    pub fn last(&self) -> f64 {
+        (self.count as f64 - 0.5) * self.seconds / self.count as f64
+    }
+
     /// How much of the time of a picture has passed, from 0 to 1.
     pub(crate) fn passed(&self, number: u64, seconds: f64) -> f64 {
         (self.along(seconds) - number as f64).clamp(0.0, 1.0)
@@ -105,6 +112,8 @@ impl Film {
     /// more than it needs to fill the canvas is made smaller: the drawing waits while a picture
     /// goes to the graphics card, and fine lines would flicker. Who shows only a part of it, larger,
     /// says a larger canvas. A film always comes as it is.
+    ///
+    /// Neither may have more than 8192 points on a side.
     pub fn open(path: &Path, canvas: [u32; 2]) -> Result<Film, String> {
         let film = if is_photo(path) {
             photo(path, canvas)
@@ -143,7 +152,7 @@ pub fn is_photo(path: &Path) -> bool {
 fn enough([width, height]: [u32; 2], canvas: [u32; 2]) -> [u32; 2] {
     let of = |points: u32, canvas: u32| f64::from(canvas) / f64::from(points);
     let scale = of(width, canvas[0]).max(of(height, canvas[1])).min(1.0);
-    [width, height].map(|points| (f64::from(points) * scale).round() as u32)
+    [width, height].map(|points| ((f64::from(points) * scale).round() as u32).max(1))
 }
 
 fn photo(path: &Path, canvas: [u32; 2]) -> Result<Film, String> {
@@ -151,9 +160,16 @@ fn photo(path: &Path, canvas: [u32; 2]) -> Result<Film, String> {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(WIDEST);
     limits.max_image_height = Some(WIDEST);
-    reader.limits(limits);
-    let photo = reader.with_guessed_format().map_err(|e| e.to_string())?;
-    let mut photo = photo.decode().map_err(|e| e.to_string())?.into_rgba8();
+    reader.limits(limits.clone());
+    let reader = reader.with_guessed_format().map_err(|e| e.to_string())?;
+    let told = |e: image::ImageError| e.to_string();
+    let mut decoder = reader.into_decoder().map_err(told)?;
+    // A telephone writes beside the photo how it was held.
+    let held = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    limits.reserve(decoder.total_bytes()).map_err(told)?;
+    let mut photo = DynamicImage::from_decoder(decoder).map_err(told)?;
+    photo.apply_orientation(held);
+    let mut photo = photo.into_rgba8();
     let size = [photo.width(), photo.height()];
     let [width, height] = enough(size, canvas);
     if [width, height] != size {

@@ -37,7 +37,9 @@ impl Picture {
                 for row in down {
                     for block in across.clone() {
                         let at = (row * line + block) * words;
-                        let block = average(facts.kind, &self.words[at..at + words]);
+                        // One that was never read has no words, and is black.
+                        let block = self.words.get(at..at + words).unwrap_or_default();
+                        let block = average(facts.kind, block);
                         for (sum, one) in light.iter_mut().zip(block) {
                             *sum += u64::from(one);
                         }

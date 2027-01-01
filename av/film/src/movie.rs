@@ -5,6 +5,10 @@ use std::io::{Read, Seek, SeekFrom};
 
 /// More than the head of an hour of video has, and as much as a picture of the largest texture.
 const LARGEST: u64 = 64 * 1024 * 1024;
+/// As many as 19 hours have, at 60 a second. Only a damaged number is larger.
+const MOST: u32 = 1 << 22;
+/// A loop has one track in the codec. So many are tried when the first ones are damaged.
+const TRACKS: usize = 8;
 /// The name of DXV3 in the file.
 const CODEC: &[u8] = b"DXD3";
 
@@ -96,7 +100,7 @@ pub fn read(file: &mut (impl Read + Seek)) -> Result<Movie, String> {
         let name: [u8; 4] = bytes.take()?;
         let (length, head) = match short {
             // The last box goes to the end of the file.
-            0 => (end - at, 8),
+            0 => (end.checked_sub(at).ok_or(CUT)?, 8),
             1 => (bytes.long()?, 16),
             _ => (short, 8),
         };
@@ -120,15 +124,13 @@ pub fn read(file: &mut (impl Read + Seek)) -> Result<Movie, String> {
 fn movie(inside: Bytes, end: u64) -> Result<Movie, Why> {
     let tracks = inside.boxes().filter(|(name, _)| name == b"trak");
     let mut why = "there is no video in the DXV3 codec in it";
-    for (_, track) in tracks {
-        // Sound and time codes have tracks as well.
-        let Ok(media) = track.inside(b"mdia") else {
-            continue;
-        };
-        let Ok(table) = media.inside(b"minf").and_then(|info| info.inside(b"stbl")) else {
-            continue;
-        };
-        let Some(size) = size(table) else { continue };
+    // Sound and time codes have tracks as well.
+    let films = tracks.filter_map(|(_, track)| {
+        let media = track.inside(b"mdia").ok()?;
+        let table = media.inside(b"minf").ok()?.inside(b"stbl").ok()?;
+        Some((media, table, size(table)?))
+    });
+    for (media, table, size) in films.take(TRACKS) {
         match pictures(media, table, size, end) {
             Ok(movie) => return Ok(movie),
             Err(this) => why = this,
@@ -170,7 +172,7 @@ fn pictures(media: Bytes, table: Bytes, size: [u32; 2], end: u64) -> Result<Movi
         0 => lengths.table(Bytes::word)?,
         same => {
             let count = lengths.word()?;
-            if is_beyond(end, count, same) {
+            if count > MOST || is_beyond(end, count, same) {
                 return Err(CUT);
             }
             vec![same; count as usize]

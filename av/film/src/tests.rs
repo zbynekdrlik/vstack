@@ -3,7 +3,7 @@
 
 use crate::unpack::{bc1, bc3};
 use crate::write::{Loop, alike, plain, with_head};
-use crate::{Film, Kind, Picture, Player, movie};
+use crate::{Facts, Film, Kind, Picture, Player, movie};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -806,9 +806,6 @@ fn a_loop_begins_again_when_the_time_does() {
     let file = Temporary::new("again", &hundred().bytes());
     let mut player = Player::open(&file.0, CANVAS).unwrap();
     plays_to(&mut player, 60);
-    player.go(0.0);
-    assert_eq!(number(&player), Some(60), "until the first one is read");
-    assert_eq!(player.passed(0.0), 1.0, "the next one is late");
     plays_to(&mut player, 12);
     // Also by a little: two pictures back are more than an uneven clock.
     player.go(1.01);
@@ -820,6 +817,32 @@ fn a_loop_begins_again_when_the_time_does() {
     plays_to(&mut player, 12);
     assert!(!player.go(1.19));
     assert_eq!(number(&player), Some(12));
+}
+
+/// The time of a picture is rarely a number that a computer has, and just before the end may already
+/// be the beginning.
+#[test]
+fn a_film_that_stops_has_its_last_picture_on() {
+    for rate in [23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0] {
+        for count in (1..400).chain([107_892, 1 << 22]) {
+            let facts = Facts {
+                size: [16, 16],
+                kind: Kind::Bc1,
+                count,
+                seconds: count as f64 / rate,
+            };
+            assert_eq!(facts.number(facts.last()), count as u64 - 1, "{rate}");
+            assert!((facts.passed(count as u64 - 1, facts.last()) - 0.5).abs() < 1e-6);
+        }
+    }
+    let file = Temporary::new("stops", &hundred().bytes());
+    let mut player = Player::open(&file.0, CANVAS).unwrap();
+    plays_to(&mut player, 99);
+    let last = player.facts().unwrap().last();
+    for seconds in [10.0, 11.0, 1000.0_f64] {
+        assert!(!player.go(seconds.min(last)));
+        assert_eq!(number(&player), Some(99));
+    }
 }
 
 /// A disk that was away for a moment: the film goes on where it belongs, not minutes later.
