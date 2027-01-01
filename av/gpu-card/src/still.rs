@@ -11,8 +11,10 @@ pub struct Still {
 }
 
 impl Still {
-    /// The pixel in column `x` and row `y`, counted from the top left corner.
+    /// The pixel in column `x` and row `y`, counted from the top left corner. It has to lie inside.
+    #[track_caller]
     pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+        assert!(x < self.width, "column {x} of {}", self.width);
         let at = (y as usize * self.width as usize + x as usize) * 4;
         [0, 1, 2, 3].map(|channel| self.rgba[at + channel])
     }
@@ -40,7 +42,15 @@ impl Still {
     }
 
     /// The rectangle of it that begins at `left` and `top`. It has to lie inside.
+    #[track_caller]
     pub fn part(&self, [left, top]: [u32; 2], [width, height]: [u32; 2]) -> Still {
+        let last = [left + width, top + height];
+        let is_inside = last[0] <= self.width && last[1] <= self.height;
+        assert!(
+            is_inside,
+            "up to {last:?} of {}x{}",
+            self.width, self.height
+        );
         let bytes = |points: u32| points as usize * 4;
         let rows = self.rgba.chunks_exact(bytes(self.width));
         let rows = rows.skip(top as usize).take(height as usize);
@@ -52,28 +62,28 @@ impl Still {
         }
     }
 
-    /// The same picture with fewer points: each is the middle of those that were there. Not for one
-    /// that can be seen through.
+    /// The same picture with fewer points: each is the middle of those that were there. Where there are to
+    /// be more, a point comes more than once. Not for a picture that can be seen through.
     pub fn smaller(&self, [width, height]: [u32; 2]) -> Still {
         let parts = |all: u32, count: u32| {
             let end =
                 move |part: u32| (u64::from(all) * u64::from(part) / u64::from(count)) as usize;
-            (0..count).map(move |part| end(part)..end(part + 1))
+            (0..count).map(move |part| end(part)..end(part + 1).max(end(part) + 1))
         };
         let (points, _) = self.rgba.as_chunks::<4>();
         let row = self.width as usize;
         let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
         for lines in parts(self.height, height) {
             for columns in parts(self.width, width) {
-                let mut sums = [0; 4];
+                let mut sums = [0u64; 4];
                 for line in lines.clone() {
                     for point in &points[line * row..][columns.clone()] {
                         for (sum, channel) in sums.iter_mut().zip(point) {
-                            *sum += u32::from(*channel);
+                            *sum += u64::from(*channel);
                         }
                     }
                 }
-                let count = (lines.len() * columns.len()) as u32;
+                let count = (lines.len() * columns.len()) as u64;
                 rgba.extend(sums.map(|sum| ((sum + count / 2) / count) as u8));
             }
         }

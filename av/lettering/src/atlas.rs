@@ -1,12 +1,12 @@
 //! The distance fields of all letters that are needed, in one texture.
 
-use crate::field::{Field, field};
+use crate::field::{Field, MOST, field};
 use crate::fonts::Face;
 use half::f16;
 use std::collections::HashMap;
 
 /// The width of the texture; the height is as much as the letters need.
-const WIDTH: usize = 4096;
+const WIDTH: usize = MOST;
 /// Every graphics card that wgpu drives takes a texture this high (its default limit).
 const MAX_HEIGHT: usize = 8192;
 

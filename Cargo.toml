@@ -40,6 +40,10 @@ opt-level = 3
 [profile.dev.package.lettering]
 opt-level = 3
 
+# It goes through every point of a picture.
+[profile.dev.package.gpu-card]
+opt-level = 3
+
 # cargo-mutants builds every mutant with this profile: no debug info, so each rebuild is short.
 [profile.mutants]
 inherits = "test"

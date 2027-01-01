@@ -12,6 +12,8 @@ pub const EM: f32 = 192.0;
 pub const REACH: f32 = 40.0;
 /// The empty room around the letter in its field: the reach and one pixel more.
 pub const MARGIN: f32 = REACH + 1.0;
+/// A field is at most so wide and so high, as the texture of the atlas is wide.
+pub(crate) const MOST: usize = 4096;
 /// The shape is filled in a grid this many times finer than the field.
 const FINE: usize = 3;
 /// The square of a distance in cells of the grid that is surely over the reach.
@@ -93,7 +95,8 @@ pub fn points(outline: &[PathElement]) -> impl Iterator<Item = [f32; 2]> {
     edges(outline).into_iter().flatten()
 }
 
-/// The field of an outline given in parts of the em, or `None` when there is nothing to draw.
+/// The field of an outline given in parts of the em, or `None` when there is nothing to draw. A letter
+/// of more than 20 em, which is an error in its font, is not drawn either.
 pub fn field(outline: &[PathElement]) -> Option<Field> {
     let scale = EM * FINE as f32;
     let mut edges = edges(outline);
@@ -108,12 +111,14 @@ pub fn field(outline: &[PathElement]) -> Option<Field> {
             high[axis] = high[axis].max(point[axis]);
         }
     }
-    if edges.is_empty() {
-        return None;
-    }
     let fine = FINE as f32;
     let [left, bottom] = low.map(|v| (v / fine).floor() - MARGIN);
     let [right, top] = high.map(|v| (v / fine).ceil() + MARGIN);
+    // Without any point it is less than nothing.
+    let fits = |side: f32| (1.0..=MOST as f32).contains(&side);
+    if !fits(right - left) || !fits(top - bottom) {
+        return None;
+    }
     let (width, height) = ((right - left) as usize, (top - bottom) as usize);
 
     let filled = fill(&edges, left * fine, top * fine, width * FINE, height * FINE);

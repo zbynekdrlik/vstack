@@ -79,7 +79,7 @@ exclude_re = [
   '^av/film/src/small\.rs:[0-9]+:[0-9]+: replace \| with \^ in (points_of|average)$',
   '^av/film/src/player\.rs:[0-9]+:[0-9]+: replace \| with \^ in place$',
   # vstack#223, equivalent: only two sizes of a text that are equal to the last bit would tell them apart.
-  '^av/lettering/src/layout\.rs:[0-9]+:[0-9]+: replace > with >= in lay$',
+  '^av/lettering/src/layout\.rs:[0-9]+:63: replace > with >= in lay$',
   # vstack#223: only how often a trouble is written into the log.
   '^av/film/src/player\.rs:[0-9]+:[0-9]+: delete ! in read$',
   # vstack#151, device-bound (not equivalent: CI has no sound card): the calls into ALSA.

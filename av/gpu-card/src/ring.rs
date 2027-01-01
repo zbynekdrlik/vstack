@@ -6,6 +6,7 @@
 
 use crate::card::Card;
 use crate::still::Still;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -148,6 +149,7 @@ impl Ring {
                 let _ = mapped.send(result);
             });
         Ok(Drawn {
+            trouble: self.trouble.clone(),
             slot,
             submission,
             ready,
@@ -175,6 +177,7 @@ impl Drop for Slot {
 
 /// A picture the graphics card works on.
 pub struct Drawn {
+    trouble: Trouble,
     slot: Slot,
     submission: wgpu::SubmissionIndex,
     ready: Receiver<Result<(), wgpu::BufferAsyncError>>,
@@ -183,18 +186,28 @@ pub struct Drawn {
     solid: bool,
 }
 
+/// What the card says to a wait. When it is lost in the middle of it, wgpu 31 does not return the error
+/// but panics with it. The reason is told to who listens for the loss.
+fn answer(wait: impl FnOnce() -> Result<wgpu::PollStatus, wgpu::PollError>) -> Result<(), String> {
+    match catch_unwind(AssertUnwindSafe(wait)) {
+        Ok(answer) => answer.map(|_| ()).map_err(|e| e.to_string()),
+        Err(_) => Err("it was lost".into()),
+    }
+}
+
 impl Drawn {
     /// Waits until the picture is finished. Drawing goes on meanwhile on its own thread.
     pub fn wait(self) -> Result<Picture, GpuError> {
-        let lost = |what: String| GpuError::NoPicture(what);
-        self.slot
-            .card
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(self.submission.clone()),
-                timeout: Some(PATIENCE),
-            })
-            .map_err(|e| lost(e.to_string()))?;
+        // What the card reported says more than that nothing came.
+        let lost = |what| match self.trouble.check() {
+            Ok(()) => GpuError::NoPicture(what),
+            Err(trouble) => trouble,
+        };
+        let until = wgpu::PollType::Wait {
+            submission_index: Some(self.submission.clone()),
+            timeout: Some(PATIENCE),
+        };
+        answer(|| self.slot.card.device.poll(until)).map_err(lost)?;
         // Another thread may have collected the news of the finished picture; then it is only
         // about to be told here.
         self.ready
@@ -258,4 +271,18 @@ impl Picture {
 /// wgpu copies rows only to multiples of 256 bytes.
 fn stride(width: u32) -> u32 {
     (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_card_that_is_lost_in_the_middle_of_a_wait_is_an_error() {
+        let lost = answer(|| panic!("Error in Device::poll: Parent device is lost"));
+        assert_eq!(lost, Err("it was lost".into()));
+        let late = answer(|| Err(wgpu::PollError::Timeout));
+        assert_eq!(late, Err(wgpu::PollError::Timeout.to_string()));
+        assert_eq!(answer(|| Ok(wgpu::PollStatus::QueueEmpty)), Ok(()));
+    }
 }

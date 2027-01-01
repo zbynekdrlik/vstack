@@ -30,7 +30,8 @@ pub struct Setting {
     pub across: Across,
     pub upright: Upright,
     /// How far an accent or a tail may go beyond the area so that the letters are in the middle of
-    /// it, in parts of its height. With 0 nothing leaves the area. Only for [`Upright::Middle`].
+    /// it, in parts of its height. With 0 nothing leaves it above or below. Only for
+    /// [`Upright::Middle`].
     pub over: f32,
 }
 
@@ -154,7 +155,8 @@ pub fn shape(face: &Face, lines: &[Vec<String>]) -> Vec<Vec<ShapedWord>> {
 }
 
 /// Places a phrase. Lines that the author broke stay as they are. `face_index` is the face's
-/// position in the atlas.
+/// position in the atlas. The words of a row go from the left to the right, whatever they are
+/// written in.
 pub fn lay(
     lines: &[Vec<ShapedWord>],
     face: &Face,
@@ -259,7 +261,12 @@ pub fn lay(
             [rows.first(), rows.last()].map(|row| row.map_or(&[][..], |row| &words[row.clone()]));
         let ([below, _], [_, above]) = (reach(bottom, |_| true), reach(top, |_| true));
         let rest = pitch * (rows.len() as f32 - 1.0);
-        let room = area.size[1] / scale;
+        // Letters without a size stand on their line wherever that is.
+        let room = if scale > 0.0 {
+            area.size[1] / scale
+        } else {
+            0.0
+        };
         let [tails, accents] = face.room();
         // So that the lowest letter is at the lower edge, and the highest one at the upper edge. A
         // field is measured in whole pixels, so it says up to one more than the letter has.
