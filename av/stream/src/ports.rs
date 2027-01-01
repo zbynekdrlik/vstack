@@ -47,7 +47,8 @@ pub fn turn() -> Option<File> {
 }
 
 fn turn_at(path: &Path, patience: Duration) -> Option<File> {
-    let file = File::create(path).ok()?;
+    // Another user's file can only be read, which is enough to lock it.
+    let file = File::create(path).or_else(|_| File::open(path)).ok()?;
     let end = Instant::now() + patience;
     while file.try_lock().is_err() {
         if Instant::now() > end {
