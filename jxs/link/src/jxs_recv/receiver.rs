@@ -278,8 +278,8 @@ pub(crate) fn report_decode_us(
 /// reserve it came with, and not before [`FEED_LEAST`]. All the whole frames behind one with a gap
 /// come at once, at its deadline, and the k-th of them has k frame intervals left: who decodes one in
 /// 28 ms or less loses none. A caller that stops polling makes the receiver hold as many frames as
-/// come in the reserve. One that is too slow for good runs behind by the reserve, not by three
-/// frames: its frames are ready as long after their deadline as its decode is longer than
+/// come in the reserve. With a long reserve, one that is too slow for good runs behind by that, not by
+/// three frames: its frames are ready as long after their deadline as its decode is longer than
 /// [`FEED_DECODE`].
 pub const MAX_FEED_FRAMES: usize = 3;
 /// How long every frame may wait for the caller, also when nothing is left of its reserve: as long as
