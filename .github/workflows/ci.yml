@@ -118,6 +118,10 @@ jobs:
         run: cargo nextest run --locked -p spout-in
       - name: Run tests (layers)
         run: cargo nextest run --locked -p layers
+      - name: Run tests (gpu-card)
+        run: cargo nextest run --locked -p gpu-card
+      - name: Run tests (lettering)
+        run: cargo nextest run --locked -p lettering
       - name: Run tests (film-source)
         run: cargo nextest run --locked -p film-source --all-features
       - name: Run tests (ndi-stream)
@@ -393,7 +397,7 @@ jobs:
           key: spout-windows
       - uses: taiki-e/install-action@cargo-nextest
       - name: Clippy
-        run: cargo clippy -p spout-names -p spout-out -p spout-in -p layers -p ndi-stream --all-targets --locked -- -D warnings
+        run: cargo clippy -p spout-names -p spout-out -p spout-in -p layers -p gpu-card -p lettering -p ndi-stream --all-targets --locked -- -D warnings
       # All of them, also after a failure, and every step: nothing else shows what is wrong on Windows.
       - name: The sender with a receiver
         run: cargo nextest run --locked -p spout-out --no-fail-fast
@@ -404,6 +408,9 @@ jobs:
       - name: Layers on Direct3D 12
         if: ${{ !cancelled() }}
         run: cargo nextest run --locked -p layers --no-fail-fast
+      - name: The card and the letters
+        if: ${{ !cancelled() }}
+        run: cargo nextest run --locked -p gpu-card -p lettering --no-fail-fast
       # A stand-in takes the place of NDI.
       - name: NDI streams
         if: ${{ !cancelled() }}
