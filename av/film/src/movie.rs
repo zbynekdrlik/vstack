@@ -5,7 +5,8 @@ use std::io::{Read, Seek, SeekFrom};
 
 /// More than the head of an hour of video has, and as much as a picture of the largest texture.
 const LARGEST: u64 = 64 * 1024 * 1024;
-/// As many as 19 hours have, at 60 a second. Only a damaged number is larger.
+/// Pictures of 19 hours, at 60 a second. Where one length is for all of them, nothing else in the
+/// file limits their number; a list of the lengths is as long as the head allows.
 const MOST: u32 = 1 << 22;
 /// A loop has one track in the codec. So many are tried when the first ones are damaged.
 const TRACKS: usize = 8;

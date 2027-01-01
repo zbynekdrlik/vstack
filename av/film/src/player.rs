@@ -101,8 +101,9 @@ impl Player {
     /// another one than before.
     ///
     /// The time may jump, forward and back: the film goes on from there, and until its picture is
-    /// read the one before stays. Going back by less than two pictures is taken for a clock that is
-    /// not even, and the picture stays until its time has come again.
+    /// read the one before stays. Going back by one picture is taken for a clock that is not even,
+    /// and the picture stays until its time has come again. A picture that could not be read is not
+    /// read again while the time stands.
     pub fn go(&mut self, seconds: f64) -> bool {
         if !self.plays {
             self.plays = true;
@@ -132,7 +133,11 @@ impl Player {
             self.look();
         }
         let mut is_new = false;
-        while let Some(coming) = self.coming.take_if(|one| one.number <= self.number) {
+        // More of them do not go round, and the thread could go on giving.
+        for _ in 0..PLAYING {
+            let Some(coming) = self.coming.take_if(|one| one.number <= self.number) else {
+                break;
+            };
             let old = match coming.read {
                 Ok(()) => {
                     is_new = true;
@@ -234,8 +239,10 @@ impl Player {
                 },
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
-                    let why = || "the thread that reads a film has ended".into();
-                    self.trouble.get_or_insert_with(why);
+                    // It also ends when the film cannot be opened, and has said why.
+                    if self.facts.is_some() || self.trouble.is_none() {
+                        self.trouble = Some("the thread that reads a film has ended".into());
+                    }
                     return;
                 }
             }
