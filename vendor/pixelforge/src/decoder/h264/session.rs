@@ -728,6 +728,31 @@ fn std_level_idc(level_idc: u8) -> ash::vk::native::StdVideoH264LevelIdc {
 mod tests {
     use super::*;
 
+    /// The frame that goes out says how large the visible part is, not where it
+    /// begins.
+    #[test]
+    fn cropping_at_the_left_or_the_top_is_refused() {
+        let plain = Sps {
+            profile_idc: 100,
+            chroma_format_idc: 1,
+            frame_cropping_flag: true,
+            frame_crop_right_offset: 4,
+            frame_crop_bottom_offset: 4,
+            ..Default::default()
+        };
+        assert!(H264Decoder::profile_for(&plain).is_ok());
+        let left = Sps {
+            frame_crop_left_offset: 1,
+            ..plain.clone()
+        };
+        assert!(H264Decoder::profile_for(&left).is_err());
+        let top = Sps {
+            frame_crop_top_offset: 1,
+            ..plain
+        };
+        assert!(H264Decoder::profile_for(&top).is_err());
+    }
+
     /// A chunk carrying a parameter set *change* must not apply it backwards.
     ///
     /// A stream signals a new resolution by resending an SPS under an id it has
