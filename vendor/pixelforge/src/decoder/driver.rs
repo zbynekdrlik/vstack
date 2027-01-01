@@ -11,7 +11,9 @@ use tracing::debug;
 
 use crate::decoder::common::DecoderCommon;
 use crate::decoder::frames::{DecodedPicture, ReorderBuffer};
-use crate::decoder::{DecodeConfig, DecodeStatus, DecoderApi, FrameReceiver, Framing};
+use crate::decoder::{
+    DecodeConfig, DecodeStatus, DecoderApi, FrameReceiver, Framing, PictureReport,
+};
 use crate::error::{PixelForgeError, Result};
 
 /// What a codec does; everything else is [`StreamDecoder`]'s.
@@ -174,8 +176,10 @@ impl<C: CodecDecoder> StreamDecoder<C> {
                 continue;
             }
 
+            let mut missing = false;
             let ready = match self.codec.decode_unit(&unit, pts)? {
                 Decoded::Shown(picture) => {
+                    missing = picture.missing;
                     let depth = self.codec.reorder_depth();
                     self.reorder
                         .push(self.codec.common_mut(), &picture, depth)?
@@ -195,7 +199,13 @@ impl<C: CodecDecoder> StreamDecoder<C> {
             // The picture's submissions are complete as far as recording goes;
             // hand its slot and frames to the completion thread and move on to
             // the next slot.
-            self.codec.common_mut().end_picture(ready);
+            let report = PictureReport {
+                pts,
+                is_keyframe,
+                missing,
+                complete: None,
+            };
+            self.codec.common_mut().end_reported_picture(ready, report);
         }
 
         if decoded_any {
@@ -274,6 +284,16 @@ impl<C: CodecDecoder> DecoderApi for StreamDecoder<C> {
         self.codec.common_mut().finish_stream(frames);
         self.finished = true;
         Ok(())
+    }
+
+    fn settle(&mut self) -> Vec<PictureReport> {
+        let pipeline = &mut self.codec.common_mut().pipeline;
+        pipeline.drain_submitted();
+        pipeline.take_reports()
+    }
+
+    fn tells_complete(&self) -> bool {
+        self.codec.common().tells_status
     }
 
     fn take_frame_receiver(&mut self) -> Option<FrameReceiver> {

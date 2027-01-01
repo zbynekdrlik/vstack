@@ -13,8 +13,20 @@
   profile's own bit rates, and an error for 4:4:4 or B pictures. 0.16.0 writes High at the lowest.
   It also adds `VideoContext::destroy_retired_semaphores` (vstack#153): 0.16.0 keeps two or three
   semaphores of every encoder that is gone until the context goes, each an open file with NVIDIA's driver.
+  And decoding says what was lost (vstack#229): `Decoder::settle` waits for the pictures in flight and
+  reports for each whether reference pictures before it are missing (a jump of H.264's `frame_num`, or
+  an SPS that changes between two IDRs and takes the references with it) and whether the card
+  decoded all of it (result status queries; only the status "complete" is, because an NVIDIA driver
+  says another positive number, which is not documented, for spoiled data). The references of a stream with losses stay within what it
+  declares; in 0.16.0 they pile up until no slot is free, and decoding ends. `Decoder::tells_complete`
+  says whether the card answers such a query at all. Parameter sets are checked against the limits of
+  the standard where they are read (0.16.0 counts on with what it gets, and holds back as many pictures
+  as a stream claims), streams cropped at the left or the top are refused (0.16.0 shows the wrong part),
+  so are those smaller than the card decodes, and the buffers of the coded data go with their session.
+  Another PPS only replaces the parameters of the session (0.16.0 begins a new session and loses every
+  reference), and scaling matrices in a PPS without 8x8 blocks are seen and refused.
 - **It stays in this repository** (owner, 26.12.2026, vstack#131) and is not offered: this machine's
-  GitHub account can only read the author's project. 0.18.1 has neither of the two changes.
+  GitHub account can only read the author's project. 0.18.1 has none of the three changes.
 
 `scripts/pixelforge-copy.sh check` proves the second and third point against crates.io; CI's `Lint` runs
 it. How to change the copy or raise the version: `.claude/rules/card-encode.md`.

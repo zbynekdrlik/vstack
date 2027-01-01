@@ -64,6 +64,8 @@ pub(crate) struct PictureState {
     /// A picture carrying MMCO 5 already has `poc` and `frame_num` rebased to
     /// zero by [`DecodeDpb::begin_picture`].
     pub marking: RefPicMarking,
+    /// A reference picture before this one never came, or is not here any more.
+    pub missing: bool,
 }
 
 /// Decode-side DPB: POC state machine plus the reference picture set.
@@ -88,6 +90,10 @@ pub(crate) struct DecodeDpb {
     // --- POC type 1/2 state (8.2.1.2, 8.2.1.3) ---
     prev_frame_num_offset: i32,
     prev_frame_num: u32,
+
+    /// `frame_num` of the last reference picture (`PrevRefFrameNum`, 7.4.3).
+    /// `None` before the first one.
+    prev_ref_frame_num: Option<u32>,
 }
 
 impl DecodeDpb {
@@ -102,6 +108,7 @@ impl DecodeDpb {
             prev_poc_lsb: 0,
             prev_frame_num_offset: 0,
             prev_frame_num: 0,
+            prev_ref_frame_num: None,
         }
     }
 
@@ -159,6 +166,21 @@ impl DecodeDpb {
 
         self.prev_frame_num = header.frame_num;
 
+        // A frame has the number after that of the last reference picture, and
+        // an IDR has 0 (clause 7.4.3). Another one means that reference
+        // pictures between them never came, unless the stream leaves them out
+        // on purpose. Without any before it, this buffer is a new one that
+        // began between two IDRs. Either way the picture is decoded with the
+        // references there are.
+        let missing = !is_idr
+            && self.prev_ref_frame_num.is_none_or(|before| {
+                !sps.gaps_in_frame_num_value_allowed_flag
+                    && header.frame_num != (before + 1) % sps.max_frame_num()
+            });
+        if is_reference {
+            self.prev_ref_frame_num = Some(header.frame_num);
+        }
+
         // MMCO 5 makes the current picture behave like the start of a new
         // sequence: it is inferred to have frame_num 0, its POC is rebased so
         // that PicOrderCnt(CurrPic) becomes 0, and the POC predictors reset
@@ -172,6 +194,7 @@ impl DecodeDpb {
             self.prev_poc_lsb = 0;
             self.prev_frame_num_offset = 0;
             self.prev_frame_num = 0;
+            self.prev_ref_frame_num = Some(0);
         }
 
         Ok(PictureState {
@@ -182,6 +205,7 @@ impl DecodeDpb {
             is_intra,
             idr_pic_id: header.idr_pic_id,
             marking: header.marking.clone(),
+            missing,
         })
     }
 
@@ -249,19 +273,21 @@ impl DecodeDpb {
 
         let mut expected_poc = 0i32;
         if abs_frame_num > 0 {
-            let cycle: i32 = sps.offsets_for_ref_frame.iter().sum();
+            // The offsets can have any size, and only their sum is bounded. A
+            // stream that breaks the bound gets a wrong order, not a panic.
+            let offsets = &sps.offsets_for_ref_frame;
+            let sum = |offsets: &[i32]| offsets.iter().fold(0i32, |a, &b| a.wrapping_add(b));
             let poc_cycle_cnt = (abs_frame_num - 1) / num_in_cycle;
             let frame_num_in_cycle = (abs_frame_num - 1) % num_in_cycle;
-            expected_poc = poc_cycle_cnt * cycle;
-            for i in 0..=frame_num_in_cycle {
-                expected_poc += sps.offsets_for_ref_frame[i as usize];
-            }
+            expected_poc = poc_cycle_cnt
+                .wrapping_mul(sum(offsets))
+                .wrapping_add(sum(&offsets[..=frame_num_in_cycle as usize]));
         }
         if !is_reference {
-            expected_poc += sps.offset_for_non_ref_pic;
+            expected_poc = expected_poc.wrapping_add(sps.offset_for_non_ref_pic);
         }
 
-        expected_poc + header.delta_pic_order_cnt[0]
+        expected_poc.wrapping_add(header.delta_pic_order_cnt[0])
     }
 
     /// POC type 2 (8.2.1.3): POC is a direct function of frame_num (decode order).
@@ -333,7 +359,7 @@ impl DecodeDpb {
         }
 
         if state.marking.adaptive {
-            self.apply_mmco(slot, state);
+            self.apply_mmco(slot, state, sps);
         } else {
             self.sliding_window(sps);
             self.push_current(slot, state, false, 0);
@@ -356,6 +382,9 @@ impl DecodeDpb {
     /// Sliding-window marking (clause 8.2.5.3): evict the short-term reference
     /// with the smallest `FrameNumWrap` until there is room for the current
     /// picture.
+    ///
+    /// Explicit marking leaves that room itself, so after it this does nothing,
+    /// unless the picture that retired a reference was lost.
     fn sliding_window(&mut self, sps: &Sps) {
         let max_refs = (sps.max_num_ref_frames as usize).max(1);
         while self.refs.len() >= max_refs {
@@ -366,20 +395,16 @@ impl DecodeDpb {
                 .filter(|(_, r)| !r.long_term)
                 .min_by_key(|(_, r)| r.frame_num_wrap)
                 .map(|(i, _)| i);
-            match victim {
-                Some(i) => {
-                    let removed = self.refs.remove(i);
-                    self.slot_used[removed.slot as usize] = false;
-                }
-                // Only long-term refs remain; nothing to slide out.
-                None => break,
-            }
+            // Only long-term refs remain, which needs a lost picture too: the
+            // one decoded first goes.
+            let removed = self.refs.remove(victim.unwrap_or(0));
+            self.slot_used[removed.slot as usize] = false;
         }
     }
 
     /// Explicit marking (clause 8.2.5.4). Encoders that use B-pyramid rely on
     /// this to retire a B-reference at a point the sliding window would not.
-    fn apply_mmco(&mut self, slot: u8, state: &PictureState) {
+    fn apply_mmco(&mut self, slot: u8, state: &PictureState, sps: &Sps) {
         // CurrPicNum == frame_num for a frame picture (clause 8.2.4.1).
         let curr_pic_num = state.frame_num as i32;
         let mut current_long_term_idx = None;
@@ -441,6 +466,7 @@ impl DecodeDpb {
             }
         }
 
+        self.sliding_window(sps);
         match current_long_term_idx {
             Some(idx) => self.push_current(slot, state, true, idx),
             None => self.push_current(slot, state, false, 0),
@@ -563,6 +589,33 @@ mod tests {
             .begin_picture(NalType::Slice, 2, &header(9, 2), &sps, false)
             .unwrap();
         assert_eq!(s.poc, 18);
+    }
+
+    /// Any number is allowed for the offsets of a cycle, and nothing says that their sum is.
+    #[test]
+    fn poc_type1_goes_round_with_offsets_of_any_size() {
+        let sps = Sps {
+            offsets_for_ref_frame: vec![i32::MAX, 3],
+            offset_for_non_ref_pic: i32::MIN + 1,
+            ..sps(1)
+        };
+        let mut dpb = DecodeDpb::new(4, Arc::default());
+        let mut poc = |frame_num, ref_idc, delta| {
+            let mut header = header(frame_num, 0);
+            header.delta_pic_order_cnt[0] = delta;
+            let nal = if frame_num == 0 {
+                NalType::IdrSlice
+            } else {
+                NalType::Slice
+            };
+            let picture = dpb.begin_picture(nal, ref_idc, &header, &sps, false);
+            picture.unwrap().poc
+        };
+        assert_eq!(poc(0, 3, 0), 0);
+        assert_eq!(poc(1, 2, 0), i32::MAX);
+        assert_eq!(poc(2, 2, 0), i32::MIN + 2);
+        assert_eq!(poc(3, 2, -2), -1);
+        assert_eq!(poc(4, 0, 0), i32::MIN + 2);
     }
 
     #[test]
@@ -762,6 +815,95 @@ mod tests {
             !dpb.references().iter().any(|r| r.long_term),
             "long-term index above the bound must be retired"
         );
+    }
+
+    /// Start and retire one reference frame, and say whether one before it is
+    /// missing.
+    fn is_gap(dpb: &mut DecodeDpb, sps: &Sps, nal: NalType, ref_idc: u8, frame_num: u32) -> bool {
+        let header = header(frame_num, 2 * frame_num % 16);
+        let state = dpb
+            .begin_picture(nal, ref_idc, &header, sps, false)
+            .unwrap();
+        let slot = dpb.try_allocate_slot().unwrap();
+        dpb.end_picture(slot, &state, sps);
+        state.missing
+    }
+
+    /// `frame_num` counts the reference pictures, and a jump in it is the only
+    /// trace of one that was lost (clause 7.4.3).
+    #[test]
+    fn test_a_jump_of_frame_num_is_a_missing_picture() {
+        let mut sps = sps(0);
+        let mut dpb = DecodeDpb::new(4, Arc::default());
+        let (idr, other) = (NalType::IdrSlice, NalType::Slice);
+        assert!(!is_gap(&mut dpb, &sps, idr, 3, 0));
+        assert!(!is_gap(&mut dpb, &sps, other, 2, 1));
+        // No picture references this one, so the next one has its number too.
+        assert!(!is_gap(&mut dpb, &sps, other, 0, 2));
+        assert!(!is_gap(&mut dpb, &sps, other, 2, 2));
+        assert!(is_gap(&mut dpb, &sps, other, 2, 4), "3 is missing");
+        assert!(!is_gap(&mut dpb, &sps, other, 2, 5), "only the jump itself");
+        // A whole turn of 16 was lost.
+        assert!(is_gap(&mut dpb, &sps, other, 2, 5));
+        for frame_num in 6..16 {
+            assert!(!is_gap(&mut dpb, &sps, other, 2, frame_num));
+        }
+        assert!(!is_gap(&mut dpb, &sps, other, 2, 0), "it starts again at 0");
+        assert!(!is_gap(&mut dpb, &sps, idr, 3, 0));
+        sps.gaps_in_frame_num_value_allowed_flag = true;
+        assert!(!is_gap(&mut dpb, &sps, other, 2, 7), "the stream says so");
+    }
+
+    /// Parameter sets that change between two IDRs begin a new session, and with
+    /// it a new buffer. What its first picture refers to is gone.
+    #[test]
+    fn test_a_buffer_that_begins_without_an_idr_misses_what_was_before() {
+        let mut sps = sps(0);
+        let mut dpb = DecodeDpb::new(4, Arc::default());
+        for allowed in [false, true] {
+            sps.gaps_in_frame_num_value_allowed_flag = allowed;
+            assert!(is_gap(&mut dpb, &sps, NalType::Slice, 2, 1));
+            assert!(!is_gap(&mut dpb, &sps, NalType::Slice, 2, 2));
+            dpb.reset();
+        }
+    }
+
+    /// The picture that retires a reference can be lost. Those that stay then
+    /// must not take the slots of the pictures to come.
+    #[test]
+    fn test_references_never_exceed_what_the_stream_declares() {
+        let sps = sps(0); // max_num_ref_frames = 2
+        let mut dpb = DecodeDpb::new(3, Arc::default());
+        let idr = dpb
+            .begin_picture(NalType::IdrSlice, 3, &header(0, 0), &sps, true)
+            .unwrap();
+        let slot = dpb.try_allocate_slot().unwrap();
+        dpb.end_picture(slot, &idr, &sps);
+        // Each retires the reference before the last one; the picture with
+        // frame_num 2 is lost, and with it the order to retire 0.
+        let marked = |frame_num| {
+            let ops = vec![Mmco::ForgetShort {
+                difference_of_pic_nums_minus1: 1,
+            }];
+            header_with_mmco(frame_num, 2 * frame_num, ops)
+        };
+        decode_ref(&mut dpb, &sps, &header(1, 2));
+        for frame_num in 3..8 {
+            decode_ref(&mut dpb, &sps, &marked(frame_num));
+            assert!(dpb.references().len() <= 2);
+        }
+
+        // The same where they are all long-term.
+        let long = |frame_num, long_term_frame_idx| {
+            let ops = vec![Mmco::CurrentToLong {
+                long_term_frame_idx,
+            }];
+            header_with_mmco(frame_num, 2 * frame_num % 16, ops)
+        };
+        for (frame_num, index) in [(8, 0), (9, 1), (10, 2), (11, 3)] {
+            decode_ref(&mut dpb, &sps, &long(frame_num, index));
+            assert!(dpb.references().len() <= 2);
+        }
     }
 
     /// MMCO 5 empties the DPB and rebases frame_num/POC to zero.

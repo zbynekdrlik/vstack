@@ -1,0 +1,45 @@
+[package]
+name = "card-decode"
+version.workspace = true
+edition.workspace = true
+description = "H.264 decoded on the graphics card into a card-share share, with every fault said (vstack#229)"
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[lib]
+path = "src/lib.rs"
+
+# Needs a card that decodes and encodes, and fails without one. CI has none and runs with
+# --all-targets, so `test = false` keeps it out of every run that does not name it. How to run it:
+# .claude/rules/card-decode.md
+[[test]]
+name = "card"
+path = "tests/card/main.rs"
+test = false
+
+# Linux only, as card-share is. On another system the crate is empty.
+[target.'cfg(target_os = "linux")'.dependencies]
+card-compute = { path = "../compute" }
+card-share = { path = "../share", features = ["vulkan"] }
+tracing = "0.1"
+# Our copy, whose decoder says what was lost: vendor/PIXELFORGE.md.
+pixelforge = { path = "../../vendor/pixelforge" }
+# pixelforge's own copy of ash: Cargo resolves the version it is built with.
+pfash = { package = "pixelforge-ash", version = "0.38.1", features = ["loaded"] }
+
+[build-dependencies]
+naga = { version = "31", features = ["spv-out", "wgsl-in"] }
+
+# The streams of the card's tests: drawn by a shader and written by card-encode.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+card-encode = { path = "../encode", features = ["vulkan"] }
+naga = { version = "31", features = ["spv-out", "wgsl-in"] }
+tempfile = "3.9"
+
+# Vulkan cannot be called without `unsafe`. Every block says why it is sound.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

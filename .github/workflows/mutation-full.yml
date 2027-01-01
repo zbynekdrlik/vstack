@@ -34,7 +34,7 @@ jobs:
         run: |
           sudo scripts/ci-apt-update.sh
           sudo apt-get install -y nasm libasound2-dev
-          # Vulkan on the processor, for card-compute's tests (vstack#194)
+          # Vulkan on the processor, for the tests of card-compute (vstack#194) and card-decode
           sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
           # the 16 MB receive buffer a JPEG XS receiver box sets (RECV_BUFFER_BYTES); the
           # runner's ~208 KB default loses loopback slices under load (vstack#51)

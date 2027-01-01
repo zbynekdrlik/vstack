@@ -567,3 +567,235 @@ fn pyramid_fixtures_have_reference_b_frames() {
         assert!(plain_b > 0, "{name}: non-reference B-frames");
     }
 }
+
+/// `value` as the stream has it, `ue(v)`.
+fn ue(bits: &mut String, value: u32) {
+    let code = format!("{:b}", u64::from(value) + 1);
+    bits.push_str(&"0".repeat(code.len() - 1));
+    bits.push_str(&code);
+}
+
+/// Bytes `first`, then `bits`, with the emulation prevention of a NAL unit.
+fn payload(first: &[u8], bits: &str) -> Vec<u8> {
+    let mut payload = first.to_vec();
+    for byte in bits.as_bytes().chunks(8) {
+        let byte = (0..8).fold(0, |all, i| all << 1 | u8::from(byte.get(i) == Some(&b'1')));
+        if byte <= 3 && payload.ends_with(&[0, 0]) {
+            payload.push(3);
+        }
+        payload.push(byte);
+    }
+    payload
+}
+
+/// The fields of a Baseline SPS in the order of the stream, as the numbers they
+/// are written with. Written out here because x264 makes no wrong ones.
+#[derive(Clone)]
+struct Written {
+    sps_id: u32,
+    log2_max_frame_num_minus4: u32,
+    log2_max_pic_order_cnt_lsb_minus4: u32,
+    max_num_ref_frames: u32,
+    width_minus1: u32,
+    height_minus1: u32,
+    /// Left, right, top, bottom.
+    crop: [u32; 4],
+    max_num_reorder_frames: u32,
+}
+
+/// 320x240.
+const GOOD: Written = Written {
+    sps_id: 0,
+    log2_max_frame_num_minus4: 0,
+    log2_max_pic_order_cnt_lsb_minus4: 0,
+    max_num_ref_frames: 1,
+    width_minus1: 19,
+    height_minus1: 14,
+    crop: [0; 4],
+    max_num_reorder_frames: 0,
+};
+
+impl Written {
+    fn parse(&self) -> crate::error::Result<super::parser::Sps> {
+        let mut bits = String::new();
+        ue(&mut bits, self.sps_id);
+        ue(&mut bits, self.log2_max_frame_num_minus4);
+        ue(&mut bits, 0); // pic_order_cnt_type
+        ue(&mut bits, self.log2_max_pic_order_cnt_lsb_minus4);
+        ue(&mut bits, self.max_num_ref_frames);
+        bits.push('0'); // gaps_in_frame_num_value_allowed_flag
+        ue(&mut bits, self.width_minus1);
+        ue(&mut bits, self.height_minus1);
+        bits.push_str("111"); // whole frames, direct_8x8_inference, cropping
+        self.crop.iter().for_each(|&by| ue(&mut bits, by));
+        // A VUI with nothing but a bitstream restriction.
+        bits.push_str("1000000001");
+        bits.push('0');
+        (0..4).for_each(|_| ue(&mut bits, 0));
+        ue(&mut bits, self.max_num_reorder_frames);
+        ue(&mut bits, 0); // max_dec_frame_buffering
+        bits.push('1');
+
+        // Level 3, which allows 27 frames of this size, and so 16.
+        parse_sps(&payload(&[66, 0, 30], &bits))
+    }
+}
+
+/// What the standard has no room for is refused, so that nothing later counts
+/// with it. 256 is there because these fields are kept in a byte.
+#[test]
+fn an_sps_beyond_the_standard_is_invalid() {
+    type Field = fn(&mut Written) -> &mut u32;
+    let good = GOOD.parse().expect("the good one");
+    assert_eq!(good.display_dimensions(), (320, 240));
+    assert_eq!(good.max_num_reorder_frames, Some(0));
+    let fields: [(&str, Field, u32); 6] = [
+        ("sps_id", |sps| &mut sps.sps_id, 31),
+        ("frame_num", |sps| &mut sps.log2_max_frame_num_minus4, 12),
+        ("poc", |sps| &mut sps.log2_max_pic_order_cnt_lsb_minus4, 12),
+        ("references", |sps| &mut sps.max_num_ref_frames, 16),
+        ("width", |sps| &mut sps.width_minus1, 1054),
+        ("height", |sps| &mut sps.height_minus1, 1054),
+    ];
+    for (name, field, most) in fields {
+        for (value, good) in [
+            (most, true),
+            (most + 1, false),
+            (256, most > 256),
+            (u32::MAX - 1, false),
+        ] {
+            let mut sps = GOOD.clone();
+            *field(&mut sps) = value;
+            assert_eq!(sps.parse().is_ok(), good, "{name}: {value}");
+        }
+    }
+}
+
+/// Something of the picture has to be left. The offsets count in two samples.
+#[test]
+fn cropping_leaves_a_picture() {
+    for (crop, size) in [
+        ([0, 159, 0, 0], Some((2, 240))),
+        ([0, 160, 0, 0], None),
+        ([100, 60, 0, 0], None),
+        ([0, 0, 0, 119], Some((320, 2))),
+        ([0, 0, 60, 60], None),
+        ([u32::MAX - 1, 2, 0, 0], None),
+        ([0, 0, u32::MAX - 1, u32::MAX - 1], None),
+    ] {
+        let sps = Written { crop, ..GOOD }.parse();
+        let size_read = sps.ok().map(|sps| sps.display_dimensions());
+        assert_eq!(size_read, size, "{crop:?}");
+    }
+}
+
+/// A stream that claims more would have pictures held back that never come out,
+/// each in an image of its own.
+#[test]
+fn no_stream_holds_back_more_than_its_level_allows() {
+    for (claimed, depth) in [(0, 0), (2, 2), (16, 16), (17, 16), (1000, 16)] {
+        let sps = Written {
+            max_num_reorder_frames: claimed,
+            ..GOOD
+        };
+        let sps = sps.parse().expect("the SPS");
+        assert_eq!(sps.reorder_depth(), (depth, ReorderSource::Vui));
+    }
+}
+
+#[test]
+fn a_pps_beyond_the_standard_is_invalid() {
+    // In the order of the stream: pps_id, sps_id, both default numbers of
+    // references, and as `se(v)` the two QPs and the chroma offset.
+    let parse = |fields: [u32; 7]| {
+        let mut bits = String::new();
+        ue(&mut bits, fields[0]);
+        ue(&mut bits, fields[1]);
+        bits.push_str("00"); // CAVLC, no bottom_field_pic_order
+        ue(&mut bits, 0); // one slice group
+        ue(&mut bits, fields[2]);
+        ue(&mut bits, fields[3]);
+        bits.push_str("000"); // no weighted prediction
+        fields[4..].iter().for_each(|&value| ue(&mut bits, value));
+        bits.push_str("0001");
+        parse_pps(&payload(&[], &bits), |_| Some(1))
+    };
+    let good = [0; 7];
+    assert!(parse(good).is_ok());
+    // 2n stands for -n and 2n - 1 for n.
+    for (field, most, wrong) in [
+        (0, 255, 256),
+        (1, 31, 32),
+        (2, 31, 32),
+        (3, 31, 32),
+        (4, 2 * 26, 2 * 26 - 1),
+        (4, 2 * 25 - 1, 2 * 128),
+        (5, 2 * 26, 2 * 26 - 1),
+        (6, 2 * 12, 2 * 13),
+        (6, 2 * 12 - 1, 2 * 13 - 1),
+    ] {
+        let mut fields = good;
+        fields[field] = most;
+        assert!(parse(fields).is_ok(), "{field}: {most}");
+        fields[field] = wrong;
+        assert!(parse(fields).is_err(), "{field}: {wrong}");
+    }
+}
+
+/// The fields of a PPS before its end: both ids, CAVLC, no field order, one slice group, two default
+/// numbers of references, no weighted prediction, two QPs, a chroma offset of -1, and three flags.
+const PPS_HEAD: &str = "110011100011011000";
+
+/// The fields at the end are there or not, and only the last 1 of the payload tells. What is there is
+/// read for what it is: a fault in it is none of a set without these fields.
+#[test]
+fn the_end_of_a_pps_is_read_for_what_it_is() {
+    let parse = |end: &str| {
+        let bits = format!("{PPS_HEAD}{end}1");
+        parse_pps(&payload(&[], &bits), |_| Some(1))
+            .map(|pps| {
+                (
+                    pps.transform_8x8_mode_flag,
+                    pps.pic_scaling_matrix_present_flag,
+                    pps.second_chroma_qp_index_offset,
+                )
+            })
+            .ok()
+    };
+
+    // Nothing more: the second offset is the first one.
+    assert_eq!(parse(""), Some((false, false, -1)));
+    // Large blocks, no matrices, offset -2.
+    assert_eq!(parse("1000101"), Some((true, false, -2)));
+    // Matrices for the six kinds of small blocks, all of them left at their default. There are two
+    // more with large blocks only.
+    assert_eq!(parse("0100000000101"), Some((false, true, -2)));
+    assert_eq!(parse("110000000000101"), Some((true, true, -2)));
+    // An offset of -13, and nothing after the first field.
+    assert_eq!(parse("10000011011"), None);
+    assert_eq!(parse("1"), None);
+}
+
+/// A picture cannot be further back than the numbers go round.
+#[test]
+fn marking_reaches_back_only_as_far_as_the_numbers_go() {
+    let sps = GOOD.parse().expect("the SPS");
+    let pps = parse_pps(&payload(&[], &format!("{PPS_HEAD}1")), |_| Some(1)).expect("the PPS");
+    for (back, good) in [
+        (0, true),
+        (65535, true),
+        (65536, false),
+        (0x7fff_ffff, false),
+    ] {
+        // A P picture: first_mb, slice_type, pps_id, frame_num, pic_order_cnt_lsb, no numbers of
+        // references, no reordering, then marking: forget one that is so far back, and the end.
+        let mut bits = "11100010010001".to_string();
+        bits.push_str("010");
+        ue(&mut bits, back);
+        bits.push_str("11");
+        let nal = [&[0, 0, 1, 0x41][..], &payload(&[], &bits)].concat();
+        let nal = iter_nal_units(&nal).next().expect("the slice");
+        let header = parse_slice_header(&nal, &sps, &pps);
+        assert_eq!(header.is_ok(), good, "{back}");
+    }
+}

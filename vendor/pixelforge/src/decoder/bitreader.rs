@@ -60,6 +60,19 @@ impl<'a> BitReader<'a> {
         Ok(bit as u32)
     }
 
+    /// Whether there is more before the stop bit, the last 1 of the payload.
+    /// `more_rbsp_data()` in spec notation.
+    pub fn more_data(&self) -> bool {
+        let Some(last) = self.data.iter().rposition(|&byte| byte != 0) else {
+            return false;
+        };
+        let stop_bit = (last, 7 - self.data[last].trailing_zeros());
+        // `bit` would pass over an emulation prevention byte first.
+        let skips =
+            self.bit_pos == 0 && self.zero_run >= 2 && self.data.get(self.byte_pos) == Some(&0x03);
+        (self.byte_pos + usize::from(skips), self.bit_pos) < stop_bit
+    }
+
     /// Read `n` bits (n <= 32) as an unsigned value. `u(n)` in spec notation.
     pub fn bits(&mut self, n: u32) -> Result<u32> {
         debug_assert!(n <= 32);
@@ -93,6 +106,28 @@ impl<'a> BitReader<'a> {
         Ok((1u32 << leading_zeros) - 1 + suffix)
     }
 
+    /// Read `ue(v)` of a field that is at most `most`.
+    pub fn ue_up_to(&mut self, most: u32) -> Result<u32> {
+        let value = self.ue()?;
+        if value > most {
+            return Err(PixelForgeError::InvalidInput(format!(
+                "bitstream: {value} where at most {most} is allowed"
+            )));
+        }
+        Ok(value)
+    }
+
+    /// Read `se(v)` of a field that stays within `allowed`.
+    pub fn se_within(&mut self, allowed: std::ops::RangeInclusive<i32>) -> Result<i32> {
+        let value = self.se()?;
+        if !allowed.contains(&value) {
+            return Err(PixelForgeError::InvalidInput(format!(
+                "bitstream: {value} where {allowed:?} is allowed"
+            )));
+        }
+        Ok(value)
+    }
+
     /// Read a signed Exp-Golomb value. `se(v)`.
     pub fn se(&mut self) -> Result<i32> {
         let code = self.ue()?;
@@ -114,6 +149,26 @@ mod tests {
         assert_eq!(r.bits(8).unwrap(), 0b1100_0111);
         assert_eq!(r.bits(4).unwrap(), 0b0001);
         assert!(r.bit().is_err());
+    }
+
+    /// The stop bit is the last 1. Zeros after it, or an emulation prevention
+    /// byte right before it, are no data.
+    #[test]
+    fn more_data_ends_at_the_stop_bit() {
+        for (data, bits) in [
+            (&[0b1010_1100][..], 5),
+            (&[0xff, 0x80], 8),
+            (&[0xff, 0x80, 0, 0], 8),
+            (&[0xff, 0, 0, 3, 0x80], 24),
+            (&[0xff, 0, 0, 3, 1, 0x80], 32),
+            (&[0x80], 0),
+            (&[0, 0], 0),
+            (&[], 0),
+        ] {
+            let mut r = BitReader::new(data);
+            let read = std::iter::from_fn(|| r.more_data().then(|| r.bit().unwrap())).count();
+            assert_eq!(read, bits, "{data:?}");
+        }
     }
 
     // The literals below are grouped by exp-Golomb codeword, not by nibble,

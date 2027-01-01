@@ -139,6 +139,15 @@ impl H264Decoder {
             ));
         }
 
+        // A decoded frame says how large its visible part is, which is taken to
+        // begin in the corner.
+        if sps.frame_crop_left_offset != 0 || sps.frame_crop_top_offset != 0 {
+            return Err(PixelForgeError::InvalidInput(
+                "H.264 decode: streams cropped at the left or the top are not supported"
+                    .to_string(),
+            ));
+        }
+
         let std_profile = match sps.profile_idc {
             66 => ash::vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_BASELINE,
             77 => ash::vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_MAIN,
@@ -163,10 +172,8 @@ impl H264Decoder {
         // Reuse the session only when the parameter sets are the same ones, not
         // merely the same ids: an SPS may be resent with different content
         // under an id it has already used.
-        if self.common.session.is_some()
-            && self.active_sps.as_ref() == Some(sps)
-            && self.active_pps.as_ref() == Some(pps)
-        {
+        let same_sps = self.common.session.is_some() && self.active_sps.as_ref() == Some(sps);
+        if same_sps && self.active_pps.as_ref() == Some(pps) {
             return Ok(());
         }
 
@@ -179,6 +186,16 @@ impl H264Decoder {
                 "H.264 decode: streams with explicit scaling matrices are not supported"
                     .to_string(),
             ));
+        }
+
+        // Every picture can have another PPS, and is made from those before it
+        // all the same.
+        if same_sps {
+            self.common.replace_session_params(|common, session| {
+                Self::build_session_params(common, session, sps, pps)
+            })?;
+            self.active_pps = Some(pps.clone());
+            return Ok(());
         }
 
         let (profile, chroma_format, bit_depth) = Self::profile_for(sps)?;
@@ -428,9 +445,10 @@ impl H264Decoder {
 
         // --- Publish the frame, then retire references ---
         let (width, height) = sps.display_dimensions();
-        let frame = self
-            .common
-            .decoded_picture(slot, width, height, pts, state.poc, state.is_idr);
+        let mut frame =
+            self.common
+                .decoded_picture(slot, width, height, pts, state.poc, state.is_idr);
+        frame.missing = state.missing;
 
         self.dpb
             .as_mut()
@@ -726,6 +744,31 @@ fn std_level_idc(level_idc: u8) -> ash::vk::native::StdVideoH264LevelIdc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The frame that goes out says how large the visible part is, not where it
+    /// begins.
+    #[test]
+    fn cropping_at_the_left_or_the_top_is_refused() {
+        let plain = Sps {
+            profile_idc: 100,
+            chroma_format_idc: 1,
+            frame_cropping_flag: true,
+            frame_crop_right_offset: 4,
+            frame_crop_bottom_offset: 4,
+            ..Default::default()
+        };
+        assert!(H264Decoder::profile_for(&plain).is_ok());
+        let left = Sps {
+            frame_crop_left_offset: 1,
+            ..plain.clone()
+        };
+        assert!(H264Decoder::profile_for(&left).is_err());
+        let top = Sps {
+            frame_crop_top_offset: 1,
+            ..plain
+        };
+        assert!(H264Decoder::profile_for(&top).is_err());
+    }
 
     /// A chunk carrying a parameter set *change* must not apply it backwards.
     ///

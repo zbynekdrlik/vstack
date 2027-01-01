@@ -426,6 +426,23 @@ pub enum DecodeStatus {
     NeedsKeyframe,
 }
 
+/// How the decode of one picture went. See [`DecodeSink::settle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PictureReport {
+    /// As given to [`DecodeSink::decode`].
+    pub pts: u64,
+    /// Whether decoding can start at this picture.
+    pub is_keyframe: bool,
+    /// A reference picture before this one never came. It was decoded with the
+    /// references there are, and so are those after it until a keyframe. Only
+    /// an H.264 decoder says so, by `frame_num`.
+    pub missing: bool,
+    /// Whether the device decoded all of it. `None` where it does not say, see
+    /// [`DecodeSink::tells_complete`].
+    pub complete: Option<bool>,
+}
+
 /// Receiving half of the decoder's frame channel.
 pub(crate) type FrameReceiver = futures_channel::mpsc::UnboundedReceiver<Result<DecodedFrame>>;
 
@@ -435,6 +452,14 @@ pub(crate) trait DecoderApi: Send {
     fn reset(&mut self) -> Result<()>;
     fn flush(&mut self) -> Result<()>;
     fn finish(&mut self) -> Result<()>;
+    /// PyroWave has no reports.
+    fn settle(&mut self) -> Vec<PictureReport> {
+        Vec::new()
+    }
+    /// Nor does it ask for a status.
+    fn tells_complete(&self) -> bool {
+        false
+    }
     fn take_frame_receiver(&mut self) -> Option<FrameReceiver>;
     fn picture_format(&self) -> Option<vk::Format>;
     /// Only PyroWave has an active-block mask.
@@ -609,6 +634,16 @@ impl Decoder {
         self.sink.finish()
     }
 
+    /// Wait for the pictures in flight. See [`DecodeSink::settle`].
+    pub fn settle(&mut self) -> Vec<PictureReport> {
+        self.sink.settle()
+    }
+
+    /// Whether the device reports spoiled data. See [`DecodeSink::tells_complete`].
+    pub fn tells_complete(&self) -> bool {
+        self.sink.tells_complete()
+    }
+
     /// Take the next decoded frame. See [`DecodeSource::next_frame`].
     pub fn next_frame(&mut self) -> NextFrame<'_> {
         self.source.next_frame()
@@ -695,6 +730,24 @@ impl DecodeSink {
     /// could always follow.
     pub fn finish(&mut self) -> Result<()> {
         self.inner.finish()
+    }
+
+    /// Wait until the GPU has finished every picture fed so far, and say how
+    /// each of them went, in decode order, since the last call.
+    ///
+    /// Their frames are on the [`DecodeSource`] when this returns, except for
+    /// those held back for reordering. So a caller that feeds one picture and
+    /// settles it knows both what became of it and what there is to show.
+    /// Reports are kept until they are taken here.
+    pub fn settle(&mut self) -> Vec<PictureReport> {
+        self.inner.settle()
+    }
+
+    /// Whether the device says of a picture that it decoded all of it, in
+    /// [`PictureReport::complete`]. Without that, a picture whose data is
+    /// spoiled cannot be told from a whole one.
+    pub fn tells_complete(&self) -> bool {
+        self.inner.tells_complete()
     }
 
     /// The Vulkan format of decoded picture images, once known.

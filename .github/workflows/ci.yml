@@ -70,7 +70,7 @@ jobs:
         run: |
           sudo scripts/ci-apt-update.sh
           sudo apt-get install -y nasm libasound2-dev libv4l-dev
-          # Vulkan on the processor, for card-compute's tests (vstack#194)
+          # Vulkan on the processor, for the tests of card-compute (vstack#194) and card-decode
           sudo apt-get install -y libvulkan1 mesa-vulkan-drivers vulkan-validationlayers
           # the 16 MB receive buffer a JPEG XS receiver box sets (RECV_BUFFER_BYTES); the
           # runner's ~208 KB default loses loopback slices under load (vstack#51)
@@ -130,6 +130,8 @@ jobs:
         run: cargo nextest run --locked -p card-encode --all-features
       - name: Run tests (card-compute)
         run: cargo nextest run --locked -p card-compute
+      - name: Run tests (card-decode)
+        run: cargo nextest run --locked -p card-decode
       - name: Run tests (card-compute, under Vulkan's validation layer)
         run: scripts/card-compute-validated.sh
       - name: Install ffmpeg (static, sha256-checked)
@@ -266,7 +268,7 @@ jobs:
         run: |
           sudo scripts/ci-apt-update.sh
           sudo apt-get install -y nasm libasound2-dev
-          # Vulkan on the processor, for card-compute's tests (vstack#194)
+          # Vulkan on the processor, for the tests of card-compute (vstack#194) and card-decode
           sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
           # the 16 MB receive buffer a JPEG XS receiver box sets (RECV_BUFFER_BYTES); the
           # runner's ~208 KB default loses loopback slices under load (vstack#51)
@@ -284,12 +286,13 @@ jobs:
       # Ignored (vstack#131): card-share's code that only runs on a graphics card, which CI has not;
       # its tests run by hand on dev1 (.claude/rules/card-share.md). Its layouts and the core count.
       # Likewise card-encode's (.claude/rules/card-encode.md). Its settings, packets and errors count.
+      # Likewise card-decode's (.claude/rules/card-decode.md).
       # vendor/pixelforge is another author's code.
       - name: Coverage (fails under the threshold)
         run: >-
           sudo prlimit --memlock=unlimited:unlimited --rtprio=10 --pid $$ &&
           cargo llvm-cov nextest --locked --workspace --exclude vcapture --all-features
-          --ignore-filename-regex 'av/share/src/vulkan/(device|dmabuf|image|timeline|writer|reader)\.rs|av/encode/src/vulkan/(device|encoder|image|load)\.rs|vendor/pixelforge/'
+          --ignore-filename-regex 'av/share/src/vulkan/(device|dmabuf|image|timeline|writer|reader)\.rs|av/encode/src/vulkan/(device|encoder|image|load)\.rs|av/decode/src/decoder\.rs|vendor/pixelforge/'
           --fail-under-lines 93
 
   cambox-coverage:
@@ -449,7 +452,7 @@ jobs:
         run: |
           sudo scripts/ci-apt-update.sh
           sudo apt-get install -y nasm libasound2-dev libv4l-dev libsimde-dev
-          # Vulkan on the processor, for card-compute's tests (vstack#194)
+          # Vulkan on the processor, for the tests of card-compute (vstack#194) and card-decode
           sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
           # the 16 MB receive buffer a JPEG XS receiver box sets (RECV_BUFFER_BYTES); the
           # runner's ~208 KB default loses loopback slices under load (vstack#51)
