@@ -11,28 +11,380 @@ index 2bd490c..7763753 100644
                  );
              }
          }
+diff --git a/src/decoder/common.rs b/src/decoder/common.rs
+index d4899b3..2c17dc4 100644
+--- a/src/decoder/common.rs
++++ b/src/decoder/common.rs
+@@ -19,14 +19,14 @@
+ 
+ use std::sync::Arc;
+ 
+-use ash::vk;
++use ash::vk::{self, TaggedStructure as _};
+ 
+-use crate::decoder::DecodedFrame;
+ use crate::decoder::frames::{DecodedPicture, SlotPins};
+-use crate::decoder::pipeline::DecodePipeline;
++use crate::decoder::pipeline::{DECODE_PIPELINE_DEPTH, DecodePipeline};
+ use crate::decoder::plan::SessionPlan;
+ use crate::decoder::profile::DecodeProfile;
+ use crate::decoder::record::{DecodeRecord, RecordCodec};
++use crate::decoder::{DecodedFrame, PictureReport};
+ use crate::encoder::{BitDepth, ChromaFormat};
+ use crate::error::{PixelForgeError, Result};
+ use crate::video::{
+@@ -168,6 +168,9 @@ pub(crate) struct DecodeSession {
+     pub slot_outputs: Vec<Arc<DpbImage>>,
+     /// The profile everything in this session was created with.
+     pub profile: DecodeProfile,
++    /// Asks the device how each decode went, one query per pipeline slot.
++    /// `None` where the decode queue has no such queries.
++    pub status_queries: Option<vk::QueryPool>,
+ }
+ impl DecodeSession {
+     /// The image and array layer holding DPB slot `slot`.
+@@ -212,6 +215,8 @@ pub(crate) struct DecoderCommon {
+     pub video_decode_fn: ash::khr::video_decode_queue::Device,
+     pub decode_queue: vk::Queue,
+     pub decode_queue_family: u32,
++    /// Whether the decode queue says how a decode went.
++    tells_status: bool,
+ 
+     pub command_pool: vk::CommandPool,
+ 
+@@ -268,6 +273,8 @@ impl DecoderCommon {
+         let video_decode_fn =
+             ash::khr::video_decode_queue::Device::load(context.instance(), context.device());
+ 
++        let tells_status = tells_status(&context, decode_queue_family);
++
+         let command_pool = create_command_pool(&context, decode_queue_family)?;
+         let transfer_pool = create_command_pool(&context, context.transfer_queue_family())?;
+         let (pipeline, frames_rx) = DecodePipeline::new(&context, command_pool, transfer_pool)?;
+@@ -279,6 +286,7 @@ impl DecoderCommon {
+             video_decode_fn,
+             decode_queue,
+             decode_queue_family,
++            tells_status,
+             command_pool,
+             transfer_pool,
+             pipeline,
+@@ -469,6 +477,11 @@ impl DecoderCommon {
+             Vec::new()
+         };
+ 
++        let status_queries = self
++            .tells_status
++            .then(|| create_status_queries(&self.context, profile_info))
++            .transpose()?;
++
+         let session_params = make_params(self, session)?;
+ 
+         // A new set of images, so a new generation. Frames from the previous
+@@ -496,6 +509,7 @@ impl DecoderCommon {
+             output_image,
+             slot_outputs,
+             profile,
++            status_queries,
+         });
+ 
+         tracing::debug!(
+@@ -542,6 +556,9 @@ impl DecoderCommon {
+         unsafe {
+             self.video_queue_fn
+                 .destroy_video_session_parameters(session.session_params, None);
++            if let Some(pool) = session.status_queries {
++                self.context.device().destroy_query_pool(pool, None);
++            }
+             if let Some((image, memory, view)) = session.output_image {
+                 self.context.device().destroy_image_view(view, None);
+                 self.context.device().destroy_image(image, None);
+@@ -742,7 +759,12 @@ impl DecoderCommon {
+     pub fn record_coding<C: RecordCodec>(&self, record: &DecodeRecord<C>) {
+         let command_buffer = self.decode_command_buffer();
+         let needs_reset = self.session.as_ref().expect("active session").needs_reset;
++        let device = self.context.device();
++        let status = self.status_query();
+         unsafe {
++            if let Some((pool, query)) = status {
++                device.cmd_reset_query_pool(command_buffer, pool, query, 1);
++            }
+             self.video_queue_fn
+                 .cmd_begin_video_coding(command_buffer, record.begin_info());
+             if needs_reset {
+@@ -751,8 +773,14 @@ impl DecoderCommon {
+                 self.video_queue_fn
+                     .cmd_control_video_coding(command_buffer, &control);
+             }
++            if let Some((pool, query)) = status {
++                device.cmd_begin_query(command_buffer, pool, query, vk::QueryControlFlags::empty());
++            }
+             self.video_decode_fn
+                 .cmd_decode_video(command_buffer, record.decode_info());
++            if let Some((pool, query)) = status {
++                device.cmd_end_query(command_buffer, pool, query);
++            }
+             self.video_queue_fn
+                 .cmd_end_video_coding(command_buffer, &vk::VideoEndCodingInfoKHR::default());
+         }
+@@ -809,12 +837,25 @@ impl DecoderCommon {
+             display_order,
+             is_keyframe,
+             slot_output,
++            missing: false,
+         }
+     }
+ 
++    /// The query that asks about the picture being recorded.
++    fn status_query(&self) -> Option<(vk::QueryPool, u32)> {
++        let pool = self.session.as_ref()?.status_queries?;
++        Some((pool, self.pipeline.current_index() as u32))
++    }
++
+     /// Close off the current picture and hand `frames` to the completion thread.
+     pub fn end_picture(&mut self, frames: Vec<DecodedFrame>) {
+-        self.pipeline.end_picture(frames);
++        self.pipeline.end_picture(frames, None);
++    }
++
++    /// As [`Self::end_picture`], for a picture that the caller hears about.
++    pub fn end_reported_picture(&mut self, frames: Vec<DecodedFrame>, report: PictureReport) {
++        let status = self.status_query();
++        self.pipeline.end_picture(frames, Some((report, status)));
+     }
+ 
+     /// Deliver the last frames and close the stream.
+@@ -823,6 +864,39 @@ impl DecoderCommon {
+     }
+ }
+ 
++/// Whether queue family `family` has result status queries.
++fn tells_status(context: &VideoContext, family: u32) -> bool {
++    let (instance, physical_device) = (context.instance(), context.physical_device());
++    let count =
++        unsafe { instance.get_physical_device_queue_family_properties2_len(physical_device) };
++    let mut statuses = vec![vk::QueueFamilyQueryResultStatusPropertiesKHR::default(); count];
++    let mut families: Vec<_> = statuses
++        .iter_mut()
++        .map(|status| vk::QueueFamilyProperties2::default().push(status))
++        .collect();
++    unsafe {
++        instance.get_physical_device_queue_family_properties2(physical_device, &mut families);
++    }
++    drop(families);
++    statuses[family as usize].query_result_status_support == vk::TRUE
++}
++
++/// One result status query for each pipeline slot, for decodes of `profile`.
++fn create_status_queries(
++    context: &VideoContext,
++    profile: &vk::VideoProfileInfoKHR,
++) -> Result<vk::QueryPool> {
++    let mut profile = *profile;
++    let create_info = unsafe {
++        vk::QueryPoolCreateInfo::default()
++            .query_type(vk::QueryType::RESULT_STATUS_ONLY_KHR)
++            .query_count(DECODE_PIPELINE_DEPTH as u32)
++            .extend(&mut profile)
++    };
++    unsafe { context.device().create_query_pool(&create_info, None) }
++        .map_err(PixelForgeError::vk("vkCreateQueryPool"))
++}
++
+ impl Drop for DecoderCommon {
+     fn drop(&mut self) {
+         // `destroy_session` drains the pipeline first, so by the time the
+diff --git a/src/decoder/driver.rs b/src/decoder/driver.rs
+index 51d3fd3..feea4e2 100644
+--- a/src/decoder/driver.rs
++++ b/src/decoder/driver.rs
+@@ -11,7 +11,9 @@ use tracing::debug;
+ 
+ use crate::decoder::common::DecoderCommon;
+ use crate::decoder::frames::{DecodedPicture, ReorderBuffer};
+-use crate::decoder::{DecodeConfig, DecodeStatus, DecoderApi, FrameReceiver, Framing};
++use crate::decoder::{
++    DecodeConfig, DecodeStatus, DecoderApi, FrameReceiver, Framing, PictureReport,
++};
+ use crate::error::{PixelForgeError, Result};
+ 
+ /// What a codec does; everything else is [`StreamDecoder`]'s.
+@@ -174,8 +176,10 @@ impl<C: CodecDecoder> StreamDecoder<C> {
+                 continue;
+             }
+ 
++            let mut missing = false;
+             let ready = match self.codec.decode_unit(&unit, pts)? {
+                 Decoded::Shown(picture) => {
++                    missing = picture.missing;
+                     let depth = self.codec.reorder_depth();
+                     self.reorder
+                         .push(self.codec.common_mut(), &picture, depth)?
+@@ -195,7 +199,13 @@ impl<C: CodecDecoder> StreamDecoder<C> {
+             // The picture's submissions are complete as far as recording goes;
+             // hand its slot and frames to the completion thread and move on to
+             // the next slot.
+-            self.codec.common_mut().end_picture(ready);
++            let report = PictureReport {
++                pts,
++                is_keyframe,
++                missing,
++                complete: None,
++            };
++            self.codec.common_mut().end_reported_picture(ready, report);
+         }
+ 
+         if decoded_any {
+@@ -276,6 +286,12 @@ impl<C: CodecDecoder> DecoderApi for StreamDecoder<C> {
+         Ok(())
+     }
+ 
++    fn settle(&mut self) -> Vec<PictureReport> {
++        let pipeline = &mut self.codec.common_mut().pipeline;
++        pipeline.drain_submitted();
++        pipeline.take_reports()
++    }
++
+     fn take_frame_receiver(&mut self) -> Option<FrameReceiver> {
+         self.codec.common_mut().frames_rx.take()
+     }
+diff --git a/src/decoder/frames.rs b/src/decoder/frames.rs
+index c0e5a46..1abf63a 100644
+--- a/src/decoder/frames.rs
++++ b/src/decoder/frames.rs
+@@ -45,6 +45,8 @@ pub(crate) struct DecodedPicture {
+     /// The picture is in its slot's output image, not in the slot: it has
+     /// film grain, or the DPB and the output are distinct.
+     pub slot_output: bool,
++    /// A picture before this one never came. Only H.264 says so.
++    pub missing: bool,
+ }
+ 
+ /// DPB slots reserved by frames the caller is still holding.
 diff --git a/src/decoder/h264/dpb.rs b/src/decoder/h264/dpb.rs
-index be05f5c..28fa7ee 100644
+index be05f5c..9edf242 100644
 --- a/src/decoder/h264/dpb.rs
 +++ b/src/decoder/h264/dpb.rs
 @@ -64,6 +64,8 @@ pub(crate) struct PictureState {
      /// A picture carrying MMCO 5 already has `poc` and `frame_num` rebased to
      /// zero by [`DecodeDpb::begin_picture`].
      pub marking: RefPicMarking,
-+    /// `frame_num` skips at least one reference picture that never came.
++    /// A reference picture before this one never came, or is not here any more.
 +    pub missing: bool,
  }
  
  /// Decode-side DPB: POC state machine plus the reference picture set.
-@@ -182,6 +184,7 @@ impl DecodeDpb {
+@@ -88,6 +90,10 @@ pub(crate) struct DecodeDpb {
+     // --- POC type 1/2 state (8.2.1.2, 8.2.1.3) ---
+     prev_frame_num_offset: i32,
+     prev_frame_num: u32,
++
++    /// `frame_num` of the last reference picture (`PrevRefFrameNum`, 7.4.3).
++    /// `None` before the first one.
++    prev_ref_frame_num: Option<u32>,
+ }
+ 
+ impl DecodeDpb {
+@@ -102,6 +108,7 @@ impl DecodeDpb {
+             prev_poc_lsb: 0,
+             prev_frame_num_offset: 0,
+             prev_frame_num: 0,
++            prev_ref_frame_num: None,
+         }
+     }
+ 
+@@ -159,6 +166,21 @@ impl DecodeDpb {
+ 
+         self.prev_frame_num = header.frame_num;
+ 
++        // A frame has the number after that of the last reference picture, and
++        // an IDR has 0 (clause 7.4.3). Another one means that reference
++        // pictures between them never came, unless the stream leaves them out
++        // on purpose. Without any before it, this buffer is a new one that
++        // began between two IDRs. Either way the picture is decoded with the
++        // references there are.
++        let missing = !is_idr
++            && self.prev_ref_frame_num.is_none_or(|before| {
++                !sps.gaps_in_frame_num_value_allowed_flag
++                    && header.frame_num != (before + 1) % sps.max_frame_num()
++            });
++        if is_reference {
++            self.prev_ref_frame_num = Some(header.frame_num);
++        }
++
+         // MMCO 5 makes the current picture behave like the start of a new
+         // sequence: it is inferred to have frame_num 0, its POC is rebased so
+         // that PicOrderCnt(CurrPic) becomes 0, and the POC predictors reset
+@@ -172,6 +194,7 @@ impl DecodeDpb {
+             self.prev_poc_lsb = 0;
+             self.prev_frame_num_offset = 0;
+             self.prev_frame_num = 0;
++            self.prev_ref_frame_num = Some(0);
+         }
+ 
+         Ok(PictureState {
+@@ -182,6 +205,7 @@ impl DecodeDpb {
              is_intra,
              idr_pic_id: header.idr_pic_id,
              marking: header.marking.clone(),
-+            missing: false,
++            missing,
          })
      }
  
-@@ -764,6 +767,95 @@ mod tests {
+@@ -333,7 +357,7 @@ impl DecodeDpb {
+         }
+ 
+         if state.marking.adaptive {
+-            self.apply_mmco(slot, state);
++            self.apply_mmco(slot, state, sps);
+         } else {
+             self.sliding_window(sps);
+             self.push_current(slot, state, false, 0);
+@@ -356,6 +380,9 @@ impl DecodeDpb {
+     /// Sliding-window marking (clause 8.2.5.3): evict the short-term reference
+     /// with the smallest `FrameNumWrap` until there is room for the current
+     /// picture.
++    ///
++    /// Explicit marking leaves that room itself, so after it this does nothing,
++    /// unless the picture that retired a reference was lost.
+     fn sliding_window(&mut self, sps: &Sps) {
+         let max_refs = (sps.max_num_ref_frames as usize).max(1);
+         while self.refs.len() >= max_refs {
+@@ -366,20 +393,16 @@ impl DecodeDpb {
+                 .filter(|(_, r)| !r.long_term)
+                 .min_by_key(|(_, r)| r.frame_num_wrap)
+                 .map(|(i, _)| i);
+-            match victim {
+-                Some(i) => {
+-                    let removed = self.refs.remove(i);
+-                    self.slot_used[removed.slot as usize] = false;
+-                }
+-                // Only long-term refs remain; nothing to slide out.
+-                None => break,
+-            }
++            // Only long-term refs remain, which needs a lost picture too: the
++            // one decoded first goes.
++            let removed = self.refs.remove(victim.unwrap_or(0));
++            self.slot_used[removed.slot as usize] = false;
+         }
+     }
+ 
+     /// Explicit marking (clause 8.2.5.4). Encoders that use B-pyramid rely on
+     /// this to retire a B-reference at a point the sliding window would not.
+-    fn apply_mmco(&mut self, slot: u8, state: &PictureState) {
++    fn apply_mmco(&mut self, slot: u8, state: &PictureState, sps: &Sps) {
+         // CurrPicNum == frame_num for a frame picture (clause 8.2.4.1).
+         let curr_pic_num = state.frame_num as i32;
+         let mut current_long_term_idx = None;
+@@ -441,6 +464,7 @@ impl DecodeDpb {
+             }
+         }
+ 
++        self.sliding_window(sps);
+         match current_long_term_idx {
+             Some(idx) => self.push_current(slot, state, true, idx),
+             None => self.push_current(slot, state, false, 0),
+@@ -764,6 +788,95 @@ mod tests {
          );
      }
  
@@ -128,6 +480,242 @@ index be05f5c..28fa7ee 100644
      /// MMCO 5 empties the DPB and rebases frame_num/POC to zero.
      #[test]
      fn test_mmco5_resets_dpb_and_poc() {
+diff --git a/src/decoder/h264/session.rs b/src/decoder/h264/session.rs
+index c78a596..48cf3bd 100644
+--- a/src/decoder/h264/session.rs
++++ b/src/decoder/h264/session.rs
+@@ -428,9 +428,10 @@ impl H264Decoder {
+ 
+         // --- Publish the frame, then retire references ---
+         let (width, height) = sps.display_dimensions();
+-        let frame = self
+-            .common
+-            .decoded_picture(slot, width, height, pts, state.poc, state.is_idr);
++        let mut frame =
++            self.common
++                .decoded_picture(slot, width, height, pts, state.poc, state.is_idr);
++        frame.missing = state.missing;
+ 
+         self.dpb
+             .as_mut()
+diff --git a/src/decoder/mod.rs b/src/decoder/mod.rs
+index d795adc..36db3c9 100644
+--- a/src/decoder/mod.rs
++++ b/src/decoder/mod.rs
+@@ -426,6 +426,22 @@ pub enum DecodeStatus {
+     NeedsKeyframe,
+ }
+ 
++/// How the decode of one picture went. See [`DecodeSink::settle`].
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++#[non_exhaustive]
++pub struct PictureReport {
++    /// As given to [`DecodeSink::decode`].
++    pub pts: u64,
++    /// Whether decoding can start at this picture.
++    pub is_keyframe: bool,
++    /// A reference picture before this one never came. It was decoded with the
++    /// references there are, and so are those after it until a keyframe. Only
++    /// an H.264 decoder says so, by `frame_num`.
++    pub missing: bool,
++    /// Whether the device decoded all of it. `None` where it does not say.
++    pub complete: Option<bool>,
++}
++
+ /// Receiving half of the decoder's frame channel.
+ pub(crate) type FrameReceiver = futures_channel::mpsc::UnboundedReceiver<Result<DecodedFrame>>;
+ 
+@@ -435,6 +451,10 @@ pub(crate) trait DecoderApi: Send {
+     fn reset(&mut self) -> Result<()>;
+     fn flush(&mut self) -> Result<()>;
+     fn finish(&mut self) -> Result<()>;
++    /// PyroWave has no reports.
++    fn settle(&mut self) -> Vec<PictureReport> {
++        Vec::new()
++    }
+     fn take_frame_receiver(&mut self) -> Option<FrameReceiver>;
+     fn picture_format(&self) -> Option<vk::Format>;
+     /// Only PyroWave has an active-block mask.
+@@ -609,6 +629,11 @@ impl Decoder {
+         self.sink.finish()
+     }
+ 
++    /// Wait for the pictures in flight. See [`DecodeSink::settle`].
++    pub fn settle(&mut self) -> Vec<PictureReport> {
++        self.sink.settle()
++    }
++
+     /// Take the next decoded frame. See [`DecodeSource::next_frame`].
+     pub fn next_frame(&mut self) -> NextFrame<'_> {
+         self.source.next_frame()
+@@ -697,6 +722,17 @@ impl DecodeSink {
+         self.inner.finish()
+     }
+ 
++    /// Wait until the GPU has finished every picture fed so far, and say how
++    /// each of them went, in decode order, since the last call.
++    ///
++    /// Their frames are on the [`DecodeSource`] when this returns, except for
++    /// those held back for reordering. So a caller that feeds one picture and
++    /// settles it knows both what became of it and what there is to show.
++    /// Reports are kept until they are taken here.
++    pub fn settle(&mut self) -> Vec<PictureReport> {
++        self.inner.settle()
++    }
++
+     /// The Vulkan format of decoded picture images, once known.
+     ///
+     /// `None` until the first parameter set has been consumed (the format is
+diff --git a/src/decoder/pipeline.rs b/src/decoder/pipeline.rs
+index 6164aba..02f19bd 100644
+--- a/src/decoder/pipeline.rs
++++ b/src/decoder/pipeline.rs
+@@ -45,7 +45,7 @@ use std::thread::JoinHandle;
+ use ash::vk;
+ use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+ 
+-use crate::decoder::DecodedFrame;
++use crate::decoder::{DecodedFrame, PictureReport};
+ use crate::error::{PixelForgeError, Result};
+ use crate::video::{
+     SlotSync, TimelineChain, allocate_command_buffers, create_bitstream_buffer, create_fence,
+@@ -97,8 +97,13 @@ struct WorkItem {
+     end_of_stream: bool,
+     /// Acknowledge delivery to a caller waiting for a flush.
+     delivered: Option<Sender<()>>,
++    /// What the caller hears about this item's picture.
++    report: Option<Reported>,
+ }
+ 
++/// A picture's report, and the query with what the device says of its decode.
++type Reported = (PictureReport, Option<(vk::QueryPool, u32)>);
++
+ /// Rotating set of [`DecodeSlot`]s, the timelines that order their submissions,
+ /// and the completion thread that resolves futures.
+ pub(crate) struct DecodePipeline {
+@@ -117,6 +122,8 @@ pub(crate) struct DecodePipeline {
+     /// Sends submitted work to the completion thread. Dropped on shutdown.
+     work_tx: Option<Sender<WorkItem>>,
+     completion_thread: Option<JoinHandle<()>>,
++    /// The reports of finished pictures, in decode order.
++    reports_rx: Receiver<PictureReport>,
+ }
+ 
+ impl DecodePipeline {
+@@ -156,11 +163,14 @@ impl DecodePipeline {
+         let slot_sync = Arc::new(SlotSync::new(slots.len()));
+         let (work_tx, work_rx) = std::sync::mpsc::channel::<WorkItem>();
+         let (frames_tx, frames_rx) = unbounded();
++        let (reports_tx, reports_rx) = mpsc::channel();
+         let thread_device = device.clone();
+         let thread_sync = slot_sync.clone();
+         let completion_thread = std::thread::Builder::new()
+             .name("pixelforge-decode-completion".to_string())
+-            .spawn(move || run_completion_thread(thread_device, work_rx, thread_sync, frames_tx))
++            .spawn(move || {
++                run_completion_thread(thread_device, work_rx, thread_sync, frames_tx, reports_tx)
++            })
+             .map_err(|source| PixelForgeError::Io {
+                 what: "spawning the completion thread",
+                 source,
+@@ -176,6 +186,7 @@ impl DecodePipeline {
+                 slot_sync,
+                 work_tx: Some(work_tx),
+                 completion_thread: Some(completion_thread),
++                reports_rx,
+             },
+             frames_rx,
+         ))
+@@ -206,11 +217,16 @@ impl DecodePipeline {
+     pub(crate) fn drain_submitted(&mut self) {
+         // An error can leave a submission in the current slot before hand-off.
+         if self.submitted_fences != [None; 2] {
+-            self.end_picture(Vec::new());
++            self.end_picture(Vec::new(), None);
+         }
+         self.wait_all_free();
+     }
+ 
++    /// The reports of the pictures finished since the last call.
++    pub(crate) fn take_reports(&mut self) -> Vec<PictureReport> {
++        self.reports_rx.try_iter().collect()
++    }
++
+     /// Ensure the current slot's staging buffer holds at least `size` bytes.
+     ///
+     /// Growing destroys the old buffer, so the slot must already be free (the
+@@ -367,7 +383,7 @@ impl DecodePipeline {
+ 
+     /// Close off the current picture: hand its slot and frames to the
+     /// completion thread and move to the next slot.
+-    pub(crate) fn end_picture(&mut self, frames: Vec<DecodedFrame>) {
++    pub(crate) fn end_picture(&mut self, frames: Vec<DecodedFrame>, report: Option<Reported>) {
+         let slot_index = self.current_slot;
+         let fences = std::mem::take(&mut self.submitted_fences);
+         // Busy before the hand-off, so the completion thread cannot clear the
+@@ -379,6 +395,7 @@ impl DecodePipeline {
+             frames,
+             end_of_stream: false,
+             delivered: None,
++            report,
+         });
+         self.current_slot = (self.current_slot + 1) % self.slots.len();
+     }
+@@ -393,6 +410,7 @@ impl DecodePipeline {
+             frames,
+             end_of_stream: false,
+             delivered: Some(delivered),
++            report: None,
+         });
+         completion.recv().map_err(|_| {
+             PixelForgeError::Driver("decode completion thread stopped during flush".to_string())
+@@ -408,6 +426,7 @@ impl DecodePipeline {
+             frames,
+             end_of_stream: true,
+             delivered: None,
++            report: None,
+         });
+     }
+ 
+@@ -457,6 +476,15 @@ impl DecodePipeline {
+     }
+ }
+ 
++/// What the device says of a finished decode, or `None` when it says nothing.
++fn read_status(device: &ash::Device, pool: vk::QueryPool, query: u32) -> Option<bool> {
++    let mut status = [0i32];
++    let flags = vk::QueryResultFlags::WITH_STATUS_KHR;
++    let read = unsafe { device.get_query_pool_results(pool, query, &mut status, flags) };
++    // Positive is complete, negative an error, 0 not ready.
++    (read.is_ok() && status[0] != 0).then_some(status[0] > 0)
++}
++
+ /// Completion-thread body: wait for each item's fences, then send its frames on.
+ ///
+ /// Sending happens *before* the slot is freed, so once every slot is free every
+@@ -467,6 +495,7 @@ fn run_completion_thread(
+     work_rx: Receiver<WorkItem>,
+     slot_sync: Arc<SlotSync>,
+     frames_tx: UnboundedSender<Result<DecodedFrame>>,
++    reports_tx: Sender<PictureReport>,
+ ) {
+     let mut frames_tx = Some(frames_tx);
+ 
+@@ -485,6 +514,14 @@ fn run_completion_thread(
+             }
+         }
+ 
++        if let Some((mut report, status)) = work.report {
++            // Only a submitted decode has answered its query.
++            if let (Some((pool, query)), Some(_)) = (status, work.fences[0]) {
++                report.complete = read_status(&device, pool, query);
++            }
++            let _ = reports_tx.send(report);
++        }
++
+         if let Some(tx) = &frames_tx {
+             for frame in work.frames {
+                 let _ = tx.unbounded_send(Ok(frame));
 diff --git a/src/encoder/h264/init.rs b/src/encoder/h264/init.rs
 index e324be4..e23b314 100644
 --- a/src/encoder/h264/init.rs

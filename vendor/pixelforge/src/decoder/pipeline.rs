@@ -45,7 +45,7 @@ use std::thread::JoinHandle;
 use ash::vk;
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 
-use crate::decoder::DecodedFrame;
+use crate::decoder::{DecodedFrame, PictureReport};
 use crate::error::{PixelForgeError, Result};
 use crate::video::{
     SlotSync, TimelineChain, allocate_command_buffers, create_bitstream_buffer, create_fence,
@@ -97,7 +97,12 @@ struct WorkItem {
     end_of_stream: bool,
     /// Acknowledge delivery to a caller waiting for a flush.
     delivered: Option<Sender<()>>,
+    /// What the caller hears about this item's picture.
+    report: Option<Reported>,
 }
+
+/// A picture's report, and the query with what the device says of its decode.
+type Reported = (PictureReport, Option<(vk::QueryPool, u32)>);
 
 /// Rotating set of [`DecodeSlot`]s, the timelines that order their submissions,
 /// and the completion thread that resolves futures.
@@ -117,6 +122,8 @@ pub(crate) struct DecodePipeline {
     /// Sends submitted work to the completion thread. Dropped on shutdown.
     work_tx: Option<Sender<WorkItem>>,
     completion_thread: Option<JoinHandle<()>>,
+    /// The reports of finished pictures, in decode order.
+    reports_rx: Receiver<PictureReport>,
 }
 
 impl DecodePipeline {
@@ -156,11 +163,14 @@ impl DecodePipeline {
         let slot_sync = Arc::new(SlotSync::new(slots.len()));
         let (work_tx, work_rx) = std::sync::mpsc::channel::<WorkItem>();
         let (frames_tx, frames_rx) = unbounded();
+        let (reports_tx, reports_rx) = mpsc::channel();
         let thread_device = device.clone();
         let thread_sync = slot_sync.clone();
         let completion_thread = std::thread::Builder::new()
             .name("pixelforge-decode-completion".to_string())
-            .spawn(move || run_completion_thread(thread_device, work_rx, thread_sync, frames_tx))
+            .spawn(move || {
+                run_completion_thread(thread_device, work_rx, thread_sync, frames_tx, reports_tx)
+            })
             .map_err(|source| PixelForgeError::Io {
                 what: "spawning the completion thread",
                 source,
@@ -176,6 +186,7 @@ impl DecodePipeline {
                 slot_sync,
                 work_tx: Some(work_tx),
                 completion_thread: Some(completion_thread),
+                reports_rx,
             },
             frames_rx,
         ))
@@ -206,9 +217,14 @@ impl DecodePipeline {
     pub(crate) fn drain_submitted(&mut self) {
         // An error can leave a submission in the current slot before hand-off.
         if self.submitted_fences != [None; 2] {
-            self.end_picture(Vec::new());
+            self.end_picture(Vec::new(), None);
         }
         self.wait_all_free();
+    }
+
+    /// The reports of the pictures finished since the last call.
+    pub(crate) fn take_reports(&mut self) -> Vec<PictureReport> {
+        self.reports_rx.try_iter().collect()
     }
 
     /// Ensure the current slot's staging buffer holds at least `size` bytes.
@@ -367,7 +383,7 @@ impl DecodePipeline {
 
     /// Close off the current picture: hand its slot and frames to the
     /// completion thread and move to the next slot.
-    pub(crate) fn end_picture(&mut self, frames: Vec<DecodedFrame>) {
+    pub(crate) fn end_picture(&mut self, frames: Vec<DecodedFrame>, report: Option<Reported>) {
         let slot_index = self.current_slot;
         let fences = std::mem::take(&mut self.submitted_fences);
         // Busy before the hand-off, so the completion thread cannot clear the
@@ -379,6 +395,7 @@ impl DecodePipeline {
             frames,
             end_of_stream: false,
             delivered: None,
+            report,
         });
         self.current_slot = (self.current_slot + 1) % self.slots.len();
     }
@@ -393,6 +410,7 @@ impl DecodePipeline {
             frames,
             end_of_stream: false,
             delivered: Some(delivered),
+            report: None,
         });
         completion.recv().map_err(|_| {
             PixelForgeError::Driver("decode completion thread stopped during flush".to_string())
@@ -408,6 +426,7 @@ impl DecodePipeline {
             frames,
             end_of_stream: true,
             delivered: None,
+            report: None,
         });
     }
 
@@ -457,6 +476,15 @@ impl DecodePipeline {
     }
 }
 
+/// What the device says of a finished decode, or `None` when it says nothing.
+fn read_status(device: &ash::Device, pool: vk::QueryPool, query: u32) -> Option<bool> {
+    let mut status = [0i32];
+    let flags = vk::QueryResultFlags::WITH_STATUS_KHR;
+    let read = unsafe { device.get_query_pool_results(pool, query, &mut status, flags) };
+    // Positive is complete, negative an error, 0 not ready.
+    (read.is_ok() && status[0] != 0).then_some(status[0] > 0)
+}
+
 /// Completion-thread body: wait for each item's fences, then send its frames on.
 ///
 /// Sending happens *before* the slot is freed, so once every slot is free every
@@ -467,6 +495,7 @@ fn run_completion_thread(
     work_rx: Receiver<WorkItem>,
     slot_sync: Arc<SlotSync>,
     frames_tx: UnboundedSender<Result<DecodedFrame>>,
+    reports_tx: Sender<PictureReport>,
 ) {
     let mut frames_tx = Some(frames_tx);
 
@@ -483,6 +512,14 @@ fn run_completion_thread(
             {
                 let _ = tx.unbounded_send(Err(PixelForgeError::vulkan("vkWaitForFences", e)));
             }
+        }
+
+        if let Some((mut report, status)) = work.report {
+            // Only a submitted decode has answered its query.
+            if let (Some((pool, query)), Some(_)) = (status, work.fences[0]) {
+                report.complete = read_status(&device, pool, query);
+            }
+            let _ = reports_tx.send(report);
         }
 
         if let Some(tx) = &frames_tx {

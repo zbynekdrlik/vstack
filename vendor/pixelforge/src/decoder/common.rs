@@ -19,14 +19,14 @@
 
 use std::sync::Arc;
 
-use ash::vk;
+use ash::vk::{self, TaggedStructure as _};
 
-use crate::decoder::DecodedFrame;
 use crate::decoder::frames::{DecodedPicture, SlotPins};
-use crate::decoder::pipeline::DecodePipeline;
+use crate::decoder::pipeline::{DECODE_PIPELINE_DEPTH, DecodePipeline};
 use crate::decoder::plan::SessionPlan;
 use crate::decoder::profile::DecodeProfile;
 use crate::decoder::record::{DecodeRecord, RecordCodec};
+use crate::decoder::{DecodedFrame, PictureReport};
 use crate::encoder::{BitDepth, ChromaFormat};
 use crate::error::{PixelForgeError, Result};
 use crate::video::{
@@ -168,6 +168,9 @@ pub(crate) struct DecodeSession {
     pub slot_outputs: Vec<Arc<DpbImage>>,
     /// The profile everything in this session was created with.
     pub profile: DecodeProfile,
+    /// Asks the device how each decode went, one query per pipeline slot.
+    /// `None` where the decode queue has no such queries.
+    pub status_queries: Option<vk::QueryPool>,
 }
 impl DecodeSession {
     /// The image and array layer holding DPB slot `slot`.
@@ -212,6 +215,8 @@ pub(crate) struct DecoderCommon {
     pub video_decode_fn: ash::khr::video_decode_queue::Device,
     pub decode_queue: vk::Queue,
     pub decode_queue_family: u32,
+    /// Whether the decode queue says how a decode went.
+    tells_status: bool,
 
     pub command_pool: vk::CommandPool,
 
@@ -268,6 +273,8 @@ impl DecoderCommon {
         let video_decode_fn =
             ash::khr::video_decode_queue::Device::load(context.instance(), context.device());
 
+        let tells_status = tells_status(&context, decode_queue_family);
+
         let command_pool = create_command_pool(&context, decode_queue_family)?;
         let transfer_pool = create_command_pool(&context, context.transfer_queue_family())?;
         let (pipeline, frames_rx) = DecodePipeline::new(&context, command_pool, transfer_pool)?;
@@ -279,6 +286,7 @@ impl DecoderCommon {
             video_decode_fn,
             decode_queue,
             decode_queue_family,
+            tells_status,
             command_pool,
             transfer_pool,
             pipeline,
@@ -469,6 +477,11 @@ impl DecoderCommon {
             Vec::new()
         };
 
+        let status_queries = self
+            .tells_status
+            .then(|| create_status_queries(&self.context, profile_info))
+            .transpose()?;
+
         let session_params = make_params(self, session)?;
 
         // A new set of images, so a new generation. Frames from the previous
@@ -496,6 +509,7 @@ impl DecoderCommon {
             output_image,
             slot_outputs,
             profile,
+            status_queries,
         });
 
         tracing::debug!(
@@ -542,6 +556,9 @@ impl DecoderCommon {
         unsafe {
             self.video_queue_fn
                 .destroy_video_session_parameters(session.session_params, None);
+            if let Some(pool) = session.status_queries {
+                self.context.device().destroy_query_pool(pool, None);
+            }
             if let Some((image, memory, view)) = session.output_image {
                 self.context.device().destroy_image_view(view, None);
                 self.context.device().destroy_image(image, None);
@@ -742,7 +759,12 @@ impl DecoderCommon {
     pub fn record_coding<C: RecordCodec>(&self, record: &DecodeRecord<C>) {
         let command_buffer = self.decode_command_buffer();
         let needs_reset = self.session.as_ref().expect("active session").needs_reset;
+        let device = self.context.device();
+        let status = self.status_query();
         unsafe {
+            if let Some((pool, query)) = status {
+                device.cmd_reset_query_pool(command_buffer, pool, query, 1);
+            }
             self.video_queue_fn
                 .cmd_begin_video_coding(command_buffer, record.begin_info());
             if needs_reset {
@@ -751,8 +773,14 @@ impl DecoderCommon {
                 self.video_queue_fn
                     .cmd_control_video_coding(command_buffer, &control);
             }
+            if let Some((pool, query)) = status {
+                device.cmd_begin_query(command_buffer, pool, query, vk::QueryControlFlags::empty());
+            }
             self.video_decode_fn
                 .cmd_decode_video(command_buffer, record.decode_info());
+            if let Some((pool, query)) = status {
+                device.cmd_end_query(command_buffer, pool, query);
+            }
             self.video_queue_fn
                 .cmd_end_video_coding(command_buffer, &vk::VideoEndCodingInfoKHR::default());
         }
@@ -809,18 +837,64 @@ impl DecoderCommon {
             display_order,
             is_keyframe,
             slot_output,
+            missing: false,
         }
+    }
+
+    /// The query that asks about the picture being recorded.
+    fn status_query(&self) -> Option<(vk::QueryPool, u32)> {
+        let pool = self.session.as_ref()?.status_queries?;
+        Some((pool, self.pipeline.current_index() as u32))
     }
 
     /// Close off the current picture and hand `frames` to the completion thread.
     pub fn end_picture(&mut self, frames: Vec<DecodedFrame>) {
-        self.pipeline.end_picture(frames);
+        self.pipeline.end_picture(frames, None);
+    }
+
+    /// As [`Self::end_picture`], for a picture that the caller hears about.
+    pub fn end_reported_picture(&mut self, frames: Vec<DecodedFrame>, report: PictureReport) {
+        let status = self.status_query();
+        self.pipeline.end_picture(frames, Some((report, status)));
     }
 
     /// Deliver the last frames and close the stream.
     pub fn finish_stream(&mut self, frames: Vec<DecodedFrame>) {
         self.pipeline.finish_stream(frames);
     }
+}
+
+/// Whether queue family `family` has result status queries.
+fn tells_status(context: &VideoContext, family: u32) -> bool {
+    let (instance, physical_device) = (context.instance(), context.physical_device());
+    let count =
+        unsafe { instance.get_physical_device_queue_family_properties2_len(physical_device) };
+    let mut statuses = vec![vk::QueueFamilyQueryResultStatusPropertiesKHR::default(); count];
+    let mut families: Vec<_> = statuses
+        .iter_mut()
+        .map(|status| vk::QueueFamilyProperties2::default().push(status))
+        .collect();
+    unsafe {
+        instance.get_physical_device_queue_family_properties2(physical_device, &mut families);
+    }
+    drop(families);
+    statuses[family as usize].query_result_status_support == vk::TRUE
+}
+
+/// One result status query for each pipeline slot, for decodes of `profile`.
+fn create_status_queries(
+    context: &VideoContext,
+    profile: &vk::VideoProfileInfoKHR,
+) -> Result<vk::QueryPool> {
+    let mut profile = *profile;
+    let create_info = unsafe {
+        vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::RESULT_STATUS_ONLY_KHR)
+            .query_count(DECODE_PIPELINE_DEPTH as u32)
+            .extend(&mut profile)
+    };
+    unsafe { context.device().create_query_pool(&create_info, None) }
+        .map_err(PixelForgeError::vk("vkCreateQueryPool"))
 }
 
 impl Drop for DecoderCommon {

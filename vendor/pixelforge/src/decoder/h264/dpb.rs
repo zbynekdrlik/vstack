@@ -64,7 +64,7 @@ pub(crate) struct PictureState {
     /// A picture carrying MMCO 5 already has `poc` and `frame_num` rebased to
     /// zero by [`DecodeDpb::begin_picture`].
     pub marking: RefPicMarking,
-    /// `frame_num` skips at least one reference picture that never came.
+    /// A reference picture before this one never came, or is not here any more.
     pub missing: bool,
 }
 
@@ -90,6 +90,10 @@ pub(crate) struct DecodeDpb {
     // --- POC type 1/2 state (8.2.1.2, 8.2.1.3) ---
     prev_frame_num_offset: i32,
     prev_frame_num: u32,
+
+    /// `frame_num` of the last reference picture (`PrevRefFrameNum`, 7.4.3).
+    /// `None` before the first one.
+    prev_ref_frame_num: Option<u32>,
 }
 
 impl DecodeDpb {
@@ -104,6 +108,7 @@ impl DecodeDpb {
             prev_poc_lsb: 0,
             prev_frame_num_offset: 0,
             prev_frame_num: 0,
+            prev_ref_frame_num: None,
         }
     }
 
@@ -161,6 +166,21 @@ impl DecodeDpb {
 
         self.prev_frame_num = header.frame_num;
 
+        // A frame has the number after that of the last reference picture, and
+        // an IDR has 0 (clause 7.4.3). Another one means that reference
+        // pictures between them never came, unless the stream leaves them out
+        // on purpose. Without any before it, this buffer is a new one that
+        // began between two IDRs. Either way the picture is decoded with the
+        // references there are.
+        let missing = !is_idr
+            && self.prev_ref_frame_num.is_none_or(|before| {
+                !sps.gaps_in_frame_num_value_allowed_flag
+                    && header.frame_num != (before + 1) % sps.max_frame_num()
+            });
+        if is_reference {
+            self.prev_ref_frame_num = Some(header.frame_num);
+        }
+
         // MMCO 5 makes the current picture behave like the start of a new
         // sequence: it is inferred to have frame_num 0, its POC is rebased so
         // that PicOrderCnt(CurrPic) becomes 0, and the POC predictors reset
@@ -174,6 +194,7 @@ impl DecodeDpb {
             self.prev_poc_lsb = 0;
             self.prev_frame_num_offset = 0;
             self.prev_frame_num = 0;
+            self.prev_ref_frame_num = Some(0);
         }
 
         Ok(PictureState {
@@ -184,7 +205,7 @@ impl DecodeDpb {
             is_intra,
             idr_pic_id: header.idr_pic_id,
             marking: header.marking.clone(),
-            missing: false,
+            missing,
         })
     }
 
@@ -336,7 +357,7 @@ impl DecodeDpb {
         }
 
         if state.marking.adaptive {
-            self.apply_mmco(slot, state);
+            self.apply_mmco(slot, state, sps);
         } else {
             self.sliding_window(sps);
             self.push_current(slot, state, false, 0);
@@ -359,6 +380,9 @@ impl DecodeDpb {
     /// Sliding-window marking (clause 8.2.5.3): evict the short-term reference
     /// with the smallest `FrameNumWrap` until there is room for the current
     /// picture.
+    ///
+    /// Explicit marking leaves that room itself, so after it this does nothing,
+    /// unless the picture that retired a reference was lost.
     fn sliding_window(&mut self, sps: &Sps) {
         let max_refs = (sps.max_num_ref_frames as usize).max(1);
         while self.refs.len() >= max_refs {
@@ -369,20 +393,16 @@ impl DecodeDpb {
                 .filter(|(_, r)| !r.long_term)
                 .min_by_key(|(_, r)| r.frame_num_wrap)
                 .map(|(i, _)| i);
-            match victim {
-                Some(i) => {
-                    let removed = self.refs.remove(i);
-                    self.slot_used[removed.slot as usize] = false;
-                }
-                // Only long-term refs remain; nothing to slide out.
-                None => break,
-            }
+            // Only long-term refs remain, which needs a lost picture too: the
+            // one decoded first goes.
+            let removed = self.refs.remove(victim.unwrap_or(0));
+            self.slot_used[removed.slot as usize] = false;
         }
     }
 
     /// Explicit marking (clause 8.2.5.4). Encoders that use B-pyramid rely on
     /// this to retire a B-reference at a point the sliding window would not.
-    fn apply_mmco(&mut self, slot: u8, state: &PictureState) {
+    fn apply_mmco(&mut self, slot: u8, state: &PictureState, sps: &Sps) {
         // CurrPicNum == frame_num for a frame picture (clause 8.2.4.1).
         let curr_pic_num = state.frame_num as i32;
         let mut current_long_term_idx = None;
@@ -444,6 +464,7 @@ impl DecodeDpb {
             }
         }
 
+        self.sliding_window(sps);
         match current_long_term_idx {
             Some(idx) => self.push_current(slot, state, true, idx),
             None => self.push_current(slot, state, false, 0),

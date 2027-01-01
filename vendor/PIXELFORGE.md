@@ -13,8 +13,13 @@
   profile's own bit rates, and an error for 4:4:4 or B pictures. 0.16.0 writes High at the lowest.
   It also adds `VideoContext::destroy_retired_semaphores` (vstack#153): 0.16.0 keeps two or three
   semaphores of every encoder that is gone until the context goes, each an open file with NVIDIA's driver.
+  And decoding says what was lost (vstack#229): `Decoder::settle` waits for the pictures in flight and
+  reports for each whether reference pictures before it are missing (a jump of H.264's `frame_num`, or
+  parameter sets that change between two IDRs and take the references with them) and whether the card
+  decoded all of it (result status queries). The references of a stream with losses stay within what it
+  declares; in 0.16.0 they pile up until no slot is free, and decoding ends.
 - **It stays in this repository** (owner, 26.12.2026, vstack#131) and is not offered: this machine's
-  GitHub account can only read the author's project. 0.18.1 has neither of the two changes.
+  GitHub account can only read the author's project. 0.18.1 has none of the three changes.
 
 `scripts/pixelforge-copy.sh check` proves the second and third point against crates.io; CI's `Lint` runs
 it. How to change the copy or raise the version: `.claude/rules/card-encode.md`.

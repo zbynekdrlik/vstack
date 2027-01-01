@@ -45,6 +45,8 @@ pub(crate) struct DecodedPicture {
     /// The picture is in its slot's output image, not in the slot: it has
     /// film grain, or the DPB and the output are distinct.
     pub slot_output: bool,
+    /// A picture before this one never came. Only H.264 says so.
+    pub missing: bool,
 }
 
 /// DPB slots reserved by frames the caller is still holding.

@@ -428,9 +428,10 @@ impl H264Decoder {
 
         // --- Publish the frame, then retire references ---
         let (width, height) = sps.display_dimensions();
-        let frame = self
-            .common
-            .decoded_picture(slot, width, height, pts, state.poc, state.is_idr);
+        let mut frame =
+            self.common
+                .decoded_picture(slot, width, height, pts, state.poc, state.is_idr);
+        frame.missing = state.missing;
 
         self.dpb
             .as_mut()
