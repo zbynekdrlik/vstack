@@ -540,6 +540,15 @@ mod tests {
                 [256.0, 0.0],
                 [1.0, 1.0],
             ),
+            // It ends one point before a step, and the one beside it is needed.
+            (
+                place(-300.0, 0.0, 1000.0, 32.0, 0.0),
+                19.0,
+                [1.0, 4096.0],
+                ([192.0, 32.0], [1000.0, 32.0]),
+                [256.0, 0.0],
+                [1.0, 1.0],
+            ),
             (
                 place(0.0, -300.0, 64.0, 1000.0, 0.0),
                 10.0,
@@ -591,10 +600,24 @@ mod tests {
     }
 
     #[test]
+    fn the_canvas_is_measured_along_the_sides_of_a_place() {
+        for (turn, wanted) in [
+            (0.0, [[-10.0, 54.0], [-20.0, 12.0]]),
+            (90.0, [[-5.0, 27.0], [-29.0, 35.0]]),
+            (45.0, [[-18.891, 48.991], [-36.719, 31.163]]),
+        ] {
+            let reach = within(&place(10.0, 20.0, 40.0, 10.0, turn), CANVAS);
+            for (seen, wanted) in reach.iter().flatten().zip(wanted.iter().flatten()) {
+                assert!((seen - wanted).abs() < 1e-3, "{turn}: {reach:?}");
+            }
+        }
+    }
+
+    #[test]
     fn what_lies_further_away_than_its_blur_is_not_made() {
         for (at, is_made) in [
             (place(70.0, 4.0, 100.0, 8.0, 0.0), true),
-            (place(80.0, 4.0, 100.0, 8.0, 0.0), false),
+            (place(72.0, 4.0, 100.0, 8.0, 0.0), false),
             (place(4.0, -14.0, 8.0, 8.0, 0.0), true),
             (place(4.0, -18.0, 8.0, 8.0, 0.0), false),
             // The circle around it reaches the canvas, and it does not.
