@@ -31,6 +31,10 @@ exclude_globs = [
   # library's settings and the packets' queue are mutated and tested.
   "av/encode/src/vulkan/device.rs", "av/encode/src/vulkan/encoder.rs", "av/encode/src/vulkan/image.rs", "av/encode/src/vulkan/load.rs",
   "av/encode/tests/card/**", "av/encode/examples/**",
+  # Device-bound, not equivalent (vstack#229): card-decode's way from the unit to the share needs a card
+  # that decodes, `av/decode/tests/card` runs it on a real one, by hand. What is said of a unit and the
+  # picture at another size are mutated and tested.
+  "av/decode/src/decoder.rs", "av/decode/tests/card/**",
   # vstack#203, device-bound, not equivalent: the questions to NVIDIA's card, which CI has not.
   # `rig/computer/tests/this_computer.rs` asks them on dev1.
   "rig/computer/src/nvidia.rs", "rig/computer/examples/**",

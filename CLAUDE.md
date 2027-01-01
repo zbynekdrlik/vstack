@@ -13,6 +13,7 @@ Shared video libraries. Start with `docs/HANDOVER.md`.
 - a card for a program that draws with wgpu (av/gpu-card) and letters for it (av/lettering, vstack#223) → the documentation in their `src/lib.rs`
 - films and photos: Resolume's DXV3, JPG and PNG as textures for a card (av/film, vstack#223) → `.claude/rules/films.md` (auto-loads on its `paths:`)
 - card encode: H.264 and H.265 written on the graphics card (av/encode, vstack#131), its tests and measurements on a real card → `.claude/rules/card-encode.md` (auto-loads on its `paths:`)
+- card decode: H.264 from a stream into a share, with every fault said (av/decode, vstack#229), its tests on a real card → `.claude/rules/card-decode.md` (auto-loads on its `paths:`)
 - card compute: compute shaders on the graphics card (av/compute, vstack#194), its tests under the validation layer → `.claude/rules/card-compute.md` (auto-loads on its `paths:`)
 - recording file: Matroska with H.264/H.265 and AAC/PCM, the thread of the disk (av/recording, vstack#196) → `.claude/rules/recording-file.md` (auto-loads on its `paths:`)
 - web pages: Chromium as a source of picture and sound (av/web, a workspace of its own in av/web/chromium, vstack#198) → `.claude/rules/web-pages.md` (auto-loads on its `paths:`)

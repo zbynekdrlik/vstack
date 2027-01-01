@@ -16,7 +16,8 @@
   And decoding says what was lost (vstack#229): `Decoder::settle` waits for the pictures in flight and
   reports for each whether reference pictures before it are missing (a jump of H.264's `frame_num`, or
   parameter sets that change between two IDRs and take the references with them) and whether the card
-  decoded all of it (result status queries). The references of a stream with losses stay within what it
+  decoded all of it (result status queries; only the status "complete" is, because an NVIDIA driver
+  says another positive number, which is not documented, for spoiled data). The references of a stream with losses stay within what it
   declares; in 0.16.0 they pile up until no slot is free, and decoding ends.
 - **It stays in this repository** (owner, 26.12.2026, vstack#131) and is not offered: this machine's
   GitHub account can only read the author's project. 0.18.1 has none of the three changes.

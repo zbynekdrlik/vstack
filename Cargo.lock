@@ -452,6 +452,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "card-decode"
+version = "2.19.0"
+dependencies = [
+ "card-compute",
+ "card-encode",
+ "card-share",
+ "naga",
+ "pixelforge",
+ "pixelforge-ash",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "card-encode"
 version = "2.19.0"
 dependencies = [
