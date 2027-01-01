@@ -2,6 +2,7 @@
 
 use super::help::{device, fill, finish, texture, texture_of};
 use crate::win::reader::{Probe, Reader};
+use std::sync::atomic::{AtomicU32, Ordering};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::IDXGIResource;
@@ -35,7 +36,11 @@ impl Shared {
         let texture_ = texture_of(&device, width, height, true, format);
         let resource: IDXGIResource = texture_.cast().unwrap();
         let handle = unsafe { resource.GetSharedHandle().unwrap() }.0 as usize as u32;
-        let mut reader = Reader::new(&device, "nobody sends under this name").unwrap();
+        // The lock goes by the name, so tests that run at the same time may not have the same one.
+        static NUMBER: AtomicU32 = AtomicU32::new(0);
+        let (process, number) = (std::process::id(), NUMBER.fetch_add(1, Ordering::Relaxed));
+        let name = format!("nobody sends as {process} {number}");
+        let mut reader = Reader::new(&device, &name).unwrap();
         reader.open(handle).unwrap();
         assert_eq!(reader.handle(), Some(handle));
         let to = texture(&device, width, height, false);

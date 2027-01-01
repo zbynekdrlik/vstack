@@ -384,7 +384,9 @@ jobs:
   # real receiver, a dead program, a full list. Nothing else builds the C++ or sees src/win.
   spout-windows:
     name: Spout on Windows
-    runs-on: windows-2022
+    # As wall-bridge and wall-songs test. On windows-2022 every picture that `layers` drew on the
+    # software card lost the card (vstack#223).
+    runs-on: windows-2025
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
