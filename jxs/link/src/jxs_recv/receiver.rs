@@ -13,8 +13,9 @@
 //! caller through a short feed; [`JxsReceiver::poll`] decodes them on the caller's thread and
 //! returns the next decoded frame, borrowed until the next call. Frames decoded faster than the
 //! caller polls queue up to [`MAX_READY_FRAMES`]; reassembled frames not yet decoded up to
-//! [`MAX_FEED_FRAMES`]; past either the OLDEST is dropped and counted (`dropped_unread`), so a
-//! slow caller always gets the newest pictures. A frame the decoder gave up on never reaches the
+//! [`MAX_FEED_FRAMES`], and with a hold also longer, as long as a part of their reserve is left
+//! (vstack#225); past either the OLDEST is dropped and counted (`dropped_unread`), so a slow caller
+//! always gets the newest pictures. A frame the decoder gave up on never reaches the
 //! caller: it is counted (`undecodable_frames`) and reported to the sender as a loss, exactly as
 //! the probe always did.
 
@@ -140,7 +141,7 @@ pub struct ReceiverTotals {
     pub header_changes: u64,
     /// Decoders opened from a whole frame (the first frame, a bpp not seen recently, a recovery).
     pub decoder_opens: u64,
-    /// Decoded frames dropped because the caller did not poll in time.
+    /// Frames dropped because the caller did not poll in time.
     pub dropped_unread: u64,
     /// Datagrams the FEC rebuilt (issue 1387 item 3).
     pub fec_repaired: u64,
@@ -272,7 +273,18 @@ pub(crate) fn report_decode_us(
 /// Reassembled frames waiting for the caller's decode (vstack#97). Past this many whole frames
 /// not yet begun, the oldest is dropped and counted (`dropped_unread`): a caller that stops
 /// polling never makes the receiver thread hold more than a few frames.
+///
+/// With a hold it goes only when its time is up (vstack#225): when nothing is left any more of the
+/// reserve it came with, and not before [`FEED_LEAST`]. All the whole frames behind one with a gap
+/// come at once, at its deadline, and the k-th of them has k frame intervals left: who decodes one in
+/// less than that loses none. A caller that stops polling makes the receiver hold as many frames as
+/// come in the reserve.
 pub const MAX_FEED_FRAMES: usize = 3;
+/// How long every frame may wait for the caller, also when nothing is left of its reserve: as long as
+/// [`MAX_FEED_FRAMES`] take to arrive. It is not added to the reserve: a frame that is decoded after
+/// it counts as late in the report, and the sender would lower the quality because a caller was busy.
+const FEED_LEAST: Duration =
+    Duration::from_millis(MAX_FEED_FRAMES as u64 * 1_000 / jxs_link::JXS_FPS);
 /// Packet buffers kept for reuse between the receiver thread and the caller.
 const MAX_SPARE_PACKETS: usize = 1024;
 /// The pause after a failed receive before the receiver thread tries again (a socket error
@@ -295,6 +307,28 @@ struct FeedFrame {
     done: Option<FeedDone>,
     /// The caller has fed some of its packets to the decoder: it is never dropped any more.
     begun: bool,
+    /// Until when it is never dropped, with a hold.
+    keep_until: Option<Instant>,
+}
+
+impl FeedFrame {
+    fn new(timecode: u64) -> Self {
+        Self {
+            timecode,
+            packets: VecDeque::new(),
+            done: None,
+            begun: false,
+            keep_until: None,
+        }
+    }
+
+    /// The assembler has finished it.
+    fn end(&mut self, report: &FrameReport, epoch: u64, now: Instant) {
+        self.done = Some((*report, epoch));
+        self.keep_until = report
+            .reserve_left_ns
+            .map(|left| now + Duration::from_nanos(left).max(FEED_LEAST));
+    }
 }
 
 /// What the receiver thread hands to the caller (vstack#97).
@@ -318,13 +352,16 @@ struct Feed {
 
 impl Feed {
     /// Drop the oldest whole frames no decode has begun while more than [`MAX_FEED_FRAMES`]
-    /// wait; their buffers are kept for reuse.
-    fn drop_excess(&mut self) {
+    /// wait and the oldest's time is up; their buffers are kept for reuse.
+    fn drop_excess(&mut self, now: Instant) {
         let waiting = |f: &FeedFrame| f.done.is_some() && !f.begun;
         while self.frames.iter().filter(|f| waiting(f)).count() > MAX_FEED_FRAMES {
             let Some(i) = self.frames.iter().position(waiting) else {
                 return;
             };
+            if self.frames[i].keep_until.is_some_and(|until| now < until) {
+                return;
+            }
             if let Some(f) = self.frames.remove(i) {
                 self.dropped_ends.extend(f.done);
                 self.keep_spare(f.packets.into_iter().filter_map(|(_, _, b)| b));
@@ -341,12 +378,7 @@ impl Feed {
             .back()
             .is_some_and(|fr| fr.timecode == timecode && fr.done.is_none());
         if !open {
-            self.frames.push_back(FeedFrame {
-                timecode,
-                packets: VecDeque::new(),
-                done: None,
-                begun: false,
-            });
+            self.frames.push_back(FeedFrame::new(timecode));
         }
         if let Some(fr) = self.frames.back_mut() {
             fr.packets.push_back(packet);
@@ -403,19 +435,18 @@ impl SliceSink for ForwardSink {
 
     fn frame_done(&mut self, report: &FrameReport) {
         let mut f = lock_feed(&self.shared);
-        let epoch = f.epoch;
+        let (epoch, now) = (f.epoch, Instant::now());
         match f.frames.back_mut() {
             Some(fr) if fr.timecode == report.timecode && fr.done.is_none() => {
-                fr.done = Some((*report, epoch));
+                fr.end(report, epoch, now);
             }
-            _ => f.frames.push_back(FeedFrame {
-                timecode: report.timecode,
-                packets: VecDeque::new(),
-                done: Some((*report, epoch)),
-                begun: false,
-            }),
+            _ => {
+                let mut fr = FeedFrame::new(report.timecode);
+                fr.end(report, epoch, now);
+                f.frames.push_back(fr);
+            }
         }
-        f.drop_excess();
+        f.drop_excess(now);
     }
 }
 
@@ -1256,6 +1287,9 @@ impl JxsReceiver {
             c.fec.forget();
             // the flushed frames carry the refused host's epoch: the report never takes them
             let mut f = lock_feed(&self.feed);
+            // and nobody wants their pictures: no more are decoded than without a hold (vstack#225)
+            f.frames.iter_mut().for_each(|fr| fr.keep_until = None);
+            f.drop_excess(Instant::now());
             f.epoch += 1;
             c.epoch = f.epoch;
             drop(f);
@@ -1480,6 +1514,47 @@ mod tests {
         let ends: Vec<u64> = f.dropped_ends.iter().map(|(r, _)| r.timecode).collect();
         assert_eq!(ends, [1], "its end is kept for the path's counters");
         assert_eq!(f.spare.len(), 1, "its one packet buffer is reused");
+    }
+
+    /// vstack#225: a whole frame is kept for the rest of its reserve, or for the three slots that every
+    /// caller has when that is longer, never for both. Without a hold there is no such time.
+    #[test]
+    fn a_frame_is_kept_for_the_rest_of_its_reserve() {
+        let now = Instant::now();
+        let kept_ms = |left_ms: Option<u64>| {
+            let mut ended = report(1);
+            ended.reserve_left_ns = left_ms.map(|ms| ms * 1_000_000);
+            let mut f = FeedFrame::new(1);
+            f.end(&ended, 7, now);
+            assert_eq!(f.done, Some((ended, 7)));
+            f.keep_until.map(|until| (until - now).as_millis())
+        };
+        assert_eq!(kept_ms(Some(800)), Some(800));
+        assert_eq!(kept_ms(Some(40)), Some(100));
+        assert_eq!(kept_ms(Some(0)), Some(100));
+        assert_eq!(kept_ms(None), None);
+    }
+
+    /// Only time makes the excess go: not one before its own, all but the newest three after it.
+    #[test]
+    fn the_excess_goes_when_its_time_is_up() {
+        let (now, ms) = (Instant::now(), Duration::from_millis);
+        let mut feed = Feed::default();
+        for tc in 1..=6 {
+            let mut ended = report(tc);
+            ended.reserve_left_ns = Some((100 + 33 * tc) * 1_000_000);
+            let mut f = FeedFrame::new(tc);
+            f.end(&ended, 0, now);
+            feed.frames.push_back(f);
+        }
+        let mut left_at = |at: Instant| {
+            feed.drop_excess(at);
+            let left: Vec<u64> = feed.frames.iter().map(|f| f.timecode).collect();
+            (left, feed.dropped)
+        };
+        assert_eq!(left_at(now + ms(132)), (vec![1, 2, 3, 4, 5, 6], 0));
+        assert_eq!(left_at(now + ms(133)), (vec![2, 3, 4, 5, 6], 1));
+        assert_eq!(left_at(now + ms(500)), (vec![4, 5, 6], 3));
     }
 
     #[test]

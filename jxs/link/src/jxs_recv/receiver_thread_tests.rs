@@ -134,8 +134,8 @@ fn a_caller_that_is_away_for_longer_than_its_reserve_has_the_newest() {
     for k in 1..=10 {
         send_whole(&tx, 500 + 500 * k);
     }
-    // the reserve, a picture's own interval and the three slots that every caller has
-    std::thread::sleep(Duration::from_millis(33 + 34 + 100 + 50));
+    // longer than the reserve, and than the three slots that every caller has
+    std::thread::sleep(Duration::from_millis(150));
     send_whole(&tx, 6_000);
     poll_until(&mut rx, 1 + 3);
     let t = rx.totals();
