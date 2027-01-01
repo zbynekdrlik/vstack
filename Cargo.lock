@@ -1921,11 +1921,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndi-stand-in"
+version = "2.16.1"
+
+[[package]]
 name = "ndi-stream"
 version = "2.16.1"
 dependencies = [
  "grafton-ndi",
  "libloading 0.9.1",
+ "ndi-stand-in",
  "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",

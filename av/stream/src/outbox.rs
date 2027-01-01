@@ -144,7 +144,7 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5), "it never waits");
             std::thread::yield_now();
         }
-        assert_eq!(seen.recv(), Ok(1));
+        assert_eq!(seen.recv_timeout(Duration::from_secs(5)), Ok(1));
         assert_eq!(outbox.offer(2), Err(Refused::Full(2)), "none is kept");
         release.send(()).unwrap();
         drop(outbox);

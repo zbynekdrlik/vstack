@@ -7,18 +7,20 @@
 
 use std::fs::File;
 use std::net::{Ipv4Addr, TcpListener};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// The first port that NDI deals out. The one below belongs to NDI itself.
-const FIRST: u16 = 5961;
+/// The ports that NDI deals out, the lowest free one first. The one below belongs to NDI itself.
+/// When all are taken, a source gets any port, another one each time.
+pub const PORTS: RangeInclusive<u16> = 5961..=6060;
 /// A program that hangs in the middle must not hold up the others.
 const PATIENCE: Duration = Duration::from_secs(2);
 
 /// As long as this lives, the free ports of NDI before one look busy, so a source gets that one,
 /// or the next when the system still keeps it for the program before. Far enough up nobody else
-/// gets there: that would take as many sources on one computer.
+/// gets there: that would take as many sources on one computer. When a source of another program on
+/// a lower port ends at that moment, ours gets that port.
 #[derive(Debug)]
 pub struct Apart {
     _held: Vec<TcpListener>,
@@ -26,9 +28,10 @@ pub struct Apart {
 }
 
 impl Apart {
+    /// One of [`PORTS`]. Before the first of them there is none to hold.
     pub fn before(port: u16) -> Apart {
         // Another source that is made at this moment would get the port that is meant for ours.
-        Apart::of(FIRST..port, turn())
+        Apart::of(*PORTS.start()..port, turn())
     }
 
     fn of(ports: Range<u16>, turn: Option<File>) -> Apart {
@@ -40,8 +43,14 @@ impl Apart {
     }
 }
 
+/// Whether nobody listens there.
+pub(crate) fn is_free(port: u16) -> bool {
+    TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok()
+}
+
 /// Our programs make their sources one after the other: the next one waits until this is dropped.
-/// Without it they go on as well, so it is never an error.
+/// Without it they go on as well, so it is never an error. On Windows only programs of the same
+/// user meet here, because each user has a folder for temporary files.
 pub fn turn() -> Option<File> {
     turn_at(&std::env::temp_dir().join("wall-songs-ndi.lock"), PATIENCE)
 }
@@ -49,11 +58,10 @@ pub fn turn() -> Option<File> {
 fn turn_at(path: &Path, patience: Duration) -> Option<File> {
     // Another user's file can only be read, which is enough to lock it.
     let file = File::create(path).or_else(|_| File::open(path)).ok()?;
-    let end = Instant::now() + patience;
+    let start = Instant::now();
     while file.try_lock().is_err() {
-        if Instant::now() > end {
-            return None;
-        }
+        // Nothing when its patience is over.
+        patience.checked_sub(start.elapsed())?;
         std::thread::sleep(Duration::from_millis(5));
     }
     Some(file)
@@ -65,7 +73,6 @@ mod tests {
 
     #[test]
     fn the_ports_before_ours_are_busy_while_it_lives() {
-        let is_free = |port| TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok();
         // No computer deals these out by itself, so no other test gets one of them meanwhile.
         let mut places = (30_000..32_000).step_by(4).map(|first| first..first + 4);
         let ports = places.find(|ports| ports.clone().all(is_free)).unwrap();
@@ -81,7 +88,7 @@ mod tests {
         assert!(!free.clone().any(is_free));
         drop(apart);
         assert!(free.clone().all(is_free));
-        assert!(Apart::before(FIRST)._held.is_empty());
+        assert!(Apart::before(*PORTS.start())._held.is_empty());
     }
 
     #[test]

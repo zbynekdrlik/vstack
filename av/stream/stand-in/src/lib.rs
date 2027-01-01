@@ -1,9 +1,10 @@
-//! A library in the place of NDI, for the tests. It sends nothing. As NDI does, it gives a source
-//! the first free port. What it is asked for it tells as nstack does, with `nstack_log`.
+//! A library in the place of NDI, for the tests of `ndi-stream`. It sends nothing. As NDI does, it
+//! gives a source the first free port. What it is asked for it tells as nstack does, with `nstack_log`.
 
 #![allow(unsafe_code)] // it is called as a library in C is
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::fs::File;
 use std::net::{Ipv4Addr, TcpListener};
 use std::ptr::{null, null_mut};
 use std::slice::from_raw_parts;
@@ -87,7 +88,7 @@ pub extern "C" fn NDIlib_initialize() -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn NDIlib_destroy() {}
 
-/// There is no source `NONE`.
+/// There is no source `NONE`. It tells as well whether the program has its turn.
 ///
 /// # Safety
 /// As in NDI.
@@ -103,7 +104,11 @@ pub unsafe extern "C" fn NDIlib_send_create(wanted: *const Wanted) -> *mut c_voi
     };
     let at = port.local_addr().map_or(0, |address| address.port());
     let clocks = [wanted.clock_video, wanted.clock_audio];
-    told(format!("{name} at {at}, clocks {clocks:?}"));
+    let turn = File::open(std::env::temp_dir().join("wall-songs-ndi.lock"));
+    let in_turn = turn.is_ok_and(|file| file.try_lock().is_err());
+    told(format!(
+        "{name} at {at}, clocks {clocks:?}, in its turn: {in_turn}"
+    ));
     Box::into_raw(Box::new(Source { name, _port: port })).cast()
 }
 

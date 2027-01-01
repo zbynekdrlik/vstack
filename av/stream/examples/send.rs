@@ -5,7 +5,7 @@
 //! cargo run --release -p ndi-stream --example send -- SECONDS NAME PORT [LIBRARY]
 //! ```
 //!
-//! The library is the installed NDI, or the file that is given.
+//! The library is the installed NDI, or the file that is given, with its whole path.
 
 use ndi_stream::{Frame, Outbox, Stream, name};
 use std::error::Error;

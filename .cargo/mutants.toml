@@ -41,7 +41,7 @@ exclude_globs = [
   # is a tool for eyes.
   "av/film/src/write.rs", "av/film/examples/**",
   # vstack#223: a library in the place of NDI for the tests, and a tool for eyes.
-  "av/stream/examples/**",
+  "av/stream/stand-in/**", "av/stream/examples/**",
   # vstack#131: another author's code, unchanged but for vendor/pixelforge.patch, which the card's
   # tests run.
   "vendor/pixelforge/**",

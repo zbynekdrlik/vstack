@@ -1,11 +1,12 @@
 //! One NDI source.
 
 use crate::notes;
-use crate::ports::Apart;
+use crate::ports::{Apart, PORTS, is_free};
 use grafton_ndi::{
     BorrowedVideoFrame, FrameRate, Ndi, PixelFormat, Runtime, RuntimeOptions, Sender, SenderOptions,
 };
 use std::path::Path;
+use tracing::warn;
 
 #[derive(Debug, thiserror::Error)]
 pub enum NdiError {
@@ -14,6 +15,8 @@ pub enum NdiError {
          this program again. ({0})"
     )]
     NoRuntime(#[source] grafton_ndi::Error),
+    #[error("NDI gives no stream the port {0}, only those from {first} to {last}", first = PORTS.start(), last = PORTS.end())]
+    Port(u16),
     #[error("the NDI stream {name:?} cannot be opened: {source}")]
     Open {
         name: String,
@@ -45,7 +48,7 @@ impl Frame<'_> {
     }
 }
 
-/// Loads the runtime: `library` when given, otherwise the installed one (next to the program,
+/// Loads the runtime: `library` when given, with its whole path, otherwise the installed one (next to the program,
 /// `NDI_RUNTIME_DIR_V6`, system). Returns the text of its version too. What the library tells is in
 /// our log from then on.
 pub fn start(library: Option<&Path>) -> Result<(Ndi, String), NdiError> {
@@ -69,15 +72,19 @@ pub struct Stream {
 }
 
 impl Stream {
-    /// Opens the source `name` with `fps` pictures a second. Its receivers find it at `port` again;
-    /// when somebody else still holds that one, it gets the next free one. The runtime is `library`
-    /// when given, otherwise the installed one.
+    /// Opens the source `name` with `fps` pictures a second. Its receivers find it at `port` again,
+    /// one of [`PORTS`]; when somebody else still holds that one, it gets the next free one, and the
+    /// log says so. The runtime is `library` when given, with its whole path, otherwise the installed
+    /// one.
     pub fn open(
         name: &str,
         port: Option<u16>,
         fps: u32,
         library: Option<&Path>,
     ) -> Result<Stream, NdiError> {
+        if let Some(port) = port.filter(|port| !PORTS.contains(port)) {
+            return Err(NdiError::Port(port));
+        }
         let (ndi, runtime) = start(library)?;
         let open = |source| NdiError::Open {
             name: name.into(),
@@ -89,6 +96,12 @@ impl Stream {
             .clock_video(false)
             .clock_audio(false);
         let _apart = Apart::before(port.unwrap_or(0));
+        if let Some(port) = port.filter(|&port| !is_free(port)) {
+            warn!(
+                name,
+                port, "somebody else holds the port of this stream, it gets another one"
+            );
+        }
         let sender = Sender::new(&ndi, &options).map_err(open)?;
         Ok(Stream {
             sender,
@@ -147,9 +160,19 @@ mod tests {
     }
 
     #[test]
+    fn a_port_that_ndi_does_not_deal_out_is_an_error() {
+        for port in [0, 5960, 6061] {
+            let error = Stream::open("TEST", Some(port), 60, None).err().unwrap();
+            assert!(matches!(error, NdiError::Port(p) if p == port));
+            let text = error.to_string();
+            assert!(text.contains("from 5961 to 6060"), "{text}");
+        }
+    }
+
+    #[test]
     fn a_missing_runtime_is_an_error_that_says_what_to_do() {
         let nowhere = std::env::temp_dir().join("ndi-stream-none-here/libndi.so.6");
-        let error = Stream::open("TEST", None, 60, Some(&nowhere))
+        let error = Stream::open("TEST", Some(6060), 60, Some(&nowhere))
             .err()
             .unwrap();
         assert!(matches!(error, NdiError::NoRuntime(_)));

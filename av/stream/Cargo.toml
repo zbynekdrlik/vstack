@@ -14,12 +14,10 @@ thiserror = "2"
 tracing = "0.1"
 
 [dev-dependencies]
+# The tests open it in the place of NDI. As an example of this crate it would not be there with
+# `--all-targets`, which makes a test of each example.
+ndi-stand-in = { path = "stand-in" }
 tracing-subscriber = "0.3"
-
-# The tests load it in the place of NDI.
-[[example]]
-name = "stand_in"
-crate-type = ["cdylib"]
 
 [lints.rust]
 unsafe_code = "deny"

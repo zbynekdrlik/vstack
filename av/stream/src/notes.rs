@@ -81,12 +81,10 @@ mod tests {
         String::from_utf8(log.0.lock().unwrap().clone()).unwrap()
     }
 
-    /// `examples/stand_in.rs`, which is built with the tests.
+    /// `stand-in`, which is built with the tests.
     fn stand_in() -> PathBuf {
-        let name = format!("examples/{DLL_PREFIX}stand_in{DLL_SUFFIX}");
-        let tests = std::env::current_exe().unwrap();
-        let mut built = tests.ancestors().map(|folder| folder.join(&name));
-        built.find(|library| library.exists()).expect(&name)
+        let name = format!("{DLL_PREFIX}ndi_stand_in{DLL_SUFFIX}");
+        std::env::current_exe().unwrap().with_file_name(name)
     }
 
     #[test]
