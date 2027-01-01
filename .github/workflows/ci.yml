@@ -394,16 +394,19 @@ jobs:
       - uses: taiki-e/install-action@cargo-nextest
       - name: Clippy
         run: cargo clippy -p spout-names -p spout-out -p spout-in -p layers -p ndi-stream --all-targets --locked -- -D warnings
-      # All of them, also after a failure: nothing else shows what is wrong on Windows.
+      # All of them, also after a failure, and every step: nothing else shows what is wrong on Windows.
       - name: The sender with a receiver
         run: cargo nextest run --locked -p spout-out --no-fail-fast
       # vstack#223: in this job for the sake of one start of Windows.
       - name: The receiver with a sender
+        if: ${{ !cancelled() }}
         run: cargo nextest run --locked -p spout-in --no-fail-fast
       - name: Layers on Direct3D 12
+        if: ${{ !cancelled() }}
         run: cargo nextest run --locked -p layers --no-fail-fast
       # A stand-in takes the place of NDI.
       - name: NDI streams
+        if: ${{ !cancelled() }}
         run: cargo nextest run --locked -p ndi-stream --no-fail-fast
 
   mutants-shard:

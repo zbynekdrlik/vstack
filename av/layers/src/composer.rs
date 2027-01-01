@@ -1,7 +1,7 @@
 //! Puts the layers together on the card.
 
 use crate::layer::{Form, What};
-use crate::numbers::{COLOUR, Raw, SHADOW, raw, seen, smaller};
+use crate::numbers::{COLOUR, Raw, SHADOW, part, raw, seen, smaller};
 use crate::rooms::Rooms;
 use crate::{Blend, Layer, LayerError, Picture, Place, Shadow, Share};
 use wgpu::util::DeviceExt;
@@ -236,7 +236,7 @@ impl Composer {
             share: Share::WHOLE,
             ..layer.clone()
         };
-        let (view, size) = self.blurred(encoder, &plain, 0.0, layer.look.blur, grain)?;
+        let (view, size) = self.blurred(encoder, &plain, &layer.place, layer.look.blur, grain)?;
         raw.kind = Form::Multiplied as u32;
         (raw.first, raw.last, raw.stored) = ([0.0; 2], size, size);
         Some(Draw {
@@ -268,12 +268,15 @@ impl Composer {
             turn,
         };
         seen(&place, self.canvas).then_some(())?;
+        let place = part(&place, self.canvas, around);
         let mut shape = layer.clone();
+        shape.place.left += shadow.right;
+        shape.place.top += shadow.down;
         shape.share = Share::WHOLE;
         shape.look = Default::default();
         shape.look.soft = layer.look.soft;
         let grain = smaller(around).unwrap_or(1.0);
-        let (view, size) = self.blurred(encoder, &shape, around, around, grain)?;
+        let (view, size) = self.blurred(encoder, &shape, &place, around, grain)?;
         let whole = Layer {
             look: Default::default(),
             ..layer.clone()
@@ -291,17 +294,17 @@ impl Composer {
         })
     }
 
-    /// Draws a layer by itself, without its turn and with so much room `around` it, and blurs it. One
+    /// Draws the `part` of the canvas where a layer is, by itself and without its turn, and blurs it. One
     /// point of the result is `grain` points of the canvas. Gives the result and its size.
     fn blurred(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         layer: &Layer,
-        around: f32,
+        part: &Place,
         blur: f32,
         grain: f32,
     ) -> Option<(wgpu::TextureView, [f32; 2])> {
-        let sides = [layer.place.width, layer.place.height].map(|side| side + 2.0 * around);
+        let sides = [part.width, part.height];
         // A layer that is much larger than the canvas is not blurred finer than the canvas shows it.
         let most = self.device.limits().max_texture_dimension_2d.min(4096) as f32;
         let grain = sides
@@ -309,8 +312,8 @@ impl Composer {
             .fold(grain, |grain, side| grain.max(side / most));
         let size = sides.map(|side| (side / grain).ceil().max(1.0) as u32);
         let place = Place {
-            left: around,
-            top: around,
+            left: layer.place.left - part.left,
+            top: layer.place.top - part.top,
             turn: 0.0,
             ..layer.place
         };

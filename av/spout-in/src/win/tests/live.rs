@@ -1,6 +1,6 @@
 //! The whole way of a picture: shared by Direct3D 11, drawn by wgpu.
 
-use super::help::{TestSender, device, fill, sender, sender_of, texture};
+use super::help::{TestSender, device, fill, sender, sender_of, sender_with, texture};
 use crate::win::{Live, LiveError, Seen};
 use spout_names::Entry;
 use std::sync::mpsc::{self, TryRecvError};
@@ -96,7 +96,8 @@ impl Card {
 /// Looks until the sender's next picture is there.
 fn arrives(live: &mut Live) {
     let before = live.newest();
-    for _ in 0..20_000 {
+    let begin = Instant::now();
+    while begin.elapsed() < Duration::from_secs(30) {
         live.look().unwrap();
         if live.newest() != before {
             return;
@@ -309,6 +310,7 @@ fn an_entry_that_cannot_be_read_is_no_sender() {
     fill(&ctx, &s.tex, 320, 180, 90);
     let mut live = Live::follow(&card.device, "live-odd").unwrap();
     arrives(&mut live);
+    let tex = s.tex.clone();
     drop(s);
     let event = unsafe { CreateEventA(None, true, false, s!("live-odd")) }.unwrap();
     for _ in 0..3 {
@@ -316,8 +318,8 @@ fn an_entry_that_cannot_be_read_is_no_sender() {
     }
     assert!(live.newest().is_some());
     unsafe { CloseHandle(event) }.unwrap();
-    let s = sender(&dev, "live-odd", 320, 180);
-    fill(&ctx, &s.tex, 320, 180, 180);
+    // The same picture in the same texture is a new one: it was closed meanwhile.
+    let _s = sender_with("live-odd", tex);
     arrives(&mut live);
 }
 

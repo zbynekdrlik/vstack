@@ -1,6 +1,6 @@
 //! What the reader finds in a shared texture. They need no entry and no lock.
 
-use super::help::{device, fill, texture, texture_of};
+use super::help::{device, fill, finish, texture, texture_of};
 use crate::win::reader::{Probe, Reader};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -53,10 +53,12 @@ impl Shared {
         self.poll_then(|| ())
     }
 
-    /// `copied`: what happens as soon as the reader has its copy.
+    /// `copied`: what happens as soon as the reader has its copy. Until the card has made it, nobody may
+    /// write: it knows the texture of the sender and the one that the reader has opened as two.
     fn poll_then(&mut self, copied: impl Fn()) -> Probe {
         for _ in 0..10_000 {
             let done = || {
+                finish(&self.device, &self.context);
                 copied();
                 Ok(true)
             };
