@@ -431,6 +431,30 @@ mod tests {
         assert_eq!(player.missed(), 2);
     }
 
+    /// At a time that is over for every picture the thread would give them as fast as they are taken.
+    #[test]
+    fn so_many_pictures_as_go_round_are_taken_at_once() {
+        let (tell, news) = channel();
+        let (empty, _empties) = channel();
+        let mut player = Player::new(Arc::new(AtomicU64::new(0)), news, empty);
+        let facts = Facts {
+            size: [1, 1],
+            kind: Kind::Plain,
+            count: 100,
+            seconds: 10.0,
+        };
+        tell.send(News::Open(facts)).unwrap();
+        for number in 0..2 * PLAYING as u64 {
+            let words = vec![number as u32];
+            tell.send(News::Read(number, Picture { words }, Ok(())))
+                .unwrap();
+        }
+        for last in [PLAYING, 2 * PLAYING] {
+            assert!(player.go(f64::INFINITY));
+            assert_eq!(player.picture().unwrap().words, [last as u32 - 1]);
+        }
+    }
+
     /// A thread that is gone reads nothing any more, and nobody would know.
     #[test]
     fn a_thread_that_ended_is_told() {
@@ -442,6 +466,35 @@ mod tests {
         drop(tell);
         player.go(0.1);
         assert!(player.trouble().unwrap().ends_with("has ended"));
+    }
+
+    #[test]
+    fn why_a_thread_ended_is_told_and_no_older_trouble() {
+        let facts = Facts {
+            size: [1, 1],
+            kind: Kind::Plain,
+            count: 100,
+            seconds: 10.0,
+        };
+        let damaged = || News::Read(0, Picture::default(), Err("damaged".into()));
+        for (told, expected) in [
+            (vec![News::Failed("no film".into())], "no film"),
+            (
+                vec![News::Open(facts), damaged()],
+                "the thread that reads a film has ended",
+            ),
+        ] {
+            let (tell, news) = channel();
+            let (empty, _empties) = channel();
+            let mut player = Player::new(Arc::new(AtomicU64::new(0)), news, empty);
+            for news in told {
+                tell.send(news).unwrap();
+            }
+            drop(tell);
+            player.go(0.0);
+            player.go(0.01);
+            assert_eq!(player.trouble(), Some(expected));
+        }
     }
 
     #[test]

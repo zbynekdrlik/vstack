@@ -491,7 +491,7 @@ fn nothing_larger_than_64_megabytes_is_taken_into_the_memory() {
 
 /// A damaged number must not take the memory of the whole computer.
 #[test]
-fn a_film_has_no_more_pictures_than_a_day_has() {
+fn a_damaged_number_of_pictures_takes_no_memory() {
     const MOST: u32 = 1 << 22;
     let count = |count: u32| {
         let mut bytes = small().0.bytes();
