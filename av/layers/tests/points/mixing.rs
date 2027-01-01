@@ -127,6 +127,77 @@ fn a_mode_counts_only_where_both_cover_something() {
     seen.is(20, 10, grey(92));
 }
 
+/// Its share and what it covers count before the larger number is taken.
+#[test]
+fn the_lighter_one_is_looked_for_after_the_share() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let half = |layer| Layer {
+        share: Share::of(1, 2),
+        ..layer
+    };
+    let white = || half(with(Lighten, flat(WHITE)));
+    for (under, wanted) in [(51, 128), (204, 204)] {
+        let seen = card.draw(Ground::Black, &[flat(grey(under)), white()]);
+        seen.is(20, 10, grey(wanted));
+    }
+    // Two halves cover three quarters, but the larger number of both is a half.
+    let seen = card.draw(Ground::Nothing, &[half(flat(WHITE)), white()]);
+    seen.is(20, 10, [128, 128, 128, 191]);
+}
+
+/// White changes nothing when it is multiplied, wherever it lies and however it is made. What was not
+/// there to be read would be seen as white.
+#[test]
+fn a_mode_finds_all_that_lies_under_it() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let white = card.picture([8, 8], Form::Opaque, |_, _| WHITE);
+    let turned = |left, top, width, height, turn| Place {
+        turn,
+        ..place(left, top, width, height)
+    };
+    let all = [0.0, 0.0, 64.0, 32.0];
+    let windows = [
+        all,
+        [16.0, 8.0, 32.0, 16.0],
+        // Another scale across than down, and it hangs over two edges.
+        [-16.0, 8.0, 48.0, 40.0],
+    ]
+    .map(|to| Window { from: all, to });
+    for at in [
+        ALL,
+        turned(3.3, 4.7, 11.5, 6.2, 0.0),
+        turned(-20.0, -9.0, 40.0, 22.0, 0.0),
+        turned(50.0, 20.0, 40.0, 40.0, 0.0),
+        turned(12.0, 12.0, 40.0, 4.0, 90.0),
+        turned(20.0, 4.0, 24.0, 24.0, 45.0),
+        turned(-8.0, 10.0, 70.0, 6.0, -30.0),
+        turned(-300.0, -300.0, 700.0, 700.0, 10.0),
+    ] {
+        for blur in [0.0, 3.0] {
+            let look = Look {
+                blur,
+                ..Default::default()
+            };
+            let one = Layer {
+                look,
+                ..layer(white.clone(), at)
+            };
+            for window in windows {
+                let (under, over) = ([flat(grey(204))], [with(Multiply, one.clone())]);
+                let both = [(window, &under[..]), (window, &over[..])];
+                let seen = card.windows(Ground::Black, &both);
+                let plain = card.windows(Ground::Black, &both[..1]);
+                let far = seen.0.iter().flatten().zip(plain.0.iter().flatten());
+                let far = far.map(|(a, b)| a.abs_diff(*b)).max();
+                // An edge is rounded twice.
+                assert!(far <= Some(1), "{far:?} {at:?} {blur} {window:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_mode_reads_all_that_was_drawn_before_it() {
     let card = card();
@@ -232,6 +303,9 @@ fn a_hue_goes_round_the_circle() {
         (RED, 240.0, BLUE),
         (RED, -120.0, BLUE),
         (RED, 480.0, GREEN),
+        (RED, 360_120.0, GREEN),
+        (RED, f32::INFINITY, RED),
+        (RED, f32::NAN, RED),
         (GREEN, 120.0, BLUE),
         (BLUE, 120.0, RED),
         // The same numbers at other places.

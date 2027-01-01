@@ -47,11 +47,34 @@ fn a_layer_is_seen_where_its_mask_is_bright_and_covers() {
             drawn.is(0, 0, [seen; 4]);
         }
     }
+    // One with red alone is a picture in grey.
+    for (light, seen) in [(0, 0), (102, 102), (255, 255)] {
+        let layers = [masked(flat(WHITE), single(card, light), WHOLE, false)];
+        card.draw(Ground::Nothing, &layers).is(20, 10, [seen; 4]);
+    }
     // A colour can be one too.
     for (inverted, seen) in [(false, 102), (true, 153)] {
         let layers = [masked(flat(WHITE), colour(grey), WHOLE, inverted)];
         card.draw(Ground::Nothing, &layers).is(20, 10, [seen; 4]);
     }
+}
+
+/// A texture that has only one number for each point, all of them the same.
+fn single(card: &Card, light: u8) -> Picture {
+    let usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST;
+    let texture = card.texture([4, 4], TextureFormat::R8Unorm, usage);
+    let layout = wgpu::TexelCopyBufferLayout {
+        offset: 0,
+        bytes_per_row: Some(4),
+        rows_per_image: None,
+    };
+    card.queue.write_texture(
+        texture.as_image_copy(),
+        &[light; 16],
+        layout,
+        texture.size(),
+    );
+    Picture::new(&texture, [4, 4], Form::Opaque).unwrap()
 }
 
 /// The left half of what is stored is the picture, and only its first point is white.
@@ -162,6 +185,14 @@ fn the_edges_of_a_mask_are_smooth() {
     let whole = card.draw(Ground::Black, &[masked(one(), colour(WHITE), WHOLE, false)]);
     let plain = card.draw(Ground::Black, &[one()]);
     assert_eq!(whole.0, plain.0);
+    // A side that was reckoned can miss the edge by a hair.
+    let nearly = Cut {
+        left: 1e-7,
+        right: 1.0 - 1e-7,
+        ..WHOLE
+    };
+    let layers = [masked(one(), colour(WHITE), nearly, false)];
+    assert_eq!(card.draw(Ground::Black, &layers).0, plain.0);
     let at = Cut {
         right: 0.5,
         ..WHOLE
@@ -272,6 +303,27 @@ fn a_shadow_has_the_shape_that_the_mask_leaves() {
             };
             seen.is(x, y, wanted);
         }
+    }
+}
+
+/// A grey mask leaves as much of the shadow as of the layer, and not less.
+#[test]
+fn a_shadow_is_masked_once() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    for blur in [0.0, 3.0] {
+        let look = Look {
+            shadow: shadow(blur, [1.0; 3]).map(|one| Shadow { right: 32.0, ..one }),
+            ..Default::default()
+        };
+        let one = Layer {
+            look,
+            ..layer(colour(WHITE), place(0.0, 0.0, 32.0, 32.0))
+        };
+        let layers = [masked(one, single(card, 102), WHOLE, false)];
+        let seen = card.draw(Ground::Nothing, &layers);
+        seen.is(16, 16, [102; 4]);
+        seen.is(48, 16, [102; 4]);
     }
 }
 
