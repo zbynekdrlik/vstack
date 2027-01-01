@@ -147,7 +147,7 @@ fn the_lighter_one_is_looked_for_after_the_share() {
 }
 
 /// White changes nothing when it is multiplied, wherever it lies and however it is made. What was not
-/// there to be read would be seen as white.
+/// there to be read would be seen as white, or as the grey of the case before.
 #[test]
 fn a_mode_finds_all_that_lies_under_it() {
     let card = card();
@@ -165,8 +165,16 @@ fn a_mode_finds_all_that_lies_under_it() {
         [-16.0, 8.0, 48.0, 40.0],
     ]
     .map(|to| Window { from: all, to });
+    let tall = Window {
+        from: [0.0, 0.0, 64.0, 320.0],
+        to: all,
+    };
+    let windows = [windows[0], windows[1], windows[2], tall];
+    let mut number = 0;
     for at in [
         ALL,
+        // Seen in the tall window alone.
+        turned(12.0, 144.5, 40.0, 40.0, 45.0),
         turned(3.3, 4.7, 11.5, 6.2, 0.0),
         turned(-20.0, -9.0, 40.0, 22.0, 0.0),
         turned(50.0, 20.0, 40.0, 40.0, 0.0),
@@ -185,7 +193,9 @@ fn a_mode_finds_all_that_lies_under_it() {
                 ..layer(white.clone(), at)
             };
             for window in windows {
-                let (under, over) = ([flat(grey(204))], [with(Multiply, one.clone())]);
+                number += 1;
+                let under = grey(60 + (number * 67 % 190) as u8);
+                let (under, over) = ([flat(under)], [with(Multiply, one.clone())]);
                 let both = [(window, &under[..]), (window, &over[..])];
                 let seen = card.windows(Ground::Black, &both);
                 let plain = card.windows(Ground::Black, &both[..1]);

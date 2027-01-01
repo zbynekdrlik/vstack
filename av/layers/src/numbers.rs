@@ -585,21 +585,28 @@ mod tests {
 
     #[test]
     fn only_what_a_layer_can_reach_is_copied() {
+        let find = |canvas, at: &Place, to| {
+            let layer = Layer {
+                picture: Picture::colour([1.0; 3]),
+                ..Default::default()
+            };
+            reached(&raw(&layer, &View { canvas, to }, at).unwrap(), to)
+        };
         let all = [0.0, 0.0, 64.0, 32.0];
         // At the right half of a target, twice as large across.
         let large = [64.0, 8.0, 128.0, 32.0];
         for (at, to, wanted) in [
-            // Two points more on every side.
+            // Its edge covers half a point more, and there is one more on every side.
             (place(10.0, 8.0, 16.0, 4.0, 0.0), all, Some([8, 6, 20, 8])),
-            (place(10.5, 8.5, 16.0, 4.0, 0.0), all, Some([8, 6, 21, 9])),
-            (place(10.5, 8.5, 16.0, 4.0, 180.0), all, Some([8, 6, 21, 9])),
-            (place(10.5, 8.5, 16.0, 4.0, 90.0), all, Some([14, 0, 9, 21])),
+            (place(10.7, 8.7, 16.0, 4.0, 0.0), all, Some([9, 7, 20, 8])),
+            (place(10.7, 8.7, 16.0, 4.0, 180.0), all, Some([9, 7, 20, 8])),
+            (place(10.7, 8.7, 16.0, 4.0, 90.0), all, Some([15, 1, 8, 20])),
             (
-                place(10.5, 8.5, 16.0, 4.0, -90.0),
+                place(10.7, 8.7, 16.0, 4.0, -90.0),
                 all,
-                Some([14, 0, 9, 21]),
+                Some([15, 1, 8, 20]),
             ),
-            // A square on its corner: 11.3 from its middle at 24.
+            // A square on its corner: 12 from its middle at 24.
             (
                 place(16.0, 8.0, 16.0, 16.0, 45.0),
                 all,
@@ -625,13 +632,12 @@ mod tests {
             (place(66.0, 8.0, 8.0, 8.0, 0.0), all, None),
             (place(8.0, -80.0, 8.0, 8.0, 0.0), all, None),
         ] {
-            let layer = Layer {
-                picture: Picture::colour([1.0; 3]),
-                ..Default::default()
-            };
-            let raw = raw(&layer, &View { canvas: CANVAS, to }, &at).unwrap();
-            assert_eq!(reached(&raw, to), wanted, "{at:?}");
+            assert_eq!(find(CANVAS, &at, to), wanted, "{at:?}");
         }
+        // Ten times smaller down than across. The edge of what is turned is then seven points of the
+        // canvas wide, across too.
+        let square = place(12.0, 144.5, 40.0, 40.0, 45.0);
+        assert_eq!(find([64.0, 320.0], &square, all), Some([0, 12, 64, 9]));
     }
 
     #[test]

@@ -52,6 +52,23 @@ fn a_layer_is_seen_where_its_mask_is_bright_and_covers() {
         let layers = [masked(flat(WHITE), single(card, light), WHOLE, false)];
         card.draw(Ground::Nothing, &layers).is(20, 10, [seen; 4]);
     }
+    // Brighter than white is white: the layer never covers more than all.
+    for (brighter, seen) in [(0x4000, 255), (0x3800, 128), (0xbc00, 0)] {
+        let usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST;
+        let texture = card.texture([1, 1], TextureFormat::R16Float, usage);
+        let (to, size) = (texture.as_image_copy(), texture.size());
+        let number = u16::to_le_bytes(brighter);
+        (card.queue).write_texture(to, &number, Default::default(), size);
+        let mask = Picture::new(&texture, [1, 1], Form::Opaque).unwrap();
+        let layers = [masked(flat(WHITE), mask, WHOLE, false)];
+        card.draw(Ground::Nothing, &layers).is(20, 10, [seen; 4]);
+        let half = Layer {
+            share: Share::of(1, 2),
+            ..layers[0].clone()
+        };
+        let seen = (f32::from(seen) / 2.0).round() as u8;
+        card.draw(Ground::Nothing, &[half]).is(20, 10, [seen; 4]);
+    }
     // A colour can be one too.
     for (inverted, seen) in [(false, 102), (true, 153)] {
         let layers = [masked(flat(WHITE), colour(grey), WHOLE, inverted)];
