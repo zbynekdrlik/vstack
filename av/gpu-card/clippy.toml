@@ -1,0 +1,4 @@
+# For this crate. A program that uses it does well to have the same lines.
+disallowed-methods = [
+  { path = "wgpu::Queue::submit", reason = "gpu_card::Card::submit gives the work to the card: software cards take turns there" },
+]

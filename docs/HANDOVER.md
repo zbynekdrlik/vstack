@@ -72,6 +72,8 @@ From wall-songs `885b8d2` (vstack#223, asked for by wall-bridge on the owner's w
 
 From wall-songs `3c1c78e` (vstack#223): `av/stream` (crate `ndi-stream`: pictures out over NDI from a program on Windows), wall-songs' `ws-ndi` without `route`, `sight`, `pulse` and `beat`, which stay there. New are the port that a stream can ask for, and that on Linux programs of different users share the turn, when they may read its file. Until wall-songs has taken it from the tag, a fault found in one of the copies goes on vstack#223.
 
+From wall-songs `5ab3f97` (vstack#223, cut out there in wall-songs#122): `av/gpu-card` (opens a graphics card through wgpu 31, the one that the program asks for, and brings the pictures drawn on it back while the next ones are drawn) and `av/lettering` (fonts, the distance fields of their letters, rows of a text and where every letter stands). New since then: a card that is lost in the middle of a wait is an error and no panic, a letter of more than 20 em (an error in its font) is left out, a text of size 0 has a place, and a `Still` refuses points outside of it. A program that uses them wants two things in its own workspace, which a dependency cannot bring along: the lines of `av/gpu-card/clippy.toml`, and `opt-level = 3` for `lettering` and `gpu-card` in `profile.dev.package`. Until wall-songs and wall-bridge have taken them from the tag, a fault found in one of the copies goes on vstack#223.
+
 ## Knowledge left in other projects
 
 - camera-box: camera-box#1487, `docs/genlock-sender-contract.md`.

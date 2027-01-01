@@ -1,0 +1,15 @@
+[package]
+name = "gpu-card"
+version.workspace = true
+edition = "2024"
+description = "Opens a graphics card through wgpu, and brings the pictures drawn on it back while the next ones are drawn (vstack#223, from wall-songs)"
+license.workspace = true
+publish = false
+
+[dependencies]
+png = "0.18"
+pollster = "0.4"
+thiserror = "2"
+# A part of the interface, as in `layers` and `spout-in`: wall-songs, wall-bridge and vswitcher use the same
+# one, so all of them move together, and it is agreed on a ticket first.
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "vulkan", "dx12"] }

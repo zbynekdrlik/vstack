@@ -1,0 +1,18 @@
+[package]
+name = "lettering"
+version.workspace = true
+edition = "2024"
+description = "Letters for a program that draws them itself: fonts, their distance fields, and where every letter of a text stands (vstack#223, from wall-songs)"
+license.workspace = true
+publish = false
+
+[dependencies]
+half = { version = "2", features = ["bytemuck"] }
+harfrust = "0.16"
+skrifa = "0.50"
+thiserror = "2"
+unicode-segmentation = "1"
+
+# cargo-llvm-cov sets it, and then the fields are measured on one thread.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage)"] }
