@@ -5,6 +5,9 @@ use film_source::{Film, Picture};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// Larger than every photo, so each comes with all its points.
+const WHOLE: [u32; 2] = [u32::MAX; 2];
+
 fn main() {
     let folder = std::env::args().nth(1).expect("scan FOLDER");
     let mut files = Vec::new();
@@ -40,7 +43,7 @@ fn find(folder: &Path, files: &mut Vec<PathBuf>) {
 }
 
 fn look(file: &Path) -> Result<String, String> {
-    let mut film = Film::open(file)?;
+    let mut film = Film::open(file, WHOLE)?;
     let facts = film.facts();
     let mut picture = Picture::default();
     for number in [0, facts.count as u64 / 2] {

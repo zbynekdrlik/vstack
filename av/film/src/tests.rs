@@ -8,6 +8,9 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+/// Only the size of a photo depends on it.
+const CANVAS: [u32; 2] = [1920, 1080];
+
 /// Packs as the codec does, and counts which steps it took.
 #[derive(Default)]
 struct Packer {
@@ -293,7 +296,7 @@ fn small() -> (Loop, Vec<Vec<u32>>) {
 fn every_picture_of_a_file_is_read_and_then_it_begins_again() {
     let (film, words) = small();
     let file = Temporary::new("small", &film.bytes());
-    let mut film = Film::open(&file.0).unwrap();
+    let mut film = Film::open(&file.0, CANVAS).unwrap();
     let facts = film.facts();
     assert_eq!((facts.size, facts.stored()), ([24, 20], [32, 32]));
     assert_eq!(
@@ -323,7 +326,7 @@ fn a_loop_with_transparency_is_read() {
         ],
     };
     let file = Temporary::new("transparent", &film.bytes());
-    let mut film = Film::open(&file.0).unwrap();
+    let mut film = Film::open(&file.0, CANVAS).unwrap();
     assert_eq!(film.facts().kind, Kind::Bc3);
     let mut picture = Picture::default();
     for number in [0, 1] {
@@ -339,7 +342,7 @@ fn a_file_that_is_no_loop_for_here_is_told_with_its_name() {
     let (film, _) = small();
     let why = |name: &str, bytes: &[u8]| {
         let file = Temporary::new(name, bytes);
-        let why = Film::open(&file.0).unwrap_err();
+        let why = Film::open(&file.0, CANVAS).unwrap_err();
         assert!(why.contains(&format!("{name}.mov: ")), "{why}");
         why
     };
@@ -366,11 +369,14 @@ fn a_file_that_is_no_loop_for_here_is_told_with_its_name() {
         pictures: vec![plain(Kind::Bc1, &alike([8192, 16], 7))],
     };
     let file = Temporary::new("widest", &widest.bytes());
-    assert_eq!(Film::open(&file.0).unwrap().facts().size, [8192, 16]);
+    assert_eq!(
+        Film::open(&file.0, CANVAS).unwrap().facts().size,
+        [8192, 16]
+    );
     let mut foreign = film;
     foreign.pictures[0][..4].copy_from_slice(b"6CGY");
     assert!(why("packing", &foreign.bytes()).ends_with("nobody here knows"));
-    let missing = Film::open(&std::env::temp_dir().join("film-source-none.mov"));
+    let missing = Film::open(&std::env::temp_dir().join("film-source-none.mov"), CANVAS);
     assert!(missing.unwrap_err().contains("film-source-none.mov: "));
 }
 
@@ -541,26 +547,33 @@ fn a_damaged_head_never_ends_the_program() {
     }
 }
 
-/// The wall waits while a photo goes to the graphics card, and its lines would flicker there.
+/// Lines of black and white: seen from afar they are grey.
+fn striped(name: &str, [width, height]: [u32; 2]) -> Temporary {
+    let file = format!("film-source-{}-{name}.png", std::process::id());
+    let file = Temporary(std::env::temp_dir().join(file));
+    let line = |_, y: u32| image::Luma([if y.is_multiple_of(2) { 0 } else { 255 }]);
+    let photo = image::GrayImage::from_fn(width, height, line);
+    photo.save(&file.0).unwrap();
+    file
+}
+
+/// Whoever draws waits while a photo goes to the graphics card, and its lines would flicker there.
 #[test]
-fn a_photo_has_no_more_points_than_the_wall_needs() {
-    let folder = std::env::temp_dir();
-    for (name, size, expected) in [
-        ("large", [4800, 3600], [1920, 1440]),
-        // It fills the wall with its shorter side.
-        ("wide", [4320, 1620], [2880, 1080]),
-        ("tall", [2400, 3000], [1920, 2400]),
-        ("low", [4000, 900], [4000, 900]),
-        ("fitting", [1920, 1080], [1920, 1080]),
+fn a_photo_has_no_more_points_than_the_canvas_needs() {
+    let wall = [192, 108];
+    for (name, size, canvas, expected) in [
+        ("large", [480, 360], wall, [192, 144]),
+        // It fills the canvas with its shorter side.
+        ("wide", [432, 162], wall, [288, 108]),
+        ("tall", [240, 300], wall, [192, 240]),
+        ("low", [400, 90], wall, [400, 90]),
+        ("fitting", [192, 108], wall, [192, 108]),
+        // The same photo for a canvas of another form.
+        ("for-a-strip", [480, 360], [258, 36], [258, 194]),
+        ("whole", [480, 360], [u32::MAX; 2], [480, 360]),
     ] {
-        let file = format!("film-source-{}-{name}.png", std::process::id());
-        let file = Temporary(folder.join(file));
-        let [width, height] = size;
-        // Lines of black and white: seen from afar they are grey.
-        let line = |_, y: u32| image::Luma([if y.is_multiple_of(2) { 0 } else { 255 }]);
-        let photo = image::GrayImage::from_fn(width, height, line);
-        photo.save(&file.0).unwrap();
-        let mut film = Film::open(&file.0).unwrap();
+        let file = striped(name, size);
+        let mut film = Film::open(&file.0, canvas).unwrap();
         assert_eq!(film.facts().size, expected, "{name}");
         let mut picture = Picture::default();
         film.read(0, &mut picture).unwrap();
@@ -574,6 +587,14 @@ fn a_photo_has_no_more_points_than_the_wall_needs() {
 }
 
 #[test]
+fn a_player_knows_the_canvas_of_a_photo() {
+    let file = striped("played", [480, 360]);
+    let mut player = Player::open(&file.0, [96, 54]).unwrap();
+    until("it is never ready", || player.is_ready());
+    assert_eq!(player.facts().unwrap().size, [96, 72]);
+}
+
+#[test]
 fn a_photo_is_a_loop_of_one_picture() {
     let points = [[255, 0, 0, 255], [0, 128, 0, 64], [1, 2, 3, 0]];
     let folder = std::env::temp_dir();
@@ -583,7 +604,7 @@ fn a_photo_is_a_loop_of_one_picture() {
         .save_with_format(&path, image::ImageFormat::Png)
         .unwrap();
     let file = Temporary(path);
-    let mut film = Film::open(&file.0).unwrap();
+    let mut film = Film::open(&file.0, CANVAS).unwrap();
     let facts = film.facts();
     assert_eq!((facts.size, facts.stored()), ([3, 1], [3, 1]));
     assert_eq!((facts.kind, facts.number(1e9)), (Kind::Plain, 0));
@@ -591,7 +612,7 @@ fn a_photo_is_a_loop_of_one_picture() {
     film.read(7, &mut picture).unwrap();
     assert_eq!(picture.words, points.map(u32::from_le_bytes));
     std::fs::write(&file.0, "no photo").unwrap();
-    let why = Film::open(&file.0).unwrap_err();
+    let why = Film::open(&file.0, CANVAS).unwrap_err();
     assert!(why.contains("photo.PNG: "), "{why}");
 }
 
@@ -621,7 +642,7 @@ fn number(player: &Player) -> Option<u32> {
 #[test]
 fn a_loop_plays_by_the_time_and_goes_round() {
     let file = Temporary::new("plays", &hundred().bytes());
-    let mut player = Player::open(&file.0).unwrap();
+    let mut player = Player::open(&file.0, CANVAS).unwrap();
     until("it is never ready", || player.is_ready());
     assert_eq!(player.facts().unwrap().count, 100);
     assert_eq!(number(&player), None, "it has not started");
@@ -643,7 +664,7 @@ fn a_loop_plays_by_the_time_and_goes_round() {
 fn a_loop_that_plays_is_read_ahead() {
     let file = Temporary::new("ahead", &hundred().bytes());
     let ready = || {
-        let mut player = Player::open(&file.0).unwrap();
+        let mut player = Player::open(&file.0, CANVAS).unwrap();
         until("it is never ready", || player.is_ready());
         player
     };
@@ -658,7 +679,7 @@ fn a_loop_that_plays_is_read_ahead() {
 #[test]
 fn a_loop_goes_on_after_a_jump() {
     let file = Temporary::new("jump", &hundred().bytes());
-    let mut player = Player::open(&file.0).unwrap();
+    let mut player = Player::open(&file.0, CANVAS).unwrap();
     until("it is never ready", || player.has_next());
     player.go(0.0);
     // Over far more than what is read ahead. Whether it comes in time is up to the disk.
@@ -674,7 +695,7 @@ fn a_damaged_picture_leaves_the_one_before_it() {
     let mut film = hundred();
     film.pictures[1] = with_head(Kind::Bc1, false, &[1, 2, 3]);
     let file = Temporary::new("damaged", &film.bytes());
-    let mut player = Player::open(&file.0).unwrap();
+    let mut player = Player::open(&file.0, CANVAS).unwrap();
     until("the trouble is not told", || {
         player.go(0.15);
         player.trouble().is_some()
@@ -689,7 +710,11 @@ fn a_damaged_picture_leaves_the_one_before_it() {
 
 #[test]
 fn a_loop_that_is_not_there_is_told() {
-    let mut player = Player::open(&std::env::temp_dir().join("film-source-nowhere.mov")).unwrap();
+    let mut player = Player::open(
+        &std::env::temp_dir().join("film-source-nowhere.mov"),
+        CANVAS,
+    )
+    .unwrap();
     until("the trouble is not told", || {
         assert!(!player.go(1.0));
         player.trouble().is_some()

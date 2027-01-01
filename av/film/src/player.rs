@@ -36,8 +36,9 @@ pub struct Player {
 }
 
 impl Player {
-    /// Opens the file and reads its first pictures, both on the new thread.
-    pub fn open(path: &Path) -> Result<Player, String> {
+    /// Opens the file for a canvas of so many points, as [`Film::open`] does, and reads its first
+    /// pictures, both on the new thread.
+    pub fn open(path: &Path, canvas: [u32; 2]) -> Result<Player, String> {
         let (tell, news) = channel();
         let (empty, empties) = channel();
         for _ in 0..PREPARED {
@@ -46,7 +47,7 @@ impl Player {
         let wanted = Arc::new(AtomicU64::new(0));
         let (path, by) = (path.to_path_buf(), wanted.clone());
         let thread = std::thread::Builder::new().name("loop".into());
-        let running = thread.spawn(move || read(path, &by, &tell, &empties));
+        let running = thread.spawn(move || read(path, canvas, &by, &tell, &empties));
         running.map_err(|e| format!("a loop cannot be read: {e}"))?;
         Ok(Player {
             facts: None,
@@ -166,8 +167,14 @@ impl Player {
 }
 
 /// Reads until nobody wants the pictures any more.
-fn read(path: PathBuf, wanted: &AtomicU64, tell: &Sender<News>, empties: &Receiver<Picture>) {
-    let mut film = match Film::open(&path) {
+fn read(
+    path: PathBuf,
+    canvas: [u32; 2],
+    wanted: &AtomicU64,
+    tell: &Sender<News>,
+    empties: &Receiver<Picture>,
+) {
+    let mut film = match Film::open(&path, canvas) {
         Ok(film) => film,
         Err(why) => {
             warn!(why, "a loop cannot be opened");

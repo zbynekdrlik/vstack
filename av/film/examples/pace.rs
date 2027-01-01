@@ -6,6 +6,9 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
+/// Larger than every photo, so each comes with all its points.
+const WHOLE: [u32; 2] = [u32::MAX; 2];
+
 fn main() -> Result<(), String> {
     let mut files: Vec<PathBuf> = Vec::new();
     let mut raw = None;
@@ -18,7 +21,7 @@ fn main() -> Result<(), String> {
         }
     }
     for path in files {
-        let mut film = match Film::open(&path) {
+        let mut film = match Film::open(&path, WHOLE) {
             Ok(film) => film,
             Err(e) => {
                 println!("FAILED {e}");

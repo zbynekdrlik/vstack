@@ -1,6 +1,6 @@
 //! A small picture of a loop, to choose it by. The processor makes it: of a block of 4 x 4 points
 //! only the average light is needed, and that is a few additions. So a thousand loops can be
-//! looked at without the graphics card, which is busy with the wall.
+//! looked at without the graphics card, which is busy with what the audience sees.
 
 use crate::{Facts, Kind, Picture};
 use std::ops::Range;
@@ -14,7 +14,7 @@ pub struct Small {
 
 impl Picture {
     /// The picture in another size, which is best much smaller than its own. It covers all of it;
-    /// what is too much on two of its sides is cut off, as on the wall.
+    /// what is too much on two of its sides is cut off.
     pub fn small(&self, facts: Facts, size: [u32; 2]) -> Small {
         let side = facts.kind.side();
         let line = (facts.stored()[0] / side) as usize;

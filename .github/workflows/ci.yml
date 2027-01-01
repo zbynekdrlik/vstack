@@ -111,6 +111,8 @@ jobs:
       # The rules of the sender; what asks Windows runs in `Spout on Windows` (vstack#220).
       - name: Test (spout-out)
         run: cargo nextest run --locked -p spout-out
+      - name: Run tests (film-source)
+        run: cargo nextest run --locked -p film-source --all-features
       - name: Run tests (card-encode)
         run: cargo nextest run --locked -p card-encode --all-features
       - name: Run tests (card-compute)

@@ -1,5 +1,5 @@
 //! The head of a QuickTime file: where its pictures are. Only what a loop needs, and nothing in a
-//! damaged file may end the program: it draws for the wall.
+//! damaged file may end the program: it draws for an audience.
 
 use std::io::{Read, Seek, SeekFrom};
 

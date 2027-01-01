@@ -2,7 +2,7 @@
 //! that was a short way before. What to do next is told by two bits, sixteen of them in a word
 //! that stands in the stream where the first of them is needed.
 
-/// A packed picture that does not make sense. The one before it stays on the wall.
+/// A packed picture that does not make sense. The one before it stays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Broken;
 
