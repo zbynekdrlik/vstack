@@ -1,36 +1,35 @@
 //! Locks that a dead program left behind, and those that a living one keeps.
 
-use super::super::list::Handle;
 use super::super::lock::{holder, holder_of_the_list, End, Sentinel};
 use super::*;
 use crate::lock::Holder;
-use crate::names::{lock_of, LIST};
 use crate::state::PATIENCE;
+use spout_names::{lock_of, lock_of_the_picture, LIST};
 use std::sync::mpsc::{channel, Sender as Tell};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::core::HSTRING;
-use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::core::{Owned, HSTRING};
+use windows::Win32::Foundation::{HANDLE, WAIT_ABANDONED, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
 /// Opens the lock, or makes it as Spout does.
-fn open(name: &str) -> Handle {
-    // SAFETY: the name lives as long as the call.
-    Handle(unsafe { CreateMutexW(None, false, &HSTRING::from(name)) }.unwrap())
+fn open(name: &str) -> Owned<HANDLE> {
+    // SAFETY: the name lives as long as the call, and what is opened is only here.
+    unsafe { Owned::new(CreateMutexW(None, false, &HSTRING::from(name)).unwrap()) }
 }
 
-fn wait(lock: &Handle, limit_ms: u32) -> WAIT_EVENT {
+fn wait(lock: &Owned<HANDLE>, limit_ms: u32) -> WAIT_EVENT {
     // SAFETY: it is open.
-    unsafe { WaitForSingleObject(lock.0, limit_ms) }
+    unsafe { WaitForSingleObject(**lock, limit_ms) }
 }
 
-fn give(lock: &Handle) {
+fn give(lock: &Owned<HANDLE>) {
     // SAFETY: it is open.
-    unsafe { ReleaseMutex(lock.0) }.unwrap();
+    unsafe { ReleaseMutex(**lock) }.unwrap();
 }
 
 /// A lock that this thread has until it is dropped.
-pub struct Ours(Handle);
+pub struct Ours(Owned<HANDLE>);
 
 impl Ours {
     pub fn take(name: &str, limit_ms: u32) -> Ours {
@@ -85,7 +84,7 @@ impl Other {
 }
 
 /// Leaves a lock behind, as a program that died with it. It is there as long as what this returns.
-fn left_behind(name: &str) -> Handle {
+fn left_behind(name: &str) -> Owned<HANDLE> {
     let lock = open(name);
     Other::takes(name).dies();
     lock
@@ -162,7 +161,7 @@ fn the_picture_of_a_dead_program_is_given_back() {
     let picture = Rgba::waves(8, 8, 0);
     let mut sender = sender(name);
     sender.send(picture.picture()).unwrap();
-    let lock = of_the_picture(name);
+    let lock = lock_of_the_picture(name);
     let _open = left_behind(&lock);
     let next = Rgba::waves(8, 8, 1);
     assert!(sender.send(next.picture()).unwrap().left_out);
@@ -181,7 +180,7 @@ fn a_kept_picture_ends_the_sender_and_a_new_one_works() {
     let picture = Rgba::waves(8, 8, 0);
     let mut old = sender(name);
     old.send(picture.picture()).unwrap();
-    let other = Other::takes(&of_the_picture(name));
+    let other = Other::takes(&lock_of_the_picture(name));
     let start = Instant::now();
     let (time, why, holder) = refusal(&mut old, PATIENCE + 5);
     assert_eq!((time, why), (PATIENCE, KEPT));

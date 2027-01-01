@@ -1,0 +1,23 @@
+[package]
+name = "ndi-stream"
+version.workspace = true
+# It was written in this edition (wall-songs); the workspace has an older one.
+edition = "2024"
+description = "Pictures out over NDI from a program on Windows or Linux, from a thread that never holds up the drawing (vstack#223, from wall-songs)"
+license.workspace = true
+publish = false
+
+[dependencies]
+grafton-ndi = "3.1"
+libloading = "0.9"
+thiserror = "2"
+tracing = "0.1"
+
+[dev-dependencies]
+# The tests open it in the place of NDI. As an example of this crate it would not be there with
+# `--all-targets`, which makes a test of each example.
+ndi-stand-in = { path = "stand-in" }
+tracing-subscriber = "0.3"
+
+[lints.rust]
+unsafe_code = "deny"

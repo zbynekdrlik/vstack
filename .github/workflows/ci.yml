@@ -111,8 +111,17 @@ jobs:
       # The rules of the sender; what asks Windows runs in `Spout on Windows` (vstack#220).
       - name: Test (spout-out)
         run: cargo nextest run --locked -p spout-out
+      # The same for the receiver, and what both know of Spout (vstack#223).
+      - name: Run tests (spout-names)
+        run: cargo nextest run --locked -p spout-names
+      - name: Run tests (spout-in)
+        run: cargo nextest run --locked -p spout-in
+      - name: Run tests (layers)
+        run: cargo nextest run --locked -p layers
       - name: Run tests (film-source)
         run: cargo nextest run --locked -p film-source --all-features
+      - name: Run tests (ndi-stream)
+        run: cargo nextest run --locked -p ndi-stream
       - name: Run tests (card-encode)
         run: cargo nextest run --locked -p card-encode --all-features
       - name: Run tests (card-compute)
@@ -384,10 +393,18 @@ jobs:
           key: spout-windows
       - uses: taiki-e/install-action@cargo-nextest
       - name: Clippy
-        run: cargo clippy -p spout-out --all-targets --locked -- -D warnings
+        run: cargo clippy -p spout-names -p spout-out -p spout-in -p layers -p ndi-stream --all-targets --locked -- -D warnings
       # All of them, also after a failure: nothing else shows what is wrong on Windows.
       - name: The sender with a receiver
         run: cargo nextest run --locked -p spout-out --no-fail-fast
+      # vstack#223: in this job for the sake of one start of Windows.
+      - name: The receiver with a sender
+        run: cargo nextest run --locked -p spout-in --no-fail-fast
+      - name: Layers on Direct3D 12
+        run: cargo nextest run --locked -p layers --no-fail-fast
+      # A stand-in takes the place of NDI.
+      - name: NDI streams
+        run: cargo nextest run --locked -p ndi-stream --no-fail-fast
 
   mutants-shard:
     name: Mutation Testing (diff) shard ${{ matrix.shard }} of 0-7

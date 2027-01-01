@@ -14,13 +14,8 @@
 //! for the list, gets it when its holder ends, and gives it back at once.
 
 use crate::name::ACTIVE;
-use crate::names::{lock_of, LIST};
+use spout_names::{lock_of, lock_of_the_picture, LIST};
 use std::fmt;
-
-/// The lock of the pictures of a sender.
-pub(crate) fn of_the_picture(sender: &str) -> String {
-    format!("{sender}_SpoutAccessMutex")
-}
 
 /// All locks that a call for this sender can take.
 pub(crate) fn all_of(sender: &str) -> [String; 4] {
@@ -28,7 +23,7 @@ pub(crate) fn all_of(sender: &str) -> [String; 4] {
         lock_of(LIST),
         lock_of(ACTIVE),
         lock_of(sender),
-        of_the_picture(sender),
+        lock_of_the_picture(sender),
     ]
 }
 

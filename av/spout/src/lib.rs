@@ -51,8 +51,6 @@ mod card;
 #[cfg(any(windows, test))]
 mod lock;
 #[cfg(any(windows, test))]
-mod names;
-#[cfg(any(windows, test))]
 mod state;
 
 #[cfg(not(windows))]
@@ -72,7 +70,7 @@ pub use {
     // What `Sender::on` and `Sender::send_texture` take is of this version of it.
     ::windows,
     lock::Holder,
-    names::Entry,
+    spout_names::Entry,
     state::Registration,
     win::{entry, holder_of_the_list, senders, End, Sender, Sentinel},
 };

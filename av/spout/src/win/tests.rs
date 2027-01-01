@@ -9,12 +9,12 @@ mod help;
 mod locks;
 
 use super::*;
-use crate::names::{Entry, FIELD};
 use crate::state::LOOK;
 use help::{
     alone, drop_from_the_list, listed, received, shared, texture, there, warp, Fakes, Rgba, FULL,
 };
 use locks::Other;
+use spout_names::{Entry, FIELD};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_BC1_UNORM};
 
 const BGRA: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;

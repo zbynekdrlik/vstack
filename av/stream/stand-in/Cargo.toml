@@ -1,0 +1,11 @@
+[package]
+name = "ndi-stand-in"
+version.workspace = true
+edition = "2024"
+description = "A library in the place of NDI, for the tests of ndi-stream"
+license.workspace = true
+publish = false
+
+# The tests open the first one. Without the second cargo takes it for no dependency.
+[lib]
+crate-type = ["cdylib", "rlib"]

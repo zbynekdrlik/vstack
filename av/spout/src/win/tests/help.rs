@@ -1,8 +1,8 @@
 //! The other side: a receiver, and other programs that send.
 
 use super::super::{card, entry, senders};
-use crate::names::{Entry, FIELD, LIST};
 use crate::{picture, Picture};
+use spout_names::{Entry, FIELD, LIST};
 use std::ffi::{c_void, CString};
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 use windows::core::{s, PCSTR};

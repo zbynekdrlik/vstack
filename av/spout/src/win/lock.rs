@@ -2,15 +2,14 @@
 //! Why is said in [`crate::lock`].
 
 use super::failed;
-use super::list::Handle;
 use crate::lock::{owed, step, Holder, Step};
-use crate::names::{lock_of, LIST};
 use crate::SpoutError;
+use spout_names::{lock_of, LIST};
 use std::ffi::c_void;
 use std::sync::mpsc::{channel, Receiver};
 use std::thread::JoinHandle;
 use tracing::warn;
-use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::core::{Owned, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentThreadId, OpenMutexW, OpenProcess, QueryFullProcessImageNameW,
@@ -38,42 +37,44 @@ type Count = (i32, [u8; 4]);
 type Owner = [usize; 2];
 
 /// The lock with this name, if there is one.
-fn find(name: &str) -> Option<Handle> {
+fn find(name: &str) -> Option<Owned<HANDLE>> {
     let access = SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE;
-    // SAFETY: the name lives as long as the call.
-    let lock = unsafe { OpenMutexW(access, false, &HSTRING::from(name)) };
-    lock.ok().map(Handle)
+    // SAFETY: the name lives as long as the call, and what is opened is only here.
+    unsafe {
+        let lock = OpenMutexW(access, false, &HSTRING::from(name));
+        lock.ok().map(|lock| Owned::new(lock))
+    }
 }
 
-fn count(lock: &Handle) -> Option<Count> {
+fn count(lock: HANDLE) -> Option<Count> {
     #[repr(C)]
     #[derive(Default)]
     struct Basic(i32, [u8; 4]);
     let mut basic = Basic::default();
     let (to, size) = ((&raw mut basic).cast(), size_of::<Basic>() as u32);
     // SAFETY: an open lock, and room for the answer.
-    let status = unsafe { NtQueryMutant(lock.0, 0, to, size, std::ptr::null_mut()) };
+    let status = unsafe { NtQueryMutant(lock, 0, to, size, std::ptr::null_mut()) };
     (status >= 0).then_some((basic.0, basic.1))
 }
 
-fn owner(lock: &Handle) -> Option<Owner> {
+fn owner(lock: HANDLE) -> Option<Owner> {
     let mut owner = Owner::default();
     let (to, size) = ((&raw mut owner).cast(), size_of::<Owner>() as u32);
     // SAFETY: an open lock, and room for the answer.
-    let status = unsafe { NtQueryMutant(lock.0, 1, to, size, std::ptr::null_mut()) };
+    let status = unsafe { NtQueryMutant(lock, 1, to, size, std::ptr::null_mut()) };
     (status >= 0).then_some(owner)
 }
 
 /// Gives this lock back if the thread has it, as often as it does.
 pub(super) fn give_back(name: &str) {
     let Some(lock) = find(name) else { return };
-    let Some((count, [is_ours, ..])) = count(&lock) else {
+    let Some((count, [is_ours, ..])) = count(*lock) else {
         return;
     };
     let times = owed(count, is_ours != 0);
     for _ in 0..times {
         // SAFETY: this thread has it.
-        if let Err(e) = unsafe { ReleaseMutex(lock.0) } {
+        if let Err(e) = unsafe { ReleaseMutex(*lock) } {
             warn!(lock = name, error = %e, "a lock of Spout is not given back");
             return;
         }
@@ -92,7 +93,7 @@ pub(super) fn give_back_all(names: impl Iterator<Item = String>) {
 
 /// Who has this lock, if it is another thread than this one.
 pub(super) fn holder(name: &str) -> Option<Holder> {
-    let [process, thread] = owner(&find(name)?)?.map(|id| id as u32);
+    let [process, thread] = owner(*find(name)?)?.map(|id| id as u32);
     // SAFETY: a plain question.
     let us = unsafe { GetCurrentThreadId() };
     let is_other = thread != 0 && thread != us;
@@ -111,11 +112,11 @@ fn path(process: u32) -> Option<String> {
     // answer.
     unsafe {
         let program = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process).ok()?;
-        let program = Handle(program);
+        let program = Owned::new(program);
         let mut path = [0; 1024];
         let mut length = path.len() as u32;
         let to = PWSTR(path.as_mut_ptr());
-        QueryFullProcessImageNameW(program.0, PROCESS_NAME_WIN32, to, &mut length).ok()?;
+        QueryFullProcessImageNameW(*program, PROCESS_NAME_WIN32, to, &mut length).ok()?;
         Some(String::from_utf16_lossy(&path[..length as usize]))
     }
 }
@@ -135,7 +136,7 @@ pub enum End {
 /// Waits for the list of all senders while another program keeps it, and gives it back as soon as
 /// that one ends. Without it the next receiver would get the list from the dead program and keep it.
 pub struct Sentinel {
-    stop: Handle,
+    stop: Owned<HANDLE>,
     ended: Receiver<End>,
     thread: Option<JoinHandle<()>>,
 }
@@ -147,10 +148,12 @@ impl Sentinel {
 
     /// At another lock than that of the list, for tests.
     pub(super) fn at(name: &str) -> Result<Sentinel, SpoutError> {
-        // SAFETY: a plain call.
-        let stop = unsafe { CreateEventW(None, true, false, PCWSTR::null()) };
-        let stop = Handle(stop.map_err(failed("CreateEventW"))?);
-        let (name, event) = (name.to_owned(), stop.0 .0 as usize);
+        // SAFETY: a plain call, and what it makes is only here.
+        let stop = unsafe {
+            let stop = CreateEventW(None, true, false, PCWSTR::null());
+            Owned::new(stop.map_err(failed("CreateEventW"))?)
+        };
+        let (name, event) = (name.to_owned(), stop.0 as usize);
         let (tell, ended) = channel();
         let work = move || {
             // Nobody listens any more when the sentinel was dropped.
@@ -176,7 +179,7 @@ impl Sentinel {
     /// Ends the wait.
     pub fn stop(&mut self) {
         // SAFETY: the event is open.
-        let _ = unsafe { SetEvent(self.stop.0) };
+        let _ = unsafe { SetEvent(*self.stop) };
         if let Some(thread) = self.thread.take() {
             // A panic there was already told.
             let _ = thread.join();
@@ -196,12 +199,12 @@ fn wait(name: &str, stop: HANDLE) -> End {
         return End::Failed(format!("there is no lock {name}"));
     };
     // SAFETY: both are open.
-    let wait = unsafe { WaitForMultipleObjects(&[stop, lock.0], false, INFINITE) };
+    let wait = unsafe { WaitForMultipleObjects(&[stop, *lock], false, INFINITE) };
     match step(wait.0) {
         Step::Stop => End::Stopped,
         Step::Fail => End::Failed(format!("the wait ended with {:#x}", wait.0)),
         // SAFETY: the wait gave this thread the lock.
-        Step::GiveBack { died } => match unsafe { ReleaseMutex(lock.0) } {
+        Step::GiveBack { died } => match unsafe { ReleaseMutex(*lock) } {
             Ok(()) => End::GivenBack { died },
             Err(e) => End::Failed(format!("the lock is not given back: {e}")),
         },

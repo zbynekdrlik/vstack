@@ -3,26 +3,46 @@
 //! - the list [`LIST`] of all names, each in a field of [`FIELD`] bytes ([`listed`]);
 //! - an [`Entry`] for each sender under the sender's own name.
 //!
-//! Each has a lock, [`lock_of`].
+//! Each has a lock, [`lock_of`], and so have the pictures of a sender, [`lock_of_the_picture`].
+//!
+//! `spout-out` sends and `spout-in` receives; both read it here. On Windows `senders`, `entry` and
+//! `glance` ask the computer, the rest calls nothing of it.
 
-pub(crate) use crate::name::LIST;
+#![deny(unsafe_code)]
+
+#[cfg(windows)]
+#[allow(unsafe_code)] // calls of Windows
+mod win;
+
+#[cfg(windows)]
+pub use win::{entry, glance, has_entry, senders};
+
+/// The list of all senders. A sender has its entry under its own name, so none may have this one.
+pub const LIST: &str = "SpoutSenderNames";
 
 /// The bytes that a name has in the list.
-pub(crate) const FIELD: usize = 256;
+pub const FIELD: usize = 256;
 
 /// The bytes of an entry.
+#[cfg(any(windows, test))]
 const ENTRY: usize = 280;
 /// Where in it the path of the program is.
+#[cfg(any(windows, test))]
 const PROGRAM: std::ops::Range<usize> = 20..276;
 
 /// The name of the lock of what has the name `name` in the shared memory.
-pub(crate) fn lock_of(name: &str) -> String {
+pub fn lock_of(name: &str) -> String {
     format!("{name}_mutex")
+}
+
+/// The name of the lock that a program holds while it writes or reads a picture of this sender.
+pub fn lock_of_the_picture(sender: &str) -> String {
+    format!("{sender}_SpoutAccessMutex")
 }
 
 /// The names in the list, read as the library reads it: up to the first field that is empty, begins
 /// with something else than ASCII, or has no end.
-pub(crate) fn listed(list: &[u8]) -> Vec<String> {
+pub fn listed(list: &[u8]) -> Vec<String> {
     let name = |field: &[u8; FIELD]| {
         let end = field.iter().position(|&byte| byte == 0)?;
         let is_one = end > 0 && field[0].is_ascii();
@@ -47,7 +67,8 @@ pub struct Entry {
 impl Entry {
     /// `None` when it is cut short. What comes after it is not looked at: a piece of shared memory
     /// is never smaller than a page.
-    pub(crate) fn read(bytes: &[u8]) -> Option<Entry> {
+    #[cfg(any(windows, test))]
+    fn read(bytes: &[u8]) -> Option<Entry> {
         let entry: &[u8; ENTRY] = bytes.first_chunk()?;
         let numbers = entry.as_chunks().0;
         let number = |place: usize| u32::from_le_bytes(numbers[place]);
@@ -64,9 +85,18 @@ impl Entry {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NamesError {
+    #[error("{call} failed ({code:#010x})")]
+    Windows { call: &'static str, code: u32 },
+    #[error("what Spout says about {name:?} cannot be read: {why}")]
+    Entry { name: String, why: &'static str },
+}
+
 /// `HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)`: there is no shared memory with this name. That is no
 /// failure, there is just no such sender.
-pub(crate) fn is_missing(code: u32) -> bool {
+#[cfg(any(windows, test))]
+fn is_missing(code: u32) -> bool {
     code == 0x8007_0002
 }
 
@@ -78,6 +108,7 @@ mod tests {
     fn everything_shared_has_a_lock_with_its_name() {
         assert_eq!(lock_of(LIST), "SpoutSenderNames_mutex");
         assert_eq!(lock_of("wall-songs TXT"), "wall-songs TXT_mutex");
+        assert_eq!(lock_of_the_picture("TXT"), "TXT_SpoutAccessMutex");
     }
 
     /// The list as Spout writes it: every name with a zero after it, the rest empty.
