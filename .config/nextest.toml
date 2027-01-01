@@ -17,7 +17,7 @@ card = { max-threads = 1 }
 
 [[profile.default.overrides]]
 platform = "cfg(windows)"
-filter = "package(gpu-card) | package(layers) & kind(test)"
+filter = "package(gpu-card) | (package(layers) | package(ndi-in)) & kind(test)"
 test-group = "card"
 
 # cargo-mutants runs each mutant under this profile (NEXTEST_PROFILE=mutants, set in CI and in
@@ -234,3 +234,9 @@ priority = -100
 [[profile.mutants.overrides]]
 filter = 'binary_id(ndi-output::it) & test(/^library::/)'
 priority = -100
+
+# vstack#233: a thread of ndi-in that does not end holds up its test for ever. That shows a mutant, so
+# the test ends before cargo-mutants gives up on it, which would count as a mutant that nobody caught.
+[[profile.mutants.overrides]]
+filter = "package(ndi-in)"
+slow-timeout = { period = "20s", terminate-after = 2 }

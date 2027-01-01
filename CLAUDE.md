@@ -18,6 +18,7 @@ Shared video libraries. Start with `docs/HANDOVER.md`.
 - recording file: Matroska with H.264/H.265 and AAC/PCM, the thread of the disk (av/recording, vstack#196) → `.claude/rules/recording-file.md` (auto-loads on its `paths:`)
 - web pages: Chromium as a source of picture and sound (av/web, a workspace of its own in av/web/chromium, vstack#198) → `.claude/rules/web-pages.md` (auto-loads on its `paths:`)
 - NDI streams of programs on Windows (av/stream, vstack#223) → `.claude/rules/ndi-stream.md` (auto-loads on its `paths:`)
+- NDI sources into a program that draws on a card (av/stream-in, crate `ndi-in`, vstack#233) → `.claude/rules/ndi-in.md` (auto-loads on its `paths:`)
 - NDI outputs: ports, black, sound, the library's trial (av/output, vstack#200) → `.claude/rules/ndi-output.md` (auto-loads on its `paths:`)
 - NDI SDK FFI (av-ndi) → `.claude/rules/av-ndi.md` (auto-loads on its `paths:`)
 - vdisplay service (NDI → HDMI + ALSA) → `.claude/rules/vdisplay.md` (auto-loads on its `paths:`)
