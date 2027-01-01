@@ -120,19 +120,6 @@ impl Ground {
         }
     }
 
-    /// How many receivers have been made and not ended.
-    #[cfg(feature = "card")]
-    fn receivers(&self) -> usize {
-        // SAFETY: the function has this type.
-        #[expect(unsafe_code)]
-        unsafe {
-            type Receivers = unsafe extern "C" fn() -> usize;
-            self.library
-                .get::<Receivers>(b"stand_in_receivers\0")
-                .unwrap()()
-        }
-    }
-
     /// Nobody gets a picture, and no receiver ends, until they are let go.
     #[cfg(feature = "card")]
     fn hold(&self, held: bool) {
@@ -141,6 +128,39 @@ impl Ground {
         unsafe {
             type Hold = unsafe extern "C" fn(bool);
             self.library.get::<Hold>(b"stand_in_hold\0").unwrap()(held);
+        }
+    }
+
+    /// One of those that are held.
+    #[cfg(feature = "card")]
+    fn let_one_go(&self) {
+        // SAFETY: the function has this type.
+        #[expect(unsafe_code)]
+        unsafe {
+            type Go = unsafe extern "C" fn();
+            self.library.get::<Go>(b"stand_in_let_one_go\0").unwrap()();
+        }
+    }
+
+    /// How often somebody has asked for a picture or ended a receiver, those that are held too.
+    #[cfg(feature = "card")]
+    fn calls(&self) -> usize {
+        self.count(b"stand_in_calls\0")
+    }
+
+    /// How many receivers have been made and not ended.
+    #[cfg(feature = "card")]
+    fn receivers(&self) -> usize {
+        self.count(b"stand_in_receivers\0")
+    }
+
+    #[cfg(feature = "card")]
+    fn count(&self, of: &[u8]) -> usize {
+        // SAFETY: both functions that are asked for have this type.
+        #[expect(unsafe_code)]
+        unsafe {
+            type Count = unsafe extern "C" fn() -> usize;
+            self.library.get::<Count>(of).unwrap()()
         }
     }
 }

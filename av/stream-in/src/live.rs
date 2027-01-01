@@ -33,8 +33,8 @@ pub enum LiveError {
     Refused { name: String, card: String },
     #[error("the thread for the NDI source {name:?} does not start: {source}")]
     Thread { name: String, source: io::Error },
-    #[error("the thread for the NDI source {0:?} has fallen over, the log says why")]
-    Fallen(String),
+    #[error("the thread for the NDI source {name:?} has fallen over: {why}")]
+    Fallen { name: String, why: String },
     #[error("the NDI source {0:?} is not followed any more: its `Receiver` is gone")]
     Over(String),
 }
@@ -269,7 +269,10 @@ impl Live {
             let wishes = self.desk.wishes();
             return match (wishes.is_over, wishes.is_gone) {
                 (true, _) => Err(LiveError::Over(self.name.clone())),
-                (false, true) => Err(LiveError::Fallen(self.name.clone())),
+                (false, true) => Err(LiveError::Fallen {
+                    name: self.name.clone(),
+                    why: String::new(),
+                }),
                 (false, false) => Ok(Seen::Waiting),
             };
         };

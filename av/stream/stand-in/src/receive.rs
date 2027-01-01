@@ -26,8 +26,24 @@ static SOURCES: Mutex<BTreeMap<String, Arc<Shown>>> = Mutex::new(BTreeMap::new()
 /// How many receivers there are.
 static RECEIVERS: AtomicUsize = AtomicUsize::new(0);
 
-static HELD: Mutex<bool> = Mutex::new(false);
+/// Where every thread comes by that asks for a picture or ends a receiver.
+struct Gate {
+    is_closed: bool,
+    /// So many may pass although it is closed.
+    passes: usize,
+    came: usize,
+}
+
+static GATE: Mutex<Gate> = Mutex::new(Gate {
+    is_closed: false,
+    passes: 0,
+    came: 0,
+});
 static LET_GO: Condvar = Condvar::new();
+
+fn gate() -> MutexGuard<'static, Gate> {
+    GATE.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn sources() -> MutexGuard<'static, BTreeMap<String, Arc<Shown>>> {
     SOURCES.lock().unwrap_or_else(PoisonError::into_inner)
@@ -78,8 +94,21 @@ pub unsafe extern "C" fn stand_in_show(name: *const c_char, picture: *const Pict
 /// Nobody gets a picture, and no receiver ends, until they are let go again.
 #[unsafe(no_mangle)]
 pub extern "C" fn stand_in_hold(held: bool) {
-    *HELD.lock().unwrap_or_else(PoisonError::into_inner) = held;
+    gate().is_closed = held;
     LET_GO.notify_all();
+}
+
+/// One of those that are held goes on, or the next one that would be.
+#[unsafe(no_mangle)]
+pub extern "C" fn stand_in_let_one_go() {
+    gate().passes += 1;
+    LET_GO.notify_all();
+}
+
+/// How often somebody has asked for a picture or ended a receiver, those that are held too.
+#[unsafe(no_mangle)]
+pub extern "C" fn stand_in_calls() -> usize {
+    gate().came
 }
 
 /// How many receivers have been made and not ended.
@@ -89,9 +118,17 @@ pub extern "C" fn stand_in_receivers() -> usize {
 }
 
 fn wait_until_let_go() {
-    let held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut gate = gate();
+    gate.came += 1;
     // A test that has failed lets nobody go.
-    let _ = LET_GO.wait_timeout_while(held, Duration::from_secs(20), |held| *held);
+    let long = Duration::from_secs(20);
+    let is_held = |gate: &mut Gate| gate.is_closed && gate.passes == 0;
+    let (mut gate, _) = LET_GO
+        .wait_timeout_while(gate, long, is_held)
+        .unwrap_or_else(PoisonError::into_inner);
+    if gate.is_closed {
+        gate.passes = gate.passes.saturating_sub(1);
+    }
 }
 
 /// `NDIlib_source_t`
