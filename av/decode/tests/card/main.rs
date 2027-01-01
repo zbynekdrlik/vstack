@@ -235,6 +235,7 @@ fn another_kind_of_stream_is_unreadable() {
         // The second of these has two words for it: of the library, which asks the card, or ours.
         (&include_bytes!("../data/ten-bits.264")[..], "profile"),
         (include_bytes!("../data/full-colour.264"), ""),
+        (include_bytes!("../data/crop.264"), "cropped at the left"),
     ] {
         for unit in &chain.units[..2] {
             assert_eq!(stage.decode(unit, 0), Outcome::Whole);
@@ -253,6 +254,37 @@ fn another_kind_of_stream_is_unreadable() {
     stage.unreadable(b"\x00\x00\x00\x05\x65not ", "start code");
     assert_eq!(stage.decode(&[], 0), Outcome::NoPicture);
     assert_eq!(stage.decode(&chain.units[0], 0), Outcome::Whole);
+}
+
+/// No card has to decode 16x16. What it does not decode is a fault of the stream, and the next one
+/// comes out whole.
+#[test]
+fn a_stream_can_be_too_small() {
+    let chain = chain();
+    let mut stage = stage(320, 240);
+    for unit in stream::units(include_bytes!("../data/tiny.264")) {
+        match stage.decode(&unit, 0) {
+            Outcome::Whole => assert_eq!(stage.screen.new_ones().len(), 1),
+            Outcome::Damaged(Damage::Unreadable(why)) => assert!(why.contains("minimum"), "{why}"),
+            outcome => panic!("{outcome:?}"),
+        }
+    }
+    assert_eq!(stage.decode(&chain.units[0], 0), Outcome::Whole);
+    assert!(chain.is(0, &stage.screen.new_one().planes));
+}
+
+/// From one profile to another and back, in the same size. The validation layer looks whether what
+/// was made for the one is used for the other.
+#[test]
+fn a_stream_may_change_its_profile() {
+    let [(_, high), (_, baseline), ..] = all_kinds();
+    let mut stage = stage(320, 240);
+    for sample in [&high, &baseline, &high] {
+        for (n, unit) in sample.units.iter().enumerate().take(4) {
+            assert_eq!(stage.decode(unit, 0), Outcome::Whole, "{n}");
+            assert!(sample.is(n, &stage.screen.new_one().planes), "{n}");
+        }
+    }
 }
 
 #[test]
