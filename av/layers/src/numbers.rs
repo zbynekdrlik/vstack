@@ -65,6 +65,32 @@ pub fn seen(place: &Place, canvas: [f32; 2]) -> bool {
     (0..2).all(|side| middle[side] + reach[side] > 0.0 && middle[side] - reach[side] < canvas[side])
 }
 
+/// A shadow is made in a picture that begins and ends at multiples of so many points: one that moves or
+/// grows keeps its textures then.
+const STEP: f32 = 64.0;
+
+/// The part of a place of which something is seen on the canvas when it is blurred so far, and a little
+/// around it. All of a place that is turned.
+pub fn part(place: &Place, canvas: [f32; 2], blur: f32) -> Place {
+    if place.turn != 0.0 {
+        return *place;
+    }
+    let side = |from: f32, long: f32, canvas: f32| {
+        let first = (from.max(-blur) / STEP).floor() * STEP;
+        let last = ((from + long).min(canvas + blur) / STEP).ceil() * STEP;
+        [first, last - first]
+    };
+    let [left, width] = side(place.left, place.width, canvas[0]);
+    let [top, height] = side(place.top, place.height, canvas[1]);
+    Place {
+        left,
+        top,
+        width,
+        height,
+        turn: 0.0,
+    }
+}
+
 /// The numbers for the shader; `None` when nothing of the layer can be seen.
 pub fn raw(layer: &Layer, canvas: [f32; 2], place: &Place) -> Option<Raw> {
     (valid(place) && layer.share > Share::NOTHING).then_some(())?;
@@ -208,6 +234,27 @@ mod tests {
             let raw = raw(&layer, CANVAS, &place(0.0, 0.0, 1.0, 1.0, 0.0)).unwrap();
             assert_eq!(raw.vignette, [0.5, wanted, 1.0]);
         }
+    }
+
+    #[test]
+    fn only_what_is_seen_of_a_shadow_is_made() {
+        for (whole, wanted) in [
+            // Much larger than the canvas on every side: the canvas, and what is blurred into it.
+            (
+                (-900.0, -500.0, 4000.0, 3000.0),
+                (-64.0, -64.0, 192.0, 128.0),
+            ),
+            // Small: what is around it, as long as it moves only a little.
+            ((20.0, 10.0, 8.0, 4.0), (0.0, 0.0, 64.0, 64.0)),
+            ((21.0, 11.0, 9.0, 5.0), (0.0, 0.0, 64.0, 64.0)),
+            ((60.0, 10.0, 8.0, 4.0), (0.0, 0.0, 128.0, 64.0)),
+            ((-10.0, -70.0, 20.0, 90.0), (-64.0, -64.0, 128.0, 128.0)),
+        ] {
+            let of = |(left, top, width, height)| place(left, top, width, height, 0.0);
+            assert_eq!(part(&of(whole), CANVAS, 12.0), of(wanted), "{whole:?}");
+        }
+        let turned = place(-900.0, -500.0, 4000.0, 3000.0, 1.0);
+        assert_eq!(part(&turned, CANVAS, 12.0), turned);
     }
 
     #[test]

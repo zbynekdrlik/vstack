@@ -789,6 +789,34 @@ fn a_shadow_goes_as_far_on_every_side() {
     }
 }
 
+/// Of a shadow that is much larger than the canvas only a part is made. What is seen of it is the same.
+#[test]
+fn a_shadow_that_goes_over_the_canvas_is_as_soft_as_a_small_one() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let with = |place| {
+        let look = Look {
+            shadow: shadow(6.0, [1.0; 3]).map(|one| Shadow { right: 3.0, ..one }),
+            ..Default::default()
+        };
+        let one = Layer {
+            look,
+            ..layer(colour(RED), place)
+        };
+        card.draw(Ground::Black, &[one])
+    };
+    // Both end at the same point, and begin where nothing of their beginning reaches the canvas.
+    let small = with(place(-20.0, -20.0, 50.0, 36.0));
+    let large = with(place(-900.5, -700.5, 930.5, 716.5));
+    for y in 0..CANVAS[1] {
+        for x in 0..CANVAS[0] {
+            large.is(x, y, small.at(x, y));
+        }
+    }
+    let edge = large.at(33, 8)[1];
+    assert!((90..165).contains(&edge), "{edge}");
+}
+
 /// What is done to the colours of a layer is not done to its shadow.
 #[test]
 fn a_shadow_has_its_own_colour() {
