@@ -143,7 +143,52 @@ mod tests {
         // Parts that are not of one size.
         let row = still(5, 1, &[10, 20, 30, 40, 50]);
         assert_eq!(row.smaller([2, 1]), still(2, 1, &[15, 40]));
+        // Where it is not smaller, a point comes more than once.
+        let row = still(2, 1, &[10, 20]);
+        assert_eq!(row.smaller([4, 1]), still(4, 1, &[10, 10, 20, 20]));
     }
+
+    #[test]
+    fn a_picture_of_the_largest_wall_has_a_middle_too() {
+        // More than 2^32 / 255 points, so their sum does not go into 32 bits.
+        let [width, height] = [8192, 2112];
+        let white = Still {
+            width,
+            height,
+            rgba: vec![255; width as usize * height as usize * 4],
+        };
+        assert_eq!(white.smaller([1, 1]).rgba, [255; 4]);
+    }
+
+    #[test]
+    fn a_pixel_is_found_by_its_column_and_row() {
+        let still = Still {
+            width: 2,
+            height: 3,
+            rgba: (0..24).collect(),
+        };
+        assert_eq!(still.pixel(0, 0), [0, 1, 2, 3]);
+        assert_eq!(still.pixel(1, 2), [20, 21, 22, 23]);
+    }
+
+    /// What lies outside is a mistake of the program, and no other point is given for it.
+    #[test]
+    fn nothing_is_taken_from_outside_the_picture() {
+        let still = Still {
+            width: 2,
+            height: 3,
+            rgba: (0..24).collect(),
+        };
+        let is_refused = |take: &dyn Fn()| {
+            let took = std::panic::catch_unwind(std::panic::AssertUnwindSafe(take));
+            took.is_err()
+        };
+        assert!(is_refused(&|| drop(still.pixel(2, 0))));
+        assert!(is_refused(&|| drop(still.part([0, 1], [2, 3]))));
+        assert!(is_refused(&|| drop(still.part([1, 0], [2, 3]))));
+        assert!(!is_refused(&|| drop(still.part([1, 1], [1, 2]))));
+    }
+
     #[test]
     fn a_still_is_written_as_a_png_with_its_alpha() {
         let still = Still {

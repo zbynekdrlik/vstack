@@ -940,6 +940,35 @@ mod tests {
         }
     }
 
+    /// It may grow out of nothing.
+    #[test]
+    fn a_text_without_a_size_has_a_place() {
+        let face = Fonts::built_in().fallback();
+        for upright in [Upright::Top, Upright::Middle, Upright::Bottom] {
+            for (size, room) in [
+                (0.0, [1600.0, 670.0]),
+                (1.0, [0.0, 670.0]),
+                (1.0, [1600.0, 0.0]),
+            ] {
+                let setting = Setting {
+                    size,
+                    upright,
+                    ..Setting::default()
+                };
+                let area = Area { size: room, ..AREA };
+                let laid = set(&area, &face, "HEJ, gy\nŽEŇ", &setting);
+                assert_eq!(laid.capital, 0.0);
+                assert_eq!(
+                    [laid.ends[1], laid.ends[3]],
+                    [50.0; 2],
+                    "{upright:?} {room:?}"
+                );
+                let places = laid.glyphs.iter().map(|glyph| glyph.centre[1]);
+                assert!(places.into_iter().all(|up| up == 50.0));
+            }
+        }
+    }
+
     #[test]
     fn a_text_without_words_is_nothing_in_the_middle() {
         for text in ["", " "] {

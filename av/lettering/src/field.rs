@@ -438,6 +438,28 @@ mod tests {
         near(field.at(0.2, 0.15), -0.05 * EM);
     }
 
+    /// A font with an error in it has such letters, and their field would take all memory.
+    #[test]
+    fn a_letter_too_large_for_the_texture_has_no_field() {
+        let size = |right: f32, top: f32| {
+            let bar = [
+                PathElement::MoveTo { x: 0.0, y: 0.0 },
+                PathElement::LineTo { x: right, y: 0.0 },
+                PathElement::LineTo { x: right, y: top },
+                PathElement::LineTo { x: 0.0, y: top },
+            ];
+            field(&bar).map(|field| [field.width, field.height])
+        };
+        // With the margin on both sides it is exactly as wide as the texture.
+        let most = 20.906_25;
+        assert_eq!(size(most, 0.125), Some([4096, 24 + 82]));
+        assert_eq!(size(0.125, most), Some([24 + 82, 4096]));
+        for [right, top] in [[most + 0.005, 0.125], [0.125, most + 0.005], [1e6, 1e6]] {
+            assert_eq!(size(right, top), None, "{right} {top}");
+        }
+        assert_eq!(size(f32::NAN, f32::NAN), None);
+    }
+
     #[test]
     fn nothing_to_draw_has_no_field() {
         assert!(field(&[]).is_none());

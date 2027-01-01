@@ -64,6 +64,18 @@ fn a_full_ring_refuses_instead_of_waiting_and_gets_its_buffers_back() {
 }
 
 #[test]
+fn a_picture_of_a_card_that_was_lost_says_so() {
+    let card = Card::open().unwrap();
+    let ring = Ring::new(&card, 64, 36);
+    let drawn = draw(&card, &ring, [255; 4]).unwrap();
+    card.device.destroy();
+    let Err(GpuError::Failed(why)) = drawn.wait() else {
+        panic!("a picture came back, or nobody knows why it did not");
+    };
+    assert!(why.contains("lost"), "{why}");
+}
+
+#[test]
 fn a_picture_the_card_cannot_make_is_an_error() {
     let card = Card::open().unwrap();
     let ring = Ring::new(&card, 100_000, 9);
