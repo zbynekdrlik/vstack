@@ -481,8 +481,13 @@ fn read_status(device: &ash::Device, pool: vk::QueryPool, query: u32) -> Option<
     let mut status = [0i32];
     let flags = vk::QueryResultFlags::WITH_STATUS_KHR;
     let read = unsafe { device.get_query_pool_results(pool, query, &mut status, flags) };
+    read.ok().and_then(|()| is_complete(status[0]))
+}
+
+/// What the status of a decode says. `None` for no answer.
+fn is_complete(status: i32) -> Option<bool> {
     // Positive is complete, negative an error, 0 not ready.
-    (read.is_ok() && status[0] != 0).then_some(status[0] > 0)
+    (status != 0).then_some(status > 0)
 }
 
 /// Completion-thread body: wait for each item's fences, then send its frames on.
@@ -537,5 +542,20 @@ fn run_completion_thread(
         if let Some(delivered) = work.delivered {
             let _ = delivered.send(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The last one is what an RTX 2070 SUPER (driver 580.196.07) gives for a picture whose data
+    /// is spoiled. No documentation has it, and it is positive.
+    #[test]
+    fn test_only_complete_is_complete() {
+        assert_eq!(is_complete(1), Some(true));
+        assert_eq!(is_complete(0), None);
+        assert_eq!(is_complete(-1), Some(false));
+        assert_eq!(is_complete(1_000_331_003), Some(false));
     }
 }

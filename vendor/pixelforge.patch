@@ -567,7 +567,7 @@ index d795adc..36db3c9 100644
      ///
      /// `None` until the first parameter set has been consumed (the format is
 diff --git a/src/decoder/pipeline.rs b/src/decoder/pipeline.rs
-index 6164aba..02f19bd 100644
+index 6164aba..d6b0230 100644
 --- a/src/decoder/pipeline.rs
 +++ b/src/decoder/pipeline.rs
 @@ -45,7 +45,7 @@ use std::thread::JoinHandle;
@@ -677,7 +677,7 @@ index 6164aba..02f19bd 100644
          });
      }
  
-@@ -457,6 +476,15 @@ impl DecodePipeline {
+@@ -457,6 +476,20 @@ impl DecodePipeline {
      }
  }
  
@@ -686,14 +686,19 @@ index 6164aba..02f19bd 100644
 +    let mut status = [0i32];
 +    let flags = vk::QueryResultFlags::WITH_STATUS_KHR;
 +    let read = unsafe { device.get_query_pool_results(pool, query, &mut status, flags) };
++    read.ok().and_then(|()| is_complete(status[0]))
++}
++
++/// What the status of a decode says. `None` for no answer.
++fn is_complete(status: i32) -> Option<bool> {
 +    // Positive is complete, negative an error, 0 not ready.
-+    (read.is_ok() && status[0] != 0).then_some(status[0] > 0)
++    (status != 0).then_some(status > 0)
 +}
 +
  /// Completion-thread body: wait for each item's fences, then send its frames on.
  ///
  /// Sending happens *before* the slot is freed, so once every slot is free every
-@@ -467,6 +495,7 @@ fn run_completion_thread(
+@@ -467,6 +500,7 @@ fn run_completion_thread(
      work_rx: Receiver<WorkItem>,
      slot_sync: Arc<SlotSync>,
      frames_tx: UnboundedSender<Result<DecodedFrame>>,
@@ -701,7 +706,7 @@ index 6164aba..02f19bd 100644
  ) {
      let mut frames_tx = Some(frames_tx);
  
-@@ -485,6 +514,14 @@ fn run_completion_thread(
+@@ -485,6 +519,14 @@ fn run_completion_thread(
              }
          }
  
@@ -716,6 +721,25 @@ index 6164aba..02f19bd 100644
          if let Some(tx) = &frames_tx {
              for frame in work.frames {
                  let _ = tx.unbounded_send(Ok(frame));
+@@ -502,3 +544,18 @@ fn run_completion_thread(
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// The last one is what an RTX 2070 SUPER (driver 580.196.07) gives for a picture whose data
++    /// is spoiled. No documentation has it, and it is positive.
++    #[test]
++    fn test_only_complete_is_complete() {
++        assert_eq!(is_complete(1), Some(true));
++        assert_eq!(is_complete(0), None);
++        assert_eq!(is_complete(-1), Some(false));
++        assert_eq!(is_complete(1_000_331_003), Some(false));
++    }
++}
 diff --git a/src/encoder/h264/init.rs b/src/encoder/h264/init.rs
 index e324be4..e23b314 100644
 --- a/src/encoder/h264/init.rs
