@@ -171,7 +171,8 @@ fn left_by(mask: Mask, at: vec2f, grain: vec2f) -> f32 {
     if covers > 0.0 && mask.kind != COLOUR {
         let part = Part(vec2f(), mask.size, mask.stored, mask.kind);
         let point = taken(masking, part, mask.middle + at * mask.scale, grain * mask.scale);
-        light = select(dot(point.rgb, LIGHT), point.r, mask.grey != 0u);
+        // Some formats have numbers beyond white and black.
+        light = clamp(select(dot(point.rgb, LIGHT), point.r, mask.grey != 0u), 0.0, 1.0);
     }
     return mask.beside + mask.more * light * covers;
 }

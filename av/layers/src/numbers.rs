@@ -358,14 +358,15 @@ fn round(degrees: f32) -> f32 {
 /// height. `None` when there is none.
 pub fn reached(raw: &Raw, to: [f32; 4]) -> Option<[u32; 4]> {
     let [cos, sin] = raw.turn.map(f32::abs);
-    let [x, y] = raw.half;
+    // An edge covers a part of the points around it, half of one further out, along its own sides.
+    let [x, y] = [0, 1].map(|side| raw.half[side] + raw.grain[side] / 2.0);
     let reach = [x * cos + y * sin, x * sin + y * cos];
     let side = |side: usize| {
         let (start, long) = (to[side], to[side + 2]);
         let scale = long / raw.canvas[side];
         let middle = start + raw.middle[side] * scale;
-        // An edge covers a part of the points around it.
-        let reach = reach[side] * scale + 2.0;
+        // One more for what is lost by rounding.
+        let reach = reach[side] * scale + 1.0;
         let first = (middle - reach).floor().max(start);
         let last = (middle + reach).ceil().min(start + long);
         (last > first).then_some([first as u32, (last - first) as u32])

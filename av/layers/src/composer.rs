@@ -267,10 +267,10 @@ impl Composer {
         self.draw_windows(encoder, to, ground, &[(window, layers)]);
     }
 
-    /// The same for a canvas that is seen through windows, all of them together. In every window the places of
-    /// its layers are those of the canvas. Edges, blurs and shadows are as fine as the points of the
-    /// target there. What no window shows is the ground. Where windows lie over each other, the layers of
-    /// the last one are drawn over those of the others.
+    /// The same for a canvas that is seen through windows, all of them together. In every window the
+    /// places of its layers are those of the canvas. Edges, blurs and shadows are as fine as the points
+    /// of the target there. What no window shows is the ground. Where windows lie over each other, the
+    /// layers of the last one are drawn over those of the others.
     pub fn draw_windows(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,

@@ -105,7 +105,8 @@ impl Default for Cut {
 }
 
 /// A second picture over a layer: the layer is seen where this one is bright and covers something. One
-/// with red alone is a picture in grey. It moves and turns with the layer. Its shadow has the shape that is left, and a blur stays inside of it.
+/// with red alone is a picture in grey. It moves and turns with the layer. Its shadow has the shape that
+/// is left, and a blur stays inside of it.
 #[derive(Debug, Clone)]
 pub struct Mask {
     pub picture: Picture,
@@ -118,7 +119,8 @@ pub struct Mask {
 }
 
 /// What a layer does with what is under it. Those from `Multiply` on are the ones of the W3C
-/// (Compositing and Blending Level 1). They read what is under them, so each costs a copy of that.
+/// (Compositing and Blending Level 1). They read what is under them, so each costs a copy of what lies
+/// there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Blend {
     /// Covers it.
@@ -130,7 +132,7 @@ pub enum Blend {
     Screen,
     /// The larger number of both, of every colour. What each covers and its share are multiplied into it
     /// before: a white layer with half its share lights up only what is darker than the middle grey, and
-    /// where both cover only a part, the result is darker than either.
+    /// where both cover only a part, the result is darker than the lighter one of them.
     Lighten,
     /// Both are multiplied: white changes nothing, and black stays black.
     Multiply,
