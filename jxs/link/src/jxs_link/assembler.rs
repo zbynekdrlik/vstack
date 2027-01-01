@@ -30,10 +30,10 @@
 //! whole slices that were only not coded yet. A slice is asked at most
 //! `rounds` times, `retry_ns` apart. At the deadline what is still missing is handed on as lost
 //! and concealed exactly as without a hold. The "newer frame complete" give-up rule is off in
-//! hold mode, but for the first frame after an open, a resync or a flush when its first datagram
-//! never came: its beginning went by before the receiver listened, a sender does not resend half a
-//! frame, and the whole ones behind it would wait for the whole of `R` (vstack#225). Nothing of it is
-//! asked for. The slot count bounds the frames held. `R` never changes while running.
+//! hold mode, but for the first frame after an open, a resync or a flush when it did not begin with
+//! its first datagram: its beginning went by before the receiver listened, a sender does not resend
+//! half a frame, and the whole ones behind it would wait for the whole of `R` (vstack#225). Nothing
+//! of it is asked for. The slot count bounds the frames held. `R` never changes while running.
 
 use super::resend::{ResendRequest, Want};
 use super::sender_state::{intervals, SenderSays, SenderState, Told};
@@ -184,10 +184,11 @@ impl Slot {
         self.complete == self.count
     }
 
-    /// Whether its beginning went by before the receiver listened (`first` = no frame was finished
-    /// since it does). Nobody completes such a frame: its half is too much for a resend (vstack#225).
-    fn cut_short(&self, first: bool) -> bool {
-        (self.joined || first) && !self.from_start
+    /// Whether its beginning went by before the receiver listened. That can be the frame it joined
+    /// at, and the oldest one while none is finished (`is_first`). Nobody completes such a frame: its
+    /// half is too much for a resend (vstack#225).
+    fn cut_short(&self, is_first: bool) -> bool {
+        (self.joined || is_first) && !self.from_start
     }
 
     /// [`FrameReport::missing_dgrams`].
@@ -382,9 +383,9 @@ impl FrameAssembler {
             .filter(|s| s.active)
             .map(|s| s.timecode)
             .max();
-        let first = self.last_done.is_none();
-        for slot in self.slots.iter_mut().filter(|s| s.active) {
-            if slot.cut_short(first) {
+        let first = self.oldest().filter(|_| self.last_done.is_none());
+        for (i, slot) in self.slots.iter_mut().enumerate().filter(|(_, s)| s.active) {
+            if slot.cut_short(first == Some(i)) {
                 continue;
             }
             // a newer frame arriving ends this one's sending; quiet is the last frame's fallback
