@@ -20,7 +20,7 @@ use crate::outcome::{Decoded, Fed, Watch};
 use crate::scale::Scaler;
 use crate::{DecodeError, Outcome};
 
-/// So long the card may need for a picture until it counts as hanging.
+/// So long the card may need to draw a picture until it counts as hanging.
 const PATIENCE: Duration = Duration::from_secs(2);
 /// What a picture that is not to be shown carries in place of its time.
 const HIDDEN: i64 = i64::MIN;
@@ -29,8 +29,8 @@ const LANE: usize = 0;
 
 /// Decodes a stream of H.264 on a card of its own opening and draws it into a share.
 ///
-/// It can move to another thread. Dropping it ends the share; when the card hangs, a thread stays
-/// behind to clean up.
+/// It can move to another thread. Dropping it ends the share; when the card hangs while it draws, a
+/// thread stays behind to clean up.
 pub struct CardDecoder {
     /// There until it is dropped.
     parts: Option<Parts>,
@@ -96,7 +96,13 @@ impl CardDecoder {
         let writer = CardWriter::bind(&device, name, spec, gid)?;
         let mut kit = Kit::new(&card);
         let commands = kit.command_buffers(1)?[0];
-        tracing::info!(card = card.name(), share = name.as_str(), "ready to decode");
+        let finds_spoiled = library.tells_complete();
+        tracing::info!(
+            card = card.name(),
+            share = name.as_str(),
+            finds_spoiled,
+            "ready to decode"
+        );
         Ok(Self {
             parts: Some(Parts {
                 shown: None,
@@ -127,6 +133,9 @@ impl CardDecoder {
     ///
     /// An error is the end: the card is lost or refuses work. Make a new one then. Whatever is wrong
     /// with the stream is an [`Outcome`].
+    ///
+    /// It waits for the card's decoder for as long as the driver lets it work. A program that has to
+    /// go on meanwhile calls this in a thread or a process that it can do without.
     pub fn decode(&mut self, unit: &[u8], due_ns: Option<i64>) -> Result<Outcome, DecodeError> {
         let parts = self.parts.as_mut().filter(|_| !self.ended);
         let parts = parts.ok_or(DecodeError::Ended)?;
@@ -142,6 +151,17 @@ impl CardDecoder {
         self.parts
             .as_ref()
             .map_or(0, |parts| parts.writer.readers())
+    }
+
+    /// Whether this card says of a picture that its data was spoiled ([`Damage::Broken`]). NVIDIA's
+    /// do. AMD's driver says nothing (Mesa 26, and its `main` of 1.1.2027), so there such a picture is
+    /// shown and counts as whole. What is missing is found on every card.
+    ///
+    /// [`Damage::Broken`]: crate::Damage::Broken
+    pub fn finds_spoiled(&self) -> bool {
+        self.parts
+            .as_ref()
+            .is_some_and(|parts| parts.library.tells_complete())
     }
 
     /// The name of the card.

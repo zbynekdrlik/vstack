@@ -3,7 +3,7 @@
 /// What became of a unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// Its picture is as the encoder made it.
+    /// Nothing wrong was found. What cannot be found is in the crate's documentation.
     Whole,
     /// Something is wrong with its picture, or it has none. What there is was drawn, as a player
     /// would show it.
@@ -20,9 +20,11 @@ pub enum Damage {
     /// One picture or more before this one did not come, and this one is made from what there is.
     /// A lost picture that no other one is made from does no damage and is not seen.
     Missing,
-    /// The card says that it could not decode all of this one.
+    /// The card says that it could not decode all of this one. Not every card does
+    /// ([`CardDecoder::finds_spoiled`](crate::CardDecoder::finds_spoiled)).
     Broken,
-    /// This one came whole, but it is made from a damaged one. It is so until the next key picture.
+    /// This one came whole, but a damaged one is before it. It is so until the next key picture, also
+    /// for one that is not made from it.
     Inherited,
     /// Nothing came of the unit, for this reason. The picture drawn before it stays.
     Unreadable(String),

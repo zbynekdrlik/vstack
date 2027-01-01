@@ -25,30 +25,36 @@
 //! ([`Outcome::NoPicture`]).
 //!
 //! **No fault is hidden.** A stream that has lost something goes on as in a player: the picture is
-//! made from what there is and shown, and the program is told of each one that is not as it was
-//! sent ([`Damage`]), until the next key picture. Two things cannot be seen here:
+//! made from what there is and shown, and the program is told of each one that is not as it was sent
+//! ([`Damage`]), until the next key picture. What cannot be seen here:
 //!
-//! - *How many* pictures are missing: H.264 counts round a small circle. When a whole turn of it is
-//!   missing, nothing is. The times of the units tell both.
-//! - *Every* spoiled byte. The card finds a unit of noise, or one of which half is gone. One that is cut
-//!   to a few bytes, it can take for a whole one.
+//! - *How many* pictures are missing: H.264 counts round a small circle and begins again at each key
+//!   picture. So a whole turn that is missing is not seen, nor a key picture that is lost right
+//!   after another. The times of the units tell both. In a stream that allows holes in its count,
+//!   none is a fault.
+//! - *Spoiled data on AMD's cards*: their driver says nothing of it
+//!   ([`CardDecoder::finds_spoiled`]).
+//! - *Every spoiled byte on NVIDIA's.* They find a unit of noise, or one of which half is gone. One
+//!   that is cut to a few bytes, they can take for a whole one.
 //!
 //! **What is shown:** streams with 8 bits in 4:2:0, Baseline to High, in whole frames (their blocks
-//! can be in fields). Another one is [`Damage::Unreadable`], with the reason. The stream may change its
-//! size in the middle; the picture always fills the share, by the mean of the area that each new
-//! sample covers. Colours are handed on as they are: for `card-encode`'s streams BT.709, limited
-//! range.
+//! can be in fields), without scaling matrices of their own and cropped only at the right and the
+//! bottom. Another one is [`Damage::Unreadable`], with the reason. The stream may change its size
+//! and its parameter sets at any key picture; between two it loses what its pictures are made from,
+//! which is said. The picture always fills the share, by the mean of the area that each new sample
+//! covers. Colours are handed on as they are: for `card-encode`'s streams BT.709, limited range.
 //!
-//! **Without delay.** [`CardDecoder::decode`] returns when the picture is offered. With B pictures, one
-//! comes out with a later unit; `card-encode` writes none.
+//! **Without delay.** [`CardDecoder::decode`] returns when the picture is offered. With B pictures,
+//! one comes out with a later unit, and also in a stream that could have them and does not say that
+//! it has none (`max_num_reorder_frames`). The streams of `card-encode` say so.
 //!
-//! **The card.** It opens one for itself, and nothing in this interface is `unsafe`. Only the loss of
-//! the card ends it ([`DecodeError`]). The library that decodes is pixelforge, a copy in this repository
-//! with changes for this crate (`vendor/PIXELFORGE.md`).
+//! **The card.** It opens one for itself, and nothing in this interface is `unsafe`. Only the loss
+//! of the card ends it ([`DecodeError`]). The library that decodes is pixelforge, a copy in this
+//! repository with changes for this crate (`vendor/PIXELFORGE.md`).
 //!
-//! **Tests.** The size and what is said of a unit are tested everywhere, the size on the Vulkan of the
-//! processor. What needs a card is in the test target `card`, which fails without one. CI has no card
-//! and does not run it: run it by hand before a release that changes this crate
+//! **Tests.** The size and what is said of a unit are tested everywhere, the size on the Vulkan of
+//! the processor. What needs a card is in the test target `card`, which fails without one. CI has no
+//! card and does not run it: run it by hand before a release that changes this crate
 //! (`.claude/rules/card-decode.md`).
 
 #![cfg(target_os = "linux")]

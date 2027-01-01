@@ -4,7 +4,7 @@ use card_compute::Error;
 use card_share::vulkan::CardError;
 use pixelforge::PixelForgeError;
 
-/// Why the decoding cannot begin or go on. Nothing that is wrong with a stream is an error, see
+/// Why the decoding cannot begin or go on. What is wrong with a stream is no error, see
 /// [`Damage`](crate::Damage).
 #[derive(Debug)]
 pub enum DecodeError {

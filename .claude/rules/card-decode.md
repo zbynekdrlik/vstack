@@ -31,6 +31,9 @@ change of the library in `vendor/PIXELFORGE.md`. Here is what the code does not 
 - **What a card says of spoiled data is its own.** NVIDIA's driver 580.196.07 gives the query of a
   spoiled picture the status 1000331003, which no header or document names. Only
   `VK_QUERY_RESULT_STATUS_COMPLETE_KHR` counts as complete.
+- **AMD's driver gives no status for a decode** (Mesa 26.0.0 and `main` of 1.1.2027,
+  `radv_physical_device.c`: `queryResultStatusSupport` only for a queue that encodes). So there
+  `finds_spoiled()` is false, and the test with spoiled data wants `Whole`. Look again with a newer Mesa.
 - **A short unit slips by:** cut to 20 bytes, a picture came back as complete, and was wrong.
 - **The pictures to compare with** (`tests/data/ffmpeg.txt`) are ffmpeg's: one Adler-32 for each, made
   with the command in `tests/card/stream.rs`. Most streams are the library's own

@@ -18,7 +18,11 @@
   parameter sets that change between two IDRs and take the references with them) and whether the card
   decoded all of it (result status queries; only the status "complete" is, because an NVIDIA driver
   says another positive number, which is not documented, for spoiled data). The references of a stream with losses stay within what it
-  declares; in 0.16.0 they pile up until no slot is free, and decoding ends.
+  declares; in 0.16.0 they pile up until no slot is free, and decoding ends. `Decoder::tells_complete`
+  says whether the card answers such a query at all. Parameter sets are checked against the limits of
+  the standard where they are read (0.16.0 counts on with what it gets, and holds back as many pictures
+  as a stream claims), streams cropped at the left or the top are refused (0.16.0 shows the wrong part),
+  so are those smaller than the card decodes, and the buffers of the coded data go with their session.
 - **It stays in this repository** (owner, 26.12.2026, vstack#131) and is not offered: this machine's
   GitHub account can only read the author's project. 0.18.1 has none of the three changes.
 

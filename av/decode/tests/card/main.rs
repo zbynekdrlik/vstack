@@ -131,6 +131,7 @@ fn a_lost_picture_is_said_until_the_next_key_picture() {
 }
 
 /// The card finds it in the data itself: noise from the start, from the middle, and half of it gone.
+/// One that finds nothing says so beforehand.
 #[test]
 fn a_spoiled_picture_is_said() {
     let chain = chain();
@@ -146,9 +147,9 @@ fn a_spoiled_picture_is_said() {
                 _ => unit.truncate(half),
             }
             let want = match n {
-                0..10 => Outcome::Whole,
-                10 => BROKEN,
-                _ => INHERITED,
+                10 if stage.decoder.finds_spoiled() => BROKEN,
+                11.. if stage.decoder.finds_spoiled() => INHERITED,
+                _ => Outcome::Whole,
             };
             assert_eq!(stage.decode(&unit, n as i64), want, "{kind}: {n}");
             let seen = stage.screen.new_one();
