@@ -889,22 +889,29 @@ fn a_shadow_is_as_soft_as_its_layer() {
         shadow: shadow(0.0, [1.0; 3]).map(|one| Shadow { right: 24.0, ..one }),
         ..Default::default()
     };
-    let one = Layer {
-        look,
-        ..layer(colour(WHITE), place(8.0, 8.0, 16.0, 16.0))
-    };
-    let seen = card.draw(Ground::Black, &[one]);
-    // The middle of a point, of the 8 that the edge is wide.
-    for (x, share) in [
-        (32, 0.0625),
-        (34, 0.3125),
-        (36, 0.5625),
-        (39, 0.9375),
-        (47, 1.0),
-    ] {
-        let [red, ..] = seen.at(x, 16);
-        let wanted = (share * 255.0_f32).round() as u8;
-        assert!(red.abs_diff(wanted) <= 2, "{x}: {red} and not {wanted}");
+    // Of one that is turned, all the way round, the shadow is made in a picture that ends where it ends.
+    for turn in [0.0, 360.0] {
+        let place = Place {
+            turn,
+            ..place(8.0, 8.0, 16.0, 16.0)
+        };
+        let one = Layer {
+            look,
+            ..layer(colour(WHITE), place)
+        };
+        let seen = card.draw(Ground::Black, &[one]);
+        // The middle of a point, of the 8 that the edge is wide.
+        for (x, share) in [
+            (32, 0.0625),
+            (34, 0.3125),
+            (36, 0.5625),
+            (39, 0.9375),
+            (47, 1.0),
+        ] {
+            let [red, ..] = seen.at(x, 16);
+            let wanted = (share * 255.0_f32).round() as u8;
+            assert!(red.abs_diff(wanted) <= 2, "{x}: {red} and not {wanted}");
+        }
     }
 }
 
