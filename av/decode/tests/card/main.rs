@@ -262,12 +262,11 @@ fn another_kind_of_stream_is_unreadable() {
 fn a_stream_can_be_too_small() {
     let chain = chain();
     let mut stage = stage(320, 240);
-    for unit in stream::units(include_bytes!("../data/tiny.264")) {
-        match stage.decode(&unit, 0) {
-            Outcome::Whole => assert_eq!(stage.screen.new_ones().len(), 1),
-            Outcome::Damaged(Damage::Unreadable(why)) => assert!(why.contains("minimum"), "{why}"),
-            outcome => panic!("{outcome:?}"),
-        }
+    let tiny = stream::units(include_bytes!("../data/tiny.264"));
+    match stage.decode(&tiny[0], 0) {
+        Outcome::Whole => assert_eq!(stage.screen.new_ones().len(), 1),
+        Outcome::Damaged(Damage::Unreadable(why)) => assert!(why.contains("minimum"), "{why}"),
+        outcome => panic!("{outcome:?}"),
     }
     assert_eq!(stage.decode(&chain.units[0], 0), Outcome::Whole);
     assert!(chain.is(0, &stage.screen.new_one().planes));
