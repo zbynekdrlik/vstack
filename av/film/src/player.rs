@@ -49,7 +49,11 @@ impl Player {
         let thread = std::thread::Builder::new().name("loop".into());
         let running = thread.spawn(move || read(path, canvas, &by, &tell, &empties));
         running.map_err(|e| format!("a loop cannot be read: {e}"))?;
-        Ok(Player {
+        Ok(Player::new(wanted, news, empty))
+    }
+
+    fn new(wanted: Arc<AtomicU64>, news: Receiver<News>, empty: Sender<Picture>) -> Player {
+        Player {
             facts: None,
             trouble: None,
             wanted,
@@ -59,7 +63,7 @@ impl Player {
             coming: None,
             news,
             empty,
-        })
+        }
     }
 
     /// Moves on to the picture that belongs to this time after the start. Says whether it is
@@ -218,17 +222,7 @@ mod tests {
         let (tell, news) = channel();
         let (empty, empties) = channel();
         let wanted = Arc::new(AtomicU64::new(0));
-        let mut player = Player {
-            facts: None,
-            trouble: None,
-            wanted: wanted.clone(),
-            plays: false,
-            missed: 0,
-            shown: None,
-            coming: None,
-            news,
-            empty,
-        };
+        let mut player = Player::new(wanted.clone(), news, empty);
         let facts = Facts {
             size: [1, 1],
             kind: Kind::Plain,
@@ -261,5 +255,41 @@ mod tests {
         assert!((player.passed(5.03) - 0.3).abs() < 1e-9);
         // The three that were on go back to be read into, beside those for the time it plays.
         assert_eq!(empties.try_iter().count(), PLAYING - PREPARED + 3);
+    }
+
+    /// A thread that is gone reads nothing any more, and nobody would know.
+    #[test]
+    fn a_thread_that_ended_is_told() {
+        let (tell, news) = channel();
+        let (empty, _empties) = channel();
+        let mut player = Player::new(Arc::new(AtomicU64::new(0)), news, empty);
+        player.go(0.0);
+        assert_eq!(player.trouble(), None);
+        drop(tell);
+        player.go(0.1);
+        assert!(player.trouble().unwrap().ends_with("has ended"));
+    }
+
+    #[test]
+    fn a_time_without_an_end_is_no_trouble() {
+        let (tell, news) = channel();
+        let (empty, empties) = channel();
+        let wanted = Arc::new(AtomicU64::new(u64::MAX));
+        empty.send(Picture::default()).unwrap();
+        drop(empty);
+        let name = format!("film-source-{}-endless.mov", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let film = crate::write::Loop {
+            size: [16, 16],
+            rate: 10,
+            pictures: vec![crate::write::plain(Kind::Bc1, &[0; 32])],
+        };
+        film.save(&path).unwrap();
+        read(path.clone(), [1, 1], &wanted, &tell, &empties);
+        std::fs::remove_file(path).unwrap();
+        let read = news
+            .try_iter()
+            .filter(|news| matches!(news, News::Read(_, _, Ok(()))));
+        assert_eq!(read.count(), 1);
     }
 }

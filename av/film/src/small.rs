@@ -219,6 +219,16 @@ mod tests {
         assert_eq!(small([2, 1], [4, 2])[..4], [(0, 0), (0, 0), (1, 0), (1, 0)]);
     }
 
+    /// As it is before the first one is read.
+    #[test]
+    fn what_is_missing_of_a_picture_is_black() {
+        let (facts, picture) = plain([4, 4]);
+        assert_eq!(Picture::default().small(facts, [2, 2]).rgb, [0; 12]);
+        let words = picture.words[..8].to_vec();
+        let small = Picture { words }.small(facts, [1, 2]);
+        assert_eq!(small.rgb, [1, 0, 0, 0, 0, 0]);
+    }
+
     #[test]
     fn what_is_beyond_the_picture_does_not_count() {
         // 20 x 8 points are stored as 32 x 16: eight blocks in a line, four lines.

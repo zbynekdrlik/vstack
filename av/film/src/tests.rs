@@ -489,6 +489,48 @@ fn nothing_larger_than_64_megabytes_is_taken_into_the_memory() {
     assert!(head(LARGEST + 1).is_err());
 }
 
+/// A damaged number must not take the memory of the whole computer.
+#[test]
+fn a_film_has_no_more_pictures_than_a_day_has() {
+    const MOST: u32 = 1 << 22;
+    let count = |count: u32| {
+        let mut bytes = small().0.bytes();
+        // All of them have a byte.
+        set(&mut bytes, b"stsz", 1, 1);
+        set(&mut bytes, b"stsz", 2, count);
+        // And all of them are in the first chunk.
+        set(&mut bytes, b"stsc", 3, count);
+        let length = 2 * u64::from(MOST);
+        movie::read(&mut Long {
+            bytes,
+            length,
+            at: 0,
+        })
+    };
+    assert_eq!(count(MOST).unwrap().places.len(), MOST as usize);
+    assert!(count(MOST + 1).is_err());
+}
+
+/// Each of them takes its time, and a head has room for a million.
+#[test]
+fn only_the_first_tracks_are_tried() {
+    let bytes = small().0.bytes();
+    let (start, head) = bytes.split_at(head_of(&bytes));
+    let track = &head[8..];
+    // The same one without its clock.
+    let mut broken = track.to_vec();
+    let at = broken.windows(4).position(|name| name == b"mdhd").unwrap();
+    broken[at] = b'x';
+    let read = |count: usize| {
+        let inside = [&broken.repeat(count)[..], track].concat();
+        let length = (inside.len() as u32 + 8).to_be_bytes();
+        let whole = [start, &length, b"moov", &inside].concat();
+        movie::read(&mut Cursor::new(whole))
+    };
+    assert_eq!(read(7).unwrap().places.len(), 5);
+    assert!(read(8).is_err());
+}
+
 #[test]
 fn a_head_that_contradicts_itself_is_told() {
     let read = |change: &dyn Fn(&mut Vec<u8>)| {
@@ -584,6 +626,63 @@ fn a_photo_has_no_more_points_than_the_canvas_needs() {
         }
         assert_eq!(bytes[3], 255, "{name}");
     }
+}
+
+/// A canvas without points is a window that is not open yet.
+#[test]
+fn a_photo_has_at_least_one_point_on_each_side() {
+    let file = striped("no-canvas", [2, 80]);
+    for (canvas, expected) in [([0, 0], [1, 1]), ([0, 10], [1, 10]), ([1, 0], [1, 40])] {
+        let mut film = Film::open(&file.0, canvas).unwrap();
+        let facts = film.facts();
+        assert_eq!(facts.size, expected, "{canvas:?}");
+        let mut picture = Picture::default();
+        film.read(0, &mut picture).unwrap();
+        assert_eq!(picture.words.len() as u32, expected[0] * expected[1]);
+        assert_eq!(picture.small(facts, [4, 4]).rgb.len(), 4 * 4 * 3);
+    }
+}
+
+/// A telephone writes its photos as it was held, and how to turn them beside.
+#[test]
+fn a_photo_is_turned_as_it_says() {
+    use image::ImageEncoder;
+    // Eight points wide and high for each, as a JPEG keeps them: red beside blue.
+    let photo = image::RgbImage::from_fn(16, 8, |x, _| {
+        image::Rgb(if x < 8 { [255, 0, 0] } else { [0, 0, 255] })
+    });
+    // TIFF, one entry, 0x112: turned to the right by a quarter.
+    let exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+    let mut bytes = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 100);
+    encoder.set_exif_metadata(exif.to_vec()).unwrap();
+    encoder
+        .write_image(&photo, 16, 8, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    let path = std::env::temp_dir().join(format!("film-source-{}-held.jpg", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let file = Temporary(path);
+    let mut film = Film::open(&file.0, CANVAS).unwrap();
+    assert_eq!(film.facts().size, [8, 16]);
+    let mut picture = Picture::default();
+    film.read(0, &mut picture).unwrap();
+    let [top, bottom] = [4 * 8 + 4, 12 * 8 + 4].map(|at: usize| picture.words[at].to_le_bytes());
+    assert!(top[0] > 200 && top[2] < 50, "{top:?}");
+    assert!(bottom[2] > 200 && bottom[0] < 50, "{bottom:?}");
+}
+
+/// It can be large, and it is always the same.
+#[test]
+fn a_photo_that_plays_is_in_the_memory_once() {
+    let file = striped("once", [48, 36]);
+    let mut player = Player::open(&file.0, CANVAS).unwrap();
+    until("it is never ready", || player.is_ready());
+    assert!(player.go(0.0));
+    for step in 1..100 {
+        assert!(!player.go(f64::from(step)));
+    }
+    assert_eq!((player.missed(), player.trouble()), (0, None));
+    assert_eq!(player.round(), 1);
 }
 
 #[test]
@@ -690,18 +789,76 @@ fn a_loop_goes_on_after_a_jump() {
     assert!(player.missed() <= 1, "one picture is counted once");
 }
 
+/// Plays so far that this picture is on, one after the other as they are drawn.
+fn plays_to(player: &mut Player, last: u32) {
+    until("it is never ready", || player.is_ready());
+    for step in 0..=last {
+        until("no picture comes", || {
+            player.go(f64::from(step) / 10.0 + 0.01);
+            number(player) == Some(step)
+        });
+    }
+}
+
+/// A scene begins again, or a film that was stopped at its end.
+#[test]
+fn a_loop_begins_again_when_the_time_does() {
+    let file = Temporary::new("again", &hundred().bytes());
+    let mut player = Player::open(&file.0, CANVAS).unwrap();
+    plays_to(&mut player, 60);
+    player.go(0.0);
+    assert_eq!(number(&player), Some(60), "until the first one is read");
+    assert_eq!(player.passed(0.0), 1.0, "the next one is late");
+    plays_to(&mut player, 12);
+    // Also by a little: two pictures back are more than an uneven clock.
+    player.go(1.01);
+    until("it does not go back", || {
+        player.go(1.01);
+        number(&player) == Some(10)
+    });
+    // One picture back is a clock that is not even: nothing is read again for it.
+    plays_to(&mut player, 12);
+    assert!(!player.go(1.19));
+    assert_eq!(number(&player), Some(12));
+}
+
+/// A disk that was away for a moment: the film goes on where it belongs, not minutes later.
+#[test]
+fn a_loop_goes_on_as_soon_as_its_file_can_be_read_again() {
+    let bytes = hundred().bytes();
+    let file = Temporary::new("away", &bytes);
+    let mut player = Player::open(&file.0, CANVAS).unwrap();
+    plays_to(&mut player, 10);
+    std::fs::write(&file.0, &bytes[..10]).unwrap();
+    until("the trouble is not told", || {
+        player.go(2.01);
+        player.trouble().is_some()
+    });
+    // It is drawn for as long as the disk is away.
+    for _ in 0..2000 {
+        player.go(2.01);
+        std::thread::yield_now();
+    }
+    std::fs::write(&file.0, &bytes).unwrap();
+    until("it does not go on", || {
+        player.go(3.01);
+        number(&player) == Some(30)
+    });
+}
+
 #[test]
 fn a_damaged_picture_leaves_the_one_before_it() {
     let mut film = hundred();
     film.pictures[1] = with_head(Kind::Bc1, false, &[1, 2, 3]);
     let file = Temporary::new("damaged", &film.bytes());
     let mut player = Player::open(&file.0, CANVAS).unwrap();
+    plays_to(&mut player, 0);
     until("the trouble is not told", || {
         player.go(0.15);
         player.trouble().is_some()
     });
     assert!(player.trouble().unwrap().ends_with("picture 1 is damaged"));
-    assert_ne!(number(&player), Some(1));
+    assert_eq!(number(&player), Some(0));
     until("it does not go on", || {
         player.go(0.25);
         number(&player) == Some(2)
