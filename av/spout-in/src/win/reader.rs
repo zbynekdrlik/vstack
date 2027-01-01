@@ -7,7 +7,7 @@ use std::time::Instant;
 use tracing::{info, warn};
 use windows::Win32::Foundation::{E_FAIL, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 use windows::Win32::System::Threading::{
     OpenMutexW, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject,
@@ -84,7 +84,7 @@ impl Reader {
             Height: of.Height,
             MipLevels: 1,
             ArraySize: 1,
-            Format: of.Format,
+            Format: stored(of.Format),
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -122,7 +122,7 @@ impl Reader {
         self.open.as_ref().map(|open| open.handle)
     }
 
-    /// Size and format of the pictures, when a texture is open.
+    /// Size and format of the pictures, when a texture is open. The format is never one with "sRGB".
     pub fn desc(&self) -> Option<&D3D11_TEXTURE2D_DESC> {
         self.open.as_ref().map(|open| &open.desc)
     }
@@ -210,9 +210,19 @@ impl Reader {
     }
 }
 
+/// The format with the same numbers as they are stored. One with "sRGB" makes light of them for who looks,
+/// and dark colours that differ look the same.
+fn stored(format: DXGI_FORMAT) -> DXGI_FORMAT {
+    match format {
+        DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => DXGI_FORMAT_R8G8B8A8_UNORM,
+        format => format,
+    }
+}
+
 /// Queues a copy of the whole picture.
 fn copy(context: &ID3D11DeviceContext, to: &ID3D11Texture2D, from: &ID3D11Texture2D) {
-    // SAFETY: both are of this device and have the same size and format.
+    // SAFETY: both are of this device and have the same size, and formats of the same kind.
     unsafe { context.CopySubresourceRegion(to, 0, 0, 0, 0, from, 0, None) };
 }
 

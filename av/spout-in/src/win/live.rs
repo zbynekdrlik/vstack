@@ -298,7 +298,7 @@ impl Live {
             return Ok(());
         };
         let (width, height, format) = (of.Width, of.Height, of.Format);
-        let (of_wgpu, format) = same_points(format).ok_or_else(|| LiveError::Format {
+        let of_wgpu = same_points(format).ok_or_else(|| LiveError::Format {
             sender: self.name.clone(),
             format: format.0 as u32,
         })?;
@@ -434,19 +434,14 @@ fn direct3d_11(of: ID3D12Device) -> Result<(ID3D11Device, ID3D11DeviceContext, S
     }
 }
 
-/// The format of wgpu for the sender's points, and that of the shared textures. The numbers are
-/// taken as they are stored, so nothing is kept of "sRGB".
-fn same_points(format: DXGI_FORMAT) -> Option<(wgpu::TextureFormat, DXGI_FORMAT)> {
+/// The format of wgpu for the sender's points.
+fn same_points(format: DXGI_FORMAT) -> Option<wgpu::TextureFormat> {
     use wgpu::TextureFormat as Wgpu;
     match format {
-        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
-            Some((Wgpu::Bgra8Unorm, DXGI_FORMAT_B8G8R8A8_UNORM))
-        }
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
-            Some((Wgpu::Rgba8Unorm, DXGI_FORMAT_R8G8B8A8_UNORM))
-        }
-        DXGI_FORMAT_R10G10B10A2_UNORM => Some((Wgpu::Rgb10a2Unorm, format)),
-        DXGI_FORMAT_R16G16B16A16_FLOAT => Some((Wgpu::Rgba16Float, format)),
+        DXGI_FORMAT_B8G8R8A8_UNORM => Some(Wgpu::Bgra8Unorm),
+        DXGI_FORMAT_R8G8B8A8_UNORM => Some(Wgpu::Rgba8Unorm),
+        DXGI_FORMAT_R10G10B10A2_UNORM => Some(Wgpu::Rgb10a2Unorm),
+        DXGI_FORMAT_R16G16B16A16_FLOAT => Some(Wgpu::Rgba16Float),
         _ => None,
     }
 }

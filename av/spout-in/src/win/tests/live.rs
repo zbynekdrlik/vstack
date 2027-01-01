@@ -133,6 +133,11 @@ fn a_picture_arrives_with_its_colours() {
             [255, 0, 0, 255],
             [0, 0, 255, 255],
         ),
+        (
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            [255, 0, 0, 255],
+            [0, 0, 255, 255],
+        ),
     ] {
         let s = sender_of(&dev, "live-colours", 640, 360, format);
         halves(&ctx, &s.tex, [640, 360], [red, blue]);

@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Error, Interface, Result, s};
 
-/// Two sums over a hash of each point's colour and place. Two pictures with the same ones count as one.
+/// Two sums over a hash of each point's colour, transparency and place, in steps of 8 bits. Two pictures with the same ones count as one.
 pub type Signature = [u32; 2];
 
 /// Points along one side of a shader group: 8×8 threads of 8×8 points.
@@ -44,8 +44,8 @@ void cs(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex) {
     for (uint i = 0; i < 64; i++) {
         uint2 at = id.xy * 8 + uint2(i & 7, i >> 3);
         if (any(at >= size)) continue;
-        uint3 c = uint3(picture.Load(int3(at, 0)).rgb * 255.0 + 0.5);
-        uint value = c.r | (c.g << 8) | (c.b << 16);
+        uint4 c = uint4(picture.Load(int3(at, 0)) * 255.0 + 0.5);
+        uint value = c.r | (c.g << 8) | (c.b << 16) | (c.a << 24);
         uint place = at.x | (at.y << 16);
         sum += uint2(mix(value ^ (place * 0x9e3779b1)), mix(value * 0xcc9e2d51 + place * 0x1b873593));
     }
