@@ -1062,11 +1062,21 @@ fn a_format_that_changes_the_numbers_is_refused() {
     let card = card();
     let card = card.as_ref().unwrap();
     let srgb = TextureFormat::Rgba8UnormSrgb;
-    let refused = Composer::new(&card.device, CANVAS, srgb).err();
-    assert!(
-        matches!(refused, Some(LayerError::Format(f)) if f == srgb),
-        "{refused:?}"
-    );
+    for format in [
+        srgb,
+        // Nobody can draw into these, or only with a feature that this card was not opened with.
+        TextureFormat::R8Snorm,
+        TextureFormat::Rgb9e5Ufloat,
+        TextureFormat::Rg11b10Ufloat,
+        TextureFormat::Bc1RgbaUnorm,
+        TextureFormat::Rgba16Unorm,
+        // And this cannot be mixed.
+        TextureFormat::Rgba32Float,
+    ] {
+        let refused = Composer::new(&card.device, CANVAS, format).err();
+        let as_wanted = matches!(refused, Some(LayerError::Format(f)) if f == format);
+        assert!(as_wanted, "{format:?}: {refused:?}");
+    }
     let new = |format, usage, size| {
         let texture = card.texture([8, 8], format, usage);
         Picture::new(&texture, size, Form::Opaque).err()
