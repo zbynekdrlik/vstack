@@ -75,10 +75,6 @@ struct Words<'a> {
 }
 
 impl Words<'_> {
-    fn is_full(&self) -> bool {
-        self.count + 2 > self.words.len()
-    }
-
     fn put(&mut self, word: u32) -> Result<(), Broken> {
         *self.words.get_mut(self.count).ok_or(Broken)? = word;
         self.count += 1;
@@ -114,7 +110,7 @@ pub fn bc1(bytes: &[u8], words: &mut [u32]) -> Result<(), Broken> {
     for _ in 0..2 {
         words.put(stream.word()?)?;
     }
-    while !words.is_full() {
+    for _ in 1..words.words.len() / 2 {
         words.pair(&mut stream, 2)?;
     }
     Ok(())
@@ -131,7 +127,7 @@ pub fn bc3(bytes: &[u8], words: &mut [u32]) -> Result<(), Broken> {
     }
     // Blocks to come whose transparency is that of the block before.
     let mut alike = 0;
-    while !words.is_full() {
+    while words.count < words.words.len() {
         if alike > 0 {
             alike -= 1;
             words.again(4)?;
