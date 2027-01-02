@@ -231,10 +231,26 @@ fn lengths(card: &Card, [left, top]: [f32; 2], times: f32) -> Vec<(&'static str,
     let edges = Look {
         soft: [3.0, 1.0, 0.0, 4.0].map(|side| side * times),
         vignette: Some(Vignette {
-            from: 0.2,
-            to: 1.0,
+            rim: Rim::Oval { from: 0.2, to: 1.0 },
+            at: Cut::default(),
             share: 0.8,
             clears: false,
+        }),
+        ..Default::default()
+    };
+    let corners = Look {
+        vignette: Some(Vignette {
+            rim: Rim::Corners {
+                power: 0.6,
+                less: 0.1,
+                steep: 1.76,
+            },
+            at: Cut {
+                left: -0.5,
+                ..Cut::default()
+            },
+            share: 0.8,
+            clears: true,
         }),
         ..Default::default()
     };
@@ -295,6 +311,7 @@ fn lengths(card: &Card, [left, top]: [f32; 2], times: f32) -> Vec<(&'static str,
         ("with two shadows and turned", one(30.0, falls)),
         ("soft", one(0.0, edges)),
         ("soft and turned", one(30.0, edges)),
+        ("with corners", one(30.0, corners)),
     ]
 }
 

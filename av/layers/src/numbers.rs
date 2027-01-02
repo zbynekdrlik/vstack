@@ -2,7 +2,8 @@
 
 use crate::layer::{Form, What};
 use crate::{
-    Bloom, Coarse, Cut, Layer, Look, Mask, MaskBy, Palette, Place, Scatter, Shadow, Share, Window,
+    Bloom, Coarse, Cut, Layer, Look, Mask, MaskBy, Palette, Place, Rim, Scatter, Shadow, Share,
+    Vignette, Window,
 };
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -29,10 +30,9 @@ pub struct Raw {
     pub colour: [f32; 4],
     pub tint: [f32; 4],
     pub soft: [f32; 4],
-    pub vignette: [f32; 3],
-    pub kind: u32,
     pub invert: [f32; 3],
     pub hue: f32,
+    pub dimmed: Dimmed,
     pub mask: Shape,
     pub glow: Glow,
     /// How much is seen of what is black, and how much more of what is white.
@@ -51,8 +51,7 @@ pub struct Raw {
     pub beyond: f32,
     /// So far inside of that its picture ends.
     pub within: f32,
-    /// How much clearer its vignette makes it.
-    pub clearer: f32,
+    pub kind: u32,
     pub rest: [f32; 2],
     pub palette: [[f32; 4]; Palette::MOST],
 }
@@ -69,6 +68,22 @@ pub struct Glow {
     pub from: f32,
     pub knee: f32,
     pub rest: f32,
+}
+
+/// The vignette of a layer as the shader reads it, in points from the middle of the layer.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Dimmed {
+    /// Where an oval begins and ends; or the power, what is taken from that, and how steep it is.
+    pub numbers: [f32; 3],
+    pub has_corners: u32,
+    /// Its own middle, and half its size.
+    pub middle: [f32; 2],
+    pub half: [f32; 2],
+    /// How much of the colours it takes, and how much of all four numbers.
+    pub darker: f32,
+    pub clearer: f32,
+    pub rest: [f32; 2],
 }
 
 /// The mask of a layer as the shader reads it, in points from the middle of the layer.
@@ -101,6 +116,64 @@ const COVER: u32 = 2;
 
 /// How light a colour is, as in `layers.wgsl`.
 const LIGHT: [f32; 3] = [0.3, 0.59, 0.11];
+
+impl Dimmed {
+    /// Takes nothing.
+    const NONE: Dimmed = Dimmed {
+        numbers: [0.0, 1.0, 0.0],
+        has_corners: 0,
+        middle: [0.0; 2],
+        half: [1.0; 2],
+        darker: 0.0,
+        clearer: 0.0,
+        rest: [0.0; 2],
+    };
+
+    /// On a layer whose sides are `half` as far from its middle as from each other.
+    fn of(vignette: &Vignette, half: [f32; 2]) -> Dimmed {
+        let Vignette {
+            rim,
+            at,
+            share,
+            clears,
+        } = *vignette;
+        let (numbers, has_corners) = match rim {
+            Rim::Oval { from, to } => ([from, to, 0.0], false),
+            Rim::Corners { power, less, steep } => ([power, less, steep], true),
+        };
+        // The middle of its box and half the size of that, in points, across or down.
+        let along = |from: f32, to: f32, half: f32| match (to - from).abs() * half {
+            // All of the layer lies outside of it.
+            wide if wide < 1e-3 => [AWAY, 1.0],
+            wide => [(from + to - 1.0) * half, wide],
+        };
+        let across = along(at.left, at.right, half[0]);
+        let down = along(at.top, at.bottom, half[1]);
+        let mut all = numbers.iter().chain(&across).chain(&down).chain([&share]);
+        if !all.all(|one| one.is_finite()) {
+            return Dimmed::NONE;
+        }
+        let [first, second, third] = numbers;
+        let numbers = match has_corners {
+            true => [first.max(0.0), second, third],
+            // The shader divides by the way between both.
+            false => [first, second.max(first + 1e-3), third],
+        };
+        let (darker, clearer) = match clears {
+            true => (0.0, share),
+            false => (share, 0.0),
+        };
+        Dimmed {
+            numbers,
+            has_corners: u32::from(has_corners),
+            middle: [across[0], down[0]],
+            half: [across[1], down[1]],
+            darker,
+            clearer,
+            ..Dimmed::NONE
+        }
+    }
+}
 
 impl Shape {
     /// All of the layer is seen.
@@ -640,15 +713,7 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
     let four = |[r, g, b]: [f32; 3]| [r, g, b, 1.0];
     let (colours, palette) =
         (look.palette).map_or((0, [[0.0; 3]; _]), |one| (one.count, one.colours));
-    // Without one: it ends before it begins to do anything.
-    let (vignette, clearer) = look.vignette.map_or(([0.0, 1.0, 0.0], 0.0), |one| {
-        let (darker, clearer) = match one.clears {
-            true => (0.0, one.share),
-            false => (one.share, 0.0),
-        };
-        let to = one.to.max(one.from + 1e-3);
-        ([one.from, to, darker], clearer)
-    });
+    let dimmed = (look.vignette.as_ref()).map_or(Dimmed::NONE, |one| Dimmed::of(one, half));
     let clear = look
         .clear
         .filter(|one| one.from.is_finite() && one.to.is_finite());
@@ -683,11 +748,10 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
         colour,
         tint: look.tint.map_or([0.0; 4], four),
         soft: look.soft,
-        vignette,
+        dimmed,
         brightness: look.brightness,
         contrast: look.contrast,
         saturation: look.saturation,
-        kind,
         hue: round(look.hue),
         invert: look.invert,
         mask,
@@ -711,7 +775,7 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
         colours: colours as u32,
         beyond: 0.0,
         within: 0.0,
-        clearer,
+        kind,
         rest: [0.0; 2],
         palette: palette.map(four),
     })

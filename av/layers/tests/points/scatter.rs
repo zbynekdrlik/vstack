@@ -228,8 +228,11 @@ fn a_scattered_layer_keeps_its_light() {
     }
     let look = Look {
         vignette: Some(Vignette {
-            from: 0.0,
-            to: 0.01,
+            rim: Rim::Oval {
+                from: 0.0,
+                to: 0.01,
+            },
+            at: Cut::default(),
             share: 0.5,
             clears: false,
         }),

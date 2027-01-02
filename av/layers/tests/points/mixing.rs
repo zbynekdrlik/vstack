@@ -439,8 +439,11 @@ fn the_colours_are_changed_in_their_order() {
             Look {
                 invert: [1.0; 3],
                 vignette: Some(Vignette {
-                    from: 0.0,
-                    to: 0.001,
+                    rim: Rim::Oval {
+                        from: 0.0,
+                        to: 0.001,
+                    },
+                    at: Cut::default(),
                     share: 1.0,
                     clears: false,
                 }),

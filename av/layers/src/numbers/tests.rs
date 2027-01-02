@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Cut, Picture, Vignette};
+use crate::{Cut, Picture, Rim, Vignette};
 use bytemuck::Zeroable;
 
 const CANVAS: [f32; 2] = [64.0, 32.0];
@@ -326,13 +326,118 @@ fn a_vignette_never_ends_before_it_begins() {
     for (to, wanted) in [(1.0, 1.0), (0.5, 0.501), (0.2, 0.501)] {
         let mut layer = Layer::default();
         layer.look.vignette = Some(Vignette {
-            from: 0.5,
-            to,
+            rim: Rim::Oval { from: 0.5, to },
+            at: Cut::default(),
             share: 1.0,
             clears: false,
         });
         let raw = raw(&layer, &VIEW, &place(0.0, 0.0, 1.0, 1.0, 0.0)).unwrap();
-        assert_eq!(raw.vignette, [0.5, wanted, 1.0]);
+        let wanted = Dimmed {
+            numbers: [0.5, wanted, 0.0],
+            middle: [0.0; 2],
+            half: [0.5; 2],
+            darker: 1.0,
+            ..Dimmed::NONE
+        };
+        assert_eq!(raw.dimmed, wanted);
+    }
+}
+
+#[test]
+fn a_vignette_lies_where_it_says() {
+    let corners = Vignette {
+        rim: Rim::Corners {
+            power: 0.6,
+            less: 0.1,
+            steep: 2.0,
+        },
+        at: Cut {
+            left: 1.0,
+            top: -0.5,
+            right: -1.0,
+            bottom: 1.0,
+        },
+        share: 0.5,
+        clears: true,
+    };
+    let wanted = Dimmed {
+        numbers: [0.6, 0.1, 2.0],
+        has_corners: 1,
+        middle: [-20.0, -5.0],
+        half: [40.0, 15.0],
+        clearer: 0.5,
+        ..Dimmed::NONE
+    };
+    assert_eq!(Dimmed::of(&corners, [20.0, 10.0]), wanted);
+    let with = |rim| Dimmed::of(&Vignette { rim, ..corners }, [20.0, 10.0]);
+    let less_than_none = with(Rim::Corners {
+        power: -1.0,
+        less: 0.1,
+        steep: 2.0,
+    });
+    assert_eq!(less_than_none.numbers, [0.0, 0.1, 2.0]);
+    // All of the layer is outside of one with no size.
+    let flat = Vignette {
+        at: Cut {
+            left: 0.5,
+            right: 0.5,
+            ..Cut::default()
+        },
+        ..corners
+    };
+    let flat = Dimmed::of(&flat, [20.0, 10.0]);
+    assert_eq!((flat.middle, flat.half), ([AWAY, 0.0], [1.0, 10.0]));
+    // So small it still has one.
+    let small = Vignette {
+        at: Cut::default(),
+        ..corners
+    };
+    let small = Dimmed::of(&small, [1e-3, 0.9e-3]);
+    assert_eq!((small.middle, small.half), ([0.0, AWAY], [1e-3, 1.0]));
+}
+
+#[test]
+fn a_vignette_without_numbers_is_none() {
+    let good = Vignette {
+        rim: Rim::Oval { from: 0.0, to: 1.0 },
+        at: Cut::default(),
+        share: 1.0,
+        clears: false,
+    };
+    assert!(Dimmed::of(&good, [20.0, 10.0]) != Dimmed::NONE);
+    let corners = |power, less, steep| Vignette {
+        rim: Rim::Corners { power, less, steep },
+        ..good
+    };
+    let oval = |from, to| Vignette {
+        rim: Rim::Oval { from, to },
+        ..good
+    };
+    let at = |left, bottom| Vignette {
+        at: Cut {
+            left,
+            bottom,
+            ..Cut::default()
+        },
+        ..good
+    };
+    for wrong in [
+        oval(f32::NAN, 1.0),
+        oval(0.0, f32::INFINITY),
+        corners(f32::NAN, 0.0, 1.0),
+        corners(1.0, f32::INFINITY, 1.0),
+        corners(1.0, 0.0, f32::NAN),
+        at(f32::NEG_INFINITY, 1.0),
+        at(0.0, f32::NAN),
+        // These have an end, but not in points.
+        at(f32::MAX, 1.0),
+        at(0.0, f32::MIN),
+        Vignette {
+            share: f32::NAN,
+            ..good
+        },
+    ] {
+        assert_eq!(Dimmed::of(&wrong, [20.0, 10.0]), Dimmed::NONE, "{wrong:?}");
     }
 }
 

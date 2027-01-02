@@ -13,7 +13,7 @@ mod windows;
 
 use layers::{
     Blend, Bloom, Clear, Coarse, Composer, Cut, Form, Ground, Layer, LayerError, Look, Picture,
-    Place, Scatter, Shadow, Share, Vignette, Window,
+    Place, Rim, Scatter, Shadow, Share, Vignette, Window,
 };
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use wgpu::{TextureFormat, TextureUsages};
@@ -661,8 +661,8 @@ fn a_vignette_darkens_from_the_middle_to_the_sides() {
     let card = card();
     let card = card.as_ref().unwrap();
     let vignette = Some(Vignette {
-        from: 0.5,
-        to: 1.0,
+        rim: Rim::Oval { from: 0.5, to: 1.0 },
+        at: Cut::default(),
         share: 0.5,
         clears: false,
     });
@@ -687,8 +687,11 @@ fn a_vignette_of_more_than_all_is_black() {
     let look = Look {
         contrast: 2.0,
         vignette: Some(Vignette {
-            from: -2.0,
-            to: -1.0,
+            rim: Rim::Oval {
+                from: -2.0,
+                to: -1.0,
+            },
+            at: Cut::default(),
             share: 2.0,
             clears: false,
         }),
@@ -1011,8 +1014,8 @@ fn a_shadow_is_as_soft_as_its_layer() {
     let look = Look {
         soft: [8.0, 0.0, 0.0, 0.0],
         vignette: Some(Vignette {
-            from: 0.0,
-            to: 0.5,
+            rim: Rim::Oval { from: 0.0, to: 0.5 },
+            at: Cut::default(),
             share: 1.0,
             clears: false,
         }),

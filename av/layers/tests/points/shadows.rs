@@ -72,8 +72,8 @@ fn a_second_shadow_is_that_of_the_layer_with_its_first_one() {
     };
     let round = Look {
         vignette: Some(Vignette {
-            from: 0.4,
-            to: 1.0,
+            rim: Rim::Oval { from: 0.4, to: 1.0 },
+            at: Cut::default(),
             share: 1.0,
             clears: true,
         }),
