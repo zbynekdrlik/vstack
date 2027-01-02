@@ -232,7 +232,7 @@ pub struct Clear {
 pub struct Bloom {
     pub from: f32,
     /// How softly that begins: at `from - knee` nothing shines, and from `from + knee` on everything that
-    /// is above `from`.
+    /// is above `from`. It counts up to `from`, or black would shine.
     pub knee: f32,
     /// How far the light goes, in points of the canvas.
     pub blur: f32,

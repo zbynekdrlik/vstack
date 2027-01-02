@@ -301,6 +301,8 @@ fn a_blur_goes_as_far_down_as_across_when_the_scales_are_not_the_same() {
         false => BLACK,
     };
     let picture = card.picture([32, 32], Form::Opaque, square);
+    // So fine that its own edge is as sharp as the target.
+    let finer = card.picture([128, 128], Form::Opaque, |x, y| square(x / 4, y / 4));
     let blur = Look {
         blur: 3.0,
         ..Default::default()
@@ -324,14 +326,14 @@ fn a_blur_goes_as_far_down_as_across_when_the_scales_are_not_the_same() {
             "a picture",
             Layer {
                 look: blur,
-                ..layer(picture.clone(), place(0.0, 0.0, 16.0, 16.0))
+                ..layer(picture, place(0.0, 0.0, 16.0, 16.0))
             },
         ),
         (
             "a light",
             Layer {
                 look: light,
-                ..layer(picture, place(0.0, 0.0, 16.0, 16.0))
+                ..layer(finer, place(0.0, 0.0, 16.0, 16.0))
             },
         ),
         (

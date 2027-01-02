@@ -346,32 +346,60 @@ fn the_light_is_that_of_the_blurred_picture() {
     }
 }
 
-/// What shines beside the canvas is blurred too, as far away as its light comes from.
+/// What shines beside the canvas is made too, as far away as its light comes from.
 #[test]
 fn light_comes_from_beside_the_canvas() {
     let card = card();
     let card = card.as_ref().unwrap();
-    let wall = card.picture([1280, 32], Form::Opaque, |x, _| {
-        if (562..574).contains(&x) {
-            WHITE
-        } else {
-            BLACK
-        }
-    });
-    let at = place(-600.0, 0.0, 1280.0, 32.0);
-    let seen = |blur| {
+    // A wall from 110 to 90 points to the left of the canvas.
+    let wall = |finer| {
+        card.picture([512 * finer, 32], Form::Opaque, |x, _| {
+            if (210..230).contains(&(x / finer)) {
+                WHITE
+            } else {
+                BLACK
+            }
+        })
+    };
+    let at = place(-320.0, 0.0, 512.0, 32.0);
+    let seen = |finer, blur| {
         let look = Look {
             blur,
-            ..bloom(0.5, 0.0, 48.0, 8.0)
+            ..bloom(0.5, 0.0, 160.0, 40.0)
         };
         let layers = [Layer {
             look,
-            ..layer(wall.clone(), at)
+            ..layer(wall(finer), at)
         }];
         card.draw(Ground::Black, &layers).at(0, 16)[0]
     };
-    let (sharp, soft) = (seen(0.0), seen(2.0));
-    assert!(sharp > 30 && sharp.abs_diff(soft) <= 8, "{sharp} {soft}");
+    let sharp = seen(1, 0.0);
+    assert!(sharp > 30, "{sharp}");
+    // The finer one is made smaller in two steps.
+    for (finer, blur) in [(1, 0.5), (16, 0.0), (16, 0.5)] {
+        let other = seen(finer, blur);
+        let said = format!("{finer} {blur}: {sharp} {other}");
+        assert!(sharp.abs_diff(other) <= 8, "{said}");
+    }
+}
+
+/// Wherever a thin line lies, its light is as bright, also when it goes much further than the canvas.
+#[test]
+fn a_thin_line_shines_wherever_it_lies() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let seen = [512, 531, 549, 567].map(|at| {
+        let line = card.picture([1024, 32], Form::Opaque, |x, _| {
+            if x == at { WHITE } else { BLACK }
+        });
+        let layers = [Layer {
+            look: bloom(0.5, 0.0, 640.0, 2000.0),
+            ..layer(line, ALL)
+        }];
+        card.draw(Ground::Black, &layers).at(20, 16)[0]
+    });
+    let (least, most) = (seen.iter().min().unwrap(), seen.iter().max().unwrap());
+    assert!(*least > 8 && *most < 250 && most - least <= 2, "{seen:?}");
 }
 
 #[test]

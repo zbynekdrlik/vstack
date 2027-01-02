@@ -219,7 +219,8 @@ fn turned_hue(colour: vec3f, by: f32) -> vec3f {
 
 // What the vignette leaves of a colour.
 fn left_at(layer: Layer, at: vec2f) -> f32 {
-    return 1.0 - smoothstep(layer.vignette.x, layer.vignette.y, length(at / layer.half_)) * layer.vignette.z;
+    let far = smoothstep(layer.vignette.x, layer.vignette.y, length(at / layer.half_));
+    return max(1.0 - far * layer.vignette.z, 0.0);
 }
 
 // A point of the picture without what is dark in it, multiplied by what it covers. Its colours are still
