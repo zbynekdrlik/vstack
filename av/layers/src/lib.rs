@@ -53,7 +53,7 @@ mod share;
 pub use composer::{Composer, Ground, Window};
 pub use layer::{
     Blend, Bloom, Clear, Coarse, Cut, Form, Layer, Look, Mask, MaskBy, Palette, Picture, Place,
-    Scatter, Shadow, Vignette,
+    Rim, Scatter, Shadow, Vignette,
 };
 pub use share::Share;
 /// The textures and the device are of this version of it.

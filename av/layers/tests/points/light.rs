@@ -621,8 +621,11 @@ fn light_comes_after_the_colours_and_before_the_vignette() {
     // Beside the middle everything is a half, the light too.
     let dark = Look {
         vignette: Some(Vignette {
-            from: -2.0,
-            to: -1.0,
+            rim: Rim::Oval {
+                from: -2.0,
+                to: -1.0,
+            },
+            at: Cut::default(),
             share: 0.5,
             clears: false,
         }),

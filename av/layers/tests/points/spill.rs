@@ -351,8 +351,8 @@ fn a_vignette_is_as_large_as_it_was() {
     let card = card.as_ref().unwrap();
     for clears in [false, true] {
         let vignette = Some(Vignette {
-            from: 0.0,
-            to: 2.0,
+            rim: Rim::Oval { from: 0.0, to: 2.0 },
+            at: Cut::default(),
             share: 1.0,
             clears,
         });

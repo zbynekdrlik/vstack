@@ -357,12 +357,27 @@ pub struct Scatter {
     pub seed: u32,
 }
 
-/// Makes a layer darker or clearer from `from` to `to`: 0 is its middle, 1 the middle of its sides, and its
-/// corners are at 1.41.
+/// How a vignette goes from its middle, where all is left, to its sides.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Rim {
+    /// An oval: all is left up to `from`, and nothing from `to` on. 0 is its middle, 1 the middle of its sides, and its
+    /// corners are at 1.41.
+    Oval { from: f32, to: f32 },
+    /// An oval in the middle that becomes a box with round corners towards its sides. With `x` and `y` from -1 to 1
+    /// from side to side, so much is left: `steep * (((1 - x²) * (1 - y²)) ^ power - less)`, from nothing to all.
+    ///
+    /// This is Vignette of Resolume Arena: `power` is `2 * Roundness`, `less` is `Size`, and `steep` is
+    /// `44 * (1 - Softness)`.
+    Corners { power: f32, less: f32, steep: f32 },
+}
+
+/// Makes a layer darker or clearer towards its sides. With a number that is none or has no end nothing is done.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Vignette {
-    pub from: f32,
-    pub to: f32,
+    pub rim: Rim,
+    /// Where its sides are on the layer, in parts of the layer: all of it is from 0 to 1. One that lies further out is
+    /// that of a larger picture, of which the layer is a part. Outside of it there is what is at its sides, or less.
+    pub at: Cut,
     /// How much darker or clearer, 0 to 1.
     pub share: f32,
     /// It does not make the layer darker there but takes it away, so that what is under it is seen. The shadow has the

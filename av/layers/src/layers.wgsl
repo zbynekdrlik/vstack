@@ -23,11 +23,9 @@ struct Layer {
     colour: vec4f,
     tint: vec4f,
     soft: vec4f,
-    vignette: vec3f,
-    // What it is made of.
-    kind: u32,
     invert: vec3f,
     hue: f32,
+    dimmed: Dimmed,
     mask: Mask,
     glow: Glow,
     // How much is seen of what is black, and how much more of what is white.
@@ -48,9 +46,22 @@ struct Layer {
     beyond: f32,
     // So far inside of that its picture ends.
     within: f32,
-    // How much clearer its vignette makes it.
-    clearer: f32,
+    // What it is made of.
+    kind: u32,
     palette: array<vec4f, 9>,
+}
+
+// Its vignette. Everything from the middle of the layer, before it is turned.
+struct Dimmed {
+    // Where an oval begins and ends; or the power, what is taken from that, and how steep it is.
+    numbers: vec3f,
+    has_corners: u32,
+    // Its own middle, and half its size.
+    middle: vec2f,
+    half_: vec2f,
+    // How much of the colours it takes, and how much of all four numbers.
+    darker: f32,
+    clearer: f32,
 }
 
 // Where the layer is seen. Everything from the middle of the layer, before it is turned.
@@ -270,9 +281,20 @@ fn vivider(colour: vec3f, times: f32) -> vec3f {
 }
 
 // What a vignette leaves that takes away so much.
-fn left_at(layer: Layer, at: vec2f, share: f32) -> f32 {
-    let far = length(at / (layer.half_ - layer.beyond));
-    return max(1.0 - smoothstep(layer.vignette.x, layer.vignette.y, far) * share, 0.0);
+fn left_at(dimmed: Dimmed, at: vec2f, share: f32) -> f32 {
+    // From its middle, and its sides are at 1.
+    let far = (at - dimmed.middle) / dimmed.half_;
+    if dimmed.has_corners == 0u {
+        return max(1.0 - smoothstep(dimmed.numbers.x, dimmed.numbers.y, length(far)) * share, 0.0);
+    }
+    // Beyond two of its sides both would be less than nothing, and together more.
+    let inside = max(1.0 - far * far, vec2f());
+    var left = 1.0;
+    if dimmed.numbers.x > 0.0 {
+        left = pow(inside.x * inside.y, dimmed.numbers.x);
+    }
+    left = clamp((left - dimmed.numbers.y) * dimmed.numbers.z, 0.0, 1.0);
+    return max(1.0 - (1.0 - left) * share, 0.0);
 }
 
 // How much of a point has its colour: what it covers, or how light it is when that is more.
@@ -324,7 +346,7 @@ fn looked(number: u32, own: vec3f, at: vec2f) -> vec3f {
         changed = clamp(changed, vec3f(), vec3f(1.0));
         changed = mix(changed, 1.0 - changed, layer.invert);
     }
-    return clamp(changed * left_at(layer, at, layer.vignette.z), vec3f(), vec3f(1.0));
+    return clamp(changed * left_at(layer.dimmed, at, layer.dimmed.darker), vec3f(), vec3f(1.0));
 }
 
 // Three numbers from 0 to 1 by chance, for a point of the layer (PCG3D of Jarzynski and Olano).
@@ -381,13 +403,13 @@ fn seen(number: u32, at: vec2f) -> vec4f {
         let scale = (glow.last - glow.first) / (layer.half_ * 2.0);
         let part = Part(glow.first, glow.last, glow.stored, MULTIPLIED);
         let light = taken(glowing, part, glow.first + (from_ + layer.half_) * scale, scale * layer.grain);
-        let colour = min(point.rgb + light.rgb * glow.share * left_at(layer, at, layer.vignette.z), vec3f(1.0));
+        let colour = min(point.rgb + light.rgb * glow.share * left_at(layer.dimmed, at, layer.dimmed.darker), vec3f(1.0));
         // What was only added before the light came is still only added.
         let added = max(most_of(point.rgb) - point.a, 0.0);
         point = vec4f(colour, max(point.a, most_of(colour) - added));
     }
-    if layer.clearer > 0.0 {
-        point *= left_at(layer, at, layer.clearer);
+    if layer.dimmed.clearer > 0.0 {
+        point *= left_at(layer.dimmed, at, layer.dimmed.clearer);
     }
     if layer.is_scattered != 0u {
         let grey = mix(layer.greyer.x, layer.greyer.y, by.z);
