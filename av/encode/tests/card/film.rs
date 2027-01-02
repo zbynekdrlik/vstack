@@ -19,9 +19,9 @@ pub fn encoding() -> (Gpu, EncodeDevice) {
 
 /// The device of [`encoding`] as one whose program knows nothing of maps, and as one that has them.
 pub fn with_and_without_maps() -> (Gpu, EncodeDevice, Option<EncodeDevice>) {
-    let gpu = encoding_gpu();
-    // SAFETY: made with what `Requirements` says, never destroyed, and queue 1 is the encoder's.
-    let device = unsafe { EncodeDevice::new(&gpu.instance, gpu.physical, &gpu.device, 1) };
+    let (gpu, queue) = encoding_gpu();
+    // SAFETY: made with what `Requirements` says, never destroyed, and that queue is the encoder's.
+    let device = unsafe { EncodeDevice::new(&gpu.instance, gpu.physical, &gpu.device, queue) };
     let device = device.expect("the program's device");
     // SAFETY: the card belongs to the instance.
     let needs = unsafe { Requirements::of(&gpu.instance, gpu.physical) }.expect("as before");
@@ -31,7 +31,9 @@ pub fn with_and_without_maps() -> (Gpu, EncodeDevice, Option<EncodeDevice>) {
     (gpu, device, mapped)
 }
 
-pub fn encoding_gpu() -> Gpu {
+/// The device, and the encoder's queue of the family that copies. AMD's cards have only one of these,
+/// so there it is this program's too: that is safe in a test that uses both from one thread.
+pub fn encoding_gpu() -> (Gpu, u32) {
     let card = the_card();
     // SAFETY: the card belongs to the instance.
     let needs = unsafe { Requirements::of(&card.1, card.2) }.expect("a card that encodes");
@@ -50,8 +52,15 @@ pub fn encoding_gpu() -> Gpu {
     if !maps.is_empty() {
         features = features.push_next(&mut feature);
     }
-    let queues = [(needs.copy_family, 2), (needs.encode_family, 1)];
-    Gpu::make(card, &queues, &extensions, &mut features)
+    // SAFETY: the card belongs to the instance.
+    let families = unsafe { card.1.get_physical_device_queue_family_properties(card.2) };
+    let copies = families[needs.copy_family as usize].queue_count.min(2);
+    let queues = [
+        (needs.copy_family, copies as usize),
+        (needs.encode_family, 1),
+    ];
+    let gpu = Gpu::make(card, &queues, &extensions, &mut features);
+    (gpu, copies - 1)
 }
 
 /// The scene's pictures in one format.

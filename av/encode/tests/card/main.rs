@@ -858,14 +858,14 @@ fn a_picture_larger_than_the_card_encodes_is_refused() {
 /// The entry for a program that has no `ash` objects.
 #[test]
 fn raw_handles_serve_as_well() {
-    let gpu = encoding_gpu();
+    let (gpu, queue) = encoding_gpu();
     let handles = (
         gpu.instance.handle().as_raw(),
         gpu.physical.as_raw(),
         gpu.device.handle().as_raw(),
     );
-    // SAFETY: made with what `Requirements` says, never destroyed, and queue 1 is the encoder's.
-    let device = unsafe { EncodeDevice::from_raw(handles.0, handles.1, handles.2, 1) };
+    // SAFETY: made with what `Requirements` says, never destroyed, and that queue is the encoder's.
+    let device = unsafe { EncodeDevice::from_raw(handles.0, handles.1, handles.2, queue) };
     let device = device.expect("the program's device");
     let (mut encoder, mut packets) = new(&device, SMALL);
     let mut studio = Studio::new(&gpu, &SMALL);
