@@ -49,6 +49,8 @@ struct Layer {
     // What it is made of.
     kind: u32,
     swept: Swept,
+    // How much more vivid its dull colours become, or how much less its full ones.
+    vibrance: f32,
     palette: array<vec4f, 9>,
 }
 
@@ -292,6 +294,22 @@ fn vivider(colour: vec3f, times: f32) -> vec3f {
     return middle + (colour - middle) * clamp(times, 0.0, max(can, 1.0));
 }
 
+// Takes a colour further away from its grey the duller it is, or nearer the fuller it is. It is done with light, and
+// not with the numbers of the picture.
+fn more_vibrant(colour: vec3f, amount: f32) -> vec3f {
+    let light = pow(max(colour, vec3f()), vec3f(2.2));
+    let grey = (light.r + light.g + light.b) / 3.0;
+    if grey <= 0.0 {
+        return colour;
+    }
+    let least = min(light.r, min(light.g, light.b));
+    let wide = most_of(light) - least;
+    // 1 for a grey, and 0 for a full colour.
+    let dull = least / grey;
+    let more = select(0.25 + 0.5 * wide, dull * (1.234 + 0.435 * dull - wide), amount > 0.0);
+    return pow(clamp(grey + (light - grey) * (1.0 + amount * more), vec3f(), vec3f(1.0)), vec3f(1.0 / 2.2));
+}
+
 // What a vignette leaves that takes away so much.
 fn left_at(dimmed: Dimmed, at: vec2f, share: f32) -> f32 {
     // From its middle, and its sides are at 1.
@@ -355,6 +373,9 @@ fn looked(number: u32, own: vec3f, at: vec2f) -> vec3f {
     }
     if layer.vivid != 1.0 {
         colour = vivider(colour, layer.vivid);
+    }
+    if layer.vibrance != 0.0 {
+        colour = more_vibrant(colour, layer.vibrance);
     }
     var changed = colour;
     if layer.tint.a > 0.0 {

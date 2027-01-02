@@ -209,11 +209,22 @@ fn the_bloom_goes_with_the_light() {
         blur: 6.0,
         share: 1.0,
     });
-    for spills in [false, true] {
+    // It takes a half everywhere.
+    let darker = Some(Vignette {
+        rim: Rim::Oval {
+            from: 0.0,
+            to: 1e-3,
+        },
+        at: Cut::default(),
+        share: 0.5,
+        clears: false,
+    });
+    for (spills, vignette) in [(false, None), (true, None), (false, darker), (true, darker)] {
         let draw = |sweep| {
             let look = Look {
                 bloom,
                 spills,
+                vignette,
                 ..swept(sweep)
             };
             let one = Layer {
@@ -228,14 +239,16 @@ fn the_bloom_goes_with_the_light() {
         // Beside the square, above it and below it, and not at the edge of the light.
         for (x, y) in [(42, 10), (42, 20), (21, 10), (21, 20), (30, 6), (30, 26)] {
             let [light, _, _, covers] = plain.at(x, y);
-            assert!(light > 20 && covers == light, "{x} {y}: {light} {covers}");
+            assert!(light > 10 && covers == light, "{x} {y}: {light} {covers}");
             dark.is(x, y, [0; 4]);
             let light = (f32::from(light) / 2.0).round() as u8;
             half.is(x, y, [light; 4]);
         }
         // The picture itself covers as before.
         dark.is(36, 20, BLACK);
-        half.is(36, 20, [128, 128, 128, 255]);
+        let [light, ..] = plain.at(36, 20);
+        let light = (f32::from(light) / 2.0).round() as u8;
+        half.is(36, 20, [light, light, light, 255]);
     }
 }
 
