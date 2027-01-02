@@ -69,6 +69,22 @@ fn what_is_dark_becomes_clear() {
         .is(20, 10, [17, 17, 17, 42]);
 }
 
+/// A number that is none says nothing.
+#[test]
+fn what_has_no_numbers_stays_as_it_is() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let (nan, far) = (f32::NAN, f32::INFINITY);
+    for (from, to) in [(nan, 1.0), (0.0, nan), (far, 1.0), (0.0, far), (-far, far)] {
+        let layers = [Layer {
+            look: clear(from, to),
+            ..flat(grey(102))
+        }];
+        let seen = card.draw(Ground::Nothing, &layers);
+        seen.is(20, 10, grey(102));
+    }
+}
+
 /// Of a picture that is white on its right half and black on its left.
 fn halves(card: &Card) -> Picture {
     card.picture(
@@ -121,6 +137,18 @@ fn a_blur_and_a_shadow_come_after_what_became_clear() {
     }
     let middle = (seen.at(31, 10)[3], seen.at(32, 10)[3]);
     assert!(middle.0.abs_diff(127) < 20 && middle.1.abs_diff(128) < 20);
+    // Two thirds of an even grey are left, and not two thirds of them again.
+    let look = Look {
+        blur: 8.0,
+        ..clear(0.2, 0.8)
+    };
+    let even = card.picture([4, 4], Form::Opaque, |_, _| grey(153));
+    let layers = [Layer {
+        look,
+        ..layer(even, ALL)
+    }];
+    let seen = card.draw(Ground::Nothing, &layers);
+    seen.is(20, 10, [102, 102, 102, 170]);
 
     let look = Look {
         shadow: shadow(0.0, [1.0, 0.0, 0.0]).map(|one| Shadow { right: -8.0, ..one }),
@@ -154,6 +182,11 @@ fn what_is_brighter_than_it_says_shines() {
         // The brightest of its three numbers counts, and the light has its colour.
         ([204, 102, 0, 255], 0.5, 0.0, 0.5, [0.95, 0.475, 0.0]),
         (BLACK, 0.0, 0.0, 1.0, [0.0; 3]),
+        // Nearly black is nearly black, however soft the beginning is and however deep it lies.
+        (grey(1), 0.0, 0.5, 1.0, [0.008; 3]),
+        (grey(1), -0.5, 0.0, 1.0, [0.008; 3]),
+        (grey(3), 0.2, 0.3, 1.0, [0.012; 3]),
+        (grey(3), 0.5, 1e20, 1.0, [0.012; 3]),
         // All of it shines.
         (grey(51), 0.0, 0.0, 1.0, [0.4; 3]),
     ] {
@@ -257,6 +290,88 @@ fn a_thin_line_shines_however_far_its_light_goes() {
         let all = 255.0 * 0.5 * 4.0;
         assert!((all * 0.6..all * 1.06).contains(&sum), "{blur}: {sum}");
     }
+    // Also of a picture that is shown sixteen times smaller.
+    let line = card.picture([1024, 32], Form::Opaque, |x, _| {
+        if x == 519 { WHITE } else { BLACK }
+    });
+    for blur in [4.0, 12.0, 24.0, 40.0] {
+        let layers = [Layer {
+            look: bloom(0.5, 0.0, blur, 40.0),
+            ..layer(line.clone(), ALL)
+        }];
+        let seen = card.draw(Ground::Black, &layers);
+        let beside = (0..64).filter(|x| *x != 32);
+        let sum: f32 = beside.map(|x| f32::from(seen.at(x, 16)[0])).sum();
+        let all = 255.0 * 0.5 * 40.0 / 16.0;
+        assert!((all * 0.6..all * 1.1).contains(&sum), "{blur}: {sum}");
+    }
+}
+
+/// The blur comes first: what it has made dark does not shine any more.
+#[test]
+fn the_light_is_that_of_the_blurred_picture() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let spread = |picture, blur, light| Layer {
+        look: Look { blur, ..light },
+        ..layer(picture, ALL)
+    };
+    let line = card.picture(
+        [64, 32],
+        Form::Opaque,
+        |x, _| if x == 32 { WHITE } else { BLACK },
+    );
+    let plain = card.draw(
+        Ground::Black,
+        &[spread(line.clone(), 16.0, Look::default())],
+    );
+    for far in [0.0, 4.0, 16.0] {
+        let light = bloom(0.5, 0.0, far, 1.0);
+        let seen = card.draw(Ground::Black, &[spread(line.clone(), 16.0, light)]);
+        assert!(seen.0 == plain.0, "{far}");
+    }
+    // The same in two steps: first a blurred picture, then its light.
+    for form in [Form::Opaque, Form::Straight] {
+        let light = bloom(0.4, 0.2, 8.0, 0.7);
+        let of = || square(card, if form == Form::Opaque { BLACK } else { [0; 4] });
+        let first = card.draw(Ground::Nothing, &[spread(of(), 5.0, Look::default())]);
+        let first = card.picture(CANVAS, Form::Multiplied, |x, y| first.at(x, y));
+        let wanted = card.draw(Ground::Nothing, &[spread(first, 0.0, light)]);
+        let seen = card.draw(Ground::Nothing, &[spread(of(), 5.0, light)]);
+        assert!(wanted.at(38, 16)[0] > 8);
+        for (at, (seen, wanted)) in seen.0.iter().zip(&wanted.0).enumerate() {
+            let far = seen.iter().zip(wanted).map(|(a, b)| a.abs_diff(*b));
+            assert!(far.max().unwrap() <= 3, "{at}: {seen:?} and not {wanted:?}");
+        }
+    }
+}
+
+/// What shines beside the canvas is blurred too, as far away as its light comes from.
+#[test]
+fn light_comes_from_beside_the_canvas() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let wall = card.picture([1280, 32], Form::Opaque, |x, _| {
+        if (562..574).contains(&x) {
+            WHITE
+        } else {
+            BLACK
+        }
+    });
+    let at = place(-600.0, 0.0, 1280.0, 32.0);
+    let seen = |blur| {
+        let look = Look {
+            blur,
+            ..bloom(0.5, 0.0, 48.0, 8.0)
+        };
+        let layers = [Layer {
+            look,
+            ..layer(wall.clone(), at)
+        }];
+        card.draw(Ground::Black, &layers).at(0, 16)[0]
+    };
+    let (sharp, soft) = (seen(0.0), seen(2.0));
+    assert!(sharp > 30 && sharp.abs_diff(soft) <= 8, "{sharp} {soft}");
 }
 
 #[test]
@@ -435,6 +550,16 @@ fn light_stays_inside_of_its_layer() {
     };
     let soft = card.draw(Ground::Black, &[soft]);
     soft.is(36, 16, grey((255.0_f32 * 3.5 / 8.0).round() as u8));
+    // 0.6 and 0.2 of light, a half less one at 3.5 points from the edge.
+    let look = Look {
+        soft: [0.0, 0.0, 8.0, 0.0],
+        ..bloom(0.4, 0.0, 0.0, 1.0)
+    };
+    let even = [Layer {
+        look,
+        ..flat(grey(153))
+    }];
+    card.draw(Ground::Black, &even).is(60, 10, grey(89));
 }
 
 /// It is made by itself without its turn, and turned with its layer.
@@ -527,6 +652,10 @@ fn what_cannot_shine_changes_nothing() {
         bloom(0.5, 0.0, 8.0, -1.0),
         bloom(0.5, 0.0, 8.0, f32::NAN),
         bloom(f32::NAN, 0.0, 8.0, 1.0),
+        bloom(0.5, 0.0, 8.0, f32::INFINITY),
+        bloom(-f32::INFINITY, 0.0, 8.0, 1.0),
+        bloom(0.5, f32::INFINITY, 8.0, 1.0),
+        bloom(0.2, 0.0, f32::INFINITY, 1.0),
         bloom(1.0, 0.0, 8.0, 1.0),
         bloom(1.5, 0.3, 8.0, 1.0),
     ] {

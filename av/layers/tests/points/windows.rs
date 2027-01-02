@@ -229,7 +229,23 @@ fn lengths(card: &Card, [left, top]: [f32; 2], times: f32) -> Vec<(&'static str,
         }),
         ..Default::default()
     };
+    let light = Look {
+        bloom: Some(Bloom {
+            from: 0.3,
+            knee: 0.1,
+            blur: 3.0 * times,
+            share: 0.8,
+        }),
+        ..Default::default()
+    };
+    let both = Look {
+        blur: 2.0 * times,
+        ..light
+    };
     vec![
+        ("shining", one(0.0, light)),
+        ("shining and turned", one(30.0, light)),
+        ("shining and blurred", one(0.0, both)),
         ("plain", one(0.0, Look::default())),
         ("turned", one(30.0, Look::default())),
         ("blurred", one(0.0, blur)),
@@ -293,12 +309,28 @@ fn a_blur_goes_as_far_down_as_across_when_the_scales_are_not_the_same() {
         shadow: shadow(3.0, [1.0; 3]),
         ..Default::default()
     };
-    // Both are a white square from 4 to 12 whose edge is spread, once over it and once only outside.
+    let light = Look {
+        bloom: Some(Bloom {
+            from: 0.5,
+            knee: 0.0,
+            blur: 3.0,
+            share: 2.0,
+        }),
+        ..Default::default()
+    };
+    // All are a white square from 4 to 12 whose edge is spread, once over it and twice only outside.
     for (what, one) in [
         (
             "a picture",
             Layer {
                 look: blur,
+                ..layer(picture.clone(), place(0.0, 0.0, 16.0, 16.0))
+            },
+        ),
+        (
+            "a light",
+            Layer {
+                look: light,
                 ..layer(picture, place(0.0, 0.0, 16.0, 16.0))
             },
         ),

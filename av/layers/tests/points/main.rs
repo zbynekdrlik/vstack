@@ -592,6 +592,25 @@ fn a_vignette_darkens_from_the_middle_to_the_sides() {
     assert!((150..245).contains(&side), "{side} lies between");
 }
 
+/// More than all of it cannot be taken away: what is darker than black would become light.
+#[test]
+fn a_vignette_of_more_than_all_is_black() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let look = Look {
+        contrast: 2.0,
+        vignette: Some(Vignette {
+            from: -2.0,
+            to: -1.0,
+            share: 2.0,
+        }),
+        ..Default::default()
+    };
+    for of in [[26, 26, 26, 255], WHITE] {
+        (card.draw(Ground::Black, &[looks(of, look)])).is(20, 10, BLACK);
+    }
+}
+
 #[test]
 fn a_blur_goes_as_far_as_it_says() {
     let card = card();
