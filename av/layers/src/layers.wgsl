@@ -32,8 +32,13 @@ struct Layer {
     glow: Glow,
     // How much is seen of what is black, and how much more of what is white.
     clear: vec2f,
+    // How far its points are scattered, and between which numbers their light lies.
+    scatter: vec4f,
     // What it does with what is under it.
     blend: u32,
+    // Another number, another chance.
+    seed: u32,
+    vivid: f32,
 }
 
 // Where the layer is seen. Everything from the middle of the layer, before it is turned.
@@ -91,6 +96,9 @@ const DIFFERENCE = 9u;
 
 // How light a colour is. The same as in Resolume Arena, and as in video before HD.
 const LIGHT = vec3f(0.299, 0.587, 0.114);
+
+// The same for a colour that is laid over a picture, as Colorize of Resolume Arena has it.
+const TINTED = vec3f(0.36, 0.4, 0.24);
 
 @group(0) @binding(0) var<storage, read> layers: array<Layer>;
 @group(0) @binding(1) var smooth_: sampler;
@@ -226,6 +234,15 @@ fn turned_hue(colour: vec3f, by: f32) -> vec3f {
     return most - range * (1.0 - clamp(abs(from_ - 3.0) - 1.0, vec3f(), vec3f(1.0)));
 }
 
+// Takes a colour so many times as far away from the grey that is as light, but not beyond white and black.
+fn vivider(colour: vec3f, times: f32) -> vec3f {
+    let most = most_of(colour);
+    let least = min(colour.r, min(colour.g, colour.b));
+    let middle = (most + least) * 0.5;
+    let can = (1.0 - abs(2.0 * middle - 1.0)) / max(most - least, 1e-6);
+    return middle + (colour - middle) * clamp(times, 0.0, max(can, 1.0));
+}
+
 // What the vignette leaves of a colour.
 fn left_at(layer: Layer, at: vec2f) -> f32 {
     let far = smoothstep(layer.vignette.x, layer.vignette.y, length(at / layer.half_));
@@ -249,8 +266,13 @@ fn looked(layer: Layer, own: vec3f, at: vec2f) -> vec3f {
     if layer.hue != 0.0 {
         colour = turned_hue(own, layer.hue);
     }
-    let light = dot(colour, LIGHT);
-    var changed = mix(colour, light * layer.tint.rgb, layer.tint.a);
+    if layer.vivid != 1.0 {
+        colour = vivider(colour, layer.vivid);
+    }
+    var changed = colour;
+    if layer.tint.a > 0.0 {
+        changed = min(dot(colour, TINTED) * layer.tint.rgb, vec3f(1.0));
+    }
     changed = mix(vec3f(dot(changed, LIGHT)), changed, layer.saturation);
     changed = ((changed - 0.5) * layer.contrast + 0.5) * layer.brightness;
     if any(layer.invert != vec3f()) {
@@ -258,6 +280,20 @@ fn looked(layer: Layer, own: vec3f, at: vec2f) -> vec3f {
         changed = mix(changed, 1.0 - changed, layer.invert);
     }
     return clamp(changed * left_at(layer, at), vec3f(), vec3f(1.0));
+}
+
+// Three numbers from 0 to 1 by chance, for a point of the layer (PCG3D of Jarzynski and Olano).
+fn chance(layer: Layer, at: vec2f) -> vec3f {
+    let point = vec2i(floor((at + layer.half_) / layer.grain));
+    var v = vec3u(bitcast<vec2u>(point), layer.seed) * 1664525u + 1013904223u;
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    v ^= v >> vec3u(16u);
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    return vec3f(v) / 4294967296.0;
 }
 
 // What is seen of a layer at a point of the target.
@@ -271,7 +307,15 @@ fn seen(layer: Layer, at: vec2f) -> vec4f {
         return vec4f();
     }
 
-    var point = shown(layer, at);
+    // From where the picture and its light are taken.
+    var from_ = at;
+    var times = 1.0;
+    if any(layer.scatter != vec4f(0.0, 0.0, 1.0, 1.0)) {
+        let by = chance(layer, at);
+        from_ += (by.xy * 2.0 - 1.0) * layer.scatter.xy;
+        times = mix(layer.scatter.z, layer.scatter.w, by.z);
+    }
+    var point = shown(layer, from_);
     if layer.kind == SHADOW {
         return layer.colour * point.a * strength;
     }
@@ -283,9 +327,12 @@ fn seen(layer: Layer, at: vec2f) -> vec4f {
         let glow = layer.glow;
         let scale = (glow.last - glow.first) / (layer.half_ * 2.0);
         let part = Part(glow.first, glow.last, glow.stored, MULTIPLIED);
-        let light = taken(glowing, part, glow.first + (at + layer.half_) * scale, scale * layer.grain);
+        let light = taken(glowing, part, glow.first + (from_ + layer.half_) * scale, scale * layer.grain);
         let colour = min(point.rgb + light.rgb * glow.share * left_at(layer, at), vec3f(1.0));
         point = vec4f(colour, max(point.a, most_of(colour)));
+    }
+    if times != 1.0 {
+        point = vec4f(min(point.rgb * times, vec3f(point.a)), point.a);
     }
     return point * strength;
 }

@@ -2,8 +2,8 @@
 
 use crate::layer::What;
 use crate::numbers::{
-    Blurred, COLOUR, Raw, SHADOW, View, blurred, duller, once, opened, part, raw, reached, seen,
-    shining, smaller, steps,
+    Blurred, COLOUR, Grid, Raw, SHADOW, View, blurred, coarse, duller, once, opened, part, raw,
+    reached, scattered, seen, shining, smaller, steps,
 };
 use crate::rooms::Rooms;
 use crate::{Blend, Bloom, Layer, LayerError, Look, Picture, Place, Shadow, Share};
@@ -36,7 +36,7 @@ const FINE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 struct Spread {
     step: [f32; 2],
     far: f32,
-    rest: f32,
+    wide: f32,
 }
 
 /// A picture on its way to the target.
@@ -50,9 +50,17 @@ struct Draw {
     to: [f32; 4],
 }
 
+/// How the points of a picture are spread.
+#[derive(Clone, Copy)]
+enum How {
+    /// So far; 0 is not at all.
+    Blur(f32),
+    Coarse(Grid),
+}
+
 /// How a picture is made that is needed on the way.
 struct Way {
-    blur: f32,
+    spread: How,
     /// One point of it is so many points of the canvas.
     grain: f32,
     /// So far beside what is seen it is needed too.
@@ -91,6 +99,8 @@ pub struct Composer {
     fine: wgpu::RenderPipeline,
     shining: wgpu::RenderPipeline,
     spread: wgpu::RenderPipeline,
+    /// The two halves of a coarse picture.
+    coarse: [wgpu::RenderPipeline; 2],
     layers: wgpu::BindGroupLayout,
     picture: wgpu::BindGroupLayout,
     under: wgpu::BindGroupLayout,
@@ -248,6 +258,8 @@ impl Composer {
             fine: layer(FINE, None),
             shining: program(&module, ["corner", "shining"], &lit, FINE, None),
             spread: program(&blur, ["whole", "spread_"], &[Some(&spread)], FINE, None),
+            coarse: ["coarse_across", "coarse_down"]
+                .map(|half| program(&blur, ["whole", half], &[Some(&spread)], FINE, None)),
             layers,
             picture,
             under,
@@ -332,20 +344,31 @@ impl Composer {
         seen(&layer.place, view.canvas).then_some(())?;
         let mut picture = self.view(&layer.picture);
         let bloom = shining(&layer.look);
+        let has_points = raw.kind != COLOUR;
+        let grid = coarse(&layer.look).filter(|_| has_points);
         let blur = layer.look.blur;
-        let grain = smaller(blur, view.finest()).filter(|_| raw.kind != COLOUR);
+        let blurred = smaller(blur, view.finest()).filter(|_| has_points);
+        let beside = reach(&layer.look) + bloom.map_or(0.0, |bloom| bloom.blur);
+        // The picture alone, then coarse, then blurred. Its edges, its colours and its share come after that.
+        // What is dark is clear before that.
+        let plain = alone(layer, Look::default());
         let mut made = None;
-        if let Some(grain) = grain {
-            // The picture alone, then blurred. Its edges, its colours and its share come after that.
-            // What is dark is clear before that.
-            let way = Way {
-                blur,
-                grain,
-                beside: bloom.map_or(0.0, |bloom| bloom.blur),
+        let ways = [
+            grid.map(|grid| Way {
+                spread: How::Coarse(grid),
+                grain: view.finest(),
+                beside: beside + blurred.map_or(0.0, |_| blur),
                 is_light: false,
-            };
-            let plain = alone(layer, Look::default());
-            let one = self.made(encoder, &plain, &layer.place, view, &way, None)?;
+            }),
+            blurred.map(|grain| Way {
+                spread: How::Blur(blur),
+                grain,
+                beside,
+                is_light: false,
+            }),
+        ];
+        for way in ways.iter().flatten() {
+            let one = self.made(encoder, &plain, &layer.place, view, way, made.as_ref())?;
             raw.show(&one.at);
             picture = one.picture.clone();
             made = Some(one);
@@ -383,14 +406,15 @@ impl Composer {
             vignette: None,
             ..layer.look
         };
+        let reach = reach(&look);
         let mut layer = alone(layer, look);
         let wanted = duller(bloom.blur, view.finest());
         let mut finer = None;
         for grain in steps(wanted, most, view.finest()) {
             let way = Way {
-                blur: 0.0,
+                spread: How::Blur(0.0),
                 grain,
-                beside: bloom.blur,
+                beside: bloom.blur + reach,
                 is_light: true,
             };
             let one = self.made(
@@ -406,9 +430,9 @@ impl Composer {
             layer = alone(&layer, Look::default());
         }
         let way = Way {
-            blur: bloom.blur,
+            spread: How::Blur(bloom.blur),
             grain: wanted,
-            beside: 0.0,
+            beside: reach,
             is_light: true,
         };
         self.made(
@@ -456,7 +480,7 @@ impl Composer {
         };
         let grain = smaller(around, view.finest()).unwrap_or(view.finest());
         let way = Way {
-            blur: around,
+            spread: How::Blur(around),
             grain,
             beside: 0.0,
             is_light: false,
@@ -496,7 +520,11 @@ impl Composer {
         of: Option<&Made>,
     ) -> Option<Made> {
         let most = self.device.limits().max_texture_dimension_2d.min(4096) as f32;
-        let at = blurred(part, view.canvas, way.blur + way.beside, way.grain, most)?;
+        let far = match way.spread {
+            How::Blur(blur) => blur,
+            How::Coarse(grid) => grid.far(),
+        };
+        let at = blurred(part, view.canvas, far + way.beside, way.grain, most)?;
         let [width, height] = at.size;
         let start = [0, 1].map(|side| at.first[side] * at.grain[side]);
         let place = Place {
@@ -533,11 +561,29 @@ impl Composer {
         let mut pass = begin(encoder, &room, Some(wgpu::Color::TRANSPARENT));
         self.drawn(&mut pass, &bound, &draws, 0..1, |_| program);
         drop(pass);
-        if way.blur > 0.0 {
+        if far > 0.0 {
             let other = self.room(size);
-            let far = at.grain.map(|grain| way.blur / grain);
-            self.spread(encoder, &room, &other, [1.0 / width, 0.0], far[0]);
-            self.spread(encoder, &other, &room, [0.0, 1.0 / height], far[1]);
+            let (programs, step, far, wide) = match way.spread {
+                How::Blur(blur) => {
+                    let far = at.grain.map(|grain| blur / grain);
+                    ([&self.spread; 2], [1.0; 2], far, [0.0; 2])
+                }
+                How::Coarse(grid) => {
+                    let step = at.grain.map(|grain| grid.step / grain);
+                    (self.coarse.each_ref(), step, grid.count, grid.wide)
+                }
+            };
+            let spread = |side: usize| {
+                let mut way = [0.0; 2];
+                way[side] = step[side] / at.size[side];
+                Spread {
+                    step: way,
+                    far: far[side],
+                    wide: wide[side],
+                }
+            };
+            self.spread(encoder, programs[0], &room, &other, spread(0));
+            self.spread(encoder, programs[1], &other, &room, spread(1));
         }
         Some(Made { picture: room, at })
     }
@@ -730,16 +776,11 @@ impl Composer {
     fn spread(
         &self,
         encoder: &mut wgpu::CommandEncoder,
+        program: &wgpu::RenderPipeline,
         from: &wgpu::TextureView,
         to: &wgpu::TextureView,
-        step: [f32; 2],
-        far: f32,
+        spread: Spread,
     ) {
-        let spread = Spread {
-            step,
-            far,
-            rest: 0.0,
-        };
         let desc = wgpu::util::BufferInitDescriptor {
             label: Some("spread"),
             contents: bytemuck::bytes_of(&spread),
@@ -747,7 +788,7 @@ impl Composer {
         };
         let numbers = self.device.create_buffer_init(&desc);
         let group = self.group(
-            &self.spread.get_bind_group_layout(0),
+            &program.get_bind_group_layout(0),
             &[
                 numbers.as_entire_binding(),
                 wgpu::BindingResource::Sampler(&self.sampler),
@@ -755,7 +796,7 @@ impl Composer {
             ],
         );
         let mut pass = begin(encoder, to, Some(wgpu::Color::TRANSPARENT));
-        pass.set_pipeline(&self.spread);
+        pass.set_pipeline(program);
         pass.set_bind_group(0, &group, &[]);
         pass.draw(0..3, 0..1);
     }
@@ -778,6 +819,11 @@ impl Composer {
             entries: &entries,
         })
     }
+}
+
+/// So far beside what is seen of a picture its points are needed too, because they can be scattered to there.
+fn reach(look: &Look) -> f32 {
+    scattered(look).map_or(0.0, |one| one.across.max(one.down))
 }
 
 /// A layer whole and without its mask, with another look. Only what becomes clear is the same.

@@ -1,7 +1,7 @@
 //! What the shader is told about a layer, and what need not be drawn at all. Nothing of the card.
 
 use crate::layer::{Form, What};
-use crate::{Bloom, Cut, Layer, Look, Mask, Place, Share, Window};
+use crate::{Bloom, Coarse, Cut, Layer, Look, Mask, Place, Scatter, Share, Window};
 use std::collections::HashMap;
 use std::hash::Hash;
 
@@ -35,8 +35,12 @@ pub struct Raw {
     pub glow: Glow,
     /// How much is seen of what is black, and how much more of what is white.
     pub clear: [f32; 2],
+    /// How far its points are scattered across and down, and between which numbers their light lies.
+    pub scatter: [f32; 4],
     pub blend: u32,
-    pub rest: [u32; 3],
+    pub seed: u32,
+    pub vivid: f32,
+    pub rest: u32,
 }
 
 /// The light of a layer as the shader reads it: a picture of it, over all of the layer.
@@ -172,6 +176,66 @@ pub fn shining(look: &Look) -> Option<Bloom> {
         knee,
         blur: blur.max(0.0),
         share,
+    })
+}
+
+/// Which points around one count for it in a coarse picture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Grid {
+    /// From one of them to the next, in points of the canvas.
+    pub step: f32,
+    /// So many of them to each side, and up and down.
+    pub count: [f32; 2],
+    /// So many steps away one counts about half as much.
+    pub wide: [f32; 2],
+}
+
+/// More of them to each side are never read, as in `blur.wgsl`.
+const MANY: f32 = 128.0;
+/// So many times as far as `Grid::wide` nothing counts any more.
+const LAST: f32 = 2.62;
+
+impl Grid {
+    /// How far away the last one is, in points of the canvas.
+    pub fn far(&self) -> f32 {
+        self.step * self.count[0].max(self.count[1])
+    }
+}
+
+/// What makes the picture of this look coarse, when something does.
+pub fn coarse(look: &Look) -> Option<Grid> {
+    let Coarse {
+        across,
+        down,
+        step,
+        width,
+    } = look.coarse?;
+    let are_numbers = [across, down, step, width].iter().all(|n| n.is_finite());
+    (are_numbers && width > 0.0).then_some(())?;
+    let step = step.max(1.0);
+    // A number that was reckoned is rarely exact.
+    let count = [across, down].map(|far| (far / step + 1e-3).floor().clamp(0.0, MANY));
+    let wide = count.map(|count| count * width);
+    let count = [0, 1].map(|side| count[side].min((wide[side] * LAST).floor()));
+    (count != [0.0; 2]).then_some(Grid { step, count, wide })
+}
+
+/// How the points of this look are scattered, when they are.
+pub fn scattered(look: &Look) -> Option<Scatter> {
+    let Scatter {
+        across,
+        down,
+        light,
+        seed,
+    } = look.scatter?;
+    let are_numbers = [across, down, light[0], light[1]]
+        .iter()
+        .all(|n| n.is_finite());
+    are_numbers.then_some(Scatter {
+        across: across.max(0.0),
+        down: down.max(0.0),
+        light: light.map(|light| light.max(0.0)),
+        seed,
     })
 }
 
@@ -507,6 +571,12 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
         knee: one.knee,
         ..Glow::NONE
     });
+    let scatter = scattered(look).unwrap_or(Scatter {
+        across: 0.0,
+        down: 0.0,
+        light: [1.0; 2],
+        seed: 0,
+    });
     Some(Raw {
         canvas: view.canvas,
         middle: [place.left + half[0], place.top + half[1]],
@@ -530,8 +600,20 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
         mask,
         glow,
         clear,
+        scatter: [
+            scatter.across,
+            scatter.down,
+            scatter.light[0],
+            scatter.light[1],
+        ],
         blend: layer.blend as u32,
-        rest: [0; 3],
+        seed: scatter.seed,
+        vivid: if look.vivid.is_finite() {
+            look.vivid
+        } else {
+            1.0
+        },
+        rest: 0,
     })
 }
 

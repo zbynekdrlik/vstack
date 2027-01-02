@@ -33,7 +33,7 @@
 //!   over the rest.
 //! - **A picture that is shown smaller** is read at as many points as it needs, up to 16 in each
 //!   direction. Beyond that fine lines begin to flicker.
-//! - Everything but blurs, shadows, [`Bloom`] and the modes of [`Blend`] that read what is under them is
+//! - Everything but blurs, [`Coarse`], shadows, [`Bloom`] and the modes of [`Blend`] that read what is under them is
 //!   one pass for all layers together.
 //! - **A [`Mask`]** is a second picture that says where a layer is seen, and [`Clear`] does it by how
 //!   light the picture itself is.
@@ -50,7 +50,8 @@ mod share;
 
 pub use composer::{Composer, Ground, Window};
 pub use layer::{
-    Blend, Bloom, Clear, Cut, Form, Layer, Look, Mask, Picture, Place, Shadow, Vignette,
+    Blend, Bloom, Clear, Coarse, Cut, Form, Layer, Look, Mask, Picture, Place, Scatter, Shadow,
+    Vignette,
 };
 pub use share::Share;
 /// The textures and the device are of this version of it.

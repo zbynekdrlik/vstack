@@ -329,6 +329,44 @@ fn a_hue_goes_round_the_circle() {
     }
 }
 
+/// And no colour becomes lighter or darker by that: the largest and the smallest number go as far apart as
+/// white and black let them.
+#[test]
+fn a_colour_becomes_more_or_less_vivid() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let dull = [153, 102, 128, 255];
+    for (of, vivid, wanted) in [
+        (dull, 1.0, dull),
+        (dull, 0.5, [140, 115, 128, 255]),
+        (dull, 2.0, [179, 77, 128, 255]),
+        (dull, 0.0, grey(128)),
+        (dull, 100.0, [255, 0, 130, 255]),
+        // A light one can go only to white.
+        ([230, 204, 204, 255], 2.0, [242, 191, 191, 255]),
+        ([230, 204, 204, 255], 100.0, [255, 179, 179, 255]),
+        ([26, 51, 26, 255], 100.0, [0, 77, 0, 255]),
+        // It is as vivid as can be, and stays so.
+        (RED, 3.0, RED),
+        (RED, 0.5, [191, 64, 64, 255]),
+        (grey(102), 5.0, grey(102)),
+        (BLACK, 2.0, BLACK),
+        (WHITE, 2.0, WHITE),
+        // What is no number changes nothing, and less than grey is grey.
+        (dull, f32::NAN, dull),
+        (dull, f32::INFINITY, dull),
+        (dull, -1.0, grey(128)),
+    ] {
+        let look = Look {
+            vivid,
+            ..Default::default()
+        };
+        let seen = card.draw(Ground::Black, &[looks(of, look)]).at(20, 10);
+        let near = (0..4).all(|part| seen[part].abs_diff(wanted[part]) <= 1);
+        assert!(near, "{of:?} {vivid}: {seen:?} and not {wanted:?}");
+    }
+}
+
 #[test]
 fn colours_become_their_opposite() {
     let card = card();
@@ -362,21 +400,21 @@ fn colours_become_their_opposite() {
         .is(20, 10, [128, 128, 128, 128]);
 }
 
-/// Hue, tint, saturation, contrast, brightness, invert, vignette.
+/// Hue, vivid, tint, saturation, contrast, brightness, invert, vignette.
 #[test]
 fn the_colours_are_changed_in_their_order() {
     let card = card();
     let card = card.as_ref().unwrap();
     let plain = Look::default();
     for (look, wanted) in [
-        // Green is lighter than red, and the tint shows that.
+        // Green has 0.4 of the light for a tint, and red 0.36.
         (
             Look {
                 hue: 120.0,
                 tint: Some([1.0; 3]),
                 ..plain
             },
-            grey(150),
+            grey(102),
         ),
         // Twice as light is white and no more, so a quarter of its opposite takes a quarter of it.
         (

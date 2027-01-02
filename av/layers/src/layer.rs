@@ -166,13 +166,16 @@ impl Blend {
 /// How a layer looks. Nothing is changed by default, and what changes nothing costs nothing. New
 /// fields can come, so it is written with `..Default::default()`.
 ///
-/// What is done to a picture comes in this order: clear, blur, hue, tint, saturation, contrast, brightness,
-/// invert, bloom, vignette.
+/// What is done to a picture comes in this order: clear, coarse, blur, hue with vivid, tint, saturation, contrast,
+/// brightness, invert, bloom, scatter, vignette.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Look {
     /// How far every colour goes round the circle, in degrees: 120 makes green of red, and blue of green.
     /// The largest and the smallest of its three numbers stay.
     pub hue: f32,
+    /// How vivid every colour is, times this, as far as it can go: it becomes neither lighter nor darker by that.
+    /// 0 is grey. Hue Rotate of Resolume Arena has twice its Sat. Scale here.
+    pub vivid: f32,
     /// How much of red, green and blue is turned into its opposite, each from 0 to 1.
     pub invert: [f32; 3],
     /// Every colour times this; 0 is black.
@@ -181,8 +184,11 @@ pub struct Look {
     pub contrast: f32,
     /// 0 is without colours.
     pub saturation: f32,
-    /// How light a point is in this colour, instead of its own.
+    /// How light a point is in this colour, instead of its own. It can be more than 1, then it becomes white
+    /// sooner. Blue counts more here than elsewhere, as in Colorize of Resolume Arena.
     pub tint: Option<[f32; 3]>,
+    /// Blurred in a grid that is seen.
+    pub coarse: Option<Coarse>,
     /// How far a point is spread to each side, in points of the canvas. The edges of the layer stay
     /// where they are.
     pub blur: f32,
@@ -192,6 +198,8 @@ pub struct Look {
     pub clear: Option<Clear>,
     /// What is bright shines.
     pub bloom: Option<Bloom>,
+    /// Its points lie where they do not belong.
+    pub scatter: Option<Scatter>,
     pub vignette: Option<Vignette>,
     /// Under the layer. It has the shape of what the picture covers.
     pub shadow: Option<Shadow>,
@@ -201,15 +209,18 @@ impl Default for Look {
     fn default() -> Look {
         Look {
             hue: 0.0,
+            vivid: 1.0,
             invert: [0.0; 3],
             brightness: 1.0,
             contrast: 1.0,
             saturation: 1.0,
             tint: None,
+            coarse: None,
             blur: 0.0,
             soft: [0.0; 4],
             clear: None,
             bloom: None,
+            scatter: None,
             vignette: None,
             shadow: None,
         }
@@ -241,6 +252,37 @@ pub struct Bloom {
     pub blur: f32,
     /// How strong it is. It can be more than 1.
     pub share: f32,
+}
+
+/// Every point becomes the mean of itself and of points around it, but only of every `step`-th one across and
+/// down: a small thing becomes a grid of its own. Light is added as light here, so what is bright goes further
+/// than in a blur. The edges of the layer stay where they are, and the picture covers as much as it is bright.
+/// This is PixelBlur of Resolume Arena. With a number that is none or has no end nothing is done.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Coarse {
+    /// How far away the last of them are, to each side and up and down, in points of the canvas. None are
+    /// taken in a direction in which that is less than a step.
+    pub across: f32,
+    pub down: f32,
+    /// In points of the canvas; one at least.
+    pub step: f32,
+    /// How much those count that are far away: with 1 the last one more than half as much as the point itself,
+    /// and with 0 none of them.
+    pub width: f32,
+}
+
+/// Every point shows the picture from another place around it, by chance. Beside the edges of the picture there
+/// is what lies at its edge. This is Noise of Resolume Arena. With a number that is none or has no end nothing is
+/// done.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Scatter {
+    /// How far away that place can be, to each side and up and down, in points of the canvas.
+    pub across: f32,
+    pub down: f32,
+    /// The point is so many times as light, by chance between these two numbers; 1 and 1 change nothing.
+    pub light: [f32; 2],
+    /// The same number is the same chance. One that changes with every picture makes the layer swarm.
+    pub seed: u32,
 }
 
 /// Makes a layer darker from `from` to `to`: 0 is its middle, 1 the middle of its sides, and its

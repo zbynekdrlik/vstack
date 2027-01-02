@@ -1,13 +1,15 @@
 //! Draws on the software card and looks at single points. The expected numbers are counted by hand.
 
+mod coarse;
 mod light;
 mod masks;
 mod mixing;
+mod scatter;
 mod windows;
 
 use layers::{
-    Blend, Bloom, Clear, Composer, Cut, Form, Ground, Layer, LayerError, Look, Picture, Place,
-    Shadow, Share, Vignette, Window,
+    Blend, Bloom, Clear, Coarse, Composer, Cut, Form, Ground, Layer, LayerError, Look, Picture,
+    Place, Scatter, Shadow, Share, Vignette, Window,
 };
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use wgpu::{TextureFormat, TextureUsages};
@@ -528,6 +530,31 @@ fn a_look_changes_the_colours() {
                 ..Default::default()
             },
             [153, 77, 0, 255],
+        ),
+        // Of its own light: 0.36 of red, 0.4 of green and 0.24 of blue. More than white is white.
+        (
+            [255, 0, 0, 255],
+            Look {
+                tint: Some([2.0, 1.0, 4.0]),
+                ..Default::default()
+            },
+            [184, 92, 255, 255],
+        ),
+        (
+            [0, 255, 0, 255],
+            Look {
+                tint: Some([1.0, 0.0, 0.0]),
+                ..Default::default()
+            },
+            [102, 0, 0, 255],
+        ),
+        (
+            BLUE,
+            Look {
+                tint: Some([1.0, 0.0, 0.0]),
+                ..Default::default()
+            },
+            [61, 0, 0, 255],
         ),
     ] {
         card.draw(Ground::Black, &[looks(of, look)])
