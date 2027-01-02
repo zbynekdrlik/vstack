@@ -1,13 +1,15 @@
 //! Draws on the software card and looks at single points. The expected numbers are counted by hand.
 
+mod coarse;
 mod light;
 mod masks;
 mod mixing;
+mod scatter;
 mod windows;
 
 use layers::{
-    Blend, Bloom, Clear, Composer, Cut, Form, Ground, Layer, LayerError, Look, Picture, Place,
-    Shadow, Share, Vignette, Window,
+    Blend, Bloom, Clear, Coarse, Composer, Cut, Form, Ground, Layer, LayerError, Look, Picture,
+    Place, Scatter, Shadow, Share, Vignette, Window,
 };
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use wgpu::{TextureFormat, TextureUsages};
@@ -331,6 +333,61 @@ fn the_colour_of_what_covers_nothing_is_never_seen() {
     assert!(between > 10, "it goes over slowly");
 }
 
+/// What was drawn here can have more light than it covers. Others have a colour there that means nothing.
+#[test]
+fn light_beyond_the_cover_is_added() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let green = Look {
+        hue: 120.0,
+        ..Default::default()
+    };
+    let below = || layer(colour([100, 100, 100, 255]), ALL);
+    for (point, form, look, wanted) in [
+        (
+            [100, 50, 0, 50],
+            Form::Drawn,
+            Look::default(),
+            [180, 130, 80],
+        ),
+        (
+            [100, 0, 0, 1],
+            Form::Drawn,
+            Look::default(),
+            [200, 100, 100],
+        ),
+        (
+            [200, 0, 0, 1],
+            Form::Drawn,
+            Look::default(),
+            [255, 100, 100],
+        ),
+        ([100, 0, 0, 1], Form::Drawn, green, [100, 200, 100]),
+        ([100, 0, 0, 0], Form::Drawn, green, [100, 100, 100]),
+        (
+            [100, 50, 0, 50],
+            Form::Multiplied,
+            Look::default(),
+            [130, 130, 80],
+        ),
+        ([100, 0, 0, 1], Form::Multiplied, green, [100, 100, 100]),
+    ] {
+        let picture = card.picture([2, 2], form, |_, _| point);
+        let own = Layer {
+            look,
+            ..layer(picture, ALL)
+        };
+        let wanted = [wanted[0], wanted[1], wanted[2], 255];
+        card.draw(Ground::Black, &[below(), own.clone()])
+            .is(20, 10, wanted);
+        // In two steps it is the same.
+        let alone = card.draw(Ground::Nothing, &[own]);
+        let alone = card.picture(CANVAS, Form::Drawn, |x, y| alone.at(x, y));
+        card.draw(Ground::Black, &[below(), layer(alone, ALL)])
+            .is(20, 10, wanted);
+    }
+}
+
 #[test]
 fn what_is_outside_the_canvas_is_cut_off() {
     let card = card();
@@ -504,14 +561,14 @@ fn a_look_changes_the_colours() {
             },
             [128, 128, 128, 255],
         ),
-        // Red is 0.2126 of the light.
+        // Red is 0.3 of the light.
         (
             RED,
             Look {
                 saturation: 0.0,
                 ..Default::default()
             },
-            [54, 54, 54, 255],
+            [76, 76, 76, 255],
         ),
         (
             RED,
@@ -519,7 +576,7 @@ fn a_look_changes_the_colours() {
                 saturation: 0.5,
                 ..Default::default()
             },
-            [155, 27, 27, 255],
+            [166, 38, 38, 255],
         ),
         (
             grey,
@@ -528,6 +585,31 @@ fn a_look_changes_the_colours() {
                 ..Default::default()
             },
             [153, 77, 0, 255],
+        ),
+        // Of its own light: 0.36 of red, 0.4 of green and 0.24 of blue. More than white is white.
+        (
+            [255, 0, 0, 255],
+            Look {
+                tint: Some([2.0, 1.0, 4.0]),
+                ..Default::default()
+            },
+            [184, 92, 255, 255],
+        ),
+        (
+            [0, 255, 0, 255],
+            Look {
+                tint: Some([1.0, 0.0, 0.0]),
+                ..Default::default()
+            },
+            [102, 0, 0, 255],
+        ),
+        (
+            BLUE,
+            Look {
+                tint: Some([1.0, 0.0, 0.0]),
+                ..Default::default()
+            },
+            [61, 0, 0, 255],
         ),
     ] {
         card.draw(Ground::Black, &[looks(of, look)])

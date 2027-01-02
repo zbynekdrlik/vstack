@@ -1,7 +1,7 @@
 //! What the shader is told about a layer, and what need not be drawn at all. Nothing of the card.
 
 use crate::layer::{Form, What};
-use crate::{Bloom, Cut, Layer, Look, Mask, Place, Share, Window};
+use crate::{Bloom, Coarse, Cut, Layer, Look, Mask, Place, Scatter, Share, Window};
 use std::collections::HashMap;
 use std::hash::Hash;
 
@@ -35,8 +35,15 @@ pub struct Raw {
     pub glow: Glow,
     /// How much is seen of what is black, and how much more of what is white.
     pub clear: [f32; 2],
+    /// How far its points are scattered across and down, and between which numbers their light lies.
+    pub scatter: [f32; 4],
+    /// Between which numbers the part of its colour lies that a point loses by that.
+    pub greyer: [f32; 2],
     pub blend: u32,
-    pub rest: [u32; 3],
+    pub seed: u32,
+    pub vivid: f32,
+    pub is_scattered: u32,
+    pub rest: [u32; 2],
 }
 
 /// The light of a layer as the shader reads it: a picture of it, over all of the layer.
@@ -76,8 +83,8 @@ pub const COLOUR: u32 = 3;
 pub const SHADOW: u32 = 4;
 pub const NONE: u32 = 5;
 
-/// How light a colour is.
-const LIGHT: [f32; 3] = [0.2126, 0.7152, 0.0722];
+/// How light a colour is, as in `layers.wgsl`.
+const LIGHT: [f32; 3] = [0.3, 0.59, 0.11];
 
 impl Shape {
     /// All of the layer is seen.
@@ -172,6 +179,69 @@ pub fn shining(look: &Look) -> Option<Bloom> {
         knee,
         blur: blur.max(0.0),
         share,
+    })
+}
+
+/// Which points around one count for it in a coarse picture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Grid {
+    /// From one of them to the next, in points of the canvas.
+    pub step: f32,
+    /// So many of them to each side, and up and down.
+    pub count: [f32; 2],
+    /// So many steps away one counts about half as much.
+    pub wide: [f32; 2],
+}
+
+/// More of them to each side are never read, as in `blur.wgsl`.
+const MANY: f32 = 128.0;
+/// So many times as far as `Grid::wide` nothing counts any more.
+const LAST: f32 = 2.62;
+
+impl Grid {
+    /// How far away the last one is, in points of the canvas.
+    pub fn far(&self) -> f32 {
+        self.step * self.count[0].max(self.count[1])
+    }
+}
+
+/// What makes the picture of this look coarse, when something does.
+pub fn coarse(look: &Look) -> Option<Grid> {
+    let Coarse {
+        across,
+        down,
+        step,
+        width,
+    } = look.coarse?;
+    let are_numbers = [across, down, step, width].iter().all(|n| n.is_finite());
+    are_numbers.then_some(())?;
+    let step = step.max(1.0);
+    // A number that was reckoned is rarely exact.
+    let count = [across, down].map(|far| (far / step + 1e-3).floor().clamp(0.0, MANY));
+    let wide = count.map(|count| count * width.max(0.0));
+    let count = [0, 1].map(|side| count[side].min((wide[side] * LAST).floor()));
+    (count != [0.0; 2]).then_some(Grid { step, count, wide })
+}
+
+/// How the points of this look are scattered, when they are.
+pub fn scattered(look: &Look) -> Option<Scatter> {
+    let Scatter {
+        across,
+        down,
+        grey,
+        light,
+        seed,
+    } = look.scatter?;
+    let are_numbers = [[across, down], grey, light]
+        .as_flattened()
+        .iter()
+        .all(|n| n.is_finite());
+    are_numbers.then_some(Scatter {
+        across: across.max(0.0),
+        down: down.max(0.0),
+        grey: grey.map(|grey| grey.clamp(0.0, 1.0)),
+        light: light.map(|light| light.max(0.0)),
+        seed,
     })
 }
 
@@ -416,7 +486,7 @@ impl Blurred {
 impl Raw {
     /// Shows a picture that was made of its own, in place of that. What is dark in it is clear already.
     pub fn show(&mut self, one: &Blurred) {
-        self.kind = Form::Multiplied as u32;
+        self.kind = Form::Drawn as u32;
         self.clear = [1.0, 0.0];
         [self.first, self.last] = one.sides();
         self.stored = one.size;
@@ -509,6 +579,14 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
         knee: one.knee,
         ..Glow::NONE
     });
+    let is_scattered = scattered(look).is_some();
+    let scatter = scattered(look).unwrap_or(Scatter {
+        across: 0.0,
+        down: 0.0,
+        grey: [0.0; 2],
+        light: [1.0; 2],
+        seed: 0,
+    });
     Some(Raw {
         canvas: view.canvas,
         middle: [place.left + half[0], place.top + half[1]],
@@ -532,632 +610,24 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
         mask,
         glow,
         clear,
+        scatter: [
+            scatter.across,
+            scatter.down,
+            scatter.light[0],
+            scatter.light[1],
+        ],
+        greyer: scatter.grey,
         blend: layer.blend as u32,
-        rest: [0; 3],
+        seed: scatter.seed,
+        vivid: if look.vivid.is_finite() {
+            look.vivid
+        } else {
+            1.0
+        },
+        is_scattered: u32::from(is_scattered),
+        rest: [0; 2],
     })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Cut, Picture, Vignette};
-    use bytemuck::Zeroable;
-
-    const CANVAS: [f32; 2] = [64.0, 32.0];
-    const VIEW: View = View {
-        canvas: CANVAS,
-        to: [0.0, 0.0, 64.0, 32.0],
-    };
-
-    fn place(left: f32, top: f32, width: f32, height: f32, turn: f32) -> Place {
-        Place {
-            left,
-            top,
-            width,
-            height,
-            turn,
-        }
-    }
-
-    #[test]
-    fn only_what_reaches_into_the_canvas_is_drawn() {
-        for (at, is_seen) in [
-            (place(0.0, 0.0, 64.0, 32.0, 0.0), true),
-            // Each side: a little in it, and exactly beside it.
-            (place(-7.0, 4.0, 8.0, 8.0, 0.0), true),
-            (place(-8.0, 4.0, 8.0, 8.0, 0.0), false),
-            (place(63.0, 4.0, 8.0, 8.0, 0.0), true),
-            (place(64.0, 4.0, 8.0, 8.0, 0.0), false),
-            (place(4.0, -7.0, 8.0, 8.0, 0.0), true),
-            (place(4.0, -8.0, 8.0, 8.0, 0.0), false),
-            (place(4.0, 31.0, 8.0, 8.0, 0.0), true),
-            (place(4.0, 32.0, 8.0, 8.0, 0.0), false),
-            // Turned, a corner of it can reach further than its side: up to 11.3 from its middle.
-            (place(-16.0, 4.0, 16.0, 16.0, 45.0), true),
-            (place(-20.0, 4.0, 16.0, 16.0, 45.0), false),
-            (place(67.0, 4.0, 16.0, 16.0, 45.0), true),
-            (place(68.0, 4.0, 16.0, 16.0, 45.0), false),
-        ] {
-            assert_eq!(seen(&at, CANVAS), is_seen, "{at:?}");
-        }
-    }
-
-    #[test]
-    fn only_what_can_be_brighter_shines() {
-        for (from, knee, share, shines) in [
-            (0.9, 0.0, 0.1, true),
-            (1.0, 0.0, 0.1, false),
-            (1.1, 0.2, 0.1, true),
-            (1.1, 0.1, 0.1, false),
-            (1.1, -0.2, 0.1, false),
-            (0.9, 0.0, 0.0, false),
-            (0.9, 0.0, -1.0, false),
-            (0.9, 0.0, f32::NAN, false),
-            (f32::NAN, 0.0, 1.0, false),
-        ] {
-            let bloom = Bloom {
-                from,
-                knee,
-                blur: 8.0,
-                share,
-            };
-            let look = Look {
-                bloom: Some(bloom),
-                ..Default::default()
-            };
-            let found = shining(&look);
-            assert_eq!(found, shines.then_some(bloom), "{from} {knee} {share}");
-        }
-        // Black never shines, and nothing goes less far than nowhere.
-        let bloom = |from, knee, blur| {
-            Some(Bloom {
-                from,
-                knee,
-                blur,
-                share: 2.0,
-            })
-        };
-        for (said, meant) in [
-            (bloom(0.2, 0.3, 8.0), bloom(0.2, 0.2, 8.0)),
-            (bloom(-0.5, 0.3, 8.0), bloom(0.0, 0.0, 8.0)),
-            (bloom(0.5, -0.3, -8.0), bloom(0.5, 0.0, 0.0)),
-            (bloom(0.5, f32::INFINITY, 8.0), None),
-            (bloom(0.5, 0.0, f32::NAN), None),
-        ] {
-            let look = Look {
-                bloom: said,
-                ..Default::default()
-            };
-            assert_eq!(shining(&look), meant, "{said:?}");
-        }
-        assert_eq!(shining(&Look::default()), None);
-    }
-
-    #[test]
-    fn light_has_half_as_many_points_as_a_blur() {
-        for (blur, finest, blurred, light) in [
-            (48.0, 1.0, Some(4.0), 8.0),
-            (6.0, 1.0, Some(1.0), 1.0),
-            (6.0, 0.25, Some(0.5), 1.0),
-            (0.0, 0.25, None, 0.25),
-        ] {
-            assert_eq!(smaller(blur, finest), blurred);
-            assert_eq!(duller(blur, finest), light);
-        }
-    }
-
-    #[test]
-    fn no_point_of_a_picture_is_left_out() {
-        let of = |width: f32, height: f32| {
-            let mut raw = Raw::zeroed();
-            raw.half = [width / 2.0, height / 2.0];
-            // Mirrored across.
-            (raw.first, raw.last) = ([640.0, 20.0], [0.0, 340.0]);
-            raw.coarsest()
-        };
-        assert_eq!(of(640.0, 320.0), 16.0);
-        assert_eq!(of(320.0, 320.0), 8.0);
-        assert_eq!(of(640.0, 80.0), 4.0);
-        assert_eq!(of(1280.0, 1280.0), 32.0);
-    }
-
-    #[test]
-    fn light_becomes_smaller_in_steps() {
-        let of = |wanted, most, finest| steps(wanted, most, finest).collect::<Vec<_>>();
-        assert_eq!(of(8.0, 16.0, 1.0), []);
-        assert_eq!(of(16.0, 16.0, 1.0), []);
-        assert_eq!(of(17.0, 16.0, 1.0), [16.0]);
-        assert_eq!(of(600.0, 2.0, 1.0), [2.0, 32.0, 512.0]);
-        assert_eq!(of(20.0, 0.5, 4.0), [4.0]);
-        // A layer so small that no number is left of half its size.
-        assert_eq!(of(40.0, 0.0, 1.0), [1.0, 16.0]);
-    }
-
-    #[test]
-    fn a_place_needs_numbers_and_a_size() {
-        let (nan, far) = (f32::NAN, f32::INFINITY);
-        for (at, is_valid) in [
-            (place(-3.0, -4.0, 0.1, 0.1, -90.0), true),
-            (place(nan, 0.0, 1.0, 1.0, 0.0), false),
-            (place(0.0, far, 1.0, 1.0, 0.0), false),
-            (place(0.0, 0.0, far, 1.0, 0.0), false),
-            (place(0.0, 0.0, 1.0, nan, 0.0), false),
-            (place(0.0, 0.0, 1.0, 1.0, nan), false),
-            (place(0.0, 0.0, 0.0, 1.0, 0.0), false),
-            (place(0.0, 0.0, -1.0, 1.0, 0.0), false),
-            (place(0.0, 0.0, 1.0, 0.0, 0.0), false),
-            (place(0.0, 0.0, 1.0, -1.0, 0.0), false),
-        ] {
-            assert_eq!(valid(&at), is_valid, "{at:?}");
-        }
-    }
-
-    #[test]
-    fn what_has_no_size_no_share_or_no_part_is_not_drawn() {
-        let layer = Layer {
-            picture: Picture::colour([1.0; 3]),
-            ..Default::default()
-        };
-        let all = place(0.0, 0.0, 64.0, 32.0, 0.0);
-        assert!(raw(&layer, &VIEW, &all).is_some());
-        assert!(raw(&layer, &VIEW, &place(0.0, 0.0, 0.0, 32.0, 0.0)).is_none());
-        let none = Layer {
-            share: Share::NOTHING,
-            ..layer.clone()
-        };
-        assert!(raw(&none, &VIEW, &all).is_none());
-        for (right, bottom, is_drawn) in [
-            (1.0, 1.0, true),
-            (0.5, 1.0, false),
-            (1.0, 0.5, false),
-            // Mirrored.
-            (0.4, 1.0, true),
-            (1.0, 0.4, true),
-            (f32::NAN, 1.0, false),
-        ] {
-            let cut = Cut {
-                left: 0.5,
-                top: 0.5,
-                right,
-                bottom,
-            };
-            let one = Layer {
-                cut,
-                ..layer.clone()
-            };
-            assert_eq!(raw(&one, &VIEW, &all).is_some(), is_drawn, "{cut:?}");
-        }
-        // All of it lies beside the picture, on either side.
-        for [left, right] in [[1.0, 1.5], [-0.5, 0.0], [-0.5, -1.0], [2.0, 1.5]] {
-            let cut = Cut {
-                left,
-                right,
-                ..Default::default()
-            };
-            let none = Layer {
-                cut,
-                ..layer.clone()
-            };
-            assert!(raw(&none, &VIEW, &all).is_none(), "{cut:?}");
-        }
-    }
-
-    #[test]
-    fn a_mask_lies_in_points_from_the_middle_of_its_layer() {
-        let half = [32.0, 16.0];
-        let of = |[left, top, right, bottom]: [f32; 4], inverted| {
-            let at = Cut {
-                left,
-                top,
-                right,
-                bottom,
-            };
-            let picture = Picture::colour([1.0; 3]);
-            let mask = Mask {
-                picture,
-                at,
-                inverted,
-            };
-            Shape::of(&mask, half)
-        };
-        let made = of([0.25, 0.5, 0.75, 0.75], false).unwrap();
-        assert_eq!(made.edges, [-16.0, 0.0, 16.0, 8.0]);
-        // Its one point is as wide as the half of the layer and as high as a quarter.
-        assert_eq!(made.scale, [1.0 / 32.0, 1.0 / 8.0]);
-        assert_eq!(made.middle, [0.5, 0.0]);
-        // Mirrored, it lies at the same place.
-        let made = of([0.75, 0.75, 0.25, 0.5], false).unwrap();
-        assert_eq!(made.edges, [-16.0, 0.0, 16.0, 8.0]);
-        assert_eq!(made.scale, [-1.0 / 32.0, -1.0 / 8.0]);
-        assert_eq!(made.middle, [0.5, 1.0]);
-        // What reaches to an edge of the layer has none there.
-        let hair = [HAIR, HAIR, 1.0 - HAIR, 1.0 - HAIR];
-        for at in [[0.0, 0.0, 1.0, 1.0], [-0.5, -1.0, 1.5, 3.0], hair] {
-            let made = of(at, true).unwrap();
-            assert_eq!(made.edges, [-AWAY, -AWAY, AWAY, AWAY]);
-        }
-        for at in [
-            [0.5, 0.0, 0.5, 1.0],
-            [0.0, 0.5, 1.0, 0.5],
-            [f32::NAN, 0.0, 1.0, 1.0],
-            [0.0, 0.0, 1.0, f32::INFINITY],
-        ] {
-            assert_eq!(of(at, false), None, "{at:?}");
-            assert_eq!(of(at, true), Some(Shape::WHOLE), "{at:?}");
-        }
-    }
-
-    #[test]
-    fn only_what_a_layer_can_reach_is_copied() {
-        let find = |canvas, at: &Place, to| {
-            let layer = Layer {
-                picture: Picture::colour([1.0; 3]),
-                ..Default::default()
-            };
-            reached(&raw(&layer, &View { canvas, to }, at).unwrap(), to)
-        };
-        let all = [0.0, 0.0, 64.0, 32.0];
-        // At the right half of a target, twice as large across.
-        let large = [64.0, 8.0, 128.0, 32.0];
-        for (at, to, wanted) in [
-            // Its edge covers half a point more, and there is one more on every side.
-            (place(10.0, 8.0, 16.0, 4.0, 0.0), all, Some([8, 6, 20, 8])),
-            (place(10.7, 8.7, 16.0, 4.0, 0.0), all, Some([9, 7, 20, 8])),
-            (place(10.7, 8.7, 16.0, 4.0, 180.0), all, Some([9, 7, 20, 8])),
-            (place(10.7, 8.7, 16.0, 4.0, 90.0), all, Some([15, 1, 8, 20])),
-            (
-                place(10.7, 8.7, 16.0, 4.0, -90.0),
-                all,
-                Some([15, 1, 8, 20]),
-            ),
-            // A square on its corner: 12 from its middle at 24.
-            (
-                place(16.0, 8.0, 16.0, 16.0, 45.0),
-                all,
-                Some([10, 2, 28, 28]),
-            ),
-            // Cut at the edges of the window.
-            (
-                place(-9.0, -9.0, 99.0, 99.0, 0.0),
-                all,
-                Some([0, 0, 64, 32]),
-            ),
-            (
-                place(-9.0, -9.0, 10.0, 10.0, 0.0),
-                large,
-                Some([64, 8, 4, 3]),
-            ),
-            (
-                place(60.0, 30.0, 10.0, 10.0, 0.0),
-                large,
-                Some([182, 36, 10, 4]),
-            ),
-            (place(80.0, 8.0, 8.0, 8.0, 0.0), all, None),
-            (place(66.0, 8.0, 8.0, 8.0, 0.0), all, None),
-            (place(8.0, -80.0, 8.0, 8.0, 0.0), all, None),
-        ] {
-            assert_eq!(find(CANVAS, &at, to), wanted, "{at:?}");
-        }
-        // Ten times smaller down than across. The edge of what is turned is then seven points of the
-        // canvas wide, across too.
-        let square = place(12.0, 144.5, 40.0, 40.0, 45.0);
-        assert_eq!(find([64.0, 320.0], &square, all), Some([0, 12, 64, 9]));
-    }
-
-    #[test]
-    fn a_hue_is_a_part_of_the_circle() {
-        for (degrees, part) in [
-            (0.0, 0.0),
-            (90.0, 0.25),
-            (360.0, 0.0),
-            (450.0, 0.25),
-            (-90.0, 0.75),
-            (f32::NAN, 0.0),
-            (f32::INFINITY, 0.0),
-        ] {
-            assert_eq!(round(degrees), part, "{degrees}");
-        }
-        assert!((0.0..=1.0).contains(&round(1e30)));
-    }
-
-    /// The shader divides by the way between both.
-    #[test]
-    fn a_vignette_never_ends_before_it_begins() {
-        for (to, wanted) in [(1.0, 1.0), (0.5, 0.501), (0.2, 0.501)] {
-            let mut layer = Layer::default();
-            layer.look.vignette = Some(Vignette {
-                from: 0.5,
-                to,
-                share: 1.0,
-            });
-            let raw = raw(&layer, &VIEW, &place(0.0, 0.0, 1.0, 1.0, 0.0)).unwrap();
-            assert_eq!(raw.vignette, [0.5, wanted, 1.0]);
-        }
-    }
-
-    #[test]
-    fn only_what_is_seen_of_a_shadow_is_made() {
-        for (whole, wanted) in [
-            // Much larger than the canvas on every side: the canvas, and what is blurred into it.
-            (
-                (-900.0, -500.0, 4000.0, 3000.0),
-                (-64.0, -64.0, 192.0, 128.0),
-            ),
-            // Small: what is around it, as long as it moves only a little.
-            ((20.0, 10.0, 8.0, 4.0), (0.0, 0.0, 64.0, 64.0)),
-            ((21.0, 11.0, 9.0, 5.0), (0.0, 0.0, 64.0, 64.0)),
-            ((60.0, 10.0, 8.0, 4.0), (0.0, 0.0, 128.0, 64.0)),
-            ((-10.0, -70.0, 20.0, 90.0), (-64.0, -64.0, 128.0, 128.0)),
-        ] {
-            let of = |(left, top, width, height)| place(left, top, width, height, 0.0);
-            assert_eq!(part(&of(whole), CANVAS, 12.0), of(wanted), "{whole:?}");
-        }
-        let turned = place(-900.0, -500.0, 4000.0, 3000.0, 1.0);
-        assert_eq!(part(&turned, CANVAS, 12.0), turned);
-    }
-
-    #[test]
-    fn a_far_blur_is_made_in_a_smaller_picture() {
-        for (blur, finest, points) in [
-            (0.0, 1.0, None),
-            (-1.0, 1.0, None),
-            (f32::NAN, 1.0, None),
-            (f32::INFINITY, 1.0, None),
-            (1.0, 1.0, Some(1.0)),
-            (12.0, 1.0, Some(1.0)),
-            (24.0, 1.0, Some(2.0)),
-            // A point of the target is a quarter of one of the canvas.
-            (1.0, 0.25, Some(0.25)),
-            (6.0, 0.25, Some(0.5)),
-        ] {
-            assert_eq!(smaller(blur, finest), points, "{blur} {finest}");
-        }
-    }
-
-    #[test]
-    fn a_window_has_whole_points_and_ends_where_the_target_ends() {
-        let all = [10.0, 20.0, 32.0, 8.0];
-        for (to, wanted) in [
-            ([0.0, 0.0, 64.0, 32.0], Some((all, [0.0, 0.0, 64.0, 32.0]))),
-            // Its edges are rounded, not its size.
-            ([0.4, 1.6, 64.2, 15.8], Some((all, [0.0, 2.0, 65.0, 15.0]))),
-            // A quarter hangs over on the left, and a half below.
-            (
-                [-16.0, 16.0, 64.0, 32.0],
-                Some(([18.0, 20.0, 24.0, 4.0], [0.0, 16.0, 48.0, 16.0])),
-            ),
-            (
-                [68.0, -8.0, 64.0, 32.0],
-                Some(([10.0, 22.0, 16.0, 6.0], [68.0, 0.0, 32.0, 24.0])),
-            ),
-            ([100.0, 0.0, 64.0, 32.0], None),
-            ([-64.0, 0.0, 64.0, 32.0], None),
-            ([0.0, 32.0, 64.0, 32.0], None),
-            ([0.0, -32.0, 64.0, 32.0], None),
-            ([0.0, 0.0, 0.4, 32.0], None),
-            ([0.0, 0.0, 64.0, -1.0], None),
-            ([0.0, 0.0, f32::INFINITY, 32.0], None),
-            ([0.0, f32::NEG_INFINITY, 64.0, 32.0], None),
-            ([0.0, 0.0, f32::NAN, 32.0], None),
-        ] {
-            let wanted = wanted.map(|(from, to)| Window { from, to });
-            let window = Window { from: all, to };
-            assert_eq!(opened(&window, [100.0, 32.0]), wanted, "{to:?}");
-        }
-        let to = [0.0, 0.0, 64.0, 32.0];
-        for from in [
-            [f32::NAN, 0.0, 8.0, 8.0],
-            [0.0, f32::INFINITY, 8.0, 8.0],
-            [0.0, 0.0, 0.0, 8.0],
-            [0.0, 0.0, 8.0, -8.0],
-            [0.0, 0.0, f32::INFINITY, 8.0],
-        ] {
-            let window = Window { from, to };
-            assert_eq!(opened(&window, [100.0, 32.0]), None, "{from:?}");
-        }
-    }
-
-    #[test]
-    fn each_picture_is_bound_once() {
-        assert_eq!(
-            once(["a", "b", "a", "c", "b"]),
-            (vec!["a", "b", "c"], vec![0, 1, 0, 2, 1])
-        );
-        assert_eq!(once::<u8>([]), (vec![], vec![]));
-    }
-
-    #[test]
-    fn a_point_of_the_target_is_measured_along_the_sides_of_the_layer() {
-        let view = View {
-            canvas: [64.0, 32.0],
-            to: [7.0, 9.0, 128.0, 128.0],
-        };
-        assert_eq!(view.grain(), [0.5, 0.25]);
-        assert_eq!(view.finest(), 0.25);
-        let layer = Layer {
-            picture: Picture::colour([1.0; 3]),
-            ..Default::default()
-        };
-        // At 45 degrees both are the middle of the squares.
-        for (turn, wanted) in [
-            (0.0, [0.5, 0.25]),
-            (90.0, [0.25, 0.5]),
-            (180.0, [0.5, 0.25]),
-            (45.0, [0.395_284_7; 2]),
-        ] {
-            let place = place(0.0, 0.0, 8.0, 8.0, turn);
-            let raw = raw(&layer, &view, &place).unwrap();
-            for (seen, wanted) in raw.grain.iter().zip(wanted) {
-                assert!((seen - wanted).abs() < 1e-5, "{turn}: {:?}", raw.grain);
-            }
-            assert_eq!(raw.canvas, view.canvas);
-        }
-    }
-
-    #[test]
-    fn only_what_is_seen_of_a_layer_is_blurred() {
-        let (near, whole) = ([0.0; 2], |one: [f32; 2]| (one, one));
-        for (at, blur, [grain, most], (size, all), first, points) in [
-            // All of it lies on the canvas, or so near that what is left out is no step of 64.
-            (
-                place(4.0, 4.0, 40.0, 20.0, 0.0),
-                4.0,
-                [1.0, 4096.0],
-                whole([40.0, 20.0]),
-                near,
-                [1.0, 1.0],
-            ),
-            (
-                place(-20.0, -9.0, 40.0, 20.0, 30.0),
-                4.0,
-                [1.0, 4096.0],
-                whole([40.0, 20.0]),
-                near,
-                [1.0, 1.0],
-            ),
-            // 300 lie before the canvas, and the blur comes from 10 of them.
-            (
-                place(-300.0, 0.0, 1000.0, 32.0, 0.0),
-                10.0,
-                [1.0, 4096.0],
-                ([128.0, 32.0], [1000.0, 32.0]),
-                [256.0, 0.0],
-                [1.0, 1.0],
-            ),
-            // It ends one point before a step, and the one beside it is needed.
-            (
-                place(-300.0, 0.0, 1000.0, 32.0, 0.0),
-                19.0,
-                [1.0, 4096.0],
-                ([192.0, 32.0], [1000.0, 32.0]),
-                [256.0, 0.0],
-                [1.0, 1.0],
-            ),
-            (
-                place(0.0, -300.0, 64.0, 1000.0, 0.0),
-                10.0,
-                [1.0, 4096.0],
-                ([64.0, 128.0], [64.0, 1000.0]),
-                [0.0, 256.0],
-                [1.0, 1.0],
-            ),
-            // The same one, standing on its side: what is seen of it lies along its other side.
-            (
-                place(-468.0, 0.0, 1000.0, 32.0, 90.0),
-                10.0,
-                [1.0, 4096.0],
-                ([128.0, 32.0], [1000.0, 32.0]),
-                [448.0, 0.0],
-                [1.0, 1.0],
-            ),
-            // Four times as fine, and the size of a point is rounded so that they fit.
-            (
-                place(-300.0, 0.0, 1000.1, 32.0, 0.0),
-                2.0,
-                [0.25, 4096.0],
-                ([320.0, 128.0], [4001.0, 128.0]),
-                [1152.0, 0.0],
-                [1000.1 / 4001.0, 0.25],
-            ),
-            // All of it has as many points as there may be, and a little more than most of it is seen.
-            (
-                place(0.0, 0.0, 256.0, 32.0, 0.0),
-                140.0,
-                [1.0, 256.0],
-                ([256.0, 32.0], [256.0, 32.0]),
-                near,
-                [1.0, 1.0],
-            ),
-            // A little too large: as coarse as all of it has to be, and no coarser.
-            (
-                place(0.0, 0.0, 300.0, 32.0, 0.0),
-                140.0,
-                [1.0, 256.0],
-                ([192.0, 28.0], [256.0, 28.0]),
-                near,
-                [300.0 / 256.0, 32.0 / 28.0],
-            ),
-            // What is seen would have more points than there may be: 64 and two blurs in 128.
-            (
-                place(-300.0, 0.0, 1000.0, 32.0, 0.0),
-                96.0,
-                [1.0, 260.0],
-                ([192.0, 16.0], [500.0, 16.0]),
-                [64.0, 0.0],
-                [2.0, 2.0],
-            ),
-        ] {
-            let wanted = Blurred {
-                grain: points,
-                first,
-                size,
-                whole: all,
-            };
-            assert_eq!(
-                blurred(&at, CANVAS, blur, grain, most),
-                Some(wanted),
-                "{at:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_canvas_is_measured_along_the_sides_of_a_place() {
-        for (turn, wanted) in [
-            (0.0, [[-10.0, 54.0], [-20.0, 12.0]]),
-            (90.0, [[-5.0, 27.0], [-29.0, 35.0]]),
-            (45.0, [[-18.891, 48.991], [-36.719, 31.163]]),
-        ] {
-            let reach = within(&place(10.0, 20.0, 40.0, 10.0, turn), CANVAS);
-            for (seen, wanted) in reach.iter().flatten().zip(wanted.iter().flatten()) {
-                assert!((seen - wanted).abs() < 1e-3, "{turn}: {reach:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn what_lies_further_away_than_its_blur_is_not_made() {
-        for (at, is_made) in [
-            (place(70.0, 4.0, 100.0, 8.0, 0.0), true),
-            (place(72.0, 4.0, 100.0, 8.0, 0.0), false),
-            (place(4.0, -14.0, 8.0, 8.0, 0.0), true),
-            (place(4.0, -18.0, 8.0, 8.0, 0.0), false),
-            // The circle around it reaches the canvas, and it does not.
-            (place(-60.0, -60.0, 100.0, 10.0, -45.0), false),
-            (place(f32::NAN, 0.0, 8.0, 8.0, 0.0), false),
-            (place(0.0, 0.0, f32::INFINITY, 8.0, 0.0), false),
-        ] {
-            let made = blurred(&at, CANVAS, 8.0, 1.0, 4096.0);
-            assert_eq!(made.is_some(), is_made, "{at:?} {made:?}");
-        }
-    }
-
-    /// The points of such a place cannot be told apart where it ends, and a card makes no texture without
-    /// a size.
-    #[test]
-    fn a_picture_without_a_size_is_not_made() {
-        let far = place(-1e9, 0.0, 1_000_000_128.0, 16.0, 0.0);
-        for grain in [0.5, 10.0 / 12.0, 1.0, 3.0] {
-            for at in [far, Place { turn: 90.0, ..far }] {
-                let made = blurred(&at, CANVAS, 10.0, grain, 4096.0);
-                let has_size = made.is_none_or(|made| made.size.iter().all(|side| *side > 0.0));
-                assert!(has_size, "{at:?} {grain} {made:?}");
-            }
-        }
-    }
-
-    /// The shader reads it as if all of it were there.
-    #[test]
-    fn what_is_made_of_a_blurred_picture_stays_in_its_place() {
-        let mut raw = raw(&Layer::default(), &VIEW, &place(0.0, 0.0, 1.0, 1.0, 0.0)).unwrap();
-        raw.show(&Blurred {
-            grain: [1.0; 2],
-            first: [64.0, 0.0],
-            size: [128.0, 32.0],
-            whole: [1000.0, 32.0],
-        });
-        assert_eq!(raw.first, [-64.0, 0.0]);
-        assert_eq!(raw.last, [936.0, 32.0]);
-        assert_eq!(raw.stored, [128.0, 32.0]);
-    }
-}
+mod tests;
