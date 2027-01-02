@@ -269,3 +269,29 @@ fn a_card_has_to_take_the_maps_that_are_made() {
         assert!(!fits(&card, 1280, 720), "{card:?}");
     }
 }
+
+/// A picture of 1922x1080 is 1936x1088 for the encoder: 121x68 squares.
+#[test]
+fn the_form_of_a_streams_maps_is_the_librarys() {
+    let size = |width, height| pfvk::Extent2D { width, height };
+    let form = |format| {
+        let support = QuantizationMapSupport {
+            format,
+            block: size(16, 16),
+            min_qp_delta: -51,
+            max_qp_delta: 51,
+            tiling: pfvk::ImageTiling::OPTIMAL,
+            max_extent: size(256, 256),
+        };
+        let form = Form::of(&QuantizationMap {
+            image: pfvk::Image::null(),
+            extent: size(121, 68),
+            support,
+        })?;
+        Some((form.size.width, form.size.height, form.in_word))
+    };
+    assert_eq!(form(pfvk::Format::R8_SINT), Some((121, 68, 4)));
+    assert_eq!(form(pfvk::Format::R16_SINT), Some((121, 68, 2)));
+    assert_eq!(form(pfvk::Format::R32_SINT), Some((121, 68, 1)));
+    assert_eq!(form(pfvk::Format::R8_UINT), None);
+}
