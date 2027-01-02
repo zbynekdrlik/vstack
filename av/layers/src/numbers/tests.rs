@@ -376,7 +376,7 @@ fn a_vignette_lies_where_it_says() {
         steep: 2.0,
     });
     assert_eq!(less_than_none.numbers, [0.0, 0.1, 2.0]);
-    // One with no size still has one that can be divided by.
+    // All of the layer is outside of one with no size.
     let flat = Vignette {
         at: Cut {
             left: 0.5,
@@ -385,7 +385,8 @@ fn a_vignette_lies_where_it_says() {
         },
         ..corners
     };
-    assert_eq!(Dimmed::of(&flat, [20.0, 10.0]).half, [1e-3, 10.0]);
+    let flat = Dimmed::of(&flat, [20.0, 10.0]);
+    assert_eq!((flat.middle, flat.half), ([AWAY, 0.0], [1.0, 10.0]));
 }
 
 #[test]
@@ -396,7 +397,7 @@ fn a_vignette_without_numbers_is_none() {
         share: 1.0,
         clears: false,
     };
-    assert!(Dimmed::of(&good, [1.0; 2]) != Dimmed::NONE);
+    assert!(Dimmed::of(&good, [20.0, 10.0]) != Dimmed::NONE);
     let corners = |power, less, steep| Vignette {
         rim: Rim::Corners { power, less, steep },
         ..good
@@ -421,12 +422,15 @@ fn a_vignette_without_numbers_is_none() {
         corners(1.0, 0.0, f32::NAN),
         at(f32::NEG_INFINITY, 1.0),
         at(0.0, f32::NAN),
+        // These have an end, but not in points.
+        at(f32::MAX, 1.0),
+        at(0.0, f32::MIN),
         Vignette {
             share: f32::NAN,
             ..good
         },
     ] {
-        assert_eq!(Dimmed::of(&wrong, [1.0; 2]), Dimmed::NONE, "{wrong:?}");
+        assert_eq!(Dimmed::of(&wrong, [20.0, 10.0]), Dimmed::NONE, "{wrong:?}");
     }
 }
 

@@ -280,6 +280,37 @@ fn nothing_is_left_outside_of_a_vignette() {
     }
 }
 
+/// Also when the middle of a point lies on it.
+#[test]
+fn a_vignette_of_no_size_leaves_nothing() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    for rim in RIMS {
+        for (left, width) in [(0.5, 32.0), (0.5, 33.0), (0.50001, 33.0), (2.0, 32.0)] {
+            let vignette = Some(Vignette {
+                rim,
+                at: Cut {
+                    left,
+                    right: left,
+                    ..Cut::default()
+                },
+                share: 1.0,
+                clears: true,
+            });
+            let look = Look {
+                vignette,
+                ..Default::default()
+            };
+            let one = Layer {
+                look,
+                ..layer(colour(WHITE), place(8.0, 4.0, width, 24.0))
+            };
+            let seen = card.draw(Ground::Nothing, &[one]);
+            assert!(seen.0.iter().all(|one| *one == [0; 4]), "{rim:?} {width}");
+        }
+    }
+}
+
 /// With a power of 0 there is the same everywhere: Arena's vignette with no roundness has no shape.
 #[test]
 fn a_vignette_without_a_power_has_no_sides() {
