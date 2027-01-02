@@ -128,9 +128,17 @@ fn straight(of_: texture_2d<f32>, at: vec2f) -> vec4f {
         let step_ = vec2i(i & 1, i >> 1u);
         let point = textureLoad(of_, clamp(vec2i(corner) + step_, vec2i(), end), 0);
         let near = mix(1.0 - part, part, vec2f(step_));
-        sum += vec4f(point.rgb * point.a, point.a) * near.x * near.y;
+        sum += covering(point, STRAIGHT) * near.x * near.y;
     }
     return sum;
+}
+
+// A point as it is stored, multiplied by what it covers.
+fn covering(point: vec4f, kind: u32) -> vec4f {
+    if kind == STRAIGHT {
+        return vec4f(point.rgb * point.a, point.a);
+    }
+    return select(point, vec4f(point.rgb, 1.0), kind == OPAQUE);
 }
 
 fn one(of_: texture_2d<f32>, part: Part, at: vec2f) -> vec4f {
@@ -142,8 +150,7 @@ fn one(of_: texture_2d<f32>, part: Part, at: vec2f) -> vec4f {
     if part.kind == STRAIGHT {
         return straight(of_, inside);
     }
-    let point = textureSampleLevel(of_, smooth_, inside / part.stored, 0.0);
-    return select(point, vec4f(point.rgb, 1.0), part.kind == OPAQUE);
+    return covering(textureSampleLevel(of_, smooth_, inside / part.stored, 0.0), part.kind);
 }
 
 // A point of the target is as large as several points of a picture that is shown small. All of them
@@ -285,36 +292,50 @@ fn most_of(colour: vec3f) -> f32 {
     return max(colour.r, max(colour.g, colour.b));
 }
 
+// The light of a point of the picture, multiplied by what it covers.
+fn light_of(layer: Layer, own: vec4f, at: vec2f) -> vec3f {
+    let point = cleared(layer, own);
+    if point.a <= 0.0 {
+        return vec3f();
+    }
+    let colour = looked(layer, point.rgb / point.a, at);
+    let most = most_of(colour);
+    let over = most - layer.glow.from_;
+    // Nothing below the knee, a parabola in it, and a straight line above it.
+    let knee = clamp(over + layer.glow.knee, 0.0, 2.0 * layer.glow.knee);
+    let light = max(knee * knee / (4.0 * layer.glow.knee + 1e-6), over);
+    return colour * max(light, 0.0) / max(most, 1e-6) * point.a;
+}
+
 // What shines of a layer, alone. Every point of the picture shines or does not, before several of them
-// become one: a thin bright line would be too dark after that.
+// become one: a thin bright line would be too dark after that. And each counts by how much of it lies
+// here, or such a line would blink while its layer grows slowly.
 @fragment
 fn shining(in: Corner) -> @location(0) vec4f {
     let layer = layers[in.number];
+    if layer.kind == COLOUR {
+        return vec4f(light_of(layer, layer.colour, in.at), 1.0);
+    }
     let scale = (layer.last - layer.first) / (layer.half_ * 2.0);
-    let part = Part(layer.first, layer.last, layer.stored, layer.kind);
-    let count = select(count_of(scale * layer.grain), vec2f(1.0), layer.kind == COLOUR);
+    // Never less than one point wide, so that the light goes over from point to point.
+    let wide = clamp(abs(scale * layer.grain), vec2f(1.0), vec2f(16.0));
+    let middle = layer.first + (in.at + layer.half_) * scale;
+    let least = min(layer.first, layer.last);
+    let most = max(layer.first, layer.last);
+    let last = clamp(middle + wide * 0.5, least, most);
+    let first = min(clamp(middle - wide * 0.5, least, most), last - 0.01);
+    let end = vec2i(textureDimensions(picture)) - 1;
     var sum = vec3f();
-    for (var y = 0.0; y < count.y; y += 1.0) {
-        for (var x = 0.0; x < count.x; x += 1.0) {
-            let at = in.at + ((vec2f(x, y) + 0.5) / count - 0.5) * layer.grain;
-            var point = layer.colour;
-            if layer.kind != COLOUR {
-                point = one(picture, part, layer.first + (at + layer.half_) * scale);
-            }
-            point = cleared(layer, point);
-            if point.a <= 0.0 {
-                continue;
-            }
-            let colour = looked(layer, point.rgb / point.a, at);
-            let most = most_of(colour);
-            let over = most - layer.glow.from_;
-            // Nothing below the knee, a parabola in it, and a straight line above it.
-            let knee = clamp(over + layer.glow.knee, 0.0, 2.0 * layer.glow.knee);
-            let light = max(knee * knee / (4.0 * layer.glow.knee + 1e-6), over);
-            sum += colour * max(light, 0.0) / max(most, 1e-6) * point.a;
+    for (var y = floor(first.y); y < last.y; y += 1.0) {
+        for (var x = floor(first.x); x < last.x; x += 1.0) {
+            let corner = vec2f(x, y);
+            let here = min(last, corner + 1.0) - max(first, corner);
+            let point = textureLoad(picture, clamp(vec2i(corner), vec2i(), end), 0);
+            sum += light_of(layer, covering(point, layer.kind), in.at) * here.x * here.y;
         }
     }
-    return vec4f(sum / (count.x * count.y), 1.0);
+    let all = last - first;
+    return vec4f(sum / (all.x * all.y), 1.0);
 }
 
 @fragment

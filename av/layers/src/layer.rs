@@ -218,7 +218,8 @@ impl Default for Look {
 
 /// A point as dark as `from` is clear, and one as light as `to` stays as it is, with all between them: for
 /// a picture on black that is laid over another one. When `from` is the larger number, what is light is
-/// clear. It is the brightness in the picture that counts, from 0 to 1, before its colours are changed.
+/// clear. It is the brightness in the picture that counts, from 0 to 1, before its colours are changed. With
+/// a number that is none or has no end nothing becomes clear.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Clear {
     pub from: f32,
@@ -227,14 +228,16 @@ pub struct Clear {
 
 /// The light of what is brighter than `from`, by the largest of its three numbers. It is added to the
 /// layer before that is mixed with what is under it, and like a blur it stays inside of the layer. Where
-/// the picture covers nothing it covers as much as it is bright.
+/// the picture covers nothing it covers as much as it is bright. With a number that is none or has no end
+/// nothing shines.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bloom {
+    /// From 0 to 1. Less than 0 is 0.
     pub from: f32,
     /// How softly that begins: at `from - knee` nothing shines, and from `from + knee` on everything that
     /// is above `from`. It counts up to `from`, or black would shine.
     pub knee: f32,
-    /// How far the light goes, in points of the canvas.
+    /// How far the light goes, in points of the canvas. With 0 or less it stays where it is.
     pub blur: f32,
     /// How strong it is. It can be more than 1.
     pub share: f32,
