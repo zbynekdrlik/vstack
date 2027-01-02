@@ -84,7 +84,6 @@ pub struct Composer {
     over: wgpu::RenderPipeline,
     add: wgpu::RenderPipeline,
     screen: wgpu::RenderPipeline,
-    lighten: wgpu::RenderPipeline,
     /// For the modes that read what is under them, and for what they made on its way to the target.
     reading: wgpu::RenderPipeline,
     through: wgpu::RenderPipeline,
@@ -227,14 +226,6 @@ impl Composer {
         };
         use wgpu::BlendFactor::{One, OneMinusSrc, OneMinusSrcAlpha};
         let covers = blend(OneMinusSrcAlpha, OneMinusSrcAlpha);
-        let lighter = covers.map(|state| wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: One,
-                dst_factor: One,
-                operation: wgpu::BlendOperation::Max,
-            },
-            ..state
-        });
         let empty = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("no picture"),
             size: Default::default(),
@@ -252,7 +243,6 @@ impl Composer {
             over: layer(format, covers),
             add: layer(format, blend(One, One)),
             screen: layer(format, blend(OneMinusSrc, OneMinusSrcAlpha)),
-            lighten: layer(format, lighter),
             reading: program(&module, ["corner", "reading"], &reading, format, covers),
             through: program(&module, ["whole", "through"], &through, format, None),
             fine: layer(FINE, None),
@@ -641,7 +631,6 @@ impl Composer {
             _ if blend.reads() => &self.reading,
             Blend::Add => &self.add,
             Blend::Screen => &self.screen,
-            Blend::Lighten => &self.lighten,
             _ => &self.over,
         }
     }

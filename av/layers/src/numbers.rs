@@ -76,8 +76,8 @@ pub const COLOUR: u32 = 3;
 pub const SHADOW: u32 = 4;
 pub const NONE: u32 = 5;
 
-/// How light a colour is.
-const LIGHT: [f32; 3] = [0.2126, 0.7152, 0.0722];
+/// How light a colour is, as in `layers.wgsl`.
+const LIGHT: [f32; 3] = [0.299, 0.587, 0.114];
 
 impl Shape {
     /// All of the layer is seen.

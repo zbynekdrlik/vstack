@@ -81,6 +81,7 @@ const SHADOW = 4u;
 const NONE = 5u;
 
 // The modes that read what is under them, as they are counted in `Blend`.
+const LIGHTEN = 3u;
 const MULTIPLY = 4u;
 const OVERLAY = 5u;
 const SOFT_LIGHT = 6u;
@@ -88,7 +89,8 @@ const DODGE = 7u;
 const BURN = 8u;
 const DIFFERENCE = 9u;
 
-const LIGHT = vec3f(0.2126, 0.7152, 0.0722);
+// How light a colour is. The same as in Resolume Arena, and as in video before HD.
+const LIGHT = vec3f(0.299, 0.587, 0.114);
 
 @group(0) @binding(0) var<storage, read> layers: array<Layer>;
 @group(0) @binding(1) var smooth_: sampler;
@@ -299,12 +301,12 @@ fn light_of(layer: Layer, own: vec4f, at: vec2f) -> vec3f {
         return vec3f();
     }
     let colour = looked(layer, point.rgb / point.a, at);
-    let most = most_of(colour);
-    let over = most - layer.glow.from_;
+    let bright = dot(colour, LIGHT);
+    let over = bright - layer.glow.from_;
     // Nothing below the knee, a parabola in it, and a straight line above it.
     let knee = clamp(over + layer.glow.knee, 0.0, 2.0 * layer.glow.knee);
     let light = max(knee * knee / (4.0 * layer.glow.knee + 1e-6), over);
-    return colour * max(light, 0.0) / max(most, 1e-6) * point.a;
+    return colour * max(light, 0.0) / max(bright, 1e-6) * point.a;
 }
 
 // What shines of a layer, alone. Every point of the picture shines or does not, before several of them
@@ -343,17 +345,6 @@ fn drawn(in: Corner) -> @location(0) vec4f {
     return seen(layers[in.number], in.at);
 }
 
-fn soft_light(below: f32, above: f32) -> f32 {
-    if above <= 0.5 {
-        return below - (1.0 - 2.0 * above) * below * (1.0 - below);
-    }
-    var high = sqrt(below);
-    if below <= 0.25 {
-        high = ((16.0 * below - 12.0) * below + 4.0) * below;
-    }
-    return below + (2.0 * above - 1.0) * (high - below);
-}
-
 fn dodge(below: f32, above: f32) -> f32 {
     if below <= 0.0 {
         return 0.0;
@@ -364,6 +355,9 @@ fn dodge(below: f32, above: f32) -> f32 {
 // Both are opaque here.
 fn mixed(blend: u32, below: vec3f, above: vec3f) -> vec3f {
     switch blend {
+        case LIGHTEN: {
+            return max(below, above);
+        }
         case MULTIPLY: {
             return below * above;
         }
@@ -372,7 +366,8 @@ fn mixed(blend: u32, below: vec3f, above: vec3f) -> vec3f {
             return select(light, 2.0 * below * above, below <= vec3f(0.5));
         }
         case SOFT_LIGHT: {
-            return vec3f(soft_light(below.r, above.r), soft_light(below.g, above.g), soft_light(below.b, above.b));
+            let light = 1.0 - (1.0 - below) * (1.5 - above);
+            return select(light, below * (above + 0.5), above < vec3f(0.5));
         }
         case DODGE: {
             return vec3f(dodge(below.r, above.r), dodge(below.g, above.g), dodge(below.b, above.b));

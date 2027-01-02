@@ -118,9 +118,9 @@ pub struct Mask {
     pub inverted: bool,
 }
 
-/// What a layer does with what is under it. Those from `Multiply` on are the ones of the W3C
-/// (Compositing and Blending Level 1). They read what is under them, so each costs a copy of what lies
-/// there.
+/// What a layer does with what is under it. Those from `Lighten` on read it, so each costs a copy of what
+/// lies there. They are the ones of the W3C (Compositing and Blending Level 1), and Resolume Arena has the
+/// same; only the soft light is Arena's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Blend {
     /// Covers it.
@@ -130,15 +130,14 @@ pub enum Blend {
     Add,
     /// Is added to what is left up to white. The result covers as much as with `Over`.
     Screen,
-    /// The larger number of both, of every colour. What each covers and its share are multiplied into it
-    /// before: a white layer with half its share lights up only what is darker than the middle grey, and
-    /// where both cover only a part, the result is darker than the lighter one of them.
+    /// The larger number of both, of every colour.
     Lighten,
     /// Both are multiplied: white changes nothing, and black stays black.
     Multiply,
     /// Dark under it becomes darker with `Multiply`, and light lighter with `Screen`.
     Overlay,
-    /// As `Overlay`, but gentle, and it is the layer that says where it becomes darker or lighter.
+    /// Gentle: black takes away a half of what is under it, the middle grey nothing, and white a half of what
+    /// is missing to white.
     SoftLight,
     /// What is under it becomes the lighter, the lighter the layer is.
     Dodge,
@@ -152,8 +151,9 @@ impl Blend {
     /// Whether the card cannot do it alone: the shader has to know what is under the layer.
     pub(crate) fn reads(self) -> bool {
         match self {
-            Blend::Over | Blend::Add | Blend::Screen | Blend::Lighten => false,
-            Blend::Multiply
+            Blend::Over | Blend::Add | Blend::Screen => false,
+            Blend::Lighten
+            | Blend::Multiply
             | Blend::Overlay
             | Blend::SoftLight
             | Blend::Dodge
@@ -226,7 +226,7 @@ pub struct Clear {
     pub to: f32,
 }
 
-/// The light of what is brighter than `from`, by the largest of its three numbers. It is added to the
+/// The light of what is brighter than `from`: green more easily than red, and blue the least. It is added to the
 /// layer before that is mixed with what is under it, and like a blur it stays inside of the layer. Where
 /// the picture covers nothing it covers as much as it is bright. With a number that is none or has no end
 /// nothing shines.
