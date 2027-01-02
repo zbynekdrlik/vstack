@@ -248,6 +248,14 @@ pub fn duller(blur: f32, finest: f32) -> f32 {
 /// So many points of a picture in each direction are read for a point of the target, as in `layers.wgsl`.
 pub const READ: f32 = 16.0;
 
+/// The pictures between a picture and one whose points are `wanted` points of the canvas large, each with
+/// larger points than the one before. None of them leaves out a point, also of a thin line. Of the first
+/// picture `most` points of the canvas can become one without that.
+pub fn steps(wanted: f32, most: f32, finest: f32) -> impl Iterator<Item = f32> {
+    let larger = |grain: &f32| Some(grain * READ);
+    std::iter::successors(Some(most.max(finest)), larger).take_while(move |grain| *grain < wanted)
+}
+
 /// Whether it has a size that can be drawn.
 pub fn valid(place: &Place) -> bool {
     let Place {
@@ -649,6 +657,18 @@ mod tests {
         assert_eq!(of(320.0, 320.0), 8.0);
         assert_eq!(of(640.0, 80.0), 4.0);
         assert_eq!(of(1280.0, 1280.0), 32.0);
+    }
+
+    #[test]
+    fn light_becomes_smaller_in_steps() {
+        let of = |wanted, most, finest| steps(wanted, most, finest).collect::<Vec<_>>();
+        assert_eq!(of(8.0, 16.0, 1.0), []);
+        assert_eq!(of(16.0, 16.0, 1.0), []);
+        assert_eq!(of(17.0, 16.0, 1.0), [16.0]);
+        assert_eq!(of(600.0, 2.0, 1.0), [2.0, 32.0, 512.0]);
+        assert_eq!(of(20.0, 0.5, 4.0), [4.0]);
+        // A layer so small that no number is left of half its size.
+        assert_eq!(of(40.0, 0.0, 1.0), [1.0, 16.0]);
     }
 
     #[test]

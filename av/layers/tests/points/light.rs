@@ -238,24 +238,59 @@ fn light_goes_as_far_as_it_says() {
     }
 }
 
-/// However much of its picture a layer shows, its light is made once.
+/// What lies beside the part that is shown does not shine into it.
 #[test]
-fn light_ends_also_where_there_are_no_sizes() {
+fn only_what_is_shown_of_a_picture_shines() {
     let card = card();
     let card = card.as_ref().unwrap();
-    for far in [1e-30, 1e30, 1e38] {
-        let layers = [Layer {
-            look: bloom(0.2, 0.0, 40.0, 1.0),
-            cut: Cut {
-                left: -far,
-                top: 0.0,
-                right: far,
-                bottom: 1.0,
-            },
-            ..flat(grey(204))
-        }];
-        card.draw(Ground::Black, &layers);
+    let dark = card.picture([64, 32], Form::Opaque, |x, _| {
+        if (20..40).contains(&x) { BLACK } else { WHITE }
+    });
+    let (from, to) = (20.0 / 64.0, 40.0 / 64.0);
+    // Also shown small, where each point is made of several of the picture.
+    for (left, right, width) in [(from, to, 64.0), (to, from, 64.0), (from, to, 7.0)] {
+        for blur in [0.0, 12.0] {
+            let layers = [Layer {
+                look: bloom(0.5, 0.0, blur, 4.0),
+                cut: Cut {
+                    left,
+                    right,
+                    ..Default::default()
+                },
+                ..layer(dark.clone(), place(0.0, 0.0, width, 32.0))
+            }];
+            let seen = card.draw(Ground::Black, &layers);
+            for x in 0..width as u32 {
+                seen.is(x, 16, BLACK);
+            }
+        }
     }
+}
+
+/// A picture shown large has light that goes over from one point to the next, as the picture does.
+#[test]
+fn light_has_no_steps_when_a_picture_is_shown_large() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let line = card.picture(
+        [8, 4],
+        Form::Opaque,
+        |x, _| if x == 4 { WHITE } else { BLACK },
+    );
+    let layers = [Layer {
+        look: bloom(0.0, 0.0, 0.0, 1.0),
+        ..layer(line, ALL)
+    }];
+    // One point of it is eight wide, and lies from 32 to 40.
+    let seen = card.draw(Ground::Black, &layers);
+    let light: Vec<u8> = (26..46).map(|x| seen.at(x, 16)[0]).collect();
+    let (up, down) = light.split_at(10);
+    assert!(
+        up.is_sorted() && down.is_sorted_by(|a, b| a >= b),
+        "{light:?}"
+    );
+    assert!(up.windows(2).all(|two| two[1] - two[0] < 80), "{light:?}");
+    assert!(up[0] < 8 && up[9] > 240, "{light:?}");
 }
 
 /// Of a layer that is much larger than the canvas only the light that is seen is made.

@@ -2,8 +2,8 @@
 
 use crate::layer::What;
 use crate::numbers::{
-    Blurred, COLOUR, READ, Raw, SHADOW, View, blurred, duller, once, opened, part, raw, reached,
-    seen, shining, smaller,
+    Blurred, COLOUR, Raw, SHADOW, View, blurred, duller, once, opened, part, raw, reached, seen,
+    shining, smaller, steps,
 };
 use crate::rooms::Rooms;
 use crate::{Blend, Bloom, Layer, LayerError, Look, Picture, Place, Shadow, Share};
@@ -395,13 +395,11 @@ impl Composer {
         };
         let mut layer = alone(layer, look);
         let wanted = duller(bloom.blur, view.finest());
-        let mut most = most.max(view.finest());
         let mut finer = None;
-        // In steps, or a thin line could lie between the points that are read.
-        while wanted > most {
+        for grain in steps(wanted, most, view.finest()) {
             let way = Way {
                 blur: 0.0,
-                grain: most,
+                grain,
                 beside: bloom.blur,
                 is_light: true,
             };
@@ -416,7 +414,6 @@ impl Composer {
             finer = Some(one);
             // That is light already, and all of it shines.
             layer = alone(&layer, Look::default());
-            most *= READ;
         }
         let way = Way {
             blur: bloom.blur,
