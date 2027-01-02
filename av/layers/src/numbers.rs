@@ -252,8 +252,10 @@ pub const READ: f32 = 16.0;
 /// larger points than the one before. None of them leaves out a point, also of a thin line. Of the first
 /// picture `most` points of the canvas can become one without that.
 pub fn steps(wanted: f32, most: f32, finest: f32) -> impl Iterator<Item = f32> {
-    let larger = |grain: &f32| Some(grain * READ);
-    std::iter::successors(Some(most.max(finest)), larger).take_while(move |grain| *grain < wanted)
+    // The last of these is four thousand million times as large as the first, so there are always enough.
+    (0..=8)
+        .map(move |step| most.max(finest) * READ.powi(step))
+        .take_while(move |grain| *grain < wanted)
 }
 
 /// Whether it has a size that can be drawn.
