@@ -238,6 +238,22 @@ fn lengths(card: &Card, [left, top]: [f32; 2], times: f32) -> Vec<(&'static str,
         }),
         ..Default::default()
     };
+    let waves = Look {
+        wave: Some(Wave {
+            curve: Curve::Sine,
+            angle: 20.0,
+            high: 0.4,
+            steep: 9.0,
+            along: 2.0,
+            at: Cut::default(),
+            goes_on: true,
+        }),
+        apart: Some(Apart {
+            right: [0.1, 0.0, -0.2],
+            at: Cut::default(),
+        }),
+        ..Default::default()
+    };
     let round = Look {
         sweep: Some(Sweep {
             angle: 37.0,
@@ -322,6 +338,17 @@ fn lengths(card: &Card, [left, top]: [f32; 2], times: f32) -> Vec<(&'static str,
         ("soft and turned", one(30.0, edges)),
         ("with corners", one(30.0, corners)),
         ("with a light that goes round", one(30.0, round)),
+        ("in a wave", one(0.0, waves)),
+        (
+            "in a wave, blurred and turned",
+            one(
+                30.0,
+                Look {
+                    blur: 2.0 * times,
+                    ..waves
+                },
+            ),
+        ),
     ]
 }
 

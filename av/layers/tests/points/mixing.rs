@@ -433,7 +433,7 @@ fn dull_colours_gain_the_most_from_vibrance() {
     }
 }
 
-/// After vivid and before the tint. What covers a half still does.
+/// After vivid and before the tint and the bloom. What covers a half still does.
 #[test]
 fn vibrance_has_its_place_among_the_others() {
     let card = card();
@@ -458,14 +458,27 @@ fn vibrance_has_its_place_among_the_others() {
         ..Default::default()
     });
     assert!(other.abs_diff(light) > 2, "the tint alone is {other}");
-    let half = Layer {
-        share: Share::of(1, 2),
-        ..looks(dull, look)
+    let half = card.picture([4, 4], Form::Straight, |_, _| [153, 102, 128, 128]);
+    let covers = Layer {
+        look,
+        ..layer(half, ALL)
     };
-    let covers = card.draw(Ground::Nothing, &[half]).at(20, 10);
-    let wanted = draw(look).map(|part| (f32::from(part) / 2.0).round() as u8);
+    let covers = card.draw(Ground::Nothing, &[covers]).at(20, 10);
+    let wanted = draw(look).map(|part| (f32::from(part) * 128.0 / 255.0).round() as u8);
     let near = (0..4).all(|part| covers[part].abs_diff(wanted[part]) <= 1);
     assert!(near, "{covers:?} and not {wanted:?}");
+    // Its light is that of the colours it has now: as much again of them.
+    let bloom = Some(Bloom {
+        from: 0.0,
+        knee: 0.0,
+        blur: 0.0,
+        share: 0.5,
+    });
+    let [seen, plain] = [Look { bloom, ..look }, look].map(draw);
+    for part in 0..3 {
+        let wanted = (1.5 * f32::from(plain[part])).min(255.0).round() as u8;
+        assert!(seen[part].abs_diff(wanted) <= 2, "{seen:?} {plain:?}");
+    }
 }
 
 #[test]

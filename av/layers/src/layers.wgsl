@@ -49,6 +49,11 @@ struct Layer {
     // What it is made of.
     kind: u32,
     swept: Swept,
+    waved: Waved,
+    aside: Aside,
+    // Between which points of its picture it can be read.
+    least: vec2f,
+    most: vec2f,
     // How much more vivid its dull colours become, or how much less its full ones.
     vibrance: f32,
     palette: array<vec4f, 9>,
@@ -76,6 +81,29 @@ struct Swept {
     // 0 when there is no trail.
     power: f32,
     least: f32,
+}
+
+// The wave in it. Everything from the middle of the layer, before it is turned.
+struct Waved {
+    // The middle of its picture, and half the size of that; less than 0 when it is mirrored.
+    middle: vec2f,
+    half_: vec2f,
+    // How far its points go.
+    far: vec2f,
+    // By how much the phase grows from point to point, and what it is in the middle.
+    steep: vec2f,
+    start: f32,
+    curve: u32,
+    // Beside the picture its edge goes on.
+    goes_on: u32,
+}
+
+// How far red, green and blue are moved to the right.
+struct Aside {
+    right: vec3f,
+    // The left side of the picture, and how wide it is; 0 is without this.
+    left: f32,
+    wide: f32,
 }
 
 // Where the layer is seen. Everything from the middle of the layer, before it is turned.
@@ -128,6 +156,17 @@ const DRAWN = 6u;
 const BRIGHT = 0u;
 const FIRST = 1u;
 const COVER = 2u;
+
+// Whether points of a layer come from elsewhere in its picture, by a wave or because its colours lie beside each
+// other. A card pays also for what is asked and not done, so the layers without that have a program without it.
+override MOVES: bool = false;
+
+// How a wave goes on, as it is counted in `Curve`. The last one is by chance, and so many numbers of it are known.
+const SINE = 1u;
+const STEPS = 2u;
+const SAW = 3u;
+const TRIANGLE = 4u;
+const CHANCES = 4096u;
 
 // The modes that read what is under them, as they are counted in `Blend`.
 const LIGHTEN = 3u;
@@ -231,7 +270,7 @@ fn shown(layer: Layer, at: vec2f) -> vec4f {
     }
     let own = layer.half_ - layer.within;
     let scale = (layer.last - layer.first) / (own * 2.0);
-    let part = Part(layer.first, layer.last, layer.stored, layer.kind);
+    let part = Part(layer.least, layer.most, layer.stored, layer.kind);
     return taken(picture, part, layer.first + (at + own) * scale, scale * layer.grain);
 }
 
@@ -396,10 +435,54 @@ fn looked(number: u32, own: vec3f, at: vec2f) -> vec3f {
     return clamp(changed * left_at(layer.dimmed, at, layer.dimmed.darker), vec3f(), vec3f(1.0));
 }
 
+// From where a point comes in a wave.
+fn moved(wave: Waved, at: vec2f) -> vec2f {
+    let phase = wave.start + dot(at - wave.middle, wave.steep);
+    let way = fract(phase);
+    var form = 0.0;
+    switch wave.curve {
+        case SINE: {
+            form = sin(phase);
+        }
+        case STEPS: {
+            form = select(0.0, 1.0, way > 0.5);
+        }
+        case SAW: {
+            form = way;
+        }
+        case TRIANGLE: {
+            form = abs(2.0 * way - 1.0);
+        }
+        default: {
+            form = 0.4 + 0.2 * dice(vec3u(bitcast<u32>(i32(floor(phase))) % CHANCES, 0u, 0u)).x;
+        }
+    }
+    return at + wave.far * (form * 0.5 - 0.25);
+}
+
+// From where a colour of a point comes when they lie beside each other.
+fn beside(layer: Layer, at: vec2f, right: f32) -> vec2f {
+    let left = layer.aside.left;
+    let wide = layer.aside.wide;
+    if layer.beyond > 0.0 {
+        // There is nothing beside what spills.
+        return vec2f(at.x - right, at.y);
+    }
+    // The middle of a point whose half lies on the picture can lie beside it, and would be on the other side then.
+    let half = abs(wide) * 0.5;
+    let inside = max(half - layer.grain.x * 0.5, 0.0);
+    let own = clamp(at.x - left - wide * 0.5, -inside, inside) + wide * 0.5;
+    return vec2f(left + fract((own - right) / wide) * wide, at.y);
+}
+
 // Three numbers from 0 to 1 by chance, for a point of the layer (PCG3D of Jarzynski and Olano).
 fn chance(layer: Layer, at: vec2f) -> vec3f {
     let point = vec2i(floor((at + layer.half_ - layer.beyond) / layer.grain));
-    var v = vec3u(bitcast<vec2u>(point), layer.seed) * 1664525u + 1013904223u;
+    return dice(vec3u(bitcast<vec2u>(point), layer.seed));
+}
+
+fn dice(of_: vec3u) -> vec3f {
+    var v = of_ * 1664525u + 1013904223u;
     v.x += v.y * v.z;
     v.y += v.z * v.x;
     v.z += v.x * v.y;
@@ -408,6 +491,51 @@ fn chance(layer: Layer, at: vec2f) -> vec3f {
     v.y += v.z * v.x;
     v.z += v.x * v.y;
     return vec3f(v) / 4294967296.0;
+}
+
+// What a layer has at a point of it. What lies on the layer and not in its picture is that of another point.
+fn painted(number: u32, place: vec2f, at: vec2f) -> vec4f {
+    let layer = layers[number];
+    var from_ = place;
+    var covers = 1.0;
+    if MOVES {
+        let is_waved = layer.waved.curve != 0u;
+        if is_waved {
+            from_ = moved(layer.waved, place);
+        }
+        if layer.beyond > 0.0 {
+            // There is nothing beside what spills.
+            covers = inside_of(vec4f(layer.half_ + from_, layer.half_ - from_), layer.grain);
+        } else if is_waved && layer.waved.goes_on == 0u {
+            let far = from_ - layer.waved.middle;
+            let half = abs(layer.waved.half_);
+            covers = inside_of(vec4f(half + far, half - far), layer.grain);
+        }
+    }
+    var point = cleared(layer, shown(layer, from_));
+    if layer.within > 0.0 {
+        let own = layer.half_ - layer.within;
+        point *= inside_of(vec4f(own + from_, own - from_), layer.grain);
+    }
+    let whole = full_of(layer, point);
+    if whole > 0.0 {
+        point = vec4f(looked(number, point.rgb / whole, at) * whole, point.a);
+    }
+    // Only of its light. What is not seen is black and not clear.
+    let left = seen_in(layer.swept, at);
+    if layer.glow.share > 0.0 {
+        let glow = layer.glow;
+        let scale = (glow.last - glow.first) / (layer.half_ * 2.0);
+        let part = Part(glow.first, glow.last, glow.stored, MULTIPLIED);
+        let light = taken(glowing, part, glow.first + (from_ + layer.half_) * scale, scale * layer.grain);
+        let colour = min(point.rgb + light.rgb * glow.share * left_at(layer.dimmed, at, layer.dimmed.darker), vec3f(1.0)) * left;
+        // What was only added before the light came is still only added. The light covers as much as is seen of it.
+        let added = max(most_of(point.rgb) * left - point.a, 0.0);
+        point = vec4f(colour, max(point.a, most_of(colour) - added));
+    } else {
+        point = vec4f(point.rgb * left, point.a);
+    }
+    return point * covers;
 }
 
 // What is seen of a layer at a point of the target.
@@ -432,32 +560,18 @@ fn seen(number: u32, at: vec2f) -> vec4f {
         let here = at / (layer.half_ * 2.0) + 0.5;
         from_ += (clamp(here + by.xy - 0.5, vec2f(), vec2f(1.0)) - here) * 2.0 * layer.scatter.xy;
     }
-    var point = shown(layer, from_);
     if layer.kind == SHADOW {
-        return layer.colour * point.a * strength;
+        return layer.colour * shown(layer, from_).a * strength;
     }
-    point = cleared(layer, point);
-    if layer.within > 0.0 {
-        let own = layer.half_ - layer.within;
-        point *= inside_of(vec4f(own + from_, own - from_), layer.grain);
-    }
-    let whole = full_of(layer, point);
-    if whole > 0.0 {
-        point = vec4f(looked(number, point.rgb / whole, at) * whole, point.a);
-    }
-    // Only of its light. What is not seen is black and not clear.
-    let left = seen_in(layer.swept, at);
-    if layer.glow.share > 0.0 {
-        let glow = layer.glow;
-        let scale = (glow.last - glow.first) / (layer.half_ * 2.0);
-        let part = Part(glow.first, glow.last, glow.stored, MULTIPLIED);
-        let light = taken(glowing, part, glow.first + (from_ + layer.half_) * scale, scale * layer.grain);
-        let colour = min(point.rgb + light.rgb * glow.share * left_at(layer.dimmed, at, layer.dimmed.darker), vec3f(1.0)) * left;
-        // What was only added before the light came is still only added. The light covers as much as is seen of it.
-        let added = max(most_of(point.rgb) * left - point.a, 0.0);
-        point = vec4f(colour, max(point.a, most_of(colour) - added));
+    var point: vec4f;
+    if MOVES && layer.aside.wide != 0.0 {
+        for (var i = 0; i < 3; i++) {
+            let one = painted(number, beside(layer, from_, layer.aside.right[i]), at);
+            point[i] = one[i];
+            point.a = max(point.a, one.a);
+        }
     } else {
-        point = vec4f(point.rgb * left, point.a);
+        point = painted(number, from_, at);
     }
     if layer.dimmed.clearer > 0.0 {
         point *= left_at(layer.dimmed, at, layer.dimmed.clearer);
