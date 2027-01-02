@@ -35,6 +35,7 @@ impl H264 {
         let bitstream_buffer = slot.bitstream_buffer;
         let bitstream_buffer_size = slot.bitstream_buffer_size;
         let input_image_view = common.source_view();
+        let map = slot.map.as_ref().map(|m| (m.view, m.map.extent));
 
         debug!(
             "h264 record: frame_num={}, poc={}, is_idr={}, refs_len={}, cur_slot={}",
@@ -401,6 +402,15 @@ impl H264 {
             encode_info = encode_info.reference_slots(&encode_ref_slots);
         }
         encode_info = encode_info.push(&mut h264_picture_info);
+        let mut map_info = vk::VideoEncodeQuantizationMapInfoKHR::default();
+        if let Some((view, extent)) = map {
+            map_info = map_info
+                .quantization_map(view)
+                .quantization_map_extent(extent);
+            encode_info = encode_info
+                .flags(vk::VideoEncodeFlagsKHR::WITH_QUANTIZATION_DELTA_MAP)
+                .push(&mut map_info);
+        }
 
         // Reference slots for begin coding (setup slot is marked inactive, -1).
         let mut reference_slots_for_begin = vec![setup_slot_for_begin];

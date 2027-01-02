@@ -571,8 +571,8 @@ pub use encoder::{
     EncoderTuningMode, Frame, FrameRate, FrameType, MAX_B_FRAMES, RateControl,
 };
 pub use encoder::{
-    Conversion, ConversionPreference, Handoff, InputSlot, RgbSource, Source, SourceImage,
-    StreamColor,
+    Conversion, ConversionPreference, Handoff, InputSlot, QuantizationMap, QuantizationMapSupport,
+    RgbSource, Source, SourceImage, StreamColor,
 };
 pub use error::PixelForgeError;
 pub use image::{DownloadedFrame, YuvDownloader, YuvLayout, YuvUploader};

@@ -24,6 +24,7 @@ use crate::encoder::pipeline::{
     Delivery, EncodeFuture, EncodePipeline, PipelineConfig, SlotPacketMetadata,
 };
 use crate::encoder::profile::EncodeProfile;
+use crate::encoder::quantization_map::QuantizationMapSupport;
 use crate::encoder::references::{ACKNOWLEDGED_SLOTS, Acknowledgements};
 use crate::encoder::resources::{
     EncoderTeardown, UploadParams, align_up, allocate_session_memory, create_command_resources,
@@ -1206,6 +1207,9 @@ pub(crate) struct CommonInitRequest<'a> {
     /// What the hardware RGB conversion supports for this profile, queried
     /// alongside the codec capabilities when `rgb_input` is set.
     pub rgb_caps: Option<RgbConversionCaps>,
+    /// What the device takes as the map of a frame, when the configuration
+    /// asks for maps.
+    pub quantization_map: Option<QuantizationMapSupport>,
     /// What the encoder can do with B-frames for this profile, from the
     /// codec's capabilities.
     pub b_frame_support: BFrameSupport,
@@ -1535,7 +1539,10 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
     let mut rgb_session_info = rgb_session.unwrap_or_default();
     let mut session_create_info = vk::VideoSessionCreateInfoKHR::default()
         .queue_family_index(encode_queue_family)
-        .flags(vk::VideoSessionCreateFlagsKHR::empty())
+        .flags(match req.quantization_map {
+            Some(_) => vk::VideoSessionCreateFlagsKHR::ALLOW_ENCODE_QUANTIZATION_DELTA_MAP,
+            None => vk::VideoSessionCreateFlagsKHR::empty(),
+        })
         .video_profile(profile_info)
         .picture_format(picture_format)
         .max_coded_extent(vk::Extent2D {
@@ -1607,6 +1614,7 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
         held_frames: config.b_frames as usize,
         upload_command_buffer: cmd.upload_command_buffer,
         upload_fence: cmd.upload_fence,
+        quantization_map: req.quantization_map,
     })?;
 
     let upload_command_buffers = allocate_command_buffers(

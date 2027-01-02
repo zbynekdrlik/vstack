@@ -17,6 +17,7 @@ pub(crate) mod h265;
 pub(crate) mod input;
 pub(crate) mod pipeline;
 pub(crate) mod profile;
+pub(crate) mod quantization_map;
 pub(crate) mod references;
 pub(crate) mod resources;
 pub(crate) mod rgb;
@@ -509,6 +510,9 @@ pub struct EncodeConfig {
     /// Write H.264 constrained baseline instead of High: no CABAC, no 8x8
     /// transform. Only for [`Codec::H264`] in 4:2:0 without B-frames.
     pub h264_constrained_baseline: bool,
+    /// Whether each frame comes with a map of QP offsets; see
+    /// [`Self::with_quantization_map`].
+    pub quantization_map: bool,
 }
 
 impl EncodeConfig {
@@ -543,6 +547,7 @@ impl EncodeConfig {
             encoder_tuning_mode: EncoderTuningMode::Default,
             quality_level: 0,
             h264_constrained_baseline: false,
+            quantization_map: false,
         }
     }
 
@@ -723,6 +728,28 @@ impl EncodeConfig {
         self
     }
 
+    /// Take a map with each frame that says how much each block's QP is to
+    /// differ from the one the rate control picks
+    /// (`VK_KHR_video_encode_quantization_map`). For H.264 from YUV input.
+    ///
+    /// The caller writes every frame into [`Encoder::input_slot`], and the
+    /// frame's map into
+    /// [`InputSlot::quantization_map`](crate::InputSlot::quantization_map),
+    /// before the frame is submitted. With CBR and VBR the rate stays as it
+    /// is: what some blocks save, the others get.
+    ///
+    /// The device has to be made with the extension and with its feature
+    /// `videoEncodeQuantizationMap`. Pixelforge turns neither on, and
+    /// [`VideoContextBuilder::device_requirements`](crate::VideoContextBuilder::device_requirements)
+    /// does not name them, since only a caller who writes maps needs them.
+    /// [`VideoContext::quantization_map_support`](crate::VideoContext::quantization_map_support)
+    /// tells what the device takes, and [`Encoder::new`] returns an error
+    /// where that is nothing.
+    pub fn with_quantization_map(mut self, maps: bool) -> Self {
+        self.quantization_map = maps;
+        self
+    }
+
     /// Set the driver's quality level. 0 (the default) is the fastest. A
     /// higher level searches more: the stream is smaller at the same quality,
     /// and each frame takes longer to encode. No level adds frames of delay.
@@ -745,6 +772,7 @@ pub use api::Encoder;
 pub use bframes::{BFrameReferences, BFrameSupport, MAX_B_FRAMES};
 pub use frame::{Frame, InputSlot};
 pub use pipeline::EncodeFuture;
+pub use quantization_map::{QuantizationMap, QuantizationMapSupport};
 pub use source::{Conversion, ConversionPreference, RgbSource, Source};
 
 pub use source_image::{Handoff, SourceImage};

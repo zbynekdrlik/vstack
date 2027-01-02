@@ -74,6 +74,7 @@ impl Av1 {
             // (required for AMD RADV).
             allow_layered_dpb: true,
             rgb_caps,
+            quantization_map: None,
             b_frame_support: crate::encoder::bframes::av1_support(
                 context.device_properties().vendor_id,
                 &av1_caps,

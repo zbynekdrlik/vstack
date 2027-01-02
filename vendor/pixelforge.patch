@@ -92,7 +92,7 @@ index 77c13ca..94f8db3 100644
      // which is the whole point of writing them out in binary.
      #[allow(clippy::unusual_byte_groupings)]
 diff --git a/src/decoder/common.rs b/src/decoder/common.rs
-index d4899b3..2f96bc5 100644
+index d4899b3..aafe610 100644
 --- a/src/decoder/common.rs
 +++ b/src/decoder/common.rs
 @@ -19,14 +19,14 @@
@@ -174,7 +174,15 @@ index d4899b3..2f96bc5 100644
      /// Create the session, its DPB images and (when needed) a distinct output
      /// image, replacing any existing one.
      ///
-@@ -469,6 +495,11 @@ impl DecoderCommon {
+@@ -389,6 +415,7 @@ impl DecoderCommon {
+             height: plan.coded_height,
+             format: plan.picture_format,
+             usage: plan.dpb_usage,
++            tiling: vk::ImageTiling::OPTIMAL,
+             sharing_families: &families,
+             flags: plan.image_flags,
+             view_formats: &plan.view_formats,
+@@ -469,6 +496,11 @@ impl DecoderCommon {
              Vec::new()
          };
  
@@ -186,7 +194,7 @@ index d4899b3..2f96bc5 100644
          let session_params = make_params(self, session)?;
  
          // A new set of images, so a new generation. Frames from the previous
-@@ -496,6 +527,7 @@ impl DecoderCommon {
+@@ -496,6 +528,7 @@ impl DecoderCommon {
              output_image,
              slot_outputs,
              profile,
@@ -194,7 +202,7 @@ index d4899b3..2f96bc5 100644
          });
  
          tracing::debug!(
-@@ -527,6 +559,7 @@ impl DecoderCommon {
+@@ -527,6 +560,7 @@ impl DecoderCommon {
          let Some(session) = self.session.take() else {
              return;
          };
@@ -202,7 +210,7 @@ index d4899b3..2f96bc5 100644
          // Frames decoded under this session may still be alive. Their images
          // are reference counted, so dropping the session's handles here frees
          // every image nothing is holding and leaves the rest to the last frame
-@@ -542,6 +575,9 @@ impl DecoderCommon {
+@@ -542,6 +576,9 @@ impl DecoderCommon {
          unsafe {
              self.video_queue_fn
                  .destroy_video_session_parameters(session.session_params, None);
@@ -212,7 +220,7 @@ index d4899b3..2f96bc5 100644
              if let Some((image, memory, view)) = session.output_image {
                  self.context.device().destroy_image_view(view, None);
                  self.context.device().destroy_image(image, None);
-@@ -742,7 +778,12 @@ impl DecoderCommon {
+@@ -742,7 +779,12 @@ impl DecoderCommon {
      pub fn record_coding<C: RecordCodec>(&self, record: &DecodeRecord<C>) {
          let command_buffer = self.decode_command_buffer();
          let needs_reset = self.session.as_ref().expect("active session").needs_reset;
@@ -225,7 +233,7 @@ index d4899b3..2f96bc5 100644
              self.video_queue_fn
                  .cmd_begin_video_coding(command_buffer, record.begin_info());
              if needs_reset {
-@@ -751,8 +792,14 @@ impl DecoderCommon {
+@@ -751,8 +793,14 @@ impl DecoderCommon {
                  self.video_queue_fn
                      .cmd_control_video_coding(command_buffer, &control);
              }
@@ -240,7 +248,7 @@ index d4899b3..2f96bc5 100644
              self.video_queue_fn
                  .cmd_end_video_coding(command_buffer, &vk::VideoEndCodingInfoKHR::default());
          }
-@@ -809,12 +856,25 @@ impl DecoderCommon {
+@@ -809,12 +857,25 @@ impl DecoderCommon {
              display_order,
              is_keyframe,
              slot_output,
@@ -267,7 +275,7 @@ index d4899b3..2f96bc5 100644
      }
  
      /// Deliver the last frames and close the stream.
-@@ -823,6 +883,39 @@ impl DecoderCommon {
+@@ -823,6 +884,39 @@ impl DecoderCommon {
      }
  }
  
@@ -1621,11 +1629,131 @@ index d868e46..c317e71 100644
          // A device may report both. Coincide is preferred then, since it is
          // what lets a picture be handed over without a copy.
          let distinct_offered =
+diff --git a/src/encoder/api.rs b/src/encoder/api.rs
+index 5c3b20e..cb7bf4e 100644
+--- a/src/encoder/api.rs
++++ b/src/encoder/api.rs
+@@ -121,6 +121,7 @@ impl Encoder {
+     pub fn new(context: VideoContext, config: EncodeConfig) -> Result<Self> {
+         config.rate_control.check(config.codec)?;
+         super::bframes::check_config(&config)?;
++        super::quantization_map::check_config(&config)?;
+         let plan = plan(&context, &config)?;
+         if let Some(format) = plan.rgb_input {
+             super::rgb::check_rgb_input(&context, &config, format)?;
+@@ -269,6 +270,7 @@ impl Encoder {
+         }
+         Ok(InputSlot {
+             image: self.inner.input_image(),
++            map: self.inner.common().pipeline.quantization_map(),
+             encoder: self.id,
+             ticket: self.ticket,
+         })
+@@ -296,6 +298,9 @@ impl Encoder {
+                     .to_string(),
+             ));
+         }
++        if self.config.quantization_map && !matches!(frame.source, FrameSource::Input(_)) {
++            return Err(super::quantization_map::needs_its_slot());
++        }
+         self.ticket += 1;
+         let fills_input_image = match &frame.source {
+             #[cfg(feature = "dmabuf")]
+diff --git a/src/encoder/av1/init.rs b/src/encoder/av1/init.rs
+index 672ef13..0042f86 100644
+--- a/src/encoder/av1/init.rs
++++ b/src/encoder/av1/init.rs
+@@ -74,6 +74,7 @@ impl Av1 {
+             // (required for AMD RADV).
+             allow_layered_dpb: true,
+             rgb_caps,
++            quantization_map: None,
+             b_frame_support: crate::encoder::bframes::av1_support(
+                 context.device_properties().vendor_id,
+                 &av1_caps,
+diff --git a/src/encoder/codec.rs b/src/encoder/codec.rs
+index 54af376..15e1eab 100644
+--- a/src/encoder/codec.rs
++++ b/src/encoder/codec.rs
+@@ -24,6 +24,7 @@ use crate::encoder::pipeline::{
+     Delivery, EncodeFuture, EncodePipeline, PipelineConfig, SlotPacketMetadata,
+ };
+ use crate::encoder::profile::EncodeProfile;
++use crate::encoder::quantization_map::QuantizationMapSupport;
+ use crate::encoder::references::{ACKNOWLEDGED_SLOTS, Acknowledgements};
+ use crate::encoder::resources::{
+     EncoderTeardown, UploadParams, align_up, allocate_session_memory, create_command_resources,
+@@ -1206,6 +1207,9 @@ pub(crate) struct CommonInitRequest<'a> {
+     /// What the hardware RGB conversion supports for this profile, queried
+     /// alongside the codec capabilities when `rgb_input` is set.
+     pub rgb_caps: Option<RgbConversionCaps>,
++    /// What the device takes as the map of a frame, when the configuration
++    /// asks for maps.
++    pub quantization_map: Option<QuantizationMapSupport>,
+     /// What the encoder can do with B-frames for this profile, from the
+     /// codec's capabilities.
+     pub b_frame_support: BFrameSupport,
+@@ -1535,7 +1539,10 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
+     let mut rgb_session_info = rgb_session.unwrap_or_default();
+     let mut session_create_info = vk::VideoSessionCreateInfoKHR::default()
+         .queue_family_index(encode_queue_family)
+-        .flags(vk::VideoSessionCreateFlagsKHR::empty())
++        .flags(match req.quantization_map {
++            Some(_) => vk::VideoSessionCreateFlagsKHR::ALLOW_ENCODE_QUANTIZATION_DELTA_MAP,
++            None => vk::VideoSessionCreateFlagsKHR::empty(),
++        })
+         .video_profile(profile_info)
+         .picture_format(picture_format)
+         .max_coded_extent(vk::Extent2D {
+@@ -1607,6 +1614,7 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
+         held_frames: config.b_frames as usize,
+         upload_command_buffer: cmd.upload_command_buffer,
+         upload_fence: cmd.upload_fence,
++        quantization_map: req.quantization_map,
+     })?;
+ 
+     let upload_command_buffers = allocate_command_buffers(
+diff --git a/src/encoder/frame.rs b/src/encoder/frame.rs
+index 3d74ba8..30ab7c6 100644
+--- a/src/encoder/frame.rs
++++ b/src/encoder/frame.rs
+@@ -2,6 +2,7 @@
+ 
+ use ash::vk;
+ 
++use super::quantization_map::QuantizationMap;
+ use super::source_image::SourceImage;
+ use crate::sync::TimelinePoint;
+ 
+@@ -27,6 +28,7 @@ pub(crate) enum FrameSource<'a> {
+ #[must_use]
+ pub struct InputSlot {
+     pub(crate) image: vk::Image,
++    pub(crate) map: Option<QuantizationMap>,
+     pub(crate) encoder: u64,
+     pub(crate) ticket: u64,
+ }
+@@ -37,6 +39,15 @@ impl InputSlot {
+     pub fn image(&self) -> vk::Image {
+         self.image
+     }
++
++    /// The frame's quantization map, with
++    /// [`EncodeConfig::with_quantization_map`](crate::EncodeConfig::with_quantization_map).
++    /// Write all of it. What it held before is of no use, so take it over
++    /// from `UNDEFINED`, and leave it in `VIDEO_ENCODE_QUANTIZATION_MAP_KHR`
++    /// layout.
++    pub fn quantization_map(&self) -> Option<QuantizationMap> {
++        self.map
++    }
+ }
+ 
+ /// One frame to encode: its source, and what has to happen on the GPU before
 diff --git a/src/encoder/h264/init.rs b/src/encoder/h264/init.rs
-index e324be4..e23b314 100644
+index e324be4..64fc8a9 100644
 --- a/src/encoder/h264/init.rs
 +++ b/src/encoder/h264/init.rs
-@@ -1,7 +1,6 @@
+@@ -1,16 +1,17 @@
  use super::{H264, MB_SIZE, ReferenceInfo, level};
  
  use crate::converter::RgbFormat;
@@ -1633,7 +1761,9 @@ index e324be4..e23b314 100644
  use crate::encoder::codec::{
      CodecEncoder, CommonInitRequest, build_encoder_common, check_quality_level, query_video_caps,
  };
-@@ -10,7 +9,8 @@ use crate::encoder::profile::h264_profile_idc;
+ use crate::encoder::profile::EncodeProfile;
+ use crate::encoder::profile::h264_profile_idc;
++use crate::encoder::quantization_map::QuantizationMapSupport;
  use crate::encoder::references::ReferenceSet;
  use crate::encoder::resources::MIN_BITSTREAM_BUFFER_SIZE;
  use crate::encoder::rgb::RgbConversionCaps;
@@ -1643,7 +1773,7 @@ index e324be4..e23b314 100644
  use crate::vulkan::VideoContext;
  use ash::vk;
  use ash::vk::TaggedStructure;
-@@ -28,8 +28,16 @@ impl H264 {
+@@ -28,8 +29,16 @@ impl H264 {
              config.dimensions.width, config.dimensions.height, config.chroma_format
          );
  
@@ -1661,7 +1791,22 @@ index e324be4..e23b314 100644
  
          let profile = EncodeProfile::new(&config, rgb_input.is_some())?;
          let profile_info = profile.info();
-@@ -53,8 +61,9 @@ impl H264 {
+@@ -49,12 +58,24 @@ impl H264 {
+         check_quality_level(&config, encode_caps.max_quality_levels)?;
+         let rgb_caps = rgb_input.map(|_| RgbConversionCaps::from(&rgb_caps));
+ 
++        let quantization_map = match config.quantization_map {
++            true => Some(
++                QuantizationMapSupport::query(&context, profile_info).ok_or_else(|| {
++                    PixelForgeError::NoSuitableDevice(
++                        "the device takes no quantization maps for this profile".to_string(),
++                    )
++                })?,
++            ),
++            false => None,
++        };
++
+         // The driver's preferred entropy mode is H.264-specific (some require
          // CAVLC for High 4:4:4 Predictive). Only after the capability query,
          // which fails for an unsupported profile: a quality level query for one
          // is invalid (VUID-VkPhysicalDeviceVideoEncodeQualityLevelInfoKHR-pVideoProfile-08259).
@@ -1673,6 +1818,14 @@ index e324be4..e23b314 100644
  
          // Scale the bitstream buffer by resolution so a single frame can't overflow (matches AV1).
          let bitstream_buffer_size = MIN_BITSTREAM_BUFFER_SIZE
+@@ -89,6 +110,7 @@ impl H264 {
+             bitstream_buffer_size,
+             allow_layered_dpb: true,
+             rgb_caps,
++            quantization_map,
+             b_frame_support: crate::encoder::bframes::h264_support(
+                 context.device_properties().vendor_id,
+                 &h264_caps,
 diff --git a/src/encoder/h264/level.rs b/src/encoder/h264/level.rs
 index 642451a..a2d1c61 100644
 --- a/src/encoder/h264/level.rs
@@ -1710,8 +1863,36 @@ index 642451a..a2d1c61 100644
          }
      }
  }
+diff --git a/src/encoder/h264/record.rs b/src/encoder/h264/record.rs
+index ac1e47d..70f39d1 100644
+--- a/src/encoder/h264/record.rs
++++ b/src/encoder/h264/record.rs
+@@ -35,6 +35,7 @@ impl H264 {
+         let bitstream_buffer = slot.bitstream_buffer;
+         let bitstream_buffer_size = slot.bitstream_buffer_size;
+         let input_image_view = common.source_view();
++        let map = slot.map.as_ref().map(|m| (m.view, m.map.extent));
+ 
+         debug!(
+             "h264 record: frame_num={}, poc={}, is_idr={}, refs_len={}, cur_slot={}",
+@@ -401,6 +402,15 @@ impl H264 {
+             encode_info = encode_info.reference_slots(&encode_ref_slots);
+         }
+         encode_info = encode_info.push(&mut h264_picture_info);
++        let mut map_info = vk::VideoEncodeQuantizationMapInfoKHR::default();
++        if let Some((view, extent)) = map {
++            map_info = map_info
++                .quantization_map(view)
++                .quantization_map_extent(extent);
++            encode_info = encode_info
++                .flags(vk::VideoEncodeFlagsKHR::WITH_QUANTIZATION_DELTA_MAP)
++                .push(&mut map_info);
++        }
+ 
+         // Reference slots for begin coding (setup slot is marked inactive, -1).
+         let mut reference_slots_for_begin = vec![setup_slot_for_begin];
 diff --git a/src/encoder/h264/session_params.rs b/src/encoder/h264/session_params.rs
-index d01b95f..36a065d 100644
+index d01b95f..a168eee 100644
 --- a/src/encoder/h264/session_params.rs
 +++ b/src/encoder/h264/session_params.rs
 @@ -53,6 +53,12 @@ impl H264 {
@@ -1727,28 +1908,185 @@ index d01b95f..36a065d 100644
          sps_flags.set_direct_8x8_inference_flag(1);
          sps_flags.set_frame_mbs_only_flag(1);
          if frame_crop_right > 0 || frame_crop_bottom > 0 {
+@@ -212,10 +218,17 @@ impl H264 {
+         let mut quality_level_info = vk::VideoEncodeQualityLevelInfoKHR::default()
+             .quality_level(common.config.quality_level);
+ 
+-        let params_create_info = vk::VideoSessionParametersCreateInfoKHR::default()
++        let mut params_create_info = vk::VideoSessionParametersCreateInfoKHR::default()
+             .video_session(common.session)
+             .push(&mut h264_params_create_info)
+             .push(&mut quality_level_info);
++        let mut map_info = vk::VideoEncodeQuantizationMapSessionParametersCreateInfoKHR::default();
++        if let Some(map) = &common.pipeline.current().map {
++            map_info = map_info.quantization_map_texel_size(map.map.support.block);
++            params_create_info = params_create_info
++                .flags(vk::VideoSessionParametersCreateFlagsKHR::QUANTIZATION_MAP_COMPATIBLE)
++                .push(&mut map_info);
++        }
+ 
+         let mut session_params = vk::VideoSessionParametersKHR::null();
+         let result = unsafe {
+diff --git a/src/encoder/h265/init.rs b/src/encoder/h265/init.rs
+index 757d9c2..5d9d0e0 100644
+--- a/src/encoder/h265/init.rs
++++ b/src/encoder/h265/init.rs
+@@ -91,6 +91,7 @@ impl H265 {
+             bitstream_buffer_size,
+             allow_layered_dpb: true,
+             rgb_caps,
++            quantization_map: None,
+             b_frame_support: crate::encoder::bframes::h265_support(
+                 context.device_properties().vendor_id,
+                 &h265_caps,
 diff --git a/src/encoder/mod.rs b/src/encoder/mod.rs
-index 90e0bf9..d88ee80 100644
+index 90e0bf9..6800b7b 100644
 --- a/src/encoder/mod.rs
 +++ b/src/encoder/mod.rs
-@@ -506,6 +506,9 @@ pub struct EncodeConfig {
+@@ -17,6 +17,7 @@ pub(crate) mod h265;
+ pub(crate) mod input;
+ pub(crate) mod pipeline;
+ pub(crate) mod profile;
++pub(crate) mod quantization_map;
+ pub(crate) mod references;
+ pub(crate) mod resources;
+ pub(crate) mod rgb;
+@@ -506,6 +507,12 @@ pub struct EncodeConfig {
      pub encoder_tuning_mode: EncoderTuningMode,
      /// The driver's quality level; see [`Self::with_quality_level`].
      pub quality_level: u32,
 +    /// Write H.264 constrained baseline instead of High: no CABAC, no 8x8
 +    /// transform. Only for [`Codec::H264`] in 4:2:0 without B-frames.
 +    pub h264_constrained_baseline: bool,
++    /// Whether each frame comes with a map of QP offsets; see
++    /// [`Self::with_quantization_map`].
++    pub quantization_map: bool,
  }
  
  impl EncodeConfig {
-@@ -539,6 +542,7 @@ impl EncodeConfig {
+@@ -539,6 +546,8 @@ impl EncodeConfig {
              encode_content_hint: EncodeContentHint::Default,
              encoder_tuning_mode: EncoderTuningMode::Default,
              quality_level: 0,
 +            h264_constrained_baseline: false,
++            quantization_map: false,
          }
      }
  
+@@ -719,6 +728,28 @@ impl EncodeConfig {
+         self
+     }
+ 
++    /// Take a map with each frame that says how much each block's QP is to
++    /// differ from the one the rate control picks
++    /// (`VK_KHR_video_encode_quantization_map`). For H.264 from YUV input.
++    ///
++    /// The caller writes every frame into [`Encoder::input_slot`], and the
++    /// frame's map into
++    /// [`InputSlot::quantization_map`](crate::InputSlot::quantization_map),
++    /// before the frame is submitted. With CBR and VBR the rate stays as it
++    /// is: what some blocks save, the others get.
++    ///
++    /// The device has to be made with the extension and with its feature
++    /// `videoEncodeQuantizationMap`. Pixelforge turns neither on, and
++    /// [`VideoContextBuilder::device_requirements`](crate::VideoContextBuilder::device_requirements)
++    /// does not name them, since only a caller who writes maps needs them.
++    /// [`VideoContext::quantization_map_support`](crate::VideoContext::quantization_map_support)
++    /// tells what the device takes, and [`Encoder::new`] returns an error
++    /// where that is nothing.
++    pub fn with_quantization_map(mut self, maps: bool) -> Self {
++        self.quantization_map = maps;
++        self
++    }
++
+     /// Set the driver's quality level. 0 (the default) is the fastest. A
+     /// higher level searches more: the stream is smaller at the same quality,
+     /// and each frame takes longer to encode. No level adds frames of delay.
+@@ -741,6 +772,7 @@ pub use api::Encoder;
+ pub use bframes::{BFrameReferences, BFrameSupport, MAX_B_FRAMES};
+ pub use frame::{Frame, InputSlot};
+ pub use pipeline::EncodeFuture;
++pub use quantization_map::{QuantizationMap, QuantizationMapSupport};
+ pub use source::{Conversion, ConversionPreference, RgbSource, Source};
+ 
+ pub use source_image::{Handoff, SourceImage};
+diff --git a/src/encoder/pipeline.rs b/src/encoder/pipeline.rs
+index dece0e9..0a913b0 100644
+--- a/src/encoder/pipeline.rs
++++ b/src/encoder/pipeline.rs
+@@ -42,6 +42,7 @@ use std::thread::JoinHandle;
+ use ash::vk::{self, Handle};
+ use futures_channel::oneshot;
+ 
++use crate::encoder::quantization_map::{QuantizationMap, QuantizationMapSupport, SlotMap};
+ use crate::encoder::resources::{
+     ClearImageParams, allocate_command_buffers, clear_input_image, create_bitstream_buffer,
+     create_encode_feedback_query_pool, create_encode_timestamp_query_pool, create_fence,
+@@ -257,6 +258,8 @@ pub(crate) struct EncodeSlot {
+     pub input_image_view: vk::ImageView,
+     /// Tracked layout of `input_image` (to avoid UB when transitioning).
+     pub input_image_layout: vk::ImageLayout,
++    /// With [`EncodeConfig::with_quantization_map`](crate::EncodeConfig::with_quantization_map).
++    pub map: Option<SlotMap>,
+ 
+     pub bitstream_buffer: vk::Buffer,
+     pub bitstream_buffer_memory: vk::DeviceMemory,
+@@ -298,6 +301,8 @@ pub(crate) struct PipelineConfig<'a> {
+     /// Transfer command buffer/fence reused to zero-initialize each input image.
+     pub upload_command_buffer: vk::CommandBuffer,
+     pub upload_fence: vk::Fence,
++    /// The maps that come with the frames, if they do.
++    pub quantization_map: Option<QuantizationMapSupport>,
+ }
+ 
+ /// The [`EncodeSlot`]s, plus the timeline semaphore that orders their encode
+@@ -388,6 +393,15 @@ impl EncodePipeline {
+                 },
+             )?;
+ 
++            let coded = vk::Extent2D {
++                width: config.aligned_width,
++                height: config.aligned_height,
++            };
++            let map = config
++                .quantization_map
++                .map(|support| SlotMap::new(context, support, coded, config.profile_info))
++                .transpose()?;
++
+             // Created signaled so it is safe to wait on before the first encode;
+             // `submit_encode_only` resets it before each submit.
+             let encode_fence = create_fence(context, true)?;
+@@ -406,6 +420,7 @@ impl EncodePipeline {
+                 input_image_memory,
+                 input_image_view,
+                 input_image_layout: vk::ImageLayout::VIDEO_ENCODE_SRC_KHR,
++                map,
+                 bitstream_buffer,
+                 bitstream_buffer_memory,
+                 bitstream_buffer_size: config.bitstream_buffer_size,
+@@ -481,6 +496,12 @@ impl EncodePipeline {
+         self.slots[self.next_index()].input_image
+     }
+ 
++    /// The quantization map of the slot the next submitted frame takes, see
++    /// [`Self::next_index`].
++    pub(crate) fn quantization_map(&self) -> Option<QuantizationMap> {
++        self.slots[self.next_index()].map.as_ref().map(|m| m.map)
++    }
++
+     /// Give the slot [`Self::next_index`] names to a frame. The frame owns it
+     /// until its encode was read back, or until [`Self::release`].
+     pub(crate) fn take_slot(&mut self) -> usize {
+@@ -708,6 +729,9 @@ impl EncodePipeline {
+                 device.destroy_image_view(slot.input_image_view, None);
+                 device.destroy_image(slot.input_image, None);
+                 device.free_memory(slot.input_image_memory, None);
++                if let Some(map) = &slot.map {
++                    map.destroy(device);
++                }
+             }
+         }
+     }
 diff --git a/src/encoder/profile.rs b/src/encoder/profile.rs
 index b15378c..b752fba 100644
 --- a/src/encoder/profile.rs
@@ -1782,6 +2120,336 @@ index b15378c..b752fba 100644
              h265: vk::VideoEncodeH265ProfileInfoKHR::default().std_profile_idc(h265_idc),
              av1: vk::VideoEncodeAV1ProfileInfoKHR::default()
                  .std_profile(av1_profile(config.chroma_format)),
+diff --git b/src/encoder/quantization_map.rs b/src/encoder/quantization_map.rs
+new file mode 100644
+index 0000000..20fa19a
+--- /dev/null
++++ b/src/encoder/quantization_map.rs
+@@ -0,0 +1,269 @@
++//! Quantization maps: a number for each block of a frame that says how much
++//! coarser, or where the device allows it finer, the encoder quantizes it.
++//!
++//! [`EncodeConfig::with_quantization_map`](crate::EncodeConfig::with_quantization_map)
++//! has how to use one.
++
++use ash::vk;
++use ash::vk::TaggedStructure;
++
++use super::resources::input_families;
++use super::{BitDepth, ChromaFormat, Codec, EncodeConfig, Source};
++use crate::error::{PixelForgeError, Result};
++use crate::video::{VideoImageParams, create_video_image};
++use crate::vulkan::VideoContext;
++
++/// What a device takes as a quantization map of H.264.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct QuantizationMapSupport {
++    /// The map's format: one signed number for each block.
++    pub format: vk::Format,
++    /// The block of the coded frame that one number is for.
++    pub block: vk::Extent2D,
++    /// The lowest number, added to the block's QP.
++    pub min_qp_delta: i32,
++    /// The highest number, added to the block's QP.
++    pub max_qp_delta: i32,
++    /// How the image lies in memory.
++    pub tiling: vk::ImageTiling,
++}
++
++impl QuantizationMapSupport {
++    /// The map of a frame of this size.
++    pub(crate) fn extent(&self, frame: vk::Extent2D) -> vk::Extent2D {
++        vk::Extent2D {
++            width: frame.width.div_ceil(self.block.width),
++            height: frame.height.div_ceil(self.block.height),
++        }
++    }
++
++    /// Of `profile_info`, a profile that encodes H.264. `None` where the
++    /// device takes no map that can be copied into.
++    pub(crate) fn query(
++        context: &VideoContext,
++        profile_info: &vk::VideoProfileInfoKHR<'_>,
++    ) -> Option<Self> {
++        let offered = unsafe {
++            context
++                .instance()
++                .enumerate_device_extension_properties(context.physical_device())
++        }
++        .unwrap_or_default()
++        .iter()
++        .any(|e| e.extension_name_as_c_str() == Ok(ash::khr::video_encode_quantization_map::NAME));
++        if !offered {
++            return None;
++        }
++
++        let queue = ash::khr::video_queue::Instance::load(context.entry(), context.instance());
++        let mut encode = vk::VideoEncodeCapabilitiesKHR::default();
++        let mut h264 = vk::VideoEncodeH264CapabilitiesKHR::default();
++        let mut map = vk::VideoEncodeQuantizationMapCapabilitiesKHR::default();
++        let mut h264_map = vk::VideoEncodeH264QuantizationMapCapabilitiesKHR::default();
++        let mut caps = vk::VideoCapabilitiesKHR::default()
++            .push(&mut encode)
++            .push(&mut h264)
++            .push(&mut map)
++            .push(&mut h264_map);
++        let result = unsafe {
++            (queue.fp().get_physical_device_video_capabilities_khr)(
++                context.physical_device(),
++                profile_info,
++                &mut caps,
++            )
++        };
++        if result != vk::Result::SUCCESS
++            || !encode
++                .flags
++                .contains(vk::VideoEncodeCapabilityFlagsKHR::QUANTIZATION_DELTA_MAP)
++        {
++            return None;
++        }
++
++        let profiles = [*profile_info];
++        let mut list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
++        let usage = vk::ImageUsageFlags::VIDEO_ENCODE_QUANTIZATION_DELTA_MAP_KHR;
++        let info = vk::PhysicalDeviceVideoFormatInfoKHR::default()
++            .image_usage(usage)
++            .push(&mut list);
++        let ask = |count: &mut u32, into: *mut vk::VideoFormatPropertiesKHR<'_>| unsafe {
++            (queue.fp().get_physical_device_video_format_properties_khr)(
++                context.physical_device(),
++                &info,
++                count,
++                into,
++            )
++        };
++        let mut count = 0;
++        if ask(&mut count, std::ptr::null_mut()) != vk::Result::SUCCESS {
++            return None;
++        }
++        let mut blocks =
++            vec![vk::VideoFormatQuantizationMapPropertiesKHR::default(); count as usize];
++        let mut formats: Vec<_> = blocks
++            .iter_mut()
++            .map(|block| vk::VideoFormatPropertiesKHR::default().push(block))
++            .collect();
++        if ask(&mut count, formats.as_mut_ptr()) != vk::Result::SUCCESS {
++            return None;
++        }
++        let usable = formats
++            .iter()
++            .take(count as usize)
++            .position(|f| f.image_usage_flags.contains(usage | MAP_USAGE))?;
++        let (format, tiling) = (formats[usable].format, formats[usable].image_tiling);
++        drop(formats);
++        Some(Self {
++            format,
++            block: blocks[usable].quantization_map_texel_size,
++            min_qp_delta: h264_map.min_qp_delta,
++            max_qp_delta: h264_map.max_qp_delta,
++            tiling,
++        })
++    }
++}
++
++/// How a caller gets its numbers into a map.
++const MAP_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::TRANSFER_DST;
++
++/// The map of one frame, from
++/// [`InputSlot::quantization_map`](crate::InputSlot::quantization_map).
++#[derive(Debug, Clone, Copy)]
++pub struct QuantizationMap {
++    /// The image, with the usage `TRANSFER_DST`.
++    pub image: vk::Image,
++    /// Its size: one number for each block of the coded frame.
++    pub extent: vk::Extent2D,
++    /// What the numbers are.
++    pub support: QuantizationMapSupport,
++}
++
++/// The map of an encode slot, and its memory.
++pub(crate) struct SlotMap {
++    pub map: QuantizationMap,
++    pub view: vk::ImageView,
++    memory: vk::DeviceMemory,
++}
++
++impl SlotMap {
++    /// For coded frames of this size.
++    pub(crate) fn new(
++        context: &VideoContext,
++        support: QuantizationMapSupport,
++        frame: vk::Extent2D,
++        profile_info: &vk::VideoProfileInfoKHR<'_>,
++    ) -> Result<Self> {
++        let extent = support.extent(frame);
++        let params = VideoImageParams {
++            width: extent.width,
++            height: extent.height,
++            format: support.format,
++            usage: vk::ImageUsageFlags::VIDEO_ENCODE_QUANTIZATION_DELTA_MAP_KHR | MAP_USAGE,
++            tiling: support.tiling,
++            sharing_families: &input_families(context),
++            flags: vk::ImageCreateFlags::empty(),
++            view_formats: &[],
++        };
++        let (image, memory, view) = create_video_image(context, &params, profile_info)?;
++        Ok(Self {
++            map: QuantizationMap {
++                image,
++                extent,
++                support,
++            },
++            view,
++            memory,
++        })
++    }
++
++    /// # Safety
++    /// No queue uses the map any more.
++    pub(crate) unsafe fn destroy(&self, device: &ash::Device) {
++        unsafe {
++            device.destroy_image_view(self.view, None);
++            device.destroy_image(self.map.image, None);
++            device.free_memory(self.memory, None);
++        }
++    }
++}
++
++impl VideoContext {
++    /// What the device takes as the quantization map of an H.264 stream in
++    /// the given chroma format, or `None` where it takes none. The third one
++    /// is what [`EncodeConfig::h264_constrained_baseline`](crate::EncodeConfig::h264_constrained_baseline)
++    /// will be.
++    ///
++    /// This asks the physical device. Whether the device was made with the
++    /// extension and its feature on, only the caller knows.
++    pub fn quantization_map_support(
++        &self,
++        chroma_format: ChromaFormat,
++        bit_depth: BitDepth,
++        h264_constrained_baseline: bool,
++    ) -> Option<QuantizationMapSupport> {
++        if !self.supports_encode(Codec::H264) {
++            return None;
++        }
++        self.query_encode_profile(
++            Codec::H264,
++            chroma_format,
++            bit_depth,
++            h264_constrained_baseline,
++            None,
++            |profile, _| QuantizationMapSupport::query(self, profile),
++        )
++        .ok()
++        .flatten()
++    }
++}
++
++/// Check what of `config` a map cannot go with.
++pub(crate) fn check_config(config: &EncodeConfig) -> Result<()> {
++    if config.quantization_map && (config.codec != Codec::H264 || config.source != Source::Yuv) {
++        return Err(PixelForgeError::InvalidInput(
++            "quantization maps are for H.264 from YUV input".to_string(),
++        ));
++    }
++    Ok(())
++}
++
++/// The error for a frame that does not come with its map.
++pub(crate) fn needs_its_slot() -> PixelForgeError {
++    PixelForgeError::InvalidInput(
++        "an encoder with quantization maps takes only frames written into its input slots"
++            .to_string(),
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::RgbSource;
++    use crate::converter::{ColorSpec, RgbFormat};
++
++    #[test]
++    fn a_map_has_a_number_for_every_block_of_the_coded_frame() {
++        let size = |width, height| vk::Extent2D { width, height };
++        let support = QuantizationMapSupport {
++            format: vk::Format::R8_SINT,
++            block: size(16, 32),
++            min_qp_delta: 0,
++            max_qp_delta: 51,
++            tiling: vk::ImageTiling::LINEAR,
++        };
++        assert_eq!(support.extent(size(1920, 1088)), size(120, 34));
++        assert_eq!(support.extent(size(1921, 1089)), size(121, 35));
++    }
++
++    #[test]
++    fn maps_are_for_h264_from_yuv() {
++        let rgb = Source::Rgb(RgbSource::new(RgbFormat::RGBx, ColorSpec::Srgb));
++        let check =
++            |config: EncodeConfig| check_config(&config.with_quantization_map(true)).is_ok();
++        assert!(check(EncodeConfig::h264(64, 64)));
++        assert!(!check(EncodeConfig::h264(64, 64).with_source(rgb)));
++        assert!(!check(EncodeConfig::h265(64, 64)));
++        assert!(!check(EncodeConfig::av1(64, 64)));
++        assert!(check_config(&EncodeConfig::h265(64, 64)).is_ok());
++    }
++}
+diff --git a/src/encoder/resources.rs b/src/encoder/resources.rs
+index 57d410a..4cf88a7 100644
+--- a/src/encoder/resources.rs
++++ b/src/encoder/resources.rs
+@@ -37,6 +37,7 @@ pub(crate) fn create_dpb_images(
+         height,
+         format,
+         usage: vk::ImageUsageFlags::VIDEO_ENCODE_DPB_KHR,
++        tiling: vk::ImageTiling::OPTIMAL,
+         sharing_families: &[],
+         flags: vk::ImageCreateFlags::empty(),
+         view_formats: &[],
+@@ -44,6 +45,17 @@ pub(crate) fn create_dpb_images(
+     create_dpb_images_shared(context, &dpb_params, profile_info, count, use_layered)
+ }
+ 
++/// The queue families that may write a frame for the encode queue to read.
++pub(crate) fn input_families(context: &VideoContext) -> Vec<u32> {
++    let mut families = Vec::new();
++    if let Some(encode_family) = context.video_encode_queue_family() {
++        families.push(encode_family);
++        families.push(context.transfer_queue_family());
++        families.push(context.compute_queue_family());
++    }
++    families
++}
++
+ /// Create an image for video encoding (input or DPB).
+ ///
+ /// Thin encoder-specific wrapper over [`crate::video::create_video_image`]:
+@@ -60,15 +72,9 @@ pub(crate) fn create_image(
+     let (usage, families) = if is_dpb {
+         (vk::ImageUsageFlags::VIDEO_ENCODE_DPB_KHR, Vec::new())
+     } else {
+-        let mut families = Vec::new();
+-        if let Some(encode_family) = context.video_encode_queue_family() {
+-            families.push(encode_family);
+-            families.push(context.transfer_queue_family());
+-            families.push(context.compute_queue_family());
+-        }
+         (
+             vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR | vk::ImageUsageFlags::TRANSFER_DST,
+-            families,
++            input_families(context),
+         )
+     };
+     let dpb_params = VideoImageParams {
+@@ -76,6 +82,7 @@ pub(crate) fn create_image(
+         height,
+         format,
+         usage,
++        tiling: vk::ImageTiling::OPTIMAL,
+         sharing_families: &families,
+         flags: vk::ImageCreateFlags::empty(),
+         view_formats: &[],
 diff --git a/src/encoder/rgb.rs b/src/encoder/rgb.rs
 index 5c675da..14278c8 100644
 --- a/src/encoder/rgb.rs
@@ -1882,6 +2550,42 @@ index 18a9b81..d873164 100644
                  vk::VideoEncodeH264CapabilitiesKHR::default(),
                  h264_support
              ),
+diff --git a/src/lib.rs b/src/lib.rs
+index bba13d1..45f1cb0 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -571,8 +571,8 @@ pub use encoder::{
+     EncoderTuningMode, Frame, FrameRate, FrameType, MAX_B_FRAMES, RateControl,
+ };
+ pub use encoder::{
+-    Conversion, ConversionPreference, Handoff, InputSlot, RgbSource, Source, SourceImage,
+-    StreamColor,
++    Conversion, ConversionPreference, Handoff, InputSlot, QuantizationMap, QuantizationMapSupport,
++    RgbSource, Source, SourceImage, StreamColor,
+ };
+ pub use error::PixelForgeError;
+ pub use image::{DownloadedFrame, YuvDownloader, YuvLayout, YuvUploader};
+diff --git a/src/video.rs b/src/video.rs
+index 61a714a..abadeaa 100644
+--- a/src/video.rs
++++ b/src/video.rs
+@@ -47,6 +47,7 @@ pub(crate) struct VideoImageParams<'a> {
+     pub height: u32,
+     pub format: vk::Format,
+     pub usage: vk::ImageUsageFlags,
++    pub tiling: vk::ImageTiling,
+     pub sharing_families: &'a [u32],
+     /// Extra creation flags, which for a video image may only be ones the
+     /// driver reported in [`VideoFormatSupport::create_flags`].
+@@ -131,7 +132,7 @@ fn create_video_image_raw(
+         .mip_levels(1)
+         .array_layers(array_layers)
+         .samples(vk::SampleCountFlags::TYPE_1)
+-        .tiling(vk::ImageTiling::OPTIMAL)
++        .tiling(params.tiling)
+         .usage(params.usage)
+         .sharing_mode(sharing_mode)
+         .queue_family_indices(&queue_families)
 diff --git a/src/vulkan.rs b/src/vulkan.rs
 index f0a8983..4ed123a 100644
 --- a/src/vulkan.rs

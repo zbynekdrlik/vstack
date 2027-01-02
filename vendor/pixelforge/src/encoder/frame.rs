@@ -2,6 +2,7 @@
 
 use ash::vk;
 
+use super::quantization_map::QuantizationMap;
 use super::source_image::SourceImage;
 use crate::sync::TimelinePoint;
 
@@ -27,6 +28,7 @@ pub(crate) enum FrameSource<'a> {
 #[must_use]
 pub struct InputSlot {
     pub(crate) image: vk::Image,
+    pub(crate) map: Option<QuantizationMap>,
     pub(crate) encoder: u64,
     pub(crate) ticket: u64,
 }
@@ -36,6 +38,15 @@ impl InputSlot {
     /// layout, and must be in that layout when the slot is submitted.
     pub fn image(&self) -> vk::Image {
         self.image
+    }
+
+    /// The frame's quantization map, with
+    /// [`EncodeConfig::with_quantization_map`](crate::EncodeConfig::with_quantization_map).
+    /// Write all of it. What it held before is of no use, so take it over
+    /// from `UNDEFINED`, and leave it in `VIDEO_ENCODE_QUANTIZATION_MAP_KHR`
+    /// layout.
+    pub fn quantization_map(&self) -> Option<QuantizationMap> {
+        self.map
     }
 }
 

@@ -6,6 +6,7 @@ use crate::encoder::codec::{
 };
 use crate::encoder::profile::EncodeProfile;
 use crate::encoder::profile::h264_profile_idc;
+use crate::encoder::quantization_map::QuantizationMapSupport;
 use crate::encoder::references::ReferenceSet;
 use crate::encoder::resources::MIN_BITSTREAM_BUFFER_SIZE;
 use crate::encoder::rgb::RgbConversionCaps;
@@ -57,6 +58,17 @@ impl H264 {
         check_quality_level(&config, encode_caps.max_quality_levels)?;
         let rgb_caps = rgb_input.map(|_| RgbConversionCaps::from(&rgb_caps));
 
+        let quantization_map = match config.quantization_map {
+            true => Some(
+                QuantizationMapSupport::query(&context, profile_info).ok_or_else(|| {
+                    PixelForgeError::NoSuitableDevice(
+                        "the device takes no quantization maps for this profile".to_string(),
+                    )
+                })?,
+            ),
+            false => None,
+        };
+
         // The driver's preferred entropy mode is H.264-specific (some require
         // CAVLC for High 4:4:4 Predictive). Only after the capability query,
         // which fails for an unsupported profile: a quality level query for one
@@ -98,6 +110,7 @@ impl H264 {
             bitstream_buffer_size,
             allow_layered_dpb: true,
             rgb_caps,
+            quantization_map,
             b_frame_support: crate::encoder::bframes::h264_support(
                 context.device_properties().vendor_id,
                 &h264_caps,

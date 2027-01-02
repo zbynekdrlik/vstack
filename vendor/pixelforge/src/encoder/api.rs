@@ -121,6 +121,7 @@ impl Encoder {
     pub fn new(context: VideoContext, config: EncodeConfig) -> Result<Self> {
         config.rate_control.check(config.codec)?;
         super::bframes::check_config(&config)?;
+        super::quantization_map::check_config(&config)?;
         let plan = plan(&context, &config)?;
         if let Some(format) = plan.rgb_input {
             super::rgb::check_rgb_input(&context, &config, format)?;
@@ -269,6 +270,7 @@ impl Encoder {
         }
         Ok(InputSlot {
             image: self.inner.input_image(),
+            map: self.inner.common().pipeline.quantization_map(),
             encoder: self.id,
             ticket: self.ticket,
         })
@@ -295,6 +297,9 @@ impl Encoder {
                  take a new one with input_slot()"
                     .to_string(),
             ));
+        }
+        if self.config.quantization_map && !matches!(frame.source, FrameSource::Input(_)) {
+            return Err(super::quantization_map::needs_its_slot());
         }
         self.ticket += 1;
         let fills_input_image = match &frame.source {

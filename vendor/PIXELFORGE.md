@@ -25,8 +25,12 @@
   so are those smaller than the card decodes, and the buffers of the coded data go with their session.
   Another PPS only replaces the parameters of the session (0.16.0 begins a new session and loses every
   reference), and scaling matrices in a PPS without 8x8 blocks are seen and refused.
+  And H.264 takes a quantization map with each picture (vstack#249, `EncodeConfig::quantization_map`,
+  `VK_KHR_video_encode_quantization_map`): `InputSlot::quantization_map` is an image beside the input
+  image, in which the caller writes for each square what is added to its QP. Only delta maps, only with
+  pictures in YUV. `VideoContext::quantization_map_support` says what the card takes. 0.16.0 has none of it.
 - **It stays in this repository** (owner, 26.12.2026, vstack#131) and is not offered: this machine's
-  GitHub account can only read the author's project. 0.18.1 has none of the three changes.
+  GitHub account can only read the author's project. 0.18.1 has none of the first three changes.
 
 `scripts/pixelforge-copy.sh check` proves the second and third point against crates.io; CI's `Lint` runs
 it. How to change the copy or raise the version: `.claude/rules/card-encode.md`.
