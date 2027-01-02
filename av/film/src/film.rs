@@ -96,7 +96,7 @@ impl Facts {
 
 /// A part of a film, and the way in which it plays. Without anything said it is all of the film.
 ///
-/// It always has a picture: the one in its middle when it is shorter than a half of one, and the
+/// It always has a picture: the one in its middle when it has the larger half of none, and the
 /// nearest one when nothing of the film lies in it, because it is before the film or behind it, ends
 /// before it begins, or has no numbers.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -118,7 +118,7 @@ pub enum Order {
     /// The last one first.
     Backward,
     /// Forward and then back. Neither end comes twice: four pictures are 0 1 2 3 2 1, and then it
-    /// begins again. So at [`Facts::last`] it is one picture before its start.
+    /// begins again. So at [`Facts::last`] the second one is on.
     ThereAndBack,
 }
 
