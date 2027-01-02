@@ -53,10 +53,11 @@ what the code does not show.
   the end of an encoder waits for the copy queue with its lock held. Look these up again before raising the version.
 - **`Use::Record` does not reach a low rate on a hard picture:** on noise at 720p the driver wrote 6.6
   Mbit/s for 3 asked. Only `highest_rate` holds there. `Use::Live` and `Use::Broadcast` keep their rate.
-- **The quality level is what costs time, not the references** (RTX 2070 SUPER, H.264, 3840x2160, 2.1.2027):
-  with the rest of `Use::Broadcast`, levels 0 and 1 take 10 to 11 ms a picture, 2 to 4 take 22 to 25, with
-  one reference or with four (changed by hand in `vulkan/config.rs`). What `Broadcast` and `Live` take on
-  another card says `card_encode_latency -- 10 h264 broadcast large`, and the same with `live`.
+- **The quality level is what costs time, not the references** (RTX 2070 SUPER, H.264, 3840x2160 at 42
+  Mbit/s, CBR, four references, one picture after the other, 2.1.2027, streamer measured the same on #249):
+  levels 0 to 4 take 10, 11, 12.5, 14 and 24 ms. 2 to 4 look the same (PSNR, VMAF), so `Use::Broadcast`
+  takes the one below the highest. Compare levels only one picture after the other: at 30 a second the card
+  lowers the clock of its encoder from 1305 to 570 MHz and every level seems to take 20 to 26 ms.
 - **The card has the time for a camera in 4:4:4 beside the program** (strih-snv, RTX 5050, 595.99.02, beside
   the running OBS, 23.12.2026, `card_encode_recording`): 1080p30 at 100 Mbit/s and 4:2:0 at 20 Mbit/s at once
   take p99 10.3 and 9.6 ms, at most 14.4 ms of the 33.

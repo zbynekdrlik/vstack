@@ -42,9 +42,10 @@ fn a_live_stream_is_steady_quick_and_has_no_key_pictures_of_its_own() {
     assert_eq!(s.rate_control(1), RateControl::Cbr { bitrate: 1 });
 }
 
-/// The rate of a live stream, and for the rest the quality of a recording.
+/// The rate of a live stream, and for the rest a recording's settings but for the quality level: the
+/// highest one takes too much of a picture's time.
 #[test]
-fn a_broadcast_is_steady_and_takes_the_best_quality() {
+fn a_broadcast_is_steady_and_takes_the_quality_below_the_highest() {
     let s = settings(Profile::H264High, PixelFormat::Yuv420, Use::Broadcast);
     let c = s.config(5).expect("good settings");
     let highest = RateControl::Cbr {
@@ -58,7 +59,8 @@ fn a_broadcast_is_steady_and_takes_the_best_quality() {
     assert_eq!(c.initial_virtual_buffer_size_ms, 500);
     assert_eq!(c.encode_usage_hint, EncodeUsageHint::Streaming);
     assert_eq!(c.encoder_tuning_mode, EncoderTuningMode::HighQuality);
-    assert_eq!(c.quality_level, 4);
+    let level = |levels| s.config(levels).expect("good settings").quality_level;
+    assert_eq!([5, 2, 1].map(level), [3, 0, 0]);
 }
 
 #[test]

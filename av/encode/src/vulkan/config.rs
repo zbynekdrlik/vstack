@@ -57,11 +57,13 @@ impl Settings {
                 .with_max_reference_frames(1)
                 .with_encode_usage_hint(EncodeUsageHint::Streaming)
                 .with_encoder_tuning_mode(EncoderTuningMode::LowLatency),
-            // four references, the library's own number: no more than the level of the size allows
+            // Four references, the library's own number: no more than the level of the size allows.
+            // The quality level below the highest: that one gave nothing more and took NVIDIA's card
+            // 24 ms for a picture in place of 14, see `.claude/rules/card-encode.md`.
             Use::Broadcast => config
                 .with_encode_usage_hint(EncodeUsageHint::Streaming)
                 .with_encoder_tuning_mode(EncoderTuningMode::HighQuality)
-                .with_quality_level(levels.saturating_sub(1)),
+                .with_quality_level(levels.saturating_sub(2)),
             Use::Record => config
                 .with_encode_usage_hint(EncodeUsageHint::Recording)
                 .with_encoder_tuning_mode(EncoderTuningMode::HighQuality)

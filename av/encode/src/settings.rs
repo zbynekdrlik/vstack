@@ -59,12 +59,13 @@ pub enum Use {
     /// goes down while it runs, it first pays back what it was ahead, with hardly a new bit: at a
     /// quarter of the rate up to four seconds (1.5 s measured, with hard pictures).
     ///
-    /// The better pictures take the card two and a half times as long, here and in [`Use::Record`]: in
-    /// H.264 24 ms for one of 3840x2160 on an RTX 2070 SUPER, and 9 ms with [`Use::Live`]. So two such
-    /// streams of 30 pictures a second are too much for one encoder of that card, and one of 60 as well.
+    /// The better pictures take the card longer: in H.264 14 ms for one of 3840x2160 on an RTX 2070
+    /// SUPER, where [`Use::Live`] takes 9. So two such streams of 30 pictures a second, or one of 60, are
+    /// all that one encoder of that card can do.
     Broadcast,
     /// Kept as a file: better pictures, a bit rate that follows them up to the highest one, and a
-    /// key picture every 2 seconds to jump to. It takes the card as long as [`Use::Broadcast`].
+    /// key picture every 2 seconds to jump to. It takes the card the longest: 24 ms for the picture that
+    /// [`Use::Broadcast`] writes in 14.
     Record,
 }
 
