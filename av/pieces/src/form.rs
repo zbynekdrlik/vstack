@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::thread::sleep;
+use std::time::{Duration, SystemTime};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -175,7 +176,7 @@ impl Piece {
 
     /// Whether this is the file that was written.
     pub(crate) fn check(&self, path: &Path) -> Result<(), Error> {
-        let file = fs::read(path).map_err(|why| Error::file(path, why))?;
+        let file = patiently(|| fs::read(path)).map_err(|why| Error::file(path, why))?;
         if file.len() as u64 == self.bytes && sha256(&file) == self.sha256 {
             return Ok(());
         }
@@ -238,7 +239,7 @@ pub(crate) fn lock(folder: &Path) -> Result<File, Error> {
 
 /// Deletes the folder of a broadcast in which no piece lies any more, and that nobody writes.
 pub(crate) fn delete_folder(folder: &Path) -> Result<(), Error> {
-    if !folder.is_dir() {
+    if !is_there(folder)? {
         return Ok(());
     }
     let lock = lock(folder)?;
@@ -259,12 +260,34 @@ pub(crate) fn delete_folder(folder: &Path) -> Result<(), Error> {
     // On Windows an open file keeps its folder.
     drop(lock);
     remove(&folder.join(LOCK))?;
-    gone(fs::remove_dir(folder)).map_err(|why| Error::file(folder, why))
+    gone(patiently(|| fs::remove_dir(folder))).map_err(|why| Error::file(folder, why))
 }
 
 /// Whether others can see the broadcast.
-pub(crate) fn is_begun(folder: &Path) -> bool {
-    folder.join(BEGIN).is_file()
+pub(crate) fn is_begun(folder: &Path) -> Result<bool, Error> {
+    is_there(&folder.join(BEGIN))
+}
+
+/// When it cannot be told, that is not the same as if it were not there.
+pub(crate) fn is_there(path: &Path) -> Result<bool, Error> {
+    patiently(|| path.try_exists()).map_err(|why| Error::file(path, why))
+}
+
+/// How often something is tried to which the access was denied, each time a millisecond later.
+const TRIES: u32 = 200;
+
+/// While somebody deletes a file, Windows denies everybody else the access to it, and says only then that it is
+/// not there. The same for a moment to a file that a virus scanner has just opened. Everywhere else a denial
+/// lasts, and then this costs only the moment.
+pub(crate) fn patiently<T>(mut access: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 1..TRIES {
+        match access() {
+            Err(why) if why.kind() == ErrorKind::PermissionDenied => {}
+            result => return result,
+        }
+        sleep(Duration::from_millis(1));
+    }
+    access()
 }
 
 /// When a piece was written, or what there is of it.
@@ -312,7 +335,7 @@ fn name(number: u64, ending: &str) -> String {
 }
 
 fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, Error> {
-    let text = match fs::read(path) {
+    let text = match patiently(|| fs::read(path)) {
         Err(gone) if gone.kind() == ErrorKind::NotFound => return Ok(None),
         text => text.map_err(|why| Error::file(path, why))?,
     };
@@ -328,7 +351,8 @@ fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, Error> {
 fn put(folder: &Path, name: &str, what: &impl Serialize) -> io::Result<()> {
     let part = folder.join(format!("{name}{PART}"));
     write(&part, &serde_json::to_vec(what)?)?;
-    fs::rename(part, folder.join(name))?;
+    let name = folder.join(name);
+    patiently(|| fs::rename(&part, &name))?;
     sync(folder)
 }
 
@@ -339,7 +363,7 @@ fn write(path: &Path, what: &[u8]) -> io::Result<()> {
 }
 
 fn remove(path: &Path) -> Result<(), Error> {
-    gone(fs::remove_file(path)).map_err(|why| Error::file(path, why))
+    gone(patiently(|| fs::remove_file(path))).map_err(|why| Error::file(path, why))
 }
 
 /// Whoever wanted something away has it also when somebody else was faster.
@@ -358,6 +382,32 @@ fn sha256(what: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_denied_access_is_tried_again_for_a_moment() {
+        let after = |times, last: ErrorKind| {
+            let mut tries = 0;
+            let result = patiently(|| {
+                tries += 1;
+                let is_denied = tries <= times;
+                let why = if is_denied {
+                    ErrorKind::PermissionDenied
+                } else {
+                    last
+                };
+                Err::<(), _>(why.into())
+            });
+            (result.unwrap_err().kind(), tries)
+        };
+        assert_eq!(after(3, ErrorKind::NotFound), (ErrorKind::NotFound, 4));
+        // Nothing else gets better by waiting, and a denial may last.
+        assert_eq!(
+            after(0, ErrorKind::StorageFull),
+            (ErrorKind::StorageFull, 1)
+        );
+        let denied = ErrorKind::PermissionDenied;
+        assert_eq!(after(TRIES, denied), (denied, TRIES));
+    }
 
     #[test]
     fn what_has_another_name_is_not_ours() {

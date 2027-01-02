@@ -42,6 +42,7 @@ fn a_piece_has_the_bytes_of_a_chunk_of_restreamer() {
     let dir = tempdir().unwrap();
     let mut writer = open(dir.path());
     assert_eq!((writer.first(), last(&writer)), (None, None));
+    assert_eq!(writer.next_number(), None);
     give_all(
         &mut writer,
         &made_up::pieces(GOLDEN.map(|(number, ..)| number)),
@@ -356,6 +357,9 @@ fn the_pictures_have_stopped_after_ten_seconds() {
     assert_eq!(last(&writer), None);
     writer.sound(10_033, &[0xaf, 1]).unwrap();
     assert_eq!(last(&writer), Some(FIRST));
+    // No picture was left out, and there is a hole all the same.
+    assert_eq!(writer.lost_pictures(), 0);
+    assert_eq!(writer.next_number(), Some(FIRST + 2));
     // The two pictures end at 66, and the times of a broadcast only go on.
     let key = [0x17, 1];
     let why = writer.piece(FIRST + 1, 0, 65, &key).unwrap_err();
@@ -381,11 +385,14 @@ fn without_a_key_picture_a_piece_ends_after_thirty_seconds() {
     writer.piece(FIRST, 0, 1000, &[0x17, 1]).unwrap();
     writer.picture(30_999, &picture).unwrap();
     assert_eq!((last(&writer), writer.lost_pictures()), (None, 0));
+    assert_eq!(writer.next_number(), Some(FIRST + 1));
     writer.picture(31_000, &picture).unwrap();
+    assert_eq!(writer.next_number(), Some(FIRST + 2));
     assert_eq!((last(&writer), writer.lost_pictures()), (Some(FIRST), 1));
     writer.picture(31_033, &picture).unwrap();
     assert_eq!(writer.lost_pictures(), 2);
     writer.piece(FIRST + 31, 0, 62_000, &[0x17, 1]).unwrap();
+    assert_eq!(writer.next_number(), Some(FIRST + 32));
     writer.picture(62_033, &picture).unwrap();
     assert_eq!(writer.lost_pictures(), 2);
     writer.end().unwrap();
@@ -454,7 +461,7 @@ fn what_cannot_be_a_piece_is_refused() {
         );
     }
     writer.picture(10, &[0x27, 1]).unwrap();
-    assert_eq!(writer.first(), None);
+    assert_eq!((writer.first(), writer.next_number()), (None, None));
     writer.piece(FIRST, 0, 0, &[0x91, 1]).unwrap();
     writer.picture(33, &[0x27, 1]).unwrap();
     writer.picture(33, &[0x27, 1]).unwrap();
@@ -466,7 +473,9 @@ fn what_cannot_be_a_piece_is_refused() {
     let why = writer.piece(FIRST, 0, 2000, &key).unwrap_err();
     assert_eq!(why.to_string(), "the piece 899456288 comes after 899456288");
     // They belong to the piece that has not begun.
+    assert_eq!(writer.next_number(), Some(FIRST + 1));
     writer.picture(2033, &[0x27, 1]).unwrap();
+    assert_eq!(writer.next_number(), Some(FIRST + 2));
     assert!(matches!(
         writer.piece(FIRST + 1, 0, 32, &key),
         Err(Error::Backwards { .. })

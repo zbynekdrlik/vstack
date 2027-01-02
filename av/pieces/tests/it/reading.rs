@@ -113,12 +113,14 @@ fn a_piece_that_cannot_be_read_is_an_error_at_its_place() {
         }
     }
     assert_eq!(numbers(dir.path()), [0, 3]);
-    // When the disk has a trouble it is no hole.
+    // A trouble of the disk may pass, so the reader has to know that it is one.
     fs::create_dir(path(1)).unwrap();
-    let why = reader.pieces(&broadcast).unwrap_err();
+    let found = reader.pieces(&broadcast).unwrap();
+    let number = FIRST + 1;
     assert!(
-        matches!(&why, Error::File { path: it, .. } if *it == path(1)),
-        "{why}"
+        matches!(&found[..], [Ok(_), Err(Error::Piece { number: it, why }), Ok(_)]
+            if *it == number && matches!(**why, Error::File { .. })),
+        "{found:?}"
     );
 }
 

@@ -95,12 +95,14 @@ impl Reader {
     /// The pieces that lie there, by their number. They appear in this order, so a number that is missing
     /// before one that is there will not come any more.
     ///
-    /// One whose `.json` is not what it should be is an [`Error::Piece`] at its place. It will not get better:
-    /// the reader takes it for a hole, and [`done`](Self::done) with its number clears it away.
+    /// One of which nothing can be read is an [`Error::Piece`] at its place. When `why` in it is
+    /// [`Error::Unreadable`] it will not get better: the reader takes it for a hole, and [`done`](Self::done)
+    /// with its number clears it away. Otherwise the disk has a trouble, which may be over at the next look.
+    /// When it is not after some seconds, the piece is a hole as well.
     ///
     /// # Errors
     ///
-    /// When something cannot be read from the disk. That may be possible the next time.
+    /// When the folder of the broadcast cannot be read.
     pub fn pieces(&self, broadcast: &Broadcast) -> Result<Vec<Result<Piece, Error>>, Error> {
         let folder = &broadcast.folder;
         // What comes while the names are read may be among them without the one before it. So nothing counts
@@ -110,16 +112,12 @@ impl Reader {
         };
         let numbers = Numbers::of(folder)?.pieces;
         let found = numbers.range(..=newest).filter_map(|&number| {
-            match Piece::of(folder, number).transpose()? {
-                Err(why @ Error::Unreadable { .. }) => {
-                    let why = Box::new(why);
-                    Some(Ok(Err(Error::Piece { number, why })))
-                }
-                // One that is gone again was there for too long.
-                found => Some(found.map(Ok)),
-            }
+            let found = Piece::of(folder, number).map_err(Box::new);
+            let found = found.map_err(|why| Error::Piece { number, why });
+            // One that is gone again was there for too long.
+            found.transpose()
         });
-        found.collect()
+        Ok(found.collect())
     }
 
     /// Checks that the file of the piece is the one that was written and gives it a second name, `to`. Both
@@ -135,7 +133,7 @@ impl Reader {
         let from = piece.path(&broadcast.folder);
         piece.check(&from)?;
         let link = || {
-            if let Err(why) = fs::hard_link(&from, to) {
+            if let Err(why) = form::patiently(|| fs::hard_link(&from, to)) {
                 // Somebody may have crashed right after this.
                 piece.check(to).map_err(|_| why)?;
             }

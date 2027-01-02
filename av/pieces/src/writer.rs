@@ -63,7 +63,7 @@ pub struct Setup<'a> {
 ///     sound_header: &[0xaf, 0, 0x11, 0x90],
 ///     keep: KEEP,
 /// })?;
-/// // The two seconds since 1970 as numbers: after a crash nobody has to remember one.
+/// // The two seconds since 1970, and from then on one more for each piece.
 /// let number = 899_456_288;
 /// writer.piece(number, 1_798_912_576_000, 0, &[0x17, 1, 0, 0, 0, 1])?;
 /// writer.sound(10, &[0xaf, 1, 2])?;
@@ -83,16 +83,18 @@ pub struct Setup<'a> {
 /// next one begins. Before a hole, and at the end of the broadcast, the sound goes as far as the pictures.
 ///
 /// A piece also ends when the pictures have stopped (10 s of sound without one) or when no key picture comes
-/// any more (30 s). The pictures after that are left out until the next piece begins, and
-/// [`lost_pictures`](Self::lost_pictures) counts them. When it has grown, the next piece has to leave a number
-/// out, as always when something is missing.
+/// any more (30 s). The pictures after that are left out until the next piece begins.
+///
+/// **Numbers and times only go up**, and a piece that goes back is refused. So neither of them may come from a
+/// clock that somebody can set back: until it has caught up again there would be no piece at all. Such a clock
+/// is good for the very first number and for how much is missing after a crash. From then on the time comes
+/// from the pictures, and the number is one more for each piece. When something is missing, a number has to
+/// be left out. [`next_number`](Self::next_number) knows when.
 ///
 /// **After a crash** [`open`](Self::open) goes on with the same broadcast, and the time in it goes on by as much
 /// as has passed. [`last`](Self::last) has the last piece, whose two times say how the clock of the wall and
-/// the time in the broadcast belong together. Whoever counts the pieces goes on from its number, and leaves
-/// out one for each 2 s that are missing and one at least: the piece that was just being made is lost. When
-/// there is no last one nobody has seen any, so this may begin again with the number [`first`](Self::first)
-/// and the time 0.
+/// the time in the broadcast belong together; a time before its end is that end. When there is no last one
+/// nobody has seen any, so this may begin again with the number [`first`](Self::first) and the time 0.
 ///
 /// **On the thread of the caller:** a call may take as long as the disk does, which has to have a piece
 /// before it is one. Every other call only keeps what it gets.
@@ -114,6 +116,8 @@ pub struct Writer {
     first: Option<u64>,
     /// A piece has to have a bigger number than this.
     newest: Option<u64>,
+    /// Something is missing between that one and the next.
+    has_hole: bool,
     /// What was written last.
     last: Option<Piece>,
     /// The pieces that are not written yet: that which the pictures go to, and before it at most one that
@@ -174,7 +178,8 @@ impl Writer {
     ///
     /// - [`Error::Ended`], [`Error::OtherProgram`] and [`Error::OtherHeaders`]: it cannot go on. A program
     ///   that wants to go on all the same has to begin another broadcast.
-    /// - [`Error::InUse`]: another writer, which may hang, still has it.
+    /// - [`Error::InUse`]: another writer, which may hang, still has it. On Windows that may be so for a moment
+    ///   after it was killed.
     /// - [`Error::Name`] when the name cannot be that of a folder, and [`Error::TooLong`] for a header.
     /// - When something cannot be read or deleted.
     pub fn open(setup: &Setup) -> Result<Self, Error> {
@@ -199,6 +204,7 @@ impl Writer {
             lock: None,
             first: None,
             newest: None,
+            has_hole: false,
             last: None,
             open: VecDeque::new(),
             takes: false,
@@ -243,6 +249,8 @@ impl Writer {
         // The first one may have begun and never been there.
         let last = self.last.as_ref();
         self.newest = last.map_or(first.checked_sub(1), |it| Some(it.number));
+        // That of which nothing was whole yet.
+        self.has_hole = last.is_some();
         self.until = last.map_or(0, Piece::end_ms);
         Ok(())
     }
@@ -288,6 +296,7 @@ impl Writer {
         });
         self.takes = true;
         self.newest = Some(number);
+        self.has_hole = false;
         self.first.get_or_insert(number);
         if let Err(why) = self.show() {
             // It is tried again with the piece itself.
@@ -313,6 +322,8 @@ impl Writer {
         }
         let Some(piece) = self.open.back_mut().filter(|_| self.takes) else {
             self.lost_pictures += 1;
+            // Before the very first piece nothing can be missing.
+            self.has_hole = self.newest >= self.first;
             return Ok(());
         };
         let before_ms = piece.last_ms();
@@ -331,6 +342,7 @@ impl Writer {
     fn cut(&mut self, why: &str) -> Result<(), Error> {
         warn!("{why} for too long, so the piece {:?} ends", self.newest);
         self.takes = false;
+        self.has_hole = true;
         self.write_all()
     }
 
@@ -373,10 +385,11 @@ impl Writer {
     /// # Errors
     ///
     /// [`Error::Lost`] when a piece could not be written, the first one when there are two. The broadcast has
-    /// ended all the same. After any other error it has not: [`open`](Self::open) it again and end that.
+    /// ended all the same, when this could begin it at all. After any other error it has not:
+    /// [`end_abandoned`] can try it again.
     pub fn end(mut self) -> Result<(), Error> {
         let result = self.write_all();
-        if self.lock.is_none() || !form::is_begun(&self.folder) {
+        if self.lock.is_none() || !form::is_begun(&self.folder)? {
             return result;
         }
         put_end(&self.folder, self.last.as_ref().map(|it| it.number))?;
@@ -387,6 +400,14 @@ impl Writer {
     /// picture has the time 0.
     pub fn first(&self) -> Option<u64> {
         self.first
+    }
+
+    /// The number of the next piece for who counts them: one more than that of the newest, and two more when
+    /// something is missing since then. That is so after a crash, after a piece that had to end, and when
+    /// pictures were left out. Nothing for a new broadcast, whose first number the caller has.
+    pub fn next_number(&self) -> Option<u64> {
+        let next = |newest| newest + 1 + u64::from(self.has_hole);
+        self.newest.map(next).or(self.first)
     }
 
     /// The last piece that was written, also before a crash and when it is taken already. After a crash at the
@@ -485,7 +506,7 @@ impl Writer {
         let (folder, Some(first)) = (&self.folder, self.first) else {
             return Ok(());
         };
-        if form::is_begun(folder) {
+        if form::is_begun(folder)? {
             // Without the lock it is that of another writer, who was faster.
             let is_ours = self.lock.is_some();
             let path = folder.clone();
@@ -560,7 +581,7 @@ struct Found {
 
 impl Found {
     fn of(folder: &Path, program: &str) -> Result<Option<Self>, Error> {
-        if !folder.is_dir() {
+        if !form::is_there(folder)? {
             return Ok(None);
         }
         let lock = form::lock(folder)?;

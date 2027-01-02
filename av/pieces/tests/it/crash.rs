@@ -44,6 +44,7 @@ fn the_next_writer_goes_on() {
         .map(|it| it.unwrap().file_name())
         .collect();
     assert_eq!(left.len(), 2 * 2 + 1 + 3, "{left:?}");
+    assert_eq!(writer.next_number(), Some(FIRST + 3));
     // Both of its times are known, so that the next one can be counted from them.
     assert_eq!(writer.last(), Some(&pieces(dir.path())[1]));
     let why = writer.piece(FIRST + 1, 0, 4000, &[0x17, 1]).unwrap_err();
@@ -124,6 +125,8 @@ fn a_writer_may_be_gone_before_its_first_piece_is_there() {
     drop(writer);
     let mut writer = open(dir.path());
     assert_eq!((writer.first(), writer.last()), (Some(FIRST), None));
+    writer.picture(0, &[0x27, 1]).unwrap();
+    assert_eq!(writer.next_number(), Some(FIRST));
     let why = writer.piece(FIRST - 1, 0, 0, &[0x17, 1]).unwrap_err();
     assert!(matches!(why, Error::Number { .. }), "{why}");
     give_all(&mut writer, &made_up::pieces(0..1));
@@ -226,8 +229,7 @@ const ROOT: &str = "PIECES_ARE_WRITTEN_TO";
 fn write_on(root: &Path) {
     let end = Instant::now() + Duration::from_secs(60);
     let mut writer = open(root);
-    // The one that was being made is lost.
-    let number = last(&writer).map_or(0, |it| it + 2 - FIRST);
+    let number = writer.next_number().map_or(0, |it| it - FIRST);
     let mut body = vec![0x17; 300_000];
     body[1] = 1;
     for number in number.. {
