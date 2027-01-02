@@ -47,6 +47,7 @@ pub(crate) struct VideoImageParams<'a> {
     pub height: u32,
     pub format: vk::Format,
     pub usage: vk::ImageUsageFlags,
+    pub tiling: vk::ImageTiling,
     pub sharing_families: &'a [u32],
     /// Extra creation flags, which for a video image may only be ones the
     /// driver reported in [`VideoFormatSupport::create_flags`].
@@ -131,7 +132,7 @@ fn create_video_image_raw(
         .mip_levels(1)
         .array_layers(array_layers)
         .samples(vk::SampleCountFlags::TYPE_1)
-        .tiling(vk::ImageTiling::OPTIMAL)
+        .tiling(params.tiling)
         .usage(params.usage)
         .sharing_mode(sharing_mode)
         .queue_family_indices(&queue_families)

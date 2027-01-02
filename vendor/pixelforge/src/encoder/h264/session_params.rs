@@ -218,10 +218,17 @@ impl H264 {
         let mut quality_level_info = vk::VideoEncodeQualityLevelInfoKHR::default()
             .quality_level(common.config.quality_level);
 
-        let params_create_info = vk::VideoSessionParametersCreateInfoKHR::default()
+        let mut params_create_info = vk::VideoSessionParametersCreateInfoKHR::default()
             .video_session(common.session)
             .push(&mut h264_params_create_info)
             .push(&mut quality_level_info);
+        let mut map_info = vk::VideoEncodeQuantizationMapSessionParametersCreateInfoKHR::default();
+        if let Some(map) = &common.pipeline.current().map {
+            map_info = map_info.quantization_map_texel_size(map.map.support.block);
+            params_create_info = params_create_info
+                .flags(vk::VideoSessionParametersCreateFlagsKHR::QUANTIZATION_MAP_COMPATIBLE)
+                .push(&mut map_info);
+        }
 
         let mut session_params = vk::VideoSessionParametersKHR::null();
         let result = unsafe {

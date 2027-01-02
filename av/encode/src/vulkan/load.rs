@@ -10,6 +10,7 @@ use pfash::vk::Handle as _;
 use pixelforge::{Handoff, SourceImage};
 
 use super::image::OwnImage;
+use super::map::{Mapper, READ_BY_ENCODER};
 use super::{EncodeDevice, EncodeError};
 use crate::settings::Way;
 use crate::Settings;
@@ -26,8 +27,11 @@ pub(super) struct Input<'a> {
 /// Where a picture is copied to.
 #[derive(Clone, Copy)]
 pub(super) enum Target {
-    /// The library's current input image.
-    Encoder(vk::Image),
+    /// The library's current input image, and its map when the stream has maps.
+    Encoder {
+        image: vk::Image,
+        map: Option<vk::Image>,
+    },
     /// An image of ours that the library converts, see [`Loader::between`].
     Between,
 }
@@ -57,6 +61,8 @@ struct Turn {
 pub(super) struct Loader {
     turns: Vec<Turn>,
     resized: Option<Resized>,
+    /// Of a stream with maps.
+    mapper: Option<Mapper>,
     /// The planes of a picture with the settings.
     shapes: Vec<Shape>,
     pool: vk::CommandPool,
@@ -67,7 +73,12 @@ pub(super) struct Loader {
 }
 
 impl Loader {
-    pub fn new(device: &EncodeDevice, settings: &Settings) -> Result<Self, EncodeError> {
+    /// `map` is the size of a picture's map, when the stream has maps.
+    pub fn new(
+        device: &EncodeDevice,
+        settings: &Settings,
+        map: Option<vk::Extent2D>,
+    ) -> Result<Self, EncodeError> {
         let way = settings.way()?;
         let spec = ShareSpec {
             width: settings.width,
@@ -86,6 +97,7 @@ impl Loader {
         let mut loader = Self {
             turns: Vec::new(),
             resized: None,
+            mapper: None,
             shapes,
             pool: vk::CommandPool::null(),
             timeline,
@@ -124,7 +136,18 @@ impl Loader {
                 filter,
             });
         }
+        if let Some(map) = map {
+            let (inner, picture) = (&device.0, loader.shapes[0].extent);
+            // SAFETY: a live device with everything that `Requirements` says. The loader keeps it,
+            // and its drop waits for the work.
+            let mapper = unsafe { Mapper::new(&inner.instance, inner.physical, on, picture, map)? };
+            loader.mapper = Some(mapper);
+        }
         Ok(loader)
+    }
+
+    pub fn has_maps(&self) -> bool {
+        self.mapper.is_some()
     }
 
     /// Whether these are the planes of a picture with the settings.
@@ -144,7 +167,7 @@ impl Loader {
     ///
     /// # Safety
     /// The planes are live images of this device in `GENERAL` that passed [`Loader::check`], and
-    /// an image in `target` is in `VIDEO_ENCODE_SRC`.
+    /// an image in `target` is in `VIDEO_ENCODE_SRC`, with a map of the size that `new` was told.
     pub unsafe fn load(
         &mut self,
         from: Input<'_>,
@@ -155,7 +178,7 @@ impl Loader {
         let turn = value as usize % TURNS;
         self.wait(self.turns[turn].value, None)?;
         let between = match (target, &self.turns[turn].between) {
-            (Target::Encoder(_), _) => None,
+            (Target::Encoder { .. }, _) => None,
             (Target::Between, Some(between)) => {
                 if let Some(source) = &between.source {
                     source.wait_released().map_err(EncodeError::library)?;
@@ -175,7 +198,12 @@ impl Loader {
         // SAFETY: this function's contract; the library is done with the image between.
         unsafe {
             match (target, between) {
-                (Target::Encoder(to), _) => self.copy_to_encoder(commands, from.planes, to),
+                (Target::Encoder { image, map }, _) => {
+                    self.copy_to_encoder(commands, from.planes, image);
+                    if let (Some(mapper), Some(map)) = (&self.mapper, map) {
+                        mapper.record(commands, from.planes[0].image, map, READ_BY_ENCODER);
+                    }
+                }
                 (Target::Between, Some(to)) => self.copy_to_between(commands, from.planes, to),
                 (Target::Between, None) => {}
             }

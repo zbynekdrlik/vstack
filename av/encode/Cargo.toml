@@ -5,10 +5,11 @@ edition.workspace = true
 description = "H.264 and H.265 written on the graphics card from card-share's pictures (vstack#131)"
 license.workspace = true
 publish = false
+build = "build.rs"
 
 [features]
 # The encoder itself, through Vulkan Video (loaded at run time).
-vulkan = ["card-share/vulkan", "dep:pixelforge", "dep:pfash", "dep:tracing", "dep:rustix"]
+vulkan = ["card-share/vulkan", "dep:pixelforge", "dep:pfash", "dep:tracing", "dep:rustix", "dep:naga"]
 
 [lib]
 path = "src/lib.rs"
@@ -50,6 +51,10 @@ pixelforge = { path = "../../vendor/pixelforge", optional = true }
 pfash = { package = "pixelforge-ash", version = "0.38.1", features = ["loaded"], optional = true }
 # The clock of the tests' writer: a program gets no dev-dependencies.
 rustix = { version = "1.1", features = ["time"], optional = true }
+
+# The shader is in WGSL.
+[build-dependencies]
+naga = { version = "31", features = ["spv-out", "wgsl-in"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Pictures drawn by a shader, written in WGSL, for the card's tests.

@@ -208,6 +208,26 @@ impl Gpu {
         unsafe { self.device.create_semaphore(&info, None) }.expect("a semaphore")
     }
 
+    /// The first kind of memory that `needs` takes and that is as wanted.
+    pub fn memory_type(
+        &self,
+        needs: &vk::MemoryRequirements,
+        want: vk::MemoryPropertyFlags,
+    ) -> u32 {
+        // SAFETY: the card belongs to the instance.
+        let memory = unsafe {
+            self.instance
+                .get_physical_device_memory_properties(self.physical)
+        };
+        let fits = |i: &u32| {
+            needs.memory_type_bits & (1 << i) != 0
+                && memory.memory_types[*i as usize]
+                    .property_flags
+                    .contains(want)
+        };
+        (0..32).find(fits).expect("a kind of memory")
+    }
+
     pub fn buffer(
         &self,
         len: u64,
@@ -219,19 +239,9 @@ impl Gpu {
         unsafe {
             let buffer = self.device.create_buffer(&info, None).expect("a buffer");
             let needs = self.device.get_buffer_memory_requirements(buffer);
-            let types = self
-                .instance
-                .get_physical_device_memory_properties(self.physical)
-                .memory_types;
-            let index = (0..32)
-                .find(|&i| {
-                    needs.memory_type_bits & (1 << i) != 0
-                        && types[i as usize].property_flags.contains(want)
-                })
-                .expect("a kind of memory");
             let info = vk::MemoryAllocateInfo::default()
                 .allocation_size(needs.size)
-                .memory_type_index(index);
+                .memory_type_index(self.memory_type(&needs, want));
             let memory = self.device.allocate_memory(&info, None).expect("memory");
             self.device
                 .bind_buffer_memory(buffer, memory, 0)

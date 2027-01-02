@@ -6,7 +6,7 @@ use pixelforge::{
 };
 
 use crate::settings::Way;
-use crate::{Codec, Profile, Settings, SettingsError, Use};
+use crate::{Codec, PixelFormat, Profile, Settings, SettingsError, Use};
 
 impl Codec {
     pub(super) fn library(self) -> pixelforge::Codec {
@@ -38,6 +38,14 @@ impl Settings {
         }
     }
 
+    /// Whether the pictures come with maps where the card takes them. An RGBA picture gets its
+    /// brightness only in the library, so there is nothing yet to make one from.
+    pub(super) fn wants_maps(&self) -> bool {
+        self.purpose == Use::Broadcast
+            && self.profile.codec() == Codec::H264
+            && self.input != PixelFormat::Rgba
+    }
+
     /// An encoder at the highest rate. `levels` is how many levels of quality the card has.
     pub(super) fn config(&self, levels: u32) -> Result<EncodeConfig, SettingsError> {
         self.check()?;
@@ -59,7 +67,7 @@ impl Settings {
                 .with_encoder_tuning_mode(EncoderTuningMode::LowLatency),
             // Four references, the library's own number: no more than the level of the size allows.
             // The quality level below the highest: that one gave nothing more and took NVIDIA's card
-            // 24 ms for a picture in place of 14, see `.claude/rules/card-encode.md`.
+            // 22 ms for a picture in place of 13, see `.claude/rules/card-encode.md`.
             Use::Broadcast => config
                 .with_encode_usage_hint(EncodeUsageHint::Streaming)
                 .with_encoder_tuning_mode(EncoderTuningMode::HighQuality)

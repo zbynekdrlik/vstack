@@ -42,6 +42,7 @@ use std::thread::JoinHandle;
 use ash::vk::{self, Handle};
 use futures_channel::oneshot;
 
+use crate::encoder::quantization_map::{QuantizationMap, QuantizationMapSupport, SlotMap};
 use crate::encoder::resources::{
     ClearImageParams, allocate_command_buffers, clear_input_image, create_bitstream_buffer,
     create_encode_feedback_query_pool, create_encode_timestamp_query_pool, create_fence,
@@ -257,6 +258,8 @@ pub(crate) struct EncodeSlot {
     pub input_image_view: vk::ImageView,
     /// Tracked layout of `input_image` (to avoid UB when transitioning).
     pub input_image_layout: vk::ImageLayout,
+    /// With [`EncodeConfig::with_quantization_map`](crate::EncodeConfig::with_quantization_map).
+    pub map: Option<SlotMap>,
 
     pub bitstream_buffer: vk::Buffer,
     pub bitstream_buffer_memory: vk::DeviceMemory,
@@ -298,6 +301,8 @@ pub(crate) struct PipelineConfig<'a> {
     /// Transfer command buffer/fence reused to zero-initialize each input image.
     pub upload_command_buffer: vk::CommandBuffer,
     pub upload_fence: vk::Fence,
+    /// The maps that come with the frames, if they do.
+    pub quantization_map: Option<QuantizationMapSupport>,
 }
 
 /// The [`EncodeSlot`]s, plus the timeline semaphore that orders their encode
@@ -388,6 +393,15 @@ impl EncodePipeline {
                 },
             )?;
 
+            let coded = vk::Extent2D {
+                width: config.aligned_width,
+                height: config.aligned_height,
+            };
+            let map = config
+                .quantization_map
+                .map(|support| SlotMap::new(context, support, coded, config.profile_info))
+                .transpose()?;
+
             // Created signaled so it is safe to wait on before the first encode;
             // `submit_encode_only` resets it before each submit.
             let encode_fence = create_fence(context, true)?;
@@ -406,6 +420,7 @@ impl EncodePipeline {
                 input_image_memory,
                 input_image_view,
                 input_image_layout: vk::ImageLayout::VIDEO_ENCODE_SRC_KHR,
+                map,
                 bitstream_buffer,
                 bitstream_buffer_memory,
                 bitstream_buffer_size: config.bitstream_buffer_size,
@@ -479,6 +494,12 @@ impl EncodePipeline {
     /// [`Self::next_index`].
     pub(crate) fn input_image(&self) -> vk::Image {
         self.slots[self.next_index()].input_image
+    }
+
+    /// The quantization map of the slot the next submitted frame takes, see
+    /// [`Self::next_index`].
+    pub(crate) fn quantization_map(&self) -> Option<QuantizationMap> {
+        self.slots[self.next_index()].map.as_ref().map(|m| m.map)
     }
 
     /// Give the slot [`Self::next_index`] names to a frame. The frame owns it
@@ -708,6 +729,9 @@ impl EncodePipeline {
                 device.destroy_image_view(slot.input_image_view, None);
                 device.destroy_image(slot.input_image, None);
                 device.free_memory(slot.input_image_memory, None);
+                if let Some(map) = &slot.map {
+                    map.destroy(device);
+                }
             }
         }
     }

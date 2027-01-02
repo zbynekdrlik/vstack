@@ -1,8 +1,28 @@
 //! An image of this module's own, on the card.
 
-use card_share::vulkan::ash::vk;
+use card_share::vulkan::ash::{self, vk};
 
 use super::{EncodeDevice, EncodeError};
+
+/// The kind of memory on the card itself that has what something `needs`.
+///
+/// # Safety
+/// `physical` is a card of `instance`, which is live.
+pub(super) unsafe fn on_card(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    needs: &vk::MemoryRequirements,
+) -> Result<u32, EncodeError> {
+    // SAFETY: the caller's contract.
+    let types = unsafe { instance.get_physical_device_memory_properties(physical) }.memory_types;
+    let there = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+    (0..32)
+        .find(|&i| {
+            needs.memory_type_bits & (1 << i) != 0
+                && types[i as usize].property_flags.contains(there)
+        })
+        .ok_or_else(|| EncodeError::Unsupported("no memory on the card".into()))
+}
 
 /// Destroyed on drop, so only when the card is done with it.
 pub(super) struct OwnImage {
@@ -37,22 +57,10 @@ impl OwnImage {
             memory: vk::DeviceMemory::null(),
         };
         // SAFETY: a live image, and the card belongs to the instance.
-        let (needs, types) = unsafe {
-            let properties = on
-                .instance
-                .get_physical_device_memory_properties(on.physical);
-            (
-                on.device.get_image_memory_requirements(image),
-                properties.memory_types,
-            )
+        let (needs, index) = unsafe {
+            let needs = on.device.get_image_memory_requirements(image);
+            (needs, on_card(&on.instance, on.physical, &needs)?)
         };
-        let on_card = vk::MemoryPropertyFlags::DEVICE_LOCAL;
-        let index = (0..32)
-            .find(|&i| {
-                needs.memory_type_bits & (1 << i) != 0
-                    && types[i as usize].property_flags.contains(on_card)
-            })
-            .ok_or_else(|| EncodeError::Unsupported("no memory on the card".into()))?;
         let mut alone = vk::MemoryDedicatedAllocateInfo::default().image(image);
         let info = vk::MemoryAllocateInfo::default()
             .allocation_size(needs.size)

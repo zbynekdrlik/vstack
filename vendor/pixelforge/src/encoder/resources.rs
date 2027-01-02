@@ -37,11 +37,23 @@ pub(crate) fn create_dpb_images(
         height,
         format,
         usage: vk::ImageUsageFlags::VIDEO_ENCODE_DPB_KHR,
+        tiling: vk::ImageTiling::OPTIMAL,
         sharing_families: &[],
         flags: vk::ImageCreateFlags::empty(),
         view_formats: &[],
     };
     create_dpb_images_shared(context, &dpb_params, profile_info, count, use_layered)
+}
+
+/// The queue families that may write a frame for the encode queue to read.
+pub(crate) fn input_families(context: &VideoContext) -> Vec<u32> {
+    let mut families = Vec::new();
+    if let Some(encode_family) = context.video_encode_queue_family() {
+        families.push(encode_family);
+        families.push(context.transfer_queue_family());
+        families.push(context.compute_queue_family());
+    }
+    families
 }
 
 /// Create an image for video encoding (input or DPB).
@@ -60,15 +72,9 @@ pub(crate) fn create_image(
     let (usage, families) = if is_dpb {
         (vk::ImageUsageFlags::VIDEO_ENCODE_DPB_KHR, Vec::new())
     } else {
-        let mut families = Vec::new();
-        if let Some(encode_family) = context.video_encode_queue_family() {
-            families.push(encode_family);
-            families.push(context.transfer_queue_family());
-            families.push(context.compute_queue_family());
-        }
         (
             vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR | vk::ImageUsageFlags::TRANSFER_DST,
-            families,
+            input_families(context),
         )
     };
     let dpb_params = VideoImageParams {
@@ -76,6 +82,7 @@ pub(crate) fn create_image(
         height,
         format,
         usage,
+        tiling: vk::ImageTiling::OPTIMAL,
         sharing_families: &families,
         flags: vk::ImageCreateFlags::empty(),
         view_formats: &[],

@@ -121,6 +121,7 @@ impl Encoder {
     pub fn new(context: VideoContext, config: EncodeConfig) -> Result<Self> {
         config.rate_control.check(config.codec)?;
         super::bframes::check_config(&config)?;
+        super::quantization_map::check_config(&config)?;
         let plan = plan(&context, &config)?;
         if let Some(format) = plan.rgb_input {
             super::rgb::check_rgb_input(&context, &config, format)?;
@@ -269,6 +270,7 @@ impl Encoder {
         }
         Ok(InputSlot {
             image: self.inner.input_image(),
+            map: self.inner.common().pipeline.quantization_map(),
             encoder: self.id,
             ticket: self.ticket,
         })
@@ -295,6 +297,9 @@ impl Encoder {
                  take a new one with input_slot()"
                     .to_string(),
             ));
+        }
+        if self.config.quantization_map && !matches!(frame.source, FrameSource::Input(_)) {
+            return Err(super::quantization_map::needs_its_slot());
         }
         self.ticket += 1;
         let fills_input_image = match &frame.source {
@@ -433,8 +438,12 @@ impl Encoder {
     ///
     /// An error if there is no last frame to repeat: nothing was submitted
     /// since the encoder was made or reconfigured into a new encoder, or the
-    /// last frame was read straight from a DMA-BUF.
+    /// last frame was read straight from a DMA-BUF. Also with
+    /// [`EncodeConfig::with_quantization_map`]: nobody wrote a map for it.
     pub fn repeat(&mut self) -> Result<EncodeFuture> {
+        if self.config.quantization_map {
+            return Err(super::quantization_map::needs_its_slot());
+        }
         let Some(last) = self.last_frame_slot else {
             return Err(PixelForgeError::InvalidInput(
                 "no frame to repeat: none was submitted since the encoder was made, \

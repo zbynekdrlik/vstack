@@ -415,6 +415,7 @@ impl DecoderCommon {
             height: plan.coded_height,
             format: plan.picture_format,
             usage: plan.dpb_usage,
+            tiling: vk::ImageTiling::OPTIMAL,
             sharing_families: &families,
             flags: plan.image_flags,
             view_formats: &plan.view_formats,

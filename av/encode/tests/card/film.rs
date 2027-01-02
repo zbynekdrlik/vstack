@@ -2,7 +2,7 @@
 //! whatever images a program has.
 #![allow(dead_code)] // each of the programs uses a part
 
-use card_encode::vulkan::{EncodeDevice, Requirements};
+use card_encode::vulkan::{EncodeDevice, MapFeature, Requirements};
 use card_share::vulkan::ash::vk;
 use card_share::vulkan::{shapes, Plane, REQUIRED_EXTENSIONS};
 use card_share::{PixelFormat, ShareSpec, MIN_SLOTS};
@@ -11,19 +11,33 @@ use crate::gpu::{the_card, Gpu, HostBuffer, LIMIT};
 use crate::scene;
 
 /// A device with everything the encoder asks for, and with a queue for this program beside its own.
+/// Its broadcasts have maps where the card takes them.
 pub fn encoding() -> (Gpu, EncodeDevice) {
+    let (gpu, plain, mapped) = with_and_without_maps();
+    (gpu, mapped.unwrap_or(plain))
+}
+
+/// The device of [`encoding`] as one whose program knows nothing of maps, and as one that has them.
+pub fn with_and_without_maps() -> (Gpu, EncodeDevice, Option<EncodeDevice>) {
     let gpu = encoding_gpu();
     // SAFETY: made with what `Requirements` says, never destroyed, and queue 1 is the encoder's.
     let device = unsafe { EncodeDevice::new(&gpu.instance, gpu.physical, &gpu.device, 1) };
     let device = device.expect("the program's device");
-    (gpu, device)
+    // SAFETY: the card belongs to the instance.
+    let needs = unsafe { Requirements::of(&gpu.instance, gpu.physical) }.expect("as before");
+    let has = !needs.map_extensions.is_empty();
+    // SAFETY: `encoding_gpu` turned on all that maps need.
+    let mapped = has.then(|| unsafe { device.clone().with_maps() });
+    (gpu, device, mapped)
 }
 
 pub fn encoding_gpu() -> Gpu {
     let card = the_card();
     // SAFETY: the card belongs to the instance.
     let needs = unsafe { Requirements::of(&card.1, card.2) }.expect("a card that encodes");
-    let extensions = [&needs.extensions[..], &REQUIRED_EXTENSIONS].concat();
+    let maps = &needs.map_extensions[..];
+    let extensions = [&needs.extensions[..], maps, &REQUIRED_EXTENSIONS].concat();
+    let mut feature = MapFeature::default();
     let mut sync = vk::PhysicalDeviceSynchronization2Features::default().synchronization2(true);
     let mut ycbcr =
         vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default().sampler_ycbcr_conversion(true);
@@ -33,6 +47,9 @@ pub fn encoding_gpu() -> Gpu {
         .push_next(&mut sync)
         .push_next(&mut ycbcr)
         .push_next(&mut full);
+    if !maps.is_empty() {
+        features = features.push_next(&mut feature);
+    }
     let queues = [(needs.copy_family, 2), (needs.encode_family, 1)];
     Gpu::make(card, &queues, &extensions, &mut features)
 }
@@ -51,8 +68,13 @@ impl Film {
     }
 
     fn of(gpu: &Gpu, format: PixelFormat, width: u32, height: u32, length: u64) -> Self {
-        let picture = |n| {
-            let planes = scene::picture(format, width as usize, height as usize, n);
+        let picture = |n| scene::picture(format, width as usize, height as usize, n);
+        Self::of_pictures(gpu, (0..length).map(picture))
+    }
+
+    /// Each picture is its planes, as they lie in the images.
+    pub fn of_pictures(gpu: &Gpu, pictures: impl Iterator<Item = Vec<Vec<u8>>>) -> Self {
+        let picture = |planes: Vec<Vec<u8>>| {
             let len = planes.iter().map(|p| p.len().next_multiple_of(4)).sum();
             let mut buffer = HostBuffer::new(gpu, len);
             let mut rest = buffer.bytes();
@@ -63,7 +85,7 @@ impl Film {
             }
             buffer
         };
-        Self((0..length).map(picture).collect())
+        Self(pictures.map(picture).collect())
     }
 
     /// Pictures no encoder can make small.
@@ -168,14 +190,15 @@ impl<'a> Canvas<'a> {
                 .array_layers(1)
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .usage(usage);
-            // SAFETY: plain creation on a live device; every handle comes from the call before. The
-            // first kind of memory an image takes is the card's.
+            // SAFETY: plain creation on a live device; every handle comes from the call before.
             let image = unsafe {
                 let image = gpu.device.create_image(&info, None).expect("an image");
                 let needs = gpu.device.get_image_memory_requirements(image);
                 let info = vk::MemoryAllocateInfo::default()
                     .allocation_size(needs.size)
-                    .memory_type_index(needs.memory_type_bits.trailing_zeros());
+                    .memory_type_index(
+                        gpu.memory_type(&needs, vk::MemoryPropertyFlags::DEVICE_LOCAL),
+                    );
                 let m = gpu.device.allocate_memory(&info, None).expect("memory");
                 gpu.device.bind_image_memory(image, m, 0).expect("bind");
                 memory.push(m);

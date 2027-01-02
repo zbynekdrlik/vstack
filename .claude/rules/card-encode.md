@@ -45,7 +45,8 @@ what the code does not show.
     `scripts/pixelforge-copy.sh` and `vendor/PIXELFORGE.md`, run `scripts/pixelforge-copy.sh write`, mend
     the patch if it no longer applies, set `pfash` in `av/encode/Cargo.toml` to the ash it asks for, look up
     the next point again, and run the card's tests, plain and under validation. When a release has
-    constrained baseline itself, lets go of the semaphores of its dropped encoders, and says what a decode has lost (`.claude/rules/card-decode.md`), go back to crates.io and delete the copy.
+    constrained baseline itself, lets go of the semaphores of its dropped encoders, says what a decode has lost
+    (`.claude/rules/card-decode.md`), and takes quantization maps, go back to crates.io and delete the copy.
 - **What is relied on in pixelforge 0.16.0 beyond its documentation:** its input image is in
   `VIDEO_ENCODE_SRC` between two pictures, and the rows below the picture are cleared only once (so our
   barrier starts from that layout, never from `UNDEFINED`); `input_slot` blocks until a picture is done;
@@ -55,9 +56,17 @@ what the code does not show.
   Mbit/s for 3 asked. Only `highest_rate` holds there. `Use::Live` and `Use::Broadcast` keep their rate.
 - **The quality level is what costs time, not the references** (RTX 2070 SUPER, H.264, 3840x2160 at 42
   Mbit/s, CBR, four references, one picture after the other, 2.1.2027, streamer measured the same on #249):
-  levels 0 to 4 take 10, 11, 12.5, 14 and 24 ms. 2 to 4 look the same (PSNR, VMAF), so `Use::Broadcast`
+  levels 0 to 4 take 10, 11, 12.5, 14 and 24 ms, of which 1.5 are the test's pictures, that lay in the
+  computer's memory then. 2 to 4 look the same (PSNR, VMAF), so `Use::Broadcast`
   takes the one below the highest. Compare levels only one picture after the other: at 30 a second the card
   lowers the clock of its encoder from 1305 to 570 MHz and every level seems to take 20 to 26 ms.
+- **The map of a broadcast** (`src/vulkan/map.wgsl`, vstack#249, a concert's pictures, 3840x2160): at 42 and 19
+  Mbit/s dark flat places get 0.5 and 0.3 dB better, the rest 0.7 and 0.5 dB worse, VMAF loses 0.4 and 0.65.
+  At 42, NVENC with its own adaptive quantization gains 0.45 and loses 0.75 of VMAF. Tried there too: squares
+  2 coarser (0.3 dB better) and 6 (0.7, but VMAF loses 0.7), and a map by the detail of each square, as
+  x264 has it (0.35 dB, VMAF loses 0.55: the bits also go to bright flat places).
+  NVIDIA's card takes one number for each 16x16 in a linear image; the encoder takes no longer for it, the
+  shader 0.3 ms. The map's tests run on the processor's Vulkan, and in CI under the validation layer.
 - **The card has the time for a camera in 4:4:4 beside the program** (strih-snv, RTX 5050, 595.99.02, beside
   the running OBS, 23.12.2026, `card_encode_recording`): 1080p30 at 100 Mbit/s and 4:2:0 at 20 Mbit/s at once
   take p99 10.3 and 9.6 ms, at most 14.4 ms of the 33.

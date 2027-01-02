@@ -138,7 +138,10 @@ jobs:
         run: cargo nextest run --locked -p card-compute
       - name: Run tests (card-decode)
         run: cargo nextest run --locked -p card-decode
-      - name: Run tests (card-compute, under Vulkan's validation layer)
+      # Not a member of the workspace (Cargo.toml says why), and the patch brings tests of its own.
+      - name: Run tests (our copy of pixelforge)
+        run: cargo test --locked --manifest-path vendor/pixelforge/Cargo.toml --target-dir target/pixelforge --lib
+      - name: Run tests (card-compute and card-encode's map, under Vulkan's validation layer)
         run: scripts/card-compute-validated.sh
       - name: Install ffmpeg (static, sha256-checked)
         run: scripts/install-ci-ffmpeg.sh

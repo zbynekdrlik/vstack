@@ -91,6 +91,7 @@ impl H265 {
             bitstream_buffer_size,
             allow_layered_dpb: true,
             rgb_caps,
+            quantization_map: None,
             b_frame_support: crate::encoder::bframes::h265_support(
                 context.device_properties().vendor_id,
                 &h265_caps,
