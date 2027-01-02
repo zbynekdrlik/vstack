@@ -1,7 +1,7 @@
 //! A second picture that says where a layer is seen, and pictures that are mirrored.
 
 use super::*;
-use layers::Mask;
+use layers::{Mask, MaskBy};
 
 const WHOLE: Cut = Cut {
     left: 0.0,
@@ -14,9 +14,16 @@ fn masked(layer: Layer, picture: Picture, at: Cut, inverted: bool) -> Layer {
     let mask = Some(Mask {
         picture,
         at,
+        by: MaskBy::Light,
         inverted,
     });
     Layer { mask, ..layer }
+}
+
+/// The same mask, but only what its picture covers counts.
+fn by_cover(mut layer: Layer) -> Layer {
+    layer.mask.as_mut().unwrap().by = MaskBy::Cover;
+    layer
 }
 
 #[test]
@@ -73,6 +80,56 @@ fn a_layer_is_seen_where_its_mask_is_bright_and_covers() {
     for (inverted, seen) in [(false, 102), (true, 153)] {
         let layers = [masked(flat(WHITE), colour(grey), WHOLE, inverted)];
         card.draw(Ground::Nothing, &layers).is(20, 10, [seen; 4]);
+    }
+}
+
+/// A dark logo leaves as much as a bright one.
+#[test]
+fn a_mask_can_count_by_what_its_picture_covers() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    for (form, of, seen) in [
+        (Form::Straight, [0, 0, 0, 255], 255),
+        (Form::Straight, [0, 0, 0, 102], 102),
+        (Form::Straight, [255, 255, 255, 102], 102),
+        (Form::Straight, [255, 255, 255, 0], 0),
+        (Form::Multiplied, [0, 0, 0, 102], 102),
+        (Form::Multiplied, [102; 4], 102),
+        (Form::Drawn, [255, 0, 0, 102], 102),
+        // It covers everywhere, whatever is stored there.
+        (Form::Opaque, [0, 0, 0, 0], 255),
+    ] {
+        let mask = || card.picture([4, 4], form, |_, _| of);
+        for (inverted, seen) in [(false, seen), (true, 255 - seen)] {
+            let layers = [by_cover(masked(flat(WHITE), mask(), WHOLE, inverted))];
+            let drawn = card.draw(Ground::Nothing, &layers);
+            drawn.is(20, 10, [seen; 4]);
+            drawn.is(0, 0, [seen; 4]);
+        }
+    }
+    // So do a picture in grey and a colour.
+    for mask in [single(card, 0), colour(BLACK)] {
+        for (inverted, seen) in [(false, 255), (true, 0)] {
+            let layers = [by_cover(masked(flat(WHITE), mask.clone(), WHOLE, inverted))];
+            card.draw(Ground::Nothing, &layers).is(20, 10, [seen; 4]);
+        }
+    }
+    // Half of it is clear, and beside it there is nothing.
+    let mask = card.picture([4, 4], Form::Straight, |x, _| {
+        [0, 0, 0, 255 * u8::from(x > 1)]
+    });
+    let at = Cut {
+        left: 0.0,
+        top: 0.0,
+        right: 1.0,
+        bottom: 0.5,
+    };
+    for (inverted, seen) in [(false, [0, 255, 0, 0]), (true, [255, 0, 255, 255])] {
+        let layers = [by_cover(masked(flat(WHITE), mask.clone(), at, inverted))];
+        let drawn = card.draw(Ground::Nothing, &layers);
+        for ((x, y), seen) in [(8, 8), (56, 8), (8, 24), (56, 24)].into_iter().zip(seen) {
+            drawn.is(x, y, [seen; 4]);
+        }
     }
 }
 

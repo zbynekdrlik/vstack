@@ -1,7 +1,7 @@
 //! What is dark becomes clear, and what is bright shines.
 
 use super::*;
-use layers::Mask;
+use layers::{Mask, MaskBy};
 
 fn grey(light: u8) -> [u8; 4] {
     [light, light, light, 255]
@@ -679,6 +679,7 @@ fn light_stays_inside_of_its_layer() {
             right: 0.5,
             ..Cut::default()
         },
+        by: MaskBy::Light,
         inverted: true,
     };
     let masked = Layer {

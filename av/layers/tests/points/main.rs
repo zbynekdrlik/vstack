@@ -4,6 +4,7 @@ mod coarse;
 mod light;
 mod masks;
 mod mixing;
+mod palette;
 mod scatter;
 mod windows;
 

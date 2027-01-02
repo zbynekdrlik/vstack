@@ -35,8 +35,8 @@
 //!   direction. Beyond that fine lines begin to flicker.
 //! - Everything but blurs, [`Coarse`], shadows, [`Bloom`] and the modes of [`Blend`] that read what is under them is
 //!   one pass for all layers together.
-//! - **A [`Mask`]** is a second picture that says where a layer is seen, and [`Clear`] does it by how
-//!   light the picture itself is.
+//! - **A [`Mask`]** is a second picture that says where a layer is seen, by how bright it is or by what it
+//!   covers ([`MaskBy`]). [`Clear`] does it by how light the picture itself is.
 //! - **A canvas that several screens show,** each a part of it: [`Composer::draw_windows`]. Every screen
 //!   gets its [`Window`] of the canvas, as sharp as its own points.
 //!
@@ -50,8 +50,8 @@ mod share;
 
 pub use composer::{Composer, Ground, Window};
 pub use layer::{
-    Blend, Bloom, Clear, Coarse, Cut, Form, Layer, Look, Mask, Picture, Place, Scatter, Shadow,
-    Vignette,
+    Blend, Bloom, Clear, Coarse, Cut, Form, Layer, Look, Mask, MaskBy, Palette, Picture, Place,
+    Scatter, Shadow, Vignette,
 };
 pub use share::Share;
 /// The textures and the device are of this version of it.
@@ -64,4 +64,6 @@ pub enum LayerError {
     Format(wgpu::TextureFormat),
     #[error("{0}")]
     Texture(&'static str),
+    #[error("a palette has 2 to 9 colours, and their numbers are from 0 to 1")]
+    Palette,
 }
