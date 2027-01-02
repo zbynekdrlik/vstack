@@ -264,7 +264,7 @@ pub struct Bloom {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Coarse {
     /// How far away the last of them are, to each side and up and down, in points of the canvas. None are
-    /// taken in a direction in which that is less than a step.
+    /// taken in a direction in which that is less than a step, and never more than 128.
     pub across: f32,
     pub down: f32,
     /// In points of the canvas; one at least.
