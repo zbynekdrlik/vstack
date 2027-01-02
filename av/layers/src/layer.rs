@@ -246,7 +246,7 @@ impl Default for Look {
 }
 
 /// Colours for how light a point is: black has the first, white the last, and the others lie at equal distances. In
-/// between it goes from one to the next. How light a point is is counted as for a tint. What the picture covers stays.
+/// between it goes from one to the next. Its light is counted as for a tint. What the picture covers stays.
 /// This is Colorize of Resolume Arena with a palette.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
