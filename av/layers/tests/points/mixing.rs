@@ -1,10 +1,12 @@
 //! What a layer does with what is under it, and how its colours are changed. The numbers of the modes
-//! are counted by hand after the formulas of the W3C.
+//! are counted by hand after the formulas of the W3C, and those of the soft light after Resolume Arena's.
 
 use super::*;
 use layers::Blend::{Burn, Difference, Dodge, Lighten, Multiply, Overlay, SoftLight};
 
-const READING: [Blend; 6] = [Multiply, Overlay, SoftLight, Dodge, Burn, Difference];
+const READING: [Blend; 7] = [
+    Lighten, Multiply, Overlay, SoftLight, Dodge, Burn, Difference,
+];
 
 fn grey(light: u8) -> [u8; 4] {
     [light, light, light, 255]
@@ -25,7 +27,7 @@ fn each_mode_mixes_as_it_should() {
         (Lighten, [102, 204, 255], [204, 204, 255]),
         (Multiply, [20, 82, 102], [41, 163, 204]),
         (Overlay, [41, 194, 255], [82, 235, 255]),
-        (SoftLight, [43, 196, 255], [89, 218, 255]),
+        (SoftLight, [46, 184, 230], [112, 219, 255]),
         (Dodge, [85, 255, 255], [255, 255, 255]),
         (Burn, [0, 128, 255], [0, 191, 255]),
         (Difference, [51, 102, 153], [153, 0, 51]),
@@ -42,17 +44,6 @@ fn each_mode_mixes_as_it_should() {
     }
 }
 
-/// A quarter is where the curve of the soft light changes.
-#[test]
-fn a_soft_light_follows_both_halves_of_its_curve() {
-    let card = card();
-    let card = card.as_ref().unwrap();
-    for (under, wanted) in [(13, 45), (26, 77), (64, 128), (77, 140)] {
-        let layers = [flat(grey(under)), with(SoftLight, flat(WHITE))];
-        card.draw(Ground::Black, &layers).is(20, 10, grey(wanted));
-    }
-}
-
 /// Where a formula would divide by nothing.
 #[test]
 fn black_and_white_mix_as_they_should() {
@@ -63,7 +54,7 @@ fn black_and_white_mix_as_they_should() {
         (Lighten, [51, 255, 0, 255, 255, 255]),
         (Multiply, [0, 51, 0, 0, 0, 255]),
         (Overlay, [0, 102, 0, 0, 255, 255]),
-        (SoftLight, [10, 114, 0, 0, 255, 255]),
+        (SoftLight, [26, 153, 0, 128, 128, 255]),
         (Dodge, [51, 255, 0, 0, 255, 255]),
         (Burn, [0, 51, 0, 0, 255, 255]),
         (Difference, [51, 204, 0, 255, 255, 0]),
@@ -87,7 +78,7 @@ fn red_green_and_blue_are_mixed_each_by_itself() {
         (Lighten, [204, 204, 153, 255]),
         (Multiply, [41, 82, 31, 255]),
         (Overlay, [82, 194, 92, 255]),
-        (SoftLight, [89, 196, 116, 255]),
+        (SoftLight, [112, 184, 107, 255]),
         (Dodge, [255, 255, 191, 255]),
         (Burn, [0, 128, 0, 255]),
         (Difference, [153, 102, 102, 255]),
@@ -127,9 +118,10 @@ fn a_mode_counts_only_where_both_cover_something() {
     seen.is(20, 10, grey(92));
 }
 
-/// Its share and what it covers count before the larger number is taken.
+/// A half of a lighter layer goes half of the way to it, wherever it begins. Until 2.23.0 it did so only on
+/// black.
 #[test]
-fn the_lighter_one_is_looked_for_after_the_share() {
+fn a_half_of_a_lighter_layer_lightens_by_half() {
     let card = card();
     let card = card.as_ref().unwrap();
     let half = |layer| Layer {
@@ -137,13 +129,13 @@ fn the_lighter_one_is_looked_for_after_the_share() {
         ..layer
     };
     let white = || half(with(Lighten, flat(WHITE)));
-    for (under, wanted) in [(51, 128), (204, 204)] {
+    for (under, wanted) in [(0, 128), (51, 153), (204, 230)] {
         let seen = card.draw(Ground::Black, &[flat(grey(under)), white()]);
         seen.is(20, 10, grey(wanted));
     }
-    // Two halves cover three quarters, but the larger number of both is a half.
+    // Two halves cover three quarters.
     let seen = card.draw(Ground::Nothing, &[half(flat(WHITE)), white()]);
-    seen.is(20, 10, [128, 128, 128, 191]);
+    seen.is(20, 10, [191; 4]);
 }
 
 /// White changes nothing when it is multiplied, wherever it lies and however it is made. What was not
@@ -337,6 +329,44 @@ fn a_hue_goes_round_the_circle() {
     }
 }
 
+/// And no colour becomes lighter or darker by that: the largest and the smallest number go as far apart as
+/// white and black let them.
+#[test]
+fn a_colour_becomes_more_or_less_vivid() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let dull = [153, 102, 128, 255];
+    for (of, vivid, wanted) in [
+        (dull, 1.0, dull),
+        (dull, 0.5, [140, 115, 128, 255]),
+        (dull, 2.0, [179, 77, 128, 255]),
+        (dull, 0.0, grey(128)),
+        (dull, 100.0, [255, 0, 130, 255]),
+        // A light one can go only to white.
+        ([230, 204, 204, 255], 2.0, [242, 191, 191, 255]),
+        ([230, 204, 204, 255], 100.0, [255, 179, 179, 255]),
+        ([26, 51, 26, 255], 100.0, [0, 77, 0, 255]),
+        // It is as vivid as can be, and stays so.
+        (RED, 3.0, RED),
+        (RED, 0.5, [191, 64, 64, 255]),
+        (grey(102), 5.0, grey(102)),
+        (BLACK, 2.0, BLACK),
+        (WHITE, 2.0, WHITE),
+        // What is no number changes nothing, and less than grey is grey.
+        (dull, f32::NAN, dull),
+        (dull, f32::INFINITY, dull),
+        (dull, -1.0, grey(128)),
+    ] {
+        let look = Look {
+            vivid,
+            ..Default::default()
+        };
+        let seen = card.draw(Ground::Black, &[looks(of, look)]).at(20, 10);
+        let near = (0..4).all(|part| seen[part].abs_diff(wanted[part]) <= 1);
+        assert!(near, "{of:?} {vivid}: {seen:?} and not {wanted:?}");
+    }
+}
+
 #[test]
 fn colours_become_their_opposite() {
     let card = card();
@@ -370,21 +400,21 @@ fn colours_become_their_opposite() {
         .is(20, 10, [128, 128, 128, 128]);
 }
 
-/// Hue, tint, saturation, contrast, brightness, invert, vignette.
+/// Hue, vivid, tint, saturation, contrast, brightness, invert, vignette.
 #[test]
 fn the_colours_are_changed_in_their_order() {
     let card = card();
     let card = card.as_ref().unwrap();
     let plain = Look::default();
     for (look, wanted) in [
-        // Green is lighter than red, and the tint shows that.
+        // Green has 0.4 of the light for a tint, and red 0.36.
         (
             Look {
                 hue: 120.0,
                 tint: Some([1.0; 3]),
                 ..plain
             },
-            grey(182),
+            grey(102),
         ),
         // Twice as light is white and no more, so a quarter of its opposite takes a quarter of it.
         (

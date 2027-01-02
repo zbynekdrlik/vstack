@@ -11,6 +11,9 @@ pub enum Form {
     Straight,
     /// Every point covers all; the fourth number has no meaning.
     Opaque,
+    /// What a [`Composer`](crate::Composer) has drawn on [`Ground::Nothing`](crate::Ground::Nothing): multiplied,
+    /// but there can be more light than the point covers, and that is only added to what is under it.
+    Drawn = 6,
 }
 
 /// A picture on the card. A clone is the same one.
@@ -118,9 +121,9 @@ pub struct Mask {
     pub inverted: bool,
 }
 
-/// What a layer does with what is under it. Those from `Multiply` on are the ones of the W3C
-/// (Compositing and Blending Level 1). They read what is under them, so each costs a copy of what lies
-/// there.
+/// What a layer does with what is under it. Those from `Lighten` on read it, so each costs a copy of what
+/// lies there. They are the ones of the W3C (Compositing and Blending Level 1), and Resolume Arena has the
+/// same; only the soft light is Arena's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Blend {
     /// Covers it.
@@ -130,15 +133,14 @@ pub enum Blend {
     Add,
     /// Is added to what is left up to white. The result covers as much as with `Over`.
     Screen,
-    /// The larger number of both, of every colour. What each covers and its share are multiplied into it
-    /// before: a white layer with half its share lights up only what is darker than the middle grey, and
-    /// where both cover only a part, the result is darker than the lighter one of them.
+    /// The larger number of both, of every colour.
     Lighten,
     /// Both are multiplied: white changes nothing, and black stays black.
     Multiply,
     /// Dark under it becomes darker with `Multiply`, and light lighter with `Screen`.
     Overlay,
-    /// As `Overlay`, but gentle, and it is the layer that says where it becomes darker or lighter.
+    /// Gentle: black takes away a half of what is under it, the middle grey nothing, and white a half of what
+    /// is missing to white.
     SoftLight,
     /// What is under it becomes the lighter, the lighter the layer is.
     Dodge,
@@ -152,8 +154,9 @@ impl Blend {
     /// Whether the card cannot do it alone: the shader has to know what is under the layer.
     pub(crate) fn reads(self) -> bool {
         match self {
-            Blend::Over | Blend::Add | Blend::Screen | Blend::Lighten => false,
-            Blend::Multiply
+            Blend::Over | Blend::Add | Blend::Screen => false,
+            Blend::Lighten
+            | Blend::Multiply
             | Blend::Overlay
             | Blend::SoftLight
             | Blend::Dodge
@@ -166,13 +169,16 @@ impl Blend {
 /// How a layer looks. Nothing is changed by default, and what changes nothing costs nothing. New
 /// fields can come, so it is written with `..Default::default()`.
 ///
-/// What is done to a picture comes in this order: clear, blur, hue, tint, saturation, contrast, brightness,
-/// invert, bloom, vignette.
+/// What is done to a picture comes in this order: clear, coarse, blur, hue with vivid, tint, saturation, contrast,
+/// brightness, invert, bloom, vignette, scatter.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Look {
     /// How far every colour goes round the circle, in degrees: 120 makes green of red, and blue of green.
     /// The largest and the smallest of its three numbers stay.
     pub hue: f32,
+    /// How vivid every colour is, times this, as far as it can go: it becomes neither lighter nor darker by that.
+    /// 0 is grey. Hue Rotate of Resolume Arena has twice its Sat. Scale here.
+    pub vivid: f32,
     /// How much of red, green and blue is turned into its opposite, each from 0 to 1.
     pub invert: [f32; 3],
     /// Every colour times this; 0 is black.
@@ -181,8 +187,11 @@ pub struct Look {
     pub contrast: f32,
     /// 0 is without colours.
     pub saturation: f32,
-    /// How light a point is in this colour, instead of its own.
+    /// How light a point is in this colour, instead of its own. It can be more than 1, then it becomes white
+    /// sooner. Blue counts more here than elsewhere, as in Colorize of Resolume Arena.
     pub tint: Option<[f32; 3]>,
+    /// Blurred in a grid that is seen.
+    pub coarse: Option<Coarse>,
     /// How far a point is spread to each side, in points of the canvas. The edges of the layer stay
     /// where they are.
     pub blur: f32,
@@ -192,6 +201,8 @@ pub struct Look {
     pub clear: Option<Clear>,
     /// What is bright shines.
     pub bloom: Option<Bloom>,
+    /// Its points lie where they do not belong.
+    pub scatter: Option<Scatter>,
     pub vignette: Option<Vignette>,
     /// Under the layer. It has the shape of what the picture covers.
     pub shadow: Option<Shadow>,
@@ -201,15 +212,18 @@ impl Default for Look {
     fn default() -> Look {
         Look {
             hue: 0.0,
+            vivid: 1.0,
             invert: [0.0; 3],
             brightness: 1.0,
             contrast: 1.0,
             saturation: 1.0,
             tint: None,
+            coarse: None,
             blur: 0.0,
             soft: [0.0; 4],
             clear: None,
             bloom: None,
+            scatter: None,
             vignette: None,
             shadow: None,
         }
@@ -218,15 +232,18 @@ impl Default for Look {
 
 /// A point as dark as `from` is clear, and one as light as `to` stays as it is, with all between them: for
 /// a picture on black that is laid over another one. When `from` is the larger number, what is light is
-/// clear. It is the brightness in the picture that counts, from 0 to 1, before its colours are changed. With
-/// a number that is none or has no end nothing becomes clear.
+/// clear. It is the brightness in the picture that counts, from 0 to 1, before its colours are changed. What covers
+/// less than that already stays as it is. With a number that is none or has no end nothing becomes clear.
+///
+/// This is AutoMask of Resolume Arena. With a contrast of `c`, more than 0, `from` is 0 and `to` is `1 / (2 * c)` up
+/// to a half, and `1 / (1 + 10 * (c - 0.5))` above that.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Clear {
     pub from: f32,
     pub to: f32,
 }
 
-/// The light of what is brighter than `from`, by the largest of its three numbers. It is added to the
+/// The light of what is brighter than `from`: green more easily than red, and blue the least. It is added to the
 /// layer before that is mixed with what is under it, and like a blur it stays inside of the layer. Where
 /// the picture covers nothing it covers as much as it is bright. With a number that is none or has no end
 /// nothing shines.
@@ -243,6 +260,47 @@ pub struct Bloom {
     pub share: f32,
 }
 
+/// Every point becomes the mean of itself and of points around it, but only of every `step`-th one across and
+/// down: a small thing becomes a grid of its own. Light is added as light here, so what is bright goes further
+/// than in a blur, and further than it covers: there it is only added to what is under it, and in a target with
+/// [`Ground::Nothing`](crate::Ground::Nothing) a colour can be larger than what covers. The edges of the layer stay
+/// where they are. This is PixelBlur of Resolume Arena, with its two distances, its interval and its gaussian. With a
+/// number that is none or has no end nothing is done.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Coarse {
+    /// How far away the last of them are, to each side and up and down, in points of the canvas. None are
+    /// taken in a direction in which that is less than a step, and never more than 128.
+    pub across: f32,
+    pub down: f32,
+    /// In points of the canvas; one at least.
+    pub step: f32,
+    /// How much those count that are far away: with 1 the last one more than half as much as the point itself,
+    /// and with 0 none of them.
+    pub width: f32,
+}
+
+/// Every point shows the picture from another place around it, by chance, and loses a part of its colour. Near an
+/// edge of the layer it goes less far towards that; only with a reach of more than half of the layer there is beside
+/// the picture what lies at its edge. What covers a half covers a quarter after that, so soft edges become narrower.
+/// This last one is done with zeros too: a layer that is not to be scattered has none of this.
+///
+/// This is Noise of Resolume Arena. With a noise `n`, an X of `x` and a colour of `c`: `across` is `n * x / 2` of the
+/// width of the layer, `grey` is `n` to `2 * n`, and `light` is `1 + 2 * n * c` to `1 + 4 * n * c`. With a number
+/// that is none or has no end nothing is done.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Scatter {
+    /// How far away that place can be, to each side and up and down, in points of the canvas.
+    pub across: f32,
+    pub down: f32,
+    /// A point loses so much of its colour, by chance between these two numbers: nothing with 0, and with 1 it is
+    /// grey. It stays as light.
+    pub grey: [f32; 2],
+    /// And it is so many times as light. The chance is the same, so a point that loses more is lighter.
+    pub light: [f32; 2],
+    /// The same number is the same chance. One that changes with every picture makes the layer swarm.
+    pub seed: u32,
+}
+
 /// Makes a layer darker from `from` to `to`: 0 is its middle, 1 the middle of its sides, and its
 /// corners are at 1.41.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -253,7 +311,8 @@ pub struct Vignette {
     pub share: f32,
 }
 
-/// Lengths are in points of the canvas, also when the layer is turned.
+/// Lengths are in points of the canvas, also when the layer is turned. It is that of the picture before this is
+/// blurred, coarse or scattered.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Shadow {
     pub right: f32,

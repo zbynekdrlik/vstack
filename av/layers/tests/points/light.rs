@@ -38,8 +38,9 @@ fn what_is_dark_becomes_clear() {
         (grey(204), 0.2, 0.8, 1.0),
         (WHITE, 0.2, 0.8, 1.0),
         // By how light a colour is.
-        (RED, 0.0, 1.0, 0.2126),
-        (GREEN, 0.0, 1.0, 0.7152),
+        (RED, 0.0, 1.0, 0.3),
+        (GREEN, 0.0, 1.0, 0.59),
+        (BLUE, 0.0, 1.0, 0.11),
         // The other way round: what is light goes.
         (grey(51), 0.8, 0.2, 1.0),
         (grey(102), 0.8, 0.2, 2.0 / 3.0),
@@ -59,14 +60,15 @@ fn what_is_dark_becomes_clear() {
             seen.is(20, 10, expected);
         }
     }
-    // What covers a half already: a grey of 0.4, multiplied.
-    let half = card.picture([4, 4], Form::Multiplied, |_, _| [51, 51, 51, 128]);
-    let layers = [Layer {
-        look: clear(0.2, 0.8),
-        ..layer(half, ALL)
-    }];
-    card.draw(Ground::Nothing, &layers)
-        .is(20, 10, [17, 17, 17, 42]);
+    // A third is left of a grey of 0.4, also where it covers a half already, and less than a third stays.
+    for (covers, wanted) in [(128, [34, 34, 34, 85]), (51, [20, 20, 20, 51])] {
+        let picture = card.picture([4, 4], Form::Straight, |_, _| [102, 102, 102, covers]);
+        let layers = [Layer {
+            look: clear(0.2, 0.8),
+            ..layer(picture, ALL)
+        }];
+        card.draw(Ground::Nothing, &layers).is(20, 10, wanted);
+    }
 }
 
 /// A number that is none says nothing.
@@ -179,8 +181,10 @@ fn what_is_brighter_than_it_says_shines() {
         (grey(153), 0.6, 0.2, 1.0, [0.65; 3]),
         (grey(204), 0.6, 0.2, 0.5, [0.9; 3]),
         (grey(230), 0.6, 0.2, 0.2, [0.9623; 3]),
-        // The brightest of its three numbers counts, and the light has its colour.
-        ([204, 102, 0, 255], 0.5, 0.0, 0.5, [0.95, 0.475, 0.0]),
+        // It counts how light a colour is, and its light has that colour. This one is 0.474.
+        ([204, 102, 0, 255], 0.3, 0.0, 0.5, [0.9468, 0.4734, 0.0]),
+        ([204, 102, 0, 255], 0.5, 0.0, 0.5, [0.8, 0.4, 0.0]),
+        (BLUE, 0.2, 0.0, 1.0, [0.0, 0.0, 1.0]),
         (BLACK, 0.0, 0.0, 1.0, [0.0; 3]),
         // Nearly black is nearly black, however soft the beginning is and however deep it lies.
         (grey(1), 0.0, 0.5, 1.0, [0.008; 3]),
@@ -747,7 +751,7 @@ fn every_layer_has_its_own_light() {
         look,
         ..layer(colour(of), at(left))
     };
-    let light = bloom(0.5, 0.0, 4.0, 0.5);
+    let light = bloom(0.0, 0.0, 4.0, 0.2);
     let seen = card.draw(
         Ground::Black,
         &[
@@ -757,10 +761,10 @@ fn every_layer_has_its_own_light() {
             lit(48.0, [0, 0, 180, 255], light),
         ],
     );
-    seen.is(8, 10, [242, 0, 0, 255]);
+    seen.is(8, 10, [245, 0, 0, 255]);
     seen.is(24, 10, [0, 204, 0, 255]);
-    seen.is(40, 10, [0, 0, 242, 255]);
-    seen.is(56, 10, [0, 0, 206, 255]);
+    seen.is(40, 10, [0, 0, 245, 255]);
+    seen.is(56, 10, [0, 0, 216, 255]);
 }
 
 /// The light is as wide in every window as the window is, and as fine as the points there.

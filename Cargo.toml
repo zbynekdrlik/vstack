@@ -15,7 +15,7 @@ resolver = "2"
 exclude = ["display/vdisplay-ui", "av/web/chromium", "vendor/pixelforge", ".claude"]
 
 [workspace.package]
-version = "2.23.0"
+version = "2.24.0"
 edition = "2021"
 license = "MIT"
 
@@ -42,6 +42,11 @@ opt-level = 3
 
 # It goes through every point of a picture.
 [profile.dev.package.gpu-card]
+opt-level = 3
+
+# It clears the bitstream of a picture that is coded for the first time, 1 MB and more: 2 to 8 ms without
+# this, as long as the coding itself, and two tests that want a frame handed over meanwhile failed by it.
+[profile.dev.package.svt-jpegxs-sys]
 opt-level = 3
 
 # cargo-mutants builds every mutant with this profile: no debug info, so each rebuild is short.
