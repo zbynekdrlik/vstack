@@ -1,19 +1,20 @@
 //! Puts the layers together on the card.
 
-use crate::layer::{Form, What};
+use crate::layer::What;
 use crate::numbers::{
-    Blurred, COLOUR, Raw, SHADOW, View, blurred, once, opened, part, raw, reached, seen, smaller,
+    Blurred, COLOUR, Raw, SHADOW, View, blurred, duller, once, opened, part, raw, reached, seen,
+    shining, smaller, steps,
 };
 use crate::rooms::Rooms;
-use crate::{Blend, Layer, LayerError, Picture, Place, Shadow, Share};
+use crate::{Blend, Bloom, Layer, LayerError, Look, Picture, Place, Shadow, Share};
 use wgpu::util::DeviceExt;
 
 /// What is under the lowest layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ground {
     Black,
-    /// The result is a picture with transparency, of the form [`Form::Multiplied`]. The target needs a
-    /// format that has it.
+    /// The result is a picture with transparency, of the form
+    /// [`Form::Multiplied`](crate::Form::Multiplied). The target needs a format that has it.
     Nothing,
 }
 
@@ -44,8 +45,26 @@ struct Draw {
     blend: Blend,
     picture: wgpu::TextureView,
     mask: wgpu::TextureView,
+    glow: wgpu::TextureView,
     /// Nothing outside of this part of the target is touched: left, top, width and height.
     to: [f32; 4],
+}
+
+/// How a picture is made that is needed on the way.
+struct Way {
+    blur: f32,
+    /// One point of it is so many points of the canvas.
+    grain: f32,
+    /// So far beside what is seen it is needed too.
+    beside: f32,
+    /// Only what shines.
+    is_light: bool,
+}
+
+/// A picture that was made on the way, and where it lies.
+struct Made {
+    picture: wgpu::TextureView,
+    at: Blurred,
 }
 
 /// The draws of one or more passes, as the card takes them.
@@ -69,8 +88,9 @@ pub struct Composer {
     /// For the modes that read what is under them, and for what they made on its way to the target.
     reading: wgpu::RenderPipeline,
     through: wgpu::RenderPipeline,
-    /// Into a picture that will be blurred.
+    /// Into a picture that will be blurred: a layer, or what shines of it.
     fine: wgpu::RenderPipeline,
+    shining: wgpu::RenderPipeline,
     spread: wgpu::RenderPipeline,
     layers: wgpu::BindGroupLayout,
     picture: wgpu::BindGroupLayout,
@@ -78,8 +98,8 @@ pub struct Composer {
     sampler: wgpu::Sampler,
     /// For a layer that has no picture.
     empty: wgpu::TextureView,
-    /// Two textures each, in which a picture is blurred.
-    rooms: Rooms<[wgpu::TextureView; 2]>,
+    /// Textures in which a picture is blurred.
+    rooms: Rooms<wgpu::TextureView>,
     /// What is drawn here before it goes to the target, and a copy of it that can be read.
     grounds: Rooms<[wgpu::Texture; 2]>,
 }
@@ -128,7 +148,7 @@ impl Composer {
         let both = stages.union(wgpu::ShaderStages::VERTEX);
         let stored = buffer(wgpu::BufferBindingType::Storage { read_only: true });
         let layers = group("layers", &[(both, stored), (stages, sampler)]);
-        let picture = group("picture", &[(stages, texture), (stages, texture)]);
+        let picture = group("picture", &[(stages, texture); 3]);
         // It is read point by point, so it can be of a format that cannot be filtered.
         let plain = wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: false },
@@ -193,6 +213,7 @@ impl Composer {
         };
         let reading = [Some(&layers), Some(&picture), Some(&under)];
         let through = [None, None, Some(&under)];
+        let lit = [Some(&layers), Some(&picture)];
         let sum = |dst_factor| wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::One,
             dst_factor,
@@ -235,6 +256,7 @@ impl Composer {
             reading: program(&module, ["corner", "reading"], &reading, format, covers),
             through: program(&module, ["whole", "through"], &through, format, None),
             fine: layer(FINE, None),
+            shining: program(&module, ["corner", "shining"], &lit, FINE, None),
             spread: program(&blur, ["whole", "spread_"], &[Some(&spread)], FINE, None),
             layers,
             picture,
@@ -319,28 +341,94 @@ impl Composer {
         let mut raw = raw(layer, view, &layer.place)?;
         seen(&layer.place, view.canvas).then_some(())?;
         let mut picture = self.view(&layer.picture);
+        let bloom = shining(&layer.look);
         let blur = layer.look.blur;
         let grain = smaller(blur, view.finest()).filter(|_| raw.kind != COLOUR);
+        let mut made = None;
         if let Some(grain) = grain {
             // The picture alone, then blurred. Its edges, its colours and its share come after that.
-            let plain = Layer {
-                look: Default::default(),
-                share: Share::WHOLE,
-                mask: None,
-                ..layer.clone()
+            // What is dark is clear before that.
+            let way = Way {
+                blur,
+                grain,
+                beside: bloom.map_or(0.0, |bloom| bloom.blur),
+                is_light: false,
             };
-            let made = self.blurred(encoder, &plain, &layer.place, view, blur, grain)?;
-            raw.kind = Form::Multiplied as u32;
-            raw.show(&made.1);
-            picture = made.0;
+            let plain = alone(layer, Look::default());
+            let one = self.made(encoder, &plain, &layer.place, view, &way, None)?;
+            raw.show(&one.at);
+            picture = one.picture.clone();
+            made = Some(one);
+        }
+        let mut glow = self.empty.clone();
+        if let Some(bloom) = bloom {
+            let most = raw.coarsest();
+            let light = self.light(encoder, layer, view, &bloom, most, made.as_ref())?;
+            raw.shine(&light.at, bloom.share);
+            glow = light.picture;
         }
         Some(Draw {
             raw,
             blend: layer.blend,
             picture,
             mask: self.masking(layer),
+            glow,
             to: view.to,
         })
+    }
+
+    /// The light of a layer, of its blurred picture when it has one. `most` points of the canvas can become
+    /// one without leaving out any of that picture.
+    fn light(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        layer: &Layer,
+        view: &View,
+        bloom: &Bloom,
+        most: f32,
+        of: Option<&Made>,
+    ) -> Option<Made> {
+        // With its own colours. The vignette darkens it later, with the layer.
+        let look = Look {
+            vignette: None,
+            ..layer.look
+        };
+        let mut layer = alone(layer, look);
+        let wanted = duller(bloom.blur, view.finest());
+        let mut finer = None;
+        for grain in steps(wanted, most, view.finest()) {
+            let way = Way {
+                blur: 0.0,
+                grain,
+                beside: bloom.blur,
+                is_light: true,
+            };
+            let one = self.made(
+                encoder,
+                &layer,
+                &layer.place,
+                view,
+                &way,
+                finer.as_ref().or(of),
+            )?;
+            finer = Some(one);
+            // That is light already, and all of it shines.
+            layer = alone(&layer, Look::default());
+        }
+        let way = Way {
+            blur: bloom.blur,
+            grain: wanted,
+            beside: 0.0,
+            is_light: true,
+        };
+        self.made(
+            encoder,
+            &layer,
+            &layer.place,
+            view,
+            &way,
+            finer.as_ref().or(of),
+        )
     }
 
     fn shadow(
@@ -371,10 +459,19 @@ impl Composer {
         shape.place.left += shadow.right;
         shape.place.top += shadow.down;
         shape.share = Share::WHOLE;
-        shape.look = Default::default();
-        shape.look.soft = layer.look.soft;
+        shape.look = Look {
+            soft: layer.look.soft,
+            clear: layer.look.clear,
+            ..Look::default()
+        };
         let grain = smaller(around, view.finest()).unwrap_or(view.finest());
-        let (picture, made) = self.blurred(encoder, &shape, &place, view, around, grain)?;
+        let way = Way {
+            blur: around,
+            grain,
+            beside: 0.0,
+            is_light: false,
+        };
+        let made = self.made(encoder, &shape, &place, view, &way, None)?;
         // What the picture covers is in the blurred one already, and so is the mask.
         let whole = Layer {
             look: Default::default(),
@@ -383,34 +480,35 @@ impl Composer {
         };
         let mut raw = raw(&whole, view, &place)?;
         let [r, g, b] = shadow.colour;
+        raw.show(&made.at);
         raw.kind = SHADOW;
         raw.colour = [r, g, b, 1.0];
         raw.share *= shadow.share.number();
-        raw.show(&made);
         Some(Draw {
             raw,
             blend: Blend::Over,
-            picture,
+            picture: made.picture,
             mask: self.empty.clone(),
+            glow: self.empty.clone(),
             to: view.to,
         })
     }
 
     /// Draws the `part` of the canvas where a layer is, by itself and without its turn, and blurs it, as
-    /// much of it as `view` shows. One point of the result is `grain` points of the canvas.
-    fn blurred(
+    /// much of it as `view` shows. In place of its own picture the layer can have one that was made of it.
+    fn made(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         layer: &Layer,
         part: &Place,
         view: &View,
-        blur: f32,
-        grain: f32,
-    ) -> Option<(wgpu::TextureView, Blurred)> {
+        way: &Way,
+        of: Option<&Made>,
+    ) -> Option<Made> {
         let most = self.device.limits().max_texture_dimension_2d.min(4096) as f32;
-        let made = blurred(part, view.canvas, blur, grain, most)?;
-        let [width, height] = made.size;
-        let start = [0, 1].map(|side| made.first[side] * made.grain[side]);
+        let at = blurred(part, view.canvas, way.blur + way.beside, way.grain, most)?;
+        let [width, height] = at.size;
+        let start = [0, 1].map(|side| at.first[side] * at.grain[side]);
         let place = Place {
             left: layer.place.left - part.left - start[0],
             top: layer.place.top - part.top - start[1],
@@ -418,38 +516,48 @@ impl Composer {
             ..layer.place
         };
         let alone = View {
-            canvas: [width * made.grain[0], height * made.grain[1]],
+            canvas: [width * at.grain[0], height * at.grain[1]],
             to: [0.0, 0.0, width, height],
         };
-        let raw = raw(layer, &alone, &place)?;
-        let picture = self.view(&layer.picture);
-        let [a, b] = self.room(made.size.map(|side| side as u32));
-        let draw = Draw {
+        let mut raw = raw(layer, &alone, &place)?;
+        let mut picture = self.view(&layer.picture);
+        if let Some(of) = of {
+            raw.show(&of.at);
+            picture = of.picture.clone();
+        }
+        let size = at.size.map(|side| side as u32);
+        let room = self.room(size);
+        let draws = [Draw {
             raw,
             blend: Blend::Over,
             picture,
             mask: self.masking(layer),
+            glow: self.empty.clone(),
             to: alone.to,
+        }];
+        let program = match way.is_light {
+            true => &self.shining,
+            false => &self.fine,
         };
-        let draws = [draw];
         let bound = self.bound(&draws);
-        let mut pass = begin(encoder, &a, Some(wgpu::Color::TRANSPARENT));
-        self.drawn(&mut pass, &bound, &draws, 0..1, |_| &self.fine);
+        let mut pass = begin(encoder, &room, Some(wgpu::Color::TRANSPARENT));
+        self.drawn(&mut pass, &bound, &draws, 0..1, |_| program);
         drop(pass);
-        if blur > 0.0 {
-            let far = made.grain.map(|grain| blur / grain);
-            self.spread(encoder, &a, &b, [1.0 / width, 0.0], far[0]);
-            self.spread(encoder, &b, &a, [0.0, 1.0 / height], far[1]);
+        if way.blur > 0.0 {
+            let other = self.room(size);
+            let far = at.grain.map(|grain| way.blur / grain);
+            self.spread(encoder, &room, &other, [1.0 / width, 0.0], far[0]);
+            self.spread(encoder, &other, &room, [0.0, 1.0 / height], far[1]);
         }
-        Some((a, made))
+        Some(Made { picture: room, at })
     }
 
-    /// Two free textures of this size.
-    fn room(&mut self, size: [u32; 2]) -> [wgpu::TextureView; 2] {
+    /// A free texture of this size.
+    fn room(&mut self, size: [u32; 2]) -> wgpu::TextureView {
         let [width, height] = size;
-        let make = |label| {
+        let make = || {
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
+                label: Some("blur"),
                 size: wgpu::Extent3d {
                     width,
                     height,
@@ -466,7 +574,7 @@ impl Composer {
             });
             texture.create_view(&Default::default())
         };
-        self.rooms.take(size, || ["blur a", "blur b"].map(make))
+        self.rooms.take(size, make)
     }
 
     fn view(&self, picture: &Picture) -> wgpu::TextureView {
@@ -588,8 +696,12 @@ impl Composer {
                     wgpu::BindingResource::Sampler(&self.sampler),
                 ],
             );
-            let (each, which) = once(draws.iter().map(|draw| [&draw.picture, &draw.mask]));
-            let pictures = |views: [&_; 2]| {
+            let (each, which) = once(
+                draws
+                    .iter()
+                    .map(|draw| [&draw.picture, &draw.mask, &draw.glow]),
+            );
+            let pictures = |views: [&_; 3]| {
                 self.group(
                     &self.picture,
                     &views.map(wgpu::BindingResource::TextureView),
@@ -676,6 +788,19 @@ impl Composer {
             layout,
             entries: &entries,
         })
+    }
+}
+
+/// A layer whole and without its mask, with another look. Only what becomes clear is the same.
+fn alone(layer: &Layer, look: Look) -> Layer {
+    Layer {
+        look: Look {
+            clear: layer.look.clear,
+            ..look
+        },
+        share: Share::WHOLE,
+        mask: None,
+        ..layer.clone()
     }
 }
 

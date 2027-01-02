@@ -1,12 +1,13 @@
 //! Draws on the software card and looks at single points. The expected numbers are counted by hand.
 
+mod light;
 mod masks;
 mod mixing;
 mod windows;
 
 use layers::{
-    Blend, Composer, Cut, Form, Ground, Layer, LayerError, Look, Picture, Place, Shadow, Share,
-    Vignette, Window,
+    Blend, Bloom, Clear, Composer, Cut, Form, Ground, Layer, LayerError, Look, Picture, Place,
+    Shadow, Share, Vignette, Window,
 };
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use wgpu::{TextureFormat, TextureUsages};
@@ -589,6 +590,25 @@ fn a_vignette_darkens_from_the_middle_to_the_sides() {
     seen.is(0, 0, [128, 128, 128, 255]);
     let [side, ..] = seen.at(56, 16);
     assert!((150..245).contains(&side), "{side} lies between");
+}
+
+/// More than all of it cannot be taken away: what is darker than black would become light.
+#[test]
+fn a_vignette_of_more_than_all_is_black() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let look = Look {
+        contrast: 2.0,
+        vignette: Some(Vignette {
+            from: -2.0,
+            to: -1.0,
+            share: 2.0,
+        }),
+        ..Default::default()
+    };
+    for of in [[26, 26, 26, 255], WHITE] {
+        (card.draw(Ground::Black, &[looks(of, look)])).is(20, 10, BLACK);
+    }
 }
 
 #[test]

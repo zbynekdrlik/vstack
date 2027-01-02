@@ -1,7 +1,7 @@
 //! What the shader is told about a layer, and what need not be drawn at all. Nothing of the card.
 
-use crate::layer::What;
-use crate::{Cut, Layer, Mask, Place, Share, Window};
+use crate::layer::{Form, What};
+use crate::{Bloom, Cut, Layer, Look, Mask, Place, Share, Window};
 use std::collections::HashMap;
 use std::hash::Hash;
 
@@ -32,8 +32,25 @@ pub struct Raw {
     pub invert: [f32; 3],
     pub hue: f32,
     pub mask: Shape,
+    pub glow: Glow,
+    /// How much is seen of what is black, and how much more of what is white.
+    pub clear: [f32; 2],
     pub blend: u32,
     pub rest: [u32; 3],
+}
+
+/// The light of a layer as the shader reads it: a picture of it, over all of the layer.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Glow {
+    pub first: [f32; 2],
+    pub last: [f32; 2],
+    pub stored: [f32; 2],
+    pub share: f32,
+    /// For the one who makes this picture.
+    pub from: f32,
+    pub knee: f32,
+    pub rest: f32,
 }
 
 /// The mask of a layer as the shader reads it, in points from the middle of the layer.
@@ -127,6 +144,37 @@ impl Shape {
     }
 }
 
+impl Glow {
+    const NONE: Glow = Glow {
+        first: [0.0; 2],
+        last: [1.0; 2],
+        stored: [1.0; 2],
+        share: 0.0,
+        from: 0.0,
+        knee: 0.0,
+        rest: 0.0,
+    };
+}
+
+/// The bloom of this look, when there is something that can shine.
+pub fn shining(look: &Look) -> Option<Bloom> {
+    let Bloom {
+        from,
+        knee,
+        blur,
+        share,
+    } = look.bloom?;
+    let are_numbers = [from, knee, blur, share].iter().all(|n| n.is_finite());
+    let from = from.max(0.0);
+    let knee = knee.clamp(0.0, from);
+    (are_numbers && share > 0.0 && from - knee < 1.0).then_some(Bloom {
+        from,
+        knee,
+        blur: blur.max(0.0),
+        share,
+    })
+}
+
 /// So far that no layer reaches there.
 const AWAY: f32 = 1e9;
 /// A side so near to the edge of the layer lies on it: a number that was reckoned is rarely exact.
@@ -190,6 +238,24 @@ pub fn once<T: Copy + Eq + Hash>(all: impl IntoIterator<Item = T>) -> (Vec<T>, V
 /// without a blur.
 pub fn smaller(blur: f32, finest: f32) -> Option<f32> {
     (blur > 0.0 && blur.is_finite()).then(|| (blur / FAR).max(finest))
+}
+
+/// The same for light. Nobody sees in it that its points are larger, and it is made much faster.
+pub fn duller(blur: f32, finest: f32) -> f32 {
+    smaller(2.0 * blur, finest).unwrap_or(finest)
+}
+
+/// So many points of a picture in each direction are read for a point of the target, as in `layers.wgsl`.
+pub const READ: f32 = 16.0;
+
+/// The pictures between a picture and one whose points are `wanted` points of the canvas large, each with
+/// larger points than the one before. None of them leaves out a point, also of a thin line. Of the first
+/// picture `most` points of the canvas can become one without that.
+pub fn steps(wanted: f32, most: f32, finest: f32) -> impl Iterator<Item = f32> {
+    // The last of these is four thousand million times as large as the first, so there are always enough.
+    (0..=8)
+        .map(move |step| most.max(finest) * READ.powi(step))
+        .take_while(move |grain| *grain < wanted)
 }
 
 /// Whether it has a size that can be drawn.
@@ -337,12 +403,41 @@ fn along([across, down]: [f32; 2], cos: f32) -> [f32; 2] {
     ]
 }
 
+impl Blurred {
+    /// Where the whole of it begins and ends, in points of the part that was made.
+    fn sides(&self) -> [[f32; 2]; 2] {
+        [
+            self.first.map(|side| -side),
+            [0, 1].map(|side| self.whole[side] - self.first[side]),
+        ]
+    }
+}
+
 impl Raw {
-    /// Shows a picture that was blurred, in place of its own.
+    /// Shows a picture that was made of its own, in place of that. What is dark in it is clear already.
     pub fn show(&mut self, one: &Blurred) {
-        self.first = one.first.map(|side| -side);
-        self.last = [0, 1].map(|side| one.whole[side] - one.first[side]);
+        self.kind = Form::Multiplied as u32;
+        self.clear = [1.0, 0.0];
+        [self.first, self.last] = one.sides();
         self.stored = one.size;
+    }
+
+    /// The most points of the canvas that can become one without leaving out any of the picture.
+    pub fn coarsest(&self) -> f32 {
+        let one = |side: usize| 2.0 * self.half[side] / (self.last[side] - self.first[side]).abs();
+        READ * one(0).min(one(1))
+    }
+
+    /// Adds this light to it.
+    pub fn shine(&mut self, one: &Blurred, share: f32) {
+        let [first, last] = one.sides();
+        self.glow = Glow {
+            first,
+            last,
+            stored: one.size,
+            share,
+            ..self.glow
+        };
     }
 }
 
@@ -401,6 +496,19 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
     let vignette = look.vignette.map_or([0.0, 1.0, 0.0], |one| {
         [one.from, one.to.max(one.from + 1e-3), one.share]
     });
+    let clear = look
+        .clear
+        .filter(|one| one.from.is_finite() && one.to.is_finite());
+    let clear = clear.map_or([1.0, 0.0], |one| {
+        let long = one.to - one.from;
+        let steep = long.abs().max(1e-3).copysign(long).recip();
+        [-one.from * steep, steep]
+    });
+    let glow = shining(look).map_or(Glow::NONE, |one| Glow {
+        from: one.from,
+        knee: one.knee,
+        ..Glow::NONE
+    });
     Some(Raw {
         canvas: view.canvas,
         middle: [place.left + half[0], place.top + half[1]],
@@ -422,6 +530,8 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
         hue: round(look.hue),
         invert: look.invert,
         mask,
+        glow,
+        clear,
         blend: layer.blend as u32,
         rest: [0; 3],
     })
@@ -431,6 +541,7 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
 mod tests {
     use super::*;
     use crate::{Cut, Picture, Vignette};
+    use bytemuck::Zeroable;
 
     const CANVAS: [f32; 2] = [64.0, 32.0];
     const VIEW: View = View {
@@ -469,6 +580,97 @@ mod tests {
         ] {
             assert_eq!(seen(&at, CANVAS), is_seen, "{at:?}");
         }
+    }
+
+    #[test]
+    fn only_what_can_be_brighter_shines() {
+        for (from, knee, share, shines) in [
+            (0.9, 0.0, 0.1, true),
+            (1.0, 0.0, 0.1, false),
+            (1.1, 0.2, 0.1, true),
+            (1.1, 0.1, 0.1, false),
+            (1.1, -0.2, 0.1, false),
+            (0.9, 0.0, 0.0, false),
+            (0.9, 0.0, -1.0, false),
+            (0.9, 0.0, f32::NAN, false),
+            (f32::NAN, 0.0, 1.0, false),
+        ] {
+            let bloom = Bloom {
+                from,
+                knee,
+                blur: 8.0,
+                share,
+            };
+            let look = Look {
+                bloom: Some(bloom),
+                ..Default::default()
+            };
+            let found = shining(&look);
+            assert_eq!(found, shines.then_some(bloom), "{from} {knee} {share}");
+        }
+        // Black never shines, and nothing goes less far than nowhere.
+        let bloom = |from, knee, blur| {
+            Some(Bloom {
+                from,
+                knee,
+                blur,
+                share: 2.0,
+            })
+        };
+        for (said, meant) in [
+            (bloom(0.2, 0.3, 8.0), bloom(0.2, 0.2, 8.0)),
+            (bloom(-0.5, 0.3, 8.0), bloom(0.0, 0.0, 8.0)),
+            (bloom(0.5, -0.3, -8.0), bloom(0.5, 0.0, 0.0)),
+            (bloom(0.5, f32::INFINITY, 8.0), None),
+            (bloom(0.5, 0.0, f32::NAN), None),
+        ] {
+            let look = Look {
+                bloom: said,
+                ..Default::default()
+            };
+            assert_eq!(shining(&look), meant, "{said:?}");
+        }
+        assert_eq!(shining(&Look::default()), None);
+    }
+
+    #[test]
+    fn light_has_half_as_many_points_as_a_blur() {
+        for (blur, finest, blurred, light) in [
+            (48.0, 1.0, Some(4.0), 8.0),
+            (6.0, 1.0, Some(1.0), 1.0),
+            (6.0, 0.25, Some(0.5), 1.0),
+            (0.0, 0.25, None, 0.25),
+        ] {
+            assert_eq!(smaller(blur, finest), blurred);
+            assert_eq!(duller(blur, finest), light);
+        }
+    }
+
+    #[test]
+    fn no_point_of_a_picture_is_left_out() {
+        let of = |width: f32, height: f32| {
+            let mut raw = Raw::zeroed();
+            raw.half = [width / 2.0, height / 2.0];
+            // Mirrored across.
+            (raw.first, raw.last) = ([640.0, 20.0], [0.0, 340.0]);
+            raw.coarsest()
+        };
+        assert_eq!(of(640.0, 320.0), 16.0);
+        assert_eq!(of(320.0, 320.0), 8.0);
+        assert_eq!(of(640.0, 80.0), 4.0);
+        assert_eq!(of(1280.0, 1280.0), 32.0);
+    }
+
+    #[test]
+    fn light_becomes_smaller_in_steps() {
+        let of = |wanted, most, finest| steps(wanted, most, finest).collect::<Vec<_>>();
+        assert_eq!(of(8.0, 16.0, 1.0), []);
+        assert_eq!(of(16.0, 16.0, 1.0), []);
+        assert_eq!(of(17.0, 16.0, 1.0), [16.0]);
+        assert_eq!(of(600.0, 2.0, 1.0), [2.0, 32.0, 512.0]);
+        assert_eq!(of(20.0, 0.5, 4.0), [4.0]);
+        // A layer so small that no number is left of half its size.
+        assert_eq!(of(40.0, 0.0, 1.0), [1.0, 16.0]);
     }
 
     #[test]

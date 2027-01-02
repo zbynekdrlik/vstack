@@ -229,7 +229,23 @@ fn lengths(card: &Card, [left, top]: [f32; 2], times: f32) -> Vec<(&'static str,
         }),
         ..Default::default()
     };
+    let light = Look {
+        bloom: Some(Bloom {
+            from: 0.3,
+            knee: 0.1,
+            blur: 3.0 * times,
+            share: 0.8,
+        }),
+        ..Default::default()
+    };
+    let both = Look {
+        blur: 2.0 * times,
+        ..light
+    };
     vec![
+        ("shining", one(0.0, light)),
+        ("shining and turned", one(30.0, light)),
+        ("shining and blurred", one(0.0, both)),
         ("plain", one(0.0, Look::default())),
         ("turned", one(30.0, Look::default())),
         ("blurred", one(0.0, blur)),
@@ -285,6 +301,8 @@ fn a_blur_goes_as_far_down_as_across_when_the_scales_are_not_the_same() {
         false => BLACK,
     };
     let picture = card.picture([32, 32], Form::Opaque, square);
+    // So fine that its own edge is as sharp as the target.
+    let finer = card.picture([128, 128], Form::Opaque, |x, y| square(x / 4, y / 4));
     let blur = Look {
         blur: 3.0,
         ..Default::default()
@@ -293,13 +311,29 @@ fn a_blur_goes_as_far_down_as_across_when_the_scales_are_not_the_same() {
         shadow: shadow(3.0, [1.0; 3]),
         ..Default::default()
     };
-    // Both are a white square from 4 to 12 whose edge is spread, once over it and once only outside.
+    let light = Look {
+        bloom: Some(Bloom {
+            from: 0.5,
+            knee: 0.0,
+            blur: 3.0,
+            share: 2.0,
+        }),
+        ..Default::default()
+    };
+    // All are a white square from 4 to 12 whose edge is spread, once over it and twice only outside.
     for (what, one) in [
         (
             "a picture",
             Layer {
                 look: blur,
                 ..layer(picture, place(0.0, 0.0, 16.0, 16.0))
+            },
+        ),
+        (
+            "a light",
+            Layer {
+                look: light,
+                ..layer(finer, place(0.0, 0.0, 16.0, 16.0))
             },
         ),
         (
@@ -321,6 +355,39 @@ fn a_blur_goes_as_far_down_as_across_when_the_scales_are_not_the_same() {
             assert!(far > 0 || (80..125).contains(&down), "{said}");
             assert!(far < 5 || down <= 2, "{said}");
         }
+    }
+}
+
+/// The light is as fine as the finer side, so several of its points lie on one of the target on the other.
+#[test]
+fn a_thin_light_is_seen_when_the_scales_are_not_the_same() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let window = Window {
+        from: [0.0, 0.0, 16.0, 16.0],
+        to: [0.0, 0.0, 64.0, 16.0],
+    };
+    let look = Look {
+        bloom: Some(Bloom {
+            from: 0.5,
+            knee: 0.0,
+            blur: 0.0,
+            share: 0.8,
+        }),
+        ..Default::default()
+    };
+    for line in 32..36 {
+        let picture = card.picture([64, 64], Form::Opaque, |_, y| match y == line {
+            true => WHITE,
+            false => BLACK,
+        });
+        let one = Layer {
+            look,
+            ..layer(picture, place(0.0, 0.0, 16.0, 16.0))
+        };
+        let seen = card.windows(Ground::Black, &[(window, &[one])]);
+        // A quarter of the point, and 0.8 times a half of a quarter of light.
+        seen.is(30, 8, [89, 89, 89, 255]);
     }
 }
 
