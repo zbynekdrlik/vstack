@@ -1,7 +1,9 @@
 //! What the shader is told about a layer, and what need not be drawn at all. Nothing of the card.
 
 use crate::layer::{Form, What};
-use crate::{Bloom, Coarse, Cut, Layer, Look, Mask, Place, Scatter, Share, Window};
+use crate::{
+    Bloom, Coarse, Cut, Layer, Look, Mask, MaskBy, Palette, Place, Scatter, Share, Window,
+};
 use std::collections::HashMap;
 use std::hash::Hash;
 
@@ -43,7 +45,10 @@ pub struct Raw {
     pub seed: u32,
     pub vivid: f32,
     pub is_scattered: u32,
-    pub rest: [u32; 2],
+    /// So many colours of its palette are some; 0 is without one.
+    pub colours: u32,
+    pub rest: u32,
+    pub palette: [[f32; 4]; Palette::MOST],
 }
 
 /// The light of a layer as the shader reads it: a picture of it, over all of the layer.
@@ -75,13 +80,18 @@ pub struct Shape {
     pub beside: f32,
     pub more: f32,
     pub kind: u32,
-    pub grey: u32,
+    /// Which of its numbers count.
+    pub reads: u32,
 }
 
 /// As in `layers.wgsl`.
 pub const COLOUR: u32 = 3;
 pub const SHADOW: u32 = 4;
 pub const NONE: u32 = 5;
+/// What of a mask counts.
+const BRIGHT: u32 = 0;
+const FIRST: u32 = 1;
+const COVER: u32 = 2;
 
 /// How light a colour is, as in `layers.wgsl`.
 const LIGHT: [f32; 3] = [0.3, 0.59, 0.11];
@@ -97,15 +107,18 @@ impl Shape {
         beside: 1.0,
         more: 0.0,
         kind: NONE,
-        grey: 0,
+        reads: BRIGHT,
     };
 
     /// On a layer with these halves of its sides; `None` when it leaves nothing of it.
     fn of(mask: &Mask, half: [f32; 2]) -> Option<Shape> {
-        let (kind, light, stored, size, grey) = match &mask.picture.0 {
+        let (kind, light, stored, size, reads) = match &mask.picture.0 {
             What::Colour(rgb) => {
-                let light: f32 = (0..3).map(|i| rgb[i] * LIGHT[i]).sum();
-                (COLOUR, light.clamp(0.0, 1.0), [1.0; 2], [1.0; 2], false)
+                let light = match mask.by {
+                    MaskBy::Light => (0..3).map(|i| rgb[i] * LIGHT[i]).sum(),
+                    MaskBy::Cover => 1.0_f32,
+                };
+                (COLOUR, light.clamp(0.0, 1.0), [1.0; 2], [1.0; 2], BRIGHT)
             }
             What::Texture {
                 stored,
@@ -113,7 +126,14 @@ impl Shape {
                 form,
                 grey,
                 ..
-            } => (*form as u32, 1.0, *stored, *size, *grey),
+            } => {
+                let reads = match mask.by {
+                    MaskBy::Cover => COVER,
+                    MaskBy::Light if *grey => FIRST,
+                    MaskBy::Light => BRIGHT,
+                };
+                (*form as u32, 1.0, *stored, *size, reads)
+            }
         };
         let Cut {
             left,
@@ -146,7 +166,7 @@ impl Shape {
             beside: f32::from(u8::from(mask.inverted)),
             more: if mask.inverted { -light } else { light },
             kind,
-            grey: u32::from(grey),
+            reads,
         })
     }
 }
@@ -561,7 +581,9 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
         Some(mask) => Shape::of(mask, half)?,
     };
     let (sin, cos) = place.turn.to_radians().sin_cos();
-    let tint = |[r, g, b]: [f32; 3]| [r, g, b, 1.0];
+    let four = |[r, g, b]: [f32; 3]| [r, g, b, 1.0];
+    let (colours, palette) =
+        (look.palette).map_or((0, [[0.0; 3]; _]), |one| (one.count, one.colours));
     // Without one: it ends before it begins to do anything.
     let vignette = look.vignette.map_or([0.0, 1.0, 0.0], |one| {
         [one.from, one.to.max(one.from + 1e-3), one.share]
@@ -598,7 +620,7 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
         grain: along(view.grain(), cos),
         share: layer.share.number(),
         colour,
-        tint: look.tint.map_or([0.0; 4], tint),
+        tint: look.tint.map_or([0.0; 4], four),
         soft: look.soft,
         vignette,
         brightness: look.brightness,
@@ -625,7 +647,9 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
             1.0
         },
         is_scattered: u32::from(is_scattered),
-        rest: [0; 2],
+        colours: colours as u32,
+        rest: 0,
+        palette: palette.map(four),
     })
 }
 

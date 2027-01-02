@@ -107,9 +107,8 @@ impl Default for Cut {
     }
 }
 
-/// A second picture over a layer: the layer is seen where this one is bright and covers something. One
-/// with red alone is a picture in grey. It moves and turns with the layer. Its shadow has the shape that
-/// is left, and a blur stays inside of it.
+/// A second picture over a layer, which says where the layer is seen. It moves and turns with the layer. The shadow
+/// of the layer has the shape that is left, and a blur stays inside of it.
 #[derive(Debug, Clone)]
 pub struct Mask {
     pub picture: Picture,
@@ -117,8 +116,20 @@ pub struct Mask {
     /// and what lies further out is cut off. It is mirrored in the same way as a cut. Beside it there is
     /// nothing.
     pub at: Cut,
+    pub by: MaskBy,
     /// The layer is seen where it would not be, and not seen where it would.
     pub inverted: bool,
+}
+
+/// What of a mask lets the layer be seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MaskBy {
+    /// How bright it is, times what it covers. One with red alone is a picture in grey.
+    #[default]
+    Light,
+    /// What it covers, in whatever colour: a dark logo leaves as much as a bright one. A colour, a picture in grey
+    /// and one that is [`Form::Opaque`] cover everything.
+    Cover,
 }
 
 /// What a layer does with what is under it. Those from `Lighten` on read it, so each costs a copy of what
@@ -169,8 +180,8 @@ impl Blend {
 /// How a layer looks. Nothing is changed by default, and what changes nothing costs nothing. New
 /// fields can come, so it is written with `..Default::default()`.
 ///
-/// What is done to a picture comes in this order: clear, coarse, blur, hue with vivid, tint, saturation, contrast,
-/// brightness, invert, bloom, vignette, scatter.
+/// What is done to a picture comes in this order: clear, coarse, blur, hue with vivid, tint, palette, saturation,
+/// contrast, brightness, invert, bloom, vignette, scatter.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Look {
     /// How far every colour goes round the circle, in degrees: 120 makes green of red, and blue of green.
@@ -190,6 +201,8 @@ pub struct Look {
     /// How light a point is in this colour, instead of its own. It can be more than 1, then it becomes white
     /// sooner. Blue counts more here than elsewhere, as in Colorize of Resolume Arena.
     pub tint: Option<[f32; 3]>,
+    /// How light a point is decides its colour. A tint with three times the same number makes that lighter first.
+    pub palette: Option<Palette>,
     /// Blurred in a grid that is seen.
     pub coarse: Option<Coarse>,
     /// How far a point is spread to each side, in points of the canvas. The edges of the layer stay
@@ -218,6 +231,7 @@ impl Default for Look {
             contrast: 1.0,
             saturation: 1.0,
             tint: None,
+            palette: None,
             coarse: None,
             blur: 0.0,
             soft: [0.0; 4],
@@ -227,6 +241,35 @@ impl Default for Look {
             vignette: None,
             shadow: None,
         }
+    }
+}
+
+/// Colours for how light a point is: black has the first, white the last, and the others lie at equal distances. In
+/// between it goes from one to the next. What the picture covers stays. This is Colorize of Resolume Arena with a
+/// palette, and blue counts for as much as there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Palette {
+    pub(crate) colours: [[f32; 3]; Palette::MOST],
+    pub(crate) count: usize,
+}
+
+impl Palette {
+    /// So many colours fit into it, and into `layers.wgsl`.
+    pub const MOST: usize = 9;
+
+    /// Two colours at least, red, green and blue from 0 to 1.
+    pub fn new(colours: &[[f32; 3]]) -> Result<Palette, LayerError> {
+        let count = colours.len();
+        let fits = (2..=Palette::MOST).contains(&count);
+        if !fits || !colours.iter().flatten().all(|n| n.is_finite()) {
+            return Err(LayerError::Palette);
+        }
+        let mut all = [[0.0; 3]; Palette::MOST];
+        all[..count].copy_from_slice(colours);
+        Ok(Palette {
+            colours: all,
+            count,
+        })
     }
 }
 

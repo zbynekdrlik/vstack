@@ -215,6 +215,7 @@ fn a_mask_lies_in_points_from_the_middle_of_its_layer() {
         let mask = Mask {
             picture,
             at,
+            by: MaskBy::Light,
             inverted,
         };
         Shape::of(&mask, half)
