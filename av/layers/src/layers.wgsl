@@ -565,20 +565,18 @@ fn seen(number: u32, at: vec2f) -> vec4f {
         // The middle of a point of which an edge leaves a part can lie beside the layer, and what is there is not its own.
         let inside = max(layer.half_ - layer.grain * 0.5, vec2f());
         from_ = clamp(from_, -inside, inside);
-        // Once, or for each colour from another place.
+        // Once, or for each colour from another place. The compiler of Direct3D writes a loop out whole that puts a
+        // number into one place of a vector by its counter, and takes very long for that.
         let is_apart = layer.aside.wide != 0.0;
         for (var i = 0; i < select(1, 3, is_apart); i++) {
             var place = from_;
+            var mine = vec3f(1.0);
             if is_apart {
-                place = beside(layer, from_, layer.aside.right[i]);
+                mine = vec3f(vec3i(i) == vec3i(0, 1, 2));
+                place = beside(layer, from_, dot(layer.aside.right, mine));
             }
             let one = painted(number, place, at);
-            if is_apart {
-                point[i] = one[i];
-                point.a = max(point.a, one.a);
-            } else {
-                point = one;
-            }
+            point = vec4f(point.rgb + one.rgb * mine, max(point.a, one.a));
         }
     } else {
         point = painted(number, from_, at);
