@@ -496,8 +496,9 @@ fn the_rate_follows_while_the_encoder_runs_and_no_key_picture_comes() {
         for rate in [12_000_000, 3_000_000, 16_000_000, 6_000_000] {
             encoder.set_rate(rate).expect("a rate below the highest");
             assert_eq!(encoder.settings().rate, rate);
-            // the first second is the change, and a broadcast pays back first what it was ahead
-            let change = if purpose == Use::Broadcast { 180 } else { 60 };
+            // the first second is the change, and a broadcast pays back first what it was ahead: at
+            // most its bucket of a second, which is four at a quarter of the rate
+            let change = if purpose == Use::Broadcast { 240 } else { 60 };
             let written = studio.encode_many(&mut encoder, &mut packets, change + 120);
             keys += written.iter().filter(|p| p.key).count();
             let bits = written[change as usize..]

@@ -56,8 +56,8 @@ pub enum Use {
     /// [`Use::Live`], and a key picture only when it is asked for, but the better pictures of
     /// [`Use::Record`], above all after a cut. For that the stream may be up to a second of its rate
     /// ahead (0.7 s measured), so whoever plays it has to hold a second of it back. When the rate
-    /// goes down while it runs, it first pays back what it was ahead: to a quarter of the rate with
-    /// hard pictures, 1.5 s with hardly a new bit.
+    /// goes down while it runs, it first pays back what it was ahead, with hardly a new bit: at a
+    /// quarter of the rate up to four seconds (1.5 s measured, with hard pictures).
     ///
     /// The better pictures take the card two and a half times as long, here and in [`Use::Record`]: in
     /// H.264 24 ms for one of 3840x2160 on an RTX 2070 SUPER, and 9 ms with [`Use::Live`]. So two such
