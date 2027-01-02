@@ -750,7 +750,7 @@ fn every_layer_has_its_own_light() {
         look,
         ..layer(colour(of), at(left))
     };
-    let light = bloom(0.5, 0.0, 4.0, 0.5);
+    let light = bloom(0.0, 0.0, 4.0, 0.2);
     let seen = card.draw(
         Ground::Black,
         &[
@@ -760,10 +760,10 @@ fn every_layer_has_its_own_light() {
             lit(48.0, [0, 0, 180, 255], light),
         ],
     );
-    seen.is(8, 10, [242, 0, 0, 255]);
+    seen.is(8, 10, [245, 0, 0, 255]);
     seen.is(24, 10, [0, 204, 0, 255]);
-    seen.is(40, 10, [0, 0, 242, 255]);
-    seen.is(56, 10, [0, 0, 206, 255]);
+    seen.is(40, 10, [0, 0, 245, 255]);
+    seen.is(56, 10, [0, 0, 216, 255]);
 }
 
 /// The light is as wide in every window as the window is, and as fine as the points there.
