@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# card-compute's tests under Vulkan's validation layer (vstack#194). The software Vulkan forgives a
+# The tests of card-compute, and of card-encode's map (vstack#249), which computes the same way, under
+# Vulkan's validation layer (vstack#194). The software Vulkan forgives a
 # missing barrier, a wrong layout and a feature that was not turned on. The layer names each of them,
 # but only prints it: the tests pass all the same, and this script reads what was printed.
 #
@@ -20,7 +21,9 @@ trap 'rm -f "$out"' EXIT
 if ! VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
   VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT \
   VK_LAYER_VALIDATE_SYNC=1 VK_LAYER_SYNCVAL_SHADER_ACCESSES_HEURISTIC=1 \
-  cargo nextest run --locked -p card-compute --test it --success-output immediate >"$out" 2>&1; then
+  cargo nextest run --locked -p card-compute -p card-encode --features card-encode/vulkan \
+    -E '(package(card-compute) & binary(it)) | (package(card-encode) & test(vulkan::map::))' \
+    --success-output immediate >"$out" 2>&1; then
   cat "$out"
   exit 1
 fi

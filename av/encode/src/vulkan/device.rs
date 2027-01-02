@@ -1,11 +1,12 @@
 //! The program's device, as this module and the library use it.
 
-use std::ffi::CStr;
+use std::ffi::{c_void, CStr};
 use std::fmt;
 use std::sync::Arc;
 
 use card_share::vulkan::ash::{self, vk, vk::Handle};
-use pfash::vk::Handle as _;
+use pfash::vk as pfvk;
+use pfash::vk::{Handle as _, TaggedStructure as _};
 use pixelforge::vulkan::{DeviceQueue, VideoContext, VideoContextBuilder};
 use pixelforge::Codec;
 
@@ -26,7 +27,39 @@ pub struct Requirements {
     pub encode_family: u32,
     /// The family that copies and converts the pictures.
     pub copy_family: u32,
+    /// For a program with a [`Use::Broadcast`](crate::Use::Broadcast) in H.264, which looks better
+    /// in dark flat places with it: these extensions too, and [`MapFeature`]. The program says that
+    /// it has done so with [`EncodeDevice::with_maps`]. Empty when this card has nothing of the kind.
+    pub map_extensions: Vec<&'static CStr>,
 }
+
+/// `VkPhysicalDeviceVideoEncodeQuantizationMapFeaturesKHR`, which this version of `ash` does not
+/// have, with its one feature on. For `push_next` on what the device is made with.
+#[derive(Debug)]
+#[repr(C)]
+pub struct MapFeature {
+    kind: vk::StructureType,
+    next: *mut c_void,
+    on: vk::Bool32,
+}
+
+impl Default for MapFeature {
+    fn default() -> Self {
+        Self {
+            kind: vk::StructureType::from_raw(
+                pfvk::StructureType::PHYSICAL_DEVICE_VIDEO_ENCODE_QUANTIZATION_MAP_FEATURES_KHR
+                    .as_raw(),
+            ),
+            next: std::ptr::null_mut(),
+            on: vk::TRUE,
+        }
+    }
+}
+
+// SAFETY: the structure as Vulkan has it, which says that it extends these two.
+unsafe impl vk::ExtendsDeviceCreateInfo for MapFeature {}
+// SAFETY: as above.
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for MapFeature {}
 
 impl Requirements {
     /// Of the card `physical`. [`EncodeError::Unsupported`] when it does not write both H.264 and
@@ -65,6 +98,8 @@ impl Requirements {
             extensions: needs.extensions,
             encode_family: needs.queues.encode.ok_or_else(|| no_family("encodes"))?,
             copy_family: copy_family as u32,
+            // SAFETY: the caller's contract.
+            map_extensions: unsafe { theirs.map_extensions() },
         })
     }
 }
@@ -102,6 +137,34 @@ impl Theirs {
             physical: pfash::vk::PhysicalDevice::from_raw(physical.as_raw()),
         })
     }
+
+    /// What [`Requirements::map_extensions`] says.
+    ///
+    /// # Safety
+    /// As [`Requirements::of`].
+    unsafe fn map_extensions(&self) -> Vec<&'static CStr> {
+        // the second is part of Vulkan 1.3, and the first needs it
+        let needs = [
+            pfash::khr::video_encode_quantization_map::NAME,
+            pfash::khr::format_feature_flags2::NAME,
+        ];
+        // SAFETY: the caller's contract.
+        let offered =
+            unsafe { (self.instance).enumerate_device_extension_properties(self.physical) };
+        let offered = offered.unwrap_or_default();
+        let has = |name| (offered.iter()).any(|e| e.extension_name_as_c_str() == Ok(name));
+        if !needs.into_iter().all(has) {
+            return Vec::new();
+        }
+        let mut maps = pfvk::PhysicalDeviceVideoEncodeQuantizationMapFeaturesKHR::default();
+        let mut all = pfvk::PhysicalDeviceFeatures2::default().push(&mut maps);
+        // SAFETY: the caller's contract; the card has the extension that the structure is of.
+        unsafe { (self.instance).get_physical_device_features2(self.physical, &mut all) };
+        match maps.video_encode_quantization_map {
+            pfvk::TRUE => needs.to_vec(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// A device the program owns, for its encoders. Cloning it clones a reference.
@@ -109,7 +172,10 @@ impl Theirs {
 /// Make one for each Vulkan device and clone it: the card has one encode queue, and only encoders of
 /// the same `EncodeDevice` keep out of each other's way on it.
 #[derive(Clone)]
-pub struct EncodeDevice(pub(super) Arc<Inner>);
+pub struct EncodeDevice(pub(super) Arc<Inner>, Maps);
+
+/// Whether the program turned on what maps need.
+type Maps = bool;
 
 pub(super) struct Inner {
     pub instance: ash::Instance,
@@ -223,15 +289,31 @@ impl EncodeDevice {
             .map_err(EncodeError::library)?;
         // SAFETY: the program made this queue, by the caller's contract.
         let queue = unsafe { device.get_device_queue(family, copy_queue) };
-        Ok(Self(Arc::new(Inner {
-            instance,
-            physical,
-            device,
-            context,
-            queue,
-            family,
-            _entry: entry,
-        })))
+        Ok(Self(
+            Arc::new(Inner {
+                instance,
+                physical,
+                device,
+                context,
+                queue,
+                family,
+                _entry: entry,
+            }),
+            false,
+        ))
+    }
+
+    /// The broadcasts of this clone, and of the clones of it, come with maps, see
+    /// [`Requirements::map_extensions`].
+    ///
+    /// # Safety
+    /// The device was made with all of them, of which there are some, and with [`MapFeature`].
+    pub unsafe fn with_maps(self) -> Self {
+        Self(self.0, true)
+    }
+
+    pub(super) fn has_maps(&self) -> bool {
+        self.1
     }
 
     /// Submit to the copy queue, which the library uses too.

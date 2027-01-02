@@ -138,7 +138,7 @@ jobs:
         run: cargo nextest run --locked -p card-compute
       - name: Run tests (card-decode)
         run: cargo nextest run --locked -p card-decode
-      - name: Run tests (card-compute, under Vulkan's validation layer)
+      - name: Run tests (card-compute and card-encode's map, under Vulkan's validation layer)
         run: scripts/card-compute-validated.sh
       - name: Install ffmpeg (static, sha256-checked)
         run: scripts/install-ci-ffmpeg.sh

@@ -8,6 +8,7 @@ mod decode;
 mod film;
 #[path = "../../../share/tests/card/gpu.rs"]
 mod gpu;
+mod maps;
 mod scene;
 #[path = "../../../compute/tests/it/shader.rs"]
 mod shader;

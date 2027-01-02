@@ -10,6 +10,7 @@ use pfash::vk::Handle as _;
 use pixelforge::{BitDepth, EncodeFuture, Encoder, Frame, TimelinePoint};
 
 use super::load::{Input, Loader, Target};
+use super::map::fits;
 use super::packets::{packets, Hand};
 use super::{EncodeDevice, EncodeError, Packets};
 use crate::settings::Way;
@@ -85,12 +86,26 @@ impl CardEncoder {
         }
         let leftovers = Leftovers(device.clone());
         // Made at its highest rate, which it can never leave upwards, and then set to its own.
-        let mut library = Encoder::new(context.clone(), settings.config(levels)?)
-            .map_err(EncodeError::library)?;
+        let card = || context.quantization_map_support(chroma, BitDepth::Eight, baseline);
+        let maps = device.has_maps() && settings.wants_maps() && card().is_some_and(|c| fits(&c));
+        let config = settings.config(levels)?.with_quantization_map(maps);
+        let mut library = Encoder::new(context.clone(), config).map_err(EncodeError::library)?;
         library
             .set_rate_control(settings.rate_control(settings.rate))
             .map_err(EncodeError::library)?;
-        let load = Loader::new(device, &settings)?;
+        let map = match maps {
+            true => library
+                .input_slot()
+                .map_err(EncodeError::library)?
+                .quantization_map(),
+            false => None,
+        };
+        let map = map.map(|map| vk::Extent2D {
+            width: map.extent.width,
+            height: map.extent.height,
+        });
+        let load = Loader::new(device, &settings, map)?;
+        tracing::info!(?settings, maps, "an encoder on the card");
         let (hand, packets) = packets();
         let encoder = Self {
             library,
@@ -238,12 +253,12 @@ impl CardEncoder {
         if self.settings.way()? == Way::Convert {
             return Ok(Target::Between);
         }
-        let image = self
-            .library
-            .input_slot()
-            .map_err(EncodeError::library)?
-            .image();
-        Ok(Target::Encoder(vk::Image::from_raw(image.as_raw())))
+        let slot = self.library.input_slot().map_err(EncodeError::library)?;
+        let image = |theirs: pfvk::Image| vk::Image::from_raw(theirs.as_raw());
+        Ok(Target::Encoder {
+            image: image(slot.image()),
+            map: slot.quantization_map().map(|map| image(map.image)),
+        })
     }
 
     /// Hand the picture loaded last to the library, to encode once the timeline has `loaded`.

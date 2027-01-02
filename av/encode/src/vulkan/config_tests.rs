@@ -64,6 +64,23 @@ fn a_broadcast_is_steady_and_takes_the_quality_below_the_highest() {
 }
 
 #[test]
+fn maps_are_for_a_broadcast_in_h264_whose_brightness_is_there() {
+    use PixelFormat::{Rgba, Yuv420, Yuv422, Yuv444};
+    let wants = |profile, input, purpose| settings(profile, input, purpose).wants_maps();
+    assert!(wants(Profile::H264High, Yuv420, Use::Broadcast));
+    assert!(wants(
+        Profile::H264ConstrainedBaseline,
+        Yuv422,
+        Use::Broadcast
+    ));
+    assert!(wants(Profile::H264High444, Yuv444, Use::Broadcast));
+    assert!(!wants(Profile::H264High, Rgba, Use::Broadcast));
+    assert!(!wants(Profile::H265Main, Yuv420, Use::Broadcast));
+    assert!(!wants(Profile::H264High, Yuv420, Use::Live));
+    assert!(!wants(Profile::H264High, Yuv420, Use::Record));
+}
+
+#[test]
 fn a_recording_takes_the_best_quality_and_goes_up_to_the_highest_rate() {
     let s = settings(Profile::H265Main444, PixelFormat::Yuv444, Use::Record);
     let c = s.config(5).expect("good settings");

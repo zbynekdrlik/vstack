@@ -77,6 +77,9 @@ exclude_re = [
   # sets themselves are pinned by tests in job.rs, kit.rs and memory.rs.
   '^av/compute/src/(job|kit)\.rs:[0-9]+:[0-9]+: replace \| with \^$',
   '^av/compute/src/memory\.rs:[0-9]+:[0-9]+: replace \| with \^ in Place::flags$',
+  # vstack#249, not equivalent: the Vulkan that computes on the processor does not look at an image's
+  # barrier. The validation layer does, in the Test job (scripts/card-compute-validated.sh).
+  '^av/encode/src/vulkan/map\.rs:[0-9]+:[0-9]+: replace of_image -> ',
   # vstack#202: the same with the flags of mlockall.
   '^rig/memory/src/lib\.rs:[0-9]+:[0-9]+: replace \| with \^ in lock$',
   # vstack#223, equivalent: bits side by side that have none in common.

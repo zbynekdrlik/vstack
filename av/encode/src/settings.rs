@@ -59,13 +59,19 @@ pub enum Use {
     /// goes down while it runs, it first pays back what it was ahead, with hardly a new bit: at a
     /// quarter of the rate up to four seconds (1.5 s measured, with hard pictures).
     ///
-    /// The better pictures take the card longer: in H.264 14 ms for one of 3840x2160 on an RTX 2070
-    /// SUPER, where [`Use::Live`] takes 9. So two such streams of 30 pictures a second, or one of 60, are
+    /// The better pictures take the card longer: in H.264 13 ms for one of 3840x2160 on an RTX 2070
+    /// SUPER, where [`Use::Live`] takes 8. So two such streams of 30 pictures a second, or one of 60, are
     /// all that one encoder of that card can do.
+    ///
+    /// **Dark flat places** are where a viewer sees blocks first. In H.264 such a place can get
+    /// finer steps than the rest of the picture, which pays for them: on a concert's pictures at 42
+    /// Mbit/s it was 0.5 to 0.7 dB better, and the rest as much worse. That needs more of the
+    /// program's device, see `Requirements::map_extensions` in the module `vulkan`, and no RGBA
+    /// pictures.
     Broadcast,
     /// Kept as a file: better pictures, a bit rate that follows them up to the highest one, and a
-    /// key picture every 2 seconds to jump to. It takes the card the longest: 24 ms for the picture that
-    /// [`Use::Broadcast`] writes in 14.
+    /// key picture every 2 seconds to jump to. It takes the card the longest: 22 ms for the picture that
+    /// [`Use::Broadcast`] writes in 13.
     Record,
 }
 
