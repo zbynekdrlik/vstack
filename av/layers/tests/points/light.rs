@@ -38,8 +38,9 @@ fn what_is_dark_becomes_clear() {
         (grey(204), 0.2, 0.8, 1.0),
         (WHITE, 0.2, 0.8, 1.0),
         // By how light a colour is.
-        (RED, 0.0, 1.0, 0.2126),
-        (GREEN, 0.0, 1.0, 0.7152),
+        (RED, 0.0, 1.0, 0.299),
+        (GREEN, 0.0, 1.0, 0.587),
+        (BLUE, 0.0, 1.0, 0.114),
         // The other way round: what is light goes.
         (grey(51), 0.8, 0.2, 1.0),
         (grey(102), 0.8, 0.2, 2.0 / 3.0),
@@ -179,8 +180,10 @@ fn what_is_brighter_than_it_says_shines() {
         (grey(153), 0.6, 0.2, 1.0, [0.65; 3]),
         (grey(204), 0.6, 0.2, 0.5, [0.9; 3]),
         (grey(230), 0.6, 0.2, 0.2, [0.9623; 3]),
-        // The brightest of its three numbers counts, and the light has its colour.
-        ([204, 102, 0, 255], 0.5, 0.0, 0.5, [0.95, 0.475, 0.0]),
+        // It counts how light a colour is, and its light has that colour. This one is 0.474.
+        ([204, 102, 0, 255], 0.3, 0.0, 0.5, [0.9468, 0.4734, 0.0]),
+        ([204, 102, 0, 255], 0.5, 0.0, 0.5, [0.8, 0.4, 0.0]),
+        (BLUE, 0.2, 0.0, 1.0, [0.0, 0.0, 1.0]),
         (BLACK, 0.0, 0.0, 1.0, [0.0; 3]),
         // Nearly black is nearly black, however soft the beginning is and however deep it lies.
         (grey(1), 0.0, 0.5, 1.0, [0.008; 3]),

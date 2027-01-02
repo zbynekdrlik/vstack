@@ -504,14 +504,14 @@ fn a_look_changes_the_colours() {
             },
             [128, 128, 128, 255],
         ),
-        // Red is 0.2126 of the light.
+        // Red is 0.299 of the light.
         (
             RED,
             Look {
                 saturation: 0.0,
                 ..Default::default()
             },
-            [54, 54, 54, 255],
+            [76, 76, 76, 255],
         ),
         (
             RED,
@@ -519,7 +519,7 @@ fn a_look_changes_the_colours() {
                 saturation: 0.5,
                 ..Default::default()
             },
-            [155, 27, 27, 255],
+            [166, 38, 38, 255],
         ),
         (
             grey,
