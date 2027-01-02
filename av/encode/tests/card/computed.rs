@@ -1,5 +1,6 @@
 //! Pictures that a shader draws with `card_compute`, on a queue family that only computes, encoded
-//! as they lie there (vstack#194).
+//! as they lie there (vstack#194). This is how a program with `card_compute` turns on a broadcast's
+//! maps.
 
 use std::sync::Arc;
 
@@ -7,8 +8,8 @@ use card_compute::ash::vk;
 use card_compute::{
     point, Bound, Card, Choice, Features, Found, Image, Job, Kit, Pass, Wants, DRAWN,
 };
-use card_encode::vulkan::{EncodeDevice, OwnPicture, Requirements};
-use card_encode::Settings;
+use card_encode::vulkan::{EncodeDevice, MapFeature, OwnPicture, Requirements};
+use card_encode::{Settings, Use};
 use card_share::vulkan::Plane;
 
 use crate::gpu::LIMIT;
@@ -21,22 +22,29 @@ const SCENE: &str = include_str!("scene.wgsl");
 /// The second lane: the first one is for more important work.
 const LANE: usize = 1;
 
-/// A card for two lanes that only compute, with everything that the encoder asks for.
+/// A card for two lanes that only compute, with everything that the encoder asks for, and what it can
+/// have more.
 fn open() -> (Arc<Card>, u32) {
     let mut copies = 0;
     let wants = |found: &Found| {
         // SAFETY: the card belongs to the instance.
         let needs = unsafe { Requirements::of(found.instance, found.physical) }.ok()?;
         let family = found.family(vk::QueueFlags::COMPUTE, vk::QueueFlags::GRAPHICS)?;
+        if needs.map_extensions.is_empty() {
+            return None;
+        }
         copies = needs.copy_family;
         let full = vk::PhysicalDeviceYcbcr2Plane444FormatsFeaturesEXT::default();
         Some(Wants {
             others: vec![(needs.encode_family, 1), (needs.copy_family, 1)],
-            extensions: needs.extensions,
+            extensions: [needs.extensions, needs.map_extensions].concat(),
             features: Features {
                 vulkan11: vk::PhysicalDeviceVulkan11Features::default()
                     .sampler_ycbcr_conversion(true),
-                more: vec![Box::new(full.ycbcr2plane444_formats(true))],
+                more: vec![
+                    Box::new(full.ycbcr2plane444_formats(true)),
+                    Box::new(MapFeature::default()),
+                ],
                 ..Features::default()
             },
             ..Wants::lanes(family, [1.0, 0.5])
@@ -52,7 +60,10 @@ fn open() -> (Arc<Card>, u32) {
 
 #[test]
 fn what_a_shader_draws_is_encoded_where_it_lies() {
-    let s: Settings = SMALL;
+    let s = Settings {
+        purpose: Use::Broadcast,
+        ..SMALL
+    };
     let (card, copies) = open();
     let mut kit = Kit::new(&card);
     let mut image = |format, width, height| {
@@ -76,7 +87,8 @@ fn what_a_shader_draws_is_encoded_where_it_lies() {
     // SAFETY: the card was opened with what `Requirements` says, its queue 0 of both families is
     // the encoder's alone, and it outlives the encoder.
     let device = unsafe { EncodeDevice::new(card.instance(), card.physical(), card.device(), 0) };
-    let device = device.expect("the program's device");
+    // SAFETY: the card was opened with what maps need, or it has none of it and is not chosen.
+    let device = unsafe { device.expect("the program's device").with_maps() };
     let (mut encoder, mut packets) = new(&device, s);
 
     // Of each place: when it was drawn, and when the encoder had read it.
