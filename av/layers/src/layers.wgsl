@@ -559,17 +559,25 @@ fn seen(number: u32, at: vec2f) -> vec4f {
     if layer.kind == SHADOW {
         return layer.colour * shown(layer, from_).a * strength;
     }
+    var point: vec4f;
     if MOVES {
         // The middle of a point of which an edge leaves a part can lie beside the layer, and what is there is not its own.
         let inside = max(layer.half_ - layer.grain * 0.5, vec2f());
         from_ = clamp(from_, -inside, inside);
-    }
-    var point: vec4f;
-    if MOVES && layer.aside.wide != 0.0 {
-        for (var i = 0; i < 3; i++) {
-            let one = painted(number, beside(layer, from_, layer.aside.right[i]), at);
-            point[i] = one[i];
-            point.a = max(point.a, one.a);
+        // Once, or for each colour from another place.
+        let is_apart = layer.aside.wide != 0.0;
+        for (var i = 0; i < select(1, 3, is_apart); i++) {
+            var place = from_;
+            if is_apart {
+                place = beside(layer, from_, layer.aside.right[i]);
+            }
+            let one = painted(number, place, at);
+            if is_apart {
+                point[i] = one[i];
+                point.a = max(point.a, one.a);
+            } else {
+                point = one;
+            }
         }
     } else {
         point = painted(number, from_, at);

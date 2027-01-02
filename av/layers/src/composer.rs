@@ -83,6 +83,17 @@ struct Bound {
     which: Vec<usize>,
 }
 
+/// A program for the layers that is wanted.
+#[derive(Clone, Copy)]
+struct Wanted<'a> {
+    fragment: &'static str,
+    groups: &'a [Option<&'a wgpu::BindGroupLayout>],
+    format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
+    /// Its points come from elsewhere in its picture.
+    moves: bool,
+}
+
 /// How a layer comes over what is there, each way with a program.
 struct Blends {
     over: wgpu::RenderPipeline,
@@ -255,49 +266,60 @@ impl Composer {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        // The driver of a card takes long for each program with all that a layer can have, so they are made at the same time.
-        let (blends, fine, shining) = std::thread::scope(|threads| {
-            let program = &program;
-            let make = |fragment, groups, format, blend, moves: bool| {
-                let module = &module;
-                threads.spawn(move || {
-                    let constants = [("MOVES", f64::from(u8::from(moves)))];
-                    program(
-                        module,
-                        ["corner", fragment],
-                        groups,
-                        format,
-                        blend,
-                        &constants,
-                    )
-                })
-            };
-            let blends = [false, true].map(|moves| {
-                [
-                    ("drawn", &lit[..], covers),
-                    ("drawn", &lit[..], blend(One, One)),
-                    ("drawn", &lit[..], blend(OneMinusSrc, OneMinusSrcAlpha)),
-                    ("reading", &reading[..], covers),
-                ]
-                .map(|(fragment, groups, blend)| make(fragment, groups, format, blend, moves))
-            });
-            let fine = make("drawn", &lit, FINE, covers, false);
-            let shining = make("shining", &lit, FINE, None, false);
-            let blends = blends.map(|four| {
-                let [over, add, screen, reading] = four.map(made_there);
-                Blends {
-                    over,
-                    add,
-                    screen,
-                    reading,
-                }
-            });
-            (blends, made_there(fine), made_there(shining))
-        });
+        let make = |one: Wanted| {
+            let constants = [("MOVES", f64::from(u8::from(one.moves)))];
+            let stages = ["corner", one.fragment];
+            program(
+                &module, stages, one.groups, one.format, one.blend, &constants,
+            )
+        };
+        let over = Wanted {
+            fragment: "drawn",
+            groups: &lit,
+            format,
+            blend: covers,
+            moves: false,
+        };
+        let reading = Wanted {
+            fragment: "reading",
+            groups: &reading,
+            ..over
+        };
+        let shining = Wanted {
+            fragment: "shining",
+            format: FINE,
+            blend: None,
+            ..over
+        };
+        let ways = [blend(One, One), blend(OneMinusSrc, OneMinusSrcAlpha)];
+        let [add, screen] = ways.map(|blend| Wanted { blend, ..over });
+        let fine = Wanted {
+            format: FINE,
+            ..over
+        };
+        let moving = |one| Wanted { moves: true, ..one };
+        // A card takes long for each of these. Direct3D does so only once for all with the same code, but not when
+        // they are asked for at the same time, so those come second.
+        let different = [over, moving(over), reading, moving(reading), shining];
+        let alike = [add, screen, moving(add), moving(screen), fine];
+        let [over, moving_over, reading, moving_reading, shining] = at_once(make, different);
+        let [add, screen, moving_add, moving_screen, fine] = at_once(make, alike);
+        let still = Blends {
+            over,
+            add,
+            screen,
+            reading,
+        };
+        let moving = Blends {
+            over: moving_over,
+            add: moving_add,
+            screen: moving_screen,
+            reading: moving_reading,
+        };
         Ok(Composer {
             size: size.map(|side| side as f32),
             format,
-            blends,
+            blends: [still, moving],
             through: program(&module, ["whole", "through"], &through, format, None, &[]),
             fine,
             shining,
@@ -889,9 +911,21 @@ impl Composer {
     }
 }
 
-/// What a thread has made.
-fn made_there<T>(thread: std::thread::ScopedJoinHandle<T>) -> T {
-    (thread.join()).unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+/// Makes all of them at the same time, each in a thread.
+fn at_once<const N: usize>(
+    make: impl Fn(Wanted) -> wgpu::RenderPipeline + Sync,
+    wanted: [Wanted; N],
+) -> [wgpu::RenderPipeline; N] {
+    let make = &make;
+    std::thread::scope(|threads| {
+        wanted
+            .map(|one| threads.spawn(move || make(one)))
+            .map(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+    })
 }
 
 /// A layer whole and without its mask, with another look. Only what becomes clear is the same.
