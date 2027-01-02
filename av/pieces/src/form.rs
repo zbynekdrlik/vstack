@@ -215,8 +215,17 @@ impl Numbers {
 
 /// Deletes a piece or what there is of it, first what makes it one.
 pub(crate) fn delete(folder: &Path, number: u64) -> Result<(), Error> {
+    remove_all(folder, number, TRIES)
+}
+
+/// The same without waiting when somebody else has a hand on it.
+pub(crate) fn delete_at_once(folder: &Path, number: u64) -> Result<(), Error> {
+    remove_all(folder, number, 1)
+}
+
+fn remove_all(folder: &Path, number: u64, tries: u32) -> Result<(), Error> {
     for ending in [KNOWN, HALF, PIECE] {
-        remove(&folder.join(name(number, ending)))?;
+        remove(&folder.join(name(number, ending)), tries)?;
     }
     Ok(())
 }
@@ -224,10 +233,9 @@ pub(crate) fn delete(folder: &Path, number: u64) -> Result<(), Error> {
 /// Takes the lock of a broadcast, which lasts as long as what it gives and ends with the process in any case.
 pub(crate) fn lock(folder: &Path) -> Result<File, Error> {
     let mut open = OpenOptions::new();
-    let file = open.write(true).create(true).truncate(false);
-    let file = file
-        .open(folder.join(LOCK))
-        .map_err(|why| Error::file(folder, why))?;
+    let open = open.write(true).create(true).truncate(false);
+    let path = folder.join(LOCK);
+    let file = patiently(|| open.open(&path)).map_err(|why| Error::file(folder, why))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err(Error::InUse {
@@ -254,12 +262,12 @@ pub(crate) fn delete_folder(folder: &Path) -> Result<(), Error> {
     }
     // Without its end the broadcast would look as if it went on, so that goes after the beginning.
     for name in [BEGIN, END, LAST] {
-        remove(&folder.join(name))?;
-        remove(&folder.join(format!("{name}{PART}")))?;
+        remove(&folder.join(name), TRIES)?;
+        remove(&folder.join(format!("{name}{PART}")), TRIES)?;
     }
     // On Windows an open file keeps its folder.
     drop(lock);
-    remove(&folder.join(LOCK))?;
+    remove(&folder.join(LOCK), TRIES)?;
     gone(patiently(|| fs::remove_dir(folder))).map_err(|why| Error::file(folder, why))
 }
 
@@ -273,14 +281,16 @@ pub(crate) fn is_there(path: &Path) -> Result<bool, Error> {
     patiently(|| path.try_exists()).map_err(|why| Error::file(path, why))
 }
 
-/// How often something is tried to which the access was denied, each time a millisecond later.
-const TRIES: u32 = 200;
-
 /// While somebody deletes a file, Windows denies everybody else the access to it, and says only then that it is
-/// not there. The same for a moment to a file that a virus scanner has just opened. Everywhere else a denial
-/// lasts, and then this costs only the moment.
-pub(crate) fn patiently<T>(mut access: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    for _ in 1..TRIES {
+/// not there. So there it is tried so often, each time a millisecond later. Everywhere else a denial lasts.
+const TRIES: u32 = if cfg!(windows) { 200 } else { 1 };
+
+pub(crate) fn patiently<T>(access: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    tried(TRIES, access)
+}
+
+fn tried<T>(times: u32, mut access: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 1..times {
         match access() {
             Err(why) if why.kind() == ErrorKind::PermissionDenied => {}
             result => return result,
@@ -316,7 +326,7 @@ pub(crate) fn names(folder: &Path) -> Result<Vec<String>, Error> {
         let names = fs::read_dir(folder)?.map(|it| Ok(it?.file_name().into_string().ok()));
         names.filter_map(io::Result::transpose).collect()
     };
-    match read() {
+    match patiently(read) {
         Err(gone) if gone.kind() == ErrorKind::NotFound => Ok(Vec::new()),
         names => names.map_err(|why| Error::file(folder, why)),
     }
@@ -362,8 +372,8 @@ fn write(path: &Path, what: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-fn remove(path: &Path) -> Result<(), Error> {
-    gone(patiently(|| fs::remove_file(path))).map_err(|why| Error::file(path, why))
+fn remove(path: &Path, tries: u32) -> Result<(), Error> {
+    gone(tried(tries, || fs::remove_file(path))).map_err(|why| Error::file(path, why))
 }
 
 /// Whoever wanted something away has it also when somebody else was faster.
@@ -387,7 +397,7 @@ mod tests {
     fn a_denied_access_is_tried_again_for_a_moment() {
         let after = |times, last: ErrorKind| {
             let mut tries = 0;
-            let result = patiently(|| {
+            let result = tried(5, || {
                 tries += 1;
                 let is_denied = tries <= times;
                 let why = if is_denied {
@@ -406,7 +416,7 @@ mod tests {
             (ErrorKind::StorageFull, 1)
         );
         let denied = ErrorKind::PermissionDenied;
-        assert_eq!(after(TRIES, denied), (denied, TRIES));
+        assert_eq!(after(9, denied), (denied, 5));
     }
 
     #[test]

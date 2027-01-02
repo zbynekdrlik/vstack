@@ -93,8 +93,9 @@ pub struct Setup<'a> {
 ///
 /// **After a crash** [`open`](Self::open) goes on with the same broadcast, and the time in it goes on by as much
 /// as has passed. [`last`](Self::last) has the last piece, whose two times say how the clock of the wall and
-/// the time in the broadcast belong together; a time before its end is that end. When there is no last one
-/// nobody has seen any, so this may begin again with the number [`first`](Self::first) and the time 0.
+/// the time in the broadcast belong together. When the time that comes out lies before the end of that piece,
+/// take its end. When there is no last one nobody has seen any, so this may begin again with the number
+/// [`first`](Self::first) and the time 0.
 ///
 /// **On the thread of the caller:** a call may take as long as the disk does, which has to have a piece
 /// before it is one. Every other call only keeps what it gets.
@@ -402,11 +403,14 @@ impl Writer {
         self.first
     }
 
-    /// The number of the next piece for who counts them: one more than that of the newest, and two more when
-    /// something is missing since then. That is so after a crash, after a piece that had to end, and when
-    /// pictures were left out. Nothing for a new broadcast, whose first number the caller has.
-    pub fn next_number(&self) -> Option<u64> {
-        let next = |newest| newest + 1 + u64::from(self.has_hole);
+    /// The number of the next piece for who counts them, when its key picture has the time `at_ms`: one more
+    /// than that of the newest, and two more when something is missing since then. That is so after a crash,
+    /// after a piece that had to end, when pictures were left out, and when nothing came for 10 s. Nothing for
+    /// a new broadcast, whose first number the caller has.
+    pub fn next_number(&self, at_ms: u32) -> Option<u64> {
+        let pause_ms = |piece: &Open| at_ms.saturating_sub(piece.last_ms());
+        let has_paused = self.open.back().map(pause_ms) >= Some(STOPPED_MS);
+        let next = |newest| newest + 1 + u64::from(self.has_hole || has_paused);
         self.newest.map(next).or(self.first)
     }
 

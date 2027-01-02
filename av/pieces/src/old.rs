@@ -47,7 +47,8 @@ pub(crate) fn delete(
         };
         let all = numbers.pieces.union(&numbers.halves);
         for &number in all.filter(|it| is_old(form::written(&folder, **it), keep)) {
-            if note(form::delete(&folder, number)) && numbers.pieces.contains(&number) {
+            // The next time comes with the next piece, so there is no need to wait for anybody.
+            if note(form::delete_at_once(&folder, number)) && numbers.pieces.contains(&number) {
                 gone += 1;
             }
         }
