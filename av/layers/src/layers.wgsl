@@ -178,6 +178,7 @@ const SOFT_LIGHT = 6u;
 const DODGE = 7u;
 const BURN = 8u;
 const DIFFERENCE = 9u;
+const SUM = 10u;
 
 // How light a colour is. The same as in Resolume Arena.
 const LIGHT = vec3f(0.3, 0.59, 0.11);
@@ -686,6 +687,9 @@ fn mixed(blend: u32, below: vec3f, above: vec3f) -> vec3f {
         }
         case DIFFERENCE: {
             return abs(below - above);
+        }
+        case SUM: {
+            return min(below + above, vec3f(1.0));
         }
         default: {
             return above;

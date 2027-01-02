@@ -135,13 +135,14 @@ pub enum MaskBy {
 
 /// What a layer does with what is under it. Those from `Lighten` on read it, so each costs a copy of what
 /// lies there. They are the ones of the W3C (Compositing and Blending Level 1), and Resolume Arena has the
-/// same; only the soft light is Arena's.
+/// same; only the soft light and the sum are Arena's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Blend {
     /// Covers it.
     #[default]
     Over,
-    /// Is added to it. So is what it covers: two halves of a fade are exactly the whole.
+    /// Is added to it. So is what it covers: two halves of a fade are exactly the whole. For "Add" of Resolume Arena
+    /// it is [`Sum`](Blend::Sum).
     Add,
     /// Is added to what is left up to white. The result covers as much as with `Over`.
     Screen,
@@ -160,6 +161,10 @@ pub enum Blend {
     Burn,
     /// How far both are from each other.
     Difference,
+    /// Both are added, up to white. This is "Add" of Resolume Arena: a layer with a share goes so far towards the sum
+    /// that is cut at white already, so over a bright picture a faint one takes something away, where
+    /// [`Add`](Blend::Add) makes it white.
+    Sum,
 }
 
 impl Blend {
@@ -173,7 +178,8 @@ impl Blend {
             | Blend::SoftLight
             | Blend::Dodge
             | Blend::Burn
-            | Blend::Difference => true,
+            | Blend::Difference
+            | Blend::Sum => true,
         }
     }
 }
