@@ -3,7 +3,7 @@
 
 use crate::unpack::{bc1, bc3};
 use crate::write::{Loop, alike, plain, with_head};
-use crate::{Facts, Film, Kind, Picture, Player, movie};
+use crate::{Facts, Film, Kind, Order, Part, Picture, Player, movie};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -906,4 +906,270 @@ fn a_loop_that_is_not_there_is_told() {
             .contains("film-source-nowhere.mov")
     );
     assert!(!player.is_ready() && player.facts().is_none());
+}
+
+fn part(from: f64, to: impl Into<Option<f64>>) -> Part {
+    Part {
+        from,
+        to: to.into(),
+        order: Order::Forward,
+    }
+}
+
+/// The pictures of a part of the loop of 100, ten in a second, and what is told of it.
+fn of_hundred(file: &Temporary, part: Part) -> (Vec<u32>, Facts, Result<(), String>) {
+    let mut film = Film::open(&file.0, CANVAS).unwrap();
+    let told = film.only(part);
+    let facts = film.facts();
+    let mut picture = Picture::default();
+    let pictures = (0..facts.count as u64).map(|number| {
+        film.read(number, &mut picture).unwrap();
+        picture.words[0] >> 16
+    });
+    (pictures.collect(), facts, told)
+}
+
+#[test]
+fn a_part_of_a_film_is_a_film() {
+    let file = Temporary::new("part", &hundred().bytes());
+    for (from, to, first, count) in [
+        (0.0, None, 0, 100),
+        (0.0, Some(10.0), 0, 100),
+        (2.0, Some(5.0), 20, 30),
+        (9.7, None, 97, 3),
+        // What is beyond the film is not there.
+        (-3.0, Some(0.4), 0, 4),
+        (9.0, Some(1e9), 90, 10),
+        (f64::NEG_INFINITY, Some(f64::INFINITY), 0, 100),
+        // Of a picture at its edge the larger half is in it or not.
+        (2.04, Some(5.06), 20, 31),
+        (2.06, Some(5.04), 21, 29),
+        // Less than a picture is the one that it is in.
+        (2.06, Some(2.09), 20, 1),
+        (2.01, Some(2.04), 20, 1),
+        (2.08, Some(2.14), 21, 1),
+        (9.98, None, 99, 1),
+        (-1.0, Some(0.01), 0, 1),
+    ] {
+        let (pictures, facts, told) = of_hundred(&file, part(from, to));
+        let wanted: Vec<u32> = (first..first + count).collect();
+        assert_eq!(pictures, wanted, "{from} {to:?}");
+        assert_eq!(facts.count, count as usize, "{from} {to:?}");
+        // Each picture is on as long as in the whole film.
+        assert!((facts.seconds - f64::from(count) / 10.0).abs() < 1e-9);
+        assert_eq!(told, Ok(()), "{from} {to:?}");
+    }
+    let whole = Film::open(&file.0, CANVAS).unwrap().facts();
+    assert_eq!(
+        of_hundred(&file, Part::default()).1,
+        whole,
+        "to the last bit"
+    );
+}
+
+/// A time is rarely a number that a computer has: one that is meant as the start of a picture can
+/// be a hair before it or behind it.
+#[test]
+fn a_part_has_the_pictures_it_is_said_with() {
+    for rate in [23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0] {
+        for count in [2, 100, 107_892] {
+            let film = Facts {
+                size: [16, 16],
+                kind: Kind::Bc1,
+                count,
+                seconds: count as f64 / rate,
+            };
+            for first in (0..count - 1).step_by(1 + count / 1000) {
+                for hair in [-1e-9, 0.0, 1e-9] {
+                    let [from, to] = [first, first + 2].map(|at| at as f64 / rate + hair);
+                    let (pictures, told) = part(from, to).pictures(&film);
+                    let said = format!("{rate} {count} {first} {hair}");
+                    assert_eq!((pictures, told), (first..first + 2, Ok(())), "{said}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_part_plays_backwards() {
+    let file = Temporary::new("backwards", &hundred().bytes());
+    let backwards = |part| Part {
+        order: Order::Backward,
+        ..part
+    };
+    let (pictures, facts, told) = of_hundred(&file, backwards(Part::default()));
+    assert!(pictures.into_iter().eq((0..100).rev()));
+    assert_eq!((facts.count, facts.seconds, told), (100, 10.0, Ok(())));
+    let (pictures, ..) = of_hundred(&file, backwards(part(2.0, 5.0)));
+    assert!(pictures.into_iter().eq((20..50).rev()));
+    // And then it begins again.
+    let mut film = Film::open(&file.0, CANVAS).unwrap();
+    film.only(backwards(part(2.0, 5.0))).unwrap();
+    let mut picture = Picture::default();
+    for (number, wanted) in [(29, 20), (30, 49), (31, 48), (3_000_000_029, 20)] {
+        film.read(number, &mut picture).unwrap();
+        assert_eq!(picture.words[0] >> 16, wanted, "{number}");
+    }
+}
+
+/// Neither end comes twice, not when it turns and not when it begins again.
+#[test]
+fn a_part_plays_there_and_back() {
+    let file = Temporary::new("there-and-back", &hundred().bytes());
+    let there_and_back = |part| Part {
+        order: Order::ThereAndBack,
+        ..part
+    };
+    let (pictures, facts, told) = of_hundred(&file, there_and_back(Part::default()));
+    assert!(pictures.into_iter().eq((0..100).chain((1..99).rev())));
+    assert_eq!((facts.count, told), (198, Ok(())));
+    assert!((facts.seconds - 19.8).abs() < 1e-9);
+    for (to, wanted) in [
+        (2.4, &[20, 21, 22, 23, 22, 21][..]),
+        (2.3, &[20, 21, 22, 21]),
+        (2.2, &[20, 21]),
+        (2.1, &[20]),
+    ] {
+        let (pictures, facts, _) = of_hundred(&file, there_and_back(part(2.0, to)));
+        assert_eq!(pictures, wanted);
+        assert!((facts.seconds - wanted.len() as f64 / 10.0).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn where_nothing_of_a_film_is_the_nearest_picture_stands() {
+    let file = Temporary::new("nothing", &hundred().bytes());
+    for (from, to, nearest, why) in [
+        (10.0, None, 99, "from 10 s to the end"),
+        (12.0, Some(14.0), 99, "from 12 s to 14 s"),
+        (f64::INFINITY, None, 99, "from inf s to the end"),
+        (-4.0, Some(-2.0), 0, "from -4 s to -2 s"),
+        (-4.0, Some(0.0), 0, "from -4 s to 0 s"),
+        (5.0, Some(5.0), 50, "from 5 s to 5 s"),
+        (5.0, Some(3.0), 50, "from 5 s to 3 s"),
+        (f64::NAN, None, 0, "from NaN s to the end"),
+        (5.0, Some(f64::NAN), 50, "from 5 s to NaN s"),
+    ] {
+        for order in [Order::Forward, Order::Backward, Order::ThereAndBack] {
+            let part = Part {
+                order,
+                ..part(from, to)
+            };
+            let (pictures, facts, told) = of_hundred(&file, part);
+            assert_eq!(pictures, [nearest], "{part:?}");
+            assert!((facts.seconds - 0.1).abs() < 1e-9, "{part:?}");
+            let wanted = format!("there is no picture in the part {why}: the film has 10 s");
+            assert_eq!(told, Err(wanted));
+        }
+    }
+}
+
+/// It has one picture, and it is always on.
+#[test]
+fn a_part_of_a_photo_is_the_photo() {
+    let file = striped("part", [48, 36]);
+    let mut film = Film::open(&file.0, CANVAS).unwrap();
+    let whole = film.facts();
+    for part in [part(3.0, 5.0), part(5.0, 3.0), part(f64::NAN, None)] {
+        let part = Part {
+            order: Order::ThereAndBack,
+            ..part
+        };
+        assert_eq!((film.only(part), film.facts()), (Ok(()), whole));
+    }
+}
+
+/// It reads ahead over the seam, from behind and over the turn: nothing is late at any.
+#[test]
+fn a_part_goes_round_in_every_order() {
+    let file = Temporary::new("round", &hundred().bytes());
+    for (order, round) in [
+        (Order::Forward, &[20, 21, 22, 23, 24, 25, 26][..]),
+        (Order::Backward, &[26, 25, 24, 23, 22, 21, 20]),
+        (
+            Order::ThereAndBack,
+            &[20, 21, 22, 23, 24, 25, 26, 25, 24, 23, 22, 21],
+        ),
+    ] {
+        let part = Part {
+            order,
+            ..part(2.0, 2.7)
+        };
+        let mut player = Player::open_part(&file.0, CANVAS, part).unwrap();
+        until("it is never ready", || player.is_ready());
+        assert_eq!(player.facts().unwrap().count, round.len());
+        for (step, wanted) in (0..30).zip(round.iter().cycle()) {
+            until("no picture comes", || {
+                player.is_ready() && (step == 0 || player.has_next())
+            });
+            assert!(player.go(f64::from(step) / 10.0 + 0.01));
+            assert_eq!(number(&player), Some(*wanted), "{order:?} {step}");
+        }
+        assert_eq!((player.missed(), player.trouble()), (0, None));
+    }
+}
+
+#[test]
+fn a_part_with_nothing_in_it_is_told_by_the_player() {
+    let file = Temporary::new("empty-part", &hundred().bytes());
+    let mut player = Player::open_part(&file.0, CANVAS, part(12.0, 14.0)).unwrap();
+    until("it is never ready", || player.is_ready());
+    let why = player.trouble().unwrap().to_string();
+    let name = file.0.display();
+    assert_eq!(
+        why,
+        format!("{name}: there is no picture in the part from 12 s to 14 s: the film has 10 s")
+    );
+    player.go(0.0);
+    assert_eq!(number(&player), Some(99));
+    assert_eq!(player.trouble(), Some(&why[..]), "it stays");
+}
+
+/// The length of a film is such a number as well.
+#[test]
+fn a_part_from_the_end_of_a_film_has_nothing_in_it() {
+    for rate in [23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0] {
+        for count in 1..2000 {
+            let seconds = count as f64 / rate;
+            let film = Facts {
+                size: [16, 16],
+                kind: Kind::Bc1,
+                count,
+                seconds,
+            };
+            let (pictures, told) = part(seconds, None).pictures(&film);
+            assert_eq!(pictures, count - 1..count, "{rate} {count}");
+            assert!(told.is_err(), "{rate} {count}");
+        }
+    }
+}
+
+#[test]
+fn a_time_in_the_trouble_of_a_part_can_be_read() {
+    let film = Facts {
+        size: [16, 16],
+        kind: Kind::Bc1,
+        count: 250,
+        seconds: 250.0 / 29.97,
+    };
+    let (_, told) = part(1e3 / 30.0, None).pictures(&film);
+    let why = "there is no picture in the part from 33.333 s to the end: the film has 8.342 s";
+    assert_eq!(told, Err(why.to_string()));
+}
+
+/// Somebody has to find it in the file.
+#[test]
+fn a_damaged_picture_of_a_part_has_its_number_in_the_film() {
+    let mut film = hundred();
+    film.pictures[23] = with_head(Kind::Bc1, false, &[1, 2, 3]);
+    let file = Temporary::new("damaged-part", &film.bytes());
+    let mut film = Film::open(&file.0, CANVAS).unwrap();
+    film.only(Part {
+        order: Order::Backward,
+        ..part(2.0, 3.0)
+    })
+    .unwrap();
+    let why = film.read(6, &mut Picture::default()).unwrap_err();
+    assert_eq!(why, "picture 23 is damaged");
 }
