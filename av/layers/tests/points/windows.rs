@@ -238,6 +238,15 @@ fn lengths(card: &Card, [left, top]: [f32; 2], times: f32) -> Vec<(&'static str,
         }),
         ..Default::default()
     };
+    let round = Look {
+        sweep: Some(Sweep {
+            angle: 37.0,
+            power: 3.0,
+            least: 0.1,
+            middle: [0.5, 0.4],
+        }),
+        ..Default::default()
+    };
     let corners = Look {
         vignette: Some(Vignette {
             rim: Rim::Corners {
@@ -312,6 +321,7 @@ fn lengths(card: &Card, [left, top]: [f32; 2], times: f32) -> Vec<(&'static str,
         ("soft", one(0.0, edges)),
         ("soft and turned", one(30.0, edges)),
         ("with corners", one(30.0, corners)),
+        ("with a light that goes round", one(30.0, round)),
     ]
 }
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Cut, Picture, Rim, Vignette};
+use crate::{Cut, Picture, Rim, Sweep, Vignette};
 use bytemuck::Zeroable;
 
 const CANVAS: [f32; 2] = [64.0, 32.0];
@@ -394,6 +394,56 @@ fn a_vignette_lies_where_it_says() {
     };
     let small = Dimmed::of(&small, [1e-3, 0.9e-3]);
     assert_eq!((small.middle, small.half), ([0.0, AWAY], [1e-3, 1.0]));
+}
+
+#[test]
+fn a_light_goes_around_where_it_says() {
+    let good = Sweep {
+        angle: 450.0,
+        power: 3.0,
+        least: 0.1,
+        middle: [0.5, 0.5],
+    };
+    let wanted = Swept {
+        middle: [0.0; 2],
+        angle: 0.25,
+        power: 3.0,
+        least: 0.1,
+        rest: 0.0,
+    };
+    assert_eq!(Swept::of(&good, [20.0, 10.0]), wanted);
+    let aside = Sweep {
+        middle: [-1.0, 0.75],
+        power: -2.0,
+        ..good
+    };
+    let wanted = Swept {
+        middle: [-60.0, 5.0],
+        power: 0.0,
+        ..wanted
+    };
+    assert_eq!(Swept::of(&aside, [20.0, 10.0]), wanted);
+    for wrong in [
+        Sweep {
+            angle: f32::NEG_INFINITY,
+            ..good
+        },
+        Sweep {
+            power: f32::NAN,
+            ..good
+        },
+        Sweep {
+            least: f32::INFINITY,
+            ..good
+        },
+        // This has an end, but not in points.
+        Sweep {
+            middle: [0.5, f32::MAX],
+            ..good
+        },
+    ] {
+        assert_eq!(Swept::of(&wrong, [20.0, 10.0]), Swept::NONE, "{wrong:?}");
+    }
 }
 
 #[test]
