@@ -194,6 +194,51 @@ fn a_light_comes_after_the_bloom_and_before_the_scatter() {
     assert_eq!(at(Look { scatter, ..half }), [204, 204, 204, 255]);
 }
 
+/// It covers something only as far as it is there. What is black and covers would be a dark halo.
+#[test]
+fn the_bloom_goes_with_the_light() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let square = card.picture([64, 32], Form::Straight, |x, y| {
+        let is_in = (24..40).contains(&x) && (8..24).contains(&y);
+        if is_in { WHITE } else { [0; 4] }
+    });
+    let bloom = Some(Bloom {
+        from: 0.0,
+        knee: 0.0,
+        blur: 6.0,
+        share: 1.0,
+    });
+    for spills in [false, true] {
+        let draw = |sweep| {
+            let look = Look {
+                bloom,
+                spills,
+                ..swept(sweep)
+            };
+            let one = Layer {
+                look,
+                ..layer(square.clone(), ALL)
+            };
+            card.draw(Ground::Nothing, &[one])
+        };
+        let plain = draw(None);
+        // So short a trail that only the least is left: nothing, and a half.
+        let [dark, half] = [0.0, 0.5].map(|least| draw(sweep(0.0, 1e4, least)));
+        // Beside the square, above it and below it, and not at the edge of the light.
+        for (x, y) in [(42, 10), (42, 20), (21, 10), (21, 20), (30, 6), (30, 26)] {
+            let [light, _, _, covers] = plain.at(x, y);
+            assert!(light > 20 && covers == light, "{x} {y}: {light} {covers}");
+            dark.is(x, y, [0; 4]);
+            let light = (f32::from(light) / 2.0).round() as u8;
+            half.is(x, y, [light; 4]);
+        }
+        // The picture itself covers as before.
+        dark.is(36, 20, BLACK);
+        half.is(36, 20, [128, 128, 128, 255]);
+    }
+}
+
 /// The points of the picture lie elsewhere then, but not the edge of the light.
 #[test]
 fn a_light_is_not_scattered() {
