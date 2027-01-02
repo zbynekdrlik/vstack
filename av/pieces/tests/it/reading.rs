@@ -43,13 +43,11 @@ fn what_cannot_be_read_stands_in_nobodys_way() {
     }
     fs::write(dir.path().join("note"), "").unwrap();
     fs::create_dir(dir.path().join("empty")).unwrap();
-    fs::write(
-        dir.path().join("a/broadcast.json"),
-        "{\"form\":2,\"parts\":[]}",
-    )
-    .unwrap();
-    fs::write(dir.path().join("b/broadcast.json"), "{\"form\":1}").unwrap();
-    fs::create_dir_all(dir.path().join("d/broadcast.json")).unwrap();
+    // As the crate does it, so that Windows has the same signs between the names.
+    let [a, b, d] = ["a", "b", "d"].map(|it| dir.path().join(it).join("broadcast.json"));
+    fs::write(&a, "{\"form\":2,\"parts\":[]}").unwrap();
+    fs::write(&b, "{\"form\":1}").unwrap();
+    fs::create_dir_all(&d).unwrap();
     let reader = Reader::new(dir.path());
     let mut found = reader.broadcasts().unwrap();
     assert_eq!(found.len(), 4);
@@ -59,14 +57,10 @@ fn what_cannot_be_read_stands_in_nobodys_way() {
         .map(|it| it.unwrap_err().to_string())
         .collect();
     why.sort();
-    let (a, b) = (
-        dir.path().join("a/broadcast.json"),
-        dir.path().join("b/broadcast.json"),
-    );
     assert_eq!(why[0], format!("{} has the unknown form 2", a.display()));
     assert!(why[1].starts_with(&format!("{} cannot be read: missing field", b.display())));
 
-    assert!(why[2].starts_with(&dir.path().join("d/broadcast.json").display().to_string()));
+    assert!(why[2].starts_with(&d.display().to_string()));
     // The folder itself is none.
     assert!(Reader::new(dir.path().join("note")).broadcasts().is_err());
 
