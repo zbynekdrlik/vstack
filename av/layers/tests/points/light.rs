@@ -800,6 +800,7 @@ fn what_cannot_shine_changes_nothing() {
         bloom(-f32::INFINITY, 0.0, 8.0, 1.0),
         bloom(0.5, f32::INFINITY, 8.0, 1.0),
         bloom(0.2, 0.0, f32::INFINITY, 1.0),
+        bloom(0.2, 0.0, f32::NAN, 1.0),
         bloom(1.0, 0.0, 8.0, 1.0),
         bloom(1.5, 0.3, 8.0, 1.0),
     ] {
@@ -809,12 +810,23 @@ fn what_cannot_shine_changes_nothing() {
         }];
         assert!(card.draw(Ground::Black, &layers).0 == plain.0, "{look:?}");
     }
-    // A blur that is no number is none.
-    for blur in [-3.0, f32::NAN] {
+}
+
+/// Its light stays where it is then, and white with more light is white.
+#[test]
+fn a_bloom_that_goes_nowhere_stays_on_its_points() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let plain = card.draw(Ground::Black, &[layer(square(card, BLACK), ALL)]);
+    for blur in [0.0, -3.0] {
         let layers = [Layer {
             look: bloom(0.5, 0.0, blur, 1.0),
             ..layer(square(card, BLACK), ALL)
         }];
-        assert!(card.draw(Ground::Black, &layers).0 == plain.0, "{blur}");
+        let seen = card.draw(Ground::Black, &layers);
+        // Cards do not reckon to the last digit where a point lies, so a hair of it can lie on the next one.
+        let far = seen.0.iter().flatten().zip(plain.0.iter().flatten());
+        let far = far.map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(far <= Some(1), "{blur}: {far:?}");
     }
 }
