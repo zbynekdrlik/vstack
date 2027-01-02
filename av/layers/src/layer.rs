@@ -368,9 +368,10 @@ pub enum Curve {
 /// `angle`, in parts of the picture. With `x` to the right and `y` down, both from 0 to 1 over the picture, the phase
 /// of a curve is `along + steep * ((1 - y) * cos(angle) - x * sin(angle) + high / 2 * sin(angle) * cos(angle))`.
 ///
-/// The layer stays where it is, and so does what lies on it: its mask, its soft edges, its vignette. In one that is
-/// blurred or coarse a point comes from no further than from the edge of the layer, and in one that
-/// [spills](Look::spills) there is nothing beside it. With a number that is none or has no end, or in a picture without
+/// The layer stays where it is, and so does what lies on it: its mask, its soft edges, its vignette. What is made of the
+/// layer goes no further than it: in one that is blurred or coarse a point comes from no further than from the edge of
+/// the layer, and a point from beside it brings no light of a [`Bloom`]. In one that [spills](Look::spills) there is
+/// nothing beside it. With a number that is none or has no end, or in a picture without
 /// a size, nothing is done.
 ///
 /// This is Wave Warp of Resolume Arena: `angle` is its angle with the other sign, `high` is its height, `goes_on` its
@@ -397,7 +398,8 @@ pub struct Wave {
 }
 
 /// Moves each of the three colours to the right. What leaves the picture at one side comes in at the other, but not
-/// in a layer that [spills](Look::spills): nothing is beside that. A point covers as much as the most of its three
+/// in a layer that [spills](Look::spills): nothing is beside that. In one that is blurred or coarse a colour comes from
+/// no further than from the edge of the layer, as in a [`Wave`]. A point covers as much as the most of its three
 /// colours did. With a number that is none or has no end, or in a picture without a size, nothing is done.
 ///
 /// This is Shift RGB of Resolume Arena across.
@@ -405,7 +407,8 @@ pub struct Wave {
 pub struct Apart {
     /// How far red, green and blue are moved, in parts of the width of the picture. Less than 0 is to the left.
     pub right: [f32; 3],
-    /// Where the sides of the picture are on the layer, as for a [`Wave`].
+    /// Where the sides of the picture are on the layer, as for a [`Wave`]. With a wave too it is the same picture, so
+    /// both say the same.
     pub at: Cut,
 }
 

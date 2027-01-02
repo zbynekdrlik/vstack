@@ -56,6 +56,8 @@ struct Layer {
     most: vec2f,
     // How much more vivid its dull colours become, or how much less its full ones.
     vibrance: f32,
+    // There is nothing beside it, in place of its edge.
+    spills: u32,
     palette: array<vec4f, 9>,
 }
 
@@ -464,15 +466,10 @@ fn moved(wave: Waved, at: vec2f) -> vec2f {
 fn beside(layer: Layer, at: vec2f, right: f32) -> vec2f {
     let left = layer.aside.left;
     let wide = layer.aside.wide;
-    if layer.beyond > 0.0 {
-        // There is nothing beside what spills.
+    if layer.spills != 0u {
         return vec2f(at.x - right, at.y);
     }
-    // The middle of a point whose half lies on the picture can lie beside it, and would be on the other side then.
-    let half = abs(wide) * 0.5;
-    let inside = max(half - layer.grain.x * 0.5, 0.0);
-    let own = clamp(at.x - left - wide * 0.5, -inside, inside) + wide * 0.5;
-    return vec2f(left + fract((own - right) / wide) * wide, at.y);
+    return vec2f(left + fract((at.x - left - right) / wide) * wide, at.y);
 }
 
 // Three numbers from 0 to 1 by chance, for a point of the layer (PCG3D of Jarzynski and Olano).
@@ -503,8 +500,7 @@ fn painted(number: u32, place: vec2f, at: vec2f) -> vec4f {
         if is_waved {
             from_ = moved(layer.waved, place);
         }
-        if layer.beyond > 0.0 {
-            // There is nothing beside what spills.
+        if layer.spills != 0u {
             covers = inside_of(vec4f(layer.half_ + from_, layer.half_ - from_), layer.grain);
         } else if is_waved && layer.waved.goes_on == 0u {
             let far = from_ - layer.waved.middle;
@@ -562,6 +558,11 @@ fn seen(number: u32, at: vec2f) -> vec4f {
     }
     if layer.kind == SHADOW {
         return layer.colour * shown(layer, from_).a * strength;
+    }
+    if MOVES {
+        // The middle of a point of which an edge leaves a part can lie beside the layer, and what is there is not its own.
+        let inside = max(layer.half_ - layer.grain * 0.5, vec2f());
+        from_ = clamp(from_, -inside, inside);
     }
     var point: vec4f;
     if MOVES && layer.aside.wide != 0.0 {

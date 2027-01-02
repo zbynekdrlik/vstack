@@ -122,7 +122,8 @@ pub struct Composer {
 
 impl Composer {
     /// `size` is that of the target, in points. A `format` with "srgb" is refused, because it would
-    /// change the numbers on the way.
+    /// change the numbers on the way. The programs of the card are made in threads, so an error there goes to the
+    /// handler of the device and not into an error scope of the caller.
     pub fn new(
         device: &wgpu::Device,
         size: [u32; 2],

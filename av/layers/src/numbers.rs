@@ -59,7 +59,8 @@ pub struct Raw {
     pub least: [f32; 2],
     pub most: [f32; 2],
     pub vibrance: f32,
-    pub rest: [f32; 3],
+    pub spills: u32,
+    pub rest: [f32; 2],
     pub palette: [[f32; 4]; Palette::MOST],
 }
 
@@ -996,7 +997,8 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
         } else {
             0.0
         },
-        rest: [0.0; 3],
+        spills: u32::from(look.spills),
+        rest: [0.0; 2],
         palette: palette.map(four),
     })
 }
