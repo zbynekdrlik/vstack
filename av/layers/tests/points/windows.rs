@@ -358,6 +358,39 @@ fn a_blur_goes_as_far_down_as_across_when_the_scales_are_not_the_same() {
     }
 }
 
+/// The light is as fine as the finer side, so several of its points lie on one of the target on the other.
+#[test]
+fn a_thin_light_is_seen_when_the_scales_are_not_the_same() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let window = Window {
+        from: [0.0, 0.0, 16.0, 16.0],
+        to: [0.0, 0.0, 64.0, 16.0],
+    };
+    let look = Look {
+        bloom: Some(Bloom {
+            from: 0.5,
+            knee: 0.0,
+            blur: 0.0,
+            share: 0.8,
+        }),
+        ..Default::default()
+    };
+    for line in 32..36 {
+        let picture = card.picture([64, 64], Form::Opaque, |_, y| match y == line {
+            true => WHITE,
+            false => BLACK,
+        });
+        let one = Layer {
+            look,
+            ..layer(picture, place(0.0, 0.0, 16.0, 16.0))
+        };
+        let seen = card.windows(Ground::Black, &[(window, &[one])]);
+        // A quarter of the point, and 0.8 times a half of a quarter of light.
+        seen.is(30, 8, [89, 89, 89, 255]);
+    }
+}
+
 #[test]
 fn a_window_of_the_same_size_is_that_part_of_the_whole() {
     let card = card();

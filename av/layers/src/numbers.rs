@@ -624,6 +624,19 @@ mod tests {
     }
 
     #[test]
+    fn light_has_half_as_many_points_as_a_blur() {
+        for (blur, finest, blurred, light) in [
+            (48.0, 1.0, Some(4.0), 8.0),
+            (6.0, 1.0, Some(1.0), 1.0),
+            (6.0, 0.25, Some(0.5), 1.0),
+            (0.0, 0.25, None, 0.25),
+        ] {
+            assert_eq!(smaller(blur, finest), blurred);
+            assert_eq!(duller(blur, finest), light);
+        }
+    }
+
+    #[test]
     fn no_point_of_a_picture_is_left_out() {
         let of = |width: f32, height: f32| {
             let mut raw = Raw::zeroed();

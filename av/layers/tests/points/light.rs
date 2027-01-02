@@ -238,6 +238,26 @@ fn light_goes_as_far_as_it_says() {
     }
 }
 
+/// However much of its picture a layer shows, its light is made once.
+#[test]
+fn light_ends_also_where_there_are_no_sizes() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    for far in [1e-30, 1e30, 1e38] {
+        let layers = [Layer {
+            look: bloom(0.2, 0.0, 40.0, 1.0),
+            cut: Cut {
+                left: -far,
+                top: 0.0,
+                right: far,
+                bottom: 1.0,
+            },
+            ..flat(grey(204))
+        }];
+        card.draw(Ground::Black, &layers);
+    }
+}
+
 /// Of a layer that is much larger than the canvas only the light that is seen is made.
 #[test]
 fn the_light_of_a_large_layer_lies_where_it_should() {
@@ -304,6 +324,67 @@ fn a_thin_line_shines_however_far_its_light_goes() {
         let sum: f32 = beside.map(|x| f32::from(seen.at(x, 16)[0])).sum();
         let all = 255.0 * 0.5 * 40.0 / 16.0;
         assert!((all * 0.6..all * 1.1).contains(&sum), "{blur}: {sum}");
+    }
+}
+
+/// Or the light would go on and off while a layer grows slowly, because a thin line lies between the points
+/// that are read.
+#[test]
+fn the_light_of_a_thin_line_does_not_blink_while_its_layer_grows() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let line = card.picture([64, 32], Form::Opaque, |x, _| {
+        if x == 32 { grey(180) } else { BLACK }
+    });
+    for (blur, share) in [
+        (0.0, 0.5),
+        (6.0, 2.0),
+        (12.0, 4.0),
+        (24.0, 8.0),
+        (96.0, 40.0),
+    ] {
+        let light = |width| {
+            let sum = |look| {
+                let layers = [Layer {
+                    look,
+                    ..layer(line.clone(), place(0.0, 0.0, width, 32.0))
+                }];
+                let seen = card.draw(Ground::Black, &layers);
+                (0..64).map(|x| f32::from(seen.at(x, 16)[0])).sum::<f32>()
+            };
+            // The line is as much wider as its layer.
+            (sum(bloom(0.5, 0.0, blur, share)) - sum(Look::default())) / width
+        };
+        let seen: Vec<f32> = (0..48)
+            .map(|step| light(52.0 + step as f32 * 0.25))
+            .collect();
+        let (least, most) = seen.iter().fold((f32::MAX, 0.0_f32), |(least, most), one| {
+            (least.min(*one), most.max(*one))
+        });
+        assert!(least > 0.7 * most, "{blur}: {least} {most}, {seen:?}");
+    }
+}
+
+#[test]
+fn the_light_of_a_thin_line_does_not_blink_while_it_goes_further() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let line = card.picture(
+        [64, 32],
+        Form::Opaque,
+        |x, _| if x == 32 { WHITE } else { BLACK },
+    );
+    let seen: Vec<f32> = (0..64)
+        .map(|step| {
+            let layers = [Layer {
+                look: bloom(0.5, 0.0, 24.0 + step as f32 * 0.25, 24.0),
+                ..layer(line.clone(), ALL)
+            }];
+            f32::from(card.draw(Ground::Black, &layers).at(36, 16)[0])
+        })
+        .collect();
+    for pair in seen.windows(2) {
+        assert!((pair[0] - pair[1]).abs() <= 0.15 * pair[0], "{seen:?}");
     }
 }
 
