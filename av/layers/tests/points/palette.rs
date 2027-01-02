@@ -117,7 +117,7 @@ fn a_palette_leaves_what_a_picture_covers() {
     }
 }
 
-/// After hue and tint, before saturation, contrast, brightness and invert.
+/// After hue, vivid and tint, before saturation, contrast, brightness and invert.
 #[test]
 fn a_palette_has_its_place_among_the_others() {
     let card = card();
@@ -132,6 +132,15 @@ fn a_palette_has_its_place_among_the_others() {
                 ..blue_red
             },
             [102, 0, 153, 255],
+        ),
+        // Red without its colour is the middle grey.
+        (
+            RED,
+            Look {
+                vivid: 0.0,
+                ..blue_red
+            },
+            [128, 0, 128, 255],
         ),
         // A tint in grey makes the way to the last colour shorter. There it ends.
         (
@@ -158,6 +167,14 @@ fn a_palette_has_its_place_among_the_others() {
                 ..blue_red
             },
             grey(77),
+        ),
+        (
+            BLACK,
+            Look {
+                contrast: 0.5,
+                ..blue_red
+            },
+            [64, 64, 191, 255],
         ),
         (
             BLACK,
@@ -234,7 +251,7 @@ fn a_palette_has_two_to_nine_colours() {
         let made = Palette::new(&vec![[0.5; 3]; count]);
         assert_eq!(made.is_ok(), (2..=9).contains(&count), "{count}");
     }
-    for bad in [f32::NAN, f32::INFINITY] {
+    for bad in [f32::NAN, f32::INFINITY, -0.01, 1.01] {
         for at in 0..3 {
             let mut colours = [[0.5; 3]; 3];
             colours[at][at] = bad;
