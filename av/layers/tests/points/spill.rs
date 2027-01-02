@@ -123,6 +123,106 @@ fn what_spills_is_as_with_nothing_around_the_picture() {
     }
 }
 
+/// Inside of it a layer is as it would be without spilling, in every fine line, whatever the lengths are.
+#[test]
+fn what_spills_is_as_sharp_as_it_was() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let board = card.picture([16, 16], Form::Opaque, |x, y| match (x + y) % 2 {
+        0 => [120, 120, 120, 255],
+        _ => BLACK,
+    });
+    // Its light begins above what is there, so nothing of the picture changes.
+    let dark = |blur| Look {
+        bloom: light(blur).bloom.map(|one| Bloom {
+            from: 0.9,
+            knee: 0.0,
+            ..one
+        }),
+        ..light(blur)
+    };
+    let grid = |step| Look {
+        coarse: Some(Coarse {
+            across: step,
+            down: 0.0,
+            step,
+            width: 1.0,
+        }),
+        ..coarse()
+    };
+    for (what, look, far) in [
+        ("a light of 4.5", dark(4.5), 0),
+        ("a light of 0.5", dark(0.5), 0),
+        ("a light of 2.25", dark(2.25), 0),
+        ("a blur of 0.5", blur(0.5), 1),
+        ("a blur of 1.3", blur(1.3), 2),
+        ("a grid of 2.25", grid(2.25), 3),
+        ("a grid of 1.1", grid(1.1), 2),
+    ] {
+        // One point of the canvas is so many of the target. Each point of the picture is one of those.
+        for times in [1, 2, 3, 5, 7] {
+            let long = 16.0 / times as f32;
+            let window = Window {
+                from: [0.0, 0.0, 64.0 / times as f32, 32.0 / times as f32],
+                to: [0.0, 0.0, 64.0, 32.0],
+            };
+            let at = place(24.0 / times as f32, 8.0 / times as f32, long, long);
+            let [inside, spilt] = [false, true].map(|spills| {
+                let one = Layer {
+                    look: Look { spills, ..look },
+                    ..layer(board.clone(), at)
+                };
+                card.windows(Ground::Nothing, &[(window, &[one])])
+            });
+            let far = (far * times).min(7);
+            for y in 8 + far..24 - far {
+                for x in 24 + far..40 - far {
+                    let (a, b) = (inside.at(x, y), spilt.at(x, y));
+                    let near = a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1);
+                    assert!(near, "{what}, {times}: ({x}, {y}) is {b:?} and not {a:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The same number is the same chance, also when there is more around the layer.
+#[test]
+fn what_spills_is_scattered_as_it_was() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let [inside, spilt] = [0.0, 5.0].map(|blur| {
+        let look = Look {
+            scatter: Some(Scatter {
+                across: 0.0,
+                down: 0.0,
+                grey: [0.0; 2],
+                light: [0.2, 1.0],
+                seed: 4,
+            }),
+            ..light(blur)
+        };
+        let one = Layer {
+            look: Look {
+                bloom: look.bloom.map(|one| Bloom {
+                    from: 0.9,
+                    knee: 0.0,
+                    ..one
+                }),
+                ..look
+            },
+            ..layer(colour([150, 150, 150, 255]), HERE)
+        };
+        card.draw(Ground::Nothing, &[one])
+    });
+    for y in 8..24 {
+        for x in 24..40 {
+            spilt.is(x, y, inside.at(x, y));
+        }
+    }
+    assert!(inside.at(30, 12) != inside.at(31, 12));
+}
+
 /// On every side, and a half of it is there where the edge was.
 #[test]
 fn a_blur_goes_as_far_beyond_as_it_says() {

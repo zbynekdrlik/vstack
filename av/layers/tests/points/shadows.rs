@@ -156,6 +156,36 @@ fn a_second_shadow_without_a_first_one_is_a_shadow() {
     assert!(with(None, one) != with(None, None));
 }
 
+/// It is not there, but what else belongs to the layer is.
+#[test]
+fn a_shadow_without_numbers_takes_nothing_with_it() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let with = |shadow| {
+        let look = Look {
+            shadow,
+            second_shadow: fall(20.0, 0.0, 2.0, BLUE, Share::WHOLE),
+            ..Default::default()
+        };
+        let one = Layer {
+            look,
+            ..layer(colour(RED), place(8.0, 8.0, 12.0, 12.0))
+        };
+        card.draw(Ground::Nothing, &[one])
+    };
+    let without = with(None);
+    without.is(34, 14, BLUE);
+    for (right, down, blur) in [
+        (f32::NAN, 0.0, 1.0),
+        (0.0, f32::INFINITY, 1.0),
+        (0.0, 0.0, f32::INFINITY),
+        (4.0, 4.0, f32::NAN),
+    ] {
+        let seen = with(fall(right, down, blur, GREEN, Share::WHOLE));
+        assert!(seen.0 == without.0, "{right} {down} {blur}");
+    }
+}
+
 /// Neither the layer nor its first shadow is on the canvas, and the first one goes further than the second.
 #[test]
 fn a_second_shadow_comes_from_beside_the_canvas() {
