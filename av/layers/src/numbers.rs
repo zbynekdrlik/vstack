@@ -2,8 +2,8 @@
 
 use crate::layer::{Form, What};
 use crate::{
-    Bloom, Coarse, Cut, Layer, Look, Mask, MaskBy, Palette, Place, Rim, Scatter, Shadow, Share,
-    Sweep, Vignette, Window,
+    Apart, Bloom, Coarse, Curve, Cut, Layer, Look, Mask, MaskBy, Palette, Place, Rim, Scatter,
+    Shadow, Share, Sweep, Vignette, Wave, Window,
 };
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -53,8 +53,14 @@ pub struct Raw {
     pub within: f32,
     pub kind: u32,
     pub swept: Swept,
+    pub waved: Waved,
+    pub aside: Aside,
+    /// Between which points of its picture it can be read.
+    pub least: [f32; 2],
+    pub most: [f32; 2],
     pub vibrance: f32,
-    pub rest: [f32; 3],
+    pub spills: u32,
+    pub rest: [f32; 2],
     pub palette: [[f32; 4]; Palette::MOST],
 }
 
@@ -102,6 +108,37 @@ pub struct Swept {
     pub rest: f32,
 }
 
+/// The wave of a layer as the shader reads it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Waved {
+    /// The middle of its picture, in points from the middle of the layer, and half the size of it.
+    pub middle: [f32; 2],
+    pub half: [f32; 2],
+    /// How far the points go, across and down.
+    pub far: [f32; 2],
+    /// By how much the phase grows from point to point, and what it is in the middle of the picture.
+    pub steep: [f32; 2],
+    pub start: f32,
+    /// Its [`Curve`](crate::Curve); 0 is without one.
+    pub curve: u32,
+    pub goes_on: u32,
+    pub rest: f32,
+}
+
+/// How far apart the colours of a layer lie as the shader reads it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Aside {
+    /// How far to the right, in points.
+    pub right: [f32; 3],
+    /// Where the left side of the picture is, in points from the middle of the layer.
+    pub left: f32,
+    /// How wide it is; 0 is without this.
+    pub wide: f32,
+    pub rest: [f32; 3],
+}
+
 /// The mask of a layer as the shader reads it, in points from the middle of the layer.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -129,6 +166,9 @@ pub const NONE: u32 = 5;
 const BRIGHT: u32 = 0;
 const FIRST: u32 = 1;
 const COVER: u32 = 2;
+
+/// After so many steps a noise begins again, as in `layers.wgsl`.
+const CHANCES: f64 = 4096.0;
 
 /// How light a colour is, as in `layers.wgsl`.
 const LIGHT: [f32; 3] = [0.3, 0.59, 0.11];
@@ -224,6 +264,98 @@ impl Swept {
             ..Swept::NONE
         }
     }
+}
+
+/// The middle of a picture that lies there on a layer, and half the size of it, in points from the middle of the
+/// layer, across and down. That is less than 0 when it is mirrored. `None` without a size or a number.
+fn lies(at: &Cut, half: [f32; 2]) -> Option<[[f32; 2]; 2]> {
+    let [across, down] = [(at.left, at.right, half[0]), (at.top, at.bottom, half[1])]
+        .map(|(from, to, half)| [(from + to - 1.0) * half, (to - from) * half]);
+    let has_size = |side: [f32; 2]| side[0].is_finite() && side[1].is_normal();
+    let fits = has_size(across) && has_size(down);
+    fits.then_some([[across[0], down[0]], [across[1], down[1]]])
+}
+
+impl Waved {
+    const NONE: Waved = Waved {
+        middle: [0.0; 2],
+        half: [1.0; 2],
+        far: [0.0; 2],
+        steep: [0.0; 2],
+        start: 0.0,
+        curve: 0,
+        goes_on: 1,
+        rest: 0.0,
+    };
+
+    /// On a layer whose sides are so far from its middle.
+    fn of(wave: &Wave, layer: [f32; 2]) -> Option<Waved> {
+        let Wave {
+            curve,
+            angle,
+            high,
+            steep,
+            along,
+            ..
+        } = *wave;
+        let [middle, half] = lies(&wave.at, layer)?;
+        let (sin, cos) = angle.to_radians().sin_cos();
+        // So that it is exact after days as well.
+        let round = match curve {
+            Curve::Sine => std::f64::consts::TAU,
+            Curve::Steps | Curve::Saw | Curve::Triangle => 1.0,
+            Curve::Noise => CHANCES,
+        };
+        let start = steep * (cos - sin + high * sin * cos) / 2.0;
+        let waved = Waved {
+            middle,
+            half,
+            far: [cos * high * 2.0 * half[0], sin * high * 2.0 * half[1]],
+            steep: [
+                -sin * steep / (2.0 * half[0]),
+                -cos * steep / (2.0 * half[1]),
+            ],
+            start: along.rem_euclid(round) as f32 + start,
+            curve: curve as u32,
+            goes_on: u32::from(wave.goes_on),
+            ..Waved::NONE
+        };
+        let mut numbers = waved.far.iter().chain(&waved.steep).chain([&waved.start]);
+        (high != 0.0 && numbers.all(|one| one.is_finite())).then_some(waved)
+    }
+}
+
+impl Aside {
+    const NONE: Aside = Aside {
+        right: [0.0; 3],
+        left: 0.0,
+        wide: 0.0,
+        rest: [0.0; 3],
+    };
+
+    /// On a layer whose sides are so far from its middle.
+    fn of(apart: &Apart, layer: [f32; 2]) -> Option<Aside> {
+        let [[middle, _], [half, _]] = lies(&apart.at, layer)?;
+        let right = apart.right.map(|right| right * 2.0 * half);
+        right.iter().all(|one| one.is_finite()).then_some(Aside {
+            right,
+            left: middle - half,
+            wide: 2.0 * half,
+            ..Aside::NONE
+        })
+    }
+}
+
+/// So far beside what is seen of a layer of this size its points are needed too, because others can take them.
+pub fn reach(look: &Look, [width, height]: [f32; 2]) -> f32 {
+    let half = [width / 2.0, height / 2.0];
+    let scattered = scattered(look).map_or(0.0, |one| one.across.max(one.down));
+    let waved = (look.wave.as_ref()).and_then(|one| Waved::of(one, half));
+    // A sine goes the furthest: from -3/4 of that to 1/4.
+    let waved = waved.map_or(0.0, |one| 0.75 * one.far[0].abs().max(one.far[1].abs()));
+    // They can come in from the other side.
+    let aside = (look.apart.as_ref()).and_then(|one| Aside::of(one, half));
+    scattered + waved + aside.map_or(0.0, |_| width)
 }
 
 impl Shape {
@@ -686,7 +818,13 @@ impl Raw {
         self.kind = Form::Drawn as u32;
         self.clear = [1.0, 0.0];
         [self.first, self.last] = one.sides();
+        [self.least, self.most] = one.sides();
         self.stored = one.size;
+    }
+
+    /// Whether its points come from elsewhere in its picture, so that it needs the program for that.
+    pub fn moves(&self) -> bool {
+        self.waved.curve != 0 || self.aside.wide != 0.0
     }
 
     /// The most points of the canvas that can become one without leaving out any of the picture.
@@ -766,6 +904,27 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
         (look.palette).map_or((0, [[0.0; 3]; _]), |one| (one.count, one.colours));
     let dimmed = (look.vignette.as_ref()).map_or(Dimmed::NONE, |one| Dimmed::of(one, half));
     let swept = (look.sweep.as_ref()).map_or(Swept::NONE, |one| Swept::of(one, half));
+    let waved = (look.wave.as_ref()).and_then(|one| Waved::of(one, half));
+    let aside = (look.apart.as_ref()).and_then(|one| Aside::of(one, half));
+    let first = [0, 1].map(|side| first[side] * size[side]);
+    let last = [0, 1].map(|side| last[side] * size[side]);
+    // What lies beside the part that is shown can be moved into it, but nothing from beside the whole picture.
+    let wholes = [
+        waved.and(look.wave).map(|one| one.at),
+        aside.and(look.apart).map(|one| one.at),
+    ];
+    let whole = wholes.into_iter().flatten().next().unwrap_or_default();
+    let read = |at: [f32; 2]| {
+        let way = |side: usize| first[side] + at[side] * (last[side] - first[side]);
+        [0, 1].map(|side| way(side).clamp(0.0, size[side]))
+    };
+    let (least, most) = match whole == Cut::default() {
+        true => (first, last),
+        false => (
+            read([whole.left, whole.top]),
+            read([whole.right, whole.bottom]),
+        ),
+    };
     let clear = look
         .clear
         .filter(|one| one.from.is_finite() && one.to.is_finite());
@@ -792,8 +951,8 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
         middle: [place.left + half[0], place.top + half[1]],
         half,
         turn: [cos, sin],
-        first: [0, 1].map(|side| first[side] * size[side]),
-        last: [0, 1].map(|side| last[side] * size[side]),
+        first,
+        last,
         stored,
         grain: along(view.grain(), cos),
         share: layer.share.number(),
@@ -829,12 +988,17 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
         within: 0.0,
         kind,
         swept,
+        waved: waved.unwrap_or(Waved::NONE),
+        aside: aside.unwrap_or(Aside::NONE),
+        least,
+        most,
         vibrance: if look.vibrance.is_finite() {
             look.vibrance.clamp(-1.0, 1.0)
         } else {
             0.0
         },
-        rest: [0.0; 3],
+        spills: u32::from(look.spills),
+        rest: [0.0; 2],
         palette: palette.map(four),
     })
 }

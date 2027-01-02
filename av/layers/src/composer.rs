@@ -3,7 +3,7 @@
 use crate::layer::What;
 use crate::numbers::{
     Blurred, COLOUR, Grid, Raw, SHADOW, View, along_sides, around, blurred, coarse, duller,
-    falling, once, opened, part, raw, reached, scattered, seen, shining, smaller, steps,
+    falling, once, opened, part, raw, reach, reached, seen, shining, smaller, steps,
 };
 use crate::rooms::Rooms;
 use crate::{Blend, Layer, LayerError, Look, Picture, Place, Shadow, Share};
@@ -83,17 +83,35 @@ struct Bound {
     which: Vec<usize>,
 }
 
+/// A program for the layers that is wanted.
+#[derive(Clone, Copy)]
+struct Wanted<'a> {
+    fragment: &'static str,
+    groups: &'a [Option<&'a wgpu::BindGroupLayout>],
+    format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
+    /// Its points come from elsewhere in its picture.
+    moves: bool,
+}
+
+/// How a layer comes over what is there, each way with a program.
+struct Blends {
+    over: wgpu::RenderPipeline,
+    add: wgpu::RenderPipeline,
+    screen: wgpu::RenderPipeline,
+    /// For the modes that read what is under them.
+    reading: wgpu::RenderPipeline,
+}
+
 /// Puts layers together, for targets of one size and one format. The textures that it needs on the way it
 /// keeps from one picture to the next.
 pub struct Composer {
     device: wgpu::Device,
     size: [f32; 2],
     format: wgpu::TextureFormat,
-    over: wgpu::RenderPipeline,
-    add: wgpu::RenderPipeline,
-    screen: wgpu::RenderPipeline,
-    /// For the modes that read what is under them, and for what they made on its way to the target.
-    reading: wgpu::RenderPipeline,
+    /// For the layers whose points stay where they are, and for the others.
+    blends: [Blends; 2],
+    /// For what was made on its way to the target by a mode that reads what is under it.
     through: wgpu::RenderPipeline,
     /// Into a picture that will be blurred: a layer, or what shines of it.
     fine: wgpu::RenderPipeline,
@@ -115,7 +133,8 @@ pub struct Composer {
 
 impl Composer {
     /// `size` is that of the target, in points. A `format` with "srgb" is refused, because it would
-    /// change the numbers on the way.
+    /// change the numbers on the way. The programs of the card are made in threads, so an error there goes to the
+    /// handler of the device and not into an error scope of the caller.
     pub fn new(
         device: &wgpu::Device,
         size: [u32; 2],
@@ -177,7 +196,8 @@ impl Composer {
                        [vertex, fragment]: [&str; 2],
                        groups: &[Option<&wgpu::BindGroupLayout>],
                        format,
-                       blend| {
+                       blend,
+                       constants: &[(&str, f64)]| {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: None,
                 bind_group_layouts: groups,
@@ -205,7 +225,10 @@ impl Composer {
                 fragment: Some(wgpu::FragmentState {
                     module,
                     entry_point: Some(fragment),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants,
+                        ..Default::default()
+                    },
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend,
@@ -215,10 +238,6 @@ impl Composer {
                 multiview_mask: None,
                 cache: None,
             })
-        };
-        let layer = |format, blend| {
-            let groups = [Some(&layers), Some(&picture)];
-            program(&module, ["corner", "drawn"], &groups, format, blend)
         };
         let reading = [Some(&layers), Some(&picture), Some(&under)];
         let through = [None, None, Some(&under)];
@@ -247,19 +266,73 @@ impl Composer {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
+        let make = |one: Wanted| {
+            let constants = [("MOVES", f64::from(u8::from(one.moves)))];
+            let stages = ["corner", one.fragment];
+            program(
+                &module, stages, one.groups, one.format, one.blend, &constants,
+            )
+        };
+        let over = Wanted {
+            fragment: "drawn",
+            groups: &lit,
+            format,
+            blend: covers,
+            moves: false,
+        };
+        let reading = Wanted {
+            fragment: "reading",
+            groups: &reading,
+            ..over
+        };
+        let shining = Wanted {
+            fragment: "shining",
+            format: FINE,
+            blend: None,
+            ..over
+        };
+        let ways = [blend(One, One), blend(OneMinusSrc, OneMinusSrcAlpha)];
+        let [add, screen] = ways.map(|blend| Wanted { blend, ..over });
+        let fine = Wanted {
+            format: FINE,
+            ..over
+        };
+        let moving = |one| Wanted { moves: true, ..one };
+        // A card takes long for each of these. Direct3D does so only once for all with the same code, but not when
+        // they are asked for at the same time, so those come second.
+        let different = [over, moving(over), reading, moving(reading), shining];
+        let alike = [add, screen, moving(add), moving(screen), fine];
+        let [over, moving_over, reading, moving_reading, shining] = at_once(make, different);
+        let [add, screen, moving_add, moving_screen, fine] = at_once(make, alike);
+        let still = Blends {
+            over,
+            add,
+            screen,
+            reading,
+        };
+        let moving = Blends {
+            over: moving_over,
+            add: moving_add,
+            screen: moving_screen,
+            reading: moving_reading,
+        };
         Ok(Composer {
             size: size.map(|side| side as f32),
             format,
-            over: layer(format, covers),
-            add: layer(format, blend(One, One)),
-            screen: layer(format, blend(OneMinusSrc, OneMinusSrcAlpha)),
-            reading: program(&module, ["corner", "reading"], &reading, format, covers),
-            through: program(&module, ["whole", "through"], &through, format, None),
-            fine: layer(FINE, covers),
-            shining: program(&module, ["corner", "shining"], &lit, FINE, None),
-            spread: program(&blur, ["whole", "spread_"], &[Some(&spread)], FINE, None),
+            blends: [still, moving],
+            through: program(&module, ["whole", "through"], &through, format, None, &[]),
+            fine,
+            shining,
+            spread: program(
+                &blur,
+                ["whole", "spread_"],
+                &[Some(&spread)],
+                FINE,
+                None,
+                &[],
+            ),
             coarse: ["coarse_across", "coarse_down"]
-                .map(|half| program(&blur, ["whole", half], &[Some(&spread)], FINE, None)),
+                .map(|half| program(&blur, ["whole", half], &[Some(&spread)], FINE, None, &[])),
             layers,
             picture,
             under,
@@ -353,7 +426,8 @@ impl Composer {
         let grid = coarse(&layer.look).filter(|_| has_points);
         let blur = layer.look.blur;
         let blurred = smaller(blur, view.finest()).filter(|_| has_points);
-        let beside = reach(&layer.look) + bloom.map_or(0.0, |bloom| bloom.blur);
+        let size = [layer.place.width, layer.place.height];
+        let beside = reach(&layer.look, size) + bloom.map_or(0.0, |bloom| bloom.blur);
         let beyond = match spills {
             true => {
                 let after = blurred.map_or(0.0, |_| blur) + bloom.map_or(0.0, |bloom| bloom.blur);
@@ -429,7 +503,7 @@ impl Composer {
             shadow: None,
             ..layer.look
         };
-        let reach = reach(&look);
+        let reach = reach(&look, [layer.place.width, layer.place.height]);
         let mut layer = alone(layer, look);
         if of.is_some() {
             layer.place = *part;
@@ -575,6 +649,7 @@ impl Composer {
         };
         let bound = self.bound(&draws);
         let mut pass = begin(encoder, &room, Some(wgpu::Color::TRANSPARENT));
+        // What moves its points does that when it is drawn into the target.
         self.drawn(&mut pass, &bound, &draws, 0..draws.len(), |_| program);
         drop(pass);
         if far > 0.0 {
@@ -650,8 +725,8 @@ impl Composer {
     ) {
         let bound = self.bound(draws);
         let mut pass = begin(encoder, to, Some(clear));
-        self.drawn(&mut pass, &bound, draws, 0..draws.len(), |blend| {
-            self.program(blend)
+        self.drawn(&mut pass, &bound, draws, 0..draws.len(), |draw| {
+            self.program(draw)
         });
     }
 
@@ -677,9 +752,7 @@ impl Composer {
             let mut pass = begin(encoder, &view, None);
             pass.set_bind_group(2, &read, &[]);
             let numbers = first..first + turn.len();
-            self.drawn(&mut pass, &bound, draws, numbers, |blend| {
-                self.program(blend)
-            });
+            self.drawn(&mut pass, &bound, draws, numbers, |draw| self.program(draw));
             first += turn.len();
         }
         let mut pass = begin(encoder, to, Some(clear));
@@ -688,12 +761,13 @@ impl Composer {
         pass.draw(0..3, 0..1);
     }
 
-    fn program(&self, blend: Blend) -> &wgpu::RenderPipeline {
-        match blend {
-            _ if blend.reads() => &self.reading,
-            Blend::Add => &self.add,
-            Blend::Screen => &self.screen,
-            _ => &self.over,
+    fn program(&self, draw: &Draw) -> &wgpu::RenderPipeline {
+        let blends = &self.blends[usize::from(draw.raw.moves())];
+        match draw.blend {
+            blend if blend.reads() => &blends.reading,
+            Blend::Add => &blends.add,
+            Blend::Screen => &blends.screen,
+            _ => &blends.over,
         }
     }
 
@@ -766,14 +840,14 @@ impl Composer {
         })
     }
 
-    /// Draws those of `draws` with these `numbers`, each with the program for its blend.
+    /// Draws those of `draws` with these `numbers`, each with its `program`.
     fn drawn<'a>(
         &self,
         pass: &mut wgpu::RenderPass,
         bound: &Option<Bound>,
         draws: &[Draw],
         numbers: std::ops::Range<usize>,
-        program: impl Fn(Blend) -> &'a wgpu::RenderPipeline,
+        program: impl Fn(&Draw) -> &'a wgpu::RenderPipeline,
     ) {
         let Some(bound) = bound else {
             return;
@@ -783,7 +857,7 @@ impl Composer {
             let (draw, number) = (&draws[at], at as u32);
             let [left, top, width, height] = draw.to;
             pass.set_viewport(left, top, width, height, 0.0, 1.0);
-            pass.set_pipeline(program(draw.blend));
+            pass.set_pipeline(program(draw));
             pass.set_bind_group(1, &bound.pictures[bound.which[at]], &[]);
             pass.draw(0..4, number..number + 1);
         }
@@ -837,9 +911,21 @@ impl Composer {
     }
 }
 
-/// So far beside what is seen of a picture its points are needed too, because they can be scattered to there.
-fn reach(look: &Look) -> f32 {
-    scattered(look).map_or(0.0, |one| one.across.max(one.down))
+/// Makes all of them at the same time, each in a thread.
+fn at_once<const N: usize>(
+    make: impl Fn(Wanted) -> wgpu::RenderPipeline + Sync,
+    wanted: [Wanted; N],
+) -> [wgpu::RenderPipeline; N] {
+    let make = &make;
+    std::thread::scope(|threads| {
+        wanted
+            .map(|one| threads.spawn(move || make(one)))
+            .map(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+    })
 }
 
 /// A layer whole and without its mask, with another look. Only what becomes clear is the same.

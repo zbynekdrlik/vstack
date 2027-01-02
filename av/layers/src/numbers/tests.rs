@@ -446,6 +446,144 @@ fn a_light_goes_around_where_it_says() {
     }
 }
 
+/// It is as far as others can take a point from, whichever way they go.
+#[test]
+fn others_reach_so_far_for_a_point() {
+    let scatter = |across, down| {
+        Some(Scatter {
+            across,
+            down,
+            grey: [0.0; 2],
+            light: [1.0; 2],
+            seed: 1,
+        })
+    };
+    let wave = |angle, high, at| {
+        Some(Wave {
+            curve: Curve::Sine,
+            angle,
+            high,
+            steep: 9.0,
+            along: 0.0,
+            at,
+            goes_on: true,
+        })
+    };
+    let twice = Cut {
+        left: -1.0,
+        ..Cut::default()
+    };
+    let apart = Some(Apart {
+        right: [0.1, 0.0, 0.0],
+        at: Cut::default(),
+    });
+    let plain = Look::default();
+    for (look, wanted) in [
+        (plain, 0.0),
+        (
+            Look {
+                scatter: scatter(3.0, 1.0),
+                ..plain
+            },
+            3.0,
+        ),
+        (
+            Look {
+                scatter: scatter(1.0, 4.0),
+                ..plain
+            },
+            4.0,
+        ),
+        // 0.1 of a width of 40 or of a height of 80, and from -3/4 of that to 1/4.
+        (
+            Look {
+                wave: wave(0.0, 0.1, Cut::default()),
+                ..plain
+            },
+            3.0,
+        ),
+        (
+            Look {
+                wave: wave(180.0, 0.1, Cut::default()),
+                ..plain
+            },
+            3.0,
+        ),
+        (
+            Look {
+                wave: wave(-90.0, 0.1, Cut::default()),
+                ..plain
+            },
+            6.0,
+        ),
+        (
+            Look {
+                wave: wave(0.0, -0.2, twice),
+                ..plain
+            },
+            12.0,
+        ),
+        (
+            Look {
+                wave: wave(0.0, f32::NAN, twice),
+                ..plain
+            },
+            0.0,
+        ),
+        // From the other side.
+        (Look { apart, ..plain }, 40.0),
+        (
+            Look {
+                scatter: scatter(1.0, 4.0),
+                wave: wave(0.0, 0.1, Cut::default()),
+                apart,
+                ..plain
+            },
+            47.0,
+        ),
+    ] {
+        let found = reach(&look, [40.0, 80.0]);
+        assert!((found - wanted).abs() < 1e-3, "{look:?}: {found}");
+    }
+}
+
+/// The others have a program that costs less.
+#[test]
+fn only_what_takes_points_from_elsewhere_moves() {
+    let wave = Some(Wave {
+        curve: Curve::Saw,
+        angle: 0.0,
+        high: 0.1,
+        steep: 1.0,
+        along: 0.0,
+        at: Cut::default(),
+        goes_on: true,
+    });
+    let apart = Some(Apart {
+        right: [0.1, 0.0, 0.0],
+        at: Cut::default(),
+    });
+    for (wave, apart, moves) in [
+        (None, None, false),
+        (wave, None, true),
+        (None, apart, true),
+        (wave, apart, true),
+    ] {
+        let layer = Layer {
+            look: Look {
+                wave,
+                apart,
+                ..Default::default()
+            },
+            picture: Picture::colour([1.0; 3]),
+            place: place(0.0, 0.0, 8.0, 8.0, 0.0),
+            ..Default::default()
+        };
+        let raw = raw(&layer, &VIEW, &layer.place).unwrap();
+        assert_eq!(raw.moves(), moves, "{wave:?} {apart:?}");
+    }
+}
+
 #[test]
 fn a_vignette_without_numbers_is_none() {
     let good = Vignette {

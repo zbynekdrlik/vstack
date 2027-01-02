@@ -2,10 +2,10 @@
 //! are counted by hand after the formulas of the W3C, and those of the soft light after Resolume Arena's.
 
 use super::*;
-use layers::Blend::{Burn, Difference, Dodge, Lighten, Multiply, Overlay, SoftLight};
+use layers::Blend::{Burn, Difference, Dodge, Lighten, Multiply, Overlay, SoftLight, Sum};
 
-const READING: [Blend; 7] = [
-    Lighten, Multiply, Overlay, SoftLight, Dodge, Burn, Difference,
+const READING: [Blend; 8] = [
+    Lighten, Multiply, Overlay, SoftLight, Dodge, Burn, Difference, Sum,
 ];
 
 fn grey(light: u8) -> [u8; 4] {
@@ -31,6 +31,7 @@ fn each_mode_mixes_as_it_should() {
         (Dodge, [85, 255, 255], [255, 255, 255]),
         (Burn, [0, 128, 255], [0, 191, 255]),
         (Difference, [51, 102, 153], [153, 0, 51]),
+        (Sum, [153, 255, 255], [255, 255, 255]),
     ] {
         for (above, wanted) in [(102, dark), (204, light)] {
             for (under, wanted) in under.into_iter().zip(wanted) {
@@ -58,6 +59,7 @@ fn black_and_white_mix_as_they_should() {
         (Dodge, [51, 255, 0, 0, 255, 255]),
         (Burn, [0, 51, 0, 0, 255, 255]),
         (Difference, [51, 204, 0, 255, 255, 0]),
+        (Sum, [51, 255, 0, 255, 255, 255]),
     ] {
         let both = [(51, 0), (51, 255), (0, 0), (0, 255), (255, 0), (255, 255)];
         for ((under, above), wanted) in both.into_iter().zip(wanted) {
@@ -82,6 +84,7 @@ fn red_green_and_blue_are_mixed_each_by_itself() {
         (Dodge, [255, 255, 191, 255]),
         (Burn, [0, 128, 0, 255]),
         (Difference, [153, 102, 102, 255]),
+        (Sum, [255, 255, 204, 255]),
     ] {
         let seen = card.draw(Ground::Black, &[flat(under), with(blend, flat(above))]);
         seen.is(20, 10, wanted);
@@ -116,6 +119,46 @@ fn a_mode_counts_only_where_both_cover_something() {
     // Half of it lies over nothing and stays 0.4, the other half is 0.8 * 0.4.
     let seen = card.draw(Ground::Nothing, &[half(flat(grey(204))), multiply()]);
     seen.is(20, 10, grey(92));
+}
+
+/// The sum is cut at white first, and then it goes as far towards that as the share and the picture say. So a faint
+/// logo leaves a bright film below white, and with `Add` it does not. Measured in Arena with a white one: 0.65 of what
+/// is under it and 0.353.
+#[test]
+fn a_share_of_a_sum_goes_towards_the_sum() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let share = Share::of(7, 20);
+    for (above, covers, under, wanted) in [
+        ([255, 255, 255], 255, 51, [122, 122, 122]),
+        ([255, 255, 255], 255, 217, [230, 230, 230]),
+        ([204, 102, 51], 255, 51, [122, 87, 69]),
+        ([204, 102, 51], 255, 128, [172, 164, 146]),
+        ([204, 102, 51], 255, 217, [230, 230, 230]),
+        // A logo that covers 0.4 there goes 0.14 of the way.
+        ([204, 102, 51], 102, 51, [80, 65, 58]),
+        ([204, 102, 51], 102, 217, [222, 222, 222]),
+    ] {
+        let [red, green, blue] = above;
+        let logo = card.picture([4, 4], Form::Straight, |_, _| [red, green, blue, covers]);
+        let logo = Layer {
+            share,
+            blend: Sum,
+            ..layer(logo, ALL)
+        };
+        let seen = card.draw(Ground::Black, &[flat(grey(under)), logo]);
+        let [red, green, blue] = wanted;
+        seen.is(20, 10, [red, green, blue, 255]);
+    }
+    // The other one stays as it is.
+    let add = Layer {
+        share,
+        ..with(Blend::Add, flat(WHITE))
+    };
+    for (under, wanted) in [(51, 140), (217, 255)] {
+        let seen = card.draw(Ground::Black, &[flat(grey(under)), add.clone()]);
+        seen.is(20, 10, grey(wanted));
+    }
 }
 
 /// A half of a lighter layer goes half of the way to it, wherever it begins. Until 2.23.0 it did so only on
@@ -433,7 +476,7 @@ fn dull_colours_gain_the_most_from_vibrance() {
     }
 }
 
-/// After vivid and before the tint. What covers a half still does.
+/// After vivid and before the tint and the bloom. What covers a half still does.
 #[test]
 fn vibrance_has_its_place_among_the_others() {
     let card = card();
@@ -458,14 +501,27 @@ fn vibrance_has_its_place_among_the_others() {
         ..Default::default()
     });
     assert!(other.abs_diff(light) > 2, "the tint alone is {other}");
-    let half = Layer {
-        share: Share::of(1, 2),
-        ..looks(dull, look)
+    let half = card.picture([4, 4], Form::Straight, |_, _| [153, 102, 128, 128]);
+    let covers = Layer {
+        look,
+        ..layer(half, ALL)
     };
-    let covers = card.draw(Ground::Nothing, &[half]).at(20, 10);
-    let wanted = draw(look).map(|part| (f32::from(part) / 2.0).round() as u8);
+    let covers = card.draw(Ground::Nothing, &[covers]).at(20, 10);
+    let wanted = draw(look).map(|part| (f32::from(part) * 128.0 / 255.0).round() as u8);
     let near = (0..4).all(|part| covers[part].abs_diff(wanted[part]) <= 1);
     assert!(near, "{covers:?} and not {wanted:?}");
+    // Its light is that of the colours it has now: as much again of them.
+    let bloom = Some(Bloom {
+        from: 0.0,
+        knee: 0.0,
+        blur: 0.0,
+        share: 0.5,
+    });
+    let [seen, plain] = [Look { bloom, ..look }, look].map(draw);
+    for part in 0..3 {
+        let wanted = (1.5 * f32::from(plain[part])).min(255.0).round() as u8;
+        assert!(seen[part].abs_diff(wanted) <= 2, "{seen:?} {plain:?}");
+    }
 }
 
 #[test]

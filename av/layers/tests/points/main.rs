@@ -10,11 +10,12 @@ mod shadows;
 mod spill;
 mod sweeps;
 mod vignettes;
+mod waves;
 mod windows;
 
 use layers::{
-    Blend, Bloom, Clear, Coarse, Composer, Cut, Form, Ground, Layer, LayerError, Look, Picture,
-    Place, Rim, Scatter, Shadow, Share, Sweep, Vignette, Window,
+    Apart, Blend, Bloom, Clear, Coarse, Composer, Curve, Cut, Form, Ground, Layer, LayerError,
+    Look, Picture, Place, Rim, Scatter, Shadow, Share, Sweep, Vignette, Wave, Window,
 };
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use wgpu::{TextureFormat, TextureUsages};

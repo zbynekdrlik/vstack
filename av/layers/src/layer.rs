@@ -135,13 +135,14 @@ pub enum MaskBy {
 
 /// What a layer does with what is under it. Those from `Lighten` on read it, so each costs a copy of what
 /// lies there. They are the ones of the W3C (Compositing and Blending Level 1), and Resolume Arena has the
-/// same; only the soft light is Arena's.
+/// same; only the soft light and the sum are Arena's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Blend {
     /// Covers it.
     #[default]
     Over,
-    /// Is added to it. So is what it covers: two halves of a fade are exactly the whole.
+    /// Is added to it. So is what it covers: two halves of a fade are exactly the whole. For "Add" of Resolume Arena
+    /// it is [`Sum`](Blend::Sum).
     Add,
     /// Is added to what is left up to white. The result covers as much as with `Over`.
     Screen,
@@ -160,6 +161,10 @@ pub enum Blend {
     Burn,
     /// How far both are from each other.
     Difference,
+    /// Both are added, up to white. This is "Add" of Resolume Arena: a layer with a share goes so far towards the sum
+    /// that is cut at white already. So a faint one makes a bright picture only a little brighter, where
+    /// [`Add`](Blend::Add) makes it white.
+    Sum,
 }
 
 impl Blend {
@@ -173,7 +178,8 @@ impl Blend {
             | Blend::SoftLight
             | Blend::Dodge
             | Blend::Burn
-            | Blend::Difference => true,
+            | Blend::Difference
+            | Blend::Sum => true,
         }
     }
 }
@@ -182,7 +188,7 @@ impl Blend {
 /// fields can come, so it is written with `..Default::default()`.
 ///
 /// What is done to a picture comes in this order: clear, coarse, blur, hue with vivid, vibrance, tint, palette, saturation,
-/// contrast, brightness, invert, bloom, vignette, sweep, scatter.
+/// contrast, brightness, invert, bloom, wave, apart, vignette, sweep, scatter.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Look {
     /// How far every colour goes round the circle, in degrees: 120 makes green of red, and blue of green.
@@ -226,6 +232,10 @@ pub struct Look {
     pub clear: Option<Clear>,
     /// What is bright shines.
     pub bloom: Option<Bloom>,
+    /// Its points are moved in a wave, with the bloom.
+    pub wave: Option<Wave>,
+    /// Its red, green and blue lie beside each other.
+    pub apart: Option<Apart>,
     /// Its points lie where they do not belong.
     pub scatter: Option<Scatter>,
     pub vignette: Option<Vignette>,
@@ -256,6 +266,8 @@ impl Default for Look {
             soft: [0.0; 4],
             clear: None,
             bloom: None,
+            wave: None,
+            apart: None,
             scatter: None,
             vignette: None,
             sweep: None,
@@ -341,6 +353,69 @@ pub struct Coarse {
     /// How much those count that are far away: with 1 the last one more than half as much as the point itself,
     /// and with 0 none of them.
     pub width: f32,
+}
+
+/// How a [`Wave`] goes on, by its phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Curve {
+    /// The sine of the phase, from -1 to 1. One round is 2π.
+    Sine = 1,
+    /// 0 in the first half of each whole number, and 1 in the second one.
+    Steps,
+    /// From 0 to 1 in each whole number, and there it begins again.
+    Saw,
+    /// From 1 to 0 and back in each whole number.
+    Triangle,
+    /// Another number between 0.4 and 0.6 for each whole number, by chance. After 4096 of them it begins again.
+    Noise,
+}
+
+/// Moves the points of the picture to and fro. Each shows the picture from `high * (curve / 2 - 1/4)` further along
+/// `angle`, in parts of the picture. With `x` to the right and `y` down, both from 0 to 1 over the picture, the phase
+/// of a curve is `along + steep * ((1 - y) * cos(angle) - x * sin(angle) + high / 2 * sin(angle) * cos(angle))`.
+///
+/// The layer stays where it is, and so does what lies on it: its mask, its soft edges, its vignette. What is made of the
+/// layer goes no further than it: in one that is blurred or coarse a point comes from no further than from the edge of
+/// the layer, and a point from beside it brings no light of a [`Bloom`]. In one that [spills](Look::spills) there is
+/// nothing beside it. With a number that is none or has no end, or in a picture without
+/// a size, nothing is done.
+///
+/// This is Wave Warp of Resolume Arena: `angle` is its angle with the other sign, `high` is its height, `goes_on` its
+/// Pin, and with its width `w`, from 0 to 1, `steep` is `45 + (0.5 - 45) * w` for a sine, `45 + (1 - 45) * w` for steps, a
+/// saw and a triangle, and `220 + (20 - 220) * w` for a noise. In a second `along` grows by `25` times its speed, and for
+/// a noise by `220 / 45` times that.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Wave {
+    pub curve: Curve,
+    /// In which direction the points are moved, in degrees with the clock: 0 is to the right.
+    pub angle: f32,
+    /// How far, in parts of the picture: of its width across, and of its height down.
+    pub high: f32,
+    /// How much of the phase lies on the picture. One that is steeper has more waves, and narrower ones.
+    pub steep: f32,
+    /// The phase grows by this. It may become as large as it likes.
+    pub along: f64,
+    /// Where the sides of the picture are on the layer, in parts of the layer: all of it is from 0 to 1. One that lies
+    /// further out is that of a larger picture, of which the layer is a part, and what comes from there is seen. It is
+    /// mirrored in the same way as a cut.
+    pub at: Cut,
+    /// Beside the picture its edge goes on. Otherwise there is nothing.
+    pub goes_on: bool,
+}
+
+/// Moves each of the three colours to the right. What leaves the picture at one side comes in at the other, but not
+/// in a layer that [spills](Look::spills): nothing is beside that. In one that is blurred or coarse a colour comes from
+/// no further than from the edge of the layer, as in a [`Wave`]. A point covers as much as the most of its three
+/// colours did. With a number that is none or has no end, or in a picture without a size, nothing is done.
+///
+/// This is Shift RGB of Resolume Arena across.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Apart {
+    /// How far red, green and blue are moved, in parts of the width of the picture. Less than 0 is to the left.
+    pub right: [f32; 3],
+    /// Where the sides of the picture are on the layer, as for a [`Wave`]. With a wave too it is the same picture, so
+    /// both say the same.
+    pub at: Cut,
 }
 
 /// Every point shows the picture from another place around it, by chance, and loses a part of its colour. Near an
