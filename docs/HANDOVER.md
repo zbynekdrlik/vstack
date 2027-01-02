@@ -14,7 +14,7 @@ From vswitcher `4f6597f` (vstack#192, for streamer): `slots` in `rig/core` (the 
 
 From vswitcher `b29175b1` (vstack#194, for streamer): `av/compute` (crate `card-compute`: opening a card, memory, images and passes on it, and lanes of work, vswitcher's `vs-gpu` without its pictures and mixing). The picture forms, the shaders and compiling them stay with the applications.
 
-From vswitcher `9c7e8d58` (vstack#196, for streamer): `av/recording` (crate `recording-file`: the Matroska file with H.264 or H.265 and AAC or PCM, the thread of the disk, the names and the room, vswitcher's `film.rs`, `h265.rs` and a part of `disk.rs` in `vs-media`). When a file begins and ends, the lists of cuts and what is deleted stay with the applications.
+From vswitcher `9c7e8d58` (vstack#196, for streamer): `av/recording` (crate `recording-file`: the Matroska file with H.264 or H.265 and AAC or PCM, the thread of the disk, the names and the room, vswitcher's `film.rs`, `h265.rs` and a part of `disk.rs` in `vs-media`). When a file begins and ends and the lists of cuts stay with the applications. Its `Cleaner`, which deletes the oldest recordings when the disk gets short, came from there with vstack#252 (`old.rs` and `alone.rs` of vswitcher `2f9d9c9`).
 
 From vswitcher `9c7e8d58` (vstack#198, for streamer): `av/web` (crate `web-source`: which web pages are loaded, shown and heard, and what happens when a page, its server or the card fails) and `av/web/chromium` (crate `web-chromium`: Chromium without a window that does it, in a workspace of its own), vswitcher's `vs-pages` without its state and its card. The sound is new. The program around it, its packing and what is done with the pictures stay with the applications.
 

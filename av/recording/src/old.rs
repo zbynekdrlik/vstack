@@ -1,10 +1,10 @@
 //! Makes room on the disk: when too little is free, the oldest recordings go, also while others are
 //! being written.
 
-use std::fs::{self, DirEntry, File};
+use std::fs::{self, DirEntry, Metadata, OpenOptions};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::MetadataExt;
-use std::sync::atomic::AtomicBool;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use jiff::civil::{Date, DateTime};
 use jiff::{SignedDuration, Timestamp, ZonedDateTime};
+use rustix::fs::OFlags;
 use signal_hook::consts::SIGIO;
 use tracing::{info, warn};
 
@@ -39,7 +40,8 @@ pub struct Kind {
     /// Of the recordings that were begun on one day, those with the lowest rank go first.
     pub rank: u8,
     /// How the names go on, after the same time, of files that are worth nothing without this one.
-    /// They go with it.
+    /// They go with it, also those that were written lately, unless somebody has them open. An ending
+    /// that is a kind of its own is left alone.
     pub beside: &'static [&'static str],
 }
 
@@ -55,10 +57,20 @@ pub struct Deleted {
     pub at_ns: i64,
 }
 
+/// The time at the beginning of a name, and its ending. Nothing when the name is not exactly in the
+/// form of [`NAMED`]: `jiff` also takes blanks and signs in it.
+fn named(name: &str) -> Option<(DateTime, &str)> {
+    let (at, ending) = name.split_at_checked(TIME)?;
+    let start = DateTime::strptime(NAMED, at).ok()?;
+    (start.strftime(NAMED).to_string() == at).then_some((start, ending))
+}
+
 /// A file as it lies in the folder.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Found {
     name: String,
+    /// Another file under the same name has another one.
+    inode: u64,
     bytes: u64,
     /// When it was written the last time.
     written: Timestamp,
@@ -67,21 +79,27 @@ struct Found {
 }
 
 impl Found {
-    /// Nothing when it is no file.
+    /// Nothing when it is no file, or one whose name does not begin with a time. Of those nothing else
+    /// is asked: they may be anything, also a disk of somebody that does not answer.
     fn of(entry: &DirEntry) -> io::Result<Option<Self>> {
-        // A name that is no text is nothing of ours.
-        let Ok(name) = entry.file_name().into_string() else {
+        let name = entry.file_name().into_string().ok();
+        let Some(name) = name.filter(|it| named(it).is_some()) else {
             return Ok(None);
         };
-        let about = match entry.metadata() {
-            Ok(about) => about,
+        match entry.metadata() {
+            Ok(about) => Self::with(name, &about),
             // Applications put small files there under another name first, and that one goes again.
-            Err(gone) if gone.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(why) => return Err(why),
-        };
+            Err(gone) if gone.kind() == ErrorKind::NotFound => Ok(None),
+            Err(why) => Err(why),
+        }
+    }
+
+    /// Nothing when it is no file.
+    fn with(name: String, about: &Metadata) -> io::Result<Option<Self>> {
         let written = about.modified()?.try_into().map_err(io::Error::other)?;
         Ok(about.is_file().then_some(Self {
             name,
+            inode: about.ino(),
             bytes: about.len(),
             written,
             names: about.nlink(),
@@ -92,10 +110,9 @@ impl Found {
 /// A recording that may go.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Old {
-    name: String,
-    bytes: u64,
-    /// The names of what goes with it, as far as it is there.
-    beside: Vec<String>,
+    file: Found,
+    /// What goes with it, as far as it is there.
+    beside: Vec<Found>,
 }
 
 /// A recording, by its name.
@@ -110,9 +127,8 @@ struct Taken<'a> {
 impl<'a> Taken<'a> {
     /// Nothing when the file is no recording of the application.
     fn of(file: &'a Found, kinds: &Kinds, now: &ZonedDateTime) -> Option<Self> {
-        let (at, ending) = file.name.split_at_checked(TIME)?;
+        let (start, ending) = named(&file.name)?;
         let kind = kinds(ending)?;
-        let start = DateTime::strptime(NAMED, at).ok()?;
         let start = start.to_zoned_datetime(now.time_zone().clone()).ok()?;
         let took = file.written.duration_since(start.timestamp());
         let since = now.timestamp().duration_since(file.written);
@@ -133,14 +149,14 @@ fn plan(files: &[Found], kinds: &Kinds, now: &ZonedDateTime) -> Vec<Old> {
         .filter(|it| it.is_quiet && it.file.names == 1)
         .collect();
     old.sort_by_key(|it| (it.day, it.kind.rank, &it.file.name));
-    let is_there = |name: &String| files.iter().any(|it| it.name == *name);
     let old = old.into_iter().map(|it| {
         let at = &it.file.name[..TIME];
-        let beside = it.kind.beside.iter().map(|ending| format!("{at}{ending}"));
+        let endings = it.kind.beside.iter().filter(|it| kinds(it).is_none());
+        let names: Vec<_> = endings.map(|it| format!("{at}{it}")).collect();
+        let beside = files.iter().filter(|it| names.contains(&it.name));
         Old {
-            name: it.file.name.clone(),
-            bytes: it.file.bytes,
-            beside: beside.filter(is_there).collect(),
+            file: it.file.clone(),
+            beside: beside.cloned().collect(),
         }
     });
     old.collect()
@@ -151,8 +167,9 @@ trait Shelf: Send {
     /// The bytes that are left.
     fn left(&self) -> io::Result<u64>;
     fn files(&self) -> io::Result<Vec<Found>>;
-    /// `false` when somebody has the file open. Then it stays.
-    fn delete(&self, name: &str) -> io::Result<bool>;
+    /// `false` when somebody has the file open, or when it is not as it was found any more. Then it
+    /// stays.
+    fn delete(&self, file: &Found) -> io::Result<bool>;
 }
 
 impl Shelf for Folder {
@@ -166,14 +183,21 @@ impl Shelf for Folder {
         found.filter_map(Result::transpose).collect()
     }
 
-    fn delete(&self, name: &str) -> io::Result<bool> {
-        let path = self.path().join(name);
-        let file = File::open(&path)?;
-        let is_alone = is_alone(&file)?;
-        if is_alone {
+    fn delete(&self, file: &Found) -> io::Result<bool> {
+        let path = self.path().join(&file.name);
+        // Whatever has its name now must not lead elsewhere or make this wait.
+        let flags = OFlags::NOFOLLOW.union(OFlags::NONBLOCK);
+        let open = OpenOptions::new()
+            .read(true)
+            .custom_flags(flags.bits() as i32)
+            .open(&path)?;
+        // From here on nobody can open it unseen. Much may have happened since it was found.
+        let may_go = is_alone(&open)?
+            && Found::with(file.name.clone(), &open.metadata()?)?.as_ref() == Some(file);
+        if may_go {
             fs::remove_file(path)?;
         }
-        Ok(is_alone)
+        Ok(may_go)
     }
 }
 
@@ -182,9 +206,11 @@ impl Shelf for Folder {
 pub struct Told {
     /// So many bytes were free,
     pub left: u64,
-    /// and so many could still be deleted then.
+    /// and so many could still be deleted then, if nobody has them open.
     pub may_go: u64,
-    /// There is too little room, and what should give it does not. People have to look at it.
+    /// There is too little room, and what should give it does not: it cannot be deleted, or the disk
+    /// has no more room after it, or nobody knows how it is. People have to look at it. It is not said
+    /// when there is simply nothing left that may go, which `left` and `may_go` tell.
     pub stays: bool,
 }
 
@@ -203,7 +229,7 @@ impl Told {
     fn new(left: u64, old: impl Iterator<Item = Old>) -> Self {
         Self {
             left,
-            may_go: old.map(|it| it.bytes).sum(),
+            may_go: old.map(|it| it.file.bytes).sum(),
             stays: false,
         }
     }
@@ -236,6 +262,8 @@ impl Word {
 struct Shared {
     word: Mutex<Word>,
     deleted: Mutex<Vec<Deleted>>,
+    /// The cleaner is gone, so nothing else goes.
+    is_over: AtomicBool,
 }
 
 impl Shared {
@@ -243,6 +271,7 @@ impl Shared {
         Self {
             word: Mutex::new(word),
             deleted: Mutex::default(),
+            is_over: AtomicBool::new(false),
         }
     }
 }
@@ -253,11 +282,14 @@ fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Deletes the oldest recordings when too little room is free, one after the other and no more than
-/// is needed, also while others are written. It looks every 5 seconds, on a thread of its own, until
-/// it is dropped.
+/// is needed, also while others are written. What goes is gone, no folder keeps it. It looks at once and
+/// then every 5 seconds, on a thread of its own. When it is dropped nothing else goes, except for the
+/// file that it is just at.
 ///
-/// The oldest day goes first, and of a day the lowest [`Kind::rank`]. What is no recording of the
-/// application stays, whatever its name begins with, and of the recordings
+/// Only files that lie in the folder itself count, and all that is needed comes from them, also when
+/// something else fills the disk. The oldest day goes first, of a day the lowest [`Kind::rank`], and of
+/// one rank the first by its name. What is no recording of the application stays, whatever its name
+/// begins with, and of the recordings
 ///
 /// - one that was written within the last hour,
 /// - one that somebody has open, in any program,
@@ -265,8 +297,16 @@ fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// - and one whose last change does not lie within a day after the time in its name: a clock was
 ///   wrong, or somebody has worked on it.
 ///
-/// After each one it reads whether the disk has more room now. When it has not, nothing else goes
-/// until the room is there, and [`Told::stays`] says so.
+/// A computer whose clock was years behind all the time cannot be told from one that recorded years
+/// ago: what it recorded goes first.
+///
+/// After each one it reads whether the disk has more room. When it has less than half of what was
+/// deleted, nothing else goes until that is there, and [`Told::stays`] says so. That is judged from 1 GB
+/// on, because others write meanwhile.
+///
+/// Whether somebody has a file open, only the owner of the file can know (or a program with the right
+/// `CAP_LEASE`), and only on a file system that has leases, such as ext4, xfs and tmpfs. Elsewhere
+/// nothing goes and [`Told::stays`] says so.
 ///
 /// ```no_run
 /// use recording_file::{Cleaner, Folder, Kind};
@@ -290,14 +330,15 @@ pub struct Cleaner {
 }
 
 impl Cleaner {
-    /// Sees to it that `least` bytes are free on the disk of the `folder`.
+    /// Sees to it that `least` bytes are free on the disk of the `folder`. One for each folder is
+    /// enough. It reads the folder before it returns.
     ///
     /// `kind` says what a file is whose name begins with a time, by what comes after that, such as
     /// `.mkv`. What it says nothing of never goes, so it has to know the endings exactly: people name
     /// cuts of their own after the recording.
     ///
-    /// The process does not end any more when it gets the signal `SIGIO`. The kernel sends it when
-    /// somebody opens a file just as it goes.
+    /// From then on the process takes the signal `SIGIO`, which would end it otherwise, and goes on. The
+    /// kernel sends it when somebody opens a file just as it goes.
     pub fn start(
         folder: Folder,
         least: u64,
@@ -307,8 +348,7 @@ impl Cleaner {
     }
 
     fn start_on(shelf: impl Shelf + 'static, least: u64, kinds: Kinds) -> io::Result<Self> {
-        // It is enough that somebody takes the signal.
-        signal_hook::flag::register(SIGIO, Arc::new(AtomicBool::new(false)))?;
+        take_the_signal()?;
         let mut work = Work::new(shelf, least, kinds, WAIT);
         // Who records needs to know it from the beginning. When it cannot be read, the first look
         // says why.
@@ -344,6 +384,23 @@ impl Cleaner {
     pub fn deleted(&self) -> Vec<Deleted> {
         held(&self.shared.deleted).clone()
     }
+}
+
+impl Drop for Cleaner {
+    fn drop(&mut self) {
+        self.shared.is_over.store(true, Relaxed);
+    }
+}
+
+/// It is enough that somebody takes it, once for the process.
+fn take_the_signal() -> io::Result<()> {
+    static IS_TAKEN: Mutex<bool> = Mutex::new(false);
+    let mut is_taken = held(&IS_TAKEN);
+    if !*is_taken {
+        signal_hook::flag::register(SIGIO, Arc::default())?;
+        *is_taken = true;
+    }
+    Ok(())
 }
 
 /// A trouble that is said once and not with every look.
@@ -402,7 +459,7 @@ impl<S: Shelf> Work<S> {
     /// Looks, and says what it found. After a look that fails the last word holds, but no longer than
     /// it would have: it is no reason to end a recording, and nobody may count on it for ever.
     fn tell(&mut self, shared: &Shared, now: &ZonedDateTime) {
-        if let Some(told) = self.look(&shared.deleted, now) {
+        if let Some(told) = self.look(shared, now) {
             *held(&shared.word) = Word::new(told, HOLDS);
         }
     }
@@ -414,9 +471,9 @@ impl<S: Shelf> Work<S> {
     }
 
     /// Makes room when it is needed, and says how it is then. Nothing when the disk does not say it.
-    fn look(&mut self, deleted: &Mutex<Vec<Deleted>>, now: &ZonedDateTime) -> Option<Told> {
+    fn look(&mut self, shared: &Shared, now: &ZonedDateTime) -> Option<Told> {
         let mut troubles = Vec::new();
-        let told = self.make_room(deleted, now, &mut troubles);
+        let told = self.make_room(shared, now, &mut troubles);
         let told = told.map_err(|why| troubles.push(format!("the disk does not answer: {why}")));
         let trouble = troubles.join(", ");
         if self.trouble.is_new(&trouble) {
@@ -430,7 +487,7 @@ impl<S: Shelf> Work<S> {
 
     fn make_room(
         &mut self,
-        deleted: &Mutex<Vec<Deleted>>,
+        shared: &Shared,
         now: &ZonedDateTime,
         troubles: &mut Vec<String>,
     ) -> io::Result<Told> {
@@ -443,48 +500,52 @@ impl<S: Shelf> Work<S> {
             });
         }
         let (mut left, mut gone, mut stays) = (before, 0, false);
-        while left < self.least && self.missing.is_none() {
-            let Some(Old {
-                name,
-                bytes,
-                beside,
-            }) = old.next()
-            else {
+        while left < self.least && self.missing.is_none() && !shared.is_over.load(Relaxed) {
+            let Some(Old { file, beside }) = old.next() else {
                 break;
             };
-            match self.shelf.delete(&name) {
-                Ok(true) => {}
-                Ok(false) => {
-                    troubles.push(format!("somebody has {name} open"));
+            let Found { name, bytes, .. } = &file;
+            match self.shelf.delete(&file) {
+                Ok(true) => {
+                    self.delete_beside(&beside);
+                    held(&shared.deleted).push(Deleted {
+                        name: name.clone(),
+                        bytes: *bytes,
+                        at_ns: Timestamp::now().as_nanosecond() as i64,
+                    });
+                    gone += bytes;
+                    left = self.left_after(before, gone)?;
+                    info!("deleted {name} with {bytes} bytes, now {left} are free");
                     continue;
                 }
+                Ok(false) => troubles.push(format!("somebody uses {name}")),
+                // Somebody else was faster.
+                Err(gone) if gone.kind() == ErrorKind::NotFound => {}
                 Err(why) => {
                     troubles.push(format!("{name} cannot be deleted: {why}"));
                     stays = true;
-                    continue;
                 }
             }
-            for other in beside {
-                if let Err(why) = self.shelf.delete(&other) {
-                    warn!("{other} cannot be deleted: {why}");
-                }
-            }
-            held(deleted).push(Deleted {
-                name: name.clone(),
-                bytes,
-                at_ns: now.timestamp().as_nanosecond() as i64,
-            });
-            gone += bytes;
-            left = self.left_after(before, gone)?;
-            info!("deleted {name} with {bytes} bytes, now {left} are free");
+            // Others may have made room since the last look at it.
+            left = self.shelf.left()?;
         }
         if self.missing.is_some() {
-            return self.make_room(deleted, now, troubles);
+            return self.make_room(shared, now, troubles);
         }
         Ok(Told {
             stays: stays && left < self.least,
             ..Told::new(left, old)
         })
+    }
+
+    fn delete_beside(&self, files: &[Found]) {
+        for file in files {
+            match self.shelf.delete(file) {
+                Ok(true) => info!("deleted {} with it", file.name),
+                Ok(false) => warn!("{} stays, somebody uses it", file.name),
+                Err(why) => warn!("{} cannot be deleted: {why}", file.name),
+            }
+        }
     }
 
     /// Whether the room of what was deleted is there, with so many bytes free now.

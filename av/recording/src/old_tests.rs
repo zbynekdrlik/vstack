@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
-use std::fs::Permissions;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{File, Permissions};
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::process::Command;
 
 use jiff::tz::TimeZone;
 use signal_hook::low_level::raise;
@@ -46,6 +47,7 @@ fn found_in(zone: &TimeZone, name: &str, minutes: i64, mb: u64) -> Found {
     let start = start.to_zoned_datetime(zone.clone()).unwrap().timestamp();
     Found {
         name: name.into(),
+        inode: 0,
         bytes: mb * 1_000_000,
         written: start
             .saturating_add(SignedDuration::from_mins(minutes))
@@ -55,7 +57,7 @@ fn found_in(zone: &TimeZone, name: &str, minutes: i64, mb: u64) -> Found {
 }
 
 fn names(old: &[Old]) -> Vec<&str> {
-    old.iter().map(|it| it.name.as_str()).collect()
+    old.iter().map(|it| it.file.name.as_str()).collect()
 }
 
 /// A folder of vswitcher, in no order, as a folder gives it.
@@ -101,8 +103,8 @@ fn the_oldest_day_goes_first_and_of_a_day_the_cameras() {
         [0, 0, 2, 0, 0, 0, 0, 0, 0],
         "they go with the program"
     );
-    assert_eq!(old[2].beside[0], "2026-12-20 10-00-00 cuts.json");
-    assert_eq!(old[1].bytes, 17_770_000_000);
+    assert_eq!(old[2].beside[0].name, "2026-12-20 10-00-00 cuts.json");
+    assert_eq!(old[1].file.bytes, 17_770_000_000);
 }
 
 /// After it a file may go, also while the next one of the same day is written.
@@ -139,6 +141,14 @@ fn only_what_is_surely_an_old_recording_goes() {
     }
     for name in [
         "2026-13-01 10-00-00.mkv",
+        // Forms that `jiff` reads, too, and that no recording has.
+        "2026- 1-05 10-00-00.mkv",
+        "2026-1 -05 10-00-00.mkv",
+        "2026-12-01\t10-00-00.mkv",
+        "2026-12-01\n10-00-00.mkv",
+        "+026-12-01 10-00-00.mkv",
+        " 026-12-01 10-00-00.mkv",
+        "2026-12-01 10-00-60.mkv",
         "svadba.mkv",
         "ľúbostné piesne 2026.mkv",
     ] {
@@ -192,6 +202,8 @@ struct Rack {
     open: &'static str,
     /// It cannot be deleted.
     stuck: &'static str,
+    /// Somebody else has deleted it since it was found.
+    lost: &'static str,
     /// So many bytes more come after so many looks at what is free.
     late: Cell<(u32, u64)>,
     /// Nothing is deleted as long as a test holds it.
@@ -208,6 +220,7 @@ impl Rack {
             gives: Cell::new(true),
             open: "",
             stuck: "",
+            lost: "",
             late: Cell::new((0, 0)),
             gate: Arc::default(),
             is_broken: Cell::new(false),
@@ -236,8 +249,11 @@ impl Shelf for Rack {
         }
     }
 
-    fn delete(&self, name: &str) -> io::Result<bool> {
+    fn delete(&self, Found { name, .. }: &Found) -> io::Result<bool> {
         drop(held(&self.gate));
+        if name == self.lost {
+            return Err(ErrorKind::NotFound.into());
+        }
         if name == self.stuck {
             return Err(io::Error::other("it is stuck"));
         }
@@ -245,7 +261,7 @@ impl Shelf for Rack {
             return Ok(false);
         }
         let mut files = self.files.borrow_mut();
-        let at = files.iter().position(|it| it.name == name).unwrap();
+        let at = files.iter().position(|it| it.name == *name).unwrap();
         let bytes = files.remove(at).bytes;
         if self.gives.get() {
             self.left.set(self.left.get() + bytes);
@@ -269,8 +285,12 @@ fn work(shelf: Rack) -> Work<Rack> {
     Work::new(shelf, 60 * GB, strih(), Duration::ZERO)
 }
 
+fn shared() -> Shared {
+    Shared::new(Word::new(Told::default(), Duration::ZERO))
+}
+
 fn look(work: &mut Work<Rack>, now: &ZonedDateTime) -> Told {
-    work.look(&Mutex::default(), now).unwrap()
+    work.look(&shared(), now).unwrap()
 }
 
 fn told(left: u64, may_go: u64, stays: bool) -> Told {
@@ -339,13 +359,16 @@ fn there_is_no_trouble_when_others_made_room() {
 #[test]
 fn a_disk_may_take_a_moment_to_give_the_room() {
     let now = at("2026-12-28T20:10:00");
-    let rack = Rack::new(week(), 55 * GB);
+    // No more files than it takes: a fault here waits for the room of each.
+    let mut files = week();
+    files.truncate(2);
+    let rack = Rack::new(files, 55 * GB);
     rack.gives.set(false);
     // The first look is before it is deleted.
     rack.late.set((3, 10 * GB));
     let mut work = Work::new(rack, 60 * GB, strih(), Duration::from_secs(20));
-    assert_eq!(look(&mut work, &now), told(65, 102, false));
-    assert_eq!(work.shelf.files.borrow().len(), 9);
+    assert_eq!(look(&mut work, &now), told(65, 10, false));
+    assert_eq!(work.shelf.files.borrow().len(), 1);
 }
 
 /// Of one small file nobody can tell whether it gave its room, but of many.
@@ -408,7 +431,7 @@ fn a_look_that_fails_says_nothing() {
     let dir = tempdir().unwrap();
     let away = Folder::new(dir.path().join("disk"));
     let mut work = Work::new(away, 60 * GB, strih(), Duration::ZERO);
-    assert_eq!(work.look(&Mutex::default(), &ZonedDateTime::now()), None);
+    assert_eq!(work.look(&shared(), &ZonedDateTime::now()), None);
     assert_eq!(Told::default().room(7), 7);
 }
 
@@ -416,7 +439,7 @@ fn a_look_that_fails_says_nothing() {
 fn after_a_look_that_fails_the_last_word_holds_and_no_longer_than_before() {
     let now = at("2026-12-28T20:10:00");
     let mut work = work(Rack::new(week(), 60 * GB));
-    let shared = Shared::new(Word::new(Told::default(), Duration::ZERO));
+    let shared = shared();
     work.tell(&shared, &now);
     let says = || {
         let word = held(&shared.word);
@@ -456,7 +479,7 @@ fn nobody_counts_for_ever_on_what_may_go() {
 #[test]
 fn a_file_that_is_gone_already_is_passed_over() {
     let dir = tempdir().unwrap();
-    fs::write(dir.path().join("cuts.new"), "").unwrap();
+    fs::write(dir.path().join("2026-12-20 10-00-00 cuts.new"), "").unwrap();
     let entry = fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap();
     assert!(Found::of(&entry).unwrap().is_some());
     // Without the right to look into the folder nobody can say what is there.
@@ -471,6 +494,20 @@ fn a_file_that_is_gone_already_is_passed_over() {
     assert!(Found::of(&entry).unwrap().is_none());
 }
 
+/// In a home folder anything may lie beside the recordings, also what does not let itself be asked.
+#[test]
+fn nothing_is_asked_of_what_has_another_name() {
+    let dir = tempdir().unwrap();
+    for name in ["disk", "2026-12-20 svadba.mkv"] {
+        fs::write(dir.path().join(name), "").unwrap();
+    }
+    let may = |mode| fs::set_permissions(dir.path(), Permissions::from_mode(mode)).unwrap();
+    may(0o600);
+    let files = Folder::new(dir.path()).files();
+    may(0o700);
+    assert_eq!(files.unwrap(), []);
+}
+
 /// The recorder reads the two a moment after each other.
 #[test]
 fn a_file_that_goes_does_not_count_twice() {
@@ -481,42 +518,91 @@ fn a_file_that_goes_does_not_count_twice() {
     assert_eq!(told.room(49 * GB), 149 * GB, "the recordings go on");
 }
 
+/// The only file that is found in a folder.
+fn only(folder: &Folder) -> Found {
+    let files = folder.files().unwrap();
+    let [file] = &files[..] else {
+        panic!("{files:?}");
+    };
+    file.clone()
+}
+
 #[test]
 fn a_file_that_is_open_somewhere_cannot_be_deleted() {
     let dir = tempdir().unwrap();
     let folder = Folder::new(dir.path());
     let path = dir.path().join("2026-12-01 10-00-00.mkv");
     fs::write(&path, "12345").unwrap();
-    fs::create_dir(dir.path().join("folder")).unwrap();
-    let files = folder.files().unwrap();
-    let [file] = &files[..] else {
-        panic!("{files:?}");
-    };
+    fs::create_dir(dir.path().join("2026-12-01 10-00-00")).unwrap();
+    let file = only(&folder);
     assert_eq!(
-        (file.name.as_str(), file.bytes),
-        ("2026-12-01 10-00-00.mkv", 5)
+        (file.name.as_str(), file.bytes, file.names),
+        ("2026-12-01 10-00-00.mkv", 5, 1)
     );
-    assert_eq!(file.names, 1);
     let age = Timestamp::now().duration_since(file.written);
     assert!(age.abs() < SignedDuration::from_mins(1), "{age}");
-    fs::hard_link(&path, dir.path().join("another")).unwrap();
-    assert!(folder.files().unwrap().iter().all(|it| it.names == 2));
 
     for open in [
         File::open(&path),
-        fs::OpenOptions::new().write(true).open(&path),
+        OpenOptions::new().write(true).open(&path),
     ] {
-        assert!(!folder.delete(&file.name).unwrap());
+        assert!(!folder.delete(&file).unwrap());
         assert!(path.exists());
         drop(open.unwrap());
     }
-    assert!(folder.delete(&file.name).unwrap());
+    assert!(folder.delete(&file).unwrap());
     assert!(!path.exists());
     assert!(Shelf::left(&folder).unwrap() > 1);
     // Of what is no file it cannot be known.
     assert!(is_alone(&File::open("/dev/null").unwrap()).is_err());
-    let gone = folder.delete(&file.name).unwrap_err();
+    let gone = folder.delete(&file).unwrap_err();
     assert_eq!(gone.kind(), io::ErrorKind::NotFound);
+}
+
+/// Minutes may pass between the look at the folder and the moment when it is a file's turn.
+#[test]
+fn a_file_that_has_changed_since_it_was_found_stays() {
+    let dir = tempdir().unwrap();
+    let folder = Folder::new(dir.path());
+    let path = dir.path().join("2026-12-01 10-00-00.mkv");
+    let other = dir.path().join("another");
+    let changes: [&dyn Fn(); 6] = [
+        &|| fs::write(&path, "1234567").unwrap(),
+        // As long as before, only newer.
+        &|| {
+            let file = OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(std::time::SystemTime::now()).unwrap();
+        },
+        &|| fs::hard_link(&path, &other).unwrap(),
+        // Another one with the same length and time.
+        &|| {
+            let written = fs::metadata(&path).unwrap().modified().unwrap();
+            fs::write(&other, "12345").unwrap();
+            File::open(&other).unwrap().set_modified(written).unwrap();
+            fs::rename(&other, &path).unwrap();
+        },
+        &|| {
+            fs::rename(&path, &other).unwrap();
+            symlink(&other, &path).unwrap();
+        },
+        &|| {
+            fs::remove_file(&path).unwrap();
+            let made = Command::new("mkfifo").arg(&path).status().unwrap();
+            assert!(made.success());
+        },
+    ];
+    for (n, change) in changes.iter().enumerate() {
+        fs::write(&path, "12345").unwrap();
+        let hour = std::time::SystemTime::now() - Duration::from_secs(3600);
+        File::open(&path).unwrap().set_modified(hour).unwrap();
+        let file = only(&folder);
+        change();
+        let is_gone = folder.delete(&file).unwrap_or(false);
+        assert!(!is_gone, "change {n}");
+        fs::symlink_metadata(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&other).ok();
+    }
 }
 
 #[test]
@@ -555,6 +641,77 @@ fn it_works_on_a_thread_of_its_own_until_it_is_dropped() {
     }
 }
 
+/// Its thread may be in the middle of a look at that moment.
+#[test]
+fn after_it_is_dropped_nothing_else_goes() {
+    let rack = Rack::new(week(), 0);
+    let gate = Arc::clone(&rack.gate);
+    let holds = held(&gate);
+    let cleaner = Cleaner::start_on(rack, u64::MAX, strih()).unwrap();
+    let shared = Arc::clone(&cleaner.shared);
+    // Long enough for the thread to stand at the first file.
+    thread::sleep(Duration::from_millis(200));
+    drop(cleaner);
+    drop(holds);
+    let end = Instant::now() + Duration::from_secs(20);
+    while Arc::strong_count(&shared) > 1 {
+        assert!(Instant::now() < end, "the thread goes on");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(held(&shared.deleted).len() <= 1);
+}
+
+#[test]
+fn what_others_made_room_for_stays() {
+    let now = at("2026-12-28T20:10:00");
+    let first = "2026-12-01 10-00-00.mkv";
+    let count = |work: &Work<Rack>| work.shelf.files.borrow().len();
+    for (open, lost) in [(first, ""), ("", first)] {
+        let rack = Rack {
+            open,
+            lost,
+            ..Rack::new(week(), 55 * GB)
+        };
+        // After the first look and before the one that follows the file that stays.
+        rack.late.set((1, 10 * GB));
+        let mut work = work(rack);
+        assert_eq!(look(&mut work, &now), told(65, 102, false));
+        assert_eq!(count(&work), 10);
+    }
+}
+
+#[test]
+fn a_file_that_somebody_else_deleted_is_no_trouble() {
+    let now = at("2026-12-28T20:10:00");
+    let lost = "2026-12-01 10-00-00.mkv";
+    let mut files = week();
+    files.truncate(1);
+    let mut work = work(Rack {
+        lost,
+        ..Rack::new(files, 0)
+    });
+    assert_eq!(look(&mut work, &now), told(0, 0, false));
+    assert_eq!(work.trouble.0, "");
+}
+
+/// Somebody names as a companion what is a recording itself.
+#[test]
+fn a_recording_does_not_go_as_a_companion() {
+    let kinds: Kinds = Box::new(|ending| match ending {
+        ".mp4" => Some(Kind {
+            rank: 0,
+            beside: &[".mkv", ".json"],
+        }),
+        ".mkv" => Some(Kind::default()),
+        _ => None,
+    });
+    let files = [".json", ".mkv", ".mp4"]
+        .map(|ending| found(&format!("2026-12-20 10-00-00{ending}"), 30, 100));
+    let old = super::plan(&files, &kinds, &at("2026-12-28T20:10:00"));
+    let beside: Vec<_> = old.iter().map(|it| it.beside.clone()).collect();
+    assert_eq!(beside, [vec![], vec![files[0].clone()]]);
+}
+
 #[test]
 fn it_tells_what_it_has_deleted() {
     let now = at("2026-12-28T20:10:00");
@@ -562,14 +719,12 @@ fn it_tells_what_it_has_deleted() {
         open: "2026-12-02 10-00-00.mkv",
         ..Rack::new(week(), 45 * GB)
     });
-    let deleted = Mutex::default();
-    work.look(&deleted, &now).unwrap();
-    let gone = |day| Deleted {
-        name: format!("2026-12-0{day} 10-00-00.mkv"),
-        bytes: 10 * GB,
-        at_ns: 1_798_485_000_000_000_000,
-    };
-    assert_eq!(*held(&deleted), [gone(1), gone(3)]);
+    let shared = shared();
+    work.look(&shared, &now).unwrap();
+    let deleted = held(&shared.deleted);
+    let gone: Vec<_> = deleted.iter().map(|it| (&it.name[..], it.bytes)).collect();
+    let is = ["2026-12-01 10-00-00.mkv", "2026-12-03 10-00-00.mkv"];
+    assert_eq!(gone, is.map(|name| (name, 10 * GB)));
 }
 
 #[test]
