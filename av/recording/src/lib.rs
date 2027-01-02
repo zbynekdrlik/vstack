@@ -37,20 +37,26 @@
 //! again. While it only stands, [`Busy`] tells for how long; the film goes on for some seconds, see
 //! [`Later`].
 //!
-//! The application decides when a file begins and ends, how its name ends, what is deleted, and what
-//! happens after an error. It also keeps the sound that comes before its first picture does.
+//! The application decides when a file begins and ends, how its name ends, and what happens after an
+//! error. It also keeps the sound that comes before its first picture does.
+//!
+//! Nothing is deleted unless the application starts a [`Cleaner`], which makes room for new recordings
+//! by deleting the oldest (vstack#252).
 
 #![cfg(target_os = "linux")]
 
+mod alone;
 mod disk;
 mod error;
 mod film;
 mod folder;
 mod h264;
 mod h265;
+mod old;
 mod units;
 
 pub use disk::{Begun, Busy, Later, Target, Writing};
 pub use error::Error;
 pub use film::{pcm, Codec, Film, Head, Sound, SAMPLES};
 pub use folder::{Folder, Room, MORE, NAMED};
+pub use old::{Cleaner, Deleted, Kind, Told};

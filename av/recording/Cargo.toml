@@ -2,7 +2,7 @@
 name = "recording-file"
 version.workspace = true
 edition.workspace = true
-description = "The file of a recording: Matroska with H.264 or H.265 and AAC or PCM, and the thread of the disk (vstack#196)"
+description = "The file of a recording: Matroska with H.264 or H.265 and AAC or PCM, the thread of the disk, and the room on it (vstack#196)"
 license.workspace = true
 publish = false
 
@@ -16,10 +16,12 @@ path = "tests/it/main.rs"
 
 [dependencies]
 jiff = "1"
+libc = "0.2" # the lease of a file, which rustix has not
 oxideav-core = "0.3"
 # Young and written fast, so a new version is read and tried before it is taken (vstack#196).
 oxideav-mkv = "=0.0.15"
 rustix = { version = "1", features = ["fs"] }
+signal-hook = { version = "0.4", default-features = false }
 tracing = "0.1"
 
 [dev-dependencies]
