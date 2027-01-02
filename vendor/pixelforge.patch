@@ -2136,10 +2136,10 @@ index b15378c..b752fba 100644
                  .std_profile(av1_profile(config.chroma_format)),
 diff --git b/src/encoder/quantization_map.rs b/src/encoder/quantization_map.rs
 new file mode 100644
-index 0000000..c225019
+index 0000000..a506269
 --- /dev/null
 +++ b/src/encoder/quantization_map.rs
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,297 @@
 +//! Quantization maps: a number for each block of a frame that says how much
 +//! coarser, or where the device allows it finer, the encoder quantizes it.
 +//!
@@ -2230,9 +2230,10 @@ index 0000000..c225019
 +
 +        let profiles = [*profile_info];
 +        let mut list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
-+        let usage = vk::ImageUsageFlags::VIDEO_ENCODE_QUANTIZATION_DELTA_MAP_KHR;
++        // Every usage that the image will have: Mesa's driver says of each
++        // format only what it was asked for.
 +        let info = vk::PhysicalDeviceVideoFormatInfoKHR::default()
-+            .image_usage(usage)
++            .image_usage(USAGE)
 +            .push(&mut list);
 +        let ask = |count: &mut u32, into: *mut vk::VideoFormatPropertiesKHR<'_>| unsafe {
 +            (queue.fp().get_physical_device_video_format_properties_khr)(
@@ -2264,7 +2265,10 @@ index 0000000..c225019
 +        kinds
 +            .into_iter()
 +            .zip(blocks)
-+            .filter(|((_, _, usages), _)| usages.contains(usage | MAP_USAGE))
++            .filter(|((_, tiling, usages), _)| {
++                let plain = [vk::ImageTiling::OPTIMAL, vk::ImageTiling::LINEAR];
++                usages.contains(USAGE) && plain.contains(tiling)
++            })
 +            .map(|((format, tiling, _), block)| Self {
 +                format,
 +                block: block.quantization_map_texel_size,
@@ -2278,8 +2282,12 @@ index 0000000..c225019
 +    }
 +}
 +
-+/// How a caller gets its numbers into a map.
-+const MAP_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::TRANSFER_DST;
++/// What a map is for: the encoder reads it, and a caller copies its numbers
++/// into it.
++const USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
++    vk::ImageUsageFlags::VIDEO_ENCODE_QUANTIZATION_DELTA_MAP_KHR.as_raw()
++        | vk::ImageUsageFlags::TRANSFER_DST.as_raw(),
++);
 +
 +/// The map of one frame, from
 +/// [`InputSlot::quantization_map`](crate::InputSlot::quantization_map).
@@ -2317,7 +2325,7 @@ index 0000000..c225019
 +            width: extent.width,
 +            height: extent.height,
 +            format: support.format,
-+            usage: vk::ImageUsageFlags::VIDEO_ENCODE_QUANTIZATION_DELTA_MAP_KHR | MAP_USAGE,
++            usage: USAGE,
 +            tiling: support.tiling,
 +            sharing_families: &input_families(context),
 +            flags: vk::ImageCreateFlags::empty(),

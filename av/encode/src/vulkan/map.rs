@@ -8,7 +8,7 @@
 use card_share::vulkan::ash::vk;
 use card_share::vulkan::ash::{self, khr};
 use pfash::vk as pfvk;
-use pixelforge::QuantizationMapSupport;
+use pixelforge::{QuantizationMap, QuantizationMapSupport};
 
 use super::image::on_card;
 use super::EncodeError;
@@ -17,7 +17,7 @@ use super::EncodeError;
 const SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/map.spv"));
 /// The side of a square of the map, in samples.
 const SQUARE: u32 = 16;
-/// So many words of the map, four squares in each, are in a group of the shader, across and down.
+/// So many words of the map are in a group of the shader, across and down.
 const GROUP: u32 = 8;
 /// So much higher is the QP of a square that is not dark and flat. 2 gave the dark places little more
 /// than half as much, and 6 took twice as much from the whole picture for a little more.
@@ -27,17 +27,51 @@ const COARSER: i32 = 4;
 pub(super) const READ_BY_ENCODER: vk::ImageLayout =
     vk::ImageLayout::from_raw(pfvk::ImageLayout::VIDEO_ENCODE_QUANTIZATION_MAP_KHR.as_raw());
 
+/// So many numbers of this format are in four bytes: NVIDIA's cards take one byte for each, AMD's two
+/// or four. `None` when the shader does not write it.
+fn in_word(format: pfvk::Format) -> Option<u32> {
+    match format {
+        pfvk::Format::R8_SINT => Some(4),
+        pfvk::Format::R16_SINT => Some(2),
+        pfvk::Format::R32_SINT => Some(1),
+        _ => None,
+    }
+}
+
 /// Whether the card takes the maps that the shader makes, of a picture of this size.
 pub(super) fn fits(card: &QuantizationMapSupport, width: u32, height: u32) -> bool {
     let square = pfvk::Extent2D {
         width: SQUARE,
         height: SQUARE,
     };
+    // AMD's cards take larger numbers. The shader can write them, but no card of theirs has shown yet what
+    // becomes of the picture (vstack#249).
     card.format == pfvk::Format::R8_SINT
         && card.block == square
         && (card.min_qp_delta..=card.max_qp_delta).contains(&0)
         && card.max_qp_delta >= COARSER
         && card.extent(pfvk::Extent2D { width, height }).is_some()
+}
+
+/// What the maps of a stream look like.
+#[derive(Clone, Copy)]
+pub(super) struct Form {
+    /// One number for each square of the picture as the encoder has it, which can be larger.
+    pub size: vk::Extent2D,
+    /// So many numbers are in four bytes: 4, 2 or 1.
+    pub in_word: u32,
+}
+
+impl Form {
+    /// That of the library's maps, when the card [`fits`].
+    pub fn of(map: &QuantizationMap) -> Option<Self> {
+        let size = vk::Extent2D {
+            width: map.extent.width,
+            height: map.extent.height,
+        };
+        let in_word = in_word(map.support.format)?;
+        Some(Self { size, in_word })
+    }
 }
 
 /// Makes the maps of one stream.
@@ -46,7 +80,7 @@ pub(super) struct Mapper {
     samples: OwnBuffer,
     map: OwnBuffer,
     settings: Settings,
-    map_size: vk::Extent2D,
+    form: Form,
     bindings: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
@@ -60,19 +94,22 @@ struct Settings {
     picture: [u32; 2],
     row: u32,
     map_row: u32,
+    in_word: u32,
 }
 
 impl Settings {
-    fn bytes(self) -> [u8; 16] {
+    /// The shader's structure, whose length is a multiple of its alignment, 8.
+    const LENGTH: usize = 24;
+
+    fn bytes(self) -> [u8; Self::LENGTH] {
         let [width, height] = self.picture;
-        let all = [width, height, self.row, self.map_row].map(u32::to_ne_bytes);
+        let all = [width, height, self.row, self.map_row, self.in_word, 0].map(u32::to_ne_bytes);
         std::array::from_fn(|n| all[n / 4][n % 4])
     }
 }
 
 impl Mapper {
-    /// For pictures of the size `picture`, and maps of the size `map_size`: one number for each
-    /// square of the picture as the encoder has it, which can be larger.
+    /// For pictures of the size `picture`, and maps of this form.
     ///
     /// # Safety
     /// A live device of `physical` and `instance`, with `VK_KHR_push_descriptor`. Both outlive this
@@ -82,12 +119,13 @@ impl Mapper {
         physical: vk::PhysicalDevice,
         device: &ash::Device,
         picture: vk::Extent2D,
-        map_size: vk::Extent2D,
+        form: Form,
     ) -> Result<Self, EncodeError> {
         let settings = Settings {
             picture: [picture.width, picture.height],
             row: picture.width.div_ceil(4),
-            map_row: map_size.width.div_ceil(4),
+            map_row: form.size.width.div_ceil(form.in_word),
+            in_word: form.in_word,
         };
         let buffer = |words: u32, rows: u32, copies| {
             let usage = vk::BufferUsageFlags::STORAGE_BUFFER | copies;
@@ -99,9 +137,9 @@ impl Mapper {
         let from = vk::BufferUsageFlags::TRANSFER_SRC;
         let mut mapper = Self {
             samples: buffer(settings.row, picture.height, to)?,
-            map: buffer(settings.map_row, map_size.height, from)?,
+            map: buffer(settings.map_row, form.size.height, from)?,
             settings,
-            map_size,
+            form,
             bindings: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
             pipeline: vk::Pipeline::null(),
@@ -130,7 +168,7 @@ impl Mapper {
         let sets = [self.bindings];
         let settings = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            .size(size_of::<Settings>() as u32)];
+            .size(Settings::LENGTH as u32)];
         let info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&sets)
             .push_constant_ranges(&settings);
@@ -174,7 +212,7 @@ impl Mapper {
     ///   those of the last call on the same queue.
     /// - `brightness` is a picture of this size in one byte for each sample, in `GENERAL`, and what
     ///   was written there is made visible for a copy.
-    /// - `map` is an image of `map_size` in `R8_SINT`, and nobody needs what it holds or uses it
+    /// - `map` is an image of the form that `new` was told, and nobody needs what it holds or uses it
     ///   until the commands are done. They leave it in the layout `after`.
     pub unsafe fn record(
         &self,
@@ -227,7 +265,7 @@ impl Mapper {
             let (stage, bytes) = (vk::ShaderStageFlags::COMPUTE, self.settings.bytes());
             on.cmd_push_constants(commands, self.layout, stage, 0, &bytes);
             let [across, down] =
-                [self.settings.map_row, self.map_size.height].map(|side| side.div_ceil(GROUP));
+                [self.settings.map_row, self.form.size.height].map(|side| side.div_ceil(GROUP));
             on.cmd_dispatch(commands, across, down, 1);
 
             let into = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
@@ -241,8 +279,8 @@ impl Mapper {
                 Access::TRANSFER_READ,
                 &[fresh],
             );
-            let size = [self.map_size.width, self.map_size.height];
-            let all = copy(self.settings.map_row * 4, size);
+            let size = [self.form.size.width, self.form.size.height];
+            let all = copy(self.settings.map_row * self.form.in_word, size);
             on.cmd_copy_buffer_to_image(commands, self.map.buffer, map, into, &[all]);
             // the next to use it waits for a semaphore, which takes over what was written
             let done = of_image(map, into, after).src_access_mask(Access::TRANSFER_WRITE);

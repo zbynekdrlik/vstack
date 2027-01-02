@@ -18,6 +18,8 @@ The rules for writers and readers are in the crate's documentation (`av/share/sr
   ```
 
   Run the tests before a release that changes `src/vulkan/`. They fail without a card and never skip.
+  They take NVIDIA's card, and another maker's only with its number: `CARD_VENDOR=1002` for AMD's. The same
+  goes for card-encode's.
 - **The target `card` has `test = false`** because CI runs `--all-features` (coverage, mutants, clippy).
   So nothing builds or lints it unless it is named: after a change of the API also run
   `cargo clippy -p card-share --features vulkan --test card -- -D warnings`.

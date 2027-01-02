@@ -10,7 +10,7 @@ use pfash::vk::Handle as _;
 use pixelforge::{Handoff, SourceImage};
 
 use super::image::OwnImage;
-use super::map::{Mapper, READ_BY_ENCODER};
+use super::map::{Form, Mapper, READ_BY_ENCODER};
 use super::{EncodeDevice, EncodeError};
 use crate::settings::Way;
 use crate::Settings;
@@ -73,11 +73,11 @@ pub(super) struct Loader {
 }
 
 impl Loader {
-    /// `map` is the size of a picture's map, when the stream has maps.
+    /// `maps` is their form, when the stream has maps.
     pub fn new(
         device: &EncodeDevice,
         settings: &Settings,
-        map: Option<vk::Extent2D>,
+        maps: Option<Form>,
     ) -> Result<Self, EncodeError> {
         let way = settings.way()?;
         let spec = ShareSpec {
@@ -136,11 +136,12 @@ impl Loader {
                 filter,
             });
         }
-        if let Some(map) = map {
+        if let Some(form) = maps {
             let (inner, picture) = (&device.0, loader.shapes[0].extent);
             // SAFETY: a live device with everything that `Requirements` says. The loader keeps it,
             // and its drop waits for the work.
-            let mapper = unsafe { Mapper::new(&inner.instance, inner.physical, on, picture, map)? };
+            let mapper =
+                unsafe { Mapper::new(&inner.instance, inner.physical, on, picture, form)? };
             loader.mapper = Some(mapper);
         }
         Ok(loader)
@@ -167,7 +168,7 @@ impl Loader {
     ///
     /// # Safety
     /// The planes are live images of this device in `GENERAL` that passed [`Loader::check`], and
-    /// an image in `target` is in `VIDEO_ENCODE_SRC`, with a map of the size that `new` was told.
+    /// an image in `target` is in `VIDEO_ENCODE_SRC`, with a map of the form that `new` was told.
     pub unsafe fn load(
         &mut self,
         from: Input<'_>,

@@ -10,7 +10,7 @@ use pfash::vk::Handle as _;
 use pixelforge::{BitDepth, EncodeFuture, Encoder, Frame, TimelinePoint};
 
 use super::load::{Input, Loader, Target};
-use super::map::fits;
+use super::map::{fits, Form};
 use super::packets::{packets, Hand};
 use super::{EncodeDevice, EncodeError, Packets};
 use crate::settings::Way;
@@ -96,18 +96,14 @@ impl CardEncoder {
         library
             .set_rate_control(settings.rate_control(settings.rate))
             .map_err(EncodeError::library)?;
-        let map = match maps {
-            true => library
-                .input_slot()
-                .map_err(EncodeError::library)?
-                .quantization_map(),
+        let form = match maps {
+            true => {
+                let slot = library.input_slot().map_err(EncodeError::library)?;
+                slot.quantization_map().as_ref().and_then(Form::of)
+            }
             false => None,
         };
-        let map = map.map(|map| vk::Extent2D {
-            width: map.extent.width,
-            height: map.extent.height,
-        });
-        let load = Loader::new(device, &settings, map)?;
+        let load = Loader::new(device, &settings, form)?;
         tracing::info!(?settings, maps, "an encoder on the card");
         let (hand, packets) = packets();
         let encoder = Self {

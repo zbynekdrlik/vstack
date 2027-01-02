@@ -88,9 +88,10 @@ impl QuantizationMapSupport {
 
         let profiles = [*profile_info];
         let mut list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
-        let usage = vk::ImageUsageFlags::VIDEO_ENCODE_QUANTIZATION_DELTA_MAP_KHR;
+        // Every usage that the image will have: Mesa's driver says of each
+        // format only what it was asked for.
         let info = vk::PhysicalDeviceVideoFormatInfoKHR::default()
-            .image_usage(usage)
+            .image_usage(USAGE)
             .push(&mut list);
         let ask = |count: &mut u32, into: *mut vk::VideoFormatPropertiesKHR<'_>| unsafe {
             (queue.fp().get_physical_device_video_format_properties_khr)(
@@ -122,7 +123,10 @@ impl QuantizationMapSupport {
         kinds
             .into_iter()
             .zip(blocks)
-            .filter(|((_, _, usages), _)| usages.contains(usage | MAP_USAGE))
+            .filter(|((_, tiling, usages), _)| {
+                let plain = [vk::ImageTiling::OPTIMAL, vk::ImageTiling::LINEAR];
+                usages.contains(USAGE) && plain.contains(tiling)
+            })
             .map(|((format, tiling, _), block)| Self {
                 format,
                 block: block.quantization_map_texel_size,
@@ -136,8 +140,12 @@ impl QuantizationMapSupport {
     }
 }
 
-/// How a caller gets its numbers into a map.
-const MAP_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::TRANSFER_DST;
+/// What a map is for: the encoder reads it, and a caller copies its numbers
+/// into it.
+const USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+    vk::ImageUsageFlags::VIDEO_ENCODE_QUANTIZATION_DELTA_MAP_KHR.as_raw()
+        | vk::ImageUsageFlags::TRANSFER_DST.as_raw(),
+);
 
 /// The map of one frame, from
 /// [`InputSlot::quantization_map`](crate::InputSlot::quantization_map).
@@ -175,7 +183,7 @@ impl SlotMap {
             width: extent.width,
             height: extent.height,
             format: support.format,
-            usage: vk::ImageUsageFlags::VIDEO_ENCODE_QUANTIZATION_DELTA_MAP_KHR | MAP_USAGE,
+            usage: USAGE,
             tiling: support.tiling,
             sharing_families: &input_families(context),
             flags: vk::ImageCreateFlags::empty(),

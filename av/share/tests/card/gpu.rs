@@ -19,7 +19,7 @@ pub enum Entry {
     Raw,
 }
 
-/// One device on the NVIDIA card. It lives until the process ends.
+/// One device on [`the_card`]. It lives until the process ends.
 pub struct Gpu {
     pub instance: ash::Instance,
     pub physical: vk::PhysicalDevice,
@@ -251,24 +251,26 @@ impl Gpu {
     }
 }
 
-/// The NVIDIA card. Panics without one.
+/// The card of the maker in `CARD_VENDOR`, such as 1002 for AMD, or else NVIDIA's. Panics without it:
+/// where another card stood in, a test would say something of the wrong one.
 pub fn the_card() -> (ash::Entry, ash::Instance, vk::PhysicalDevice) {
+    let maker = std::env::var("CARD_VENDOR").unwrap_or("10de".into());
+    let maker = u32::from_str_radix(&maker, 16).expect("CARD_VENDOR is a hexadecimal number");
     // SAFETY: plain Vulkan set-up; every handle comes from the call before.
     unsafe {
         let entry = ash::Entry::load().expect("libvulkan.so.1");
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
         let info = vk::InstanceCreateInfo::default().application_info(&app);
         let instance = entry.create_instance(&info, None).expect(
-            "a Vulkan instance: this needs an NVIDIA card, see .claude/rules/card-share.md",
+            "a Vulkan instance: this needs a graphics card, see .claude/rules/card-share.md",
         );
         let cards = instance.enumerate_physical_devices().expect("the cards");
-        let nvidia = |p: &vk::PhysicalDevice| {
-            instance.get_physical_device_properties(*p).vendor_id == 0x10de
-        };
+        let theirs =
+            |p: &vk::PhysicalDevice| instance.get_physical_device_properties(*p).vendor_id == maker;
         let physical = cards
             .into_iter()
-            .find(nvidia)
-            .expect("an NVIDIA card, see .claude/rules/card-share.md");
+            .find(theirs)
+            .unwrap_or_else(|| panic!("a card of {maker:x}, see .claude/rules/card-share.md"));
         (entry, instance, physical)
     }
 }

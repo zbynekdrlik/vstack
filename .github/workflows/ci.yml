@@ -149,6 +149,9 @@ jobs:
         run: cargo nextest run --locked -p recording-file
       - name: Run tests (ndi-output)
         run: cargo nextest run --locked -p ndi-output
+      # vstack#253, on Windows too, see `Spout on Windows`.
+      - name: Run tests (broadcast-pieces)
+        run: cargo nextest run --locked -p broadcast-pieces
       - name: Run tests (preview-layout)
         run: cargo nextest run --locked -p preview-layout
       - name: Run tests (vdisplay)
@@ -411,7 +414,7 @@ jobs:
           key: spout-windows
       - uses: taiki-e/install-action@cargo-nextest
       - name: Clippy
-        run: cargo clippy -p spout-names -p spout-out -p spout-in -p layers -p gpu-card -p lettering -p ndi-stream -p ndi-in --all-targets --locked -- -D warnings
+        run: cargo clippy -p spout-names -p spout-out -p spout-in -p layers -p gpu-card -p lettering -p ndi-stream -p ndi-in -p broadcast-pieces --all-targets --locked -- -D warnings
       # All of them, also after a failure, and every step: nothing else shows what is wrong on Windows.
       - name: The sender with a receiver
         run: cargo nextest run --locked -p spout-out --no-fail-fast
@@ -429,6 +432,10 @@ jobs:
       - name: NDI streams, out and in
         if: ${{ !cancelled() }}
         run: cargo nextest run --locked -p ndi-stream -p ndi-in --no-fail-fast
+      # vstack#253: restreamer is built for Windows, too.
+      - name: The pieces of a broadcast
+        if: ${{ !cancelled() }}
+        run: cargo nextest run --locked -p broadcast-pieces --no-fail-fast
 
   mutants-shard:
     name: Mutation Testing (diff) shard ${{ matrix.shard }} of 0-7

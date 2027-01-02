@@ -1,0 +1,24 @@
+[package]
+name = "broadcast-pieces"
+version.workspace = true
+edition.workspace = true
+description = "Finished pieces of a broadcast on the disk: who makes it writes them, and who sends it away takes them (vstack#253)"
+license.workspace = true
+publish = false
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+thiserror = "2"
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
