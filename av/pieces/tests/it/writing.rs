@@ -7,7 +7,7 @@ use tempfile::tempdir;
 
 use crate::made_up::{self, Tag};
 use crate::{
-    file, give, give_all, numbers, only, open, pieces, setup, tags, BEGAN_MS, FIRST, NAME,
+    file, give, give_all, last, numbers, only, open, pieces, setup, tags, BEGAN_MS, FIRST, NAME,
 };
 
 /// What restreamer's `FlvChunkSink` (its dev a85dbe0) made of the same tags on 2.1.2027: the length and the
@@ -41,7 +41,7 @@ const GOLDEN: [(u64, u64, &str); 4] = [
 fn a_piece_has_the_bytes_of_a_chunk_of_restreamer() {
     let dir = tempdir().unwrap();
     let mut writer = open(dir.path());
-    assert_eq!((writer.first(), writer.last()), (None, None));
+    assert_eq!((writer.first(), last(&writer)), (None, None));
     give_all(
         &mut writer,
         &made_up::pieces(GOLDEN.map(|(number, ..)| number)),
@@ -93,9 +93,10 @@ fn it_lies_there_as_agreed() {
         [
             "0899456288.flv",
             "0899456288.json",
-            "0899456288.last",
             "broadcast.json",
-            "end.json"
+            "end.json",
+            "last.json",
+            "lock",
         ]
     );
     let text = |name: &str| fs::read_to_string(folder.join(name)).unwrap();
@@ -105,6 +106,7 @@ fn it_lies_there_as_agreed() {
          \"bytes\":9272,\
          \"sha256\":\"3aaa3764f70bd632c0a0c0f63c00de2c2b777e2ccf34a4bf74851eebfc4f301c\"}"
     );
+    assert_eq!(text("last.json"), text("0899456288.json"));
     assert_eq!(text("end.json"), "{\"last\":899456288}");
     let begin = text("broadcast.json");
     let (begin, headers) = begin.split_once("\"headers\":").unwrap();
@@ -164,15 +166,15 @@ fn a_piece_is_there_as_soon_as_its_sound_is() {
     // The next one has begun, but sound of this one may still come.
     writer.piece(FIRST + 1, 0, 2000, &[0x17, 1]).unwrap();
     writer.sound(1999, &[0xaf, 1]).unwrap();
-    assert_eq!(writer.last(), None);
+    assert_eq!(last(&writer), None);
     assert!(numbers(dir.path()).is_empty());
     writer.sound(2000, &[0xaf, 1]).unwrap();
-    assert_eq!(writer.last(), Some(FIRST));
+    assert_eq!(last(&writer), Some(FIRST));
     assert_eq!(numbers(dir.path()), [0]);
     // The sound is ahead, so nothing is missing when the next one begins.
     writer.sound(4000, &[0xaf, 1]).unwrap();
     writer.piece(FIRST + 2, 0, 4000, &[0x17, 1]).unwrap();
-    assert_eq!(writer.last(), Some(FIRST + 1));
+    assert_eq!(last(&writer), Some(FIRST + 1));
     let all = pieces(dir.path());
     assert_eq!(
         tags(&file(dir.path(), &all[0])),
@@ -197,7 +199,7 @@ fn without_sound_a_piece_waits_for_the_one_after_the_next() {
             4000..6000 => Some(FIRST),
             _ => Some(FIRST + 1),
         };
-        assert_eq!(writer.last(), written, "{}", tag.at_ms());
+        assert_eq!(last(&writer), written, "{}", tag.at_ms());
     }
     // More than a piece late, so its own has gone.
     writer.sound(3999, &[0xaf, 1]).unwrap();
@@ -320,11 +322,12 @@ fn when_the_pictures_stop_the_piece_does_not_wait() {
             give(&mut writer, tag).unwrap();
         }
         let is_over = tag.is_sound() && tag.at_ms() >= last_ms + 10_000;
-        assert!(!is_over || writer.last() == Some(FIRST + 1));
-        assert!(is_over || tag.at_ms() >= last_ms + 10_000 || writer.last() != Some(FIRST + 1));
+        assert!(!is_over || last(&writer) == Some(FIRST + 1));
+        assert!(is_over || tag.at_ms() >= last_ms + 10_000 || last(&writer) != Some(FIRST + 1));
     }
     // It goes on in the middle of a piece, and nobody could show that without the key picture before.
     writer.picture(18_500, &[0x27, 1]).unwrap();
+    assert_eq!(writer.lost_pictures(), 1);
     // Sound that is half a second ahead of the picture with which it goes on.
     let mut again = made_up::pieces(10..11);
     again.sort_by_key(|tag| tag.at_ms() - if tag.is_sound() { 500 } else { 0 });
@@ -350,9 +353,9 @@ fn the_pictures_have_stopped_after_ten_seconds() {
     writer.piece(FIRST, 0, 0, &[0x17, 1]).unwrap();
     writer.picture(33, &[0x27, 1]).unwrap();
     writer.sound(10_032, &[0xaf, 1]).unwrap();
-    assert_eq!(writer.last(), None);
+    assert_eq!(last(&writer), None);
     writer.sound(10_033, &[0xaf, 1]).unwrap();
-    assert_eq!(writer.last(), Some(FIRST));
+    assert_eq!(last(&writer), Some(FIRST));
     // The two pictures end at 66, and the times of a broadcast only go on.
     let key = [0x17, 1];
     let why = writer.piece(FIRST + 1, 0, 65, &key).unwrap_err();
@@ -369,6 +372,64 @@ fn the_pictures_have_stopped_after_ten_seconds() {
     writer.piece(FIRST + 1, 0, 66, &key).unwrap();
 }
 
+/// An encoder that makes no key pictures any more must not fill the memory.
+#[test]
+fn without_a_key_picture_a_piece_ends_after_thirty_seconds() {
+    let dir = tempdir().unwrap();
+    let mut writer = open(dir.path());
+    let picture = [0x27, 1];
+    writer.piece(FIRST, 0, 1000, &[0x17, 1]).unwrap();
+    writer.picture(30_999, &picture).unwrap();
+    assert_eq!((last(&writer), writer.lost_pictures()), (None, 0));
+    writer.picture(31_000, &picture).unwrap();
+    assert_eq!((last(&writer), writer.lost_pictures()), (Some(FIRST), 1));
+    writer.picture(31_033, &picture).unwrap();
+    assert_eq!(writer.lost_pictures(), 2);
+    writer.piece(FIRST + 31, 0, 62_000, &[0x17, 1]).unwrap();
+    writer.picture(62_033, &picture).unwrap();
+    assert_eq!(writer.lost_pictures(), 2);
+    writer.end().unwrap();
+    let found: Vec<_> = pieces(dir.path())
+        .iter()
+        .map(|it| (it.number - FIRST, it.pictures))
+        .collect();
+    assert_eq!(found, [(0, 2), (31, 2)]);
+}
+
+/// Some encoders say it again before every key picture. A reader that puts the pieces together knows only
+/// the first ones.
+#[test]
+fn a_header_is_no_picture_and_no_sound() {
+    let dir = tempdir().unwrap();
+    let mut writer = open(dir.path());
+    let why = writer.piece(FIRST, 0, 0, made_up::PICTURE_HEADER);
+    assert!(matches!(why, Err(Error::NoKeyPicture { .. })), "{why:?}");
+    writer.picture(0, made_up::PICTURE_HEADER).unwrap();
+    writer.piece(FIRST, 0, 0, &[0x17, 1]).unwrap();
+    writer.picture(0, made_up::PICTURE_HEADER).unwrap();
+    writer.sound(0, made_up::SOUND_HEADER).unwrap();
+    for other in [&[0x17, 0][..], &[0x1c, 0, 1], &[0x90, 1]] {
+        let why = writer.picture(0, other);
+        assert!(matches!(why, Err(Error::NewHeader)), "{other:?}: {why:?}");
+    }
+    for other in [&[0xaf, 0][..], &[0x90, 1]] {
+        let why = writer.sound(0, other);
+        assert!(matches!(why, Err(Error::NewHeader)), "{other:?}: {why:?}");
+    }
+    // In these it is something else, or another codec that has no such byte.
+    for picture in [&[0x27, 1][..], &[0x22, 0], &[0xa1, 0], &[0x27]] {
+        writer.picture(33, picture).unwrap();
+    }
+    for sound in [&[0xaf, 1][..], &[0x2f, 0], &[0x91, 0], &[0xaf], &[]] {
+        writer.sound(33, sound).unwrap();
+    }
+    assert_eq!(writer.lost_pictures(), 0);
+    writer.end().unwrap();
+    let found = tags(&file(dir.path(), &pieces(dir.path())[0]));
+    let sounds = found.iter().filter(|it| it.0).count();
+    assert_eq!((sounds, found.len()), (5, 1 + 4 + 5));
+}
+
 /// What could not be shown or would be in the wrong place does not get into a piece.
 #[test]
 fn what_cannot_be_a_piece_is_refused() {
@@ -376,7 +437,16 @@ fn what_cannot_be_a_piece_is_refused() {
     let mut writer = open(dir.path());
     let key = [0x17, 1];
     // The newer form of FLV, for other codecs, says it in the same bits.
-    for body in [&[][..], &[0x27, 1], &[0xa1, 1], &[0x37, 1]] {
+    let (end, hidden) = (&[0x17, 2][..], &[0x94, 1][..]);
+    for body in [
+        &[][..],
+        &[0x17],
+        &[0x27, 1],
+        &[0xa1, 1],
+        &[0x37, 1],
+        end,
+        hidden,
+    ] {
         let why = writer.piece(FIRST, 0, 0, body).unwrap_err();
         assert!(
             matches!(why, Error::NoKeyPicture { number: FIRST }),
@@ -516,7 +586,11 @@ fn a_broadcast_can_be_seen_from_its_first_picture_on() {
 #[test]
 fn a_name_leads_nowhere_else() {
     let dir = tempdir().unwrap();
-    for name in ["", ".", "..", "a/b", "/a", "a/", "../a"] {
+    let windows = ["a:b", "a\\b", "a?", "a\n", "a.", "a ", " a", ".a"];
+    for name in ["", ".", "..", "a/b", "/a", "a/", "../a"]
+        .into_iter()
+        .chain(windows)
+    {
         let setup = Setup {
             name,
             ..setup(dir.path())
@@ -524,5 +598,11 @@ fn a_name_leads_nowhere_else() {
         let why = Writer::open(&setup).err().unwrap();
         assert!(matches!(why, Error::Name { .. }), "{name}: {why}");
     }
+    let name = "Nedeľa 3.1_08-55";
+    Writer::open(&Setup {
+        name,
+        ..setup(dir.path())
+    })
+    .unwrap();
     assert_eq!(KEEP.as_secs(), 1800);
 }

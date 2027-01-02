@@ -1,8 +1,7 @@
 //! Which tags belong to which piece, and when a piece is whole.
 
 use std::collections::VecDeque;
-use std::fs;
-use std::io;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -19,6 +18,8 @@ pub const KEEP: Duration = Duration::from_secs(30 * 60);
 /// When so much sound has come since the last picture, the pictures have stopped. What is there is written
 /// then, and does not wait in memory for the end of the outage.
 const STOPPED_MS: u32 = 10_000;
+/// The same when no piece begins for so long, because there are no key pictures.
+const LONGEST_MS: u32 = 30_000;
 
 /// Which broadcast a [`Writer`] writes, and where.
 #[derive(Clone, Copy, Debug)]
@@ -35,8 +36,8 @@ pub struct Setup<'a> {
     pub picture_header: &'a [u8],
     /// The same for the sound.
     pub sound_header: &'a [u8],
-    /// What nobody has taken for so long, by the clock of the computer, is deleted, in all broadcasts. See
-    /// [`KEEP`].
+    /// What nobody has taken for so long, by the clock of the computer, is deleted, in all broadcasts. So
+    /// everything goes when that clock jumps ahead by more. See [`KEEP`].
     pub keep: Duration,
 }
 
@@ -44,7 +45,9 @@ pub struct Setup<'a> {
 ///
 /// It takes the bodies of ready FLV tags, in the order of their times for the pictures and for the sound,
 /// and the time of each in the broadcast, which is 0 at its very first picture and goes on through holes and
-/// crashes. A piece begins where the caller says so, with a key picture.
+/// crashes. A piece begins where the caller says so, with a key picture. What the decoders have to know first is
+/// in [`Setup`] and stays the same. The same header among the pictures or the sound is passed over, and another
+/// one is an error: then another broadcast has to begin.
 ///
 /// ```
 /// use broadcast_pieces::{Reader, Setup, Writer, KEEP};
@@ -79,11 +82,23 @@ pub struct Setup<'a> {
 /// piece's. So it is written when the sound has come that far, and at the latest when the piece after the
 /// next one begins. Before a hole, and at the end of the broadcast, the sound goes as far as the pictures.
 ///
+/// A piece also ends when the pictures have stopped (10 s of sound without one) or when no key picture comes
+/// any more (30 s). The pictures after that are left out until the next piece begins, and
+/// [`lost_pictures`](Self::lost_pictures) counts them. When it has grown, the next piece has to leave a number
+/// out, as always when something is missing.
+///
+/// **After a crash** [`open`](Self::open) goes on with the same broadcast, and the time in it goes on by as much
+/// as has passed. [`last`](Self::last) has the last piece, whose two times say how the clock of the wall and
+/// the time in the broadcast belong together. Whoever counts the pieces goes on from its number, and leaves
+/// out one for each 2 s that are missing and one at least: the piece that was just being made is lost. When
+/// there is no last one nobody has seen any, so this may begin again with the number [`first`](Self::first)
+/// and the time 0.
+///
 /// **On the thread of the caller:** a call may take as long as the disk does, which has to have a piece
 /// before it is one. Every other call only keeps what it gets.
 ///
 /// Dropping it is like a crash: what is not written yet, up to two pieces, is gone, and the broadcast does
-/// not end. There may be only one of these for a broadcast at a time.
+/// not end. Without another writer [`end_abandoned`] can end it then.
 pub struct Writer {
     root: PathBuf,
     folder: PathBuf,
@@ -92,12 +107,15 @@ pub struct Writer {
     keep: Duration,
     /// What every piece begins with.
     head: Vec<u8>,
+    picture_header: Vec<u8>,
+    sound_header: Vec<u8>,
+    /// Nobody else may write the broadcast. It is there from when the broadcast can be seen.
+    lock: Option<File>,
     first: Option<u64>,
-    /// The broadcast can be seen.
-    is_begun: bool,
-    /// The biggest number that has begun, and the last one that is on the disk.
+    /// A piece has to have a bigger number than this.
     newest: Option<u64>,
-    last: Option<u64>,
+    /// What was written last.
+    last: Option<Piece>,
     /// The pieces that are not written yet: that which the pictures go to, and before it at most one that
     /// waits for its sound.
     open: VecDeque<Open>,
@@ -112,7 +130,8 @@ pub struct Writer {
     /// How long the pictures of the piece before were.
     picture_ms: u32,
     deleted: u64,
-    late: u64,
+    lost_pictures: u64,
+    late_sounds: u64,
     trouble: Trouble,
 }
 
@@ -140,12 +159,8 @@ impl Open {
             0 => picture_ms,
             steps => ((u64::from(span) * pictures + steps / 2) / steps) as u32,
         };
-        self.at_ms
-            + if span < PIECE_MS {
-                ms.min(PIECE_MS)
-            } else {
-                ms
-            }
+        let most = if span < PIECE_MS { PIECE_MS } else { ms };
+        self.at_ms.saturating_add(ms.min(most))
     }
 }
 
@@ -159,7 +174,8 @@ impl Writer {
     ///
     /// - [`Error::Ended`], [`Error::OtherProgram`] and [`Error::OtherHeaders`]: it cannot go on. A program
     ///   that wants to go on all the same has to begin another broadcast.
-    /// - [`Error::Name`] when the name is not that of a folder, and [`Error::TooLong`] for a header.
+    /// - [`Error::InUse`]: another writer, which may hang, still has it.
+    /// - [`Error::Name`] when the name cannot be that of a folder, and [`Error::TooLong`] for a header.
     /// - When something cannot be read or deleted.
     pub fn open(setup: &Setup) -> Result<Self, Error> {
         let Setup {
@@ -178,8 +194,10 @@ impl Writer {
             version: version.into(),
             keep,
             head: flv::head(picture_header, sound_header)?,
+            picture_header: picture_header.into(),
+            sound_header: sound_header.into(),
+            lock: None,
             first: None,
-            is_begun: false,
             newest: None,
             last: None,
             open: VecDeque::new(),
@@ -189,7 +207,8 @@ impl Writer {
             until: 0,
             picture_ms: 0,
             deleted: 0,
-            late: 0,
+            lost_pictures: 0,
+            late_sounds: 0,
             trouble: Trouble::default(),
         };
         writer.go_on()?;
@@ -199,41 +218,32 @@ impl Writer {
 
     /// With what there is already.
     fn go_on(&mut self) -> Result<(), Error> {
-        let folder = &self.folder;
-        let begin = Begin::of(folder)?;
-        if End::of(folder)?.is_some() {
-            return Err(Error::Ended {
-                path: folder.clone(),
-            });
-        }
-        let Some(begin) = begin else {
-            return Ok(());
+        let path = self.folder.clone();
+        let Some(found) = Found::of(&path, &self.program)? else {
+            // Somebody may have been gone while they took it away.
+            let end = End::of(&path)?;
+            return end.map_or(Ok(()), |_| Err(Error::Ended { path }));
         };
-        let other = self.begin(begin.first);
-        if begin.program != other.program {
-            let (path, program) = (folder.clone(), begin.program);
-            return Err(Error::OtherProgram { path, program });
+        if found.end.is_some() {
+            return Err(Error::Ended { path });
         }
-        if begin.headers != other.headers {
-            return Err(Error::OtherHeaders {
-                path: folder.clone(),
-            });
+        let first = found.begin.first;
+        if found.begin.headers != self.begin(first).headers {
+            return Err(Error::OtherHeaders { path });
         }
-        let numbers = Numbers::of(folder)?;
-        for &number in &numbers.halves {
-            form::delete(folder, number)?;
-        }
-        self.first = Some(begin.first);
-        self.is_begun = true;
-        self.last = numbers.last();
-        self.newest = self.last;
+        found.delete_halves(&path)?;
         info!(
-            "goes on with the broadcast {}: {} pieces lie there, the last is {:?}, {} were not whole",
-            folder.display(),
-            numbers.pieces.len(),
-            self.last,
-            numbers.halves.len(),
+            "goes on with the broadcast {}, which began with {first}, after {:?}",
+            path.display(),
+            found.last.as_ref().map(|it| it.number),
         );
+        self.lock = Some(found.lock);
+        self.first = Some(first);
+        self.last = found.last;
+        // The first one may have begun and never been there.
+        let last = self.last.as_ref();
+        self.newest = last.map_or(first.checked_sub(1), |it| Some(it.number));
+        self.until = last.map_or(0, Piece::end_ms);
         Ok(())
     }
 
@@ -265,7 +275,10 @@ impl Writer {
         if let Some(before) = self.newest.filter(|it| *it >= number) {
             return Err(Error::Number { number, before });
         }
-        self.in_time(at_ms)?;
+        let before_ms = self.open.back().map_or(self.until, Open::last_ms);
+        if at_ms < before_ms {
+            return Err(Error::Backwards { at_ms, before_ms });
+        }
         let pictures = vec![Tag::new(Kind::Picture, at_ms, body)?];
         self.open.push_back(Open {
             number,
@@ -290,24 +303,35 @@ impl Writer {
     ///
     /// # Errors
     ///
-    /// When its time is before that of the picture before it, or it is too long. It is left out then.
+    /// - [`Error::Lost`]: a piece could not be written and is a hole now.
+    /// - [`Error::NewHeader`]: another broadcast has to begin.
+    /// - Any other: it is left out, because its time is before that of the picture before it, or it is too
+    ///   long.
     pub fn picture(&mut self, at_ms: u32, body: &[u8]) -> Result<(), Error> {
-        if !self.takes {
+        if is_known(Kind::Picture, body, &self.picture_header)? {
             return Ok(());
         }
-        self.in_time(at_ms)?;
-        let tag = Tag::new(Kind::Picture, at_ms, body)?;
-        if let Some(piece) = self.open.back_mut() {
-            piece.pictures.push(tag);
+        let Some(piece) = self.open.back_mut().filter(|_| self.takes) else {
+            self.lost_pictures += 1;
+            return Ok(());
+        };
+        let before_ms = piece.last_ms();
+        if at_ms < before_ms {
+            return Err(Error::Backwards { at_ms, before_ms });
         }
+        if at_ms - piece.at_ms >= LONGEST_MS {
+            self.lost_pictures += 1;
+            return self.cut("no key picture");
+        }
+        piece.pictures.push(Tag::new(Kind::Picture, at_ms, body)?);
         Ok(())
     }
 
-    fn in_time(&self, at_ms: u32) -> Result<(), Error> {
-        match self.open.back().map_or(self.until, Open::last_ms) {
-            before_ms if at_ms < before_ms => Err(Error::Backwards { at_ms, before_ms }),
-            _ => Ok(()),
-        }
+    /// The newest piece cannot go on, so all that are open are written as they are.
+    fn cut(&mut self, why: &str) -> Result<(), Error> {
+        warn!("{why} for too long, so the piece {:?} ends", self.newest);
+        self.takes = false;
+        self.write_all()
     }
 
     /// Some sound, which goes to the piece that its time is in. It may come before the pictures of that time
@@ -316,12 +340,16 @@ impl Writer {
     /// # Errors
     ///
     /// - [`Error::Lost`]: a piece could not be written and is a hole now.
+    /// - [`Error::NewHeader`]: another broadcast has to begin.
     /// - [`Error::TooLong`]: it is left out.
     pub fn sound(&mut self, at_ms: u32, body: &[u8]) -> Result<(), Error> {
+        if is_known(Kind::Sound, body, &self.sound_header)? {
+            return Ok(());
+        }
         let tag = Tag::new(Kind::Sound, at_ms, body)?;
         self.sounded = at_ms;
         if at_ms < self.until {
-            self.late += 1;
+            self.late_sounds += 1;
             return Ok(());
         }
         let place = self.sound.partition_point(|it| it.at_ms <= at_ms);
@@ -337,37 +365,21 @@ impl Writer {
         if at_ms < newest.last_ms().saturating_add(STOPPED_MS) {
             return result;
         }
-        warn!(
-            "no picture for {STOPPED_MS} ms, the piece {} ends",
-            newest.number
-        );
-        self.takes = false;
-        let piece = self.open.pop_front();
-        result.and(piece.map_or(Ok(()), |it| self.write(it)))
+        result.and(self.cut("no picture"))
     }
 
     /// Somebody has ended the broadcast. What is there becomes the last piece.
     ///
     /// # Errors
     ///
-    /// [`Error::Lost`] when a piece could not be written. The broadcast has ended all the same. After any
-    /// other error it has not: [`open`](Self::open) it again and end that.
+    /// [`Error::Lost`] when a piece could not be written, the first one when there are two. The broadcast has
+    /// ended all the same. After any other error it has not: [`open`](Self::open) it again and end that.
     pub fn end(mut self) -> Result<(), Error> {
-        let mut result = Ok(());
-        while let Some(piece) = self.open.pop_front() {
-            result = result.and(self.write(piece));
-        }
-        if !self.is_begun {
+        let result = self.write_all();
+        if self.lock.is_none() || !form::is_begun(&self.folder) {
             return result;
         }
-        let end = End { last: self.last };
-        end.put(&self.folder)
-            .map_err(|why| Error::file(&self.folder, why))?;
-        info!(
-            "the broadcast {} has ended with {:?}",
-            self.folder.display(),
-            self.last
-        );
+        put_end(&self.folder, self.last.as_ref().map(|it| it.number))?;
         result
     }
 
@@ -377,10 +389,10 @@ impl Writer {
         self.first
     }
 
-    /// The number of the last piece that was written, also before a crash. Who counts the pieces goes on from
-    /// here.
-    pub fn last(&self) -> Option<u64> {
-        self.last
+    /// The last piece that was written, also before a crash and when it is taken already. After a crash at the
+    /// wrong moment it may be one that nobody has ever seen.
+    pub fn last(&self) -> Option<&Piece> {
+        self.last.as_ref()
     }
 
     /// So many pieces were deleted since this was opened, because nobody has taken them.
@@ -388,9 +400,15 @@ impl Writer {
         self.deleted
     }
 
+    /// So many pictures were left out because no piece had begun for them: before the first key picture, and
+    /// after a piece that had to end.
+    pub fn lost_pictures(&self) -> u64 {
+        self.lost_pictures
+    }
+
     /// So many pieces of sound came when their piece was written already, and are missing in it.
     pub fn late_sounds(&self) -> u64 {
-        self.late
+        self.late_sounds
     }
 
     /// Writes the piece that waits for its sound when that is there, or when it has waited long enough.
@@ -409,6 +427,14 @@ impl Writer {
             return None;
         }
         self.open.pop_front()
+    }
+
+    fn write_all(&mut self) -> Result<(), Error> {
+        let mut result = Ok(());
+        while let Some(piece) = self.open.pop_front() {
+            result = result.and(self.write(piece));
+        }
+        result
     }
 
     /// Writes a piece that was the oldest one open.
@@ -433,17 +459,19 @@ impl Writer {
 
         // It may need the room.
         self.delete_old();
-        let written = self
-            .show()
-            .and_then(|()| piece.put(&self.folder, &file, self.last));
+        let written = self.show().and_then(|()| {
+            let put = piece.put(&self.folder, &file);
+            put.map_err(|why| Error::file(&self.folder, why))
+        });
         written.map_err(|why| {
             error!("the piece {number} is lost: {why}");
             if let Err(why) = form::delete(&self.folder, number) {
                 warn!("what there is of the piece {number} stays: {why}");
             }
+            let why = Box::new(why);
             Error::Lost { number, why }
         })?;
-        self.last = Some(number);
+        self.last = Some(piece);
         debug!(
             "wrote the piece {number}: {ms} ms, {pictures} pictures, {} bytes",
             file.len()
@@ -451,19 +479,29 @@ impl Writer {
         Ok(())
     }
 
-    /// Lets others see the broadcast.
-    fn show(&mut self) -> io::Result<()> {
-        let Some(first) = self.first.filter(|_| !self.is_begun) else {
+    /// Lets others see the broadcast. Somebody may have cleared it away by hand, so this is asked again with
+    /// each piece.
+    fn show(&mut self) -> Result<(), Error> {
+        let (folder, Some(first)) = (&self.folder, self.first) else {
             return Ok(());
         };
-        fs::create_dir_all(&self.folder)?;
-        form::sync(&self.root)?;
-        self.begin(first).put(&self.folder)?;
-        self.is_begun = true;
-        info!(
-            "the broadcast {} has begun with {first}",
-            self.folder.display()
-        );
+        if form::is_begun(folder) {
+            // Without the lock it is that of another writer, who was faster.
+            let is_ours = self.lock.is_some();
+            let path = folder.clone();
+            return is_ours.then_some(()).ok_or(Error::InUse { path });
+        }
+        let make = || {
+            fs::create_dir_all(folder)?;
+            form::sync(&self.root)
+        };
+        make().map_err(|why| Error::file(folder, why))?;
+        // First the old one goes, which may be on the same file.
+        self.lock = None;
+        self.lock = Some(form::lock(folder)?);
+        let begun = self.begin(first).put(folder);
+        begun.map_err(|why| Error::file(folder, why))?;
+        info!("the broadcast {} has begun with {first}", folder.display());
         Ok(())
     }
 
@@ -479,5 +517,79 @@ impl Writer {
         if let Some(trouble) = self.trouble.news(result) {
             warn!("what nobody has taken cannot be deleted: {trouble}");
         }
+    }
+}
+
+/// Ends a broadcast whose writer is gone, without going on with it. So nobody has to know its headers: when the
+/// writer has crashed, somebody may have ended the broadcast before there was another one, and when the
+/// headers have changed, another broadcast has begun.
+///
+/// What the writer left half written goes away. When the broadcast has ended already, or nothing lies there,
+/// there is nothing to do. [`Reader::broadcasts`](crate::Reader::broadcasts) has the names.
+///
+/// # Errors
+///
+/// - [`Error::OtherProgram`]: it is not that of `program`.
+/// - [`Error::InUse`]: somebody still writes it.
+/// - [`Error::Name`], or when something cannot be read, deleted or written.
+pub fn end_abandoned(root: &Path, name: &str, program: &str) -> Result<(), Error> {
+    let folder = form::folder(root, name)?;
+    let found = Found::of(&folder, program)?;
+    let Some(found) = found.filter(|it| it.end.is_none()) else {
+        return Ok(());
+    };
+    found.delete_halves(&folder)?;
+    let last = found.last.as_ref().map(|it| it.number);
+    put_end(&folder, last)
+}
+
+fn put_end(folder: &Path, last: Option<u64>) -> Result<(), Error> {
+    let end = End { last }.put(folder);
+    end.map_err(|why| Error::file(folder, why))?;
+    info!("the broadcast {} has ended with {last:?}", folder.display());
+    Ok(())
+}
+
+/// A broadcast of this program that lies there already. Nobody else can write it now.
+struct Found {
+    lock: File,
+    begin: Begin,
+    end: Option<End>,
+    last: Option<Piece>,
+}
+
+impl Found {
+    fn of(folder: &Path, program: &str) -> Result<Option<Self>, Error> {
+        if !folder.is_dir() {
+            return Ok(None);
+        }
+        let lock = form::lock(folder)?;
+        let Some(begin) = Begin::of(folder)? else {
+            return Ok(None);
+        };
+        if begin.program != program {
+            let (path, program) = (folder.into(), begin.program);
+            return Err(Error::OtherProgram { path, program });
+        }
+        Ok(Some(Self {
+            lock,
+            begin,
+            end: End::of(folder)?,
+            last: Piece::last(folder)?,
+        }))
+    }
+
+    /// What a crash has left.
+    fn delete_halves(&self, folder: &Path) -> Result<(), Error> {
+        let halves = Numbers::of(folder)?.halves;
+        halves.iter().try_for_each(|it| form::delete(folder, *it))
+    }
+}
+
+/// Whether it is the header that is known already, and not a picture or a sound.
+fn is_known(kind: Kind, body: &[u8], header: &[u8]) -> Result<bool, Error> {
+    match flv::is_header(kind, body) {
+        true if body != header => Err(Error::NewHeader),
+        is_header => Ok(is_header),
     }
 }

@@ -105,11 +105,27 @@ fn a_piece_that_cannot_be_read_is_an_error_at_its_place() {
     );
     let why = found[2].as_ref().unwrap_err().to_string();
     let is = format!(
-        "{} cannot be read: it is of the piece {}",
+        "the piece {} cannot be taken: {} cannot be read: it is of the piece {}",
+        FIRST + 2,
         path(2).display(),
         FIRST + 3
     );
     assert_eq!(why, is);
+    // It says which one it is, so that the reader can go on without it.
+    let (reader, broadcast) = (Reader::new(dir.path()), only(dir.path()));
+    for found in reader.pieces(&broadcast).unwrap() {
+        if let Err(Error::Piece { number, .. }) = found {
+            reader.done(&broadcast, number).unwrap();
+        }
+    }
+    assert_eq!(numbers(dir.path()), [0, 3]);
+    // When the disk has a trouble it is no hole.
+    fs::create_dir(path(1)).unwrap();
+    let why = reader.pieces(&broadcast).unwrap_err();
+    assert!(
+        matches!(&why, Error::File { path: it, .. } if *it == path(1)),
+        "{why}"
+    );
 }
 
 #[test]
@@ -127,10 +143,10 @@ fn a_piece_is_taken_in_two_steps() {
     // Somebody crashed here, and after the next start does the same again.
     assert_eq!(numbers(&root), [0, 1]);
     reader.link(&broadcast, piece, &to).unwrap();
-    reader.done(&broadcast, piece).unwrap();
+    reader.done(&broadcast, piece.number).unwrap();
     assert_eq!(numbers(&root), [1]);
-    assert_eq!(fs::read_dir(root.join(NAME)).unwrap().count(), 2 + 3);
-    reader.done(&broadcast, piece).unwrap();
+    assert_eq!(fs::read_dir(root.join(NAME)).unwrap().count(), 2 + 4);
+    reader.done(&broadcast, piece.number).unwrap();
     assert_eq!(fs::metadata(&to).unwrap().len(), piece.bytes);
     // It lay there for too long, and somebody has it on a list still.
     let gone = reader
@@ -189,7 +205,7 @@ fn the_folder_goes_when_nothing_lies_in_it() {
     );
     assert_eq!(numbers(dir.path()), [0]);
     assert!(only(dir.path()).end.is_some());
-    reader.done(&broadcast, &pieces(dir.path())[0]).unwrap();
+    reader.done(&broadcast, FIRST).unwrap();
     fs::write(folder.join(format!("{:010}.flv", FIRST + 1)), "half").unwrap();
     reader.remove(&broadcast).unwrap();
     assert!(!folder.exists());

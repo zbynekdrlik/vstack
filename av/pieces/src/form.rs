@@ -1,9 +1,9 @@
 //! The names of the files, and what is in the small ones.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde::de::DeserializeOwned;
@@ -20,16 +20,17 @@ const FORM: u32 = 1;
 
 const BEGIN: &str = "broadcast.json";
 const END: &str = "end.json";
+/// What is known of the last piece. It stays when all pieces are taken, so that after a crash no number is
+/// given twice: a reader would think that it has the second one already.
+const LAST: &str = "last.json";
+/// Whoever writes the broadcast has a lock on this.
+const LOCK: &str = "lock";
 /// What is added to a name until the file is whole.
 const PART: &str = ".part";
 /// The ending of a piece, and of what is known of it.
 const PIECE: &str = ".flv";
 const KNOWN: &str = ".json";
 const HALF: &str = ".json.part";
-/// The ending of the mark that says which piece was the last. There is nothing in it. It stays when all
-/// pieces are taken, so that after a crash no number is given twice: a reader would think that it has the
-/// second one already.
-const LAST: &str = ".last";
 
 #[derive(Deserialize)]
 struct Form {
@@ -80,7 +81,8 @@ impl Begin {
 /// Somebody has ended the broadcast.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct End {
-    /// The last piece, when there was one.
+    /// The last piece, when there was one. After a crash at the wrong moment it may be one that nobody has
+    /// ever seen, so there is no use in waiting for it: what lies there is all that there is.
     pub last: Option<u64>,
 }
 
@@ -150,16 +152,21 @@ impl Piece {
         }
     }
 
-    /// Writes the piece, and that it is the last one in place of `before`. Only the last step makes it a
-    /// piece.
-    pub(crate) fn put(&self, folder: &Path, file: &[u8], before: Option<u64>) -> io::Result<()> {
+    /// The last one that was written in this folder, also when it is not there any more.
+    pub(crate) fn last(folder: &Path) -> Result<Option<Self>, Error> {
+        read(&folder.join(LAST))
+    }
+
+    /// Writes the piece. Only the last step makes it one.
+    pub(crate) fn put(&self, folder: &Path, file: &[u8]) -> io::Result<()> {
         write(&folder.join(name(self.number, PIECE)), file)?;
-        let mark = folder.join(name(self.number, LAST));
-        let moved = before.map(|it| fs::rename(folder.join(name(it, LAST)), &mark));
-        if !matches!(moved, Some(Ok(()))) {
-            File::create(mark)?;
-        }
+        put(folder, LAST, self)?;
         put(folder, &name(self.number, KNOWN), self)
+    }
+
+    /// The time of its end in the broadcast.
+    pub(crate) fn end_ms(&self) -> u32 {
+        self.at_ms.saturating_add(self.ms)
     }
 
     pub(crate) fn path(&self, folder: &Path) -> PathBuf {
@@ -182,8 +189,6 @@ pub(crate) struct Numbers {
     pub(crate) pieces: BTreeSet<u64>,
     /// Of these there is only something that never became a piece, or is just about to.
     pub(crate) halves: BTreeSet<u64>,
-    /// The marks of the last piece. More than one only when something went wrong.
-    marks: BTreeSet<u64>,
 }
 
 impl Numbers {
@@ -200,17 +205,10 @@ impl Numbers {
                 .any(|it| name == self::name(number, it))
             {
                 numbers.halves.insert(number);
-            } else if name == self::name(number, LAST) {
-                numbers.marks.insert(number);
             }
         }
         numbers.halves.retain(|it| !numbers.pieces.contains(it));
         Ok(numbers)
-    }
-
-    /// The last piece that there ever was.
-    pub(crate) fn last(&self) -> Option<u64> {
-        self.marks.union(&self.pieces).max().copied()
     }
 }
 
@@ -222,26 +220,51 @@ pub(crate) fn delete(folder: &Path, number: u64) -> Result<(), Error> {
     Ok(())
 }
 
-/// Deletes the folder of a broadcast in which no piece lies any more.
+/// Takes the lock of a broadcast, which lasts as long as what it gives and ends with the process in any case.
+pub(crate) fn lock(folder: &Path) -> Result<File, Error> {
+    let mut open = OpenOptions::new();
+    let file = open.write(true).create(true).truncate(false);
+    let file = file
+        .open(folder.join(LOCK))
+        .map_err(|why| Error::file(folder, why))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(Error::InUse {
+            path: folder.into(),
+        }),
+        Err(TryLockError::Error(why)) => Err(Error::file(folder, why)),
+    }
+}
+
+/// Deletes the folder of a broadcast in which no piece lies any more, and that nobody writes.
 pub(crate) fn delete_folder(folder: &Path) -> Result<(), Error> {
+    if !folder.is_dir() {
+        return Ok(());
+    }
+    let lock = lock(folder)?;
     let numbers = Numbers::of(folder)?;
     if !numbers.pieces.is_empty() {
         return Err(Error::NotEmpty {
             path: folder.into(),
         });
     }
-    for &number in &numbers.halves {
+    for number in numbers.halves {
         delete(folder, number)?;
     }
     // Without its end the broadcast would look as if it went on, so that goes after the beginning.
-    for name in [BEGIN, END] {
+    for name in [BEGIN, END, LAST] {
         remove(&folder.join(name))?;
         remove(&folder.join(format!("{name}{PART}")))?;
     }
-    for number in numbers.marks {
-        remove(&folder.join(name(number, LAST)))?;
-    }
+    // On Windows an open file keeps its folder.
+    drop(lock);
+    remove(&folder.join(LOCK))?;
     gone(fs::remove_dir(folder)).map_err(|why| Error::file(folder, why))
+}
+
+/// Whether others can see the broadcast.
+pub(crate) fn is_begun(folder: &Path) -> bool {
+    folder.join(BEGIN).is_file()
 }
 
 /// When a piece was written, or what there is of it.
@@ -254,13 +277,14 @@ fn changed(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).ok()?.modified().ok()
 }
 
-/// The folder of a broadcast, whose name must not lead anywhere else.
+/// The folder of a broadcast. Its name must not lead anywhere else, and Windows has to be able to hold it.
 pub(crate) fn folder(root: &Path, name: &str) -> Result<PathBuf, Error> {
-    let mut parts = Path::new(name).components();
-    match (parts.next(), parts.next()) {
-        (Some(Component::Normal(only)), None) if only == name => Ok(root.join(name)),
-        _ => Err(Error::Name { name: name.into() }),
+    let is_right = |it: char| it.is_alphanumeric() || "-_. ".contains(it);
+    let ends = [name.chars().next(), name.chars().last()];
+    if !name.chars().all(is_right) || ends.iter().any(|it| it.is_none_or(|it| ". ".contains(it))) {
+        return Err(Error::Name { name: name.into() });
     }
+    Ok(root.join(name))
 }
 
 /// The names in a folder, none when it is not there. Names that are no text are nothing of ours.
@@ -334,6 +358,24 @@ fn sha256(what: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_has_another_name_is_not_ours() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = ["0000000004.flv", "0000000005.json.part", "0000000006.json"];
+        for name in ours {
+            fs::write(dir.path().join(name), "").unwrap();
+        }
+        let right = Numbers {
+            pieces: [6].into(),
+            halves: [4, 5].into(),
+        };
+        assert_eq!(Numbers::of(dir.path()).unwrap(), right);
+        for name in ["2.flv", "0000000003.txt", "0000000003", "x.flv", "lock"] {
+            fs::write(dir.path().join(name), "").unwrap();
+        }
+        assert_eq!(Numbers::of(dir.path()).unwrap(), right);
+    }
 
     /// Whether it does more only a loss of the power would show.
     #[test]

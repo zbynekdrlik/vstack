@@ -60,8 +60,28 @@ pub(crate) fn file(head: &[u8], pictures: &[Tag], sounds: &[Tag]) -> Vec<u8> {
     file
 }
 
-/// Whether a picture can be shown without the one before it, in the form that FLV has had from the
-/// beginning as well as in the newer one for other codecs.
+/// Whether it is a picture that can be shown without the one before it.
 pub(crate) fn is_key(body: &[u8]) -> bool {
-    body.first().is_some_and(|first| first >> 4 & 7 == 1)
+    let is_picture = matches!(code(Kind::Picture, body), Some(1 | 3));
+    is_picture && body.first().is_some_and(|first| first >> 4 & 7 == 1)
+}
+
+/// Whether it is no picture or sound but what the decoder has to know first.
+pub(crate) fn is_header(kind: Kind, body: &[u8]) -> bool {
+    code(kind, body) == Some(0)
+}
+
+/// What the body says that it is, when it can say it: 0 is a header, 1 and 3 are pictures. H.264, AAC, and
+/// H.265 as some have put it there, have a byte for it. The newer form for other codecs, which a bit or a
+/// format shows that was free, has it in the first one.
+fn code(kind: Kind, body: &[u8]) -> Option<u8> {
+    let first = *body.first()?;
+    let (is_new, has_second) = match kind {
+        Kind::Picture => (first & 0x80 != 0, matches!(first & 15, 7 | 12)),
+        Kind::Sound => (first >> 4 == 9, first >> 4 == 10),
+    };
+    match is_new {
+        true => Some(first & 15),
+        false => body.get(1).copied().filter(|_| has_second),
+    }
 }

@@ -3,6 +3,7 @@
 mod crash;
 mod made_up;
 mod reading;
+mod together;
 mod writing;
 
 use std::fs;
@@ -47,6 +48,11 @@ pub fn give_all<'a>(writer: &mut Writer, tags: impl IntoIterator<Item = &'a Tag>
     for tag in tags {
         give(writer, tag).unwrap();
     }
+}
+
+/// The number of the last piece that was written.
+pub fn last(writer: &Writer) -> Option<u64> {
+    writer.last().map(|it| it.number)
 }
 
 /// The only broadcast that lies there.

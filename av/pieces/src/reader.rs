@@ -29,14 +29,16 @@ pub struct Broadcast {
 /// [`pieces`](Self::pieces) of the one that is to be sent. For each of them
 ///
 /// 1. [`link`](Self::link) puts it into the store of the reader,
-/// 2. the reader writes down that it has the piece of this broadcast with this number,
+/// 2. the reader writes down that it has the piece of this broadcast with this number, so that it knows it
+///    also after a loss of the power,
 /// 3. [`done`](Self::done) takes it away here.
 ///
 /// After a crash between two of these steps the piece still lies here, and the reader sees in its own
 /// records whether it has it already.
 ///
 /// **A broadcast is over when it has an [`end`](Broadcast::end) and no piece of it lies here any more**, asked
-/// in this order, as above. Then [`remove`](Self::remove) takes its folder away.
+/// in this order, as above. Then [`remove`](Self::remove) takes its folder away. When nobody does, a later
+/// writer does it a week after the end.
 pub struct Reader {
     root: PathBuf,
 }
@@ -90,18 +92,34 @@ impl Reader {
         }))
     }
 
-    /// The pieces that lie there, by their number. One that cannot be read is an error at its place; it
-    /// stays until its writer clears it away.
+    /// The pieces that lie there, by their number. They appear in this order, so a number that is missing
+    /// before one that is there will not come any more.
+    ///
+    /// One whose `.json` is not what it should be is an [`Error::Piece`] at its place. It will not get better:
+    /// the reader takes it for a hole, and [`done`](Self::done) with its number clears it away.
     ///
     /// # Errors
     ///
-    /// When the folder of the broadcast cannot be read.
+    /// When something cannot be read from the disk. That may be possible the next time.
     pub fn pieces(&self, broadcast: &Broadcast) -> Result<Vec<Result<Piece, Error>>, Error> {
         let folder = &broadcast.folder;
-        let numbers = Numbers::of(folder)?.pieces.into_iter();
-        // One that is gone again was there for too long.
-        let found = numbers.filter_map(|number| Piece::of(folder, number).transpose());
-        Ok(found.collect())
+        // What comes while the names are read may be among them without the one before it. So nothing counts
+        // that was not there already.
+        let Some(newest) = Numbers::of(folder)?.pieces.pop_last() else {
+            return Ok(Vec::new());
+        };
+        let numbers = Numbers::of(folder)?.pieces;
+        let found = numbers.range(..=newest).filter_map(|&number| {
+            match Piece::of(folder, number).transpose()? {
+                Err(why @ Error::Unreadable { .. }) => {
+                    let why = Box::new(why);
+                    Some(Ok(Err(Error::Piece { number, why })))
+                }
+                // One that is gone again was there for too long.
+                found => Some(found.map(Ok)),
+            }
+        });
+        found.collect()
     }
 
     /// Checks that the file of the piece is the one that was written and gives it a second name, `to`. Both
@@ -127,13 +145,14 @@ impl Reader {
         link().map_err(|why| Error::file(to, why))
     }
 
-    /// The reader has the piece, so it goes here. It is no mistake to say so twice.
+    /// The reader has the piece with this number, or cannot take it, so it goes here. It is no mistake to say
+    /// so twice.
     ///
     /// # Errors
     ///
     /// When the files cannot be deleted.
-    pub fn done(&self, broadcast: &Broadcast, piece: &Piece) -> Result<(), Error> {
-        form::delete(&broadcast.folder, piece.number)
+    pub fn done(&self, broadcast: &Broadcast, number: u64) -> Result<(), Error> {
+        form::delete(&broadcast.folder, number)
     }
 
     /// Takes the folder of a broadcast away. That is right when it has ended, or when the same program has
@@ -141,7 +160,8 @@ impl Reader {
     ///
     /// # Errors
     ///
-    /// [`Error::NotEmpty`] as long as a piece lies in it.
+    /// [`Error::NotEmpty`] as long as a piece lies in it, and [`Error::InUse`] as long as somebody writes it,
+    /// also in the moment in which they end it. It can be tried again then.
     pub fn remove(&self, broadcast: &Broadcast) -> Result<(), Error> {
         form::delete_folder(&broadcast.folder)
     }
