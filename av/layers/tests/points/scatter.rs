@@ -183,12 +183,12 @@ fn what_is_no_number_scatters_nothing() {
 fn points_come_from_beside_the_canvas() {
     let card = card();
     let card = card.as_ref().unwrap();
-    // White up to 30 points to the left of the canvas.
+    // White up to 100 points to the left of the canvas. The pictures on the way are made in pieces of 64 points.
     let wall = card.picture(
         [512, 32],
         Form::Opaque,
         |x, _| {
-            if x < 290 { WHITE } else { BLACK }
+            if x < 220 { WHITE } else { BLACK }
         },
     );
     let bloom = Some(Bloom {
@@ -218,7 +218,7 @@ fn points_come_from_beside_the_canvas() {
         }];
         let seen = card.draw(Ground::Black, &layers);
         let share = (0..8).map(|x| share(&seen, x)).sum::<f32>() / 8.0;
-        // From 166 of 400 points around the fourth one.
-        assert!((share - 0.415).abs() < 0.08, "{share} {look:?}");
+        // From 96 of the 400 points around the fourth one.
+        assert!((share - 0.24).abs() < 0.07, "{share} {look:?}");
     }
 }
