@@ -676,6 +676,10 @@ fn a_shadow_falls_where_its_numbers_say() {
             blur: f32::INFINITY,
             ..shadow
         },
+        Shadow {
+            colour: [0.0, f32::NAN, 0.0],
+            ..shadow
+        },
     ] {
         assert_eq!(falling(Some(wrong)), None);
     }
