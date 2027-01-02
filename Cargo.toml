@@ -44,6 +44,11 @@ opt-level = 3
 [profile.dev.package.gpu-card]
 opt-level = 3
 
+# It clears the bitstream of a picture that is coded for the first time, 1 MB and more: 2 to 8 ms without
+# this, as long as the coding itself, and two tests that want a frame handed over meanwhile failed by it.
+[profile.dev.package.svt-jpegxs-sys]
+opt-level = 3
+
 # cargo-mutants builds every mutant with this profile: no debug info, so each rebuild is short.
 [profile.mutants]
 inherits = "test"
