@@ -48,11 +48,24 @@ impl Profile {
 /// What the stream is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Use {
-    /// Watched while it is made (WebRTC): each packet as soon as it can be, a steady bit rate, and a
-    /// key picture only when it is asked for.
+    /// Watched while it is made (WebRTC, an operator's picture): each packet as soon as it can be, a
+    /// steady bit rate, and a key picture only when it is asked for. The line has to take a fifth of a
+    /// second of the rate at once. A picture that needs many bits, as after a cut, is a rough one.
     Live,
+    /// Sent to a server that passes it on to viewers some seconds behind: the steady bit rate of
+    /// [`Use::Live`], and a key picture only when it is asked for, but the better pictures of
+    /// [`Use::Record`], above all after a cut. For that the stream may be up to a second of its rate
+    /// ahead (0.7 s measured), so whoever plays it has to hold a second of it back. When the rate
+    /// goes down while it runs, it first pays back what it was ahead, with hardly a new bit: at a
+    /// quarter of the rate up to four seconds (1.5 s measured, with hard pictures).
+    ///
+    /// The better pictures take the card longer: in H.264 14 ms for one of 3840x2160 on an RTX 2070
+    /// SUPER, where [`Use::Live`] takes 9. So two such streams of 30 pictures a second, or one of 60, are
+    /// all that one encoder of that card can do.
+    Broadcast,
     /// Kept as a file: better pictures, a bit rate that follows them up to the highest one, and a
-    /// key picture every 2 seconds to jump to.
+    /// key picture every 2 seconds to jump to. It takes the card the longest: 24 ms for the picture that
+    /// [`Use::Broadcast`] writes in 14.
     Record,
 }
 
@@ -72,8 +85,9 @@ pub struct Settings {
     pub width: u32,
     pub height: u32,
     pub frame_rate: FrameRate,
-    /// Bits a second at the start. [`Use::Live`] keeps it. [`Use::Record`] aims for it over seconds:
-    /// a hard picture takes more, measured up to three times it, but not more than `highest_rate`.
+    /// Bits a second at the start. [`Use::Live`] and [`Use::Broadcast`] keep it. [`Use::Record`] aims
+    /// for it over seconds: a hard picture takes more, measured up to three times it, but not more than
+    /// `highest_rate`.
     pub rate: u32,
     /// The highest rate this encoder can be set to later, at most [`HIGHEST_RATE`]. For
     /// [`Use::Record`] also what its rate follows a hard picture up to.
@@ -151,7 +165,7 @@ impl Settings {
     pub(crate) fn key_every(&self) -> Option<u32> {
         let FrameRate { pictures, seconds } = self.frame_rate;
         match self.purpose {
-            Use::Live => None,
+            Use::Live | Use::Broadcast => None,
             Use::Record => {
                 let every = (u64::from(pictures) * RECORD_KEY_SECONDS).div_ceil(seconds.into());
                 Some(u32::try_from(every).unwrap_or(u32::MAX))

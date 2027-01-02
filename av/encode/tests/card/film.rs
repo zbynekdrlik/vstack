@@ -42,6 +42,15 @@ pub struct Film(Vec<HostBuffer>);
 
 impl Film {
     pub fn new(gpu: &Gpu, format: PixelFormat, width: u32, height: u32) -> Self {
+        Self::of(gpu, format, width, height, scene::LENGTH)
+    }
+
+    /// The first picture alone: making all of them takes long when they are large.
+    pub fn still(gpu: &Gpu, format: PixelFormat, width: u32, height: u32) -> Self {
+        Self::of(gpu, format, width, height, 1)
+    }
+
+    fn of(gpu: &Gpu, format: PixelFormat, width: u32, height: u32, length: u64) -> Self {
         let picture = |n| {
             let planes = scene::picture(format, width as usize, height as usize, n);
             let len = planes.iter().map(|p| p.len().next_multiple_of(4)).sum();
@@ -54,7 +63,7 @@ impl Film {
             }
             buffer
         };
-        Self((0..scene::LENGTH).map(picture).collect())
+        Self((0..length).map(picture).collect())
     }
 
     /// Pictures no encoder can make small.
@@ -98,7 +107,7 @@ impl Film {
 
     /// Record the copy of picture `n` into images in `GENERAL`.
     pub fn record(&self, gpu: &Gpu, commands: vk::CommandBuffer, planes: &[Plane], n: u64) {
-        let from = self.0[(n % scene::LENGTH) as usize].buffer;
+        let from = self.0[n as usize % self.0.len()].buffer;
         let mut at = 0;
         for p in planes {
             let bytes = match p.format {

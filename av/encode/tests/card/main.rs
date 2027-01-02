@@ -69,9 +69,13 @@ struct Studio<'a> {
 
 impl<'a> Studio<'a> {
     fn new(gpu: &'a Gpu, s: &Settings) -> Self {
+        Self::with(gpu, s, Film::new(gpu, s.input, s.width, s.height))
+    }
+
+    fn with(gpu: &'a Gpu, s: &Settings, film: Film) -> Self {
         let canvas = |_| Canvas::new(gpu, s.input, s.width, s.height);
         Self {
-            film: Film::new(gpu, s.input, s.width, s.height),
+            film,
             canvases: (0..3).map(canvas).collect(),
             read: vec![0; 3],
             count: 0,
@@ -182,7 +186,7 @@ fn every_profile_shows_the_pictures_that_went_in() {
 #[test]
 fn constrained_baseline_says_so_and_uses_nothing_more() {
     let (gpu, device) = encoding();
-    for purpose in [Use::Live, Use::Record] {
+    for purpose in [Use::Live, Use::Broadcast, Use::Record] {
         let s = Settings {
             profile: Profile::H264ConstrainedBaseline,
             input: PixelFormat::Yuv422,
@@ -252,6 +256,35 @@ fn the_level_fits_the_rate_of_the_profile() {
         let written = Studio::new(&gpu, &s).encode_many(&mut encoder, &mut packets, 1);
         let sps = key_picture(profile.codec(), &written[0].data);
         assert_eq!(sps.map(|s| s.level), Some(level), "{profile:?}");
+    }
+}
+
+/// A broadcast has more references than a live stream, and whoever plays the one plays the other.
+#[test]
+fn a_broadcast_has_the_level_of_a_live_stream() {
+    let (gpu, device) = encoding();
+    for (width, height, pictures, level) in [(1920, 1080, 60, 42), (3840, 2160, 30, 51)] {
+        let film = || Film::still(&gpu, SMALL.input, width, height);
+        for purpose in [Use::Live, Use::Broadcast] {
+            let s = Settings {
+                width,
+                height,
+                frame_rate: FrameRate {
+                    pictures,
+                    seconds: 1,
+                },
+                purpose,
+                ..SMALL
+            };
+            let (mut encoder, mut packets) = new(&device, s);
+            let written = Studio::with(&gpu, &s, film()).encode_many(&mut encoder, &mut packets, 1);
+            let sps = key_picture(s.profile.codec(), &written[0].data);
+            assert_eq!(
+                sps.map(|s| s.level),
+                Some(level),
+                "{purpose:?} {width}x{height}"
+            );
+        }
     }
 }
 
@@ -444,6 +477,7 @@ fn the_rate_follows_while_the_encoder_runs_and_no_key_picture_comes() {
     for (profile, purpose) in [
         (Profile::H264High, Use::Live),
         (Profile::H264ConstrainedBaseline, Use::Live),
+        (Profile::H264High, Use::Broadcast),
         (Profile::H264High, Use::Record),
     ] {
         let s = Settings {
@@ -462,24 +496,26 @@ fn the_rate_follows_while_the_encoder_runs_and_no_key_picture_comes() {
         for rate in [12_000_000, 3_000_000, 16_000_000, 6_000_000] {
             encoder.set_rate(rate).expect("a rate below the highest");
             assert_eq!(encoder.settings().rate, rate);
-            // the first second is the change
-            let written = studio.encode_many(&mut encoder, &mut packets, 180);
+            // the first second is the change, and a broadcast pays back first what it was ahead: at
+            // most its bucket of a second, which is four at a quarter of the rate
+            let change = if purpose == Use::Broadcast { 240 } else { 60 };
+            let written = studio.encode_many(&mut encoder, &mut packets, change + 120);
             keys += written.iter().filter(|p| p.key).count();
-            let bits = written[60..]
+            let bits = written[change as usize..]
                 .iter()
                 .map(|p| p.data.len() * 8)
                 .sum::<usize>()
                 / 2;
             println!("{profile:?} {purpose:?}: asked {rate}, wrote {bits} a second");
             let most = match purpose {
-                Use::Live => rate as usize * 6 / 5,
+                Use::Live | Use::Broadcast => rate as usize * 6 / 5,
                 // more than it aims for when the picture is hard, and this one is
                 Use::Record => (rate as usize * 3).min(17_600_000),
             };
             let good = rate as usize * 4 / 5..most;
             assert!(good.contains(&bits), "{purpose:?} {rate}: {bits}");
         }
-        let own = if purpose == Use::Live { 1 } else { 6 };
+        let own = if purpose == Use::Record { 6 } else { 1 };
         assert_eq!(keys, own, "{purpose:?}");
         let above = encoder.set_rate(16_000_001);
         let want = SettingsError::AboveHighest {
@@ -491,6 +527,58 @@ fn the_rate_follows_while_the_encoder_runs_and_no_key_picture_comes() {
         studio.encode(&mut encoder, false).expect("it goes on");
         take(&mut packets);
     }
+}
+
+/// Any stretch of the stream fits into the time it lasts and the bucket, however hard the pictures are and
+/// whenever a key picture is asked for: so much a line or a server has to take at once.
+#[test]
+fn a_steady_stream_stays_within_its_bucket() {
+    const PICTURES: u64 = 30;
+    let (gpu, device) = encoding();
+    let mut largest = Vec::new();
+    for (purpose, bucket) in [(Use::Live, 0.2), (Use::Broadcast, 1.0)] {
+        let s = Settings {
+            width: 1280,
+            height: 720,
+            frame_rate: FrameRate {
+                pictures: PICTURES as u32,
+                seconds: 1,
+            },
+            rate: 8_000_000,
+            highest_rate: 8_000_000,
+            purpose,
+            ..SMALL
+        };
+        let (mut encoder, mut packets) = new(&device, s);
+        let mut studio = Studio::new(&gpu, &s);
+        let mut other = Film::noise(&gpu, s.input, s.width, s.height);
+        let mut sizes = Vec::new();
+        for n in 0..PICTURES * 12 {
+            // a cut from an easy film to a hard one, or back, at every second and a half
+            if n > 0 && n % (PICTURES * 3 / 2) == 0 {
+                std::mem::swap(&mut studio.film, &mut other);
+            }
+            let key = n % (PICTURES * 2) == 0;
+            studio.encode(&mut encoder, key).expect("encode");
+            let packet = take(&mut packets);
+            assert_eq!(packet.key, key, "{n}");
+            sizes.push(packet.data.len() as f64 * 8.0);
+        }
+        let rate = f64::from(s.rate);
+        // how far the stream is ahead of its rate, in seconds
+        let (mut ahead, mut most) = (0.0f64, 0.0f64);
+        for bits in &sizes {
+            ahead += bits / rate;
+            most = most.max(ahead);
+            ahead = (ahead - 1.0 / PICTURES as f64).max(0.0);
+        }
+        let one = sizes.iter().copied().fold(0.0, f64::max) / rate;
+        println!("{purpose:?}: {most:.3} s ahead at most, the largest picture is {one:.3} s");
+        assert!(most <= bucket, "{purpose:?}: {most:.3} s");
+        largest.push(one);
+    }
+    // what it is for: a picture that needs it gets more at once
+    assert!(largest[1] > largest[0] * 1.5, "{largest:?}");
 }
 
 /// An encoder made with a low rate writes it from the start, though it is made for the highest.

@@ -172,15 +172,17 @@ fn a_rate_stays_between_zero_and_the_highest() {
 
 #[test]
 fn the_bucket_is_never_full_at_the_start() {
-    for purpose in [Use::Live, Use::Record] {
+    for purpose in [Use::Live, Use::Broadcast, Use::Record] {
         let b = purpose.bucket();
         assert!(0 < b.start_ms && b.start_ms < b.size_ms, "{b:?}");
     }
-    assert!(Use::Live.bucket().size_ms < Use::Record.bucket().size_ms);
+    // only who watches while it is made pays with the quality after a cut
+    assert!(Use::Live.bucket().size_ms < Use::Broadcast.bucket().size_ms);
+    assert_eq!(Use::Broadcast.bucket(), Use::Record.bucket());
 }
 
 #[test]
-fn a_recording_has_a_key_picture_every_two_seconds_and_a_live_stream_none() {
+fn only_a_recording_has_key_pictures_of_its_own_every_two_seconds() {
     let every = |purpose, pictures, seconds| {
         let frame_rate = FrameRate { pictures, seconds };
         let s = Settings {
@@ -191,6 +193,7 @@ fn a_recording_has_a_key_picture_every_two_seconds_and_a_live_stream_none() {
         s.key_every()
     };
     assert_eq!(every(Use::Live, 60, 1), None);
+    assert_eq!(every(Use::Broadcast, 60, 1), None);
     assert_eq!(every(Use::Record, 60, 1), Some(120));
     assert_eq!(every(Use::Record, 60000, 1001), Some(120));
     assert_eq!(every(Use::Record, 1, 5), Some(1));
