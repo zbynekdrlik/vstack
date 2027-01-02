@@ -30,7 +30,7 @@ impl Settings {
     /// is given.
     pub(super) fn rate_control(&self, rate: u32) -> RateControl {
         match self.purpose {
-            Use::Live => RateControl::Cbr { bitrate: rate },
+            Use::Live | Use::Broadcast => RateControl::Cbr { bitrate: rate },
             Use::Record => RateControl::Vbr {
                 target: rate,
                 max: self.highest_rate,
@@ -57,6 +57,11 @@ impl Settings {
                 .with_max_reference_frames(1)
                 .with_encode_usage_hint(EncodeUsageHint::Streaming)
                 .with_encoder_tuning_mode(EncoderTuningMode::LowLatency),
+            // four references, the library's own number: no more than the level of the size allows
+            Use::Broadcast => config
+                .with_encode_usage_hint(EncodeUsageHint::Streaming)
+                .with_encoder_tuning_mode(EncoderTuningMode::HighQuality)
+                .with_quality_level(levels.saturating_sub(1)),
             Use::Record => config
                 .with_encode_usage_hint(EncodeUsageHint::Recording)
                 .with_encoder_tuning_mode(EncoderTuningMode::HighQuality)

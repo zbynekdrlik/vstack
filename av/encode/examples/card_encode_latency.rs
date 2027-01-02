@@ -1,7 +1,7 @@
-//! `card_encode_latency [SECONDS] [baseline|h264|h265]`: how long a picture takes from the program that drew
-//! it to its packet. A writer in a process of its own draws 1920x1080 4:2:2 pictures, 60 a second,
-//! and stamps each right before its commit. This process encodes each one, 4:2:0 at 12 Mbit/s, and
-//! another thread takes the packets.
+//! `card_encode_latency [SECONDS] [baseline|h264|h265] [live|broadcast|record] [large]`: how long a picture
+//! takes from the program that drew it to its packet. A writer in a process of its own draws 1920x1080
+//! 4:2:2 pictures, 60 a second, and stamps each right before its commit. This process encodes each one,
+//! 4:2:0 at 12 Mbit/s, and another thread takes the packets. `large` is 3840x2160, 30 a second, 42 Mbit/s.
 //!
 //! The time includes the rest of the writer's work on the card, the wake-up, the copy and the
 //! encoding. It needs an NVIDIA card, see `.claude/rules/card-encode.md`, and the writer built:
@@ -38,18 +38,29 @@ fn main() {
         Some("h265") => Profile::H265Main,
         Some(other) => panic!("{other}: baseline, h264 or h265"),
     };
+    let purpose = match args.get(2).map(String::as_str) {
+        None | Some("live") => Use::Live,
+        Some("broadcast") => Use::Broadcast,
+        Some("record") => Use::Record,
+        Some(other) => panic!("{other}: live, broadcast or record"),
+    };
+    let (width, height, pictures, rate) = match args.get(3).map(String::as_str) {
+        None => (1920, 1080, 60, 12_000_000),
+        Some("large") => (3840, 2160, 30, 42_000_000),
+        Some(other) => panic!("{other}: large or nothing"),
+    };
     let settings = Settings {
         profile,
         input: PixelFormat::Yuv422,
-        width: 1920,
-        height: 1080,
+        width,
+        height,
         frame_rate: FrameRate {
-            pictures: 60,
+            pictures,
             seconds: 1,
         },
-        rate: 12_000_000,
-        highest_rate: 12_000_000,
-        purpose: Use::Live,
+        rate,
+        highest_rate: rate,
+        purpose,
     };
     let here = std::env::current_exe().expect("this program");
     let target = here.ancestors().nth(2).expect("the target directory");
@@ -77,11 +88,13 @@ fn main() {
             }
         }
     });
+    // the writer draws 60 a second
+    let every = u64::from(60 / settings.frame_rate.pictures);
     let (mut last, mut missed, mut refused, mut calls) = (0, 0, 0, Vec::new());
     while gpu::now_ns() < end {
         share.wait(Duration::from_millis(100)).expect("the writer");
         let p = pictures.newest_finished(&share, Duration::from_millis(15));
-        let Some(p) = p.expect("look").filter(|p| p.number > last) else {
+        let Some(p) = p.expect("look").filter(|p| p.number / every > last) else {
             continue;
         };
         let start = gpu::now_ns();
@@ -89,16 +102,16 @@ fn main() {
         let done = unsafe { encoder.encode_shared(&pictures, &share, &p, false) };
         if p.grid_ns >= from {
             calls.push(gpu::now_ns() - start);
-            missed += p.number - last - 1;
+            missed += p.number / every - last - 1;
             refused += u32::from(done.expect("encode").is_none());
         }
-        last = p.number;
+        last = p.number / every;
     }
     drop(encoder);
     let (times, bytes) = taker.join().expect("the packets");
 
     println!(
-        "{profile:?}, {} pictures, missed {missed}, refused {refused}",
+        "{profile:?} {purpose:?} {width}x{height}, {} pictures, missed {missed}, refused {refused}",
         times.len()
     );
     show("from the writer's commit to the packet", times);

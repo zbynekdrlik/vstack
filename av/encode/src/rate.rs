@@ -22,7 +22,7 @@ impl Use {
                 size_ms: 200,
                 start_ms: 100,
             },
-            Use::Record => Bucket {
+            Use::Broadcast | Use::Record => Bucket {
                 size_ms: 1000,
                 start_ms: 500,
             },

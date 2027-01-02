@@ -42,6 +42,25 @@ fn a_live_stream_is_steady_quick_and_has_no_key_pictures_of_its_own() {
     assert_eq!(s.rate_control(1), RateControl::Cbr { bitrate: 1 });
 }
 
+/// The rate of a live stream, and for the rest the quality of a recording.
+#[test]
+fn a_broadcast_is_steady_and_takes_the_best_quality() {
+    let s = settings(Profile::H264High, PixelFormat::Yuv420, Use::Broadcast);
+    let c = s.config(5).expect("good settings");
+    let highest = RateControl::Cbr {
+        bitrate: 12_000_000,
+    };
+    assert_eq!(c.rate_control, highest);
+    assert_eq!(s.rate_control(1), RateControl::Cbr { bitrate: 1 });
+    assert_eq!((c.gop_size, c.b_frames), (u32::MAX, 0));
+    assert_eq!(c.max_reference_frames, 4);
+    assert_eq!(c.virtual_buffer_size_ms, 1000);
+    assert_eq!(c.initial_virtual_buffer_size_ms, 500);
+    assert_eq!(c.encode_usage_hint, EncodeUsageHint::Streaming);
+    assert_eq!(c.encoder_tuning_mode, EncoderTuningMode::HighQuality);
+    assert_eq!(c.quality_level, 4);
+}
+
 #[test]
 fn a_recording_takes_the_best_quality_and_goes_up_to_the_highest_rate() {
     let s = settings(Profile::H265Main444, PixelFormat::Yuv444, Use::Record);
@@ -56,6 +75,7 @@ fn a_recording_takes_the_best_quality_and_goes_up_to_the_highest_rate() {
     };
     assert_eq!(s.rate_control(s.rate), later);
     assert_eq!((c.gop_size, c.b_frames), (120, 0));
+    assert_eq!(c.max_reference_frames, 4);
     assert_eq!(c.virtual_buffer_size_ms, 1000);
     assert_eq!(c.initial_virtual_buffer_size_ms, 500);
     assert_eq!(c.encode_usage_hint, EncodeUsageHint::Recording);

@@ -52,7 +52,10 @@ what the code does not show.
   `set_rate_control` refuses more than the first peak. Its RGB converter waits on the CPU for the picture before;
   the end of an encoder waits for the copy queue with its lock held. Look these up again before raising the version.
 - **`Use::Record` does not reach a low rate on a hard picture:** on noise at 720p the driver wrote 6.6
-  Mbit/s for 3 asked. Only `highest_rate` holds there. `Use::Live` keeps its rate.
+  Mbit/s for 3 asked. Only `highest_rate` holds there. `Use::Live` and `Use::Broadcast` keep their rate.
+- **The quality level is what costs time, not the references** (RTX 2070 SUPER, H.264, 3840x2160, 2.1.2027):
+  levels 0 and 1 take 10 to 11 ms a picture, 2 to 4 take 22 to 25, with one reference or with four.
+  `card_encode_latency -- 10 h264 broadcast large` measures it on another card.
 - **The card has the time for a camera in 4:4:4 beside the program** (strih-snv, RTX 5050, 595.99.02, beside
   the running OBS, 23.12.2026, `card_encode_recording`): 1080p30 at 100 Mbit/s and 4:2:0 at 20 Mbit/s at once
   take p99 10.3 and 9.6 ms, at most 14.4 ms of the 33.
