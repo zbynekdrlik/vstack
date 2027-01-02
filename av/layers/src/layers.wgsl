@@ -42,7 +42,7 @@ struct Layer {
     seed: u32,
     vivid: f32,
     is_scattered: u32,
-    // So many colours are in its palette; 0 is without one. They are never taken from a copy of these numbers.
+    // So many colours are in its palette; 0 is without one.
     colours: u32,
     palette: array<vec4f, 9>,
 }
@@ -306,6 +306,7 @@ fn looked(number: u32, own: vec3f, at: vec2f) -> vec3f {
         changed = min(dot(colour, TINTED) * layer.tint.rgb, vec3f(1.0));
     }
     if layer.colours > 1u {
+        // Out of the buffer: to choose from the copy, the card would have to keep all of it at hand.
         let way = clamp(dot(changed, TINTED), 0.0, 1.0) * f32(layer.colours - 1u);
         let first = min(u32(way), layer.colours - 2u);
         changed = mix(layers[number].palette[first].rgb, layers[number].palette[first + 1u].rgb, way - f32(first));

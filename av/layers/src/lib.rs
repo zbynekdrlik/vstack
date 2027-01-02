@@ -64,6 +64,6 @@ pub enum LayerError {
     Format(wgpu::TextureFormat),
     #[error("{0}")]
     Texture(&'static str),
-    #[error("a palette has 2 to 9 colours, and every one is three numbers")]
+    #[error("a palette has 2 to 9 colours, and their numbers are from 0 to 1")]
     Palette,
 }

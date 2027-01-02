@@ -201,7 +201,8 @@ pub struct Look {
     /// How light a point is in this colour, instead of its own. It can be more than 1, then it becomes white
     /// sooner. Blue counts more here than elsewhere, as in Colorize of Resolume Arena.
     pub tint: Option<[f32; 3]>,
-    /// How light a point is decides its colour. A tint with three times the same number makes that lighter first.
+    /// How light a point is decides its colour. It comes after the tint: one of `[2.0; 3]` makes every point twice as
+    /// light first.
     pub palette: Option<Palette>,
     /// Blurred in a grid that is seen.
     pub coarse: Option<Coarse>,
@@ -245,8 +246,8 @@ impl Default for Look {
 }
 
 /// Colours for how light a point is: black has the first, white the last, and the others lie at equal distances. In
-/// between it goes from one to the next. What the picture covers stays. This is Colorize of Resolume Arena with a
-/// palette, and blue counts for as much as there.
+/// between it goes from one to the next. How light a point is is counted as for a tint. What the picture covers stays.
+/// This is Colorize of Resolume Arena with a palette.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
     pub(crate) colours: [[f32; 3]; Palette::MOST],
@@ -257,11 +258,11 @@ impl Palette {
     /// So many colours fit into it, and into `layers.wgsl`.
     pub const MOST: usize = 9;
 
-    /// Two colours at least, red, green and blue from 0 to 1.
+    /// Two colours at least. Red, green and blue are from 0 to 1.
     pub fn new(colours: &[[f32; 3]]) -> Result<Palette, LayerError> {
         let count = colours.len();
         let fits = (2..=Palette::MOST).contains(&count);
-        if !fits || !colours.iter().flatten().all(|n| n.is_finite()) {
+        if !fits || !(colours.iter().flatten()).all(|n| (0.0..=1.0).contains(n)) {
             return Err(LayerError::Palette);
         }
         let mut all = [[0.0; 3]; Palette::MOST];
