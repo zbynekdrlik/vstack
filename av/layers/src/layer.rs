@@ -235,8 +235,8 @@ impl Default for Look {
 /// clear. It is the brightness in the picture that counts, from 0 to 1, before its colours are changed. What covers
 /// less than that already stays as it is. With a number that is none or has no end nothing becomes clear.
 ///
-/// This is AutoMask of Resolume Arena. With a contrast of `c`, `from` is 0 and `to` is `1 / (2 * c)` up to a half,
-/// and `1 / (1 + 10 * (c - 0.5))` above that.
+/// This is AutoMask of Resolume Arena. With a contrast of `c`, more than 0, `from` is 0 and `to` is `1 / (2 * c)` up
+/// to a half, and `1 / (1 + 10 * (c - 0.5))` above that.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Clear {
     pub from: f32,
@@ -280,8 +280,9 @@ pub struct Coarse {
 }
 
 /// Every point shows the picture from another place around it, by chance, and loses a part of its colour. Near an
-/// edge of the layer it can come only as far from there as it is still in the picture. What covers a half covers a
-/// quarter after that, so soft edges become narrower.
+/// edge of the layer it goes less far towards that; only with a reach of more than half of the layer there is beside
+/// the picture what lies at its edge. What covers a half covers a quarter after that, so soft edges become narrower.
+/// This last one is done with zeros too: a layer that is not to be scattered has none of this.
 ///
 /// This is Noise of Resolume Arena. With a noise `n`, an X of `x` and a colour of `c`: `across` is `n * x / 2` of the
 /// width of the layer, `grey` is `n` to `2 * n`, and `light` is `1 + 2 * n * c` to `1 + 4 * n * c`. With a number

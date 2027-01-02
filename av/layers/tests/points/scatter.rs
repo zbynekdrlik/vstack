@@ -69,34 +69,48 @@ fn an_edge_is_scattered_as_far_as_it_says() {
     }
 }
 
-/// A point a quarter of the way in can go to the edge only as far as a quarter of the reach on both sides, and
-/// those that would go further are all there. So are the pictures of Arena.
+/// The place that a point comes from is taken within the layer, and only then is a part of the way to there gone. So
+/// with a reach of a quarter of the layer a point comes from no nearer to an edge than half as far as it lies itself.
+/// The pictures of Arena are like that.
 #[test]
 fn near_an_edge_the_points_go_less_far() {
     let card = card();
     let card = card.as_ref().unwrap();
-    // The reach is 16 points, which is a half of the way to the other edge.
-    let of = |white: std::ops::Range<u32>, turn| {
-        let picture = card.picture(CANVAS, Form::Opaque, |x, _| {
-            if white.contains(&x) { WHITE } else { BLACK }
+    let of = |look, is_white: &dyn Fn(u32, u32) -> bool| {
+        let picture = card.picture(CANVAS, Form::Opaque, |x, y| {
+            if is_white(x, y) { WHITE } else { BLACK }
         });
         let layers = [Layer {
-            look: scatter(16.0, 0.0, [1.0; 2], 7),
-            ..layer(picture, Place { turn, ..ALL })
+            look,
+            ..layer(picture, ALL)
         }];
         card.draw(Ground::Black, &layers)
     };
-    // What is left of 16 is seen from as far as 32, twice as far from the edge.
-    let seen = of(0..16, 0.0);
-    for (x, wanted) in [(8, 0.75), (17, 0.47), (24, 0.25), (29, 0.1)] {
-        let share = (x - 1..x + 2).map(|x| share(&seen, x)).sum::<f32>() / 3.0;
-        assert!((share - wanted).abs() < 0.13, "{x}: {share}");
+    let (across, down) = (
+        scatter(16.0, 0.0, [1.0; 2], 7),
+        scatter(0.0, 8.0, [1.0; 2], 7),
+    );
+    let all = |from: [u32; 2], to: [u32; 2]| {
+        (from[1]..to[1]).flat_map(move |y| (from[0]..to[0]).map(move |x| (x, y)))
+    };
+    // Four points at the edge are white. What lies ten points away can see them if it goes 16 from here.
+    let left = of(across, &|x, _| x < 4);
+    let right = of(across, &|x, _| x >= 60);
+    let top = of(down, &|_, y| y < 4);
+    let bottom = of(down, &|_, y| y >= 28);
+    for (seen, from, to) in [
+        (&left, [10, 0], [64, 32]),
+        (&right, [0, 0], [54, 32]),
+        (&top, [0, 10], [64, 32]),
+        (&bottom, [0, 0], [64, 22]),
+    ] {
+        for (x, y) in all(from, to) {
+            seen.is(x, y, BLACK);
+        }
     }
-    let share_of = |seen: &Seen, x| share(seen, x);
-    assert!(share_of(&seen, 33) == 0.0);
-    // The same from the right edge.
-    let seen = of(48..64, 0.0);
-    assert!(share_of(&seen, 30) == 0.0 && share_of(&seen, 34) > 0.0);
+    // Nearer than that some do.
+    let share = (5..7).map(|x| share(&left, x)).sum::<f32>() / 2.0;
+    assert!((share - 0.42).abs() < 0.15, "{share}");
 }
 
 /// By the same chance as it is lighter, and it stays as light as it was by that.
@@ -144,7 +158,7 @@ fn a_point_loses_a_part_of_its_colour() {
     }
 }
 
-/// What covers a half covers a quarter. What nobody asked to be scattered stays.
+/// What covers a half covers a quarter.
 #[test]
 fn soft_edges_become_narrower() {
     let card = card();
@@ -316,6 +330,16 @@ fn what_is_no_number_scatters_nothing() {
     };
     let plain = of(Look::default());
     let (nan, far) = (f32::NAN, f32::INFINITY);
+    let without_a_number = |grey| Look {
+        scatter: Some(Scatter {
+            across: 4.0,
+            down: 4.0,
+            grey,
+            light: [1.0; 2],
+            seed: 5,
+        }),
+        ..Default::default()
+    };
     for look in [
         scatter(0.0, 0.0, [1.0; 2], 5),
         scatter(-4.0, -4.0, [1.0; 2], 5),
@@ -323,6 +347,8 @@ fn what_is_no_number_scatters_nothing() {
         scatter(4.0, far, [1.0; 2], 5),
         scatter(4.0, 4.0, [nan, 1.0], 5),
         scatter(4.0, 4.0, [1.0, far], 5),
+        without_a_number([nan, 0.5]),
+        without_a_number([0.5, far]),
     ] {
         assert!(of(look) == plain, "{look:?}");
     }
