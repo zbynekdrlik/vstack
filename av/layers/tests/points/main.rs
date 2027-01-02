@@ -6,6 +6,9 @@ mod masks;
 mod mixing;
 mod palette;
 mod scatter;
+mod shadows;
+mod spill;
+mod vignettes;
 mod windows;
 
 use layers::{
@@ -661,6 +664,7 @@ fn a_vignette_darkens_from_the_middle_to_the_sides() {
         from: 0.5,
         to: 1.0,
         share: 0.5,
+        clears: false,
     });
     let look = Look {
         vignette,
@@ -686,6 +690,7 @@ fn a_vignette_of_more_than_all_is_black() {
             from: -2.0,
             to: -1.0,
             share: 2.0,
+            clears: false,
         }),
         ..Default::default()
     };
@@ -1009,6 +1014,7 @@ fn a_shadow_is_as_soft_as_its_layer() {
             from: 0.0,
             to: 0.5,
             share: 1.0,
+            clears: false,
         }),
         shadow: shadow(0.0, [1.0; 3]).map(|one| Shadow { right: 24.0, ..one }),
         ..Default::default()

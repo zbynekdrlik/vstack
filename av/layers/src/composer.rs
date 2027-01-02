@@ -2,11 +2,11 @@
 
 use crate::layer::What;
 use crate::numbers::{
-    Blurred, COLOUR, Grid, Raw, SHADOW, View, blurred, coarse, duller, once, opened, part, raw,
-    reached, scattered, seen, shining, smaller, steps,
+    Blurred, COLOUR, Grid, Raw, SHADOW, View, along_sides, around, blurred, coarse, duller, once,
+    opened, part, raw, reached, scattered, seen, shining, smaller, steps,
 };
 use crate::rooms::Rooms;
-use crate::{Blend, Bloom, Layer, LayerError, Look, Picture, Place, Shadow, Share};
+use crate::{Blend, Layer, LayerError, Look, Picture, Place, Shadow, Share};
 use wgpu::util::DeviceExt;
 
 /// What is under the lowest layer.
@@ -255,7 +255,7 @@ impl Composer {
             screen: layer(format, blend(OneMinusSrc, OneMinusSrcAlpha)),
             reading: program(&module, ["corner", "reading"], &reading, format, covers),
             through: program(&module, ["whole", "through"], &through, format, None),
-            fine: layer(FINE, None),
+            fine: layer(FINE, covers),
             shining: program(&module, ["corner", "shining"], &lit, FINE, None),
             spread: program(&blur, ["whole", "spread_"], &[Some(&spread)], FINE, None),
             coarse: ["coarse_across", "coarse_down"]
@@ -318,8 +318,12 @@ impl Composer {
                 let mut layer = layer.clone();
                 layer.place.left -= left;
                 layer.place.top -= top;
-                if let Some(shadow) = layer.look.shadow {
-                    draws.extend(self.shadow(encoder, &layer, &view, &shadow));
+                let (first, second) = (layer.look.shadow, layer.look.second_shadow);
+                if let Some(second) = second {
+                    draws.extend(self.shadow(encoder, &layer, &view, &second, first.as_ref()));
+                }
+                if let Some(first) = first {
+                    draws.extend(self.shadow(encoder, &layer, &view, &first, None));
                 }
                 draws.extend(self.layer(encoder, &layer, &view));
             }
@@ -341,17 +345,29 @@ impl Composer {
         view: &View,
     ) -> Option<Draw> {
         let mut raw = raw(layer, view, &layer.place)?;
-        seen(&layer.place, view.canvas).then_some(())?;
-        let mut picture = self.view(&layer.picture);
         let bloom = shining(&layer.look);
-        let has_points = raw.kind != COLOUR;
+        let spills = layer.look.spills;
+        // Nothing is spread in a colour that ends at its edges.
+        let has_points = raw.kind != COLOUR || spills;
         let grid = coarse(&layer.look).filter(|_| has_points);
         let blur = layer.look.blur;
         let blurred = smaller(blur, view.finest()).filter(|_| has_points);
         let beside = reach(&layer.look) + bloom.map_or(0.0, |bloom| bloom.blur);
+        let beyond = match spills {
+            true => {
+                let after = blurred.map_or(0.0, |_| blur) + bloom.map_or(0.0, |bloom| bloom.blur);
+                // As far again as it is coarse: the points there count as nothing, those beyond the picture not at all.
+                let far = grid.map_or(0.0, |grid| grid.far());
+                far + far.max(after)
+            }
+            false => 0.0,
+        };
+        let place = around(&layer.place, beyond);
+        seen(&place, view.canvas).then_some(())?;
+        let mut picture = self.view(&layer.picture);
         // The picture alone, then coarse, then blurred. Its edges, its colours and its share come after that.
         // What is dark is clear before that.
-        let plain = alone(layer, Look::default());
+        let mut plain = alone(layer, Look::default());
         let mut made = None;
         let ways = [
             grid.map(|grid| Way {
@@ -368,17 +384,30 @@ impl Composer {
             }),
         ];
         for way in ways.iter().flatten() {
-            let one = self.made(encoder, &plain, &layer.place, view, way, made.as_ref())?;
-            raw.show(&one.at);
+            let one = self.made(encoder, &plain, &place, view, way, made.as_ref())?;
+            plain.place = place;
+            raw.show(&one.at, beyond);
             picture = one.picture.clone();
             made = Some(one);
         }
         let mut glow = self.empty.clone();
         if let Some(bloom) = bloom {
             let most = raw.coarsest();
-            let light = self.light(encoder, layer, view, &bloom, most, made.as_ref())?;
+            let light = self.light(encoder, layer, &place, view, most, made.as_ref())?;
             raw.shine(&light.at, bloom.share);
             glow = light.picture;
+        }
+        if beyond > 0.0 && made.is_none() {
+            // Only its light goes on beyond its edges. Around the picture there has to be something that it lies on.
+            let way = Way {
+                spread: How::Blur(0.0),
+                grain: view.finest(),
+                beside: reach(&layer.look),
+                is_light: false,
+            };
+            let one = self.made(encoder, &plain, &place, view, &way, None)?;
+            raw.show(&one.at, beyond);
+            picture = one.picture;
         }
         Some(Draw {
             raw,
@@ -390,24 +419,29 @@ impl Composer {
         })
     }
 
-    /// The light of a layer, of its blurred picture when it has one. `most` points of the canvas can become
-    /// one without leaving out any of that picture.
+    /// The light of a layer in the `part` of the canvas where it can go, of its blurred picture when it has one.
+    /// `most` points of the canvas can become one without leaving out any of that picture.
     fn light(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         layer: &Layer,
+        part: &Place,
         view: &View,
-        bloom: &Bloom,
         most: f32,
         of: Option<&Made>,
     ) -> Option<Made> {
-        // With its own colours. The vignette darkens it later, with the layer.
+        let bloom = shining(&layer.look)?;
+        // With its own colours. The vignette takes from it later, with the layer.
         let look = Look {
             vignette: None,
+            shadow: None,
             ..layer.look
         };
         let reach = reach(&look);
         let mut layer = alone(layer, look);
+        if of.is_some() {
+            layer.place = *part;
+        }
         let wanted = duller(bloom.blur, view.finest());
         let mut finer = None;
         for grain in steps(wanted, most, view.finest()) {
@@ -417,17 +451,11 @@ impl Composer {
                 beside: bloom.blur + reach,
                 is_light: true,
             };
-            let one = self.made(
-                encoder,
-                &layer,
-                &layer.place,
-                view,
-                &way,
-                finer.as_ref().or(of),
-            )?;
+            let one = self.made(encoder, &layer, part, view, &way, finer.as_ref().or(of))?;
             finer = Some(one);
             // That is light already, and all of it shines.
             layer = alone(&layer, Look::default());
+            layer.place = *part;
         }
         let way = Way {
             spread: How::Blur(bloom.blur),
@@ -435,40 +463,19 @@ impl Composer {
             beside: reach,
             is_light: true,
         };
-        self.made(
-            encoder,
-            &layer,
-            &layer.place,
-            view,
-            &way,
-            finer.as_ref().or(of),
-        )
+        self.made(encoder, &layer, part, view, &way, finer.as_ref().or(of))
     }
 
+    /// The shadow of a layer, or of it together with its `first` one.
     fn shadow(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         layer: &Layer,
         view: &View,
         shadow: &Shadow,
+        first: Option<&Shadow>,
     ) -> Option<Draw> {
-        let Place {
-            left,
-            top,
-            width,
-            height,
-            turn,
-        } = layer.place;
-        let around = shadow.blur.max(0.0);
-        let place = Place {
-            left: left + shadow.right - around,
-            top: top + shadow.down - around,
-            width: width + 2.0 * around,
-            height: height + 2.0 * around,
-            turn,
-        };
-        seen(&place, view.canvas).then_some(())?;
-        let place = part(&place, view.canvas, around);
+        let blur = shadow.blur.max(0.0);
         let mut shape = layer.clone();
         shape.place.left += shadow.right;
         shape.place.top += shadow.down;
@@ -476,11 +483,19 @@ impl Composer {
         shape.look = Look {
             soft: layer.look.soft,
             clear: layer.look.clear,
+            vignette: layer.look.vignette,
+            // It is drawn with its layer before that is turned.
+            shadow: first.map(|first| along_sides(first, layer.place.turn)),
             ..Look::default()
         };
-        let grain = smaller(around, view.finest()).unwrap_or(view.finest());
+        // So far on every side, whichever way the first one lies.
+        let beside = first.map_or(0.0, |one| one.blur.max(0.0) + one.right.hypot(one.down));
+        let place = around(&shape.place, blur + beside);
+        seen(&place, view.canvas).then_some(())?;
+        let place = part(&place, view.canvas, blur);
+        let grain = smaller(blur, view.finest()).unwrap_or(view.finest());
         let way = Way {
-            spread: How::Blur(around),
+            spread: How::Blur(blur),
             grain,
             beside: 0.0,
             is_light: false,
@@ -494,7 +509,7 @@ impl Composer {
         };
         let mut raw = raw(&whole, view, &place)?;
         let [r, g, b] = shadow.colour;
-        raw.show(&made.at);
+        raw.show(&made.at, 0.0);
         raw.kind = SHADOW;
         raw.colour = [r, g, b, 1.0];
         raw.share *= shadow.share.number();
@@ -509,7 +524,8 @@ impl Composer {
     }
 
     /// Draws the `part` of the canvas where a layer is, by itself and without its turn, and blurs it, as
-    /// much of it as `view` shows. In place of its own picture the layer can have one that was made of it.
+    /// much of it as `view` shows. In place of its own picture the layer can have one that was made of it. Its first
+    /// shadow is drawn under it.
     fn made(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -540,26 +556,34 @@ impl Composer {
         let mut raw = raw(layer, &alone, &place)?;
         let mut picture = self.view(&layer.picture);
         if let Some(of) = of {
-            raw.show(&of.at);
+            raw.show(&of.at, 0.0);
             picture = of.picture.clone();
         }
         let size = at.size.map(|side| side as u32);
         let room = self.room(size);
-        let draws = [Draw {
+        let first = layer.look.shadow.and_then(|first| {
+            let layer = Layer {
+                place,
+                ..layer.clone()
+            };
+            self.shadow(encoder, &layer, &alone, &first, None)
+        });
+        let own = Draw {
             raw,
             blend: Blend::Over,
             picture,
             mask: self.masking(layer),
             glow: self.empty.clone(),
             to: alone.to,
-        }];
+        };
+        let draws: Vec<Draw> = first.into_iter().chain([own]).collect();
         let program = match way.is_light {
             true => &self.shining,
             false => &self.fine,
         };
         let bound = self.bound(&draws);
         let mut pass = begin(encoder, &room, Some(wgpu::Color::TRANSPARENT));
-        self.drawn(&mut pass, &bound, &draws, 0..1, |_| program);
+        self.drawn(&mut pass, &bound, &draws, 0..draws.len(), |_| program);
         drop(pass);
         if far > 0.0 {
             let other = self.room(size);

@@ -442,6 +442,7 @@ fn the_colours_are_changed_in_their_order() {
                     from: 0.0,
                     to: 0.001,
                     share: 1.0,
+                    clears: false,
                 }),
                 ..plain
             },

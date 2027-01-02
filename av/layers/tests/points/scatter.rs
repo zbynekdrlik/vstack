@@ -231,6 +231,7 @@ fn a_scattered_layer_keeps_its_light() {
             from: 0.0,
             to: 0.01,
             share: 0.5,
+            clears: false,
         }),
         ..scatter(0.0, 0.0, [1.5; 2], 1)
     };
@@ -380,6 +381,11 @@ fn points_come_from_beside_the_canvas() {
         plain,
         Look { blur: 1.0, ..plain },
         Look { bloom, ..plain },
+        Look {
+            bloom,
+            spills: true,
+            ..plain
+        },
         Look {
             coarse: Some(Coarse {
                 across: 2.0,

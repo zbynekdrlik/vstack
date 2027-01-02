@@ -329,6 +329,7 @@ fn a_vignette_never_ends_before_it_begins() {
             from: 0.5,
             to,
             share: 1.0,
+            clears: false,
         });
         let raw = raw(&layer, &VIEW, &place(0.0, 0.0, 1.0, 1.0, 0.0)).unwrap();
         assert_eq!(raw.vignette, [0.5, wanted, 1.0]);
@@ -610,15 +611,50 @@ fn a_picture_without_a_size_is_not_made() {
 #[test]
 fn what_is_made_of_a_blurred_picture_stays_in_its_place() {
     let mut raw = raw(&Layer::default(), &VIEW, &place(0.0, 0.0, 1.0, 1.0, 0.0)).unwrap();
-    raw.show(&Blurred {
+    let made = Blurred {
         grain: [1.0; 2],
         first: [64.0, 0.0],
         size: [128.0, 32.0],
         whole: [1000.0, 32.0],
-    });
+    };
+    raw.show(&made, 0.0);
     assert_eq!(raw.first, [-64.0, 0.0]);
     assert_eq!(raw.last, [936.0, 32.0]);
     assert_eq!(raw.stored, [128.0, 32.0]);
+    assert_eq!((raw.half, raw.beyond), ([0.5; 2], 0.0));
+    // One that goes beyond the edges is as much larger, also when another one comes in its place.
+    for _ in 0..2 {
+        raw.show(&made, 8.0);
+        assert_eq!((raw.half, raw.beyond), ([8.5; 2], 8.0));
+    }
+}
+
+#[test]
+fn a_place_grows_around_its_middle() {
+    assert_eq!(
+        around(&place(10.0, 20.0, 30.0, 4.0, 70.0), 5.0),
+        place(5.0, 15.0, 40.0, 14.0, 70.0)
+    );
+}
+
+/// Turned by a quarter with the clock, its right side is below, and its lower one at the left.
+#[test]
+fn a_shadow_falls_along_the_sides_of_a_turned_layer() {
+    let shadow = Shadow {
+        right: 3.0,
+        down: 5.0,
+        blur: 2.0,
+        colour: [0.1, 0.2, 0.3],
+        share: Share::of(1, 3),
+    };
+    let turned = along_sides(&shadow, 90.0);
+    assert!((turned.right - 5.0).abs() < 1e-5 && (turned.down + 3.0).abs() < 1e-5);
+    let same = Shadow {
+        right: 3.0,
+        down: 5.0,
+        ..turned
+    };
+    assert_eq!(same, shadow);
 }
 
 #[test]
