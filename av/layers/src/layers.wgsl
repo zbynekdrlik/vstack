@@ -48,6 +48,7 @@ struct Layer {
     within: f32,
     // What it is made of.
     kind: u32,
+    swept: Swept,
     palette: array<vec4f, 9>,
 }
 
@@ -62,6 +63,17 @@ struct Dimmed {
     // How much of the colours it takes, and how much of all four numbers.
     darker: f32,
     clearer: f32,
+}
+
+// The light that goes round on it.
+struct Swept {
+    // What it goes around, from the middle of the layer, before it is turned.
+    middle: vec2f,
+    // Where its front edge is, in parts of the circle.
+    angle: f32,
+    // 0 when there is no trail.
+    power: f32,
+    least: f32,
 }
 
 // Where the layer is seen. Everything from the middle of the layer, before it is turned.
@@ -297,6 +309,20 @@ fn left_at(dimmed: Dimmed, at: vec2f, share: f32) -> f32 {
     return max(1.0 - (1.0 - left) * share, 0.0);
 }
 
+// How much is seen of a point in a light that goes round.
+fn seen_in(swept: Swept, at: vec2f) -> f32 {
+    var left = 1.0;
+    if swept.power > 0.0 {
+        let far = at - swept.middle;
+        // The middle itself has no angle, so it is as to the right of it.
+        let right = select(far.x, 1.0, all(far == vec2f()));
+        // From 0 just before the front edge to 1 just behind it, with the clock.
+        let way = fract(atan2(far.y, right) / 6.2831853 - swept.angle);
+        left = pow(way, swept.power);
+    }
+    return clamp(left + swept.least, 0.0, 1.0);
+}
+
 // How much of a point has its colour: what it covers, or how light it is when that is more.
 fn full(point: vec4f) -> f32 {
     return max(point.a, min(most_of(point.rgb), 1.0));
@@ -398,15 +424,19 @@ fn seen(number: u32, at: vec2f) -> vec4f {
     if whole > 0.0 {
         point = vec4f(looked(number, point.rgb / whole, at) * whole, point.a);
     }
+    // Only of its light. What is not seen is black and not clear.
+    let left = seen_in(layer.swept, at);
     if layer.glow.share > 0.0 {
         let glow = layer.glow;
         let scale = (glow.last - glow.first) / (layer.half_ * 2.0);
         let part = Part(glow.first, glow.last, glow.stored, MULTIPLIED);
         let light = taken(glowing, part, glow.first + (from_ + layer.half_) * scale, scale * layer.grain);
-        let colour = min(point.rgb + light.rgb * glow.share * left_at(layer.dimmed, at, layer.dimmed.darker), vec3f(1.0));
-        // What was only added before the light came is still only added.
-        let added = max(most_of(point.rgb) - point.a, 0.0);
+        let colour = min(point.rgb + light.rgb * glow.share * left_at(layer.dimmed, at, layer.dimmed.darker), vec3f(1.0)) * left;
+        // What was only added before the light came is still only added. The light covers as much as is seen of it.
+        let added = max(most_of(point.rgb) * left - point.a, 0.0);
         point = vec4f(colour, max(point.a, most_of(colour) - added));
+    } else {
+        point = vec4f(point.rgb * left, point.a);
     }
     if layer.dimmed.clearer > 0.0 {
         point *= left_at(layer.dimmed, at, layer.dimmed.clearer);

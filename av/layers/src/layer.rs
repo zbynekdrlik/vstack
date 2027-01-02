@@ -182,7 +182,7 @@ impl Blend {
 /// fields can come, so it is written with `..Default::default()`.
 ///
 /// What is done to a picture comes in this order: clear, coarse, blur, hue with vivid, tint, palette, saturation,
-/// contrast, brightness, invert, bloom, vignette, scatter.
+/// contrast, brightness, invert, bloom, vignette, sweep, scatter.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Look {
     /// How far every colour goes round the circle, in degrees: 120 makes green of red, and blue of green.
@@ -225,6 +225,8 @@ pub struct Look {
     /// Its points lie where they do not belong.
     pub scatter: Option<Scatter>,
     pub vignette: Option<Vignette>,
+    /// A light goes round on it. It comes after the vignette.
+    pub sweep: Option<Sweep>,
     /// Under the layer. It has the shape of what the picture covers.
     pub shadow: Option<Shadow>,
     /// Under both of them. It has the shape of the layer together with its first shadow, as strong as that is. So a
@@ -251,6 +253,7 @@ impl Default for Look {
             bloom: None,
             scatter: None,
             vignette: None,
+            sweep: None,
             shadow: None,
             second_shadow: None,
         }
@@ -386,6 +389,28 @@ pub struct Vignette {
     /// It does not make the layer darker there but takes it away, so that what is under it is seen. The shadow has the
     /// shape that is left.
     pub clears: bool,
+}
+
+/// Lets a layer be seen behind an edge that goes round like the hand of a clock, and less and less further behind it. Of
+/// its colours so much is left: `way ^ power + least`, from nothing to all. `way` is from 0 to 1, once around: 1 just
+/// behind the edge and 0 just before it. What is not seen is black and not clear: the picture covers as much as before, and
+/// only what its bloom covers goes with the light. The edge itself is hard.
+///
+/// This is Radar of Resolume Arena: `angle` is `360 * Angle`, `power` is `30 * max(0.01, 1 - Trail)`, and `least` is
+/// `Fade`. With a number that is none or has no end nothing is done.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sweep {
+    /// Where the edge is, in degrees with the clock: 0 is to the right of the middle, and 90 is below it. It is the true
+    /// angle, also on a layer that is wider than high, and turns with the layer.
+    pub angle: f32,
+    /// How short the trail is. With 1 a half is left on the other side of the middle. With 0 or less the trail is 1
+    /// everywhere, before `least` is added.
+    pub power: f32,
+    /// This much is added everywhere.
+    pub least: f32,
+    /// The point that it goes around, in parts of the layer: `[0.5, 0.5]` is the middle of the layer. Another one is that
+    /// of a larger picture, of which the layer is a part.
+    pub middle: [f32; 2],
 }
 
 /// Lengths are in points of the canvas, also when the layer is turned. It is that of the picture before this is

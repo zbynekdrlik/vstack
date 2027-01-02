@@ -3,7 +3,7 @@
 use crate::layer::{Form, What};
 use crate::{
     Bloom, Coarse, Cut, Layer, Look, Mask, MaskBy, Palette, Place, Rim, Scatter, Shadow, Share,
-    Vignette, Window,
+    Sweep, Vignette, Window,
 };
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -52,7 +52,7 @@ pub struct Raw {
     /// So far inside of that its picture ends.
     pub within: f32,
     pub kind: u32,
-    pub rest: [f32; 2],
+    pub swept: Swept,
     pub palette: [[f32; 4]; Palette::MOST],
 }
 
@@ -84,6 +84,20 @@ pub struct Dimmed {
     pub darker: f32,
     pub clearer: f32,
     pub rest: [f32; 2],
+}
+
+/// The light that goes round on a layer as the shader reads it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Swept {
+    /// What it goes around, in points from the middle of the layer.
+    pub middle: [f32; 2],
+    /// Where its front edge is, in parts of the circle.
+    pub angle: f32,
+    /// 0 when there is no trail.
+    pub power: f32,
+    pub least: f32,
+    pub rest: f32,
 }
 
 /// The mask of a layer as the shader reads it, in points from the middle of the layer.
@@ -129,7 +143,7 @@ impl Dimmed {
         rest: [0.0; 2],
     };
 
-    /// On a layer whose sides are `half` as far from its middle as from each other.
+    /// On a layer whose sides are so far from its middle.
     fn of(vignette: &Vignette, half: [f32; 2]) -> Dimmed {
         let Vignette {
             rim,
@@ -171,6 +185,41 @@ impl Dimmed {
             darker,
             clearer,
             ..Dimmed::NONE
+        }
+    }
+}
+
+impl Swept {
+    /// All of the layer is seen.
+    const NONE: Swept = Swept {
+        middle: [0.0; 2],
+        angle: 0.0,
+        power: 0.0,
+        least: 0.0,
+        rest: 0.0,
+    };
+
+    /// On a layer whose sides are so far from its middle.
+    fn of(sweep: &Sweep, half: [f32; 2]) -> Swept {
+        let Sweep {
+            angle,
+            power,
+            least,
+            middle,
+        } = *sweep;
+        let middle = [0, 1].map(|side| (2.0 * middle[side] - 1.0) * half[side]);
+        if ![angle, power, least, middle[0], middle[1]]
+            .iter()
+            .all(|one| one.is_finite())
+        {
+            return Swept::NONE;
+        }
+        Swept {
+            middle,
+            angle: round(angle),
+            power: power.max(0.0),
+            least,
+            ..Swept::NONE
         }
     }
 }
@@ -714,6 +763,7 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
     let (colours, palette) =
         (look.palette).map_or((0, [[0.0; 3]; _]), |one| (one.count, one.colours));
     let dimmed = (look.vignette.as_ref()).map_or(Dimmed::NONE, |one| Dimmed::of(one, half));
+    let swept = (look.sweep.as_ref()).map_or(Swept::NONE, |one| Swept::of(one, half));
     let clear = look
         .clear
         .filter(|one| one.from.is_finite() && one.to.is_finite());
@@ -776,7 +826,7 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
         beyond: 0.0,
         within: 0.0,
         kind,
-        rest: [0.0; 2],
+        swept,
         palette: palette.map(four),
     })
 }

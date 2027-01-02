@@ -8,12 +8,13 @@ mod palette;
 mod scatter;
 mod shadows;
 mod spill;
+mod sweeps;
 mod vignettes;
 mod windows;
 
 use layers::{
     Blend, Bloom, Clear, Coarse, Composer, Cut, Form, Ground, Layer, LayerError, Look, Picture,
-    Place, Rim, Scatter, Shadow, Share, Vignette, Window,
+    Place, Rim, Scatter, Shadow, Share, Sweep, Vignette, Window,
 };
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use wgpu::{TextureFormat, TextureUsages};
