@@ -26,19 +26,25 @@ pub struct QuantizationMapSupport {
     pub max_qp_delta: i32,
     /// How the image lies in memory.
     pub tiling: vk::ImageTiling,
+    /// The largest map.
+    pub max_extent: vk::Extent2D,
 }
 
 impl QuantizationMapSupport {
-    /// The map of a frame of this size.
-    pub(crate) fn extent(&self, frame: vk::Extent2D) -> vk::Extent2D {
-        vk::Extent2D {
+    /// The size of the map of a frame of this size, `None` when that is more
+    /// than the device takes.
+    pub fn extent(&self, frame: vk::Extent2D) -> Option<vk::Extent2D> {
+        let map = vk::Extent2D {
             width: frame.width.div_ceil(self.block.width),
             height: frame.height.div_ceil(self.block.height),
-        }
+        };
+        let fits = map.width <= self.max_extent.width && map.height <= self.max_extent.height;
+        fits.then_some(map)
     }
 
-    /// Of `profile_info`, a profile that encodes H.264. `None` where the
-    /// device takes no map that can be copied into.
+    /// Of `profile_info`, a profile that encodes H.264: the map with the
+    /// smallest blocks. `None` where the device takes no map that can be
+    /// copied into.
     pub(crate) fn query(
         context: &VideoContext,
         profile_info: &vk::VideoProfileInfoKHR<'_>,
@@ -107,19 +113,26 @@ impl QuantizationMapSupport {
         if ask(&mut count, formats.as_mut_ptr()) != vk::Result::SUCCESS {
             return None;
         }
-        let usable = formats
+        let kinds: Vec<_> = formats
             .iter()
             .take(count as usize)
-            .position(|f| f.image_usage_flags.contains(usage | MAP_USAGE))?;
-        let (format, tiling) = (formats[usable].format, formats[usable].image_tiling);
+            .map(|f| (f.format, f.image_tiling, f.image_usage_flags))
+            .collect();
         drop(formats);
-        Some(Self {
-            format,
-            block: blocks[usable].quantization_map_texel_size,
-            min_qp_delta: h264_map.min_qp_delta,
-            max_qp_delta: h264_map.max_qp_delta,
-            tiling,
-        })
+        kinds
+            .into_iter()
+            .zip(blocks)
+            .filter(|((_, _, usages), _)| usages.contains(usage | MAP_USAGE))
+            .map(|((format, tiling, _), block)| Self {
+                format,
+                block: block.quantization_map_texel_size,
+                min_qp_delta: h264_map.min_qp_delta,
+                max_qp_delta: h264_map.max_qp_delta,
+                tiling,
+                max_extent: map.max_quantization_map_extent,
+            })
+            // the finest, and of those the one the device names first
+            .min_by_key(|s| s.block.width * s.block.height)
     }
 }
 
@@ -153,7 +166,11 @@ impl SlotMap {
         frame: vk::Extent2D,
         profile_info: &vk::VideoProfileInfoKHR<'_>,
     ) -> Result<Self> {
-        let extent = support.extent(frame);
+        let extent = support.extent(frame).ok_or_else(|| {
+            PixelForgeError::InvalidInput(
+                "the quantization map of such a frame is larger than the device takes".to_string(),
+            )
+        })?;
         let params = VideoImageParams {
             width: extent.width,
             height: extent.height,
@@ -250,9 +267,12 @@ mod tests {
             min_qp_delta: 0,
             max_qp_delta: 51,
             tiling: vk::ImageTiling::LINEAR,
+            max_extent: size(121, 35),
         };
-        assert_eq!(support.extent(size(1920, 1088)), size(120, 34));
-        assert_eq!(support.extent(size(1921, 1089)), size(121, 35));
+        assert_eq!(support.extent(size(1920, 1088)), Some(size(120, 34)));
+        assert_eq!(support.extent(size(1921, 1089)), Some(size(121, 35)));
+        assert_eq!(support.extent(size(1937, 1089)), None);
+        assert_eq!(support.extent(size(1921, 1121)), None);
     }
 
     #[test]

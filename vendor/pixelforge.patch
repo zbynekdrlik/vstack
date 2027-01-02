@@ -1630,7 +1630,7 @@ index d868e46..c317e71 100644
          // what lets a picture be handed over without a copy.
          let distinct_offered =
 diff --git a/src/encoder/api.rs b/src/encoder/api.rs
-index 5c3b20e..cb7bf4e 100644
+index 5c3b20e..bb10a74 100644
 --- a/src/encoder/api.rs
 +++ b/src/encoder/api.rs
 @@ -121,6 +121,7 @@ impl Encoder {
@@ -1659,6 +1659,20 @@ index 5c3b20e..cb7bf4e 100644
          self.ticket += 1;
          let fills_input_image = match &frame.source {
              #[cfg(feature = "dmabuf")]
+@@ -433,8 +438,12 @@ impl Encoder {
+     ///
+     /// An error if there is no last frame to repeat: nothing was submitted
+     /// since the encoder was made or reconfigured into a new encoder, or the
+-    /// last frame was read straight from a DMA-BUF.
++    /// last frame was read straight from a DMA-BUF. Also with
++    /// [`EncodeConfig::with_quantization_map`]: nobody wrote a map for it.
+     pub fn repeat(&mut self) -> Result<EncodeFuture> {
++        if self.config.quantization_map {
++            return Err(super::quantization_map::needs_its_slot());
++        }
+         let Some(last) = self.last_frame_slot else {
+             return Err(PixelForgeError::InvalidInput(
+                 "no frame to repeat: none was submitted since the encoder was made, \
 diff --git a/src/encoder/av1/init.rs b/src/encoder/av1/init.rs
 index 672ef13..0042f86 100644
 --- a/src/encoder/av1/init.rs
@@ -2122,10 +2136,10 @@ index b15378c..b752fba 100644
                  .std_profile(av1_profile(config.chroma_format)),
 diff --git b/src/encoder/quantization_map.rs b/src/encoder/quantization_map.rs
 new file mode 100644
-index 0000000..20fa19a
+index 0000000..c225019
 --- /dev/null
 +++ b/src/encoder/quantization_map.rs
-@@ -0,0 +1,269 @@
+@@ -0,0 +1,289 @@
 +//! Quantization maps: a number for each block of a frame that says how much
 +//! coarser, or where the device allows it finer, the encoder quantizes it.
 +//!
@@ -2154,19 +2168,25 @@ index 0000000..20fa19a
 +    pub max_qp_delta: i32,
 +    /// How the image lies in memory.
 +    pub tiling: vk::ImageTiling,
++    /// The largest map.
++    pub max_extent: vk::Extent2D,
 +}
 +
 +impl QuantizationMapSupport {
-+    /// The map of a frame of this size.
-+    pub(crate) fn extent(&self, frame: vk::Extent2D) -> vk::Extent2D {
-+        vk::Extent2D {
++    /// The size of the map of a frame of this size, `None` when that is more
++    /// than the device takes.
++    pub fn extent(&self, frame: vk::Extent2D) -> Option<vk::Extent2D> {
++        let map = vk::Extent2D {
 +            width: frame.width.div_ceil(self.block.width),
 +            height: frame.height.div_ceil(self.block.height),
-+        }
++        };
++        let fits = map.width <= self.max_extent.width && map.height <= self.max_extent.height;
++        fits.then_some(map)
 +    }
 +
-+    /// Of `profile_info`, a profile that encodes H.264. `None` where the
-+    /// device takes no map that can be copied into.
++    /// Of `profile_info`, a profile that encodes H.264: the map with the
++    /// smallest blocks. `None` where the device takes no map that can be
++    /// copied into.
 +    pub(crate) fn query(
 +        context: &VideoContext,
 +        profile_info: &vk::VideoProfileInfoKHR<'_>,
@@ -2235,19 +2255,26 @@ index 0000000..20fa19a
 +        if ask(&mut count, formats.as_mut_ptr()) != vk::Result::SUCCESS {
 +            return None;
 +        }
-+        let usable = formats
++        let kinds: Vec<_> = formats
 +            .iter()
 +            .take(count as usize)
-+            .position(|f| f.image_usage_flags.contains(usage | MAP_USAGE))?;
-+        let (format, tiling) = (formats[usable].format, formats[usable].image_tiling);
++            .map(|f| (f.format, f.image_tiling, f.image_usage_flags))
++            .collect();
 +        drop(formats);
-+        Some(Self {
-+            format,
-+            block: blocks[usable].quantization_map_texel_size,
-+            min_qp_delta: h264_map.min_qp_delta,
-+            max_qp_delta: h264_map.max_qp_delta,
-+            tiling,
-+        })
++        kinds
++            .into_iter()
++            .zip(blocks)
++            .filter(|((_, _, usages), _)| usages.contains(usage | MAP_USAGE))
++            .map(|((format, tiling, _), block)| Self {
++                format,
++                block: block.quantization_map_texel_size,
++                min_qp_delta: h264_map.min_qp_delta,
++                max_qp_delta: h264_map.max_qp_delta,
++                tiling,
++                max_extent: map.max_quantization_map_extent,
++            })
++            // the finest, and of those the one the device names first
++            .min_by_key(|s| s.block.width * s.block.height)
 +    }
 +}
 +
@@ -2281,7 +2308,11 @@ index 0000000..20fa19a
 +        frame: vk::Extent2D,
 +        profile_info: &vk::VideoProfileInfoKHR<'_>,
 +    ) -> Result<Self> {
-+        let extent = support.extent(frame);
++        let extent = support.extent(frame).ok_or_else(|| {
++            PixelForgeError::InvalidInput(
++                "the quantization map of such a frame is larger than the device takes".to_string(),
++            )
++        })?;
 +        let params = VideoImageParams {
 +            width: extent.width,
 +            height: extent.height,
@@ -2378,9 +2409,12 @@ index 0000000..20fa19a
 +            min_qp_delta: 0,
 +            max_qp_delta: 51,
 +            tiling: vk::ImageTiling::LINEAR,
++            max_extent: size(121, 35),
 +        };
-+        assert_eq!(support.extent(size(1920, 1088)), size(120, 34));
-+        assert_eq!(support.extent(size(1921, 1089)), size(121, 35));
++        assert_eq!(support.extent(size(1920, 1088)), Some(size(120, 34)));
++        assert_eq!(support.extent(size(1921, 1089)), Some(size(121, 35)));
++        assert_eq!(support.extent(size(1937, 1089)), None);
++        assert_eq!(support.extent(size(1921, 1121)), None);
 +    }
 +
 +    #[test]

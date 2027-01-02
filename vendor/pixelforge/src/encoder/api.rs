@@ -438,8 +438,12 @@ impl Encoder {
     ///
     /// An error if there is no last frame to repeat: nothing was submitted
     /// since the encoder was made or reconfigured into a new encoder, or the
-    /// last frame was read straight from a DMA-BUF.
+    /// last frame was read straight from a DMA-BUF. Also with
+    /// [`EncodeConfig::with_quantization_map`]: nobody wrote a map for it.
     pub fn repeat(&mut self) -> Result<EncodeFuture> {
+        if self.config.quantization_map {
+            return Err(super::quantization_map::needs_its_slot());
+        }
         let Some(last) = self.last_frame_slot else {
             return Err(PixelForgeError::InvalidInput(
                 "no frame to repeat: none was submitted since the encoder was made, \
