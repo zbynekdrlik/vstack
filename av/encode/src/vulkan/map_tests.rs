@@ -246,7 +246,8 @@ fn a_card_has_to_take_the_maps_that_are_made() {
         tiling: pfvk::ImageTiling::OPTIMAL,
         ..good
     };
-    assert!(fits(&amds, 1280, 720));
+    // Until one of them has been tried (vstack#249).
+    assert!(!fits(&amds, 1280, 720));
     let bad = [
         QuantizationMapSupport {
             format: pfvk::Format::R8_UINT,

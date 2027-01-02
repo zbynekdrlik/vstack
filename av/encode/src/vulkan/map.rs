@@ -44,7 +44,9 @@ pub(super) fn fits(card: &QuantizationMapSupport, width: u32, height: u32) -> bo
         width: SQUARE,
         height: SQUARE,
     };
-    in_word(card.format).is_some()
+    // AMD's cards take larger numbers. The shader can write them, but no card of theirs has shown yet what
+    // becomes of the picture (vstack#249).
+    card.format == pfvk::Format::R8_SINT
         && card.block == square
         && (card.min_qp_delta..=card.max_qp_delta).contains(&0)
         && card.max_qp_delta >= COARSER
