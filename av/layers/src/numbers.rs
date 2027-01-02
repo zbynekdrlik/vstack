@@ -141,8 +141,15 @@ impl Dimmed {
             Rim::Oval { from, to } => ([from, to, 0.0], false),
             Rim::Corners { power, less, steep } => ([power, less, steep], true),
         };
-        let sides = [[at.left, at.right], [at.top, at.bottom]];
-        let mut all = numbers.iter().chain(sides.as_flattened()).chain([&share]);
+        // Its middle and half of it, of the way from side to side.
+        let along = |from: f32, to: f32, half: f32| match (to - from).abs() * half {
+            // All of the layer lies outside of it.
+            wide if wide < 1e-3 => [AWAY, 1.0],
+            wide => [(from + to - 1.0) * half, wide],
+        };
+        let across = along(at.left, at.right, half[0]);
+        let down = along(at.top, at.bottom, half[1]);
+        let mut all = numbers.iter().chain(&across).chain(&down).chain([&share]);
         if !all.all(|one| one.is_finite()) {
             return Dimmed::NONE;
         }
@@ -156,17 +163,11 @@ impl Dimmed {
             true => (0.0, share),
             false => (share, 0.0),
         };
-        let side = |side: usize| {
-            let [from, to] = sides[side];
-            let wide = (to - from).abs() * half[side];
-            ((from + to - 1.0) * half[side], wide.max(1e-3))
-        };
-        let (across, down) = (side(0), side(1));
         Dimmed {
             numbers,
             has_corners: u32::from(has_corners),
-            middle: [across.0, down.0],
-            half: [across.1, down.1],
+            middle: [across[0], down[0]],
+            half: [across[1], down[1]],
             darker,
             clearer,
             ..Dimmed::NONE

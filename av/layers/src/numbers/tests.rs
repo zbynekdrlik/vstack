@@ -387,6 +387,13 @@ fn a_vignette_lies_where_it_says() {
     };
     let flat = Dimmed::of(&flat, [20.0, 10.0]);
     assert_eq!((flat.middle, flat.half), ([AWAY, 0.0], [1.0, 10.0]));
+    // So small it still has one.
+    let small = Vignette {
+        at: Cut::default(),
+        ..corners
+    };
+    let small = Dimmed::of(&small, [1e-3, 0.9e-3]);
+    assert_eq!((small.middle, small.half), ([0.0, AWAY], [1e-3, 1.0]));
 }
 
 #[test]

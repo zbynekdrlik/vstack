@@ -357,14 +357,16 @@ pub struct Scatter {
     pub seed: u32,
 }
 
-/// How a vignette goes from its middle, where all is left, to its sides.
+/// How much a vignette leaves of a layer, between its middle and its sides.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Rim {
     /// An oval: all is left up to `from`, and nothing from `to` on. 0 is its middle, 1 the middle of its sides, and its
     /// corners are at 1.41.
     Oval { from: f32, to: f32 },
     /// An oval in the middle that becomes a box with round corners towards its sides. With `x` and `y` from -1 to 1
-    /// from side to side, so much is left: `steep * (((1 - x²) * (1 - y²)) ^ power - less)`, from nothing to all.
+    /// from side to side, so much is left: `steep * (((1 - x²) * (1 - y²)) ^ power - less)`, but not less than nothing
+    /// and not more than all. In the middle that is `steep * (1 - less)`, so with less than 1 something is taken there
+    /// too. A `power` of less than 0 is as 0: the same everywhere.
     ///
     /// This is Vignette of Resolume Arena: `power` is `2 * Roundness`, `less` is `Size`, and `steep` is
     /// `44 * (1 - Softness)`.
@@ -376,7 +378,8 @@ pub enum Rim {
 pub struct Vignette {
     pub rim: Rim,
     /// Where its sides are on the layer, in parts of the layer: all of it is from 0 to 1. One that lies further out is
-    /// that of a larger picture, of which the layer is a part. Outside of it there is what is at its sides, or less.
+    /// that of a larger picture, of which the layer is a part. Outside of it there is what is at its sides, or less. All of
+    /// the layer is outside of one that has no size.
     pub at: Cut,
     /// How much darker or clearer, 0 to 1.
     pub share: f32,
