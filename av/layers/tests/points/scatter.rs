@@ -400,3 +400,62 @@ fn points_come_from_beside_the_canvas() {
         assert!((share - 0.24).abs() < 0.07, "{share} {look:?}");
     }
 }
+
+/// What is a little beside the canvas comes in by two effects one after the other, and neither alone would need so
+/// much of it. The pictures on the way begin at multiples of 64 points of the layer, and the canvas 4 after one.
+#[test]
+fn two_effects_need_what_both_reach() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    // White up to so many points beside the canvas. So fine that a light is made in more than one step.
+    let wall = |beside: u32| {
+        card.picture([8192, 2], Form::Opaque, |x, _| {
+            if x < (260 - beside) * 16 {
+                WHITE
+            } else {
+                BLACK
+            }
+        })
+    };
+    let bloom = Some(Bloom {
+        from: 0.0,
+        knee: 0.0,
+        blur: 30.0,
+        share: 1.0,
+    });
+    let coarse = Some(Coarse {
+        across: 2.0,
+        down: 0.0,
+        step: 1.0,
+        width: 1.0,
+    });
+    // A blur of 30 is a bell 12 points wide. What is scattered by 30 sees only the light of a white that far away,
+    // and never the white.
+    for (look, beside, wanted) in [
+        (
+            Look {
+                bloom,
+                ..scatter(30.0, 0.0, [1.0; 2], 9)
+            },
+            31,
+            0.05,
+        ),
+        (
+            Look {
+                coarse,
+                blur: 30.0,
+                ..Default::default()
+            },
+            12,
+            0.1,
+        ),
+    ] {
+        let layers = [Layer {
+            look,
+            ..layer(wall(beside), place(-260.0, 0.0, 512.0, 32.0))
+        }];
+        let seen = card.draw(Ground::Black, &layers);
+        let share = (0..8).map(|x| share(&seen, x)).sum::<f32>() / 8.0;
+        assert!((share / wanted - 1.0).abs() < 0.3, "{share} {look:?}");
+    }
+}

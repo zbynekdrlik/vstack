@@ -200,10 +200,16 @@ fn there_is_nothing_beside_the_edges() {
         180.0,
     );
     for (away, wanted) in [(0, 149), (2, 129), (4, 110), (6, 92), (1, 0), (8, 0)] {
-        left.is(away, 10, grey(wanted));
-        right.is(63 - away, 10, grey(wanted));
-        top.is(10, away, grey(wanted));
-        around.is(63 - away, 10, grey(wanted));
+        for (name, seen) in [
+            ("left", left.at(away, 10)),
+            ("right", right.at(63 - away, 10)),
+            ("top", top.at(10, away)),
+            ("around", around.at(63 - away, 10)),
+        ] {
+            // A line one point wide loses a little each time it is read, more on the software card of Windows.
+            let far = seen[0].abs_diff(wanted);
+            assert!(far <= 3, "{name} {away}: {seen:?} {wanted}");
+        }
     }
 }
 
