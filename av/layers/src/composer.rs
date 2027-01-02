@@ -338,11 +338,9 @@ impl Composer {
         }
         let mut glow = self.empty.clone();
         if let Some(bloom) = shining(&layer.look) {
+            // With its own colours, but it is darkened with the layer.
             let coloured = Look {
-                blur: 0.0,
-                soft: [0.0; 4],
                 vignette: None,
-                shadow: None,
                 ..layer.look
             };
             let far = bloom.blur.max(0.0);

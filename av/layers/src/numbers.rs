@@ -539,6 +539,35 @@ mod tests {
     }
 
     #[test]
+    fn only_what_can_be_brighter_shines() {
+        for (from, knee, share, shines) in [
+            (0.9, 0.0, 0.1, true),
+            (1.0, 0.0, 0.1, false),
+            (1.1, 0.2, 0.1, true),
+            (1.1, 0.1, 0.1, false),
+            (1.1, -0.2, 0.1, false),
+            (0.9, 0.0, 0.0, false),
+            (0.9, 0.0, -1.0, false),
+            (0.9, 0.0, f32::NAN, false),
+            (f32::NAN, 0.0, 1.0, false),
+        ] {
+            let bloom = Bloom {
+                from,
+                knee,
+                blur: 8.0,
+                share,
+            };
+            let look = Look {
+                bloom: Some(bloom),
+                ..Default::default()
+            };
+            let found = shining(&look);
+            assert_eq!(found, shines.then_some(bloom), "{from} {knee} {share}");
+        }
+        assert_eq!(shining(&Look::default()), None);
+    }
+
+    #[test]
     fn a_place_needs_numbers_and_a_size() {
         let (nan, far) = (f32::NAN, f32::INFINITY);
         for (at, is_valid) in [

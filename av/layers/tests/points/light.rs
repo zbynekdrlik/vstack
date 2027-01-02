@@ -205,6 +205,35 @@ fn light_goes_as_far_as_it_says() {
     }
 }
 
+/// Of a layer that is much larger than the canvas only the light that is seen is made.
+#[test]
+fn the_light_of_a_large_layer_lies_where_it_should() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let look = bloom(0.5, 0.0, 12.0, 1.0);
+    let small = Layer {
+        look,
+        ..layer(square(card, BLACK), ALL)
+    };
+    let small = card.draw(Ground::Black, &[small]);
+    // The same square, with 600 points to the left of it and 200 above.
+    let large = card.picture([1280, 256], Form::Opaque, |x, y| {
+        let inside = (628..636).contains(&x) && (212..220).contains(&y);
+        if inside { WHITE } else { BLACK }
+    });
+    let large = Layer {
+        look,
+        ..layer(large, place(-600.0, -200.0, 1280.0, 256.0))
+    };
+    let large = card.draw(Ground::Black, &[large]);
+    assert!(small.at(38, 16)[0] > 8);
+    for y in 0..CANVAS[1] {
+        for x in 0..CANVAS[0] {
+            large.is(x, y, small.at(x, y));
+        }
+    }
+}
+
 /// Or the light of a thin line would go out as soon as it is spread far, because that is done in a
 /// smaller picture.
 #[test]
