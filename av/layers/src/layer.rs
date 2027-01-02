@@ -162,7 +162,7 @@ pub enum Blend {
     /// How far both are from each other.
     Difference,
     /// Both are added, up to white. This is "Add" of Resolume Arena: a layer with a share goes so far towards the sum
-    /// that is cut at white already, so over a bright picture a faint one takes something away, where
+    /// that is cut at white already. So a faint one makes a bright picture only a little brighter, where
     /// [`Add`](Blend::Add) makes it white.
     Sum,
 }

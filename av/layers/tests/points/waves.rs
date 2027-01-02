@@ -421,6 +421,49 @@ fn a_wave_has_its_place_among_the_others() {
     falls.is(38, 9, WHITE);
 }
 
+/// A wave moves a layer with every blend, and it is mixed as the same one without a wave that lies there.
+#[test]
+fn a_layer_in_a_wave_is_mixed_as_any_other() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let stripe = |from: u32| {
+        card.picture(CANVAS, Form::Straight, move |x, _| match x {
+            x if (from..from + 8).contains(&x) => [204, 102, 51, 153],
+            _ => [0; 4],
+        })
+    };
+    // By a quarter of the layer to the right.
+    let wave = waves(wave(Curve::Saw, 0.0, 1.0, 0.0, 0.0));
+    let under = || layer(colour([102, 153, 204, 255]), place(0.0, 0.0, 64.0, 16.0));
+    let mut seen = Vec::new();
+    for blend in [
+        Blend::Over,
+        Blend::Add,
+        Blend::Screen,
+        Blend::Sum,
+        Blend::Multiply,
+    ] {
+        let draw = |from, look| {
+            let one = Layer {
+                look,
+                blend,
+                share: Share::of(3, 4),
+                ..layer(stripe(from), ALL)
+            };
+            card.draw(Ground::Nothing, &[under(), one])
+        };
+        let (moved, there) = (draw(8, wave), draw(24, Look::default()));
+        for (x, y) in (0..64).flat_map(|x| [4, 24].map(|y| (x, y))) {
+            moved.is(x, y, there.at(x, y));
+        }
+        seen.push(moved.at(28, 4));
+    }
+    // Each in its own way.
+    for (at, one) in seen.iter().enumerate() {
+        assert!(!seen[..at].contains(one), "{seen:?}");
+    }
+}
+
 /// What is beside the canvas comes in by a wave and by the colours beside each other, also when the layer is blurred
 /// and only what is needed of it is made.
 #[test]

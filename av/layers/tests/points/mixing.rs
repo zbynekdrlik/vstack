@@ -122,8 +122,8 @@ fn a_mode_counts_only_where_both_cover_something() {
 }
 
 /// The sum is cut at white first, and then it goes as far towards that as the share and the picture say. So a faint
-/// logo takes something away from a bright film, and with `Add` it does not. Measured in Arena with a white one:
-/// 0.65 of what is under it and 0.353.
+/// logo leaves a bright film below white, and with `Add` it does not. Measured in Arena with a white one: 0.65 of what
+/// is under it and 0.353.
 #[test]
 fn a_share_of_a_sum_goes_towards_the_sum() {
     let card = card();
