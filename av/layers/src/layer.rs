@@ -365,8 +365,8 @@ pub enum Rim {
     Oval { from: f32, to: f32 },
     /// An oval in the middle that becomes a box with round corners towards its sides. With `x` and `y` from -1 to 1
     /// from side to side, so much is left: `steep * (((1 - x²) * (1 - y²)) ^ power - less)`, but not less than nothing
-    /// and not more than all. In the middle that is `steep * (1 - less)`, so with less than 1 something is taken there
-    /// too. A `power` of less than 0 is as 0: the same everywhere.
+    /// and not more than all. In the middle that is `steep * (1 - less)`: where this is below 1, something is taken in
+    /// the middle too. A negative `power` is as 0: the same everywhere.
     ///
     /// This is Vignette of Resolume Arena: `power` is `2 * Roundness`, `less` is `Size`, and `steep` is
     /// `44 * (1 - Softness)`.

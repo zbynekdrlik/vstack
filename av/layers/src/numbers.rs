@@ -141,7 +141,7 @@ impl Dimmed {
             Rim::Oval { from, to } => ([from, to, 0.0], false),
             Rim::Corners { power, less, steep } => ([power, less, steep], true),
         };
-        // Its middle and half of it, of the way from side to side.
+        // The middle of its box and half the size of that, in points, across or down.
         let along = |from: f32, to: f32, half: f32| match (to - from).abs() * half {
             // All of the layer lies outside of it.
             wide if wide < 1e-3 => [AWAY, 1.0],
