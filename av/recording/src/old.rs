@@ -41,7 +41,8 @@ pub struct Kind {
     pub rank: u8,
     /// How the names go on, after the same time, of files that are worth nothing without this one.
     /// They go with it, also those that were written lately, unless somebody has them open. An ending
-    /// that is a kind of its own is left alone.
+    /// that is a kind of its own is left alone. What belongs to two recordings of one time goes with the
+    /// first of them.
     pub beside: &'static [&'static str],
 }
 
@@ -190,7 +191,13 @@ impl Shelf for Folder {
         let open = OpenOptions::new()
             .read(true)
             .custom_flags(flags.bits() as i32)
-            .open(&path)?;
+            .open(&path);
+        let open = match open {
+            Ok(open) => open,
+            // Somebody has a lease on it, such as a server that lends the folder to others.
+            Err(used) if used.kind() == ErrorKind::WouldBlock => return Ok(false),
+            Err(why) => return Err(why),
+        };
         // From here on nobody can open it unseen. Much may have happened since it was found.
         let may_go = is_alone(&open)?
             && Found::with(file.name.clone(), &open.metadata()?)?.as_ref() == Some(file);
@@ -210,7 +217,8 @@ pub struct Told {
     pub may_go: u64,
     /// There is too little room, and what should give it does not: it cannot be deleted, or the disk
     /// has no more room after it, or nobody knows how it is. People have to look at it. It is not said
-    /// when there is simply nothing left that may go, which `left` and `may_go` tell.
+    /// when there is simply nothing left that may go, or when somebody has all of that open: `left` and
+    /// `may_go` tell it.
     pub stays: bool,
 }
 
@@ -298,7 +306,8 @@ fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 ///   wrong, or somebody has worked on it.
 ///
 /// A computer whose clock was years behind all the time cannot be told from one that recorded years
-/// ago: what it recorded goes first.
+/// ago: what it recorded goes first. And when a clock jumps forward, the hour after the last change is
+/// over sooner.
 ///
 /// After each one it reads whether the disk has more room. When it has less than half of what was
 /// deleted, nothing else goes until that is there, and [`Told::stays`] says so. That is judged from 1 GB
@@ -338,7 +347,8 @@ impl Cleaner {
     /// cuts of their own after the recording.
     ///
     /// From then on the process takes the signal `SIGIO`, which would end it otherwise, and goes on. The
-    /// kernel sends it when somebody opens a file just as it goes.
+    /// kernel sends it when somebody opens a file just as it goes. A call that waits at that moment may
+    /// return [`ErrorKind::Interrupted`], as with every signal.
     pub fn start(
         folder: Folder,
         least: u64,

@@ -142,8 +142,7 @@ fn only_what_is_surely_an_old_recording_goes() {
     for name in [
         "2026-13-01 10-00-00.mkv",
         // Forms that `jiff` reads, too, and that no recording has.
-        "2026- 1-05 10-00-00.mkv",
-        "2026-1 -05 10-00-00.mkv",
+        "2026-12- 1 10-00-00.mkv",
         "2026-12-01\t10-00-00.mkv",
         "2026-12-01\n10-00-00.mkv",
         "+026-12-01 10-00-00.mkv",
@@ -559,6 +558,22 @@ fn a_file_that_is_open_somewhere_cannot_be_deleted() {
     assert_eq!(gone.kind(), io::ErrorKind::NotFound);
 }
 
+/// Another `Cleaner`, or a server that lends the folder to other computers.
+#[test]
+fn a_file_that_somebody_else_has_a_lease_on_is_in_use() {
+    let dir = tempdir().unwrap();
+    let folder = Folder::new(dir.path());
+    let path = dir.path().join("2026-12-01 10-00-00.mkv");
+    fs::write(&path, "12345").unwrap();
+    let file = only(&folder);
+    take_the_signal().unwrap();
+    let other = File::open(&path).unwrap();
+    assert!(is_alone(&other).unwrap());
+    assert!(!folder.delete(&file).unwrap());
+    drop(other);
+    assert!(folder.delete(&file).unwrap());
+}
+
 /// Minutes may pass between the look at the folder and the moment when it is a file's turn.
 #[test]
 fn a_file_that_has_changed_since_it_was_found_stays() {
@@ -722,6 +737,9 @@ fn it_tells_what_it_has_deleted() {
     let shared = shared();
     work.look(&shared, &now).unwrap();
     let deleted = held(&shared.deleted);
+    // A look may take minutes: it is not when that began.
+    let since = Timestamp::now().as_nanosecond() as i64 - deleted[0].at_ns;
+    assert!((0..60_000_000_000).contains(&since), "{since}");
     let gone: Vec<_> = deleted.iter().map(|it| (&it.name[..], it.bytes)).collect();
     let is = ["2026-12-01 10-00-00.mkv", "2026-12-03 10-00-00.mkv"];
     assert_eq!(gone, is.map(|name| (name, 10 * GB)));
