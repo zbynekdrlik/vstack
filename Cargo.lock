@@ -382,6 +382,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "broadcast-pieces"
+version = "2.33.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

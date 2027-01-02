@@ -16,6 +16,7 @@ Shared video libraries. Start with `docs/HANDOVER.md`.
 - card decode: H.264 from a stream into a share, with every fault said (av/decode, vstack#229), its tests on a real card → `.claude/rules/card-decode.md` (auto-loads on its `paths:`)
 - card compute: compute shaders on the graphics card (av/compute, vstack#194), its tests under the validation layer → `.claude/rules/card-compute.md` (auto-loads on its `paths:`)
 - recording file: Matroska with H.264/H.265 and AAC/PCM, the thread of the disk, deleting the oldest (av/recording, vstack#196, #252) → `.claude/rules/recording-file.md` (auto-loads on its `paths:`)
+- pieces of a broadcast: finished ones on the disk between two programs, their writer and their reader (av/pieces, vstack#253) → its documentation in `av/pieces/src/lib.rs`
 - web pages: Chromium as a source of picture and sound (av/web, a workspace of its own in av/web/chromium, vstack#198) → `.claude/rules/web-pages.md` (auto-loads on its `paths:`)
 - NDI streams of programs on Windows (av/stream, vstack#223) → `.claude/rules/ndi-stream.md` (auto-loads on its `paths:`)
 - NDI sources into a program that draws on a card (av/stream-in, crate `ndi-in`, vstack#233) → `.claude/rules/ndi-in.md` (auto-loads on its `paths:`)
