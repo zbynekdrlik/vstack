@@ -94,8 +94,8 @@ const DODGE = 7u;
 const BURN = 8u;
 const DIFFERENCE = 9u;
 
-// How light a colour is. The same as in Resolume Arena, and as in video before HD.
-const LIGHT = vec3f(0.299, 0.587, 0.114);
+// How light a colour is. The same as in Resolume Arena.
+const LIGHT = vec3f(0.3, 0.59, 0.11);
 
 // The same for a colour that is laid over a picture, as Colorize of Resolume Arena has it.
 const TINTED = vec3f(0.36, 0.4, 0.24);
@@ -249,8 +249,14 @@ fn left_at(layer: Layer, at: vec2f) -> f32 {
     return max(1.0 - far * layer.vignette.z, 0.0);
 }
 
+// How much of a point has its colour: what it covers, or how light it is when that is more. The light beyond
+// what it covers is only added to what is under it.
+fn full(point: vec4f) -> f32 {
+    return clamp(most_of(point.rgb), point.a, 1.0);
+}
+
 // A point of the picture without what is dark in it, multiplied by what it covers. Its colours are still
-// those of the picture. Where it covers nothing it has none.
+// those of the picture. Where it covers nothing it has none: some programs leave a colour there.
 fn cleared(layer: Layer, point: vec4f) -> vec4f {
     if point.a <= 0.0 {
         return vec4f();
@@ -258,7 +264,7 @@ fn cleared(layer: Layer, point: vec4f) -> vec4f {
     if layer.clear.y == 0.0 {
         return point;
     }
-    return point * clamp(layer.clear.x + layer.clear.y * dot(point.rgb / point.a, LIGHT), 0.0, 1.0);
+    return point * clamp(layer.clear.x + layer.clear.y * dot(point.rgb / full(point), LIGHT), 0.0, 1.0);
 }
 
 fn looked(layer: Layer, own: vec3f, at: vec2f) -> vec3f {
@@ -320,8 +326,9 @@ fn seen(layer: Layer, at: vec2f) -> vec4f {
         return layer.colour * point.a * strength;
     }
     point = cleared(layer, point);
-    if point.a > 0.0 {
-        point = vec4f(looked(layer, point.rgb / point.a, at), 1.0) * point.a;
+    let full = full(point);
+    if full > 0.0 {
+        point = vec4f(looked(layer, point.rgb / full, at) * full, point.a);
     }
     if layer.glow.share > 0.0 {
         let glow = layer.glow;
@@ -329,10 +336,12 @@ fn seen(layer: Layer, at: vec2f) -> vec4f {
         let part = Part(glow.first, glow.last, glow.stored, MULTIPLIED);
         let light = taken(glowing, part, glow.first + (from_ + layer.half_) * scale, scale * layer.grain);
         let colour = min(point.rgb + light.rgb * glow.share * left_at(layer, at), vec3f(1.0));
-        point = vec4f(colour, max(point.a, most_of(colour)));
+        // What was only added before the light came is still only added.
+        let added = max(most_of(point.rgb) - point.a, 0.0);
+        point = vec4f(colour, max(point.a, most_of(colour) - added));
     }
     if times != 1.0 {
-        point = vec4f(min(point.rgb * times, vec3f(point.a)), point.a);
+        point = vec4f(min(point.rgb * times, vec3f(full)), point.a);
     }
     return point * strength;
 }
@@ -344,16 +353,17 @@ fn most_of(colour: vec3f) -> f32 {
 // The light of a point of the picture, multiplied by what it covers.
 fn light_of(layer: Layer, own: vec4f, at: vec2f) -> vec3f {
     let point = cleared(layer, own);
-    if point.a <= 0.0 {
+    let full = full(point);
+    if full <= 0.0 {
         return vec3f();
     }
-    let colour = looked(layer, point.rgb / point.a, at);
+    let colour = looked(layer, point.rgb / full, at);
     let bright = dot(colour, LIGHT);
     let over = bright - layer.glow.from_;
     // Nothing below the knee, a parabola in it, and a straight line above it.
     let knee = clamp(over + layer.glow.knee, 0.0, 2.0 * layer.glow.knee);
     let light = max(knee * knee / (4.0 * layer.glow.knee + 1e-6), over);
-    return colour * max(light, 0.0) / max(bright, 1e-6) * point.a;
+    return colour * max(light, 0.0) / max(bright, 1e-6) * full;
 }
 
 // What shines of a layer, alone. Every point of the picture shines or does not, before several of them
@@ -442,9 +452,11 @@ fn reading(in: Corner) -> @location(0) vec4f {
         return vec4f();
     }
     let below = textureLoad(under, vec2i(in.position.xy), 0);
-    let above = own.rgb / own.a;
+    // Light that is only added has nothing to be mixed with, so it covers here.
+    let covers = full(own);
+    let above = own.rgb / covers;
     let colour = clamp(below.rgb / max(below.a, 1e-6), vec3f(), vec3f(1.0));
-    return vec4f(mix(above, mixed(layer.blend, colour, above), below.a) * own.a, own.a);
+    return vec4f(mix(above, mixed(layer.blend, colour, above), below.a) * covers, covers);
 }
 
 @vertex

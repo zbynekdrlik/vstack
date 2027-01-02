@@ -5,7 +5,8 @@ use crate::{LayerError, Share};
 /// How the points of a picture are written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Form {
-    /// The colours are already multiplied by how much the point covers.
+    /// The colours are already multiplied by how much the point covers. What a colour has beyond that is light
+    /// that is only added to what is under it; where a point covers nothing it has none.
     Multiplied,
     /// They are not.
     Straight,
@@ -256,8 +257,10 @@ pub struct Bloom {
 
 /// Every point becomes the mean of itself and of points around it, but only of every `step`-th one across and
 /// down: a small thing becomes a grid of its own. Light is added as light here, so what is bright goes further
-/// than in a blur. The edges of the layer stay where they are, and the picture covers as much as it is bright.
-/// This is PixelBlur of Resolume Arena. With a number that is none or has no end nothing is done.
+/// than in a blur, and further than it covers: there it is only added to what is under it, and in a target with
+/// [`Ground::Nothing`](crate::Ground::Nothing) a colour can be larger than what covers. The edges of the layer stay
+/// where they are. This is PixelBlur of Resolume Arena, with its two distances, its interval and its gaussian. With a
+/// number that is none or has no end nothing is done.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Coarse {
     /// How far away the last of them are, to each side and up and down, in points of the canvas. None are
@@ -272,8 +275,9 @@ pub struct Coarse {
 }
 
 /// Every point shows the picture from another place around it, by chance. Beside the edges of the picture there
-/// is what lies at its edge. This is Noise of Resolume Arena. With a number that is none or has no end nothing is
-/// done.
+/// is what lies at its edge. This is Noise of Resolume Arena: a noise `n` with an X of `x` reaches `n * x / 2` of the
+/// width, and with its colour the light lies between `1 + 2 * n` and `1 + 4 * n`. With a number that is none or has
+/// no end nothing is done.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Scatter {
     /// How far away that place can be, to each side and up and down, in points of the canvas.

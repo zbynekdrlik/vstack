@@ -133,25 +133,130 @@ fn what_has_no_step_to_go_changes_nothing() {
     assert!(of(coarse(3.0, 2.0, 0.0, 1.0)) == of(coarse(3.0, 2.0, 1.0, 1.0)));
 }
 
-/// On nothing as well, or the light around white letters would be darker than on black.
+/// It goes further than it covers, and there it is added to what is under it.
 #[test]
-fn it_covers_as_much_as_it_is_bright() {
+fn light_goes_further_than_it_covers() {
     let card = card();
     let card = card.as_ref().unwrap();
-    let line = card.picture(
-        CANVAS,
-        Form::Straight,
-        |x, _| {
-            if x == 32 { WHITE } else { [0; 4] }
-        },
+    let line = || {
+        card.picture(
+            CANVAS,
+            Form::Straight,
+            |x, _| {
+                if x == 32 { WHITE } else { [0; 4] }
+            },
+        )
+    };
+    let layers = |blend| {
+        [
+            layer(colour(grey(100)), place(0.0, 16.0, 64.0, 16.0)),
+            Layer {
+                look: coarse(6.0, 0.0, 2.0, 1.0),
+                blend,
+                ..layer(line(), ALL)
+            },
+        ]
+    };
+    let seen = card.draw(Ground::Nothing, &layers(Blend::Over));
+    for (x, light, covers) in [
+        (32, 116, 44),
+        (33, 0, 0),
+        (34, 113, 42),
+        (38, 92, 27),
+        (40, 0, 0),
+    ] {
+        seen.is(x, 10, [light, light, light, covers]);
+        let both = light + (100.0 * (1.0 - f32::from(covers) / 255.0)).round() as u8;
+        seen.is(x, 20, grey(both));
+    }
+    // A mode that mixes both does so as far as there is light.
+    let seen = card.draw(Ground::Nothing, &layers(Blend::Lighten));
+    for (x, light) in [(32, 116), (33, 0), (34, 113), (38, 92)] {
+        seen.is(x, 10, [light; 4]);
+        let covers = f32::from(light) / 255.0;
+        let both = 255.0 * covers + 100.0 * (1.0 - covers);
+        seen.is(x, 20, grey(both.round() as u8));
+    }
+}
+
+/// Points that would lie beside the picture are left out, and the others count more for that.
+#[test]
+fn there_is_nothing_beside_the_edges() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let seen = |look, picture, turn| {
+        let layers = [Layer {
+            look,
+            ..layer(picture, Place { turn, ..ALL })
+        }];
+        card.draw(Ground::Black, &layers)
+    };
+    let left = seen(coarse(6.0, 0.0, 2.0, 1.0), white(card, |x, _| x == 0), 0.0);
+    let right = seen(coarse(6.0, 0.0, 2.0, 1.0), white(card, |x, _| x == 63), 0.0);
+    let top = seen(coarse(0.0, 6.0, 2.0, 1.0), white(card, |_, y| y == 0), 0.0);
+    let around = seen(
+        coarse(6.0, 0.0, 2.0, 1.0),
+        white(card, |x, _| x == 0),
+        180.0,
     );
-    let layers = [Layer {
-        look: coarse(6.0, 0.0, 2.0, 1.0),
-        ..layer(line, ALL)
-    }];
-    let seen = card.draw(Ground::Nothing, &layers);
-    for (x, wanted) in [(32, 116), (33, 0), (34, 113), (38, 92), (40, 0)] {
-        seen.is(x, 10, [wanted; 4]);
+    for (away, wanted) in [(0, 149), (2, 129), (4, 110), (6, 92), (1, 0), (8, 0)] {
+        left.is(away, 10, grey(wanted));
+        right.is(63 - away, 10, grey(wanted));
+        top.is(10, away, grey(wanted));
+        around.is(63 - away, 10, grey(wanted));
+    }
+}
+
+/// So a light that only adds is not darker for a change of colours, and it can shine.
+#[test]
+fn added_light_has_its_colours() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let line = || {
+        card.picture(CANVAS, Form::Straight, |x, _| {
+            if x == 32 { [255, 0, 0, 255] } else { [0; 4] }
+        })
+    };
+    let of = |look| {
+        let layers = [Layer {
+            look: Look {
+                coarse: coarse(6.0, 0.0, 2.0, 1.0).coarse,
+                ..look
+            },
+            ..layer(line(), ALL)
+        }];
+        card.draw(Ground::Nothing, &layers)
+    };
+    let green = Look {
+        hue: 120.0,
+        ..Default::default()
+    };
+    of(green).is(34, 10, [0, 113, 0, 42]);
+    let brighter = scattered([1.5, 1.5]);
+    of(brighter).is(34, 10, [113, 0, 0, 42]);
+    // A light without a share beside one with very little.
+    let bloom = |share| Look {
+        bloom: Some(Bloom {
+            from: 0.0,
+            knee: 0.0,
+            blur: 0.0,
+            share,
+        }),
+        ..Default::default()
+    };
+    of(bloom(0.0)).is(34, 10, [113, 0, 0, 42]);
+    of(bloom(0.01)).is(34, 10, [114, 0, 0, 43]);
+}
+
+fn scattered(light: [f32; 2]) -> Look {
+    Look {
+        scatter: Some(Scatter {
+            across: 0.0,
+            down: 0.0,
+            light,
+            seed: 0,
+        }),
+        ..Default::default()
     }
 }
 
@@ -160,31 +265,33 @@ fn it_covers_as_much_as_it_is_bright() {
 fn a_coarse_picture_can_be_blurred_and_shine() {
     let card = card();
     let card = card.as_ref().unwrap();
-    let line = || white(card, |x, _| x == 32);
+    let line = || {
+        card.picture(CANVAS, Form::Opaque, |x, _| {
+            if x == 32 { grey(230) } else { BLACK }
+        })
+    };
     let with = |picture, look| {
         let layers = [Layer {
             look,
             ..layer(picture, ALL)
         }];
-        card.draw(Ground::Nothing, &layers)
+        card.draw(Ground::Black, &layers)
     };
     let grid = coarse(12.0, 4.0, 3.0, 0.8);
-    let first = with(
-        line(),
-        Look {
-            clear: Some(Clear { from: 0.0, to: 1.0 }),
-            ..grid
-        },
-    );
-    first.is(33, 10, [0; 4]);
-    let first = card.picture(CANVAS, Form::Multiplied, |x, y| first.at(x, y));
+    // Nine tenths are left of the line when what is dark is gone. After the grid it would be less than a half of
+    // this.
+    let clear = Some(Clear { from: 0.0, to: 1.0 });
+    with(line(), Look { clear, ..grid }).is(32, 10, grey(86));
+    let first = with(line(), grid);
+    first.is(33, 10, BLACK);
+    let first = card.picture(CANVAS, Form::Opaque, |x, y| first.at(x, y));
     let after = Look {
-        blur: 5.0,
+        blur: 2.0,
         bloom: Some(Bloom {
             from: 0.05,
             knee: 0.0,
-            blur: 4.0,
-            share: 2.0,
+            blur: 2.0,
+            share: 1.0,
         }),
         ..Default::default()
     };
@@ -192,12 +299,11 @@ fn a_coarse_picture_can_be_blurred_and_shine() {
     let seen = with(
         line(),
         Look {
-            clear: Some(Clear { from: 0.0, to: 1.0 }),
             coarse: grid.coarse,
             ..after
         },
     );
-    assert!(wanted.at(32, 10)[0] > 60, "{:?}", wanted.at(32, 10));
+    assert!(wanted.at(32, 10)[0] > 40, "{:?}", wanted.at(32, 10));
     for (at, (seen, wanted)) in seen.0.iter().zip(&wanted.0).enumerate() {
         let far = seen.iter().zip(wanted).map(|(a, b)| a.abs_diff(*b));
         assert!(far.max().unwrap() <= 3, "{at}: {seen:?} and not {wanted:?}");

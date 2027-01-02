@@ -58,30 +58,32 @@ fn counts(away: f32) -> f32 {
     return max(exp(-part * part / 2.08) - 0.0375, 0.0);
 }
 
-// The first half of a coarse picture. What comes out is light.
-@fragment
-fn coarse_across(in: Corner) -> @location(0) vec4f {
+// The mean of the points around one. Beside the picture there are none.
+fn mean_around(at: vec2f, are_lit: bool) -> vec4f {
     var sum = vec4f();
     var all = 0.0;
     let count = min(spread.far, 128.0);
     for (var i = -count; i <= count; i += 1.0) {
-        let point = textureSampleLevel(picture, smooth_, in.at + spread.step_ * i, 0.0);
-        sum += vec4f(lit(point.rgb), point.a) * counts(i);
+        let there = at + spread.step_ * i;
+        if any(there != clamp(there, vec2f(), vec2f(1.0))) {
+            continue;
+        }
+        let point = textureSampleLevel(picture, smooth_, there, 0.0);
+        sum += vec4f(select(lit(point.rgb), point.rgb, are_lit), point.a) * counts(i);
         all += counts(i);
     }
     return sum / all;
 }
 
-// The second half. It covers as much as it is bright: the light goes further than what it comes from covers.
+// The first half of a coarse picture. What comes out is light.
+@fragment
+fn coarse_across(in: Corner) -> @location(0) vec4f {
+    return mean_around(in.at, false);
+}
+
+// The second half. What covers is a plain mean, so around a bright thing there is more light than that.
 @fragment
 fn coarse_down(in: Corner) -> @location(0) vec4f {
-    var sum = vec4f();
-    var all = 0.0;
-    let count = min(spread.far, 128.0);
-    for (var i = -count; i <= count; i += 1.0) {
-        sum += textureSampleLevel(picture, smooth_, in.at + spread.step_ * i, 0.0) * counts(i);
-        all += counts(i);
-    }
-    let colour = stored(sum.rgb / all);
-    return vec4f(colour, max(sum.a / all, max(colour.r, max(colour.g, colour.b))));
+    let mean = mean_around(in.at, true);
+    return vec4f(stored(mean.rgb), mean.a);
 }

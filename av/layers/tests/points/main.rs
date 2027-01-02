@@ -333,6 +333,39 @@ fn the_colour_of_what_covers_nothing_is_never_seen() {
     assert!(between > 10, "it goes over slowly");
 }
 
+/// A fire or a glow has more light than it covers.
+#[test]
+fn light_beyond_the_cover_is_added() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let green = Look {
+        hue: 120.0,
+        ..Default::default()
+    };
+    for (point, look, wanted) in [
+        ([100, 50, 0, 50], Look::default(), [180, 130, 80, 255]),
+        ([100, 0, 0, 1], Look::default(), [200, 100, 100, 255]),
+        ([200, 0, 0, 1], Look::default(), [255, 100, 100, 255]),
+        ([100, 0, 0, 1], green, [100, 200, 100, 255]),
+        ([100, 0, 0, 0], green, [100, 100, 100, 255]),
+    ] {
+        let picture = card.picture([2, 2], Form::Multiplied, |_, _| point);
+        let layers = [
+            layer(colour([100, 100, 100, 255]), ALL),
+            Layer {
+                look,
+                ..layer(picture.clone(), ALL)
+            },
+        ];
+        card.draw(Ground::Black, &layers).is(20, 10, wanted);
+        // In two steps it is the same.
+        let alone = card.draw(Ground::Nothing, &layers[1..]);
+        let alone = card.picture(CANVAS, Form::Multiplied, |x, y| alone.at(x, y));
+        let layers = [layers[0].clone(), layer(alone, ALL)];
+        card.draw(Ground::Black, &layers).is(20, 10, wanted);
+    }
+}
+
 #[test]
 fn what_is_outside_the_canvas_is_cut_off() {
     let card = card();
@@ -506,7 +539,7 @@ fn a_look_changes_the_colours() {
             },
             [128, 128, 128, 255],
         ),
-        // Red is 0.299 of the light.
+        // Red is 0.3 of the light.
         (
             RED,
             Look {

@@ -38,7 +38,7 @@ fn what_is_dark_becomes_clear() {
         (grey(204), 0.2, 0.8, 1.0),
         (WHITE, 0.2, 0.8, 1.0),
         // By how light a colour is.
-        (RED, 0.0, 1.0, 0.299),
+        (RED, 0.0, 1.0, 0.3),
         (GREEN, 0.0, 1.0, 0.587),
         (BLUE, 0.0, 1.0, 0.114),
         // The other way round: what is light goes.
