@@ -53,6 +53,8 @@ pub struct Raw {
     pub within: f32,
     pub kind: u32,
     pub swept: Swept,
+    pub vibrance: f32,
+    pub rest: [f32; 3],
     pub palette: [[f32; 4]; Palette::MOST],
 }
 
@@ -827,6 +829,12 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
         within: 0.0,
         kind,
         swept,
+        vibrance: if look.vibrance.is_finite() {
+            look.vibrance.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        },
+        rest: [0.0; 3],
         palette: palette.map(four),
     })
 }

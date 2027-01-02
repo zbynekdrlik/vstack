@@ -240,3 +240,9 @@ priority = -100
 [[profile.mutants.overrides]]
 filter = "package(ndi-in)"
 slow-timeout = { period = "20s", terminate-after = 2 }
+
+# vstack#243: with the length of a film broken its player runs through all pictures until the one
+# that a test waits for is there by chance, over a minute for each.
+[[profile.mutants.overrides]]
+filter = "package(film-source)"
+slow-timeout = { period = "20s", terminate-after = 2 }

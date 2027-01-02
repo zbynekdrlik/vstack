@@ -25,6 +25,8 @@
 //!   [`Film`] gives any picture when it is asked for. [`Picture::small`] makes a small one of it, to
 //!   choose a film by, without the card.
 //! - A film goes round. One that is to stop at its end is never given a time after [`Facts::last`].
+//! - [`Player::open_part`] plays only a part of a film, or plays it backwards, or there and
+//!   back.
 //! - The time given to [`Player::go`] may jump, forward and back. A scene that begins again needs no
 //!   new player, one that has to be there at once has its own, opened before.
 //! - The sound of a film is not read.
@@ -43,6 +45,6 @@ mod unpack;
 #[cfg(any(test, feature = "write"))]
 pub mod write;
 
-pub use film::{Facts, Film, Kind, Picture, is_photo};
+pub use film::{Facts, Film, Kind, Order, Part, Picture, is_photo};
 pub use player::Player;
 pub use small::Small;

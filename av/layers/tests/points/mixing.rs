@@ -367,6 +367,107 @@ fn a_colour_becomes_more_or_less_vivid() {
     }
 }
 
+/// What Arena does with a colour, as it was measured there: in light, and not in the numbers of the picture.
+fn vibrant(of: [u8; 4], amount: f64) -> [u8; 4] {
+    let light = [0, 1, 2].map(|part| (f64::from(of[part]) / 255.0).powf(2.2));
+    let grey = light.iter().sum::<f64>() / 3.0;
+    if grey == 0.0 {
+        return of;
+    }
+    let least = light.into_iter().fold(1.0, f64::min);
+    let wide = light.into_iter().fold(0.0, f64::max) - least;
+    let low = least / grey;
+    let times = if amount > 0.0 {
+        1.0 + amount * low * (1.234 + 0.435 * low - wide)
+    } else {
+        1.0 + amount * (0.25 + 0.5 * wide)
+    };
+    let back = |one: f64| {
+        let one = (grey + times * (one - grey)).clamp(0.0, 1.0);
+        (one.powf(1.0 / 2.2) * 255.0).round() as u8
+    };
+    [back(light[0]), back(light[1]), back(light[2]), of[3]]
+}
+
+/// Dull colours become more vivid than those that are so already, and with less than nothing it is the other way.
+#[test]
+fn dull_colours_gain_the_most_from_vibrance() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let draw = |of, vibrance| {
+        let look = Look {
+            vibrance,
+            ..Default::default()
+        };
+        card.draw(Ground::Black, &[looks(of, look)]).at(20, 10)
+    };
+    let all = [153, 102, 128, 255];
+    for of in [
+        all,
+        [200, 180, 190, 255],
+        [230, 120, 60, 255],
+        [60, 200, 40, 255],
+        [20, 30, 90, 255],
+        [255, 250, 180, 255],
+        [30, 20, 12, 255],
+    ] {
+        for amount in [1.0, 0.5, 0.1, -0.2, -0.7, -1.0] {
+            let (seen, wanted) = (draw(of, amount), vibrant(of, f64::from(amount)));
+            let near = (0..4).all(|part| seen[part].abs_diff(wanted[part]) <= 1);
+            assert!(near, "{of:?} {amount}: {seen:?} and not {wanted:?}");
+        }
+        assert!(draw(of, 1.0) != of && draw(of, -1.0) != of, "{of:?}");
+    }
+    // Without a third number a colour is full, and a grey has nothing that could be more.
+    for stays in [RED, [200, 90, 0, 255], BLACK, WHITE, grey(102)] {
+        assert_eq!(draw(stays, 1.0), stays);
+    }
+    for stays in [BLACK, WHITE, grey(102)] {
+        assert_eq!(draw(stays, -1.0), stays);
+    }
+    // Arena has no more than all of it, and what is no number changes nothing.
+    assert_eq!(draw(all, 7.0), draw(all, 1.0));
+    assert_eq!(draw(all, -7.0), draw(all, -1.0));
+    for none in [0.0, f32::NAN, f32::INFINITY] {
+        assert_eq!(draw(all, none), all);
+    }
+}
+
+/// After vivid and before the tint. What covers a half still does.
+#[test]
+fn vibrance_has_its_place_among_the_others() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let dull = [153, 102, 128, 255];
+    let draw = |look| card.draw(Ground::Black, &[looks(dull, look)]).at(20, 10);
+    let look = Look {
+        vibrance: 0.8,
+        ..Default::default()
+    };
+    let vivid = Look { vivid: 2.0, ..look };
+    let (seen, wanted) = (draw(vivid), vibrant([179, 77, 128, 255], 0.8));
+    let near = (0..4).all(|part| seen[part].abs_diff(wanted[part]) <= 1);
+    assert!(near, "{seen:?} and not {wanted:?}");
+    let tint = Some([1.0; 3]);
+    let [r, g, b, _] = vibrant(dull, 0.8).map(f32::from);
+    let light = (0.36 * r + 0.4 * g + 0.24 * b).round() as u8;
+    let [seen, ..] = draw(Look { tint, ..look });
+    assert!(seen.abs_diff(light) <= 1, "{seen} and not {light}");
+    let [other, ..] = draw(Look {
+        tint,
+        ..Default::default()
+    });
+    assert!(other.abs_diff(light) > 2, "the tint alone is {other}");
+    let half = Layer {
+        share: Share::of(1, 2),
+        ..looks(dull, look)
+    };
+    let covers = card.draw(Ground::Nothing, &[half]).at(20, 10);
+    let wanted = draw(look).map(|part| (f32::from(part) / 2.0).round() as u8);
+    let near = (0..4).all(|part| covers[part].abs_diff(wanted[part]) <= 1);
+    assert!(near, "{covers:?} and not {wanted:?}");
+}
+
 #[test]
 fn colours_become_their_opposite() {
     let card = card();

@@ -1,7 +1,7 @@
 //! A loop that plays: a thread of its own reads its pictures ahead, so whoever draws never waits
 //! for the disk.
 
-use crate::film::{Facts, Film, Picture};
+use crate::film::{Facts, Film, Part, Picture};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,7 +29,7 @@ fn apart(place: u64) -> (u16, u64) {
 
 enum News {
     Open(Facts),
-    /// The loop cannot be opened.
+    /// The loop cannot be opened, or the part of it is not there.
     Failed(String),
     /// A picture by its [`place`], or why it cannot be read.
     Read(u64, Picture, Result<(), String>),
@@ -67,6 +67,16 @@ impl Player {
     /// Opens the file for a canvas of so many points, as [`Film::open`] does, and reads its first
     /// pictures, both on the new thread.
     pub fn open(path: &Path, canvas: [u32; 2]) -> Result<Player, String> {
+        Player::open_part(path, canvas, Part::default())
+    }
+
+    /// The same with a part of the film, or in another order than that of the film. It goes round
+    /// like a film of its own: the time of [`Player::go`] begins with the part, and [`Player::facts`] are
+    /// those of the part.
+    ///
+    /// When nothing of the film lies in the part the nearest picture stands, and
+    /// [`Player::trouble`] tells it.
+    pub fn open_part(path: &Path, canvas: [u32; 2], part: Part) -> Result<Player, String> {
         let (tell, news) = channel();
         let (empty, empties) = channel();
         for _ in 0..PREPARED {
@@ -75,7 +85,7 @@ impl Player {
         let wanted = Arc::new(AtomicU64::new(0));
         let (path, by) = (path.to_path_buf(), wanted.clone());
         let thread = std::thread::Builder::new().name("loop".into());
-        let running = thread.spawn(move || read(path, canvas, &by, &tell, &empties));
+        let running = thread.spawn(move || read(path, canvas, part, &by, &tell, &empties));
         running.map_err(|e| format!("a loop cannot be read: {e}"))?;
         Ok(Player::new(wanted, news, empty))
     }
@@ -202,7 +212,8 @@ impl Player {
         here + self.news.iter().filter(read).count()
     }
 
-    /// Why it cannot be seen, or why a picture of it was missing. It stays when the film goes on.
+    /// Why it cannot be seen, why a picture of it was missing, or that nothing of the film lies in
+    /// its part. It stays when the film goes on, until there is another one.
     pub fn trouble(&self) -> Option<&str> {
         self.trouble.as_deref()
     }
@@ -254,6 +265,7 @@ impl Player {
 fn read(
     path: PathBuf,
     canvas: [u32; 2],
+    part: Part,
     wanted: &AtomicU64,
     tell: &Sender<News>,
     empties: &Receiver<Picture>,
@@ -266,10 +278,15 @@ fn read(
             return;
         }
     };
+    let part_is_there = film.only(part);
     let facts = film.facts();
-    info!(path = %path.display(), ?facts, "a loop is open");
+    info!(path = %path.display(), ?facts, ?part, "a loop is open");
     if tell.send(News::Open(facts)).is_err() {
         return;
+    }
+    if let Err(why) = part_is_there {
+        warn!(path = %path.display(), why, "a part of a loop has nothing in it");
+        let _ = tell.send(News::Failed(format!("{}: {why}", path.display())));
     }
     if facts.seconds.is_infinite() {
         // A photo: there is no other picture to be read.
@@ -519,7 +536,14 @@ mod tests {
             pictures: vec![crate::write::plain(Kind::Bc1, &[0; 32])],
         };
         film.save(&path).unwrap();
-        read(path.clone(), [1, 1], &wanted, &tell, &empties);
+        read(
+            path.clone(),
+            [1, 1],
+            Part::default(),
+            &wanted,
+            &tell,
+            &empties,
+        );
         std::fs::remove_file(path).unwrap();
         let read = news
             .try_iter()

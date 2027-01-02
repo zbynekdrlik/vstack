@@ -181,7 +181,7 @@ impl Blend {
 /// How a layer looks. Nothing is changed by default, and what changes nothing costs nothing. New
 /// fields can come, so it is written with `..Default::default()`.
 ///
-/// What is done to a picture comes in this order: clear, coarse, blur, hue with vivid, tint, palette, saturation,
+/// What is done to a picture comes in this order: clear, coarse, blur, hue with vivid, vibrance, tint, palette, saturation,
 /// contrast, brightness, invert, bloom, vignette, sweep, scatter.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Look {
@@ -191,6 +191,10 @@ pub struct Look {
     /// How vivid every colour is, times this, as far as it can go: it becomes neither lighter nor darker by that.
     /// 0 is grey. Hue Rotate of Resolume Arena has twice its Sat. Scale here.
     pub vivid: f32,
+    /// From -1 to 1. With more than 0 every colour becomes more vivid, a dull one by the most, and one that is full
+    /// already not at all. With less than 0 it loses some of it, and a full one the most. This is Vibrance of Resolume
+    /// Arena; that spares the colours of skin a little when they become more vivid, and this does not.
+    pub vibrance: f32,
     /// How much of red, green and blue is turned into its opposite, each from 0 to 1.
     pub invert: [f32; 3],
     /// Every colour times this; 0 is black.
@@ -239,6 +243,7 @@ impl Default for Look {
         Look {
             hue: 0.0,
             vivid: 1.0,
+            vibrance: 0.0,
             invert: [0.0; 3],
             brightness: 1.0,
             contrast: 1.0,
