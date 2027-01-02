@@ -26,6 +26,7 @@
 //! that says for each square of 16x16 how coarse it may be, so that dark flat places get the bits they
 //! need. A shader on the copy queue makes it from the picture's brightness. The card and the program's
 //! device have to take it: [`Requirements::map_extensions`]. Without them the stream is as before.
+//! [`CardEncoder::has_maps`] says whether it has come to that.
 //!
 //! **The library.** pixelforge writes the stream. None of its types is in this interface, so it can be
 //! replaced. It is a copy in this repository, with a few changes (`vendor/PIXELFORGE.md`).

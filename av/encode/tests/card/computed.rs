@@ -90,6 +90,7 @@ fn what_a_shader_draws_is_encoded_where_it_lies() {
     // SAFETY: the card was opened with what maps need, or it has none of it and is not chosen.
     let device = unsafe { device.expect("the program's device").with_maps() };
     let (mut encoder, mut packets) = new(&device, s);
+    assert!(encoder.has_maps());
 
     // Of each place: when it was drawn, and when the encoder had read it.
     let mut last = [(0, 0); 3];

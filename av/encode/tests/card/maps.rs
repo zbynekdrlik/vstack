@@ -68,8 +68,9 @@ fn a_dark_flat_place_looks_better_with_a_map_at_the_same_rate() {
     let mapped = mapped.expect("a card that takes maps");
     let pictures = stage();
     let colour = vec![128; (S.width * S.height / 2) as usize];
-    let [without, with] = [plain, mapped].map(|device| {
+    let [without, with] = [(plain, false), (mapped, true)].map(|(device, maps)| {
         let (mut encoder, mut packets) = new(&device, S);
+        assert_eq!(encoder.has_maps(), maps);
         let planes = (pictures.iter()).map(|y| vec![y.clone(), colour.clone()]);
         let mut studio = Studio::with(&gpu, &S, Film::of_pictures(&gpu, planes));
         let stream = bytes(&studio.encode_many(&mut encoder, &mut packets, PICTURES));
@@ -100,6 +101,7 @@ fn every_picture_that_can_have_a_map_is_shown_as_it_was() {
             ..SMALL
         };
         let (mut encoder, mut packets) = new(&mapped, s);
+        assert!(encoder.has_maps(), "{s:?}");
         let mut studio = Studio::new(&gpu, &s);
         let written = studio.encode_many(&mut encoder, &mut packets, scene::LENGTH);
         let which: Vec<_> = (0..scene::LENGTH).collect();

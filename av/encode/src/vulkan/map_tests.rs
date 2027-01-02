@@ -203,8 +203,11 @@ fn a_card_has_to_take_the_maps_that_are_made() {
         min_qp_delta: 0,
         max_qp_delta: 4,
         tiling: pfvk::ImageTiling::LINEAR,
+        max_extent: square(80, 45),
     };
-    assert!(fits(&good));
+    assert!(fits(&good, 1280, 720));
+    assert!(!fits(&good, 1282, 720));
+    assert!(!fits(&good, 1280, 722));
     let bad = [
         QuantizationMapSupport {
             format: pfvk::Format::R32_SINT,
@@ -224,6 +227,6 @@ fn a_card_has_to_take_the_maps_that_are_made() {
         },
     ];
     for card in bad {
-        assert!(!fits(&card), "{card:?}");
+        assert!(!fits(&card, 1280, 720), "{card:?}");
     }
 }

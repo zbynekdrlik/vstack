@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use card_encode::vulkan::{CardEncoder, EncodeError, OwnPicture};
-use card_encode::{PixelFormat, Profile, Settings};
+use card_encode::{PixelFormat, Profile, Settings, Use};
 use card_share::vulkan::ash::vk;
 use card_share::vulkan::CardPictures;
 use card_share::{Picture, ShareReader};
@@ -50,23 +50,31 @@ unsafe fn encode(
 fn another_programs_pictures_become_a_stream() {
     let (gpu, device) = encoding();
     let card = gpu.card(Entry::Ash);
-    for (profile, input) in [
-        (Profile::H264ConstrainedBaseline, PixelFormat::Yuv422),
-        (Profile::H264High, PixelFormat::Yuv422),
-        (Profile::H265Main, PixelFormat::Yuv422),
-        (Profile::H264High, PixelFormat::Yuv420),
-        (Profile::H265Main444, PixelFormat::Yuv444),
-        (Profile::H265Main444, PixelFormat::Rgba),
+    for (profile, input, purpose) in [
+        (
+            Profile::H264ConstrainedBaseline,
+            PixelFormat::Yuv422,
+            Use::Live,
+        ),
+        (Profile::H264High, PixelFormat::Yuv422, Use::Live),
+        (Profile::H264High, PixelFormat::Yuv422, Use::Broadcast),
+        (Profile::H265Main, PixelFormat::Yuv422, Use::Live),
+        (Profile::H264High, PixelFormat::Yuv420, Use::Live),
+        (Profile::H265Main444, PixelFormat::Yuv444, Use::Live),
+        (Profile::H265Main444, PixelFormat::Rgba, Use::Live),
     ] {
         let s = Settings {
             profile,
             input,
+            purpose,
             ..SMALL
         };
         let writer = writer(&s, 4);
         let mut share = ShareReader::connect(&writer.name).expect("connect");
         let pictures = CardPictures::open(&card, &mut share).expect("open");
         let (mut encoder, mut packets) = new(&device, s);
+        // on a card that takes them, as NVIDIA's do
+        assert_eq!(encoder.has_maps(), purpose == Use::Broadcast);
         let (mut written, mut which, mut last, mut late) = (Vec::new(), Vec::new(), 0, 0);
         while written.len() < 60 {
             let p = next(&mut share, &pictures, last);
@@ -88,7 +96,9 @@ fn another_programs_pictures_become_a_stream() {
             written.push(packet);
         }
         let worst = compare(&s, &bytes(&written), &which);
-        println!("{profile:?} from {input:?}: {worst:.1?} dB at worst, {late} came too late");
+        println!(
+            "{profile:?} {purpose:?} from {input:?}: {worst:.1?} dB at worst, {late} came too late"
+        );
         assert!(worst.iter().all(|w| *w > 40.0), "{s:?}: {worst:?}");
     }
 }

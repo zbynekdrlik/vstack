@@ -146,6 +146,10 @@ impl Loader {
         Ok(loader)
     }
 
+    pub fn has_maps(&self) -> bool {
+        self.mapper.is_some()
+    }
+
     /// Whether these are the planes of a picture with the settings.
     pub fn check(&self, planes: &[Plane]) -> Result<(), EncodeError> {
         let same = |(p, s): (&Plane, &Shape)| p.format == s.format && p.extent == s.extent;

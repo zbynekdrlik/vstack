@@ -86,8 +86,11 @@ impl CardEncoder {
         }
         let leftovers = Leftovers(device.clone());
         // Made at its highest rate, which it can never leave upwards, and then set to its own.
-        let card = || context.quantization_map_support(chroma, BitDepth::Eight, baseline);
-        let maps = device.has_maps() && settings.wants_maps() && card().is_some_and(|c| fits(&c));
+        let maps = device.has_maps()
+            && settings.wants_maps()
+            && context
+                .quantization_map_support(chroma, BitDepth::Eight, baseline)
+                .is_some_and(|card| fits(&card, settings.width, settings.height));
         let config = settings.config(levels)?.with_quantization_map(maps);
         let mut library = Encoder::new(context.clone(), config).map_err(EncodeError::library)?;
         library
@@ -120,6 +123,11 @@ impl CardEncoder {
 
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// Whether each picture comes with a map, see the module's documentation.
+    pub fn has_maps(&self) -> bool {
+        self.load.has_maps()
     }
 
     /// Bits a second from the next picture on, at most [`Settings::highest_rate`]. No key picture

@@ -35,5 +35,10 @@ if [ "$said" != "$expected" ]; then
   echo "::error::the validation layer found faults, or not those that are there on purpose (is it installed?)"
   exit 1
 fi
+if ! grep -qE 'PASS .* card-encode vulkan::map::' "$out"; then
+  cat "$out"
+  echo "::error::none of card-encode's tests of the map ran: has the module another name?"
+  exit 1
+fi
 grep -F Summary "$out"
 echo "the validation layer found nothing but the two faults that are there on purpose"

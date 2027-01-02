@@ -27,8 +27,8 @@ const COARSER: i32 = 4;
 pub(super) const READ_BY_ENCODER: vk::ImageLayout =
     vk::ImageLayout::from_raw(pfvk::ImageLayout::VIDEO_ENCODE_QUANTIZATION_MAP_KHR.as_raw());
 
-/// Whether the card takes the maps that the shader makes.
-pub(super) fn fits(card: &QuantizationMapSupport) -> bool {
+/// Whether the card takes the maps that the shader makes, of a picture of this size.
+pub(super) fn fits(card: &QuantizationMapSupport, width: u32, height: u32) -> bool {
     let square = pfvk::Extent2D {
         width: SQUARE,
         height: SQUARE,
@@ -37,6 +37,7 @@ pub(super) fn fits(card: &QuantizationMapSupport) -> bool {
         && card.block == square
         && (card.min_qp_delta..=card.max_qp_delta).contains(&0)
         && card.max_qp_delta >= COARSER
+        && card.extent(pfvk::Extent2D { width, height }).is_some()
 }
 
 /// Makes the maps of one stream.
