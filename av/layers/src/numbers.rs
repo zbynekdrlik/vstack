@@ -263,9 +263,14 @@ pub fn around(place: &Place, far: f32) -> Place {
 /// A shadow of which something can be drawn.
 pub fn falling(shadow: Option<Shadow>) -> Option<Shadow> {
     let Shadow {
-        right, down, blur, ..
+        right,
+        down,
+        blur,
+        colour,
+        ..
     } = shadow?;
-    let are_numbers = [right, down, blur].iter().all(|n| n.is_finite());
+    let mut numbers = [right, down, blur].into_iter().chain(colour);
+    let are_numbers = numbers.all(f32::is_finite);
     shadow.filter(|_| are_numbers).map(|one| Shadow {
         blur: blur.max(0.0),
         ..one

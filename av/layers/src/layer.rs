@@ -213,7 +213,8 @@ pub struct Look {
     /// What is spread by a blur, a coarse picture or a bloom goes on beyond the edges of the layer. There is nothing
     /// beside the picture then, so what is blurred has soft edges, also a plain colour. It is for a picture that lies
     /// somewhere in another one. One that fills the canvas would go to nothing at its edges. A side with a `soft` edge
-    /// ends there all the same, and a vignette stays as large as it is.
+    /// ends there all the same, and a vignette stays as large as it is. What is made on the way has at most 4096 points
+    /// across and down: a layer as wide as a 4K canvas loses lines of one point when it is coarse over more than 60.
     pub spills: bool,
     /// How wide the edges left, top, right and bottom go to nothing, in points of the canvas.
     pub soft: [f32; 4],
