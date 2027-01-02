@@ -37,6 +37,8 @@
 //!   one pass for all layers together.
 //! - **A [`Mask`]** is a second picture that says where a layer is seen, by how bright it is or by what it
 //!   covers ([`MaskBy`]). [`Clear`] does it by how light the picture itself is.
+//! - **The edges of a layer** stay where they are, whatever is blurred in it: so it is right for a film that fills
+//!   the canvas. A picture that goes softly into the one under it [spills](Look::spills).
 //! - **A canvas that several screens show,** each a part of it: [`Composer::draw_windows`]. Every screen
 //!   gets its [`Window`] of the canvas, as sharp as its own points.
 //!

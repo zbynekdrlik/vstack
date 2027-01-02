@@ -44,6 +44,12 @@ struct Layer {
     is_scattered: u32,
     // So many colours are in its palette; 0 is without one.
     colours: u32,
+    // So far it is drawn beyond its own edges, to each side.
+    beyond: f32,
+    // So far inside of that its picture ends.
+    within: f32,
+    // How much clearer its vignette makes it.
+    clearer: f32,
     palette: array<vec4f, 9>,
 }
 
@@ -198,9 +204,10 @@ fn shown(layer: Layer, at: vec2f) -> vec4f {
     if layer.kind == COLOUR {
         return layer.colour;
     }
-    let scale = (layer.last - layer.first) / (layer.half_ * 2.0);
+    let own = layer.half_ - layer.within;
+    let scale = (layer.last - layer.first) / (own * 2.0);
     let part = Part(layer.first, layer.last, layer.stored, layer.kind);
-    return taken(picture, part, layer.first + (at + layer.half_) * scale, scale * layer.grain);
+    return taken(picture, part, layer.first + (at + own) * scale, scale * layer.grain);
 }
 
 // How much of a point of the target lies inside of edges that are so far away: left, top, right and
@@ -262,10 +269,10 @@ fn vivider(colour: vec3f, times: f32) -> vec3f {
     return middle + (colour - middle) * clamp(times, 0.0, max(can, 1.0));
 }
 
-// What the vignette leaves of a colour.
-fn left_at(layer: Layer, at: vec2f) -> f32 {
-    let far = smoothstep(layer.vignette.x, layer.vignette.y, length(at / layer.half_));
-    return max(1.0 - far * layer.vignette.z, 0.0);
+// What a vignette leaves that takes away so much.
+fn left_at(layer: Layer, at: vec2f, share: f32) -> f32 {
+    let far = length(at / (layer.half_ - layer.beyond));
+    return max(1.0 - smoothstep(layer.vignette.x, layer.vignette.y, far) * share, 0.0);
 }
 
 // How much of a point has its colour: what it covers, or how light it is when that is more.
@@ -317,12 +324,12 @@ fn looked(number: u32, own: vec3f, at: vec2f) -> vec3f {
         changed = clamp(changed, vec3f(), vec3f(1.0));
         changed = mix(changed, 1.0 - changed, layer.invert);
     }
-    return clamp(changed * left_at(layer, at), vec3f(), vec3f(1.0));
+    return clamp(changed * left_at(layer, at, layer.vignette.z), vec3f(), vec3f(1.0));
 }
 
 // Three numbers from 0 to 1 by chance, for a point of the layer (PCG3D of Jarzynski and Olano).
 fn chance(layer: Layer, at: vec2f) -> vec3f {
-    let point = vec2i(floor((at + layer.half_) / layer.grain));
+    let point = vec2i(floor((at + layer.half_ - layer.beyond) / layer.grain));
     var v = vec3u(bitcast<vec2u>(point), layer.seed) * 1664525u + 1013904223u;
     v.x += v.y * v.z;
     v.y += v.z * v.x;
@@ -340,7 +347,8 @@ fn seen(number: u32, at: vec2f) -> vec4f {
     // How far the edges left, top, right and bottom are, inside of the layer.
     let far = vec4f(layer.half_ + at, layer.half_ - at);
     let covers = inside_of(far, layer.grain) * left_by(layer.mask, at, layer.grain);
-    let soft = select(vec4f(1.0), clamp(far / layer.soft, vec4f(), vec4f(1.0)), layer.soft > vec4f());
+    let inner = far - layer.beyond;
+    let soft = select(vec4f(1.0), clamp(inner / layer.soft, vec4f(), vec4f(1.0)), layer.soft > vec4f());
     let strength = covers * soft.x * soft.y * soft.z * soft.w * layer.share;
     if strength <= 0.0 {
         return vec4f();
@@ -360,6 +368,10 @@ fn seen(number: u32, at: vec2f) -> vec4f {
         return layer.colour * point.a * strength;
     }
     point = cleared(layer, point);
+    if layer.within > 0.0 {
+        let own = layer.half_ - layer.within;
+        point *= inside_of(vec4f(own + from_, own - from_), layer.grain);
+    }
     let whole = full_of(layer, point);
     if whole > 0.0 {
         point = vec4f(looked(number, point.rgb / whole, at) * whole, point.a);
@@ -369,10 +381,13 @@ fn seen(number: u32, at: vec2f) -> vec4f {
         let scale = (glow.last - glow.first) / (layer.half_ * 2.0);
         let part = Part(glow.first, glow.last, glow.stored, MULTIPLIED);
         let light = taken(glowing, part, glow.first + (from_ + layer.half_) * scale, scale * layer.grain);
-        let colour = min(point.rgb + light.rgb * glow.share * left_at(layer, at), vec3f(1.0));
+        let colour = min(point.rgb + light.rgb * glow.share * left_at(layer, at, layer.vignette.z), vec3f(1.0));
         // What was only added before the light came is still only added.
         let added = max(most_of(point.rgb) - point.a, 0.0);
         point = vec4f(colour, max(point.a, most_of(colour) - added));
+    }
+    if layer.clearer > 0.0 {
+        point *= left_at(layer, at, layer.clearer);
     }
     if layer.is_scattered != 0u {
         let grey = mix(layer.greyer.x, layer.greyer.y, by.z);
@@ -410,8 +425,9 @@ fn light_of(number: u32, own: vec4f, at: vec2f) -> vec3f {
 @fragment
 fn shining(in: Corner) -> @location(0) vec4f {
     let layer = layers[in.number];
+    let covers = inside_of(vec4f(layer.half_ + in.at, layer.half_ - in.at), layer.grain);
     if layer.kind == COLOUR {
-        return vec4f(light_of(in.number, layer.colour, in.at), 1.0);
+        return vec4f(light_of(in.number, layer.colour, in.at), 1.0) * covers;
     }
     let scale = (layer.last - layer.first) / (layer.half_ * 2.0);
     // Never less than one point wide, so that the light goes over from point to point.
@@ -432,7 +448,7 @@ fn shining(in: Corner) -> @location(0) vec4f {
         }
     }
     let all = last - first;
-    return vec4f(sum / (all.x * all.y), 1.0);
+    return vec4f(sum / (all.x * all.y), 1.0) * covers;
 }
 
 @fragment

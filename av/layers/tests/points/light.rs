@@ -624,6 +624,7 @@ fn light_comes_after_the_colours_and_before_the_vignette() {
             from: -2.0,
             to: -1.0,
             share: 0.5,
+            clears: false,
         }),
         ..light
     };

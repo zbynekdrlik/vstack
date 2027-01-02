@@ -329,6 +329,7 @@ fn a_vignette_never_ends_before_it_begins() {
             from: 0.5,
             to,
             share: 1.0,
+            clears: false,
         });
         let raw = raw(&layer, &VIEW, &place(0.0, 0.0, 1.0, 1.0, 0.0)).unwrap();
         assert_eq!(raw.vignette, [0.5, wanted, 1.0]);
@@ -610,15 +611,106 @@ fn a_picture_without_a_size_is_not_made() {
 #[test]
 fn what_is_made_of_a_blurred_picture_stays_in_its_place() {
     let mut raw = raw(&Layer::default(), &VIEW, &place(0.0, 0.0, 1.0, 1.0, 0.0)).unwrap();
-    raw.show(&Blurred {
+    let made = Blurred {
         grain: [1.0; 2],
         first: [64.0, 0.0],
         size: [128.0, 32.0],
         whole: [1000.0, 32.0],
-    });
+    };
+    raw.show(&made);
     assert_eq!(raw.first, [-64.0, 0.0]);
     assert_eq!(raw.last, [936.0, 32.0]);
     assert_eq!(raw.stored, [128.0, 32.0]);
+    assert_eq!((raw.half, raw.beyond), ([0.5; 2], 0.0));
+}
+
+/// What is made for it is drawn over all of it, its own picture only as far as it goes.
+#[test]
+fn a_layer_that_spills_is_drawn_larger() {
+    let mut raw = raw(&Layer::default(), &VIEW, &place(4.0, 4.0, 16.0, 8.0, 0.0)).unwrap();
+    let coarsest = raw.coarsest();
+    raw.spill(3.0);
+    assert_eq!((raw.half, raw.beyond, raw.within), ([11.0, 7.0], 3.0, 3.0));
+    assert_eq!(raw.coarsest(), coarsest);
+    let made = Blurred {
+        grain: [1.0; 2],
+        first: [0.0; 2],
+        size: [22.0, 14.0],
+        whole: [22.0, 14.0],
+    };
+    raw.show(&made);
+    assert_eq!((raw.half, raw.beyond, raw.within), ([11.0, 7.0], 3.0, 0.0));
+    assert_eq!(raw.coarsest(), READ);
+}
+
+#[test]
+fn a_shadow_falls_where_its_numbers_say() {
+    let shadow = Shadow {
+        right: 3.0,
+        down: 5.0,
+        blur: 2.0,
+        colour: [0.1, 0.2, 0.3],
+        share: Share::of(1, 3),
+    };
+    assert_eq!(falling(None), None);
+    assert_eq!(falling(Some(shadow)), Some(shadow));
+    let sharp = Shadow {
+        blur: 0.0,
+        ..shadow
+    };
+    let less = Shadow {
+        blur: -4.0,
+        ..shadow
+    };
+    assert_eq!(falling(Some(less)), Some(sharp));
+    for wrong in [
+        Shadow {
+            right: f32::NAN,
+            ..shadow
+        },
+        Shadow {
+            down: f32::NEG_INFINITY,
+            ..shadow
+        },
+        Shadow {
+            blur: f32::INFINITY,
+            ..shadow
+        },
+        Shadow {
+            colour: [0.0, f32::NAN, 0.0],
+            ..shadow
+        },
+    ] {
+        assert_eq!(falling(Some(wrong)), None);
+    }
+}
+
+#[test]
+fn a_place_grows_around_its_middle() {
+    assert_eq!(
+        around(&place(10.0, 20.0, 30.0, 4.0, 70.0), 5.0),
+        place(5.0, 15.0, 40.0, 14.0, 70.0)
+    );
+}
+
+/// Turned by a quarter with the clock, its right side is below, and its lower one at the left.
+#[test]
+fn a_shadow_falls_along_the_sides_of_a_turned_layer() {
+    let shadow = Shadow {
+        right: 3.0,
+        down: 5.0,
+        blur: 2.0,
+        colour: [0.1, 0.2, 0.3],
+        share: Share::of(1, 3),
+    };
+    let turned = along_sides(&shadow, 90.0);
+    assert!((turned.right - 5.0).abs() < 1e-5 && (turned.down + 3.0).abs() < 1e-5);
+    let same = Shadow {
+        right: 3.0,
+        down: 5.0,
+        ..turned
+    };
+    assert_eq!(same, shadow);
 }
 
 #[test]

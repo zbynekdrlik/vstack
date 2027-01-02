@@ -220,12 +220,21 @@ fn lengths(card: &Card, [left, top]: [f32; 2], times: f32) -> Vec<(&'static str,
         shadow: Some(fall),
         ..Default::default()
     };
+    let falls = Look {
+        second_shadow: fall.shadow.map(|one| Shadow {
+            right: -4.0 * times,
+            colour: [0.0, 0.5, 1.0],
+            ..one
+        }),
+        ..fall
+    };
     let edges = Look {
         soft: [3.0, 1.0, 0.0, 4.0].map(|side| side * times),
         vignette: Some(Vignette {
             from: 0.2,
             to: 1.0,
             share: 0.8,
+            clears: false,
         }),
         ..Default::default()
     };
@@ -252,13 +261,45 @@ fn lengths(card: &Card, [left, top]: [f32; 2], times: f32) -> Vec<(&'static str,
         ("blurred and turned", one(30.0, blur)),
         ("with a shadow", one(0.0, fall)),
         ("with a shadow and turned", one(30.0, fall)),
+        (
+            "spilling",
+            one(
+                0.0,
+                Look {
+                    spills: true,
+                    ..both
+                },
+            ),
+        ),
+        (
+            "spilling and turned",
+            one(
+                30.0,
+                Look {
+                    spills: true,
+                    ..both
+                },
+            ),
+        ),
+        (
+            "only its light spilling",
+            one(
+                30.0,
+                Look {
+                    spills: true,
+                    ..light
+                },
+            ),
+        ),
+        ("with two shadows", one(0.0, falls)),
+        ("with two shadows and turned", one(30.0, falls)),
         ("soft", one(0.0, edges)),
         ("soft and turned", one(30.0, edges)),
     ]
 }
 
 /// How far two pictures are apart where they are the furthest, and where that is.
-fn apart(one: &Seen, other: &Seen) -> (u8, usize) {
+pub fn apart(one: &Seen, other: &Seen) -> (u8, usize) {
     let far = |(number, (a, b)): (usize, (&[u8; 4], &[u8; 4]))| {
         let far = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max();
         (far.unwrap(), number)

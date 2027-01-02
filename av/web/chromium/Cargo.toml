@@ -1,6 +1,6 @@
 [package]
 name = "web-chromium"
-version = "2.25.0"
+version = "2.26.0"
 edition = "2021"
 description = "Chromium without a window that draws and plays the pages of `web-source`, in the process of the application (vstack#198, from vswitcher)"
 license = "MIT"

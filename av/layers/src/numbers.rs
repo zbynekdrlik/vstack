@@ -2,7 +2,7 @@
 
 use crate::layer::{Form, What};
 use crate::{
-    Bloom, Coarse, Cut, Layer, Look, Mask, MaskBy, Palette, Place, Scatter, Share, Window,
+    Bloom, Coarse, Cut, Layer, Look, Mask, MaskBy, Palette, Place, Scatter, Shadow, Share, Window,
 };
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -47,7 +47,13 @@ pub struct Raw {
     pub is_scattered: u32,
     /// So many colours of its palette are some; 0 is without one.
     pub colours: u32,
-    pub rest: u32,
+    /// So far it is drawn beyond its own edges, to each side.
+    pub beyond: f32,
+    /// So far inside of that its picture ends.
+    pub within: f32,
+    /// How much clearer its vignette makes it.
+    pub clearer: f32,
+    pub rest: [f32; 2],
     pub palette: [[f32; 4]; Palette::MOST],
 }
 
@@ -241,6 +247,44 @@ pub fn coarse(look: &Look) -> Option<Grid> {
     let wide = count.map(|count| count * width.max(0.0));
     let count = [0, 1].map(|side| count[side].min((wide[side] * LAST).floor()));
     (count != [0.0; 2]).then_some(Grid { step, count, wide })
+}
+
+/// A place that is larger by so much on each side, around the same middle.
+pub fn around(place: &Place, far: f32) -> Place {
+    Place {
+        left: place.left - far,
+        top: place.top - far,
+        width: place.width + 2.0 * far,
+        height: place.height + 2.0 * far,
+        turn: place.turn,
+    }
+}
+
+/// A shadow of which something can be drawn.
+pub fn falling(shadow: Option<Shadow>) -> Option<Shadow> {
+    let Shadow {
+        right,
+        down,
+        blur,
+        colour,
+        ..
+    } = shadow?;
+    let mut numbers = [right, down, blur].into_iter().chain(colour);
+    let are_numbers = numbers.all(f32::is_finite);
+    shadow.filter(|_| are_numbers).map(|one| Shadow {
+        blur: blur.max(0.0),
+        ..one
+    })
+}
+
+/// A shadow as a layer with this turn has it along its own sides, in degrees.
+pub fn along_sides(shadow: &Shadow, turn: f32) -> Shadow {
+    let (sin, cos) = turn.to_radians().sin_cos();
+    Shadow {
+        right: shadow.right * cos + shadow.down * sin,
+        down: shadow.down * cos - shadow.right * sin,
+        ..*shadow
+    }
 }
 
 /// How the points of this look are scattered, when they are.
@@ -504,8 +548,17 @@ impl Blurred {
 }
 
 impl Raw {
-    /// Shows a picture that was made of its own, in place of that. What is dark in it is clear already.
+    /// Is drawn so far beyond its edges, to each side. Its picture still ends at them.
+    pub fn spill(&mut self, beyond: f32) {
+        self.half = self.half.map(|half| half + beyond);
+        self.beyond = beyond;
+        self.within = beyond;
+    }
+
+    /// Shows a picture that was made of its own, in place of that, over all that is drawn. What is dark in it is
+    /// clear already.
     pub fn show(&mut self, one: &Blurred) {
+        self.within = 0.0;
         self.kind = Form::Drawn as u32;
         self.clear = [1.0, 0.0];
         [self.first, self.last] = one.sides();
@@ -514,7 +567,10 @@ impl Raw {
 
     /// The most points of the canvas that can become one without leaving out any of the picture.
     pub fn coarsest(&self) -> f32 {
-        let one = |side: usize| 2.0 * self.half[side] / (self.last[side] - self.first[side]).abs();
+        let one = |side: usize| {
+            let half = self.half[side] - self.within;
+            2.0 * half / (self.last[side] - self.first[side]).abs()
+        };
         READ * one(0).min(one(1))
     }
 
@@ -585,8 +641,13 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
     let (colours, palette) =
         (look.palette).map_or((0, [[0.0; 3]; _]), |one| (one.count, one.colours));
     // Without one: it ends before it begins to do anything.
-    let vignette = look.vignette.map_or([0.0, 1.0, 0.0], |one| {
-        [one.from, one.to.max(one.from + 1e-3), one.share]
+    let (vignette, clearer) = look.vignette.map_or(([0.0, 1.0, 0.0], 0.0), |one| {
+        let (darker, clearer) = match one.clears {
+            true => (0.0, one.share),
+            false => (one.share, 0.0),
+        };
+        let to = one.to.max(one.from + 1e-3);
+        ([one.from, to, darker], clearer)
     });
     let clear = look
         .clear
@@ -648,7 +709,10 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
         },
         is_scattered: u32::from(is_scattered),
         colours: colours as u32,
-        rest: 0,
+        beyond: 0.0,
+        within: 0.0,
+        clearer,
+        rest: [0.0; 2],
         palette: palette.map(four),
     })
 }

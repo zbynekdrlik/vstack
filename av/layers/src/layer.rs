@@ -108,7 +108,8 @@ impl Default for Cut {
 }
 
 /// A second picture over a layer, which says where the layer is seen. It moves and turns with the layer. The shadow
-/// of the layer has the shape that is left, and a blur stays inside of it.
+/// of the layer has the shape that is left, and a blur stays inside of it. When the layer [spills](Look::spills), a
+/// mask that reaches to one of its sides goes on beyond that with what it has there.
 #[derive(Debug, Clone)]
 pub struct Mask {
     pub picture: Picture,
@@ -207,8 +208,14 @@ pub struct Look {
     /// Blurred in a grid that is seen.
     pub coarse: Option<Coarse>,
     /// How far a point is spread to each side, in points of the canvas. The edges of the layer stay
-    /// where they are.
+    /// where they are, unless it spills.
     pub blur: f32,
+    /// What is spread by a blur, a coarse picture or a bloom goes on beyond the edges of the layer. There is nothing
+    /// beside the picture then, so what is blurred has soft edges, also a plain colour. It is for a picture that lies
+    /// somewhere in another one. One that fills the canvas would go to nothing at its edges. A side with a `soft` edge
+    /// ends there all the same, and a vignette stays as large as it is. What is made on the way has at most 4096 points
+    /// across and down: a layer as wide as a 4K canvas loses lines of one point when it is coarse over more than 60.
+    pub spills: bool,
     /// How wide the edges left, top, right and bottom go to nothing, in points of the canvas.
     pub soft: [f32; 4],
     /// What is dark is not seen.
@@ -220,6 +227,9 @@ pub struct Look {
     pub vignette: Option<Vignette>,
     /// Under the layer. It has the shape of what the picture covers.
     pub shadow: Option<Shadow>,
+    /// Under both of them. It has the shape of the layer together with its first shadow, as strong as that is. So a
+    /// bright one around letters can lie under a dark one.
+    pub second_shadow: Option<Shadow>,
 }
 
 impl Default for Look {
@@ -235,12 +245,14 @@ impl Default for Look {
             palette: None,
             coarse: None,
             blur: 0.0,
+            spills: false,
             soft: [0.0; 4],
             clear: None,
             bloom: None,
             scatter: None,
             vignette: None,
             shadow: None,
+            second_shadow: None,
         }
     }
 }
@@ -288,9 +300,9 @@ pub struct Clear {
 }
 
 /// The light of what is brighter than `from`: green more easily than red, and blue the least. It is added to the
-/// layer before that is mixed with what is under it, and like a blur it stays inside of the layer. Where
-/// the picture covers nothing it covers as much as it is bright. With a number that is none or has no end
-/// nothing shines.
+/// layer before that is mixed with what is under it, and like a blur it stays inside of the layer, unless that
+/// [spills](Look::spills). Where the picture covers nothing it covers as much as it is bright. With a number that is
+/// none or has no end nothing shines.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bloom {
     /// From 0 to 1. Less than 0 is 0.
@@ -308,8 +320,8 @@ pub struct Bloom {
 /// down: a small thing becomes a grid of its own. Light is added as light here, so what is bright goes further
 /// than in a blur, and further than it covers: there it is only added to what is under it, and in a target with
 /// [`Ground::Nothing`](crate::Ground::Nothing) a colour can be larger than what covers. The edges of the layer stay
-/// where they are. This is PixelBlur of Resolume Arena, with its two distances, its interval and its gaussian. With a
-/// number that is none or has no end nothing is done.
+/// where they are, unless it [spills](Look::spills). This is PixelBlur of Resolume Arena, with its two distances, its
+/// interval and its gaussian. With a number that is none or has no end nothing is done.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Coarse {
     /// How far away the last of them are, to each side and up and down, in points of the canvas. None are
@@ -345,18 +357,21 @@ pub struct Scatter {
     pub seed: u32,
 }
 
-/// Makes a layer darker from `from` to `to`: 0 is its middle, 1 the middle of its sides, and its
+/// Makes a layer darker or clearer from `from` to `to`: 0 is its middle, 1 the middle of its sides, and its
 /// corners are at 1.41.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Vignette {
     pub from: f32,
     pub to: f32,
-    /// How much darker, 0 to 1.
+    /// How much darker or clearer, 0 to 1.
     pub share: f32,
+    /// It does not make the layer darker there but takes it away, so that what is under it is seen. The shadow has the
+    /// shape that is left.
+    pub clears: bool,
 }
 
 /// Lengths are in points of the canvas, also when the layer is turned. It is that of the picture before this is
-/// blurred, coarse or scattered.
+/// blurred, coarse or scattered. With a number that is none or has no end there is none.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Shadow {
     pub right: f32,
