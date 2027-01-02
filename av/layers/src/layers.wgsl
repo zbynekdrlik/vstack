@@ -424,18 +424,20 @@ fn seen(number: u32, at: vec2f) -> vec4f {
     if whole > 0.0 {
         point = vec4f(looked(number, point.rgb / whole, at) * whole, point.a);
     }
+    // Only of its light. What is not seen is black and not clear.
+    let left = seen_in(layer.swept, at);
     if layer.glow.share > 0.0 {
         let glow = layer.glow;
         let scale = (glow.last - glow.first) / (layer.half_ * 2.0);
         let part = Part(glow.first, glow.last, glow.stored, MULTIPLIED);
         let light = taken(glowing, part, glow.first + (from_ + layer.half_) * scale, scale * layer.grain);
-        let colour = min(point.rgb + light.rgb * glow.share * left_at(layer.dimmed, at, layer.dimmed.darker), vec3f(1.0));
-        // What was only added before the light came is still only added.
-        let added = max(most_of(point.rgb) - point.a, 0.0);
+        let colour = min(point.rgb + light.rgb * glow.share * left_at(layer.dimmed, at, layer.dimmed.darker), vec3f(1.0)) * left;
+        // What was only added before the light came is still only added. The light covers as much as is seen of it.
+        let added = max(most_of(point.rgb) * left - point.a, 0.0);
         point = vec4f(colour, max(point.a, most_of(colour) - added));
+    } else {
+        point = vec4f(point.rgb * left, point.a);
     }
-    // Only its light. What is not seen is black and not clear.
-    point = vec4f(point.rgb * seen_in(layer.swept, at), point.a);
     if layer.dimmed.clearer > 0.0 {
         point *= left_at(layer.dimmed, at, layer.dimmed.clearer);
     }

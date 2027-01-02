@@ -239,6 +239,38 @@ fn the_bloom_goes_with_the_light() {
     }
 }
 
+/// This picture has far more light than it covers. Of what its bloom covers, a half is there when a half is seen.
+#[test]
+fn added_light_has_half_of_its_bloom() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let adds = card.picture([4, 4], Form::Drawn, |_, _| [100, 100, 100, 10]);
+    let bloom = Some(Bloom {
+        from: 0.1,
+        knee: 0.0,
+        blur: 0.0,
+        share: 0.5,
+    });
+    let draw = |sweep| {
+        let look = Look {
+            bloom,
+            ..swept(sweep)
+        };
+        let one = Layer {
+            look,
+            ..layer(adds.clone(), ALL)
+        };
+        card.draw(Ground::Nothing, &[one]).at(50, 20)
+    };
+    let [light, _, _, covers] = draw(None);
+    // What the bloom gives, covers.
+    assert!(light > 130 && covers == light - 90, "{light} {covers}");
+    let [half, _, _, half_covers] = draw(sweep(0.0, 1e4, 0.5));
+    assert!(half.abs_diff(light / 2) <= 1, "{half} {light}");
+    let wanted = 10 + (covers - 10) / 2;
+    assert!(half_covers.abs_diff(wanted) <= 1, "{half_covers} {wanted}");
+}
+
 /// The points of the picture lie elsewhere then, but not the edge of the light.
 #[test]
 fn a_light_is_not_scattered() {
