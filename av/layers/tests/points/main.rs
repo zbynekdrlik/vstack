@@ -333,7 +333,7 @@ fn the_colour_of_what_covers_nothing_is_never_seen() {
     assert!(between > 10, "it goes over slowly");
 }
 
-/// A fire or a glow has more light than it covers.
+/// What was drawn here can have more light than it covers. Others have a colour there that means nothing.
 #[test]
 fn light_beyond_the_cover_is_added() {
     let card = card();
@@ -342,27 +342,49 @@ fn light_beyond_the_cover_is_added() {
         hue: 120.0,
         ..Default::default()
     };
-    for (point, look, wanted) in [
-        ([100, 50, 0, 50], Look::default(), [180, 130, 80, 255]),
-        ([100, 0, 0, 1], Look::default(), [200, 100, 100, 255]),
-        ([200, 0, 0, 1], Look::default(), [255, 100, 100, 255]),
-        ([100, 0, 0, 1], green, [100, 200, 100, 255]),
-        ([100, 0, 0, 0], green, [100, 100, 100, 255]),
+    let below = || layer(colour([100, 100, 100, 255]), ALL);
+    for (point, form, look, wanted) in [
+        (
+            [100, 50, 0, 50],
+            Form::Drawn,
+            Look::default(),
+            [180, 130, 80],
+        ),
+        (
+            [100, 0, 0, 1],
+            Form::Drawn,
+            Look::default(),
+            [200, 100, 100],
+        ),
+        (
+            [200, 0, 0, 1],
+            Form::Drawn,
+            Look::default(),
+            [255, 100, 100],
+        ),
+        ([100, 0, 0, 1], Form::Drawn, green, [100, 200, 100]),
+        ([100, 0, 0, 0], Form::Drawn, green, [100, 100, 100]),
+        (
+            [100, 50, 0, 50],
+            Form::Multiplied,
+            Look::default(),
+            [130, 130, 80],
+        ),
+        ([100, 0, 0, 1], Form::Multiplied, green, [100, 100, 100]),
     ] {
-        let picture = card.picture([2, 2], Form::Multiplied, |_, _| point);
-        let layers = [
-            layer(colour([100, 100, 100, 255]), ALL),
-            Layer {
-                look,
-                ..layer(picture.clone(), ALL)
-            },
-        ];
-        card.draw(Ground::Black, &layers).is(20, 10, wanted);
+        let picture = card.picture([2, 2], form, |_, _| point);
+        let own = Layer {
+            look,
+            ..layer(picture, ALL)
+        };
+        let wanted = [wanted[0], wanted[1], wanted[2], 255];
+        card.draw(Ground::Black, &[below(), own.clone()])
+            .is(20, 10, wanted);
         // In two steps it is the same.
-        let alone = card.draw(Ground::Nothing, &layers[1..]);
-        let alone = card.picture(CANVAS, Form::Multiplied, |x, y| alone.at(x, y));
-        let layers = [layers[0].clone(), layer(alone, ALL)];
-        card.draw(Ground::Black, &layers).is(20, 10, wanted);
+        let alone = card.draw(Ground::Nothing, &[own]);
+        let alone = card.picture(CANVAS, Form::Drawn, |x, y| alone.at(x, y));
+        card.draw(Ground::Black, &[below(), layer(alone, ALL)])
+            .is(20, 10, wanted);
     }
 }
 

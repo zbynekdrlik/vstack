@@ -29,7 +29,7 @@
 //!   are refused, because they would change the numbers on the way.
 //! - **A fade between two opaque pictures** is the new one over the old one, with its share. When they
 //!   have transparency, both are drawn with [`Ground::Nothing`], the old one with [`Share::rest`] and
-//!   the new one with [`Blend::Add`]; the result is a [`Form::Multiplied`] picture, and that is laid
+//!   the new one with [`Blend::Add`]; the result is a [`Form::Drawn`] picture, and that is laid
 //!   over the rest.
 //! - **A picture that is shown smaller** is read at as many points as it needs, up to 16 in each
 //!   direction. Beyond that fine lines begin to flicker.

@@ -39,8 +39,8 @@ fn what_is_dark_becomes_clear() {
         (WHITE, 0.2, 0.8, 1.0),
         // By how light a colour is.
         (RED, 0.0, 1.0, 0.3),
-        (GREEN, 0.0, 1.0, 0.587),
-        (BLUE, 0.0, 1.0, 0.114),
+        (GREEN, 0.0, 1.0, 0.59),
+        (BLUE, 0.0, 1.0, 0.11),
         // The other way round: what is light goes.
         (grey(51), 0.8, 0.2, 1.0),
         (grey(102), 0.8, 0.2, 2.0 / 3.0),
@@ -60,14 +60,15 @@ fn what_is_dark_becomes_clear() {
             seen.is(20, 10, expected);
         }
     }
-    // What covers a half already: a grey of 0.4, multiplied.
-    let half = card.picture([4, 4], Form::Multiplied, |_, _| [51, 51, 51, 128]);
-    let layers = [Layer {
-        look: clear(0.2, 0.8),
-        ..layer(half, ALL)
-    }];
-    card.draw(Ground::Nothing, &layers)
-        .is(20, 10, [17, 17, 17, 42]);
+    // A third is left of a grey of 0.4, also where it covers a half already, and less than a third stays.
+    for (covers, wanted) in [(128, [34, 34, 34, 85]), (51, [20, 20, 20, 51])] {
+        let picture = card.picture([4, 4], Form::Straight, |_, _| [102, 102, 102, covers]);
+        let layers = [Layer {
+            look: clear(0.2, 0.8),
+            ..layer(picture, ALL)
+        }];
+        card.draw(Ground::Nothing, &layers).is(20, 10, wanted);
+    }
 }
 
 /// A number that is none says nothing.

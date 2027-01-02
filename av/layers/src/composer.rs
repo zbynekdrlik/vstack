@@ -14,7 +14,7 @@ use wgpu::util::DeviceExt;
 pub enum Ground {
     Black,
     /// The result is a picture with transparency, of the form
-    /// [`Form::Multiplied`](crate::Form::Multiplied). The target needs a format that has it.
+    /// [`Form::Drawn`](crate::Form::Drawn). The target needs a format that has it.
     Nothing,
 }
 

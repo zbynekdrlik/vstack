@@ -7,6 +7,7 @@ fn scatter(across: f32, down: f32, light: [f32; 2], seed: u32) -> Look {
         scatter: Some(Scatter {
             across,
             down,
+            grey: [0.0; 2],
             light,
             seed,
         }),
@@ -27,16 +28,19 @@ fn share(seen: &Seen, x: u32) -> f32 {
     (0..32).map(|y| f32::from(seen.at(x, y)[0])).sum::<f32>() / (32.0 * 255.0)
 }
 
-/// As often from every place within reach, so an edge becomes a slope.
+/// Every place within reach is as likely as the others, so an edge in the middle becomes a slope.
 #[test]
 fn an_edge_is_scattered_as_far_as_it_says() {
     let card = card();
     let card = card.as_ref().unwrap();
-    let layers = [Layer {
-        look: scatter(16.0, 0.0, [1.0; 2], 7),
-        ..layer(halves(card, WHITE), ALL)
-    }];
-    let seen = card.draw(Ground::Black, &layers);
+    let with = |picture, look| {
+        let layers = [Layer {
+            look,
+            ..layer(picture, ALL)
+        }];
+        card.draw(Ground::Black, &layers)
+    };
+    let seen = with(halves(card, WHITE), scatter(16.0, 0.0, [1.0; 2], 7));
     for x in (0..64).filter(|x| !(15..49).contains(x)) {
         seen.is(x, 10, if x < 32 { BLACK } else { WHITE });
     }
@@ -50,26 +54,174 @@ fn an_edge_is_scattered_as_far_as_it_says() {
     assert!((8..24).contains(&points.count()));
 
     // Down, and not across.
-    let layers = [Layer {
-        look: scatter(0.0, 8.0, [1.0; 2], 7),
-        ..layer(halves(card, WHITE), ALL)
-    }];
-    let plain = [layer(halves(card, WHITE), ALL)];
-    assert!(card.draw(Ground::Black, &layers).0 == card.draw(Ground::Black, &plain).0);
+    let down = scatter(0.0, 8.0, [1.0; 2], 7);
+    let plain = with(halves(card, WHITE), Look::default());
+    assert!(with(halves(card, WHITE), down).0 == plain.0);
     let floor = card.picture(
         CANVAS,
         Form::Opaque,
         |_, y| if y < 16 { BLACK } else { WHITE },
     );
-    let layers = [Layer {
-        look: scatter(0.0, 8.0, [1.0; 2], 7),
-        ..layer(floor, ALL)
-    }];
-    let seen = card.draw(Ground::Black, &layers);
+    let seen = with(floor, down);
     for (y, wanted) in [(6, 0.0), (10, 0.16), (16, 0.53), (21, 0.84), (25, 1.0)] {
         let share = (0..64).map(|x| f32::from(seen.at(x, y)[0])).sum::<f32>() / (64.0 * 255.0);
         assert!((share - wanted).abs() < 0.15, "{y}: {share}");
     }
+}
+
+/// A point a quarter of the way in can go to the edge only as far as a quarter of the reach on both sides, and
+/// those that would go further are all there. So are the pictures of Arena.
+#[test]
+fn near_an_edge_the_points_go_less_far() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    // The reach is 16 points, which is a half of the way to the other edge.
+    let of = |white: std::ops::Range<u32>, turn| {
+        let picture = card.picture(CANVAS, Form::Opaque, |x, _| {
+            if white.contains(&x) { WHITE } else { BLACK }
+        });
+        let layers = [Layer {
+            look: scatter(16.0, 0.0, [1.0; 2], 7),
+            ..layer(picture, Place { turn, ..ALL })
+        }];
+        card.draw(Ground::Black, &layers)
+    };
+    // What is left of 16 is seen from as far as 32, twice as far from the edge.
+    let seen = of(0..16, 0.0);
+    for (x, wanted) in [(8, 0.75), (17, 0.47), (24, 0.25), (29, 0.1)] {
+        let share = (x - 1..x + 2).map(|x| share(&seen, x)).sum::<f32>() / 3.0;
+        assert!((share - wanted).abs() < 0.13, "{x}: {share}");
+    }
+    let share_of = |seen: &Seen, x| share(seen, x);
+    assert!(share_of(&seen, 33) == 0.0);
+    // The same from the right edge.
+    let seen = of(48..64, 0.0);
+    assert!(share_of(&seen, 30) == 0.0 && share_of(&seen, 34) > 0.0);
+}
+
+/// By the same chance as it is lighter, and it stays as light as it was by that.
+#[test]
+fn a_point_loses_a_part_of_its_colour() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let of = |form, point, grey, light| {
+        let picture = card.picture([4, 4], form, |_, _| point);
+        let layers = [Layer {
+            look: Look {
+                scatter: Some(Scatter {
+                    across: 0.0,
+                    down: 0.0,
+                    grey,
+                    light,
+                    seed: 4,
+                }),
+                ..Default::default()
+            },
+            ..layer(picture, ALL)
+        }];
+        card.draw(Ground::Nothing, &layers)
+    };
+    let red = [200, 0, 0, 255];
+    of(Form::Opaque, red, [0.0; 2], [1.0; 2]).is(20, 10, red);
+    of(Form::Opaque, red, [1.0; 2], [1.0; 2]).is(20, 10, [60, 60, 60, 255]);
+    of(Form::Opaque, red, [0.5; 2], [1.0; 2]).is(20, 10, [130, 30, 30, 255]);
+    // Less than none is none, and more than all is all.
+    of(Form::Opaque, red, [-1.0; 2], [1.0; 2]).is(20, 10, red);
+    of(Form::Opaque, red, [9.0; 2], [1.0; 2]).is(20, 10, [60, 60, 60, 255]);
+    let seen = of(Form::Opaque, red, [0.2, 0.4], [1.0; 2]);
+    let green: Vec<u8> = seen.0.iter().map(|point| point[1]).collect();
+    let (least, most) = (*green.iter().min().unwrap(), *green.iter().max().unwrap());
+    assert!(
+        (12..=13).contains(&least) && (23..=24).contains(&most),
+        "{least} {most}"
+    );
+    let seen = of(Form::Opaque, [100, 0, 0, 255], [0.0, 1.0], [1.0, 2.0]);
+    for [red, green, ..] in &seen.0 {
+        // A chance of c: the light is 1 + c, and green is 0.3 of red's and c of that.
+        let chance = (f32::from(*red) + 7.0 / 3.0 * f32::from(*green)) / 100.0 - 1.0;
+        let wanted = 30.0 * chance * (1.0 + chance);
+        assert!((f32::from(*green) - wanted).abs() < 3.0, "{red} {green}");
+    }
+}
+
+/// What covers a half covers a quarter. What nobody asked to be scattered stays.
+#[test]
+fn soft_edges_become_narrower() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    for (covers, wanted) in [
+        (255, [200, 100, 0, 255]),
+        (128, [50, 25, 0, 64]),
+        (26, [2, 1, 0, 3]),
+    ] {
+        let picture = card.picture([4, 4], Form::Straight, |_, _| [200, 100, 0, covers]);
+        let layers = [Layer {
+            look: scatter(3.0, 3.0, [1.0; 2], 1),
+            ..layer(picture, ALL)
+        }];
+        card.draw(Ground::Nothing, &layers).is(20, 10, wanted);
+    }
+}
+
+/// The light around a thing is scattered with it, and a vignette comes before.
+#[test]
+fn a_scattered_layer_keeps_its_light() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let with = |picture, look| {
+        let layers = [Layer {
+            look,
+            ..layer(picture, ALL)
+        }];
+        card.draw(Ground::Nothing, &layers).at(20, 10)
+    };
+    let line = || {
+        card.picture(
+            CANVAS,
+            Form::Straight,
+            |x, _| {
+                if x >= 21 { WHITE } else { [0; 4] }
+            },
+        )
+    };
+    let shines = Look {
+        bloom: Some(Bloom {
+            from: 0.0,
+            knee: 0.0,
+            blur: 6.0,
+            share: 1.0,
+        }),
+        ..Default::default()
+    };
+    let [light, _, _, covers] = with(line(), shines);
+    assert!(
+        (40..200).contains(&light) && covers == light,
+        "{light} {covers}"
+    );
+    for times in [0.5, 1.0, 2.0] {
+        let look = Look {
+            bloom: shines.bloom,
+            ..scatter(0.0, 0.0, [times; 2], 1)
+        };
+        let [seen, _, _, covers] = with(line(), look);
+        let part = f32::from(light) / 255.0;
+        let wanted = 255.0 * part * part * times.min(1.0);
+        assert!(
+            (f32::from(seen) - wanted).abs() < 2.0,
+            "{times}: {seen} {wanted}"
+        );
+        assert!((f32::from(covers) - 255.0 * part * part).abs() < 2.0);
+    }
+    let look = Look {
+        vignette: Some(Vignette {
+            from: 0.0,
+            to: 0.01,
+            share: 0.5,
+        }),
+        ..scatter(0.0, 0.0, [1.5; 2], 1)
+    };
+    let white = card.picture([4, 4], Form::Opaque, |_, _| WHITE);
+    assert!(with(white, look)[0].abs_diff(191) <= 1);
 }
 
 #[test]
@@ -96,13 +248,13 @@ fn the_light_lies_between_two_numbers() {
         // All three numbers of a point are as much lighter.
         assert!(seen.0.iter().all(|[r, g, ..]| (r / 2).abs_diff(*g) <= 1));
     }
-    // White is as light as it can be, and a half covers a half.
-    let half = card.picture([4, 4], Form::Straight, |_, _| [200, 200, 200, 128]);
+    // White is as light as it can be.
+    let light = card.picture([4, 4], Form::Opaque, |_, _| [200, 200, 200, 255]);
     let layers = [Layer {
         look: scatter(3.0, 3.0, [3.0, 3.0], 1),
-        ..layer(half, ALL)
+        ..layer(light, ALL)
     }];
-    card.draw(Ground::Nothing, &layers).is(20, 10, [128; 4]);
+    card.draw(Ground::Nothing, &layers).is(20, 10, WHITE);
 }
 
 #[test]

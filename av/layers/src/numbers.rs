@@ -37,10 +37,13 @@ pub struct Raw {
     pub clear: [f32; 2],
     /// How far its points are scattered across and down, and between which numbers their light lies.
     pub scatter: [f32; 4],
+    /// Between which numbers the part of its colour lies that a point loses by that.
+    pub greyer: [f32; 2],
     pub blend: u32,
     pub seed: u32,
     pub vivid: f32,
-    pub rest: u32,
+    pub is_scattered: u32,
+    pub rest: [u32; 2],
 }
 
 /// The light of a layer as the shader reads it: a picture of it, over all of the layer.
@@ -225,15 +228,18 @@ pub fn scattered(look: &Look) -> Option<Scatter> {
     let Scatter {
         across,
         down,
+        grey,
         light,
         seed,
     } = look.scatter?;
-    let are_numbers = [across, down, light[0], light[1]]
+    let are_numbers = [[across, down], grey, light]
+        .as_flattened()
         .iter()
         .all(|n| n.is_finite());
     are_numbers.then_some(Scatter {
         across: across.max(0.0),
         down: down.max(0.0),
+        grey: grey.map(|grey| grey.clamp(0.0, 1.0)),
         light: light.map(|light| light.max(0.0)),
         seed,
     })
@@ -480,7 +486,7 @@ impl Blurred {
 impl Raw {
     /// Shows a picture that was made of its own, in place of that. What is dark in it is clear already.
     pub fn show(&mut self, one: &Blurred) {
-        self.kind = Form::Multiplied as u32;
+        self.kind = Form::Drawn as u32;
         self.clear = [1.0, 0.0];
         [self.first, self.last] = one.sides();
         self.stored = one.size;
@@ -573,9 +579,11 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
         knee: one.knee,
         ..Glow::NONE
     });
+    let is_scattered = scattered(look).is_some();
     let scatter = scattered(look).unwrap_or(Scatter {
         across: 0.0,
         down: 0.0,
+        grey: [0.0; 2],
         light: [1.0; 2],
         seed: 0,
     });
@@ -608,6 +616,7 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
             scatter.light[0],
             scatter.light[1],
         ],
+        greyer: scatter.grey,
         blend: layer.blend as u32,
         seed: scatter.seed,
         vivid: if look.vivid.is_finite() {
@@ -615,7 +624,8 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
         } else {
             1.0
         },
-        rest: 0,
+        is_scattered: u32::from(is_scattered),
+        rest: [0; 2],
     })
 }
 

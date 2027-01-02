@@ -34,11 +34,14 @@ struct Layer {
     clear: vec2f,
     // How far its points are scattered, and between which numbers their light lies.
     scatter: vec4f,
+    // Between which numbers the part of its colour lies that a point loses by that.
+    greyer: vec2f,
     // What it does with what is under it.
     blend: u32,
     // Another number, another chance.
     seed: u32,
     vivid: f32,
+    is_scattered: u32,
 }
 
 // Where the layer is seen. Everything from the middle of the layer, before it is turned.
@@ -84,6 +87,8 @@ const COLOUR = 3u;
 const SHADOW = 4u;
 // Without a mask.
 const NONE = 5u;
+// As MULTIPLIED, but its light can be more than what it covers. That is only added to what is under it.
+const DRAWN = 6u;
 
 // The modes that read what is under them, as they are counted in `Blend`.
 const LIGHTEN = 3u;
@@ -249,10 +254,15 @@ fn left_at(layer: Layer, at: vec2f) -> f32 {
     return max(1.0 - far * layer.vignette.z, 0.0);
 }
 
-// How much of a point has its colour: what it covers, or how light it is when that is more. The light beyond
-// what it covers is only added to what is under it.
+// How much of a point has its colour: what it covers, or how light it is when that is more.
 fn full(point: vec4f) -> f32 {
-    return clamp(most_of(point.rgb), point.a, 1.0);
+    return max(point.a, min(most_of(point.rgb), 1.0));
+}
+
+// The same for a point of a picture. Only one that was drawn here can have more light than it covers: in others
+// that is a colour that some program left where they cover nothing, and it comes in between the points.
+fn full_of(layer: Layer, point: vec4f) -> f32 {
+    return select(point.a, full(point), layer.kind == DRAWN);
 }
 
 // A point of the picture without what is dark in it, multiplied by what it covers. Its colours are still
@@ -264,7 +274,8 @@ fn cleared(layer: Layer, point: vec4f) -> vec4f {
     if layer.clear.y == 0.0 {
         return point;
     }
-    return point * clamp(layer.clear.x + layer.clear.y * dot(point.rgb / full(point), LIGHT), 0.0, 1.0);
+    let left = clamp(layer.clear.x + layer.clear.y * dot(point.rgb / full_of(layer, point), LIGHT), 0.0, 1.0);
+    return point * min(left / point.a, 1.0);
 }
 
 fn looked(layer: Layer, own: vec3f, at: vec2f) -> vec3f {
@@ -315,20 +326,21 @@ fn seen(layer: Layer, at: vec2f) -> vec4f {
 
     // From where the picture and its light are taken.
     var from_ = at;
-    var times = 1.0;
-    if any(layer.scatter != vec4f(0.0, 0.0, 1.0, 1.0)) {
-        let by = chance(layer, at);
-        from_ += (by.xy * 2.0 - 1.0) * layer.scatter.xy;
-        times = mix(layer.scatter.z, layer.scatter.w, by.z);
+    var by = vec3f();
+    if layer.is_scattered != 0u {
+        by = chance(layer, at);
+        // A place in all of the layer, from 0 to 1, but not beyond half of it from here. A part of the way to there.
+        let here = at / (layer.half_ * 2.0) + 0.5;
+        from_ += (clamp(here + by.xy - 0.5, vec2f(), vec2f(1.0)) - here) * 2.0 * layer.scatter.xy;
     }
     var point = shown(layer, from_);
     if layer.kind == SHADOW {
         return layer.colour * point.a * strength;
     }
     point = cleared(layer, point);
-    let full = full(point);
-    if full > 0.0 {
-        point = vec4f(looked(layer, point.rgb / full, at) * full, point.a);
+    let whole = full_of(layer, point);
+    if whole > 0.0 {
+        point = vec4f(looked(layer, point.rgb / whole, at) * whole, point.a);
     }
     if layer.glow.share > 0.0 {
         let glow = layer.glow;
@@ -340,8 +352,11 @@ fn seen(layer: Layer, at: vec2f) -> vec4f {
         let added = max(most_of(point.rgb) - point.a, 0.0);
         point = vec4f(colour, max(point.a, most_of(colour) - added));
     }
-    if times != 1.0 {
-        point = vec4f(min(point.rgb * times, vec3f(full)), point.a);
+    if layer.is_scattered != 0u {
+        let grey = mix(layer.greyer.x, layer.greyer.y, by.z);
+        let light = mix(layer.scatter.z, layer.scatter.w, by.z);
+        let colour = mix(point.rgb, vec3f(dot(point.rgb, LIGHT)), grey) * light;
+        point = vec4f(min(colour, vec3f(full(point))), point.a) * point.a;
     }
     return point * strength;
 }
@@ -353,17 +368,17 @@ fn most_of(colour: vec3f) -> f32 {
 // The light of a point of the picture, multiplied by what it covers.
 fn light_of(layer: Layer, own: vec4f, at: vec2f) -> vec3f {
     let point = cleared(layer, own);
-    let full = full(point);
-    if full <= 0.0 {
+    let whole = full_of(layer, point);
+    if whole <= 0.0 {
         return vec3f();
     }
-    let colour = looked(layer, point.rgb / full, at);
+    let colour = looked(layer, point.rgb / whole, at);
     let bright = dot(colour, LIGHT);
     let over = bright - layer.glow.from_;
     // Nothing below the knee, a parabola in it, and a straight line above it.
     let knee = clamp(over + layer.glow.knee, 0.0, 2.0 * layer.glow.knee);
     let light = max(knee * knee / (4.0 * layer.glow.knee + 1e-6), over);
-    return colour * max(light, 0.0) / max(bright, 1e-6) * full;
+    return colour * max(light, 0.0) / max(bright, 1e-6) * whole;
 }
 
 // What shines of a layer, alone. Every point of the picture shines or does not, before several of them

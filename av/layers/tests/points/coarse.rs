@@ -233,7 +233,8 @@ fn added_light_has_its_colours() {
     };
     of(green).is(34, 10, [0, 113, 0, 42]);
     let brighter = scattered([1.5, 1.5]);
-    of(brighter).is(34, 10, [113, 0, 0, 42]);
+    // No lighter than it was, and then multiplied by what it covers.
+    of(brighter).is(34, 10, [19, 0, 0, 7]);
     // A light without a share beside one with very little.
     let bloom = |share| Look {
         bloom: Some(Bloom {
@@ -253,6 +254,7 @@ fn scattered(light: [f32; 2]) -> Look {
         scatter: Some(Scatter {
             across: 0.0,
             down: 0.0,
+            grey: [0.0; 2],
             light,
             seed: 0,
         }),

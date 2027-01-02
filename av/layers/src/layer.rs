@@ -5,13 +5,15 @@ use crate::{LayerError, Share};
 /// How the points of a picture are written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Form {
-    /// The colours are already multiplied by how much the point covers. What a colour has beyond that is light
-    /// that is only added to what is under it; where a point covers nothing it has none.
+    /// The colours are already multiplied by how much the point covers.
     Multiplied,
     /// They are not.
     Straight,
     /// Every point covers all; the fourth number has no meaning.
     Opaque,
+    /// What a [`Composer`](crate::Composer) has drawn on [`Ground::Nothing`](crate::Ground::Nothing): multiplied,
+    /// but there can be more light than the point covers, and that is only added to what is under it.
+    Drawn = 6,
 }
 
 /// A picture on the card. A clone is the same one.
@@ -168,7 +170,7 @@ impl Blend {
 /// fields can come, so it is written with `..Default::default()`.
 ///
 /// What is done to a picture comes in this order: clear, coarse, blur, hue with vivid, tint, saturation, contrast,
-/// brightness, invert, bloom, scatter, vignette.
+/// brightness, invert, bloom, vignette, scatter.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Look {
     /// How far every colour goes round the circle, in degrees: 120 makes green of red, and blue of green.
@@ -230,8 +232,11 @@ impl Default for Look {
 
 /// A point as dark as `from` is clear, and one as light as `to` stays as it is, with all between them: for
 /// a picture on black that is laid over another one. When `from` is the larger number, what is light is
-/// clear. It is the brightness in the picture that counts, from 0 to 1, before its colours are changed. With
-/// a number that is none or has no end nothing becomes clear.
+/// clear. It is the brightness in the picture that counts, from 0 to 1, before its colours are changed. What covers
+/// less than that already stays as it is. With a number that is none or has no end nothing becomes clear.
+///
+/// This is AutoMask of Resolume Arena. With a contrast of `c`, `from` is 0 and `to` is `1 / (2 * c)` up to a half,
+/// and `1 / (1 + 10 * (c - 0.5))` above that.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Clear {
     pub from: f32,
@@ -274,16 +279,22 @@ pub struct Coarse {
     pub width: f32,
 }
 
-/// Every point shows the picture from another place around it, by chance. Beside the edges of the picture there
-/// is what lies at its edge. This is Noise of Resolume Arena: a noise `n` with an X of `x` reaches `n * x / 2` of the
-/// width, and with its colour the light lies between `1 + 2 * n` and `1 + 4 * n`. With a number that is none or has
-/// no end nothing is done.
+/// Every point shows the picture from another place around it, by chance, and loses a part of its colour. Near an
+/// edge of the layer it can come only as far from there as it is still in the picture. What covers a half covers a
+/// quarter after that, so soft edges become narrower.
+///
+/// This is Noise of Resolume Arena. With a noise `n`, an X of `x` and a colour of `c`: `across` is `n * x / 2` of the
+/// width of the layer, `grey` is `n` to `2 * n`, and `light` is `1 + 2 * n * c` to `1 + 4 * n * c`. With a number
+/// that is none or has no end nothing is done.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Scatter {
     /// How far away that place can be, to each side and up and down, in points of the canvas.
     pub across: f32,
     pub down: f32,
-    /// The point is so many times as light, by chance between these two numbers; 1 and 1 change nothing.
+    /// A point loses so much of its colour, by chance between these two numbers: nothing with 0, and with 1 it is
+    /// grey. It stays as light.
+    pub grey: [f32; 2],
+    /// And it is so many times as light. The chance is the same, so a point that loses more is lighter.
     pub light: [f32; 2],
     /// The same number is the same chance. One that changes with every picture makes the layer swarm.
     pub seed: u32,
@@ -299,7 +310,8 @@ pub struct Vignette {
     pub share: f32,
 }
 
-/// Lengths are in points of the canvas, also when the layer is turned.
+/// Lengths are in points of the canvas, also when the layer is turned. It is that of the picture before this is
+/// blurred, coarse or scattered.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Shadow {
     pub right: f32,
