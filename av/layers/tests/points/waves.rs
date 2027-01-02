@@ -131,6 +131,27 @@ fn a_noise_moves_whole_steps_by_chance() {
     // Three steps later each of them is three further down.
     assert_eq!(draw(3.0)[3..], steps[..13]);
     assert_ne!(draw(1.0), steps);
+    // Of many of them one is nearly 0.4 and another nearly 0.6, and none is less or more. So high a wave goes up to
+    // 0.4 of the width to each side.
+    let high = |along: f64| {
+        let one = Layer {
+            look: waves(wave(Curve::Noise, 0.0, 8.0, 16.0, along)),
+            ..layer(picture.clone(), ALL)
+        };
+        let seen = card.draw(Ground::Nothing, &[one]);
+        (0..16).map(move |step| f64::from(seen.at(32, 2 * step)[0]) / 4.0 - 32.5)
+    };
+    let far: Vec<f64> = (0..16)
+        .flat_map(|turn| high(f64::from(16 * turn)))
+        .collect();
+    let (least, most) = (
+        far.iter().fold(0.0, |a, b| b.min(a)),
+        far.iter().fold(0.0, |a, b| b.max(a)),
+    );
+    assert!(
+        (-25.9..-24.6).contains(&least) && (24.6..25.9).contains(&most),
+        "{least} {most}"
+    );
     // It begins again, and nothing jumps there.
     assert_eq!(draw(4096.0), steps);
     assert_eq!(draw(-4096.0 * 1e6), steps);
@@ -624,6 +645,99 @@ fn nothing_goes_round_in_a_layer_that_spills() {
     waved.is(19, 16, [0; 4]);
     for x in 24..44 {
         waved.is(x, 16, plain.at(x - 6, 16));
+    }
+}
+
+/// Whether it is blurred or not, so that nothing jumps when a blur begins.
+#[test]
+fn a_layer_spills_without_a_blur_too() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let draw = |look| {
+        let one = Layer {
+            look: Look {
+                spills: true,
+                ..look
+            },
+            ..layer(colour(WHITE), place(20.0, 4.0, 24.0, 24.0))
+        };
+        card.draw(Ground::Nothing, &[one])
+    };
+    let apart = Some(Apart {
+        right: [0.25, 0.0, -0.25],
+        at: Cut::default(),
+    });
+    let seen = draw(Look {
+        apart,
+        ..Default::default()
+    });
+    for x in 0..64 {
+        let wanted = match x {
+            20..26 => [0, 255, 255, 255],
+            26..38 => WHITE,
+            38..44 => [255, 255, 0, 255],
+            _ => [0; 4],
+        };
+        seen.is(x, 16, wanted);
+    }
+    for goes_on in [true, false] {
+        // By a quarter to the right.
+        let wave = Wave {
+            goes_on,
+            ..wave(Curve::Saw, 0.0, 1.0, 0.0, 0.0)
+        };
+        let seen = draw(waves(wave));
+        for x in 0..64 {
+            let wanted = if (26..44).contains(&x) { WHITE } else { [0; 4] };
+            seen.is(x, 16, wanted);
+        }
+    }
+}
+
+/// An edge that lies within a point covers as much of it as without a wave.
+#[test]
+fn a_wave_that_hardly_moves_leaves_the_edges() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let picture = places(card);
+    let draw = |look| {
+        let one = Layer {
+            look,
+            ..layer(picture.clone(), place(8.75, 3.25, 31.5, 20.5))
+        };
+        card.draw(Ground::Nothing, &[one])
+    };
+    for spills in [false, true] {
+        let plain = Look {
+            spills,
+            ..Default::default()
+        };
+        let wanted = draw(plain);
+        let apart = Some(Apart {
+            right: [0.0; 3],
+            at: Cut::default(),
+        });
+        let hardly = |goes_on| {
+            Some(Wave {
+                goes_on,
+                ..wave(Curve::Sine, 30.0, 1e-7, 9.0, 1.0)
+            })
+        };
+        for (wave, apart) in [
+            (hardly(true), None),
+            (hardly(false), None),
+            (None, apart),
+            (hardly(false), apart),
+        ] {
+            let seen = draw(Look {
+                wave,
+                apart,
+                ..plain
+            });
+            for (x, y) in (0..64).flat_map(|x| (0..32).map(move |y| (x, y))) {
+                seen.is(x, y, wanted.at(x, y));
+            }
+        }
     }
 }
 
