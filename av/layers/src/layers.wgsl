@@ -46,6 +46,8 @@ struct Layer {
     colours: u32,
     // So far it is drawn beyond its own edges, to each side.
     beyond: f32,
+    // So far inside of that its picture ends.
+    within: f32,
     // How much clearer its vignette makes it.
     clearer: f32,
     palette: array<vec4f, 9>,
@@ -202,9 +204,10 @@ fn shown(layer: Layer, at: vec2f) -> vec4f {
     if layer.kind == COLOUR {
         return layer.colour;
     }
-    let scale = (layer.last - layer.first) / (layer.half_ * 2.0);
+    let own = layer.half_ - layer.within;
+    let scale = (layer.last - layer.first) / (own * 2.0);
     let part = Part(layer.first, layer.last, layer.stored, layer.kind);
-    return taken(picture, part, layer.first + (at + layer.half_) * scale, scale * layer.grain);
+    return taken(picture, part, layer.first + (at + own) * scale, scale * layer.grain);
 }
 
 // How much of a point of the target lies inside of edges that are so far away: left, top, right and
@@ -326,7 +329,7 @@ fn looked(number: u32, own: vec3f, at: vec2f) -> vec3f {
 
 // Three numbers from 0 to 1 by chance, for a point of the layer (PCG3D of Jarzynski and Olano).
 fn chance(layer: Layer, at: vec2f) -> vec3f {
-    let point = vec2i(floor((at + layer.half_) / layer.grain));
+    let point = vec2i(floor((at + layer.half_ - layer.beyond) / layer.grain));
     var v = vec3u(bitcast<vec2u>(point), layer.seed) * 1664525u + 1013904223u;
     v.x += v.y * v.z;
     v.y += v.z * v.x;
@@ -365,6 +368,10 @@ fn seen(number: u32, at: vec2f) -> vec4f {
         return layer.colour * point.a * strength;
     }
     point = cleared(layer, point);
+    if layer.within > 0.0 {
+        let own = layer.half_ - layer.within;
+        point *= inside_of(vec4f(own + from_, own - from_), layer.grain);
+    }
     let whole = full_of(layer, point);
     if whole > 0.0 {
         point = vec4f(looked(number, point.rgb / whole, at) * whole, point.a);

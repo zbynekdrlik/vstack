@@ -2,8 +2,8 @@
 
 use crate::layer::What;
 use crate::numbers::{
-    Blurred, COLOUR, Grid, Raw, SHADOW, View, along_sides, around, blurred, coarse, duller, once,
-    opened, part, raw, reached, scattered, seen, shining, smaller, steps,
+    Blurred, COLOUR, Grid, Raw, SHADOW, View, along_sides, around, blurred, coarse, duller,
+    falling, once, opened, part, raw, reached, scattered, seen, shining, smaller, steps,
 };
 use crate::rooms::Rooms;
 use crate::{Blend, Layer, LayerError, Look, Picture, Place, Shadow, Share};
@@ -318,7 +318,8 @@ impl Composer {
                 let mut layer = layer.clone();
                 layer.place.left -= left;
                 layer.place.top -= top;
-                let (first, second) = (layer.look.shadow, layer.look.second_shadow);
+                let first = falling(layer.look.shadow);
+                let second = falling(layer.look.second_shadow);
                 if let Some(second) = second {
                     draws.extend(self.shadow(encoder, &layer, &view, &second, first.as_ref()));
                 }
@@ -358,12 +359,15 @@ impl Composer {
                 let after = blurred.map_or(0.0, |_| blur) + bloom.map_or(0.0, |bloom| bloom.blur);
                 // As far again as it is coarse: the points there count as nothing, those beyond the picture not at all.
                 let far = grid.map_or(0.0, |grid| grid.far());
-                far + far.max(after)
+                // The points of a picture that is made lie on those of the target then, as they do without spilling.
+                let finest = view.finest();
+                ((far + far.max(after)) / finest).ceil() * finest
             }
             false => 0.0,
         };
         let place = around(&layer.place, beyond);
         seen(&place, view.canvas).then_some(())?;
+        raw.spill(beyond);
         let mut picture = self.view(&layer.picture);
         // The picture alone, then coarse, then blurred. Its edges, its colours and its share come after that.
         // What is dark is clear before that.
@@ -386,7 +390,7 @@ impl Composer {
         for way in ways.iter().flatten() {
             let one = self.made(encoder, &plain, &place, view, way, made.as_ref())?;
             plain.place = place;
-            raw.show(&one.at, beyond);
+            raw.show(&one.at);
             picture = one.picture.clone();
             made = Some(one);
         }
@@ -396,18 +400,6 @@ impl Composer {
             let light = self.light(encoder, layer, &place, view, most, made.as_ref())?;
             raw.shine(&light.at, bloom.share);
             glow = light.picture;
-        }
-        if beyond > 0.0 && made.is_none() {
-            // Only its light goes on beyond its edges. Around the picture there has to be something that it lies on.
-            let way = Way {
-                spread: How::Blur(0.0),
-                grain: view.finest(),
-                beside: reach(&layer.look),
-                is_light: false,
-            };
-            let one = self.made(encoder, &plain, &place, view, &way, None)?;
-            raw.show(&one.at, beyond);
-            picture = one.picture;
         }
         Some(Draw {
             raw,
@@ -475,7 +467,7 @@ impl Composer {
         shadow: &Shadow,
         first: Option<&Shadow>,
     ) -> Option<Draw> {
-        let blur = shadow.blur.max(0.0);
+        let blur = shadow.blur;
         let mut shape = layer.clone();
         shape.place.left += shadow.right;
         shape.place.top += shadow.down;
@@ -489,7 +481,7 @@ impl Composer {
             ..Look::default()
         };
         // So far on every side, whichever way the first one lies.
-        let beside = first.map_or(0.0, |one| one.blur.max(0.0) + one.right.hypot(one.down));
+        let beside = first.map_or(0.0, |one| one.blur + one.right.hypot(one.down));
         let place = around(&shape.place, blur + beside);
         seen(&place, view.canvas).then_some(())?;
         let place = part(&place, view.canvas, blur);
@@ -509,7 +501,7 @@ impl Composer {
         };
         let mut raw = raw(&whole, view, &place)?;
         let [r, g, b] = shadow.colour;
-        raw.show(&made.at, 0.0);
+        raw.show(&made.at);
         raw.kind = SHADOW;
         raw.colour = [r, g, b, 1.0];
         raw.share *= shadow.share.number();
@@ -556,7 +548,7 @@ impl Composer {
         let mut raw = raw(layer, &alone, &place)?;
         let mut picture = self.view(&layer.picture);
         if let Some(of) = of {
-            raw.show(&of.at, 0.0);
+            raw.show(&of.at);
             picture = of.picture.clone();
         }
         let size = at.size.map(|side| side as u32);

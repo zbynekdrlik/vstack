@@ -211,9 +211,9 @@ pub struct Look {
     /// where they are, unless it spills.
     pub blur: f32,
     /// What is spread by a blur, a coarse picture or a bloom goes on beyond the edges of the layer. There is nothing
-    /// beside the picture then, so its edges become soft, and so do those of a plain colour. It is for a picture that
-    /// lies somewhere in another one. One that fills the canvas would go to nothing at its edges. A side with a `soft`
-    /// edge ends there all the same, and a vignette stays as large as it is.
+    /// beside the picture then, so what is blurred has soft edges, also a plain colour. It is for a picture that lies
+    /// somewhere in another one. One that fills the canvas would go to nothing at its edges. A side with a `soft` edge
+    /// ends there all the same, and a vignette stays as large as it is.
     pub spills: bool,
     /// How wide the edges left, top, right and bottom go to nothing, in points of the canvas.
     pub soft: [f32; 4],
@@ -364,13 +364,13 @@ pub struct Vignette {
     pub to: f32,
     /// How much darker or clearer, 0 to 1.
     pub share: f32,
-    /// It takes away from what the layer covers and not from its light: what is under it is seen there. The shadow has
-    /// the shape that is left.
+    /// It does not make the layer darker there but takes it away, so that what is under it is seen. The shadow has the
+    /// shape that is left.
     pub clears: bool,
 }
 
 /// Lengths are in points of the canvas, also when the layer is turned. It is that of the picture before this is
-/// blurred, coarse or scattered.
+/// blurred, coarse or scattered. With a number that is none or has no end there is none.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Shadow {
     pub right: f32,

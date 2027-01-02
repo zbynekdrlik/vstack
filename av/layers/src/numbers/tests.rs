@@ -617,15 +617,67 @@ fn what_is_made_of_a_blurred_picture_stays_in_its_place() {
         size: [128.0, 32.0],
         whole: [1000.0, 32.0],
     };
-    raw.show(&made, 0.0);
+    raw.show(&made);
     assert_eq!(raw.first, [-64.0, 0.0]);
     assert_eq!(raw.last, [936.0, 32.0]);
     assert_eq!(raw.stored, [128.0, 32.0]);
     assert_eq!((raw.half, raw.beyond), ([0.5; 2], 0.0));
-    // One that goes beyond the edges is as much larger, also when another one comes in its place.
-    for _ in 0..2 {
-        raw.show(&made, 8.0);
-        assert_eq!((raw.half, raw.beyond), ([8.5; 2], 8.0));
+}
+
+/// What is made for it is drawn over all of it, its own picture only as far as it goes.
+#[test]
+fn a_layer_that_spills_is_drawn_larger() {
+    let mut raw = raw(&Layer::default(), &VIEW, &place(4.0, 4.0, 16.0, 8.0, 0.0)).unwrap();
+    let coarsest = raw.coarsest();
+    raw.spill(3.0);
+    assert_eq!((raw.half, raw.beyond, raw.within), ([11.0, 7.0], 3.0, 3.0));
+    assert_eq!(raw.coarsest(), coarsest);
+    let made = Blurred {
+        grain: [1.0; 2],
+        first: [0.0; 2],
+        size: [22.0, 14.0],
+        whole: [22.0, 14.0],
+    };
+    raw.show(&made);
+    assert_eq!((raw.half, raw.beyond, raw.within), ([11.0, 7.0], 3.0, 0.0));
+    assert_eq!(raw.coarsest(), READ);
+}
+
+#[test]
+fn a_shadow_falls_where_its_numbers_say() {
+    let shadow = Shadow {
+        right: 3.0,
+        down: 5.0,
+        blur: 2.0,
+        colour: [0.1, 0.2, 0.3],
+        share: Share::of(1, 3),
+    };
+    assert_eq!(falling(None), None);
+    assert_eq!(falling(Some(shadow)), Some(shadow));
+    let sharp = Shadow {
+        blur: 0.0,
+        ..shadow
+    };
+    let less = Shadow {
+        blur: -4.0,
+        ..shadow
+    };
+    assert_eq!(falling(Some(less)), Some(sharp));
+    for wrong in [
+        Shadow {
+            right: f32::NAN,
+            ..shadow
+        },
+        Shadow {
+            down: f32::NEG_INFINITY,
+            ..shadow
+        },
+        Shadow {
+            blur: f32::INFINITY,
+            ..shadow
+        },
+    ] {
+        assert_eq!(falling(Some(wrong)), None);
     }
 }
 

@@ -138,6 +138,10 @@ fn a_second_shadow_is_that_of_the_layer_with_its_first_one() {
 fn a_second_shadow_without_a_first_one_is_a_shadow() {
     let card = card();
     let card = card.as_ref().unwrap();
+    let turned = Place {
+        turn: 30.0,
+        ..place(20.0, 8.0, 12.0, 8.0)
+    };
     let with = |shadow, second_shadow| {
         let look = Look {
             shadow,
@@ -147,13 +151,15 @@ fn a_second_shadow_without_a_first_one_is_a_shadow() {
         let one = Layer {
             look,
             share: Share::of(1, 2),
-            ..layer(colour(RED), place(20.0, 8.0, 12.0, 8.0))
+            ..layer(colour(RED), turned)
         };
         card.draw(Ground::Nothing, &[one]).0
     };
-    let one = fall(5.0, 6.0, 3.0, GREEN, Share::of(1, 2));
-    assert!(with(None, one) == with(one, None));
-    assert!(with(None, one) != with(None, None));
+    for blur in [3.0, -3.0] {
+        let one = fall(5.0, 6.0, blur, GREEN, Share::of(1, 2));
+        assert!(with(None, one) == with(one, None));
+        assert!(with(None, one) != with(None, None));
+    }
 }
 
 /// It is not there, but what else belongs to the layer is.
@@ -161,10 +167,10 @@ fn a_second_shadow_without_a_first_one_is_a_shadow() {
 fn a_shadow_without_numbers_takes_nothing_with_it() {
     let card = card();
     let card = card.as_ref().unwrap();
-    let with = |shadow| {
+    let with = |shadow, second_shadow| {
         let look = Look {
             shadow,
-            second_shadow: fall(20.0, 0.0, 2.0, BLUE, Share::WHOLE),
+            second_shadow,
             ..Default::default()
         };
         let one = Layer {
@@ -173,7 +179,8 @@ fn a_shadow_without_numbers_takes_nothing_with_it() {
         };
         card.draw(Ground::Nothing, &[one])
     };
-    let without = with(None);
+    let good = fall(20.0, 0.0, 2.0, BLUE, Share::WHOLE);
+    let (without, alone) = (with(None, good), with(None, None));
     without.is(34, 14, BLUE);
     for (right, down, blur) in [
         (f32::NAN, 0.0, 1.0),
@@ -181,8 +188,9 @@ fn a_shadow_without_numbers_takes_nothing_with_it() {
         (0.0, 0.0, f32::INFINITY),
         (4.0, 4.0, f32::NAN),
     ] {
-        let seen = with(fall(right, down, blur, GREEN, Share::WHOLE));
-        assert!(seen.0 == without.0, "{right} {down} {blur}");
+        let wrong = fall(right, down, blur, GREEN, Share::WHOLE);
+        assert!(with(wrong, good).0 == without.0, "{right} {down} {blur}");
+        assert!(with(None, wrong).0 == alone.0, "{right} {down} {blur}");
     }
 }
 

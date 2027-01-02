@@ -159,14 +159,17 @@ fn what_spills_is_as_sharp_as_it_was() {
         ("a grid of 2.25", grid(2.25), 3),
         ("a grid of 1.1", grid(1.1), 2),
     ] {
-        // One point of the canvas is so many of the target. Each point of the picture is one of those.
-        for times in [1, 2, 3, 5, 7] {
-            let long = 16.0 / times as f32;
+        // A point of the target is so many of the canvas, and one of the picture.
+        for grain in [1.0, 1.0 / 2.0, 1.0 / 3.0, 1.0 / 5.0, 1.0 / 7.0, 1.5] {
+            let far = (far as f32 / grain).ceil() as u32;
+            if far > 7 {
+                continue;
+            }
             let window = Window {
-                from: [0.0, 0.0, 64.0 / times as f32, 32.0 / times as f32],
+                from: [0.0, 0.0, 64.0 * grain, 32.0 * grain],
                 to: [0.0, 0.0, 64.0, 32.0],
             };
-            let at = place(24.0 / times as f32, 8.0 / times as f32, long, long);
+            let at = place(24.0 * grain, 8.0 * grain, 16.0 * grain, 16.0 * grain);
             let [inside, spilt] = [false, true].map(|spills| {
                 let one = Layer {
                     look: Look { spills, ..look },
@@ -174,16 +177,45 @@ fn what_spills_is_as_sharp_as_it_was() {
                 };
                 card.windows(Ground::Nothing, &[(window, &[one])])
             });
-            let far = (far * times).min(7);
             for y in 8 + far..24 - far {
                 for x in 24 + far..40 - far {
                     let (a, b) = (inside.at(x, y), spilt.at(x, y));
                     let near = a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1);
-                    assert!(near, "{what}, {times}: ({x}, {y}) is {b:?} and not {a:?}");
+                    assert!(near, "{what}, {grain}: ({x}, {y}) is {b:?} and not {a:?}");
                 }
             }
         }
     }
+}
+
+/// The edges of the picture are scattered as all of it: some of its points lie beyond them, and some of those inside
+/// are not there.
+#[test]
+fn what_spills_is_scattered_beyond_its_edges() {
+    let card = card();
+    let card = card.as_ref().unwrap();
+    let one = Layer {
+        look: Look {
+            scatter: Some(Scatter {
+                across: 4.0,
+                down: 0.0,
+                grey: [0.0; 2],
+                light: [1.0; 2],
+                seed: 4,
+            }),
+            ..light(8.0)
+        },
+        ..layer(colour([60, 60, 60, 255]), HERE)
+    };
+    let seen = card.draw(Ground::Nothing, &[one]);
+    let count = |from: u32| {
+        let points = (from..from + 3).flat_map(|x| (8..24).map(move |y| (x, y)));
+        points.filter(|(x, y)| seen.at(*x, *y)[3] > 200).count()
+    };
+    // Of 48 points: a fifth of those before the edge, and as many are missing behind it.
+    let (before, behind) = (count(21), count(24));
+    assert!((4..18).contains(&before), "{before}");
+    assert!((30..44).contains(&behind), "{behind}");
 }
 
 /// The same number is the same chance, also when there is more around the layer.
