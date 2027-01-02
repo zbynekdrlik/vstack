@@ -10,12 +10,14 @@ struct Settings {
     // A row of `samples`, and one of `map`, in words.
     row: u32,
     map_row: u32,
+    // So many squares are in a word of `map`: 4, 2 or 1.
+    in_word: u32,
 }
 var<immediate> settings: Settings;
 
 // The brightness, four samples in a word.
 @group(0) @binding(0) var<storage, read> samples: array<u32>;
-// Four squares in a word.
+// `in_word` squares in a word, the first in its lowest bits.
 @group(0) @binding(1) var<storage, read_write> map: array<u32>;
 
 const SQUARE = 16u;
@@ -64,8 +66,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let down = arrayLength(&map) / settings.map_row;
     if id.x >= settings.map_row || id.y >= down { return; }
     var word = 0u;
-    for (var n = 0u; n < 4u; n++) {
-        word |= coarser(vec2(id.x * 4u + n, id.y)) << (8u * n);
+    for (var n = 0u; n < settings.in_word; n++) {
+        word |= coarser(vec2(id.x * settings.in_word + n, id.y)) << (32u / settings.in_word * n);
     }
     map[id.y * settings.map_row + id.x] = word;
 }
