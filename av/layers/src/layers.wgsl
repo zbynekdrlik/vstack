@@ -29,6 +29,9 @@ struct Layer {
     invert: vec3f,
     hue: f32,
     mask: Mask,
+    glow: Glow,
+    // How much is seen of what is black, and how much more of what is white.
+    clear: vec2f,
     // What it does with what is under it.
     blend: u32,
 }
@@ -47,6 +50,17 @@ struct Mask {
     kind: u32,
     // Its picture has only one number for each point.
     grey: u32,
+}
+
+// The light of a layer: a picture of it that lies over all of the layer.
+struct Glow {
+    first: vec2f,
+    last: vec2f,
+    stored: vec2f,
+    share: f32,
+    // What shines while this picture is made.
+    from_: f32,
+    knee: f32,
 }
 
 // A part of a picture.
@@ -80,6 +94,7 @@ const LIGHT = vec3f(0.2126, 0.7152, 0.0722);
 @group(0) @binding(1) var smooth_: sampler;
 @group(1) @binding(0) var picture: texture_2d<f32>;
 @group(1) @binding(1) var masking: texture_2d<f32>;
+@group(1) @binding(2) var glowing: texture_2d<f32>;
 // What was drawn until now.
 @group(2) @binding(0) var under: texture_2d<f32>;
 
@@ -132,9 +147,14 @@ fn one(of_: texture_2d<f32>, part: Part, at: vec2f) -> vec4f {
 }
 
 // A point of the target is as large as several points of a picture that is shown small. All of them
-// count, or fine lines flicker. `wide` points of the picture lie on it, around `middle`.
+// count, or fine lines flicker.
+fn count_of(wide: vec2f) -> vec2f {
+    return clamp(ceil(abs(wide) - 0.01), vec2f(1.0), vec2f(16.0));
+}
+
+// `wide` points of the picture lie on a point of the target, around `middle`.
 fn taken(of_: texture_2d<f32>, part: Part, middle: vec2f, wide: vec2f) -> vec4f {
-    let count = clamp(ceil(abs(wide) - 0.01), vec2f(1.0), vec2f(16.0));
+    let count = count_of(wide);
     var sum = vec4f();
     for (var y = 0.0; y < count.y; y += 1.0) {
         for (var x = 0.0; x < count.x; x += 1.0) {
@@ -179,7 +199,7 @@ fn left_by(mask: Mask, at: vec2f, grain: vec2f) -> f32 {
 
 // Goes round the circle of the hues by a part of it. The largest and the smallest number stay.
 fn turned_hue(colour: vec3f, by: f32) -> vec3f {
-    let most = max(colour.r, max(colour.g, colour.b));
+    let most = most_of(colour);
     let range = most - min(colour.r, min(colour.g, colour.b));
     if range <= 0.0 {
         return colour;
@@ -197,6 +217,23 @@ fn turned_hue(colour: vec3f, by: f32) -> vec3f {
     return most - range * (1.0 - clamp(abs(from_ - 3.0) - 1.0, vec3f(), vec3f(1.0)));
 }
 
+// What the vignette leaves of a colour.
+fn left_at(layer: Layer, at: vec2f) -> f32 {
+    return 1.0 - smoothstep(layer.vignette.x, layer.vignette.y, length(at / layer.half_)) * layer.vignette.z;
+}
+
+// A point of the picture without what is dark in it, multiplied by what it covers. Its colours are still
+// those of the picture. Where it covers nothing it has none.
+fn cleared(layer: Layer, point: vec4f) -> vec4f {
+    if point.a <= 0.0 {
+        return vec4f();
+    }
+    if layer.clear.y == 0.0 {
+        return point;
+    }
+    return point * clamp(layer.clear.x + layer.clear.y * dot(point.rgb / point.a, LIGHT), 0.0, 1.0);
+}
+
 fn looked(layer: Layer, own: vec3f, at: vec2f) -> vec3f {
     var colour = own;
     if layer.hue != 0.0 {
@@ -210,8 +247,7 @@ fn looked(layer: Layer, own: vec3f, at: vec2f) -> vec3f {
         changed = clamp(changed, vec3f(), vec3f(1.0));
         changed = mix(changed, 1.0 - changed, layer.invert);
     }
-    let far = smoothstep(layer.vignette.x, layer.vignette.y, length(at / layer.half_));
-    return clamp(changed * (1.0 - far * layer.vignette.z), vec3f(), vec3f(1.0));
+    return clamp(changed * left_at(layer, at), vec3f(), vec3f(1.0));
 }
 
 // What is seen of a layer at a point of the target.
@@ -225,15 +261,59 @@ fn seen(layer: Layer, at: vec2f) -> vec4f {
         return vec4f();
     }
 
-    let point = shown(layer, at);
+    var point = shown(layer, at);
     if layer.kind == SHADOW {
         return layer.colour * point.a * strength;
     }
-    if point.a <= 0.0 {
-        return vec4f();
+    point = cleared(layer, point);
+    if point.a > 0.0 {
+        point = vec4f(looked(layer, point.rgb / point.a, at), 1.0) * point.a;
     }
-    let colour = looked(layer, point.rgb / point.a, at);
-    return vec4f(colour, 1.0) * point.a * strength;
+    if layer.glow.share > 0.0 {
+        let glow = layer.glow;
+        let scale = (glow.last - glow.first) / (layer.half_ * 2.0);
+        let part = Part(glow.first, glow.last, glow.stored, MULTIPLIED);
+        let light = taken(glowing, part, glow.first + (at + layer.half_) * scale, scale * layer.grain);
+        let colour = min(point.rgb + light.rgb * glow.share * left_at(layer, at), vec3f(1.0));
+        point = vec4f(colour, max(point.a, most_of(colour)));
+    }
+    return point * strength;
+}
+
+fn most_of(colour: vec3f) -> f32 {
+    return max(colour.r, max(colour.g, colour.b));
+}
+
+// What shines of a layer, alone. Every point of the picture shines or does not, before several of them
+// become one: a thin bright line would be too dark after that.
+@fragment
+fn shining(in: Corner) -> @location(0) vec4f {
+    let layer = layers[in.number];
+    let scale = (layer.last - layer.first) / (layer.half_ * 2.0);
+    let part = Part(layer.first, layer.last, layer.stored, layer.kind);
+    let count = select(count_of(scale * layer.grain), vec2f(1.0), layer.kind == COLOUR);
+    var sum = vec3f();
+    for (var y = 0.0; y < count.y; y += 1.0) {
+        for (var x = 0.0; x < count.x; x += 1.0) {
+            let at = in.at + ((vec2f(x, y) + 0.5) / count - 0.5) * layer.grain;
+            var point = layer.colour;
+            if layer.kind != COLOUR {
+                point = one(picture, part, layer.first + (at + layer.half_) * scale);
+            }
+            point = cleared(layer, point);
+            if point.a <= 0.0 {
+                continue;
+            }
+            let colour = looked(layer, point.rgb / point.a, at);
+            let most = most_of(colour);
+            let over = most - layer.glow.from_;
+            // Nothing below the knee, a parabola in it, and a straight line above it.
+            let knee = clamp(over + layer.glow.knee, 0.0, 2.0 * layer.glow.knee);
+            let light = max(knee * knee / (4.0 * layer.glow.knee + 1e-6), over);
+            sum += colour * max(light, 0.0) / max(most, 1e-6) * point.a;
+        }
+    }
+    return vec4f(sum / (count.x * count.y), 1.0);
 }
 
 @fragment

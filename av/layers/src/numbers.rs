@@ -1,7 +1,7 @@
 //! What the shader is told about a layer, and what need not be drawn at all. Nothing of the card.
 
 use crate::layer::What;
-use crate::{Cut, Layer, Mask, Place, Share, Window};
+use crate::{Bloom, Cut, Layer, Look, Mask, Place, Share, Window};
 use std::collections::HashMap;
 use std::hash::Hash;
 
@@ -32,8 +32,25 @@ pub struct Raw {
     pub invert: [f32; 3],
     pub hue: f32,
     pub mask: Shape,
+    pub glow: Glow,
+    /// How much is seen of what is black, and how much more of what is white.
+    pub clear: [f32; 2],
     pub blend: u32,
     pub rest: [u32; 3],
+}
+
+/// The light of a layer as the shader reads it: a picture of it, over all of the layer.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Glow {
+    pub first: [f32; 2],
+    pub last: [f32; 2],
+    pub stored: [f32; 2],
+    pub share: f32,
+    /// For the one who makes this picture.
+    pub from: f32,
+    pub knee: f32,
+    pub rest: f32,
 }
 
 /// The mask of a layer as the shader reads it, in points from the middle of the layer.
@@ -125,6 +142,23 @@ impl Shape {
             grey: u32::from(grey),
         })
     }
+}
+
+impl Glow {
+    const NONE: Glow = Glow {
+        first: [0.0; 2],
+        last: [1.0; 2],
+        stored: [1.0; 2],
+        share: 0.0,
+        from: 0.0,
+        knee: 0.0,
+        rest: 0.0,
+    };
+}
+
+/// The bloom of this look, when there is something that can shine.
+pub fn shining(look: &Look) -> Option<Bloom> {
+    (look.bloom).filter(|one| one.share > 0.0 && one.from - one.knee.max(0.0) < 1.0)
 }
 
 /// So far that no layer reaches there.
@@ -337,12 +371,33 @@ fn along([across, down]: [f32; 2], cos: f32) -> [f32; 2] {
     ]
 }
 
+impl Blurred {
+    /// Where the whole of it begins and ends, in points of the part that was made.
+    fn sides(&self) -> [[f32; 2]; 2] {
+        [
+            self.first.map(|side| -side),
+            [0, 1].map(|side| self.whole[side] - self.first[side]),
+        ]
+    }
+}
+
 impl Raw {
     /// Shows a picture that was blurred, in place of its own.
     pub fn show(&mut self, one: &Blurred) {
-        self.first = one.first.map(|side| -side);
-        self.last = [0, 1].map(|side| one.whole[side] - one.first[side]);
+        [self.first, self.last] = one.sides();
         self.stored = one.size;
+    }
+
+    /// Adds this light to it.
+    pub fn shine(&mut self, one: &Blurred, share: f32) {
+        let [first, last] = one.sides();
+        self.glow = Glow {
+            first,
+            last,
+            stored: one.size,
+            share,
+            ..self.glow
+        };
     }
 }
 
@@ -401,6 +456,16 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
     let vignette = look.vignette.map_or([0.0, 1.0, 0.0], |one| {
         [one.from, one.to.max(one.from + 1e-3), one.share]
     });
+    let clear = look.clear.map_or([1.0, 0.0], |one| {
+        let long = one.to - one.from;
+        let steep = long.abs().max(1e-3).copysign(long).recip();
+        [-one.from * steep, steep]
+    });
+    let glow = shining(look).map_or(Glow::NONE, |one| Glow {
+        from: one.from,
+        knee: one.knee.max(0.0),
+        ..Glow::NONE
+    });
     Some(Raw {
         canvas: view.canvas,
         middle: [place.left + half[0], place.top + half[1]],
@@ -422,6 +487,8 @@ pub fn raw(layer: &Layer, view: &View, place: &Place) -> Option<Raw> {
         hue: round(look.hue),
         invert: look.invert,
         mask,
+        glow,
+        clear,
         blend: layer.blend as u32,
         rest: [0; 3],
     })

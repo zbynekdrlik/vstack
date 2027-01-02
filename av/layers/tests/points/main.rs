@@ -1,12 +1,13 @@
 //! Draws on the software card and looks at single points. The expected numbers are counted by hand.
 
+mod light;
 mod masks;
 mod mixing;
 mod windows;
 
 use layers::{
-    Blend, Composer, Cut, Form, Ground, Layer, LayerError, Look, Picture, Place, Shadow, Share,
-    Vignette, Window,
+    Blend, Bloom, Clear, Composer, Cut, Form, Ground, Layer, LayerError, Look, Picture, Place,
+    Shadow, Share, Vignette, Window,
 };
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use wgpu::{TextureFormat, TextureUsages};

@@ -166,7 +166,8 @@ impl Blend {
 /// How a layer looks. Nothing is changed by default, and what changes nothing costs nothing. New
 /// fields can come, so it is written with `..Default::default()`.
 ///
-/// The colours are changed in this order: hue, tint, saturation, contrast, brightness, invert, vignette.
+/// What is done to a picture comes in this order: clear, blur, hue, tint, saturation, contrast, brightness,
+/// invert, bloom, vignette.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Look {
     /// How far every colour goes round the circle, in degrees: 120 makes green of red, and blue of green.
@@ -187,6 +188,10 @@ pub struct Look {
     pub blur: f32,
     /// How wide the edges left, top, right and bottom go to nothing, in points of the canvas.
     pub soft: [f32; 4],
+    /// What is dark is not seen.
+    pub clear: Option<Clear>,
+    /// What is bright shines.
+    pub bloom: Option<Bloom>,
     pub vignette: Option<Vignette>,
     /// Under the layer. It has the shape of what the picture covers.
     pub shadow: Option<Shadow>,
@@ -203,10 +208,36 @@ impl Default for Look {
             tint: None,
             blur: 0.0,
             soft: [0.0; 4],
+            clear: None,
+            bloom: None,
             vignette: None,
             shadow: None,
         }
     }
+}
+
+/// A point as dark as `from` is clear, and one as light as `to` stays as it is, with all between them: for
+/// a picture on black that is laid over another one. When `from` is the larger number, what is light is
+/// clear. It is the brightness in the picture that counts, from 0 to 1, before its colours are changed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Clear {
+    pub from: f32,
+    pub to: f32,
+}
+
+/// The light of what is brighter than `from`, by the largest of its three numbers. It is added to the
+/// layer before that is mixed with what is under it, and like a blur it stays inside of the layer. Where
+/// the picture covers nothing it covers as much as it is bright.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bloom {
+    pub from: f32,
+    /// How softly that begins: at `from - knee` nothing shines, and from `from + knee` on everything that
+    /// is above `from`.
+    pub knee: f32,
+    /// How far the light goes, in points of the canvas.
+    pub blur: f32,
+    /// How strong it is. It can be more than 1.
+    pub share: f32,
 }
 
 /// Makes a layer darker from `from` to `to`: 0 is its middle, 1 the middle of its sides, and its
